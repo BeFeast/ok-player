@@ -41,7 +41,13 @@ extension VerifyRun {
             try miniMouse(.leftMouseDragged, at: CGPoint(x: start.x + near.x - origin.x,
                                                          y: start.y + near.y - origin.y))
             try miniMouse(.leftMouseUp, at: start)
-            try await Task.sleep(nanoseconds: 350_000_000)
+            if options.control != "compact_snap_disabled" {
+                _ = try await waitUntil(timeout: 2) {
+                    abs(window.frame.minX - area.minX - 16) <= 1 && abs(area.maxY - window.frame.maxY - 16) <= 1
+                }
+            } else {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
             let frame = window.frame
             if abs(frame.minX - area.minX - 16) > 1 || abs(area.maxY - frame.maxY - 16) > 1 {
                 failures.append("compact_mini:corner_snap")
@@ -122,9 +128,11 @@ extension VerifyRun {
                 try miniMouse(.leftMouseUp, at: location, count: count)
             }
             try await wait("Double-click expanded the same player") { !mini.isActive }
-            try await Task.sleep(nanoseconds: 400_000_000)
             guard let original = miniOriginal else { throw VerifyError("The standard frame was not recorded") }
-            if window.frame != original.frame || window.isInFullscreen || window.level != original.level ||
+            _ = try await waitUntil(timeout: 3) {
+                self.sameFrame(window.frame, original.frame) && window.level == original.level
+            }
+            if !sameFrame(window.frame, original.frame) || window.isInFullscreen || window.level != original.level ||
                 window.windowNumber != original.id || snapshot.source != original.media ||
                 app.client !== original.client || snapshot.status != .playing ||
                 (snapshot.timePos ?? 0) < previousPosition {
@@ -143,9 +151,18 @@ extension VerifyRun {
                                "mini_active": mini.isActive, "window_id": window.windowNumber])
         case .leaveFullscreen:
             try await perform(step)
-            if mini.isActive || window.isInFullscreen || window.frame != miniOriginal?.frame {
+            _ = try await waitUntil(timeout: 3) {
+                !mini.isActive && !window.isInFullscreen
+                    && (self.miniOriginal.map { self.sameFrame(window.frame, $0.frame) } ?? true)
+            }
+            let frameRestored = miniOriginal.map { sameFrame(window.frame, $0.frame) } ?? false
+            if mini.isActive || window.isInFullscreen || !frameRestored {
                 failures.append("compact_mini_floor:fullscreen_restore")
             }
+            miniChecks.append(["name": "fullscreen-restore", "fullscreen": window.isInFullscreen,
+                               "mini_active": mini.isActive, "frame_points": dimensions(window.frame),
+                               "original_frame_points": miniOriginal.map { dimensions($0.frame) } ?? [:],
+                               "has_source": snapshot.source != nil, "window_id": window.windowNumber])
         case .capture:
             guard let name = step.name, let expected = step.expect else {
                 throw VerifyError("Compact capture needs its name and expectation")
@@ -172,15 +189,19 @@ extension VerifyRun {
 
     private func captureMini(_ name: String, expected: VerificationScenario.Expectation,
                              window: PlayerWindow, video: VideoView) async throws {
-        try await Task.sleep(nanoseconds: 350_000_000)
         guard let root = window.contentView, let geometry = snapshot.video, let original = miniOriginal else {
             throw VerifyError("Compact capture lacks its window, source, or recorded standard geometry")
         }
-        root.layoutSubtreeIfNeeded()
         let controls = app.miniPlayer.controls
-        let size = video.bounds.size
         let hover = expected == .miniHover
         let hidden = expected == .miniHidden
+        _ = try await waitUntil(timeout: 3) {
+            root.layoutSubtreeIfNeeded()
+            return self.app.miniPlayer.isActive && controls.revealed != hidden && controls.isHidden == hidden
+        }
+        root.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let size = video.bounds.size
         let width = Int((size.width * 2).rounded())
         let height = Int((size.height * 2).rounded())
         let ratio = CGFloat(geometry.width) / CGFloat(geometry.height)
@@ -192,10 +213,12 @@ extension VerifyRun {
             failures.append("compact_mini:geometry_\(name)")
         }
         var frame: VideoEvidence?
-        for attempt in 0..<8 {
+        let frameDeadline = ProcessInfo.processInfo.systemUptime + 8
+        while true {
             frame = video.videoLayer.verificationFrame(width: width, height: height)
             if let frame, frame.hasPicture && (hover || frame.glyphPixels > 100) { break }
-            if attempt < 7 { try await Task.sleep(nanoseconds: 130_000_000) }
+            if ProcessInfo.processInfo.systemUptime >= frameDeadline { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         guard let frame, frame.hasPicture else {
             throw VerifyError("Could not capture live 2× compact video", blocked: true)
