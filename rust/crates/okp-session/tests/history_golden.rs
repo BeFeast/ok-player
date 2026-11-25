@@ -11,8 +11,8 @@ use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
     Command, CommandEnvelope, DispatchReply, DispatchResult, Event, EventBatch, HistoryAction,
     HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
-    HistoryQueryResult, HistorySection, HistoryState, MediaSource, Query, QueryEnvelope,
-    QueryReply, QueryResult, SourceKind,
+    HistoryQueryResult, HistoryRetention, HistoryRetentionOption, HistorySection, HistoryState,
+    MediaSource, Query, QueryEnvelope, QueryReply, QueryResult, SourceKind,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,13 +26,18 @@ fn fixtures_dir() -> PathBuf {
 const CHECKED: &[&str] = &[
     "command-set-private.json",
     "command-remove.json",
+    "command-clear.json",
+    "command-set-retention.json",
+    "command-commit-trashed.json",
     "reply-done.json",
     "reply-unchanged.json",
     "reply-failed.json",
     "query-welcome-shelf.json",
     "query-page.json",
+    "query-privacy.json",
     "query-reply-welcome-shelf.json",
     "query-reply-page.json",
+    "query-reply-privacy.json",
     "events.json",
     "enums.json",
 ];
@@ -99,6 +104,22 @@ fn every_history_command_and_reply_matches_its_fixture() {
             },
         }),
     );
+    golden("command-clear.json", command(HistoryAction::Clear {}));
+    golden(
+        "command-set-retention.json",
+        command(HistoryAction::SetRetention {
+            retention: HistoryRetention::Days30,
+        }),
+    );
+    golden(
+        "command-commit-trashed.json",
+        command(HistoryAction::CommitTrashed {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: "/Users/example/Movies/film.mkv".to_owned(),
+            },
+        }),
+    );
     golden("reply-done.json", reply(HistoryActionResult::Done {}));
     golden(
         "reply-unchanged.json",
@@ -126,6 +147,24 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
         query(HistoryQuery::Page {
             search: "severance".to_owned(),
             utc_offset_seconds: -18_000,
+        }),
+    );
+    golden("query-privacy.json", query(HistoryQuery::Privacy {}));
+    golden(
+        "query-reply-privacy.json",
+        query_reply(HistoryQueryResult::Privacy {
+            private_session: true,
+            retention: HistoryRetention::Days30,
+            retention_options: HistoryRetention::ALL
+                .into_iter()
+                .map(|retention| HistoryRetentionOption {
+                    retention,
+                    days: retention.days(),
+                    label: retention.label().to_owned(),
+                })
+                .collect(),
+            cleared: false,
+            entry_count: 3,
         }),
     );
     golden(

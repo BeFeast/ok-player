@@ -9,7 +9,7 @@
       {"id":"video","title":"Video","available":false},
       {"id":"audio","title":"Audio","available":false},
       {"id":"shortcuts","title":"Shortcuts","available":false},
-      {"id":"integration","title":"Integration","available":false},
+      {"id":"integration","title":"Integration","available":true},
       {"id":"updates","title":"Updates","available":true},
       {"id":"advanced","title":"Advanced","available":false}
     ],

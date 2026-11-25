@@ -66,6 +66,9 @@ final class SessionProtocolTests: XCTestCase {
         "command-toggle-pause.json": .togglePause,
         "history/command-remove.json": .history(action: .remove(source: MediaSource(kind: .local, location: "/Users/example/Movies/film.mkv"))),
         "history/command-set-private.json": .history(action: .setPrivate(enabled: true)),
+        "history/command-clear.json": .history(action: .clear),
+        "history/command-set-retention.json": .history(action: .setRetention(retention: .days30)),
+        "history/command-commit-trashed.json": .history(action: .commitTrashed(source: MediaSource(kind: .local, location: "/Users/example/Movies/film.mkv"))),
         "playlist-command-open.json": .playlist(action: .open(sources: [
             MediaSource(kind: .local, location: "/Users/example/Movies/Show/Episode 1.mkv"),
             MediaSource(kind: .local, location: "/Users/example/Movies/Extras"),
@@ -105,6 +108,7 @@ final class SessionProtocolTests: XCTestCase {
         "query-shortcut-table.json": .shortcutTable,
         "history/query-page.json": .history(query: .page(search: "severance", utcOffsetSeconds: -18000)),
         "history/query-welcome-shelf.json": .history(query: .welcomeShelf(limit: 8, utcOffsetSeconds: 7200)),
+        "history/query-privacy.json": .history(query: .privacy),
         "playlist-query.json": .playlist,
     ]
 
@@ -124,7 +128,7 @@ final class SessionProtocolTests: XCTestCase {
             "query-reply-snapshot.json", "query-reply-rejected.json", "query-reply-audio-metadata.json",
             "query-reply-command-registry.json", "query-reply-shortcut-table.json",
             "history/enums.json", "history/events.json",
-            "history/query-reply-page.json", "history/query-reply-welcome-shelf.json",
+            "history/query-reply-page.json", "history/query-reply-privacy.json", "history/query-reply-welcome-shelf.json",
             "playlist-enums.json", "playlist-events.json", "playlist-query-reply.json", "playlist-query-reply-empty.json",
         ]).union(TransportProtocolTests.covered.map { "transport/\($0)" })
             .union(StatusProtocolTests.covered.map { "status/\($0)" })
@@ -228,6 +232,18 @@ final class SessionProtocolTests: XCTestCase {
             privateSession: true, readFailed: false, unreadableCopy: nil,
             summary: "Everything you’ve opened · kept forever", endCap: "End of history · kept forever",
             sections: [HistorySection(bucket: .earlier, header: "EARLIER", entries: [entry])])))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
+    }
+
+    func testTheHistoryPrivacyReplyDecodesEveryField() throws {
+        let name = "history/query-reply-privacy.json"
+        let reply = try GoldenFixtures.decode(QueryReply.self, name)
+        XCTAssertEqual(reply.result, .history(result: .privacy(
+            privateSession: true,
+            retention: .days30,
+            retentionOptions: HistoryRetention.defaultOptions,
+            cleared: false,
+            entryCount: 3)))
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
     }
 

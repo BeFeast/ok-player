@@ -25,13 +25,13 @@ final class SettingsProtocolTests: XCTestCase {
         let settings = try GoldenFixtures.decode(QueryReply.self, settingsPath)
         guard case .settings(let state) = settings.result else { return XCTFail("Missing Settings state") }
         XCTAssertEqual(state.theme, .auto)
-        XCTAssertEqual(state.sections.filter(\.available).map(\.id), [.appearance, .updates])
+        XCTAssertEqual(state.sections.filter(\.available).map(\.id), [.appearance, .integration, .updates])
         XCTAssertEqual(state.about.id, .about)
         XCTAssertEqual(try GoldenFixtures.encodedObject(settings), try GoldenFixtures.object(settingsPath))
 
         let searchPath = "settings/reply-search.json"
         let search = try GoldenFixtures.decode(QueryReply.self, searchPath)
-        let integration = SettingsDestination(id: .integration, title: "Integration", available: false)
+        let integration = SettingsDestination(id: .integration, title: "Integration", available: true)
         XCTAssertEqual(search.result, .settingsSearch(hits: [
             SettingsSearchHit(label: "History retention", destination: integration),
         ]))

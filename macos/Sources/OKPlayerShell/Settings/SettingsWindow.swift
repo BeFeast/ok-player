@@ -3,20 +3,33 @@ import AppKit
 final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     let searchField = NSSearchField()
     let themeControl = NSSegmentedControl(labels: ["Light", "Auto"], trackingMode: .selectOne, target: nil, action: nil)
+    let privateSessionSwitch = NSSwitch()
+    let retentionPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    let clearHistoryButton = NSButton(title: "Clear Watch History…", target: nil, action: nil)
     let content = SettingsScrollView()
     private let rail = SettingsScrollView()
     private let problem = NSTextField(wrappingLabelWithString: "")
     private let themeNote = NSTextField(wrappingLabelWithString: "")
+    private let historyCountNote = NSTextField(wrappingLabelWithString: "")
+    private let privacyProblemLabel = NSTextField(wrappingLabelWithString: "")
     private let destinations: [SettingsDestination]
     private(set) var railButtons: [SettingsRailButton] = []
     private(set) var aboutButton: SettingsRailButton!
     private(set) var resultButtons: [SettingsRailButton] = []
     private(set) var selectedPage: SettingsPage = .appearance
     private(set) var shownTheme: AppearanceTheme
+    private(set) var shownPrivateSession = false
+    private(set) var shownRetention: HistoryRetention = .forever
+    private(set) var shownRetentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
+    private(set) var shownHistoryEntryCount: UInt64 = 0
     private(set) var aboutPane: AboutPane?
     private var saveProblem: String?
+    private var privacyProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
     var onSelectTheme: ((AppearanceSelection) -> Void)?
+    var onTogglePrivateSession: ((Bool) -> Void)?
+    var onSelectRetention: ((HistoryRetention) -> Void)?
+    var onClearHistory: (() -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
 
@@ -55,6 +68,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         themeControl.action = #selector(selectTheme)
         themeControl.setWidth(90, forSegment: 0)
         themeControl.setWidth(90, forSegment: 1)
+        privateSessionSwitch.setAccessibilityLabel("Private session")
+        privateSessionSwitch.target = self
+        privateSessionSwitch.action = #selector(togglePrivateSession)
+        retentionPopUp.setAccessibilityLabel("Keep history for")
+        retentionPopUp.target = self
+        retentionPopUp.action = #selector(selectRetention)
+        clearHistoryButton.setAccessibilityLabel("Clear watch history")
+        clearHistoryButton.target = self
+        clearHistoryButton.action = #selector(clearWatchHistory)
+        clearHistoryButton.hasDestructiveAction = true
 
         rail.list.spacing = 2
         railButtons = sections.map { makeButton($0) }
@@ -155,6 +178,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         aboutPane = nil
         if destination.available && selectedPage == .appearance {
             content.setRows([appearanceCard()])
+        } else if destination.available && selectedPage == .integration {
+            content.setRows([integrationCard()])
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates)])
         } else if destination.available && selectedPage == .about {
@@ -257,6 +282,94 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     @objc private func selectTheme() {
         guard themeControl.selectedSegment >= 0 else { return }
         onSelectTheme?(themeControl.selectedSegment == 0 ? .light : .auto)
+    }
+
+    func showPrivacy(privateSession: Bool, retention: HistoryRetention, options: [HistoryRetentionOption],
+                     entryCount: UInt64, problem: String?) {
+        shownPrivateSession = privateSession
+        shownRetention = retention
+        shownRetentionOptions = options.isEmpty ? HistoryRetention.defaultOptions : options
+        shownHistoryEntryCount = entryCount
+        privacyProblem = problem
+        updatePrivacyControls()
+    }
+
+    private func updatePrivacyControls() {
+        privateSessionSwitch.state = shownPrivateSession ? .on : .off
+        retentionPopUp.removeAllItems()
+        for option in shownRetentionOptions {
+            retentionPopUp.addItem(withTitle: option.label)
+            retentionPopUp.lastItem?.representedObject = option.retention.rawValue
+        }
+        if let index = shownRetentionOptions.firstIndex(where: { $0.retention == shownRetention }) {
+            retentionPopUp.selectItem(at: index)
+        }
+        let countText = switch shownHistoryEntryCount {
+        case 0: "No saved items. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
+        case 1: "1 saved item. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
+        default: "\(shownHistoryEntryCount) saved items. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
+        }
+        historyCountNote.stringValue = countText
+        privacyProblemLabel.stringValue = privacyProblem ?? ""
+        privacyProblemLabel.isHidden = privacyProblem == nil
+    }
+
+    @objc private func togglePrivateSession() {
+        onTogglePrivateSession?(privateSessionSwitch.state == .on)
+    }
+
+    @objc private func selectRetention() {
+        guard let raw = retentionPopUp.selectedItem?.representedObject as? String,
+              let choice = HistoryRetention(rawValue: raw) else { return }
+        onSelectRetention?(choice)
+    }
+
+    @objc private func clearWatchHistory() {
+        onClearHistory?()
+    }
+
+    private func integrationCard() -> NSView {
+        let title = label("Privacy", size: 11, weight: .semibold, muted: true)
+        let intro = label("Keep track of what you’ve watched and where you left off. Turn on Private session when you don’t want anything saved.",
+                          muted: true)
+        let privateTitle = label("Private session")
+        let privateNote = label("Pause recording for this session only. Turns off automatically when OK Player restarts.",
+                                muted: true)
+        let privateText = NSStackView(views: [privateTitle, privateNote])
+        privateText.orientation = .vertical
+        privateText.alignment = .leading
+        privateText.spacing = 2
+        privateText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let privateRow = NSStackView(views: [privateText, NSView(), privateSessionSwitch])
+        privateRow.alignment = .centerY
+
+        let retentionTitle = label("Keep history for")
+        let retentionNote = label("Older entries are removed automatically when you lower this limit or reopen OK Player.",
+                                  muted: true)
+        let retentionText = NSStackView(views: [retentionTitle, retentionNote])
+        retentionText.orientation = .vertical
+        retentionText.alignment = .leading
+        retentionText.spacing = 2
+        retentionText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        retentionPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 124).isActive = true
+        let retentionRow = NSStackView(views: [retentionText, NSView(), retentionPopUp])
+        retentionRow.alignment = .centerY
+
+        let clearTitle = label("Watch history")
+        historyCountNote.font = .systemFont(ofSize: 12)
+        historyCountNote.textColor = PaletteRole.textMuted.color
+        let clearText = NSStackView(views: [clearTitle, historyCountNote])
+        clearText.orientation = .vertical
+        clearText.alignment = .leading
+        clearText.spacing = 2
+        clearText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let clearRow = NSStackView(views: [clearText, NSView(), clearHistoryButton])
+        clearRow.alignment = .centerY
+
+        privacyProblemLabel.font = .systemFont(ofSize: 12)
+        privacyProblemLabel.textColor = PaletteRole.danger.color
+        updatePrivacyControls()
+        return card([title, intro, privateRow, retentionRow, clearRow, privacyProblemLabel])
     }
 
     private func appearanceCard() -> NSView {

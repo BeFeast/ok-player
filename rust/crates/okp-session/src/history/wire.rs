@@ -4,6 +4,7 @@
 //! enums whose variants are all objects, `null` for absent optional values. The
 //! golden fixtures in `fixtures/history/` pin every shape.
 
+use okp_core::settings::HistoryRetention;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::MediaSource;
@@ -22,6 +23,17 @@ pub enum HistoryAction {
     /// is playing keeps it playing and stops recording it until it is opened
     /// again.
     Remove { source: MediaSource },
+    /// Clear every persisted history entry without deleting any media files.
+    /// Suppresses incidental saves for currently playing media until an
+    /// explicit reopen.
+    Clear {},
+    /// Persist the watch-history retention policy and prune entries strictly
+    /// older than the chosen window.
+    SetRetention { retention: HistoryRetention },
+    /// Commit a confirmed native Trash operation for a local file: removes the
+    /// persisted history row, prunes the source from the playlist and unloads
+    /// matching active playback. URL sources are rejected.
+    CommitTrashed { source: MediaSource },
 }
 
 /// The answer to a history action, in `{"result":{"history":{"result":{...}}}}`.
@@ -65,6 +77,30 @@ pub enum HistoryQuery {
         utc_offset_seconds: i32,
         limit: u32,
     },
+    /// Current privacy and retention state for Settings and History controls.
+    Privacy {},
+}
+
+/// One retention window choice offered to the shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRetentionOption {
+    pub retention: HistoryRetention,
+    pub days: i64,
+    pub label: String,
+}
+
+impl HistoryRetentionOption {
+    pub(crate) fn all() -> Vec<Self> {
+        HistoryRetention::ALL
+            .into_iter()
+            .map(|retention| Self {
+                retention,
+                days: retention.days(),
+                label: retention.label().to_owned(),
+            })
+            .collect()
+    }
 }
 
 /// The answer to a history query, in `{"result":{"history":{"result":{...}}}}`.
@@ -89,6 +125,13 @@ pub enum HistoryQueryResult {
         end_cap: String,
         /// Non-empty day groups, newest first.
         sections: Vec<HistorySection>,
+    },
+    Privacy {
+        private_session: bool,
+        retention: HistoryRetention,
+        retention_options: Vec<HistoryRetentionOption>,
+        cleared: bool,
+        entry_count: u64,
     },
 }
 

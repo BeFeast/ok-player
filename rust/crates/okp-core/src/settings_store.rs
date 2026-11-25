@@ -530,6 +530,51 @@ impl SettingsStore {
         ))
     }
 
+    /// Edit only the on-disk history retention and return a new, clean view of
+    /// the profile. Other members of a canonical document are preserved,
+    /// including fields from other shells. An existing store is untouched on error.
+    pub fn edit_history_retention_at(
+        path: PathBuf,
+        retention: HistoryRetention,
+    ) -> io::Result<(Self, bool)> {
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let changed = HistoryRetention::from_days(data.privacy.history_retention_days) != retention;
+        if changed {
+            data.privacy.history_retention_days = Some(retention.days());
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["privacy"].is_object() {
+                    raw["privacy"] = serde_json::json!({});
+                }
+                raw["privacy"]["history_retention_days"] = retention.days().into();
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
     fn write_document(path: &Path, data: &impl serde::Serialize) -> io::Result<()> {
         let parent = path
             .parent()
@@ -777,12 +822,48 @@ mod tests {
 
         let json = fs::read_to_string(&path).expect("settings should be readable");
         assert!(json.contains("\"history_retention_days\": 365"));
-        let reloaded = Settings::load(&json).expect("settings should reload");
+        let loaded = Settings::load(&json).expect("settings should reload");
         assert_eq!(
-            HistoryRetention::from_days(reloaded.privacy.history_retention_days),
+            HistoryRetention::from_days(loaded.privacy.history_retention_days),
             HistoryRetention::Days365
         );
         dir.close().expect("temp settings dir should be removed");
+    }
+
+    #[test]
+    fn a_scoped_retention_edit_preserves_other_members_and_rejects_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"appearance":{"theme":"Light"},"custom":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let (store, changed) =
+            SettingsStore::edit_history_retention_at(path.clone(), HistoryRetention::Days30)
+                .unwrap();
+        assert!(changed);
+        assert_eq!(store.history_retention(), HistoryRetention::Days30);
+        assert!(
+            !SettingsStore::edit_history_retention_at(path.clone(), HistoryRetention::Days30)
+                .unwrap()
+                .1
+        );
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], crate::settings::SETTINGS_VERSION);
+        assert_eq!(saved["appearance"]["theme"], "Light");
+        assert_eq!(saved["custom"]["keep"], true);
+        assert_eq!(saved["privacy"]["history_retention_days"], 30);
+
+        let newer = r#"{"version":65535,"privacy":{"history_retention_days":7}}"#;
+        fs::write(&path, newer).unwrap();
+        assert!(
+            SettingsStore::edit_history_retention_at(path.clone(), HistoryRetention::Days90)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[test]

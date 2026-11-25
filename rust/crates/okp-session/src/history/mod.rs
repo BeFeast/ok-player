@@ -29,10 +29,11 @@ mod tests;
 mod wire;
 mod writer;
 
+pub use okp_core::settings::HistoryRetention;
 pub use store::{HISTORY_FILE_NAME, HistoryStore};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
-    HistoryQueryResult, HistorySection, HistoryState,
+    HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,
 };
 
 use std::borrow::Cow;
@@ -48,7 +49,6 @@ use okp_core::player::{
 };
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
-use okp_core::settings::HistoryRetention;
 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
@@ -65,6 +65,7 @@ pub(crate) struct SessionHistory {
     /// Writes the history file; `None` keeps the history in memory only.
     writer: Option<Writer>,
     private_session: bool,
+    retention: HistoryRetention,
     current: Option<Current>,
     /// The remembered position [`SessionHistory::prepare`] gave the open being
     /// dispatched.
@@ -118,20 +119,41 @@ impl Current {
 
 impl SessionHistory {
     /// The history kept in `data_dir`.
+    #[allow(dead_code)]
     pub(crate) fn open(data_dir: &Path) -> Self {
-        Self::with_store(HistoryStore::open(data_dir))
+        Self::open_with_retention(data_dir, HistoryRetention::default())
     }
 
-    pub(crate) fn with_store(mut store: HistoryStore) -> Self {
+    /// The history kept in `data_dir`, applying `retention` on startup.
+    pub(crate) fn open_with_retention(data_dir: &Path, retention: HistoryRetention) -> Self {
+        Self::with_store_and_retention(HistoryStore::open(data_dir), retention)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store(store: HistoryStore) -> Self {
+        Self::with_store_and_retention(store, HistoryRetention::default())
+    }
+
+    pub(crate) fn with_store_and_retention(
+        mut store: HistoryStore,
+        retention: HistoryRetention,
+    ) -> Self {
+        let mut save_failing = false;
+        let mut unsaved_since = None;
+        if retention.days() > 0 && store.prune_older_than_persisted(retention.days()).is_err() {
+            save_failing = true;
+            unsaved_since = Some(Instant::now());
+        }
         let writer = store.take_file().map(Writer::start);
         Self {
             store,
             writer,
             private_session: false,
+            retention,
             current: None,
             prepared_resume: None,
-            save_failing: false,
-            unsaved_since: None,
+            save_failing,
+            unsaved_since,
         }
     }
 
@@ -194,6 +216,7 @@ impl SessionHistory {
         &mut self,
         command: &Command,
         forwarded: bool,
+        intent: HistoryOpenIntent,
         machine: &PlayerMachine,
         engine: &dyn Engine,
         queue: &mut Coalescer,
@@ -205,7 +228,7 @@ impl SessionHistory {
                 // `prepare` saved the progress of the media this replaces.
                 self.current = None;
                 if forwarded {
-                    self.opened(source.to_item(), resumed_at, engine, queue, now);
+                    self.opened(source.to_item(), resumed_at, intent, engine, queue, now);
                 }
                 return;
             }
@@ -282,12 +305,12 @@ impl SessionHistory {
         &mut self,
         source: PlaylistItem,
         resumed_at: Option<f64>,
+        intent: HistoryOpenIntent,
         engine: &dyn Engine,
         queue: &mut Coalescer,
         now: Instant,
     ) {
-        self.store
-            .begin_source_open(&source, HistoryOpenIntent::Explicit);
+        self.store.begin_source_open(&source, intent);
         let remembered = if self.private_session {
             None
         } else {
@@ -565,6 +588,10 @@ impl SessionHistory {
                 });
                 match removed {
                     Ok(true) => {
+                        if active && let Some(current) = self.current.as_mut() {
+                            current.resumed_at = None;
+                            current.file_choices = None;
+                        }
                         self.save_failing = false;
                         self.unsaved_since = None;
                         queue.push_once(Event::History {
@@ -583,6 +610,157 @@ impl SessionHistory {
                     }
                 }
             }
+            HistoryAction::Clear {} => self.clear(queue),
+            HistoryAction::SetRetention { retention } => {
+                self.apply_retention(*retention, false, queue)
+            }
+            HistoryAction::CommitTrashed { source } => {
+                let item = source.to_item();
+                if !matches!(item, PlaylistItem::Local(_)) {
+                    return HistoryActionResult::Failed {
+                        message: "Only local files can be moved to Trash.".to_owned(),
+                    };
+                }
+                let active = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.source == item);
+                self.commit_trashed(&item, active, queue)
+            }
+        }
+    }
+
+    /// Update the active retention policy after settings persistence and prune
+    /// entries strictly older than the selected window.
+    pub(crate) fn apply_retention(
+        &mut self,
+        retention: HistoryRetention,
+        setting_changed: bool,
+        queue: &mut Coalescer,
+    ) -> HistoryActionResult {
+        self.collect(queue);
+        let changed = setting_changed || self.retention != retention;
+        self.retention = retention;
+        let writer = self.writer.as_ref();
+        match self
+            .store
+            .prune_older_than_with(retention.days(), |document| {
+                writer.map_or(Ok(()), |writer| writer.write_now(document))
+            }) {
+            Ok(removed) => {
+                if removed > 0 {
+                    self.save_failing = false;
+                    self.unsaved_since = None;
+                }
+                if changed || removed > 0 {
+                    queue.push_once(Event::History {
+                        event: HistoryEvent::Changed {},
+                    });
+                    HistoryActionResult::Done {}
+                } else {
+                    HistoryActionResult::Unchanged {}
+                }
+            }
+            Err(error) => {
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                if changed {
+                    queue.push_once(Event::History {
+                        event: HistoryEvent::Changed {},
+                    });
+                }
+                HistoryActionResult::Failed {
+                    message: format!("the history could not be saved: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Clear all watch-history rows without deleting media files.
+    pub(crate) fn clear(&mut self, queue: &mut Coalescer) -> HistoryActionResult {
+        self.collect(queue);
+        let active_source = self.current.as_ref().map(|current| current.source.clone());
+        let writer = self.writer.as_ref();
+        match self.store.clear_with(active_source.as_ref(), |document| {
+            writer.map_or(Ok(()), |writer| writer.write_now(document))
+        }) {
+            Ok(true) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.resumed_at = None;
+                    current.file_choices = None;
+                }
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                HistoryActionResult::Done {}
+            }
+            Ok(false) => HistoryActionResult::Unchanged {},
+            Err(error) => {
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                HistoryActionResult::Failed {
+                    message: format!("the history could not be saved: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Commit the history half of a confirmed native Trash operation. If
+    /// `unload_current` is true, the active source stays suppressed even when
+    /// persisting `history.json` fails so unloading cannot resurrect the row.
+    pub(crate) fn commit_trashed(
+        &mut self,
+        source: &PlaylistItem,
+        unload_current: bool,
+        queue: &mut Coalescer,
+    ) -> HistoryActionResult {
+        self.collect(queue);
+        let writer = self.writer.as_ref();
+        match self
+            .store
+            .remove_source_with(source, unload_current, |document| {
+                writer.map_or(Ok(()), |writer| writer.write_now(document))
+            }) {
+            Ok(true) => {
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                HistoryActionResult::Done {}
+            }
+            Ok(false) => {
+                if unload_current {
+                    self.store.suppress_source(source);
+                    HistoryActionResult::Done {}
+                } else {
+                    HistoryActionResult::Unchanged {}
+                }
+            }
+            Err(error) => {
+                if unload_current {
+                    self.store.suppress_source(source);
+                }
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                HistoryActionResult::Failed {
+                    message: format!("Moved to Trash, but the history could not be saved: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Drop tracking of the active media before unloading a trashed file so
+    /// closing the engine does not try to save progress for it.
+    pub(crate) fn forget_current_if(&mut self, source: &PlaylistItem) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.source == *source)
+        {
+            self.current = None;
         }
     }
 
@@ -659,9 +837,7 @@ impl SessionHistory {
                     })
                 })
                 .collect();
-                // Retention becomes a setting with the settings window; until
-                // then it is the default.
-                let retention = HistoryRetention::default();
+                let retention = self.retention;
                 HistoryQueryResult::Page {
                     private_session: self.private_session,
                     read_failed: self.store.read_failed(),
@@ -677,6 +853,13 @@ impl SessionHistory {
                     sections,
                 }
             }
+            HistoryQuery::Privacy {} => HistoryQueryResult::Privacy {
+                private_session: self.private_session,
+                retention: self.retention,
+                retention_options: HistoryRetentionOption::all(),
+                cleared: self.store.was_cleared(),
+                entry_count: self.store.entry_count() as u64,
+            },
         }
     }
 

@@ -257,7 +257,18 @@ impl CommandRegistry {
         window: WindowState,
         playlist_items: usize,
     ) -> Vec<RegistryCommand> {
-        let context = player_context(snapshot, window, playlist_items);
+        self.resolve_with_privacy(snapshot, window, playlist_items, false)
+    }
+
+    #[must_use]
+    pub(crate) fn resolve_with_privacy(
+        &self,
+        snapshot: &SessionSnapshot,
+        window: WindowState,
+        playlist_items: usize,
+        private_session: bool,
+    ) -> Vec<RegistryCommand> {
+        let context = player_context(snapshot, window, playlist_items, private_session);
         let bindings = default_bindings_on(self.platform);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
@@ -340,6 +351,7 @@ impl CommandRegistry {
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub fn surface(
         &self,
         snapshot: &SessionSnapshot,
@@ -348,7 +360,20 @@ impl CommandRegistry {
         page: CommandMenu,
         query: &str,
     ) -> CommandSurface {
-        let rows = self.resolve(snapshot, window, playlist_items);
+        self.surface_with_privacy(snapshot, window, playlist_items, false, page, query)
+    }
+
+    #[must_use]
+    pub(crate) fn surface_with_privacy(
+        &self,
+        snapshot: &SessionSnapshot,
+        window: WindowState,
+        playlist_items: usize,
+        private_session: bool,
+        page: CommandMenu,
+        query: &str,
+    ) -> CommandSurface {
+        let rows = self.resolve_with_privacy(snapshot, window, playlist_items, private_session);
         let entry = |id: PlayerCommandId, top: bool| {
             let mut row = rows.iter().find(|row| row.id == id.id())?.clone();
             if top && let Some(label) = player_command_menu_top_level_label(id) {
@@ -585,6 +610,7 @@ fn player_context(
     snapshot: &SessionSnapshot,
     window: WindowState,
     playlist_items: usize,
+    private_session: bool,
 ) -> PlayerCommandContext {
     let source = snapshot.source.as_ref();
     PlayerCommandContext {
@@ -594,6 +620,7 @@ fn player_context(
         has_video_geometry: snapshot.video.is_some(),
         playlist_count: playlist_items.max(usize::from(source.is_some())),
         auto_advance_enabled: false,
+        private_session,
         compact_mode: window.mini_player,
         fullscreen: window.fullscreen,
         ..PlayerCommandContext::default()

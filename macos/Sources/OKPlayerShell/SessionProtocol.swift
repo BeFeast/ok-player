@@ -491,12 +491,40 @@ private struct EventEntry: Decodable {
 // media opens, plays and changes. These are the shell's ways in: the private
 // session, removing an entry, and the two lists it renders.
 
+enum HistoryRetention: String, Codable, CaseIterable, Equatable {
+    case forever
+    case days7 = "days_7"
+    case days30 = "days_30"
+    case days90 = "days_90"
+    case days365 = "days_365"
+
+    static let defaultOptions: [HistoryRetentionOption] = [
+        HistoryRetentionOption(retention: .forever, days: 0, label: "Forever"),
+        HistoryRetentionOption(retention: .days7, days: 7, label: "7 days"),
+        HistoryRetentionOption(retention: .days30, days: 30, label: "30 days"),
+        HistoryRetentionOption(retention: .days90, days: 90, label: "90 days"),
+        HistoryRetentionOption(retention: .days365, days: 365, label: "365 days"),
+    ]
+}
+
+struct HistoryRetentionOption: Codable, Equatable {
+    var retention: HistoryRetention
+    var days: Int64
+    var label: String
+}
+
 enum HistoryAction: Codable, Equatable {
     /// While the private session is on, nothing new is recorded and nothing
     /// remembered is applied to an open.
     case setPrivate(enabled: Bool)
     /// Forget one entry; the media itself is untouched.
     case remove(source: MediaSource)
+    /// Remove all persisted history rows without deleting user media.
+    case clear
+    /// Persist retention to settings and prune older history rows.
+    case setRetention(retention: HistoryRetention)
+    /// Commit a confirmed native Trash of a local file.
+    case commitTrashed(source: MediaSource)
 }
 
 enum HistoryActionResult: Codable, Equatable {
@@ -516,6 +544,8 @@ enum HistoryQuery: Codable, Equatable {
     case page(search: String = "", utcOffsetSeconds: Int32)
     /// A growing prefix, including unavailable files, in the same stable order.
     case pageWindow(search: String, utcOffsetSeconds: Int32, limit: UInt32)
+    /// Current privacy and retention state for Settings and History controls.
+    case privacy
 }
 
 enum HistoryState: String, Codable, CaseIterable {
@@ -564,6 +594,8 @@ enum HistoryQueryResult: Codable, Equatable {
     /// recorded since is listed; `unreadableCopy` is where that file was moved.
     case page(privateSession: Bool, readFailed: Bool, unreadableCopy: String?, summary: String, endCap: String,
               sections: [HistorySection])
+    case privacy(privateSession: Bool, retention: HistoryRetention, retentionOptions: [HistoryRetentionOption],
+                 cleared: Bool, entryCount: UInt64)
 }
 
 enum HistoryEvent: Codable, Equatable {

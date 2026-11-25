@@ -56,6 +56,7 @@ struct HistoryView: View {
                     .controlSize(.small)
                     .help("While on, new activity is not recorded")
                     .fixedSize()
+                    .historyBounds("private-toggle", action: { model.setPrivate(!model.privateSession) })
             }
             .foregroundStyle(PaletteRole.text.swiftUI)
             if !model.summary.isEmpty {
@@ -112,8 +113,13 @@ struct HistoryView: View {
             HistoryStateCard(symbol: "exclamationmark.triangle", title: "Couldn’t read your history just now",
                              message: message, retry: { model.retry() })
         case .empty:
-            HistoryStateCard(symbol: "clock.arrow.circlepath", title: "Nothing here yet",
-                             message: "Files you open show up in History.")
+            if model.cleared {
+                HistoryStateCard(symbol: "clock.arrow.circlepath", title: "History cleared",
+                                 message: "Nothing left to show. New files you open will start a fresh history.")
+            } else {
+                HistoryStateCard(symbol: "clock.arrow.circlepath", title: "Nothing here yet",
+                                 message: "Files you open show up in History.")
+            }
         case .noMatch(let search):
             HistoryStateCard(symbol: "magnifyingglass", title: "No matches",
                              message: "Nothing in your history matches “\(search)”.")
@@ -260,6 +266,10 @@ struct HistoryRow: View {
         Button("Remove from History") { model.remove(entry) }
         Button("Reveal in Finder") { model.reveal(entry) }
             .disabled(!model.canReveal(entry))
+        if model.canMoveToTrash(entry) {
+            Divider()
+            Button("Move to Trash…", role: .destructive) { model.requestMoveToTrash(entry) }
+        }
     }
 }
 

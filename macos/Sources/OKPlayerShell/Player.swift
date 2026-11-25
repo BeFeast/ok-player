@@ -239,6 +239,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.client = client
         miniPlayer.session = client
         music.session = client
+        settings.onClearHistory = { [weak self] in
+            self?.history.requestClearHistory(from: self?.settings.window)
+        }
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
@@ -363,6 +366,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func sessionChanged(_ batch: EventBatch) {
         guard !shuttingDown, let client else { return }
         history.sessionChanged(batch)
+        if batch.events.contains(where: { if case .history = $0 { return true } else { return false } }) {
+            settings.refreshPrivacy()
+        }
         commands.invalidate()
         playlist.state = client.store.playlist
         if verification == nil {

@@ -389,13 +389,18 @@ impl ScreenshotFormat {
 /// The supported watch-history retention windows. The persisted schema keeps the
 /// cross-shell integer encoding (`0` = forever), while shells render these fixed
 /// choices natively.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HistoryRetention {
     #[default]
     Forever,
+    #[serde(rename = "days_7")]
     Days7,
+    #[serde(rename = "days_30")]
     Days30,
+    #[serde(rename = "days_90")]
     Days90,
+    #[serde(rename = "days_365")]
     Days365,
 }
 
@@ -636,6 +641,17 @@ mod tests {
             HistoryRetention::Forever
         );
         assert_eq!(HistoryRetention::Days365.label(), "365 days");
+        assert_eq!(
+            serde_json::to_string(&HistoryRetention::ALL).unwrap(),
+            r#"["forever","days_7","days_30","days_90","days_365"]"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Vec<HistoryRetention>>(
+                r#"["forever","days_7","days_30","days_90","days_365"]"#
+            )
+            .unwrap(),
+            HistoryRetention::ALL
+        );
     }
 
     #[test]

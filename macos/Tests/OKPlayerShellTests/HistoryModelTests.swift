@@ -343,6 +343,10 @@ final class HistoryModelTests: XCTestCase {
             switch query {
             case .welcomeShelf: return shelf
             case .page, .pageWindow: return page
+            case .privacy:
+                return .history(result: .privacy(privateSession: false, retention: .forever,
+                                                 retentionOptions: HistoryRetention.defaultOptions,
+                                                 cleared: false, entryCount: 1))
             }
         }
         let history = HistoryIntegration(session: session.link, open: { _, _ in }, openFile: {}, reveal: { _ in })
@@ -376,6 +380,96 @@ final class HistoryModelTests: XCTestCase {
         history.sessionChanged(EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))]))
         XCTAssertEqual(pageQueries(), 2, "the private switch changes the page's banner")
         XCTAssertEqual(shelfQueries(), 2)
+    }
+
+    func testMoveToTrashIsLocalOnlyConfirmedAndPreservesStateOnFailure() throws {
+        let local = try HistoryFixtures.localEntry()
+        let stream = try XCTUnwrap(HistoryFixtures.pageSections().first?.entries.first)
+        var trashed: [URL] = []
+        var evicted: [String] = []
+        var shouldFailTrash = false
+        let model = HistoryPageModel(
+            session: session.link,
+            open: { _, _ in },
+            reveal: { _ in },
+            trashItem: { url in
+                if shouldFailTrash {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError,
+                                  userInfo: [NSLocalizedDescriptionKey: "No such file"])
+                }
+                trashed.append(url)
+                return URL(fileURLWithPath: "/Users/example/.Trash/\(url.lastPathComponent)")
+            })
+        model.onPosterEvict = { evicted.append($0) }
+        session.answer = { _ in HistoryFixtures.page(sections: [HistorySection(bucket: .today, header: "TODAY", entries: [local])]) }
+
+        XCTAssertTrue(model.canMoveToTrash(local))
+        XCTAssertFalse(model.canMoveToTrash(stream), "URLs never offer Move to Trash")
+        model.requestMoveToTrash(stream)
+        XCTAssertTrue(trashed.isEmpty)
+        XCTAssertTrue(session.actions.isEmpty)
+
+        // Cancel leaves both file and history untouched.
+        var pendingConfirm: (() -> Void)?
+        model.confirmTrash = { _, confirm in pendingConfirm = confirm }
+        model.requestMoveToTrash(local)
+        XCTAssertNotNil(pendingConfirm)
+        XCTAssertTrue(trashed.isEmpty)
+        XCTAssertTrue(session.actions.isEmpty)
+
+        // Failure on Trash leaves history untouched and sets an inline notice.
+        shouldFailTrash = true
+        pendingConfirm?()
+        XCTAssertTrue(trashed.isEmpty)
+        XCTAssertTrue(session.actions.isEmpty, "failed Trash must not commit removal")
+        XCTAssertTrue(model.notice?.contains("Could not move") == true)
+
+        // Confirmed success moves to Trash, commits in session and evicts poster.
+        shouldFailTrash = false
+        model.requestMoveToTrash(local)
+        pendingConfirm?()
+        XCTAssertEqual(trashed, [URL(fileURLWithPath: local.source.location)])
+        XCTAssertEqual(session.actions, [.commitTrashed(source: local.source)])
+        XCTAssertEqual(evicted, [local.source.location])
+        XCTAssertEqual(model.lastTrashedURL?.lastPathComponent, "Severance S02E03.mkv")
+        XCTAssertNil(model.notice)
+    }
+
+    func testClearHistoryRequiresConfirmationMarksClearedAndRetainsMedia() {
+        var clearedCallbacks = 0
+        var clearedInSession = false
+        session.answer = { query in
+            switch query {
+            case .privacy:
+                return .history(result: .privacy(privateSession: false, retention: .days30,
+                                                 retentionOptions: HistoryRetention.defaultOptions,
+                                                 cleared: clearedInSession, entryCount: clearedInSession ? 0 : 2))
+            default:
+                return HistoryFixtures.page(sections: [])
+            }
+        }
+        session.reply = { action in
+            if case .clear = action { clearedInSession = true }
+            return .history(result: .done)
+        }
+        let model = pageModel()
+        model.onHistoryCleared = { clearedCallbacks += 1 }
+        var pendingClear: (() -> Void)?
+        model.confirmClear = { confirm in pendingClear = confirm }
+
+        model.requestClearHistory()
+        XCTAssertTrue(session.actions.isEmpty, "cancelling clear changes nothing")
+        XCTAssertEqual(clearedCallbacks, 0)
+
+        pendingClear?()
+        XCTAssertEqual(session.actions, [.clear])
+        XCTAssertTrue(model.cleared)
+        XCTAssertEqual(clearedCallbacks, 1)
+        XCTAssertNil(model.notice)
+
+        model.setRetention(.days30)
+        XCTAssertEqual(session.actions, [.clear, .setRetention(retention: .days30)])
+        XCTAssertEqual(model.retention, .days30)
     }
 
     func testTheHistoryMenuItemIsCommandY() {

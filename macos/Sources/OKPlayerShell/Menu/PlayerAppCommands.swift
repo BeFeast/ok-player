@@ -42,6 +42,12 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         }
         commands.register("open-file") { [weak self] in self?.openFile() }
         commands.register("open-folder") { [weak self] in self?.openFolder() }
+        commands.register("private-session") { [weak self] in
+            guard let self, self.verification?.control != "private_session_toggle_disabled" else { return }
+            let next = !(self.client?.store.privateSession ?? false)
+            _ = self.client?.dispatch(.history(action: .setPrivate(enabled: next)))
+        }
+        commands.register("clear-history") { [weak self] in self?.history.requestClearHistory() }
         commands.register("send-feedback") { [weak self] in
             MainActor.assumeIsolated { self?.showFeedback() }
         }

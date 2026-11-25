@@ -64,7 +64,12 @@ OPEN_CONTROLS = {
 HISTORY_CONTROLS = {
     "welcome-resume-shelf": ("history_poster_disabled", {"welcome_resume_shelf:poster"}),
     "history-page": ("history_pagination_disabled", {"history_page:pagination"}),
+    "welcome-private-and-drop": ("private_session_toggle_disabled", {"welcome_private_and_drop:private_guard"}),
+    "history-privacy-retention": ("history_retention_persistence_disabled", {"history_privacy_retention:relaunch_retention"}),
+    "history-remove-trash-clear": ("history_trash_failure_removes_row", {"history_remove_trash_clear:trash_failure_preserves_state"}),
 }
+HISTORY_RETENTION = "history-privacy-retention"
+HISTORY_RETENTION_PHASES = ("configure", "relaunch")
 ACTION_CONTROLS = {
     **TRANSPORT_CONTROLS,
     **OPEN_CONTROLS,
@@ -141,6 +146,10 @@ def read_scenario(path):
                "idle_mini", "accessible_mini", "feedback_open", "feedback_send",
                "history_play", "history_arrow", "history_footer", "history_search", "history_clear",
                "history_back", "history_resume", "history_more", "history_compact",
+               "welcome_private_prepare", "welcome_private_drag_enter", "welcome_private_drop_play",
+               "history_privacy_session", "history_privacy_record_and_retain", "history_privacy_arm_relaunch",
+               "history_privacy_relaunch", "history_remove_and_trash_sheet", "history_trash_cancel_confirm_fail",
+               "history_clear_sheet", "history_clear_cancel_and_confirm",
                "music_pause", "music_idle", "music_seek", "music_queue",
                "music_next", "music_round_trip", "open_music_video", "music_video_round_trip",
                "lyrics_advance", "lyrics_seek_back", "lyrics_click_row",
@@ -163,6 +172,8 @@ def read_scenario(path):
     for step in spec["steps"]:
         if spec["id"] == SETTINGS and step.get("phase") not in SETTINGS_PHASES:
             raise ValueError("Settings steps require a relaunch phase")
+        if spec["id"] == HISTORY_RETENTION and step.get("phase") not in HISTORY_RETENTION_PHASES:
+            raise ValueError("History retention steps require a relaunch phase")
         if step["action"] not in actions:
             raise ValueError(f"Unsupported action {step['action']!r}")
         if step["action"] in {"seek", "seek_mini", "music_seek", "lyrics_advance", "lyrics_seek_back", "play_to"} and not isinstance(step.get("seconds"), (float, int)):
@@ -1173,6 +1184,37 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
         }), encoding="utf-8")
     if scenario.stem == UPDATES:
         return run_update_appearance(executable, scenario, video, profile, output, folder, appearance, negative_control)
+    if scenario.stem == HISTORY_RETENTION:
+        phases = []
+        for phase in HISTORY_RETENTION_PHASES:
+            phase_dir = folder / phase
+            phase_dir.mkdir()
+            result = run_process(executable, scenario, video, profile, output, phase_dir,
+                                 appearance, negative_control, phase)
+            if result["status"] not in {"passed", "failed"}:
+                return result
+            phases.append(result)
+        last = phases[-1]
+        if not all(case.get("source_sha") == last.get("source_sha") and case.get("control") == last.get("control")
+                   for case in phases):
+            return {**last, "status": "error", "error": "History retention relaunches used different builds or controls"}
+        failures = [failure for case in phases for failure in case["assertion_failures"]]
+        settings_path = profile / "config/settings.json"
+        if not negative_control:
+            try:
+                saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                if saved.get("privacy", {}).get("history_retention_days") != 30:
+                    failures.append("history_privacy_retention:relaunch_retention")
+            except (OSError, ValueError):
+                failures.append("history_privacy_retention:relaunch_retention")
+        return {
+            **last, "status": "failed" if failures else "passed",
+            "exit_code": int(bool(failures)),
+            "processes": [{"pid": case["pid"], "phase": case["phase"], "status": case["status"],
+                           "exit_code": case["exit_code"]} for case in phases],
+            "assertion_failures": failures,
+            "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
+        }
     if scenario.stem != SETTINGS:
         return run_process(executable, scenario, video, profile, output, folder, appearance, negative_control)
 

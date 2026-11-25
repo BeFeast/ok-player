@@ -6,7 +6,8 @@ extension VerificationOptions {
     static let historyPageSize: UInt32 = 4
 
     var isHistoryScenario: Bool {
-        scenarioID == "history-page" || scenarioID == "welcome-resume-shelf"
+        ["history-page", "welcome-resume-shelf", "welcome-private-and-drop",
+         "history-privacy-retention", "history-remove-trash-clear"].contains(scenarioID)
     }
 
     var historyMedia: URL { profile.appendingPathComponent("Fixture media", isDirectory: true) }
@@ -18,8 +19,70 @@ extension VerificationOptions {
     // New entries in both scenarios come from libmpv. Seed one fixed old day
     // and an absent local file so the page can also exercise those projections.
     func prepareHistory() throws {
+        if scenarioID == "history-privacy-retention" && phase == "relaunch" {
+            return
+        }
         let files = FileManager.default
         try files.createDirectory(at: historyMedia, withIntermediateDirectories: true)
+        if scenarioID == "welcome-private-and-drop" {
+            for title in ["Seeded episode", "Private drop"] {
+                try files.linkItem(at: fixture, to: historyFile(title))
+            }
+            let now = Int64(Date().timeIntervalSince1970)
+            let entries: [String: Any] = [
+                historyFile("Seeded episode").path: [
+                    "position": 7.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 3600,
+                ] as [String: Any],
+            ]
+            let json = try JSONSerialization.data(withJSONObject: ["version": 2, "files": entries], options: [.sortedKeys])
+            try json.write(to: profile.appendingPathComponent("data/history.json"), options: .atomic)
+            return
+        }
+        if scenarioID == "history-privacy-retention" {
+            for title in ["Current clip", "Old clip", "Private clip", "Recorded clip"] {
+                try files.linkItem(at: fixture, to: historyFile(title))
+            }
+            let now = Int64(Date().timeIntervalSince1970)
+            let entries: [String: Any] = [
+                historyFile("Current clip").path: [
+                    "position": 6.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 3600,
+                ] as [String: Any],
+                historyFile("Old clip").path: [
+                    "position": 9.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 45 * 86_400,
+                ] as [String: Any],
+            ]
+            let json = try JSONSerialization.data(withJSONObject: ["version": 2, "files": entries], options: [.sortedKeys])
+            try json.write(to: profile.appendingPathComponent("data/history.json"), options: .atomic)
+            return
+        }
+        if scenarioID == "history-remove-trash-clear" {
+            try files.copyItem(at: fixture, to: historyFile("Disposable clip"))
+            for title in ["Keep after remove", "Keep after clear"] {
+                try files.linkItem(at: fixture, to: historyFile(title))
+            }
+            let now = Int64(Date().timeIntervalSince1970)
+            let entries: [String: Any] = [
+                historyFile("Disposable clip").path: [
+                    "position": 5.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 60,
+                ] as [String: Any],
+                historyFile("Keep after remove").path: [
+                    "position": 6.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 120,
+                ] as [String: Any],
+                historyFile("Missing clip").path: [
+                    "position": 7.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 180,
+                ] as [String: Any],
+                historyFile("Keep after clear").path: [
+                    "position": 8.0, "duration": 18.0, "finished": false, "updated_at_unix": now - 240,
+                ] as [String: Any],
+                "https://example.invalid/stream-entry.mp4": [
+                    "title": "Stream entry", "position": 9.0, "duration": 18.0, "finished": false,
+                    "updated_at_unix": now - 300,
+                ] as [String: Any],
+            ]
+            let json = try JSONSerialization.data(withJSONObject: ["version": 2, "files": entries], options: [.sortedKeys])
+            try json.write(to: profile.appendingPathComponent("data/history.json"), options: .atomic)
+            return
+        }
         let titles = scenarioID == "history-page"
             ? ["Episode 3", "Finished", "Dark fallback", "Archive episode"]
             : ["Episode 1", "Episode 2", "Episode 3", "Finished", "Dark fallback", "Barely started"]
@@ -135,7 +198,34 @@ extension VerifyRun {
             guard let name = step.name, step.expect == .historyEvidence else {
                 throw VerifyError("Invalid History checkpoint")
             }
-            try await captureHistory(name)
+            if ["welcome-private-and-drop", "history-privacy-retention", "history-remove-trash-clear"]
+                .contains(options.scenarioID) {
+                try await capturePrivacyHistory(name)
+            } else {
+                try await captureHistory(name)
+            }
+        case .welcomePrivatePrepare:
+            try await runWelcomePrivatePrepare()
+        case .welcomePrivateDragEnter:
+            try await runWelcomePrivateDragEnter()
+        case .welcomePrivateDropPlay:
+            try await runWelcomePrivateDropPlay()
+        case .historyPrivacySession:
+            try await runHistoryPrivacySession()
+        case .historyPrivacyRecordAndRetain:
+            try await runHistoryPrivacyRecordAndRetain()
+        case .historyPrivacyArmRelaunch:
+            try await runHistoryPrivacyArmRelaunch()
+        case .historyPrivacyRelaunch:
+            try await runHistoryPrivacyRelaunch()
+        case .historyRemoveAndTrashSheet:
+            try await runHistoryRemoveAndTrashSheet()
+        case .historyTrashCancelConfirmFail:
+            try await runHistoryTrashCancelConfirmFail()
+        case .historyClearSheet:
+            try await runHistoryClearSheet()
+        case .historyClearCancelAndConfirm:
+            try await runHistoryClearCancelAndConfirm()
         default:
             throw VerifyError("Unsupported History action \(step.action.rawValue)")
         }
@@ -336,5 +426,476 @@ extension VerifyRun {
                 "available": entry.isAvailable, "poster": bounds["poster:\(entry.id)"] != nil,
             ] as [String: Any] },
         ])
+    }
+
+    // MARK: M12 Privacy, Retention, Trash & Clear
+
+    private func posterCacheFiles() -> [String] {
+        let dir = options.profile.appendingPathComponent("cache/history-posters-v1", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        return items.filter { $0.pathExtension == "png" }.map(\.lastPathComponent).sorted()
+    }
+
+    private func playAndPauseShortClip(_ title: String, seconds: Double) async throws {
+        let path = options.historyFile(title).path
+        app.play(path)
+        try await wait("\(title) is loaded in libmpv") {
+            self.snapshot.source?.location == path && (self.snapshot.duration ?? 0) > 0
+                && (self.snapshot.status == .playing || self.snapshot.status == .paused)
+        }
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("\(title) is paused") { self.snapshot.status == .paused }
+        _ = app.client?.dispatch(.seek(seconds: seconds, mode: .absolute, precision: .exact))
+        try await wait("\(title) reached \(seconds) s") {
+            abs((self.snapshot.timePos ?? -1) - seconds) < 0.25
+        }
+        try await closeHistoryMedia()
+    }
+
+    private func welcomeDropTarget(_ urls: [URL]) throws -> (FileDropView, VerificationDrag) {
+        guard let target = app.dropTarget else { throw VerifyError("No FileDropView drop target") }
+        let plane = app.history.shelfView
+        target.layoutSubtreeIfNeeded()
+        let point = CGPoint(x: plane.bounds.midX, y: plane.bounds.midY)
+        var hit = target.hitTest(plane.convert(point, to: target.superview))
+        while let view = hit, !view.registeredDraggedTypes.contains(.fileURL) { hit = view.superview }
+        guard hit === target else { throw VerifyError("Welcome shelf hit did not reach FileDropView") }
+        return (target, try VerificationDrag(window: app.window, location: plane.convert(point, to: nil), urls: urls))
+    }
+
+    private func runWelcomePrivatePrepare() async throws {
+        app.window.setContentSize(CGSize(width: 1120, height: 780))
+        app.window.center()
+        try await wait("seeded Welcome shelf shows Seeded episode") {
+            self.app.history.showsWelcome && self.app.history.welcome.entries.map(\.title) == ["Seeded episode"]
+        }
+        let seededID = app.history.welcome.entries[0].id
+        try await wait("seeded poster decoded and cached before private session") {
+            self.app.history.shelfBounds["poster:\(seededID)"] != nil && !self.posterCacheFiles().isEmpty
+        }
+        let cachedBefore = posterCacheFiles()
+        _ = app.commands.run("private-session")
+        let turnedPrivate = try await waitUntil(timeout: 2) {
+            self.app.history.welcome.privateSession && self.app.history.welcome.entries.first?.resumeFrom == nil
+        }
+        if !turnedPrivate {
+            failures.append("welcome_private_and_drop:private_guard")
+        }
+        guard app.history.welcome.entries.map(\.title) == ["Seeded episode"],
+              app.history.shelfBounds["poster:\(seededID)"] != nil,
+              posterCacheFiles() == cachedBefore else {
+            throw VerifyError("Existing history or cached poster changed unexpectedly when toggling Private session")
+        }
+    }
+
+    private func runWelcomePrivateDragEnter() async throws {
+        let dropFile = options.historyFile("Private drop")
+        let (target, sender) = try welcomeDropTarget([dropFile])
+        guard target.draggingEntered(sender) == .copy, target.draggingUpdated(sender) == .copy,
+              target.prepareForDragOperation(sender), target.highlight.isHidden,
+              app.history.welcome.dragActive else {
+            throw VerifyError("Valid drag onto Welcome shelf did not activate the inline drop highlight")
+        }
+        try await wait("Welcome drop zone bounds are laid out") {
+            self.app.history.shelfBounds["drop-target"] != nil && self.app.history.welcome.dragActive
+        }
+    }
+
+    private func runWelcomePrivateDropPlay() async throws {
+        let dropFile = options.historyFile("Private drop")
+        let cachedBefore = posterCacheFiles()
+        let (target, cancelSender) = try welcomeDropTarget([dropFile])
+        target.draggingExited(cancelSender)
+        try await wait("cancelled drag cleared Welcome drop highlight") {
+            !self.app.history.welcome.dragActive && self.snapshot.source == nil
+        }
+        let (dropTarget, dropSender) = try welcomeDropTarget([dropFile])
+        guard dropTarget.draggingEntered(dropSender) == .copy, dropTarget.prepareForDragOperation(dropSender),
+              dropTarget.performDragOperation(dropSender), dropTarget.highlight.isHidden,
+              !app.history.welcome.dragActive else {
+            throw VerifyError("Private drop on Welcome did not start playback cleanly")
+        }
+        dropTarget.draggingEnded(dropSender)
+        try await wait("dropped clip plays in libmpv") {
+            self.snapshot.source?.location == dropFile.path && (self.snapshot.duration ?? 0) > 0
+                && (self.snapshot.status == .playing || self.snapshot.status == .paused)
+        }
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("dropped clip is paused") { self.snapshot.status == .paused }
+        _ = app.client?.dispatch(.seek(seconds: 6, mode: .absolute, precision: .exact))
+        try await wait("dropped clip reached 6 s") { abs((self.snapshot.timePos ?? -1) - 6) < 0.25 }
+        try await closeHistoryMedia()
+        try await wait("Welcome shelf is back after closing dropped clip") {
+            self.app.history.showsWelcome && !self.app.history.shelfView.isHidden
+        }
+        let recordedDrop = savedHistory("Private drop") != nil
+        if recordedDrop {
+            if !failures.contains("welcome_private_and_drop:private_guard") {
+                failures.append("welcome_private_and_drop:private_guard")
+            }
+        } else {
+            guard savedHistory("Seeded episode") != nil,
+                  app.history.welcome.entries.map(\.title) == ["Seeded episode"],
+                  posterCacheFiles() == cachedBefore else {
+                throw VerifyError("Private drop modified existing history or wrote a new poster")
+            }
+        }
+    }
+
+    private func runHistoryPrivacySession() async throws {
+        app.window.setContentSize(CGSize(width: 1120, height: 780))
+        app.window.center()
+        try await wait("Welcome shelf ready for privacy scenario") {
+            self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
+        }
+        try await activateHistory("footer-navigation", shelf: true)
+        try await wait("History lists Current clip and Old clip") {
+            self.app.history.showsInlineHistory
+                && self.historyRows.map(\.title) == ["Current clip", "Old clip"]
+                && self.app.history.page.retention == .forever
+        }
+        try await activateHistory("private-toggle")
+        try await wait("History Private session switch enabled") {
+            self.app.history.page.privateSession
+        }
+        try await playAndPauseShortClip("Private clip", seconds: 5)
+        try await activateHistory("footer-navigation", shelf: true)
+        try await wait("History keeps only existing rows after Private playback") {
+            self.app.history.showsInlineHistory
+                && self.app.history.page.privateSession
+                && self.historyRows.map(\.title) == ["Current clip", "Old clip"]
+        }
+        guard savedHistory("Private clip") == nil else {
+            throw VerifyError("Private playback was written to history.json")
+        }
+    }
+
+    private func runHistoryPrivacyRecordAndRetain() async throws {
+        try await activateHistory("private-toggle")
+        try await wait("History Private session switch disabled") {
+            !self.app.history.page.privateSession
+        }
+        try await nextHistorySecond()
+        try await playAndPauseShortClip("Recorded clip", seconds: 6)
+        try await wait("Recorded clip persisted to history.json after leaving Private session") {
+            self.savedHistory("Recorded clip") != nil
+        }
+        try await activateHistory("footer-navigation", shelf: true)
+        try await wait("History lists Recorded clip, Current clip and Old clip") {
+            self.app.history.showsInlineHistory
+                && self.historyRows.map(\.title) == ["Recorded clip", "Current clip", "Old clip"]
+        }
+        app.settings.show(page: .integration, rememberFrame: false)
+        try await wait("Settings → Integration opened") {
+            self.app.settings.window?.isVisible == true && self.app.settings.window?.selectedPage == .integration
+        }
+        guard let settingsWindow = app.settings.window else {
+            throw VerifyError("Settings window disappeared")
+        }
+        if options.control == "history_retention_persistence_disabled" {
+            let settingsFile = options.profile.appendingPathComponent("config/settings.json")
+            app.settings.writeRetention = { [weak app] selection in
+                guard let app else { return .failure(SessionClientError(description: "Missing app")) }
+                let result = app.settings.saveRetention(selection)
+                try? FileManager.default.removeItem(at: settingsFile)
+                return result
+            }
+        }
+        guard let index = settingsWindow.shownRetentionOptions.firstIndex(where: { $0.retention == .days30 }) else {
+            throw VerifyError("Settings → Integration is missing the 30 days option")
+        }
+        settingsWindow.retentionPopUp.selectItem(at: index)
+        guard let action = settingsWindow.retentionPopUp.action,
+              NSApp.sendAction(action, to: settingsWindow.retentionPopUp.target, from: settingsWindow.retentionPopUp) else {
+            throw VerifyError("Settings → Integration retention pop-up is not connected")
+        }
+        try await wait("30 days retention pruned Old clip and updated labels") {
+            settingsWindow.shownRetention == .days30
+                && self.app.history.page.retention == .days30
+                && self.historyRows.map(\.title) == ["Recorded clip", "Current clip"]
+                && self.app.history.page.summary.contains("30 days")
+                && self.app.history.page.endCap.contains("30 days")
+        }
+        guard FileManager.default.fileExists(atPath: options.historyFile("Old clip").path) else {
+            throw VerifyError("Retention pruning deleted the media file on disk")
+        }
+    }
+
+    private func runHistoryPrivacyArmRelaunch() async throws {
+        app.history.page.setPrivate(true)
+        try await wait("Private session armed before relaunch") {
+            self.app.history.page.privateSession
+        }
+    }
+
+    private func runHistoryPrivacyRelaunch() async throws {
+        app.window.setContentSize(CGSize(width: 1120, height: 780))
+        app.window.center()
+        try await wait("Welcome shelf ready after relaunch") {
+            self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
+        }
+        try await activateHistory("footer-navigation", shelf: true)
+        try await wait("History ready after relaunch") {
+            self.app.history.showsInlineHistory && !self.historyRows.isEmpty
+        }
+        guard !app.history.page.privateSession, !app.history.welcome.privateSession else {
+            throw VerifyError("Private session persisted across relaunch")
+        }
+        let retentionKept = app.history.page.retention == .days30
+            && app.history.page.summary.contains("30 days")
+            && app.history.page.endCap.contains("30 days")
+            && historyRows.map(\.title) == ["Recorded clip", "Current clip"]
+        if !retentionKept {
+            failures.append("history_privacy_retention:relaunch_retention")
+        }
+        app.settings.show(page: .integration, rememberFrame: false)
+        try await wait("Settings → Integration opened after relaunch") {
+            self.app.settings.window?.isVisible == true && self.app.settings.window?.selectedPage == .integration
+        }
+        guard let settingsWindow = app.settings.window else { throw VerifyError("Settings window disappeared") }
+        guard !settingsWindow.shownPrivateSession else {
+            throw VerifyError("Settings → Integration showed Private session enabled after relaunch")
+        }
+        if settingsWindow.shownRetention != .days30 && !failures.contains("history_privacy_retention:relaunch_retention") {
+            failures.append("history_privacy_retention:relaunch_retention")
+        }
+        settingsWindow.close()
+        app.window.makeKeyAndOrderFront(nil)
+    }
+
+    private func runHistoryRemoveAndTrashSheet() async throws {
+        app.window.setContentSize(CGSize(width: 1120, height: 780))
+        app.window.center()
+        try await wait("Welcome shelf ready for remove/trash/clear scenario") {
+            self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
+        }
+        try await activateHistory("footer-navigation", shelf: true)
+        try await wait("History lists all 5 seeded entries") {
+            self.app.history.showsInlineHistory && self.historyRows.count == 5
+        }
+        guard let streamEntry = historyRows.first(where: { $0.source.kind == .url }),
+              let keepRemoveEntry = historyRows.first(where: { $0.title == "Keep after remove" }),
+              let disposableEntry = historyRows.first(where: { $0.title == "Disposable clip" }) else {
+            throw VerifyError("Seeded remove/trash/clear rows are incomplete: \(historyRows.map(\.title))")
+        }
+        guard !app.history.page.canMoveToTrash(streamEntry), !app.history.page.canReveal(streamEntry) else {
+            throw VerifyError("URL row offered Move to Trash or Reveal in Finder")
+        }
+        app.history.page.remove(keepRemoveEntry)
+        try await wait("Keep after remove vanished from History") {
+            !self.historyRows.contains(where: { $0.id == keepRemoveEntry.id })
+                && self.savedHistory("Keep after remove") == nil
+        }
+        guard FileManager.default.fileExists(atPath: options.historyFile("Keep after remove").path) else {
+            throw VerifyError("Remove from History deleted the file on disk")
+        }
+        app.history.page.requestMoveToTrash(disposableEntry)
+        try await wait("Move to Trash confirmation sheet attached") {
+            self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
+        }
+        guard let alert = app.history.activeAlert,
+              alert.buttons.count == 2,
+              alert.buttons[0].title == "Cancel",
+              alert.buttons[0].keyEquivalent == "\r",
+              alert.buttons[1].title == "Move to Trash",
+              alert.buttons[1].hasDestructiveAction,
+              alert.buttons[1].keyEquivalent.isEmpty else {
+            throw VerifyError("Move to Trash sheet does not default to Cancel with a destructive secondary button")
+        }
+    }
+
+    private func runHistoryTrashCancelConfirmFail() async throws {
+        let disposablePath = options.historyFile("Disposable clip").path
+        guard let cancelAlert = app.history.activeAlert else {
+            throw VerifyError("Move to Trash sheet disappeared before Cancel")
+        }
+        cancelAlert.buttons[0].performClick(nil)
+        try await wait("Move to Trash sheet dismissed by Cancel") {
+            self.app.window.attachedSheet == nil && self.app.history.activeAlert == nil
+        }
+        guard FileManager.default.fileExists(atPath: disposablePath),
+              historyRows.contains(where: { $0.title == "Disposable clip" }) else {
+            throw VerifyError("Cancelling Move to Trash removed the file or history row")
+        }
+        guard let disposableEntry = historyRows.first(where: { $0.title == "Disposable clip" }) else {
+            throw VerifyError("Disposable clip disappeared after Cancel")
+        }
+        app.history.page.requestMoveToTrash(disposableEntry)
+        try await wait("Move to Trash sheet reopened for confirm") {
+            self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
+        }
+        app.history.activeAlert?.buttons[1].performClick(nil)
+        try await wait("Confirmed Move to Trash removed row and moved file") {
+            self.app.window.attachedSheet == nil
+                && !self.historyRows.contains(where: { $0.id == disposableEntry.id })
+                && self.savedHistory("Disposable clip") == nil
+        }
+        guard !FileManager.default.fileExists(atPath: disposablePath),
+              let trashedURL = app.history.page.lastTrashedURL,
+              FileManager.default.fileExists(atPath: trashedURL.path) else {
+            throw VerifyError("Disposable clip was not moved to a recoverable macOS Trash path")
+        }
+        // Clean up the disposable fixture from macOS Trash once verified.
+        try? FileManager.default.removeItem(at: trashedURL)
+
+        guard let missingEntry = historyRows.first(where: { $0.title == "Missing clip" }) else {
+            throw VerifyError("Missing clip row is not present to verify Trash failure")
+        }
+        app.history.page.requestMoveToTrash(missingEntry)
+        try await wait("Move to Trash sheet opened for Missing clip") {
+            self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
+        }
+        app.history.activeAlert?.buttons[1].performClick(nil)
+        try await wait("Failed Move to Trash dismissed sheet and reported error") {
+            self.app.window.attachedSheet == nil && self.app.history.page.notice != nil
+        }
+        let preserved = historyRows.contains(where: { $0.id == missingEntry.id })
+            && savedHistory("Missing clip") != nil
+        if !preserved {
+            failures.append("history_remove_trash_clear:trash_failure_preserves_state")
+        }
+    }
+
+    private func runHistoryClearSheet() async throws {
+        _ = app.commands.run("clear-history")
+        try await wait("Clear History confirmation sheet attached") {
+            self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
+        }
+        guard let alert = app.history.activeAlert,
+              alert.buttons.count == 2,
+              alert.buttons[0].title == "Cancel",
+              alert.buttons[0].keyEquivalent == "\r",
+              alert.buttons[1].title == "Clear History",
+              alert.buttons[1].hasDestructiveAction,
+              alert.buttons[1].keyEquivalent.isEmpty else {
+            throw VerifyError("Clear History sheet does not default to Cancel with a destructive secondary button")
+        }
+    }
+
+    private func runHistoryClearCancelAndConfirm() async throws {
+        guard let cancelAlert = app.history.activeAlert else {
+            throw VerifyError("Clear History sheet disappeared before Cancel")
+        }
+        let countBefore = historyRows.count
+        cancelAlert.buttons[0].performClick(nil)
+        try await wait("Clear History sheet dismissed by Cancel") {
+            self.app.window.attachedSheet == nil && self.app.history.activeAlert == nil
+        }
+        guard historyRows.count == countBefore, !app.history.page.cleared else {
+            throw VerifyError("Cancelling Clear History modified rows or cleared state")
+        }
+        let clearsBefore = app.system.recentDocumentClears
+        _ = app.commands.run("clear-history")
+        try await wait("Clear History sheet reopened for confirm") {
+            self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
+        }
+        app.history.activeAlert?.buttons[1].performClick(nil)
+        try await wait("Confirmed Clear History emptied rows and set cleared state") {
+            self.app.window.attachedSheet == nil
+                && self.app.history.page.cleared
+                && self.app.history.page.content == .empty
+                && self.historyRows.isEmpty
+        }
+        guard app.system.recentDocumentClears > clearsBefore,
+              FileManager.default.fileExists(atPath: options.historyFile("Keep after clear").path),
+              FileManager.default.fileExists(atPath: options.historyFile("Keep after remove").path) else {
+            throw VerifyError("Clear History did not clear recents or deleted media files on disk")
+        }
+    }
+
+    private func capturePrivacyHistory(_ name: String) async throws {
+        if name == "settings-integration" {
+            guard let settingsWindow = app.settings.window, settingsWindow.isVisible else {
+                throw VerifyError("Settings → Integration window is not visible for capture")
+            }
+            settingsWindow.contentView?.layoutSubtreeIfNeeded()
+            settingsWindow.displayIfNeeded()
+            let mode = try await captureSettingsImage(settingsWindow, name: name)
+            observations.append([
+                "name": name, "png": "\(name).png", "capture": mode, "render_scale": 2,
+                "surface": "settings-integration",
+                "retention": settingsWindow.shownRetention.rawValue,
+                "private_session": settingsWindow.shownPrivateSession,
+            ])
+            return
+        }
+        if name == "retention-applied", let settingsWindow = app.settings.window, settingsWindow.isVisible {
+            settingsWindow.close()
+            app.window.makeKeyAndOrderFront(nil)
+        }
+        guard let root = app.window.contentView, let video = app.video else {
+            throw VerifyError("History lost its live window", blocked: true)
+        }
+        root.layoutSubtreeIfNeeded()
+        app.window.displayIfNeeded()
+        let baseImage: CGImage
+        if let composed = windowComposite(root: root, video: video, frame: nil) {
+            baseImage = composed
+        } else {
+            throw VerifyError("Could not capture History checkpoint \(name) at 2×", blocked: true)
+        }
+        let finalImage: CGImage
+        if let sheet = app.window.attachedSheet, let sheetRoot = sheet.contentView {
+            sheetRoot.layoutSubtreeIfNeeded()
+            sheet.displayIfNeeded()
+            finalImage = compositeSheet(sheetRoot, onto: baseImage) ?? baseImage
+        } else {
+            finalImage = baseImage
+        }
+        guard let png = NSBitmapImageRep(cgImage: finalImage).representation(using: .png, properties: [:]) else {
+            throw VerifyError("Could not encode History PNG \(name)", blocked: true)
+        }
+        let file = name + ".png"
+        try png.write(to: options.output.appendingPathComponent(file))
+        let onPage = app.history.showsInlineHistory
+        let entries = onPage ? historyRows : app.history.welcome.entries
+        observations.append([
+            "name": name, "png": file, "capture": "app_composite_2x", "render_scale": 2,
+            "surface": onPage ? "history" : "continue-watching",
+            "private_session": onPage ? app.history.page.privateSession : app.history.welcome.privateSession,
+            "retention": app.history.page.retention.rawValue,
+            "cleared": app.history.page.cleared,
+            "sheet_attached": app.window.attachedSheet != nil,
+            "rows": entries.map(\.title),
+        ])
+    }
+
+    private func compositeSheet(_ sheetRoot: NSView, onto base: CGImage) -> CGImage? {
+        let bounds = sheetRoot.bounds
+        let sheetW = Int((bounds.width * 2).rounded())
+        let sheetH = Int((bounds.height * 2).rounded())
+        guard sheetW > 0, sheetH > 0,
+              let sheetBitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: sheetW, pixelsHigh: sheetH,
+                                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+            return nil
+        }
+        sheetBitmap.size = bounds.size
+        sheetRoot.effectiveAppearance.performAsCurrentDrawingAppearance {
+            sheetRoot.cacheDisplay(in: bounds, to: sheetBitmap)
+        }
+        guard let sheetImage = sheetBitmap.cgImage,
+              let colorSpace = base.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: base.width, height: base.height, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: colorSpace,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+        ctx.draw(base, in: full)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 0.22))
+        ctx.fill(full)
+        let x = (CGFloat(base.width) - CGFloat(sheetW)) / 2
+        let y = CGFloat(base.height) - CGFloat(sheetH) - 64
+        let sheetRect = CGRect(x: x, y: max(24, y), width: CGFloat(sheetW), height: CGFloat(sheetH))
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -8), blur: 24, color: CGColor(gray: 0, alpha: 0.45))
+        ctx.addPath(CGPath(roundedRect: sheetRect, cornerWidth: 20, cornerHeight: 20, transform: nil))
+        ctx.clip()
+        ctx.draw(sheetImage, in: sheetRect)
+        ctx.restoreGState()
+        return ctx.makeImage()
     }
 }

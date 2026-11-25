@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "result": {
+    "history": {
+      "result": {
+        "privacy": {
+          "private_session": true,
+          "retention": "days_30",
+          "retention_options": [
+            {
+              "retention": "forever",
+              "days": 0,
+              "label": "Forever"
+            },
+            {
+              "retention": "days_7",
+              "days": 7,
+              "label": "7 days"
+            },
+            {
+              "retention": "days_30",
+              "days": 30,
+              "label": "30 days"
+            },
+            {
+              "retention": "days_90",
+              "days": 90,
+              "label": "90 days"
+            },
+            {
+              "retention": "days_365",
+              "days": 365,
+              "label": "365 days"
+            }
+          ],
+          "cleared": false,
+          "entry_count": 3
+        }
+      }
+    }
+  }
+}

@@ -6,8 +6,14 @@ final class PlayerSettings {
     private(set) var window: SettingsWindow?
     private weak var client: SessionClient?
     private var theme: AppearanceTheme = .auto
+    private(set) var privateSession = false
+    private(set) var retention: HistoryRetention = .forever
+    private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
+    private(set) var historyEntryCount: UInt64 = 0
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
+    var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
+    var onClearHistory: (() -> Void)?
     let updates = PlayerUpdates()
 
     func connect(_ client: SessionClient) {
@@ -15,6 +21,19 @@ final class PlayerSettings {
         if case .settings(let state)? = client.query(.settings) { theme = state.theme }
         applyAppearance()
         window?.showTheme(theme, problem: nil)
+        refreshPrivacy()
+    }
+
+    func refreshPrivacy(problem: String? = nil) {
+        if case .history(.privacy(let isPrivate, let retention, let options, _, let entryCount))? =
+            client?.query(.history(query: .privacy)) {
+            privateSession = isPrivate
+            self.retention = retention
+            retentionOptions = options.isEmpty ? HistoryRetention.defaultOptions : options
+            historyEntryCount = entryCount
+        }
+        window?.showPrivacy(privateSession: privateSession, retention: retention, options: retentionOptions,
+                            entryCount: historyEntryCount, problem: problem)
     }
 
     func show(page: SettingsPage? = nil, rememberFrame: Bool) {
@@ -28,6 +47,9 @@ final class PlayerSettings {
                 return hits
             }
             made.onSelectTheme = { [weak self] choice in self?.selectTheme(choice) }
+            made.onTogglePrivateSession = { [weak self] enabled in self?.setPrivateSession(enabled) }
+            made.onSelectRetention = { [weak self] choice in self?.selectRetention(choice) }
+            made.onClearHistory = { [weak self] in self?.onClearHistory?() }
             made.aboutDiagnostics = { [weak self] in
                 let runtime: EngineDiagnostics?
                 if case .engineDiagnostics(let diagnostics)? = self?.client?.query(.engineDiagnostics) {
@@ -41,6 +63,7 @@ final class PlayerSettings {
             if rememberFrame { _ = made.setFrameAutosaveName("OKPlayerSettings") }
             window = made
         }
+        refreshPrivacy()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         window?.makeKeyAndOrderFront(nil)
@@ -75,6 +98,42 @@ final class PlayerSettings {
         default: break
         }
         return .failure(SessionClientError(description: "Could not read the app theme."))
+    }
+
+    private func setPrivateSession(_ enabled: Bool) {
+        switch client?.dispatch(.history(action: .setPrivate(enabled: enabled))) {
+        case .history(.done)?, .history(.unchanged)?:
+            refreshPrivacy()
+        case .history(.failed(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
+            refreshPrivacy(problem: message)
+        default:
+            refreshPrivacy(problem: "Could not update private session.")
+        }
+    }
+
+    private func selectRetention(_ selection: HistoryRetention) {
+        let result = writeRetention?(selection) ?? saveRetention(selection)
+        switch result {
+        case .success(let confirmed):
+            retention = confirmed
+            refreshPrivacy()
+        case .failure(let error):
+            refreshPrivacy(problem: error.description)
+        }
+    }
+
+    func saveRetention(_ selection: HistoryRetention) -> Result<HistoryRetention, SessionClientError> {
+        switch client?.dispatch(.history(action: .setRetention(retention: selection))) {
+        case .history(.done)?, .history(.unchanged)?:
+            if case .history(.privacy(_, let confirmed, _, _, _))? = client?.query(.history(query: .privacy)) {
+                return .success(confirmed)
+            }
+            return .success(selection)
+        case .history(.failed(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
+            return .failure(SessionClientError(description: message))
+        default:
+            return .failure(SessionClientError(description: "Could not update history retention."))
+        }
     }
 }
 

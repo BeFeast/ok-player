@@ -604,10 +604,10 @@ What the session does on its own:
 
 | Document | Shape |
 |---|---|
-| Command | `{"command":{"history":{"action":{...}}}}`: `set_private {enabled}`, `remove {source}` (the media is untouched; removing the media that plays stops recording it until it is opened again) |
-| Reply | `{"result":{"history":{"result":{...}}}}`: `done {}`, `unchanged {}` or `failed {message}` (the file could not be written; nothing changed) |
-| Query | `{"query":{"history":{"query":{...}}}}`: `welcome_shelf {limit, utc_offset_seconds}`, `page {search, utc_offset_seconds}` or `page_window {search, utc_offset_seconds, limit}` (`search` may be left out) |
-| Query reply | `{"result":{"history":{"result":{...}}}}`: `welcome_shelf {private_session, entries}` or `page {private_session, read_failed, unreadable_copy, summary, end_cap, sections}`; a section is `{bucket, header, entries}`, newest first |
+| Command | `{"command":{"history":{"action":{...}}}}`: `set_private {enabled}`, `remove {source}` (the media is untouched; removing the media that plays stops recording it until it is opened again), `clear {}` (removes all persisted rows without touching media files and suppresses incidental saves for currently playing media until explicitly reopened), `set_retention {retention}` (`forever`, `days_7`, `days_30`, `days_90`, `days_365`; persists to `settings.json` and prunes older entries immediately and on launch), `commit_trashed {source}` (commits a confirmed native Trash of a local file: removes the persisted row, prunes the playlist, unloads matching active playback and rejects URLs) |
+| Reply | `{"result":{"history":{"result":{...}}}}`: `done {}`, `unchanged {}` or `failed {message}` (the file could not be written; nothing changed, except `commit_trashed` still unloads/suppresses an already-trashed active source) |
+| Query | `{"query":{"history":{"query":{...}}}}`: `welcome_shelf {limit, utc_offset_seconds}`, `page {search, utc_offset_seconds}`, `page_window {search, utc_offset_seconds, limit}` (`search` may be left out) or `privacy {}` |
+| Query reply | `{"result":{"history":{"result":{...}}}}`: `welcome_shelf {private_session, entries}`, `page {private_session, read_failed, unreadable_copy, summary, end_cap, sections}` (a section is `{bucket, header, entries}`, newest first), or `privacy {private_session, retention, retention_options, cleared, entry_count}` |
 | Event | `{"history":{"event":{...}}}`: `resumed {position}`, `changed {}` (query again), `private_session {enabled}`, `save_failed {message}` (once until a save succeeds) |
 
 An entry carries `source`, `title`, `location` (the folder breadcrumb),

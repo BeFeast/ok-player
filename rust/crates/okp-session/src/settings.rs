@@ -1,4 +1,4 @@
-use okp_core::settings::AppearanceTheme;
+use okp_core::settings::{AppearanceTheme, HistoryRetention};
 use okp_core::settings_navigation::{
     SETTINGS_RAIL_ORDER, SettingsPage, SettingsSearchResult, search_settings_with,
 };
@@ -49,7 +49,10 @@ impl From<SettingsPage> for SettingsDestination {
             title: page.title().to_owned(),
             available: matches!(
                 page,
-                SettingsPage::Appearance | SettingsPage::Updates | SettingsPage::About
+                SettingsPage::Appearance
+                    | SettingsPage::Integration
+                    | SettingsPage::Updates
+                    | SettingsPage::About
             ),
         }
     }
@@ -110,6 +113,22 @@ pub(crate) fn save_theme(
             reason: RejectReason::Unavailable,
             message: format!("Could not save the app theme: {error}"),
         },
+    }
+}
+
+pub(crate) fn save_history_retention(
+    store: Option<&mut SettingsStore>,
+    retention: HistoryRetention,
+) -> Result<bool, String> {
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match SettingsStore::edit_history_retention_at(store.path().to_owned(), retention) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(format!("Could not save history retention: {error}")),
     }
 }
 

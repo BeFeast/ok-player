@@ -23,7 +23,7 @@ pub use crate::commands::{
 };
 pub use crate::history::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
-    HistoryQueryResult, HistorySection, HistoryState,
+    HistoryQueryResult, HistoryRetention, HistoryRetentionOption, HistorySection, HistoryState,
 };
 pub use crate::lyrics::{
     LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,

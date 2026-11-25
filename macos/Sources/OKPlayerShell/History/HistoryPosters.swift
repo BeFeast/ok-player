@@ -31,6 +31,38 @@ final class HistoryPosters: @unchecked Sendable {
         }
     }
 
+    func evict(path: String) {
+        guard let key = fingerprint(path) else { return }
+        let identity = key as NSString
+        lock.withLock {
+            generation &+= 1
+            images.removeObject(forKey: identity)
+            retryAfter.removeObject(forKey: identity)
+        }
+        queue.async { [directory] in
+            guard let url = directory?.appendingPathComponent(key).appendingPathExtension("png") else { return }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            generation &+= 1
+            images.removeAllObjects()
+            retryAfter.removeAllObjects()
+        }
+        queue.async { [directory] in
+            guard let directory,
+                  let items = try? FileManager.default.contentsOfDirectory(at: directory,
+                                                                           includingPropertiesForKeys: nil) else {
+                return
+            }
+            for item in items where item.pathExtension == "png" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
     private func fingerprint(_ path: String) -> String? {
         var key = [CChar](repeating: 0, count: 17)
         let length = UInt(key.count)

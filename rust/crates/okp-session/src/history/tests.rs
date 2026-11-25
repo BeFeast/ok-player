@@ -715,7 +715,14 @@ fn a_preference_change_while_paused_is_saved_after_the_interval() {
             panic!("{command:?} goes to the player")
         };
         let _ = machine.dispatch(&core, |_, _| Ok(()));
-        history.dispatched(&command, true, machine.machine(), &engine, &mut queue);
+        history.dispatched(
+            &command,
+            true,
+            okp_core::history::HistoryOpenIntent::Explicit,
+            machine.machine(),
+            &engine,
+            &mut queue,
+        );
         if matches!(command, Command::Open { .. }) {
             machine.apply_event(PlayerEvent::Loaded {
                 duration: Some(600.0),
@@ -811,7 +818,14 @@ fn progress_is_saved_every_ten_seconds_while_playing() {
         panic!("an open goes to the player")
     };
     let _ = machine.dispatch(&core, |_, _| Ok(()));
-    history.dispatched(&command, true, machine.machine(), &engine, &mut queue);
+    history.dispatched(
+        &command,
+        true,
+        okp_core::history::HistoryOpenIntent::Explicit,
+        machine.machine(),
+        &engine,
+        &mut queue,
+    );
     machine.apply_event(PlayerEvent::Loaded {
         duration: Some(600.0),
     });
@@ -1416,4 +1430,452 @@ fn local_time_follows_the_offset_across_days_and_years() {
         local_datetime(951_782_400, 0),
         LocalDateTime::new(2000, 2, 29, 0, 0)
     );
+}
+
+#[test]
+fn retention_persists_prunes_older_entries_updates_labels_and_applies_on_startup() {
+    let root = unique_temp_dir("okp-session-history-retention");
+    let data = root.path().join("data");
+    let config = root.path().join("config");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let recent = root.path().join("recent.mkv");
+    let aged = root.path().join("aged.mkv");
+    let ancient = root.path().join("ancient.mkv");
+    for path in [&recent, &aged, &ancient] {
+        fs::write(path, b"media").unwrap();
+    }
+    let mut history = History::default();
+    for (path, age_days) in [(&recent, 2_i64), (&aged, 45_i64), (&ancient, 120_i64)] {
+        history.files.insert(
+            path.to_str().unwrap().to_owned(),
+            FileEntry {
+                position: 40.0,
+                duration: 200.0,
+                updated_at_unix: fixed_now() - age_days * 86_400,
+                ..FileEntry::default()
+            },
+        );
+    }
+    fs::write(history_path(&data), serde_json::to_vec(&history).unwrap()).unwrap();
+
+    let settings_path = config.join("settings.json");
+    let settings = okp_core::settings_store::SettingsStore::open_at(settings_path.clone());
+    let script = Arc::new(Script::default());
+    let store = HistoryStore::open_path_with_clock(history_path(&data), fixed_now);
+    let session = Session::start(
+        Box::new(ScriptedEngine(Arc::clone(&script))),
+        SessionHistory::with_store_and_retention(store, settings.history_retention()),
+        Some(settings),
+    );
+
+    // Initially Forever: all three remain and labels reflect Forever.
+    match session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Privacy {},
+    }) {
+        crate::protocol::QueryResult::History {
+            result:
+                HistoryQueryResult::Privacy {
+                    private_session,
+                    retention,
+                    retention_options,
+                    cleared,
+                    entry_count,
+                },
+        } => {
+            assert!(!private_session);
+            assert_eq!(retention, HistoryRetention::Forever);
+            assert_eq!(retention_options.len(), HistoryRetention::ALL.len());
+            assert!(!cleared);
+            assert_eq!(entry_count, 3);
+        }
+        other => panic!("unexpected privacy reply: {other:?}"),
+    }
+
+    // Set retention to 90 days: prunes `ancient` (120d) and persists to settings.json.
+    assert_eq!(
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetRetention {
+                retention: HistoryRetention::Days90,
+            },
+        }),
+        DispatchResult::History {
+            result: HistoryActionResult::Done {},
+        }
+    );
+    assert_eq!(
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetRetention {
+                retention: HistoryRetention::Days90,
+            },
+        }),
+        DispatchResult::History {
+            result: HistoryActionResult::Unchanged {},
+        }
+    );
+    let reloaded_settings = okp_core::settings_store::SettingsStore::open_at(settings_path.clone());
+    assert_eq!(
+        reloaded_settings.history_retention(),
+        HistoryRetention::Days90
+    );
+    assert!(saved(&data, recent.to_str().unwrap()).is_some());
+    assert!(saved(&data, aged.to_str().unwrap()).is_some());
+    assert!(saved(&data, ancient.to_str().unwrap()).is_none());
+
+    match session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Page {
+            search: String::new(),
+            utc_offset_seconds: 0,
+        },
+    }) {
+        crate::protocol::QueryResult::History {
+            result: HistoryQueryResult::Page {
+                summary, end_cap, ..
+            },
+        } => {
+            assert_eq!(summary, "Everything you’ve opened · keeping last 90 days");
+            assert_eq!(end_cap, "End of history · keeping last 90 days");
+        }
+        other => panic!("unexpected page reply: {other:?}"),
+    }
+    drop(session);
+
+    // On a fresh launch with 30-day retention persisted in settings.json, startup pruning
+    // drops `aged` (45d) automatically and leaves `recent` (2d) intact.
+    let _ = okp_core::settings_store::SettingsStore::edit_history_retention_at(
+        settings_path.clone(),
+        HistoryRetention::Days30,
+    )
+    .unwrap();
+    let relaunched_settings = okp_core::settings_store::SettingsStore::open_at(settings_path);
+    let relaunched_store = HistoryStore::open_path_with_clock(history_path(&data), fixed_now);
+    let relaunched = Session::start(
+        Box::new(ScriptedEngine(Arc::new(Script::default()))),
+        SessionHistory::with_store_and_retention(
+            relaunched_store,
+            relaunched_settings.history_retention(),
+        ),
+        Some(relaunched_settings),
+    );
+    assert!(saved(&data, recent.to_str().unwrap()).is_some());
+    assert!(saved(&data, aged.to_str().unwrap()).is_none());
+    match relaunched.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Page {
+            search: String::new(),
+            utc_offset_seconds: 0,
+        },
+    }) {
+        crate::protocol::QueryResult::History {
+            result:
+                HistoryQueryResult::Page {
+                    summary,
+                    end_cap,
+                    sections,
+                    ..
+                },
+        } => {
+            assert_eq!(summary, "Everything you’ve opened · keeping last 30 days");
+            assert_eq!(end_cap, "End of history · keeping last 30 days");
+            let entries: Vec<_> = sections
+                .into_iter()
+                .flat_map(|section| section.entries)
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].source.location, recent.to_str().unwrap());
+        }
+        other => panic!("unexpected page reply after relaunch: {other:?}"),
+    }
+}
+
+#[test]
+fn clear_removes_persisted_rows_suppresses_active_playback_and_rolls_back_on_error() {
+    let root = unique_temp_dir("okp-session-history-clear");
+    let media = root.path().join("keep.mkv");
+    fs::write(&media, b"user media").unwrap();
+    let media_key = media.to_string_lossy().into_owned();
+    let data = root.path().join("data");
+    let harness = playing(&data, &media_key);
+    let _ = harness.dispatch(Command::SetPaused { paused: true });
+    assert!(harness.saved(&media_key).is_some());
+    let _ = harness.history_events();
+
+    assert_eq!(
+        harness.act(HistoryAction::Clear {}),
+        HistoryActionResult::Done {}
+    );
+    assert_eq!(harness.history_events(), vec![HistoryEvent::Changed {}]);
+    assert!(harness.saved(&media_key).is_none());
+    assert!(media.is_file(), "clearing history must never delete media");
+    assert_eq!(
+        harness.act(HistoryAction::Clear {}),
+        HistoryActionResult::Unchanged {}
+    );
+
+    match harness.session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Privacy {},
+    }) {
+        crate::protocol::QueryResult::History {
+            result:
+                HistoryQueryResult::Privacy {
+                    cleared,
+                    entry_count,
+                    ..
+                },
+        } => {
+            assert!(cleared);
+            assert_eq!(entry_count, 0);
+        }
+        other => panic!("unexpected privacy reply: {other:?}"),
+    }
+
+    // Continuing playback of the active media does not resurrect it until explicit reopen.
+    let _ = harness.dispatch(Command::SetPaused { paused: false });
+    harness.play_to(240.0);
+    let _ = harness.dispatch(Command::SetPaused { paused: true });
+    assert!(harness.saved(&media_key).is_none());
+
+    // Explicit reopen starts a fresh history and clears the `cleared` flag.
+    harness.open(&media_key);
+    harness.load(600.0, vec![]);
+    harness.play_to(90.0);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(
+        harness.saved(&media_key).map(|entry| entry.position),
+        Some(90.0)
+    );
+
+    // A write failure during Clear restores the prior in-memory entries.
+    fs::remove_dir_all(&data).unwrap();
+    fs::write(&data, b"blocking file").unwrap();
+    assert!(matches!(
+        harness.act(HistoryAction::Clear {}),
+        HistoryActionResult::Failed { .. }
+    ));
+    match harness.session.query(&crate::protocol::Query::History {
+        query: HistoryQuery::Privacy {},
+    }) {
+        crate::protocol::QueryResult::History {
+            result:
+                HistoryQueryResult::Privacy {
+                    cleared,
+                    entry_count,
+                    ..
+                },
+        } => {
+            assert!(!cleared);
+            assert_eq!(entry_count, 1);
+        }
+        other => panic!("unexpected privacy reply after failed clear: {other:?}"),
+    }
+}
+
+#[test]
+fn commit_trashed_rejects_url_prunes_queue_unloads_only_matching_playback_and_suppresses_on_save_error()
+ {
+    let root = unique_temp_dir("okp-session-history-trash");
+    let data = root.path().join("data");
+    let current = root.path().join("current.mkv");
+    let queued = root.path().join("queued.mkv");
+    let retained = root.path().join("retained.mkv");
+    for path in [&current, &queued, &retained] {
+        fs::write(path, b"media").unwrap();
+    }
+    let current_key = current.to_string_lossy().into_owned();
+    let queued_key = queued.to_string_lossy().into_owned();
+    let retained_key = retained.to_string_lossy().into_owned();
+    let url = "https://example.invalid/stream.mp4".to_owned();
+    seed(
+        &data,
+        &[
+            (&current_key, 60.0, 300.0),
+            (&queued_key, 45.0, 300.0),
+            (&url, 30.0, 300.0),
+        ],
+    );
+    let harness = Harness::new(&data);
+
+    // URL sources are always rejected.
+    assert!(matches!(
+        harness.act(HistoryAction::CommitTrashed {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: url.clone(),
+            },
+        }),
+        HistoryActionResult::Failed { .. }
+    ));
+    assert!(harness.saved(&url).is_some());
+
+    // Open a 3-item playlist starting at `current`.
+    let _ = harness.dispatch(Command::Playlist {
+        action: crate::protocol::PlaylistAction::Open {
+            sources: vec![
+                MediaSource {
+                    kind: SourceKind::Local,
+                    location: current_key.clone(),
+                },
+                MediaSource {
+                    kind: SourceKind::Local,
+                    location: queued_key.clone(),
+                },
+                MediaSource {
+                    kind: SourceKind::Local,
+                    location: retained_key.clone(),
+                },
+            ],
+            subtitles: vec![],
+        },
+    });
+    harness.load(300.0, vec![]);
+
+    // Trashing an inactive queued item removes it from history and playlist without unloading current playback.
+    assert_eq!(
+        harness.act(HistoryAction::CommitTrashed {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: queued_key.clone(),
+            },
+        }),
+        HistoryActionResult::Done {}
+    );
+    assert!(harness.saved(&queued_key).is_none());
+    assert_eq!(
+        harness
+            .session
+            .snapshot()
+            .source
+            .as_ref()
+            .map(|source| source.location.as_str()),
+        Some(current_key.as_str())
+    );
+    match harness.session.query(&crate::protocol::Query::Playlist {}) {
+        crate::protocol::QueryResult::Playlist { playlist } => {
+            assert_eq!(
+                playlist
+                    .items
+                    .iter()
+                    .map(|item| item.source.location.as_str())
+                    .collect::<Vec<_>>(),
+                vec![current_key.as_str(), retained_key.as_str()]
+            );
+        }
+        other => panic!("unexpected playlist reply: {other:?}"),
+    }
+
+    // Even if writing history.json fails after native Trash, matching active playback is unloaded,
+    // pruned from the playlist, and suppressed so closing cannot resurrect the trashed row.
+    fs::remove_dir_all(&data).unwrap();
+    fs::write(&data, b"blocking file").unwrap();
+    assert!(matches!(
+        harness.act(HistoryAction::CommitTrashed {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: current_key.clone(),
+            },
+        }),
+        HistoryActionResult::Failed { message } if message.contains("Moved to Trash")
+    ));
+    assert_eq!(harness.session.snapshot().source, None);
+    match harness.session.query(&crate::protocol::Query::Playlist {}) {
+        crate::protocol::QueryResult::Playlist { playlist } => {
+            assert_eq!(
+                playlist
+                    .items
+                    .iter()
+                    .map(|item| item.source.location.as_str())
+                    .collect::<Vec<_>>(),
+                vec![retained_key.as_str()]
+            );
+            assert_eq!(playlist.current_index, None);
+        }
+        other => panic!("unexpected playlist reply: {other:?}"),
+    }
+}
+
+#[test]
+fn automatic_repeat_preserves_removal_guard_until_explicit_reopen() {
+    let root = unique_temp_dir("okp-session-history-auto-guard");
+    let media = root.path().join("loop.mkv");
+    fs::write(&media, b"media").unwrap();
+    let media_key = media.to_string_lossy().into_owned();
+    let data = root.path().join("data");
+    let harness = playing(&data, &media_key);
+    let _ = harness.dispatch(Command::SetPaused { paused: true });
+    assert!(harness.saved(&media_key).is_some());
+
+    // Turn repeat-one on, then remove the active item from history.
+    let _ = harness.dispatch(Command::Playlist {
+        action: crate::protocol::PlaylistAction::SetRepeat {
+            mode: crate::protocol::RepeatMode::One,
+        },
+    });
+    assert_eq!(
+        harness.act(HistoryAction::Remove {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: media_key.clone(),
+            },
+        }),
+        HistoryActionResult::Done {}
+    );
+    assert!(harness.saved(&media_key).is_none());
+
+    // Reaching EOF automatically restarts the same item: removal suppression must survive.
+    harness.publish(
+        |_| {},
+        vec![MpvEvent::EndFile {
+            reason: EndFileReason::Eof,
+            path: None,
+            diagnostic_messages: vec![],
+            last_duration: None,
+        }],
+    );
+    harness.load(600.0, vec![]);
+    harness.play_to(180.0);
+    let _ = harness.dispatch(Command::SetPaused { paused: true });
+    assert!(
+        harness.saved(&media_key).is_none(),
+        "automatic repeat must not resurrect a removed item"
+    );
+
+    // An explicit user open lifts the suppression guard.
+    harness.open(&media_key);
+    harness.load(600.0, vec![]);
+    harness.play_to(110.0);
+    let _ = harness.dispatch(Command::SetPaused { paused: true });
+    assert_eq!(
+        harness.saved(&media_key).map(|entry| entry.position),
+        Some(110.0)
+    );
+}
+
+#[test]
+fn command_registry_tracks_private_session_state() {
+    let root = unique_temp_dir("okp-session-history-cmd-private");
+    let harness = Harness::new(&root.path().join("data"));
+    let query_private_row =
+        || match harness
+            .session
+            .query(&crate::protocol::Query::CommandRegistry {
+                fullscreen: false,
+                mini_player: false,
+            }) {
+            crate::protocol::QueryResult::CommandRegistry { commands } => commands
+                .into_iter()
+                .find(|row| row.id == "private-session")
+                .expect("private-session command exists"),
+            other => panic!("unexpected command registry reply: {other:?}"),
+        };
+
+    let off = query_private_row();
+    assert!(!off.checked);
+    assert_eq!(off.label, "Private session: Off");
+
+    assert_eq!(
+        harness.act(HistoryAction::SetPrivate { enabled: true }),
+        HistoryActionResult::Done {}
+    );
+    let on = query_private_row();
+    assert!(on.checked);
+    assert_eq!(on.label, "Private session: On");
 }

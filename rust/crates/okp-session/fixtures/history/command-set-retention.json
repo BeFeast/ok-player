@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "history": {
+      "action": {
+        "set_retention": {
+          "retention": "days_30"
+        }
+      }
+    }
+  }
+}

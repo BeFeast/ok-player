@@ -21,6 +21,9 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     private(set) var shelfBounds: [String: HistoryControl] = [:]
     private(set) var pageBounds: [String: HistoryControl] = [:]
     var onInlineHistoryChanged: (Bool) -> Void = { _ in }
+    var onHistoryCleared: () -> Void = {}
+    var onToast: (String) -> Void = { _ in }
+    private(set) var activeAlert: NSAlert?
     private var historyWindow: NSWindow?
 
     /// `open` opens a source with that `resume_from`, `openFile` runs the Open panel,
@@ -68,6 +71,18 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         welcome.onShowSettings = openSettings
         welcome.onPrivacyChanged = posters.setPrivate
         page.onPrivacyChanged = posters.setPrivate
+        page.onPosterEvict = { [weak posters] path in posters?.evict(path: path) }
+        page.onHistoryCleared = { [weak self] in
+            self?.posters.clear()
+            self?.onHistoryCleared()
+        }
+        page.onToast = { [weak self] text in self?.onToast(text) }
+        page.confirmTrash = { [weak self] entry, confirm in
+            self?.confirmMoveToTrash(entry: entry, confirmed: confirm)
+        }
+        page.confirmClear = { [weak self] confirm in
+            self?.confirmClearHistory(from: nil, confirmed: confirm)
+        }
         page.onBack = { [weak self] in self?.hideHistory() }
         page.onShowSettings = openSettings
     }
@@ -137,7 +152,67 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
             posters.setPrivate(enabled)
         }
         if showsWelcome { refreshWelcome() }
-        if showsHistory { page.refresh() }
+        if showsHistory {
+            page.refresh()
+            page.refreshPrivacy()
+        }
+    }
+
+    /// Ask for native confirmation before clearing watch history, optionally
+    /// attached to a specific window (such as Settings).
+    func requestClearHistory(from window: NSWindow? = nil) {
+        confirmClearHistory(from: window) { [weak self] in
+            self?.page.clearHistory()
+        }
+    }
+
+    private func confirmationWindow(preferred: NSWindow?) -> NSWindow? {
+        if let preferred, preferred.isVisible { return preferred }
+        if let historyWindow, historyWindow.isVisible { return historyWindow }
+        return welcomeView.window
+    }
+
+    private func confirmMoveToTrash(entry: HistoryEntry, confirmed: @escaping () -> Void) {
+        let filename = URL(fileURLWithPath: entry.source.location).lastPathComponent
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move “\(filename)” to Trash?"
+        alert.informativeText = "The file can be recovered from your Trash. Sidecars and other media stay in place."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let trash = alert.addButton(withTitle: "Move to Trash")
+        trash.keyEquivalent = ""
+        trash.hasDestructiveAction = true
+        presentConfirmation(alert, preferredWindow: nil, confirmed: confirmed)
+    }
+
+    private func confirmClearHistory(from window: NSWindow?, confirmed: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clear watch history?"
+        alert.informativeText = "This removes all resume positions, Continue Watching entries, bookmarks and your added chapters. This can’t be undone."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let clear = alert.addButton(withTitle: "Clear History")
+        clear.keyEquivalent = ""
+        clear.hasDestructiveAction = true
+        presentConfirmation(alert, preferredWindow: window, confirmed: confirmed)
+    }
+
+    private func presentConfirmation(_ alert: NSAlert, preferredWindow: NSWindow?, confirmed: @escaping () -> Void) {
+        guard let host = confirmationWindow(preferred: preferredWindow) else {
+            activeAlert = alert
+            let response = alert.runModal()
+            activeAlert = nil
+            if response == .alertSecondButtonReturn { confirmed() }
+            return
+        }
+        guard host.attachedSheet == nil else { return }
+        activeAlert = alert
+        alert.beginSheetModal(for: host) { [weak self] response in
+            self?.activeAlert = nil
+            if response == .alertSecondButtonReturn { confirmed() }
+        }
     }
 
     // MARK: History window
@@ -187,6 +262,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     func historyShown() {
         showsHistory = true
         page.refresh()
+        page.refreshPrivacy()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -278,6 +354,9 @@ extension HistoryIntegration {
                                           canDecode: app.verification?.control != "history_poster_disabled"),
                   pageSize: app.verification?.scenarioID == "history-page" ? VerificationOptions.historyPageSize : 24)
         page.allowsPagination = app.verification?.control != "history_pagination_disabled"
+        page.trashFailureRemovesRowForVerification = app.verification?.control == "history_trash_failure_removes_row"
+        onHistoryCleared = { [weak app] in app?.system.clearRecentDocuments() }
+        onToast = { [weak app] text in app?.statusLayer.show(toast: text) }
         onInlineHistoryChanged = { [weak app] history in
             app?.dropTarget?.usesInlineHighlight = !history && app?.history.showsWelcome == true
         }

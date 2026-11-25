@@ -264,7 +264,7 @@ extension VerifyRun {
 /// The hosted run supplies the pasteboard and destination location. AppKit's
 /// WindowServer pointer and cross-application drag remain an operator check.
 @MainActor
-private final class VerificationDrag: NSObject, NSDraggingInfo {
+final class VerificationDrag: NSObject, NSDraggingInfo {
     weak var draggingDestinationWindow: NSWindow?
     let draggingLocation: NSPoint
     let draggingPasteboard: NSPasteboard

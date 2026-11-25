@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "welcome-private-and-drop",
+  "fixture": "history-preview.mkv",
+  "appearances": [
+    "light",
+    "dark"
+  ],
+  "steps": [
+    {
+      "action": "welcome_private_prepare"
+    },
+    {
+      "action": "welcome_private_drag_enter"
+    },
+    {
+      "action": "capture",
+      "name": "private-drag-over",
+      "expect": "history_evidence"
+    },
+    {
+      "action": "welcome_private_drop_play"
+    },
+    {
+      "action": "capture",
+      "name": "private-after-drop",
+      "expect": "history_evidence"
+    }
+  ]
+}

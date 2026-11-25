@@ -166,6 +166,7 @@ impl From<RepeatMode> for CoreRepeatMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedOpen {
     pub(crate) subtitles: Vec<String>,
+    pub(crate) automatic: bool,
     item: PlaylistItem,
     effect: Effect,
 }
@@ -298,6 +299,16 @@ impl SessionPlaylist {
         self.list.items().len()
     }
 
+    /// Remove a source that became unavailable (such as a file moved to Trash).
+    /// Returns whether the playlist changed.
+    pub(crate) fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
+        let removed = self.list.remove_unavailable_source(source) > 0;
+        if removed {
+            self.touch();
+        }
+        removed
+    }
+
     /// The state, if it changed since the last call.
     pub(crate) fn take_changed(&mut self) -> Option<PlaylistState> {
         (self.revision != self.published).then(|| {
@@ -319,6 +330,7 @@ impl SessionPlaylist {
             PlaylistAction::Jump { index } => match self.list.get(*index) {
                 Some(item) => Step::Open(PlannedOpen {
                     subtitles: Vec::new(),
+                    automatic: false,
                     item: item.clone(),
                     effect: Effect::Cursor(*index),
                 }),
@@ -384,6 +396,7 @@ impl SessionPlaylist {
                         item,
                         effect,
                         subtitles: Vec::new(),
+                        automatic: false,
                     },
                     result,
                 );
@@ -494,6 +507,7 @@ impl SessionPlaylist {
         {
             steps.push(Background::Open(PlannedOpen {
                 subtitles: Vec::new(),
+                automatic: true,
                 item: item.clone(),
                 effect: Effect::Cursor(index),
             }));
@@ -518,6 +532,7 @@ impl SessionPlaylist {
         match resolution {
             scan::Resolution::Folder(path) => Background::Open(PlannedOpen {
                 subtitles: subtitles.to_vec(),
+                automatic: false,
                 item: PlaylistItem::Local(path),
                 effect: Effect::Folder {
                     queued: queued.collect(),
@@ -531,6 +546,7 @@ impl SessionPlaylist {
                 }
                 Background::Open(PlannedOpen {
                     subtitles: subtitles.to_vec(),
+                    automatic: false,
                     item: items[0].clone(),
                     effect: Effect::List(items),
                 })
@@ -545,11 +561,13 @@ impl SessionPlaylist {
             Classified::Resolved(scan::Resolution::Nothing) => Step::Reply(DispatchResult::NoOp {}),
             Classified::Resolved(scan::Resolution::Folder(path)) => Step::Open(PlannedOpen {
                 subtitles: subtitles.to_vec(),
+                automatic: false,
                 item: PlaylistItem::Local(path),
                 effect: Effect::Folder { queued: Vec::new() },
             }),
             Classified::Resolved(scan::Resolution::List(items)) => Step::Open(PlannedOpen {
                 subtitles: subtitles.to_vec(),
+                automatic: false,
                 item: items[0].clone(),
                 effect: Effect::List(items),
             }),
@@ -575,6 +593,7 @@ impl SessionPlaylist {
         {
             Some((index, item)) => Step::Open(PlannedOpen {
                 subtitles: Vec::new(),
+                automatic: false,
                 item,
                 effect: Effect::Cursor(index),
             }),

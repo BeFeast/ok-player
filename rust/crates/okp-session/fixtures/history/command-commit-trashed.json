@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "command": {
+    "history": {
+      "action": {
+        "commit_trashed": {
+          "source": {
+            "kind": "local",
+            "location": "/Users/example/Movies/film.mkv"
+          }
+        }
+      }
+    }
+  }
+}

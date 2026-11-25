@@ -101,4 +101,69 @@ final class HistorySessionTests: XCTestCase {
         shelf.refresh()
         XCTAssertEqual(shelf.entries.last?.resumeFrom, 1325.5)
     }
+
+    func testRetentionPrunesPersistsAndClearKeepsMediaFiles() throws {
+        // Seed an old entry (45 days ago) alongside the recent fixture.
+        let now = Int64(Date().timeIntervalSince1970)
+        let oldMedia = root.appendingPathComponent("old.mp4")
+        XCTAssertTrue(FileManager.default.createFile(atPath: oldMedia.path, contents: Data()))
+        let document: [String: Any] = [
+            "version": 2,
+            "files": [
+                fixture!: ["position": 10.0, "duration": 60.0, "finished": false, "updated_at_unix": now - 60],
+                oldMedia.path: ["position": 20.0, "duration": 60.0, "finished": false, "updated_at_unix": now - 45 * 86_400],
+            ],
+        ]
+        let bytes = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
+        try bytes.write(to: data.appendingPathComponent("history.json"), options: .atomic)
+
+        client.close()
+        client = try SessionClient(config: SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: data.path,
+            configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path,
+            hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")]))
+
+        let page = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        page.refresh()
+        page.refreshPrivacy()
+        XCTAssertEqual(page.retention, .forever)
+        XCTAssertEqual(page.entryCount, 2)
+
+        page.setRetention(.days30)
+        XCTAssertNil(page.notice)
+        XCTAssertEqual(page.retention, .days30)
+        XCTAssertEqual(page.entryCount, 1)
+        XCTAssertTrue(page.summary.contains("30 days"), page.summary)
+        XCTAssertTrue(page.endCap.contains("30 days"), page.endCap)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldMedia.path), "pruning never deletes user media")
+
+        // Relaunching a fresh session preserves 30-day retention and starts with private session off.
+        page.setPrivate(true)
+        XCTAssertTrue(page.privateSession)
+        client.close()
+        client = try SessionClient(config: SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: data.path,
+            configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path,
+            hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")]))
+        let relaunched = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        relaunched.refresh()
+        relaunched.refreshPrivacy()
+        XCTAssertFalse(relaunched.privateSession)
+        XCTAssertEqual(relaunched.retention, .days30)
+        XCTAssertEqual(relaunched.entryCount, 1)
+
+        // Clear removes all rows and marks cleared, leaving media files intact.
+        relaunched.clearHistory()
+        XCTAssertNil(relaunched.notice)
+        XCTAssertTrue(relaunched.cleared)
+        XCTAssertEqual(relaunched.content, .empty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture), "clearing history must never delete media")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldMedia.path))
+    }
 }

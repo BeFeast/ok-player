@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::osc_overflow;
 use okp_core::player::{
     ChapterInfo, CommandOutcome, CommandReply, CommandResult, EndReason as CoreEndReason,
@@ -158,9 +159,10 @@ impl Session {
         let commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
         let engine = MpvEngine::new(config)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
+        let retention = settings.history_retention();
         let mut session = Self::start_with_cache(
             Box::new(engine),
-            SessionHistory::open(&config.data_dir),
+            SessionHistory::open_with_retention(&config.data_dir, retention),
             Some(settings),
             Some(config.cache_dir.clone()),
         );
@@ -279,12 +281,40 @@ impl Session {
         if let Command::SetAppearanceTheme { theme } = command {
             return settings::save_theme(lock(&self.settings).as_mut(), *theme);
         }
+        if let Command::History {
+            action: HistoryAction::SetRetention { retention },
+        } = command
+        {
+            let setting_changed =
+                match settings::save_history_retention(lock(&self.settings).as_mut(), *retention) {
+                    Ok(changed) => changed,
+                    Err(message) => {
+                        return DispatchResult::History {
+                            result: HistoryActionResult::Failed { message },
+                        };
+                    }
+                };
+            let result = {
+                let mut guard = lock(&self.shared.state);
+                let state = &mut *guard;
+                state
+                    .history
+                    .apply_retention(*retention, setting_changed, &mut state.queue)
+            };
+            self.shared.signal.notify();
+            return DispatchResult::History { result };
+        }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
             Route::Playlist(action) => state.dispatch_playlist(engine, action),
             Route::History(action) => {
-                let result = state.history_action(action);
+                let result = match action {
+                    HistoryAction::CommitTrashed { source } => {
+                        state.commit_trashed_history(engine, source)
+                    }
+                    _ => state.history_action(action),
+                };
                 let private = state.history.is_private();
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
@@ -444,13 +474,14 @@ impl Session {
                 fullscreen,
                 mini_player,
             } => self.with_refreshed_state(|state, snapshot| QueryResult::CommandRegistry {
-                commands: self.commands.resolve(
+                commands: self.commands.resolve_with_privacy(
                     snapshot,
                     WindowState {
                         fullscreen: *fullscreen,
                         mini_player: *mini_player,
                     },
                     state.playlist.len(),
+                    state.history.is_private(),
                 ),
             }),
             Query::ShortcutTable {} => QueryResult::ShortcutTable {
@@ -490,9 +521,14 @@ impl Session {
 
     fn command_surface(&self, window: WindowState, page: CommandMenu, query: &str) -> QueryResult {
         self.with_refreshed_state(|state, snapshot| QueryResult::CommandSurface {
-            surface: self
-                .commands
-                .surface(snapshot, window, state.playlist.len(), page, query),
+            surface: self.commands.surface_with_privacy(
+                snapshot,
+                window,
+                state.playlist.len(),
+                state.history.is_private(),
+                page,
+                query,
+            ),
         })
     }
 
@@ -744,10 +780,45 @@ impl State {
         self.history.act(action, &mut self.queue)
     }
 
-    fn history_dispatched(&mut self, command: &Command, forwarded: bool, engine: &dyn Engine) {
+    fn commit_trashed_history(
+        &mut self,
+        engine: &dyn Engine,
+        source: &MediaSource,
+    ) -> HistoryActionResult {
+        let item = source.to_item();
+        if !matches!(item, PlaylistItem::Local(_)) {
+            return HistoryActionResult::Failed {
+                message: "Only local files can be moved to Trash.".to_owned(),
+            };
+        }
+        let current = self.machine.machine().snapshot().source.clone();
+        let unload_current = trash_unloads_current_source(&item, current.as_ref());
+        let result = self
+            .history
+            .commit_trashed(&item, unload_current, &mut self.queue);
+        if self.playlist.remove_unavailable_source(&item)
+            && let Some(playlist) = self.playlist.take_changed()
+        {
+            self.queue.set_playlist(playlist);
+        }
+        if unload_current {
+            self.history.forget_current_if(&item);
+            let _ = self.forward(engine, &Command::Close {});
+        }
+        result
+    }
+
+    fn history_dispatched(
+        &mut self,
+        command: &Command,
+        forwarded: bool,
+        intent: HistoryOpenIntent,
+        engine: &dyn Engine,
+    ) {
         self.history.dispatched(
             command,
             forwarded,
+            intent,
             self.machine.machine(),
             engine,
             &mut self.queue,
@@ -766,6 +837,15 @@ impl State {
     /// The history has its say first: an open may resume where the media was
     /// left.
     fn forward(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
+        self.forward_with_intent(engine, command, HistoryOpenIntent::Explicit)
+    }
+
+    fn forward_with_intent(
+        &mut self,
+        engine: &dyn Engine,
+        command: &Command,
+        intent: HistoryOpenIntent,
+    ) -> DispatchResult {
         // A volume nudge or a mute toggle becomes the level (or mute flag) it
         // stands for before anything else sees it.
         let (observed_volume, muted) = {
@@ -801,7 +881,7 @@ impl State {
             self.volume.forget();
         }
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
-            self.history_dispatched(&command, engine_result.is_ok(), engine);
+            self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
         }
         if matches!(outcome, CommandOutcome::Accepted { .. })
             && matches!(*command, Command::Open { .. } | Command::Close {})
@@ -882,7 +962,12 @@ impl State {
 
     /// Open an item the playlist chose, as an `open` command would.
     fn open_planned(&mut self, engine: &dyn Engine, open: PlannedOpen) -> DispatchResult {
-        let result = self.forward(engine, &open.command());
+        let intent = if open.automatic {
+            HistoryOpenIntent::Automatic
+        } else {
+            HistoryOpenIntent::Explicit
+        };
+        let result = self.forward_with_intent(engine, &open.command(), intent);
         if let DispatchResult::Accepted { request_id } = result {
             let mut paths = Vec::new();
             for path in &open.subtitles {

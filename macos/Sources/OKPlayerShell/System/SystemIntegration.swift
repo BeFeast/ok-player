@@ -84,6 +84,16 @@ final class SystemIntegration: NSObject {
         nowPlaying.clear()
     }
 
+    /// Clear macOS recent documents (File > Open Recent and Dock recents).
+    private(set) var recentDocumentClears = 0
+
+    var recentDocumentURLs: [URL] { recentList.urls }
+
+    func clearRecentDocuments() {
+        recentList.clear()
+        recentDocumentClears += 1
+    }
+
     // MARK: Menus
 
     func makeDockMenu() -> NSMenu {

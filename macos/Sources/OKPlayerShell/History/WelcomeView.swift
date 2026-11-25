@@ -101,6 +101,7 @@ struct WelcomeView: View {
                                                          dash: model.dragActive ? [] : [3, 2]))
                 }
                 .allowsHitTesting(false)
+                .historyBounds("drop-target")
             }
         }
     }

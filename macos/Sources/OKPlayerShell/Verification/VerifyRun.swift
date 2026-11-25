@@ -32,6 +32,9 @@ struct VerificationOptions {
         case "open-drag-drop": "welcome_drop_highlight_disabled"
         case "welcome-resume-shelf": "history_poster_disabled"
         case "history-page": "history_pagination_disabled"
+        case "welcome-private-and-drop": "private_session_toggle_disabled"
+        case "history-privacy-retention": "history_retention_persistence_disabled"
+        case "history-remove-trash-clear": "history_trash_failure_removes_row"
         case "context-idle-and-playback": "context_clamp_disabled"
         case "command-keyboard": "text_priority_disabled"
         case "about-identity": "about_copy_disabled"
@@ -144,6 +147,17 @@ struct VerificationScenario: Decodable {
         case historyPlay = "history_play", historyArrow = "history_arrow", historyFooter = "history_footer"
         case historySearch = "history_search", historyClear = "history_clear", historyBack = "history_back"
         case historyResume = "history_resume", historyMore = "history_more", historyCompact = "history_compact"
+        case welcomePrivatePrepare = "welcome_private_prepare"
+        case welcomePrivateDragEnter = "welcome_private_drag_enter"
+        case welcomePrivateDropPlay = "welcome_private_drop_play"
+        case historyPrivacySession = "history_privacy_session"
+        case historyPrivacyRecordAndRetain = "history_privacy_record_and_retain"
+        case historyPrivacyArmRelaunch = "history_privacy_arm_relaunch"
+        case historyPrivacyRelaunch = "history_privacy_relaunch"
+        case historyRemoveAndTrashSheet = "history_remove_and_trash_sheet"
+        case historyTrashCancelConfirmFail = "history_trash_cancel_confirm_fail"
+        case historyClearSheet = "history_clear_sheet"
+        case historyClearCancelAndConfirm = "history_clear_cancel_and_confirm"
         case checkContextIdle = "check_context_idle", checkContextSearch = "check_context_search"
         case checkContextEmpty = "check_context_empty"
         case checkContextPages = "check_context_pages", checkContextCorners = "check_context_corners"
@@ -260,7 +274,9 @@ final class VerifyRun {
             }
             guard let window = app.window else { throw VerifyError("The mapped player window disappeared", blocked: true) }
             let appearance: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
-            if scenario.id == "settings-shell-appearance" || scenario.id == "updates-status" || scenario.id.hasPrefix("about-") {
+            if scenario.id == "settings-shell-appearance" || scenario.id == "updates-status"
+                || scenario.id.hasPrefix("about-") || scenario.id == "welcome-private-and-drop"
+                || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
                 window.appearance = NSAppearance(named: appearance)

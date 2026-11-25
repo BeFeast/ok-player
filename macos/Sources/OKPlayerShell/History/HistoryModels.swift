@@ -138,6 +138,13 @@ final class HistoryPageModel {
     private(set) var search = ""
     private(set) var content = Content.loading
     private(set) var privateSession = false
+    /// Set once the user clears history until a new item is recorded.
+    private(set) var cleared = false
+    private(set) var retention: HistoryRetention = .forever
+    private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
+    private(set) var entryCount: UInt64 = 0
+    /// Resulting URL inside macOS Trash after the latest successful Move to Trash.
+    private(set) var lastTrashedURL: URL?
     /// The line under the title, from the session.
     private(set) var summary = ""
     /// The line after the last entry, from the session.
@@ -154,23 +161,39 @@ final class HistoryPageModel {
     private let session: HistorySessionLink
     private let opener: (MediaSource, Double?) -> Void
     private let revealer: (URL) -> Void
+    private let trashItem: (URL) throws -> URL?
     private let pageSize: UInt32
     private var limit: UInt32
     @ObservationIgnored var allowsPagination = true
+    @ObservationIgnored var trashFailureRemovesRowForVerification = false
     @ObservationIgnored var onBack: () -> Void = {}
     @ObservationIgnored var onShowSettings: () -> Void = {}
     @ObservationIgnored var onPrivacyChanged: (Bool) -> Void = { _ in }
+    @ObservationIgnored var onPosterEvict: (String) -> Void = { _ in }
+    @ObservationIgnored var onHistoryCleared: () -> Void = {}
+    @ObservationIgnored var onToast: (String) -> Void = { _ in }
+    @ObservationIgnored var confirmTrash: ((HistoryEntry, @escaping () -> Void) -> Void)?
+    @ObservationIgnored var confirmClear: ((@escaping () -> Void) -> Void)?
 
     /// `open` opens a source with that `resume_from`; `reveal` shows a local file in
-    /// Finder.
+    /// Finder; `trashItem` moves a local file to the recoverable macOS Trash.
     init(session: HistorySessionLink, open: @escaping (MediaSource, Double?) -> Void,
-         reveal: @escaping (URL) -> Void, pageSize: UInt32 = 24) {
+         reveal: @escaping (URL) -> Void, pageSize: UInt32 = 24,
+         trashItem: @escaping (URL) throws -> URL? = HistoryPageModel.moveFileToTrash) {
         self.session = session
         opener = open
         revealer = reveal
+        self.trashItem = trashItem
         let size = max(1, pageSize)
         self.pageSize = size
         limit = size
+    }
+
+    /// Move a local file to macOS Trash (recoverable; never deletes permanently).
+    static func moveFileToTrash(_ url: URL) throws -> URL? {
+        var resulting: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+        return resulting as URL?
     }
 
     func setSearch(_ text: String) {
@@ -199,6 +222,7 @@ final class HistoryPageModel {
             readFailure = readFailed ? Self.readFailureText(unreadableCopy: unreadableCopy) : nil
             let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
             if !sections.isEmpty {
+                cleared = false
                 content = .sections(sections)
             } else if trimmed.isEmpty {
                 content = .empty
@@ -210,6 +234,18 @@ final class HistoryPageModel {
         case .failure(let failure):
             content = .failed(failure.message)
         }
+    }
+
+    /// Ask the session for the current privacy state, retention policy and cleared flag.
+    func refreshPrivacy() {
+        guard case .success(.privacy(let privateSession, let retention, let options, let cleared, let entryCount)) =
+            session.history(.privacy) else { return }
+        self.privateSession = privateSession
+        onPrivacyChanged(privateSession)
+        self.retention = retention
+        retentionOptions = options.isEmpty ? HistoryRetention.defaultOptions : options
+        self.cleared = cleared
+        self.entryCount = entryCount
     }
 
     /// The error state's Retry.
@@ -226,8 +262,92 @@ final class HistoryPageModel {
     /// Forget the entry; the media itself is untouched.
     func remove(_ entry: HistoryEntry) {
         let reply = session.dispatch(.history(action: .remove(source: entry.source)))
-        notice = Self.failure(of: reply).map { "“\(entry.title)” was not removed from history: \($0)" }
+        if let message = Self.failure(of: reply) {
+            notice = "“\(entry.title)” was not removed from history: \(message)"
+        } else {
+            notice = nil
+            if entry.source.kind == .local { onPosterEvict(entry.source.location) }
+            onToast("Removed from history")
+        }
         refresh()
+    }
+
+    /// Only local files can be moved to macOS Trash; URLs never offer Trash.
+    func canMoveToTrash(_ entry: HistoryEntry) -> Bool {
+        entry.source.kind == .local
+    }
+
+    /// Ask for native confirmation before moving a local file to Trash.
+    func requestMoveToTrash(_ entry: HistoryEntry) {
+        guard canMoveToTrash(entry) else { return }
+        if let confirmTrash {
+            confirmTrash(entry) { [weak self] in self?.moveToTrash(entry) }
+        } else {
+            moveToTrash(entry)
+        }
+    }
+
+    /// Move a local file to recoverable macOS Trash, then commit the removal in the
+    /// shared session. Failure leaves history and playback untouched.
+    func moveToTrash(_ entry: HistoryEntry) {
+        guard canMoveToTrash(entry) else { return }
+        let fileURL = URL(fileURLWithPath: entry.source.location)
+        do {
+            lastTrashedURL = try trashItem(fileURL)
+        } catch {
+            notice = "Could not move “\(entry.title)” to Trash: \(error.localizedDescription)"
+            if trashFailureRemovesRowForVerification {
+                _ = session.dispatch(.history(action: .remove(source: entry.source)))
+                refresh()
+            }
+            return
+        }
+        let reply = session.dispatch(.history(action: .commitTrashed(source: entry.source)))
+        if let message = Self.failure(of: reply) {
+            notice = "“\(entry.title)” was moved to Trash, but history could not be updated: \(message)"
+        } else {
+            notice = nil
+            onPosterEvict(entry.source.location)
+            onToast("Moved to Trash")
+        }
+        refresh()
+    }
+
+    /// Ask for native confirmation before clearing watch history.
+    func requestClearHistory() {
+        if let confirmClear {
+            confirmClear { [weak self] in self?.clearHistory() }
+        } else {
+            clearHistory()
+        }
+    }
+
+    /// Clear watch history in the shared session without touching media files.
+    func clearHistory() {
+        let reply = session.dispatch(.history(action: .clear))
+        if let message = Self.failure(of: reply) {
+            notice = "Watch history was not cleared: \(message)"
+        } else {
+            notice = nil
+            cleared = true
+            entryCount = 0
+            onHistoryCleared()
+            onToast("History cleared")
+        }
+        refresh()
+    }
+
+    /// Update the persisted history retention window in the shared session.
+    func setRetention(_ retention: HistoryRetention) {
+        let reply = session.dispatch(.history(action: .setRetention(retention: retention)))
+        if let message = Self.failure(of: reply) {
+            notice = "History retention was not changed: \(message)"
+        } else {
+            notice = nil
+            self.retention = retention
+        }
+        refresh()
+        refreshPrivacy()
     }
 
     /// Turn the private session on or off; the banner follows the session's answer.

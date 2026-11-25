@@ -40,6 +40,7 @@ pub struct HistoryStore {
     recording_session: HistoryRecordingSession,
     dirty: bool,
     read_failed: bool,
+    cleared: bool,
     /// Unix seconds now; a parameter so tests can pin the clock.
     clock: fn() -> i64,
 }
@@ -98,6 +99,7 @@ impl HistoryStore {
             recording_session: HistoryRecordingSession::default(),
             dirty: false,
             read_failed: false,
+            cleared: false,
             clock,
         }
     }
@@ -106,6 +108,17 @@ impl HistoryStore {
     /// set after saves: what the file held is not in this history.
     pub fn read_failed(&self) -> bool {
         self.read_failed
+    }
+
+    /// The user cleared watch history in this session and nothing new has been
+    /// recorded yet.
+    pub fn was_cleared(&self) -> bool {
+        self.cleared
+    }
+
+    /// How many entries are stored in the history document.
+    pub fn entry_count(&self) -> usize {
+        self.data.files.len()
     }
 
     /// Where the file that could not be read was moved before the first save,
@@ -149,6 +162,7 @@ impl HistoryStore {
         );
         if result == HistoryWriteResult::Changed {
             self.listable_paths.insert(key);
+            self.cleared = false;
             self.dirty = true;
         }
     }
@@ -175,6 +189,7 @@ impl HistoryStore {
         );
         if result == HistoryWriteResult::Changed {
             self.listable_paths.insert(key);
+            self.cleared = false;
             self.dirty = true;
         }
     }
@@ -182,6 +197,13 @@ impl HistoryStore {
     /// Release a per-source removal guard only for a user-initiated reopen.
     pub fn begin_source_open(&mut self, source: &PlaylistItem, intent: HistoryOpenIntent) {
         self.recording_session.source_opened(source, intent);
+    }
+
+    /// Keep lifecycle writes for `source` out of History for the rest of this
+    /// playback session. Used after a successful Trash even when the following
+    /// History save fails.
+    pub fn suppress_source(&mut self, source: &PlaylistItem) {
+        self.recording_session.suppress(source);
     }
 
     #[cfg(test)]
@@ -226,6 +248,7 @@ impl HistoryStore {
             .record_preferences(&key, preferences, self.now_unix(), mode);
         if result == HistoryWriteResult::Changed {
             self.listable_paths.insert(key);
+            self.cleared = false;
             self.dirty = true;
         }
     }
@@ -317,6 +340,81 @@ impl HistoryStore {
         Some(before)
     }
 
+    /// Clear every entry in memory and persist the empty history through
+    /// `write`. Restores the full prior state if `write` fails. Suppresses
+    /// incidental saves for `active_source` until an explicit reopen.
+    pub(crate) fn clear_with(
+        &mut self,
+        active_source: Option<&PlaylistItem>,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let had_entries = !self.data.files.is_empty();
+        let had_read_failure = self.read_failed;
+        if !had_entries && !had_read_failure {
+            return Ok(false);
+        }
+        let before = self.snapshot();
+        self.data.clear();
+        self.listable_paths.clear();
+        self.cleared = true;
+        self.read_failed = false;
+        if let Some(source) = active_source {
+            self.recording_session.suppress(source);
+        }
+        self.dirty = true;
+        if let Err(error) = self.take_unsaved().and_then(|document| match document {
+            Some(document) => write(document),
+            None => Ok(()),
+        }) {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Prune entries strictly older than `days` and persist through `write`.
+    /// Restores the full prior state if `write` fails.
+    pub(crate) fn prune_older_than_with(
+        &mut self,
+        days: i64,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let before = self.snapshot();
+        let removed = self.data.prune_older_than(self.now_unix(), days);
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.listable_paths
+            .retain(|path| self.data.files.contains_key(path));
+        self.dirty = true;
+        if let Err(error) = self.take_unsaved().and_then(|document| match document {
+            Some(document) => write(document),
+            None => Ok(()),
+        }) {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(removed)
+    }
+
+    /// Prune entries strictly older than `days` and persist directly to the
+    /// backing file (used during startup before the writer thread takes ownership).
+    pub fn prune_older_than_persisted(&mut self, days: i64) -> io::Result<usize> {
+        let before = self.snapshot();
+        let removed = self.data.prune_older_than(self.now_unix(), days);
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.listable_paths
+            .retain(|path| self.data.files.contains_key(path));
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(removed)
+    }
+
     /// Write the document if anything changed since the last save.
     pub fn save(&mut self) -> io::Result<()> {
         let Some(document) = self.take_unsaved()? else {
@@ -365,6 +463,7 @@ impl HistoryStore {
             recording_session: self.recording_session.clone(),
             dirty: self.dirty,
             read_failed: self.read_failed,
+            cleared: self.cleared,
         }
     }
 
@@ -374,6 +473,7 @@ impl HistoryStore {
         self.recording_session = snapshot.recording_session;
         self.dirty = snapshot.dirty;
         self.read_failed = snapshot.read_failed;
+        self.cleared = snapshot.cleared;
     }
 }
 
@@ -383,6 +483,7 @@ struct HistoryStoreSnapshot {
     recording_session: HistoryRecordingSession,
     dirty: bool,
     read_failed: bool,
+    cleared: bool,
 }
 
 /// The history file on disk.

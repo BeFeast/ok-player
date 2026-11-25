@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "history-privacy-retention",
+  "fixture": "history-preview.mkv",
+  "appearances": [
+    "light",
+    "dark"
+  ],
+  "steps": [
+    {
+      "phase": "configure",
+      "action": "history_privacy_session"
+    },
+    {
+      "phase": "configure",
+      "action": "capture",
+      "name": "private-history",
+      "expect": "history_evidence"
+    },
+    {
+      "phase": "configure",
+      "action": "history_privacy_record_and_retain"
+    },
+    {
+      "phase": "configure",
+      "action": "capture",
+      "name": "settings-integration",
+      "expect": "history_evidence"
+    },
+    {
+      "phase": "configure",
+      "action": "capture",
+      "name": "retention-applied",
+      "expect": "history_evidence"
+    },
+    {
+      "phase": "configure",
+      "action": "history_privacy_arm_relaunch"
+    },
+    {
+      "phase": "relaunch",
+      "action": "history_privacy_relaunch"
+    },
+    {
+      "phase": "relaunch",
+      "action": "capture",
+      "name": "after-relaunch",
+      "expect": "history_evidence"
+    }
+  ]
+}

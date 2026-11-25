@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "history-remove-trash-clear",
+  "fixture": "history-preview.mkv",
+  "appearances": [
+    "light",
+    "dark"
+  ],
+  "steps": [
+    {
+      "action": "history_remove_and_trash_sheet"
+    },
+    {
+      "action": "capture",
+      "name": "trash-confirm",
+      "expect": "history_evidence"
+    },
+    {
+      "action": "history_trash_cancel_confirm_fail"
+    },
+    {
+      "action": "capture",
+      "name": "trash-failure",
+      "expect": "history_evidence"
+    },
+    {
+      "action": "history_clear_sheet"
+    },
+    {
+      "action": "capture",
+      "name": "clear-confirm",
+      "expect": "history_evidence"
+    },
+    {
+      "action": "history_clear_cancel_and_confirm"
+    },
+    {
+      "action": "capture",
+      "name": "history-cleared",
+      "expect": "history_evidence"
+    }
+  ]
+}
