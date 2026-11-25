@@ -47,6 +47,8 @@ struct VerificationOptions {
         case "queue-edit": "queue_move_disabled"
         case "queue-single": "queue_add_disabled"
         case "queue-modes-m3u": "auto_advance_toggle_disabled"
+        case "chapters-panel": "chapter_arrows_disabled"
+        case "bookmarks": "bookmark_private_guard_disabled"
         case "compact-mini": "compact_snap_disabled"
         case "compact-mini-floor": "compact_clearance_disabled"
         case "compact-music": "music_auto_entry_disabled"
@@ -181,6 +183,10 @@ struct VerificationScenario: Decodable {
         case checkQueueActions = "check_queue_actions", checkQueueAdd = "check_queue_add"
         case openQueueModes = "open_queue_modes", checkQueueRepeatOne = "check_queue_repeat_one"
         case checkQueueShuffleAll = "check_queue_shuffle_all", checkQueueShuffleEofAndM3u = "check_queue_shuffle_eof_and_m3u"
+        case chaptersOpenPopulated = "chapters_open_populated", chaptersJumpAndArrows = "chapters_jump_and_arrows"
+        case chaptersFolderPageKeys = "chapters_folder_page_keys"
+        case bookmarksAddRenameAndJump = "bookmarks_add_rename_and_jump"
+        case bookmarksReopenPrivateDeleteAndUnwritable = "bookmarks_reopen_private_delete_and_unwritable"
         case playbackOpenPage = "playback_open_page", playbackCheckInitialResume = "playback_check_initial_resume"
         case playbackEditControls = "playback_edit_controls", playbackVerifyRelaunch = "playback_verify_relaunch"
         case enterMini = "enter_mini", dragMini = "drag_mini", resizeMini = "resize_mini"
@@ -220,7 +226,7 @@ struct VerificationScenario: Decodable {
         case oscRow = "osc_row", oscHidden = "osc_hidden", oscPinned = "osc_pinned"
         case volume, speed, loading, buffering, failure, recovered
         case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
-        case trackPanel = "track_panel", queuePanel = "queue_panel"
+        case trackPanel = "track_panel", queuePanel = "queue_panel", chaptersPanel = "chapters_panel"
         case openEvidence = "open_evidence"
         case openUrlEvidence = "open_url_evidence"
         case historyEvidence = "history_evidence"
@@ -333,6 +339,7 @@ final class VerifyRun {
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }
+                else if scenario.id == "chapters-panel" || scenario.id == "bookmarks" { try await performChaptersStep(step) }
                 else if scenario.id.hasPrefix("queue-") { try await performQueueStep(step) }
                 else if scenario.id.hasSuffix("-switcher") { try await performTrackStep(step) }
                 else if scenario.id == "welcome-return" { try await performWelcomeReturnStep(step) }

@@ -57,6 +57,8 @@ CONTROLS = {
     "ok-player-links": "ok_player_link_validation_disabled",
     "system-media-controls": "system_media_controls_disabled",
     "integration-browser-and-companion": "integration_status_misreported",
+    "chapters-panel": "chapter_arrows_disabled",
+    "bookmarks": "bookmark_private_guard_disabled",
 }
 
 

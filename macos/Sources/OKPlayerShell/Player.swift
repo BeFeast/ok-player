@@ -263,6 +263,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let smokePath = smoke ? openRouter.takeHeld().first?.path ?? args.first : nil
         registerPlayerCommands()
         let client: SessionClient
+        let sessionConfig: SessionConfig
         do {
             // The smoke runs on a seeded history of its own (`SmokeHistory`).
             let config: SessionConfig
@@ -274,11 +275,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 config = .forApp(shellCommands: commands.shellCommands)
             }
+            sessionConfig = config
             client = try SessionClient(config: config)
         } catch {
             fail("\(error)"); return
         }
         self.client = client
+        upNext.bookmarkThumbnails.setCacheDirectory(URL(fileURLWithPath: sessionConfig.cacheDir, isDirectory: true)
+            .appendingPathComponent("bookmark-thumbs", isDirectory: true))
         miniPlayer.session = client
         music.session = client
         settings.onClearHistory = { [weak self] in
@@ -330,13 +334,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.verification?.control != "track_pin_disabled" else { return }
             self.osc.setPinned(hold, by: .tracks)
         }
-        osc.onPrevious = { [weak self] in _ = self?.playlist.step(.previous) }
-        osc.onNext = { [weak self] in _ = self?.playlist.step(.next) }
+        osc.onPrevious = { [weak self] in self?.upNext.stepChapter(.previous) }
+        osc.onNext = { [weak self] in self?.upNext.stepChapter(.next) }
         osc.focusReturn = video
         upNext.dispatch = { [weak client] command in
             client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
         }
         upNext.query = { [weak client] query in client?.query(query) }
+        upNext.onChaptersChange = { [weak self] view in
+            guard let self else { return }
+            self.osc.chapterSteps = (previous: view.canPrevious, next: view.canNext)
+            self.osc.scrubber.bookmarkTicks = view.bookmarkTicks
+        }
         lyrics.dispatch = { [weak client] command in
             client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
         }
@@ -347,6 +356,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.verifyMovesDisabled = verification?.control == "queue_move_disabled"
         upNext.verifyAddDisabled = verification?.control == "queue_add_disabled"
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
+        upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
+        upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"
         statusLayer.overlay.focusReturn = video
         video.videoLayer.onError = { [weak self] message, transient in self?.fail(message, clearsOnOpen: transient) }
         if let handle = client.handle { video.videoLayer.attach(session: handle) }
@@ -490,7 +501,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
         tracks.sessionChanged(snapshot)
-        osc.playlistSteps = (previous: playlist.canStep(.previous), next: playlist.canStep(.next))
         prompt.isHidden = snapshot.source != nil || !statusLayer.display.isClear
         updateWelcome(snapshot)
         smokeRun?.sessionChanged(snapshot)
@@ -931,13 +941,14 @@ final class SmokeRun {
         guard app.osc.isRevealed, !app.osc.panel.isHidden, elapsed.contains(":"), elapsed != "00:00" else {
             fail("The transport controls did not come back with the time (\(elapsed))"); return
         }
-        // Previous and next follow the session playlist: the fixture's folder decides
-        // whether there is anything to step to.
+        // Previous and next follow chapters; the chapterless smoke fixture keeps them disabled
+        // while the two-item folder playlist remains steppable via PageUp/PageDown and Up Next.
         let items = app.playlist.state.items.count
-        let steps = app.osc.nextButton.isEnabled
-        guard steps == (items >= 2), app.osc.previousButton.isEnabled == steps else {
-            fail("Previous/next are \(steps ? "enabled" : "disabled") with \(items) playlist items"); return
+        let chapterSteps = app.osc.previousButton.isEnabled || app.osc.nextButton.isEnabled
+        guard items >= 2, app.playlist.canStep(.next), !chapterSteps else {
+            fail("Chapter arrows are \(chapterSteps ? "enabled" : "disabled") on a chapterless clip with \(items) playlist items"); return
         }
+        let steps = app.playlist.canStep(.next)
         phase = .fullscreen
         let pressesBefore = app.keyPresses
         let performedBefore = app.commands.performedCounts

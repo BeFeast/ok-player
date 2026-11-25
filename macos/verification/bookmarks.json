@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "bookmarks",
+  "fixture": "bookmarks-clip.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "phase": "edit", "action": "bookmarks_add_rename_and_jump" },
+    { "phase": "edit", "action": "capture", "name": "bookmarks-populated", "expect": "chapters_panel" },
+    { "phase": "relaunch", "action": "bookmarks_reopen_private_delete_and_unwritable" },
+    { "phase": "relaunch", "action": "capture", "name": "bookmarks-error-and-empty", "expect": "chapters_panel" }
+  ]
+}

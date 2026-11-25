@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "result": {
+    "chapters": {
+      "view": {
+        "chapters": [
+          {
+            "index": 0,
+            "time": 0.0,
+            "title": "Cold Open",
+            "time_label": "00:00",
+            "is_current": false
+          },
+          {
+            "index": 1,
+            "time": 60.0,
+            "title": "Main Titles",
+            "time_label": "01:00",
+            "is_current": true
+          }
+        ],
+        "current_index": 1,
+        "can_previous": true,
+        "can_next": false,
+        "chapters_heading": "CHAPTERS · 2",
+        "empty_message": null,
+        "bookmarks": [
+          {
+            "time": 42.5,
+            "custom_title": "Key scene",
+            "title": "Key scene",
+            "time_label": "00:42"
+          }
+        ],
+        "bookmarks_heading": "BOOKMARKS · 1",
+        "bookmark_ticks": [
+          0.3541666666666667
+        ],
+        "bookmarks_supported": true,
+        "can_add_bookmark": true,
+        "private_session": false,
+        "privacy_notice": null
+      }
+    }
+  }
+}

@@ -13,6 +13,8 @@ use super::{Mpv, ffi};
 
 pub const POSTER_WIDTH: usize = 384;
 pub const POSTER_HEIGHT: usize = 216;
+pub const MARKER_THUMB_WIDTH: usize = 160;
+pub const MARKER_THUMB_HEIGHT: usize = 90;
 
 /// A fingerprint for a sampleable local video, including its current file revision.
 pub fn history_poster_key(path: &str) -> Option<String> {
@@ -32,9 +34,7 @@ pub fn history_poster_key(path: &str) -> Option<String> {
     ))
 }
 
-/// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
-pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
-    history_poster_key(path)?;
+fn create_headless_decoder() -> Option<Mpv> {
     let options = [
         ("aid", "no"),
         ("sid", "no"),
@@ -61,6 +61,13 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     }
     let mut decoder = decoder.initialize().ok()?;
     decoder.create_software_render_context().ok()?;
+    Some(decoder)
+}
+
+/// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
+pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
+    history_poster_key(path)?;
+    let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut candidate = vec![0; POSTER_WIDTH * POSTER_HEIGHT * 4];
     let mut best = Vec::new();
@@ -113,6 +120,38 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     (!best.is_empty()).then_some(best)
 }
 
+/// Decode one 160×90 native-order RGBx thumbnail at `time` seconds for a chapter or
+/// bookmark marker, without disturbing the live playback instance.
+pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
+    if !time.is_finite() || time < 0.0 {
+        return None;
+    }
+    history_poster_key(path)?;
+    let mut decoder = create_headless_decoder()?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    if decoder
+        .load_with_file_options(path, &[("start", format!("{time:.3}"))])
+        .is_err()
+        || !wait_for_poster_frame(&decoder, deadline)
+    {
+        return None;
+    }
+    let mut frame = vec![0; MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4];
+    decoder
+        .render_software(
+            MARKER_THUMB_WIDTH as i32,
+            MARKER_THUMB_HEIGHT as i32,
+            MARKER_THUMB_WIDTH * 4,
+            &mut frame,
+        )
+        .ok()?;
+    #[cfg(target_endian = "big")]
+    for pixel in frame.chunks_exact_mut(4) {
+        pixel.reverse();
+    }
+    Some(frame)
+}
+
 fn wait_for_poster_frame(decoder: &Mpv, deadline: Instant) -> bool {
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         // This instance has no event pump. libmpv owns the event until the next wait.
@@ -155,5 +194,12 @@ mod tests {
         assert_eq!(pixels.len(), POSTER_WIDTH * POSTER_HEIGHT * 4);
         assert!(mean_bgra(&pixels, DEFAULT_STRIDE) > 100.0);
         assert!(decode_history_poster(black.to_str().unwrap(), 8.0).is_none());
+
+        let marker = decode_frame_at(bright.to_str().unwrap(), 2.0)
+            .expect("marker thumbnail decoder should return a frame at timestamp");
+        assert_eq!(marker.len(), MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4);
+        assert!(mean_bgra(&marker, DEFAULT_STRIDE) > 100.0);
+        assert!(decode_frame_at(bright.to_str().unwrap(), -1.0).is_none());
+        assert!(decode_frame_at(bright.to_str().unwrap(), f64::NAN).is_none());
     }
 }

@@ -234,6 +234,97 @@ impl HistoryStore {
         self.data.resume_position(&source.history_key())
     }
 
+    /// Sorted `(time, custom_title)` bookmark entries persisted for `source`.
+    pub fn named_bookmarks(&self, source: &PlaylistItem) -> Vec<(f64, Option<String>)> {
+        self.data.named_bookmarks(&source.history_key())
+    }
+
+    /// Add a persistent bookmark for `source` and write through `write`, rolling back on
+    /// IO failure so memory and disk stay in lock-step.
+    pub(crate) fn add_bookmark_with(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: Option<&str>,
+        private_session: bool,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<HistoryWriteResult> {
+        let before = self.snapshot();
+        let key = source.history_key();
+        let mode = self.write_mode(source, private_session);
+        let result = self
+            .data
+            .add_named_bookmark(&key, time, title, self.now_unix(), mode);
+        if result != HistoryWriteResult::Changed {
+            return Ok(result);
+        }
+        self.listable_paths.insert(key);
+        self.cleared = false;
+        self.dirty = true;
+        if let Err(error) = self.take_unsaved().and_then(|document| match document {
+            Some(document) => write(document),
+            None => Ok(()),
+        }) {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    /// Rename a persistent bookmark for `source` and write through `write`, rolling back on
+    /// IO failure.
+    pub(crate) fn rename_bookmark_with(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: &str,
+        private_session: bool,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<HistoryWriteResult> {
+        let before = self.snapshot();
+        let key = source.history_key();
+        let mode = self.write_mode(source, private_session);
+        let result = self
+            .data
+            .rename_bookmark(&key, time, title, self.now_unix(), mode);
+        if result != HistoryWriteResult::Changed {
+            return Ok(result);
+        }
+        self.dirty = true;
+        if let Err(error) = self.take_unsaved().and_then(|document| match document {
+            Some(document) => write(document),
+            None => Ok(()),
+        }) {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    /// Remove a persistent bookmark for `source` and write through `write`, rolling back on
+    /// IO failure. Explicit deletions remain available in a private session.
+    pub(crate) fn remove_bookmark_with(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let before = self.snapshot();
+        let key = source.history_key();
+        if !self.data.remove_bookmark(&key, time) {
+            return Ok(false);
+        }
+        self.dirty = true;
+        if let Err(error) = self.take_unsaved().and_then(|document| match document {
+            Some(document) => write(document),
+            None => Ok(()),
+        }) {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Merge per-file playback preferences for `source`.
     pub fn record_source_preferences(
         &mut self,

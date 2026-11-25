@@ -19,13 +19,12 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     var queryLayout: ((Int, [OscSlotMeasure]) -> OscBarLayout?)? {
         didSet { invalidateSlotLayout() }
     }
-    /// Previous and next item. A button is enabled while its action is set and the
-    /// playlist has an item to step to (`playlistSteps`).
+    /// Previous and next chapter. A button is enabled while its action is set and the
+    /// active media has a chapter to step to (`chapterSteps`).
     var onPrevious: (() -> Void)? { didSet { updateStepButtons() } }
     var onNext: (() -> Void)? { didSet { updateStepButtons() } }
-    /// Whether the session playlist can step back and forward. The session wraps
-    /// at both ends, so both are true exactly when it holds two items or more.
-    var playlistSteps = (previous: false, next: false) { didSet { updateStepButtons() } }
+    /// Whether the active media can step to a previous or next chapter.
+    var chapterSteps = (previous: false, next: false) { didSet { updateStepButtons() } }
     /// Called whenever the controls show or hide.
     var onRevealChange: ((Bool) -> Void)?
     /// The session owning subtitles for the video surface this overlay fills.
@@ -41,9 +40,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     let scrubber = ScrubberView()
     let elapsedLabel = NSTextField(labelWithString: "00:00")
     let trailingLabel = NSButton(title: "-00:00", target: nil, action: nil)
-    let previousButton = TransportOverlay.iconButton("backward.end.fill", "Previous item")
+    let previousButton = TransportOverlay.iconButton("backward.end.fill", "Previous chapter")
     let playButton = TransportOverlay.iconButton("play.fill", "Play")
-    let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next item")
+    let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next chapter")
     let speedButton = TransportTextButton(title: "1.00×", label: "Playback speed")
     let muteButton = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
     let volumeWick = VolumeWick()
@@ -391,8 +390,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     @objc private func nextItem() { onNext?() }
 
     private func updateStepButtons() {
-        previousButton.isEnabled = onPrevious != nil && playlistSteps.previous
-        nextButton.isEnabled = onNext != nil && playlistSteps.next
+        previousButton.isEnabled = onPrevious != nil && chapterSteps.previous
+        nextButton.isEnabled = onNext != nil && chapterSteps.next
     }
     @objc private func toggleMute() {
         dispatch?(.toggleMute)

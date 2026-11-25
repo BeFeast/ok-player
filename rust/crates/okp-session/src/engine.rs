@@ -284,6 +284,9 @@ impl Engine for MpvEngine {
             | Command::SetUriSchemeHandling { .. } => {
                 return Err("integration handoffs are carried out by the session".to_owned());
             }
+            Command::Chapters { .. } => {
+                return Err("a chapters action is not an engine command".to_owned());
+            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {

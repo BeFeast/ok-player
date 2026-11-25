@@ -526,7 +526,8 @@ impl SessionPlaylist {
             | DispatchResult::Rejected { .. }
             | DispatchResult::Applied {}
             | DispatchResult::Perform {}
-            | DispatchResult::History { .. } => return,
+            | DispatchResult::History { .. }
+            | DispatchResult::Chapters { .. } => return,
         };
         self.advance_due = false;
         match open.effect {

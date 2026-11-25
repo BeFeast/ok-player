@@ -270,7 +270,7 @@ final class PlayerAppCommandsTests: XCTestCase {
         let app = PlayerApp()
         app.registerPlayerCommands()
         XCTAssertEqual(app.commands.shellCommands,
-                       ["add-subtitle", "add-to-queue", "audio-track", "auto-advance", "chapters-up-next",
+                       ["add-bookmark", "add-subtitle", "add-to-queue", "audio-track", "auto-advance", "chapters-up-next",
                         "clear-history", "compact-music", "escape-fullscreen", "fullscreen", "lyrics",
                         "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",

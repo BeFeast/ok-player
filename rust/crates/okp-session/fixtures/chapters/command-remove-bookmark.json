@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "chapters": {
+      "action": {
+        "remove_bookmark": {
+          "time": 42.5
+        }
+      }
+    }
+  }
+}

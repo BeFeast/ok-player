@@ -175,7 +175,7 @@ final class UpNextControllerTests: XCTestCase {
         let commands = PlayerCommands()
         controller.register(with: commands)
         XCTAssertEqual(commands.shellCommands, [
-            "add-to-queue", "auto-advance", UpNextController.commandID, "play-next",
+            "add-bookmark", "add-to-queue", "auto-advance", UpNextController.commandID, "play-next",
             "repeat-mode", "save-playlist", "shuffle",
         ])
         commands.connect(session: { [unowned self] command in self.session.dispatch(command) },

@@ -13,6 +13,7 @@ final class ScrubberView: NSView {
     var progress = 0.0 { didSet { if progress != oldValue { needsDisplay = true } } }
     var buffered = 0.0 { didSet { if buffered != oldValue { needsDisplay = true } } }
     var ticks: [Double] = [] { didSet { if ticks != oldValue { needsDisplay = true } } }
+    var bookmarkTicks: [Double] = [] { didSet { if bookmarkTicks != oldValue { needsDisplay = true } } }
     var isEnabled = false { didSet { if isEnabled != oldValue { needsDisplay = true } } }
     /// The controls are shown, so the bar may take keyboard focus.
     var allowsFocus = true
@@ -60,6 +61,13 @@ final class ScrubberView: NSView {
         for tick in ticks where tick > 0 && tick < 1 {
             let x = track.minX + track.width * CGFloat(tick)
             NSRect(x: x - 0.75, y: track.minY - 2, width: 1.5, height: track.height + 4).fill()
+        }
+        (themed ? NSColor.controlAccentColor : PaletteRole.link.overVideo).setFill()
+        for tick in bookmarkTicks where tick > 0 && tick < 1 {
+            let x = track.minX + track.width * CGFloat(tick)
+            let mark = NSBezierPath(roundedRect: NSRect(x: x - 1.25, y: track.minY - 3, width: 2.5, height: track.height + 6),
+                                    xRadius: 1, yRadius: 1)
+            mark.fill()
         }
         let knob = NSRect(x: span(progress).maxX - 6, y: bounds.midY - 6, width: 12, height: 12)
         (themed ? NSColor.labelColor : PaletteRole.onAccent.overVideo).setFill()

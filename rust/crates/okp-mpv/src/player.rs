@@ -18,7 +18,10 @@ use crate::ffi;
 use crate::pump::EventPump;
 
 mod poster;
-pub use poster::{POSTER_HEIGHT, POSTER_WIDTH, decode_history_poster, history_poster_key};
+pub use poster::{
+    MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
+    decode_history_poster, history_poster_key,
+};
 
 const AUDIO_NORMALIZATION_FILTER_LABEL: &str = "@okpnorm";
 const AUDIO_NORMALIZATION_FILTER: &str = "@okpnorm:dynaudnorm";

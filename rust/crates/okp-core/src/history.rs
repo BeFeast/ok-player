@@ -401,6 +401,18 @@ impl History {
         updated_at_unix: i64,
         mode: HistoryWriteMode,
     ) -> HistoryWriteResult {
+        self.add_named_bookmark(key, time, None, updated_at_unix, mode)
+    }
+
+    /// Add a user bookmark, optionally with a custom label, through the history write gate.
+    pub fn add_named_bookmark(
+        &mut self,
+        key: &str,
+        time: f64,
+        title: Option<&str>,
+        updated_at_unix: i64,
+        mode: HistoryWriteMode,
+    ) -> HistoryWriteResult {
         if mode != HistoryWriteMode::Record {
             return HistoryWriteResult::Suppressed;
         }
@@ -412,14 +424,71 @@ impl History {
         if !crate::bookmarks::add(&mut record.bookmarks, time) {
             return HistoryWriteResult::Unchanged;
         }
+        if let Some(title) = title.and_then(crate::bookmarks::normalize_title) {
+            crate::bookmarks::set_label(
+                &record.bookmarks,
+                &mut record.bookmark_labels,
+                time,
+                &title,
+            );
+        }
+        record.updated_at_unix = updated_at_unix;
+        HistoryWriteResult::Changed
+    }
+
+    /// Rename an existing bookmark (or clear its custom label back to default when blank).
+    /// Respects the history write gate so private sessions never mutate persisted labels.
+    pub fn rename_bookmark(
+        &mut self,
+        key: &str,
+        time: f64,
+        title: &str,
+        updated_at_unix: i64,
+        mode: HistoryWriteMode,
+    ) -> HistoryWriteResult {
+        if mode != HistoryWriteMode::Record {
+            return HistoryWriteResult::Suppressed;
+        }
+        if key.is_empty() {
+            return HistoryWriteResult::Unchanged;
+        }
+        let Some(record) = self.files.get_mut(key) else {
+            return HistoryWriteResult::Unchanged;
+        };
+        if !crate::bookmarks::set_label(&record.bookmarks, &mut record.bookmark_labels, time, title)
+        {
+            return HistoryWriteResult::Unchanged;
+        }
         record.updated_at_unix = updated_at_unix;
         HistoryWriteResult::Changed
     }
 
     pub fn remove_bookmark(&mut self, key: &str, time: f64) -> bool {
-        self.files
-            .get_mut(key)
-            .is_some_and(|record| crate::bookmarks::remove(&mut record.bookmarks, time))
+        let Some(record) = self.files.get_mut(key) else {
+            return false;
+        };
+        let removed = crate::bookmarks::remove(&mut record.bookmarks, time);
+        if removed {
+            crate::bookmarks::remove_label(&mut record.bookmark_labels, time);
+        }
+        removed
+    }
+
+    /// Sorted `(time, custom_title)` bookmark entries for `key`.
+    pub fn named_bookmarks(&self, key: &str) -> Vec<(f64, Option<String>)> {
+        let Some(record) = self.files.get(key) else {
+            return Vec::new();
+        };
+        record
+            .bookmarks
+            .iter()
+            .copied()
+            .map(|time| {
+                let title =
+                    crate::bookmarks::label_for(&record.bookmark_labels, time).map(str::to_owned);
+                (time, title)
+            })
+            .collect()
     }
 
     /// Remove one exact persisted source identity and all History-owned state attached to it.
@@ -466,6 +535,9 @@ pub struct FileEntry {
     /// Windows `Bookmarks` — user bookmark timestamps (seconds).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bookmarks: Vec<f64>,
+    /// Optional user-assigned titles for bookmarks, matched by timestamp.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmark_labels: Vec<crate::bookmarks::BookmarkLabel>,
     /// Windows `UserChapters` — user-authored chapter marks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<ChapterMark>,
@@ -611,6 +683,7 @@ impl WindowsFileRecord {
             title: self.title,
             poster_path: self.poster_path,
             bookmarks: self.bookmarks,
+            bookmark_labels: Vec::new(),
             chapters: self
                 .user_chapters
                 .into_iter()
@@ -1712,5 +1785,63 @@ mod tests {
             HistoryWriteResult::Changed
         );
         assert!(history.files.contains_key(&key));
+    }
+
+    #[test]
+    fn named_bookmarks_round_trip_rename_remove_and_private_gate() {
+        let mut history = History::default();
+        let key = "/media/chaptered.mkv";
+
+        assert_eq!(
+            history.add_named_bookmark(
+                key,
+                15.0,
+                Some("  Key scene  "),
+                100,
+                HistoryWriteMode::Private
+            ),
+            HistoryWriteResult::Suppressed
+        );
+        assert!(history.named_bookmarks(key).is_empty());
+
+        assert_eq!(
+            history.add_named_bookmark(
+                key,
+                15.0,
+                Some("  Key scene  "),
+                101,
+                HistoryWriteMode::Record
+            ),
+            HistoryWriteResult::Changed
+        );
+        assert_eq!(
+            history.add_named_bookmark(key, 5.0, None, 102, HistoryWriteMode::Record),
+            HistoryWriteResult::Changed
+        );
+        assert_eq!(
+            history.named_bookmarks(key),
+            vec![(5.0, None), (15.0, Some("Key scene".to_owned()))]
+        );
+
+        let json = serde_json::to_string(&history).expect("serialize");
+        let reloaded = History::load(&json).expect("reload");
+        assert_eq!(reloaded.named_bookmarks(key), history.named_bookmarks(key));
+
+        assert_eq!(
+            history.rename_bookmark(key, 15.0, "Private edit", 103, HistoryWriteMode::Private),
+            HistoryWriteResult::Suppressed
+        );
+        assert_eq!(
+            history.rename_bookmark(key, 15.0, "Climax", 104, HistoryWriteMode::Record),
+            HistoryWriteResult::Changed
+        );
+        assert_eq!(
+            history.named_bookmarks(key),
+            vec![(5.0, None), (15.0, Some("Climax".to_owned()))]
+        );
+
+        assert!(history.remove_bookmark(key, 15.0));
+        assert_eq!(history.named_bookmarks(key), vec![(5.0, None)]);
+        assert!(history.files[key].bookmark_labels.is_empty());
     }
 }

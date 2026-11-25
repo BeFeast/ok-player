@@ -75,12 +75,19 @@ HISTORY_CONTROLS = {
 }
 HISTORY_RETENTION = "history-privacy-retention"
 HISTORY_RETENTION_PHASES = ("configure", "relaunch")
+CHAPTERS_CONTROLS = {
+    "chapters-panel": ("chapter_arrows_disabled", {"chapters_panel:osc_chapter_arrows"}),
+    "bookmarks": ("bookmark_private_guard_disabled", {"bookmarks:private_guard"}),
+}
+BOOKMARKS = "bookmarks"
+BOOKMARKS_PHASES = ("edit", "relaunch")
 ACTION_CONTROLS = {
     **TRANSPORT_CONTROLS,
     **OPEN_CONTROLS,
     **ABOUT_CONTROLS,
     **QUEUE_CONTROLS,
     **HISTORY_CONTROLS,
+    **CHAPTERS_CONTROLS,
     "window-chrome": ("title_misaligned", {f"window_chrome:alignment:{checkpoint}"
                                          for checkpoint in ("welcome", "playing", "revealed")}),
     "welcome-return": ("inactive_video_visible", {f"welcome_return:canvas:{checkpoint}" for checkpoint in
@@ -178,7 +185,9 @@ def read_scenario(path):
                "integration_link_open", "integration_link_queue", "integration_link_reject",
                "integration_link_disable", "integration_media_playing", "integration_media_remote_control",
                "integration_companion_launch", "integration_browser_bridge",
-               "integration_settings_page", "integration_toggle_scheme_ui"}
+               "integration_settings_page", "integration_toggle_scheme_ui",
+               "chapters_open_populated", "chapters_jump_and_arrows", "chapters_folder_page_keys",
+               "bookmarks_add_rename_and_jump", "bookmarks_reopen_private_delete_and_unwritable"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -201,6 +210,8 @@ def read_scenario(path):
             raise ValueError("History retention steps require a relaunch phase")
         if spec["id"] == PLAYBACK_SETTINGS and step.get("phase") not in PLAYBACK_SETTINGS_PHASES:
             raise ValueError("Playback Settings steps require a relaunch phase")
+        if spec["id"] == BOOKMARKS and step.get("phase") not in BOOKMARKS_PHASES:
+            raise ValueError("Bookmarks steps require a relaunch phase")
         if step["action"] not in actions:
             raise ValueError(f"Unsupported action {step['action']!r}")
         if step["action"] in {"seek", "seek_mini", "music_seek", "lyrics_advance", "lyrics_seek_back", "play_to"} and not isinstance(step.get("seconds"), (float, int)):
@@ -214,7 +225,7 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
-                                           "track_panel",
+                                           "track_panel", "chapters_panel",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
@@ -233,6 +244,7 @@ def read_scenario(path):
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
                                "modes-a.mp4", "playback-eligible.mp4",
+                               "01-chaptered.mkv", "bookmarks-clip.mkv",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -248,6 +260,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-lookup":
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
+    elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
+        video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "S01E01.mp4":
         video = queue_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "modes-a.mp4":
@@ -560,6 +574,68 @@ def playback_settings_fixtures(ffmpeg, temporary, provenance):
     provenance["playback/playback-eligible.mp4"] = digest(eligible)
     provenance["playback/playback-ineligible.mp4"] = digest(ineligible)
     return eligible
+
+
+def chapters_fixtures(ffmpeg, temporary, scenario_id, provenance):
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if scenario_id == "chapters-panel":
+        folder = temporary / "chapters"
+        folder.mkdir()
+        chaptered = folder / "01-chaptered.mkv"
+        chapterless = folder / "02-chapterless.mp4"
+        meta = temporary / "chapters-panel.ffmetadata"
+        meta.write_text(
+            ";FFMETADATA1\n"
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6000\ntitle=Cold Open\n"
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=6000\nEND=12000\ntitle=Main Titles\n"
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=12000\nEND=18000\ntitle=The Confrontation\n",
+            encoding="utf-8",
+        )
+        command(*prefix,
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=6",
+                "-f", "lavfi", "-i", "smptebars=s=640x360:r=24:d=6",
+                "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=640x360:r=24:d=6",
+                "-i", str(meta),
+                "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                "-map", "[v]", "-map_chapters", "3",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+                "-fflags", "+bitexact", "-flags", "+bitexact",
+                str(chaptered), timeout=120)
+        command(*prefix,
+                "-f", "lavfi", "-i", "smptebars=s=640x360:r=24:d=8",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+                "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                "-movflags", "+faststart",
+                str(chapterless))
+        provenance["chapters/01-chaptered.mkv"] = digest(chaptered)
+        provenance["chapters/02-chapterless.mp4"] = digest(chapterless)
+        return chaptered
+
+    folder = temporary / "bookmarks"
+    folder.mkdir()
+    clip = folder / "bookmarks-clip.mkv"
+    meta = temporary / "bookmarks.ffmetadata"
+    meta.write_text(
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=9000\ntitle=Opening\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=9000\nEND=18000\ntitle=Second Act\n",
+        encoding="utf-8",
+    )
+    command(*prefix,
+            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=6",
+            "-f", "lavfi", "-i", "smptebars=s=640x360:r=24:d=6",
+            "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=640x360:r=24:d=6",
+            "-i", str(meta),
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map", "[v]", "-map_chapters", "3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+            "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+            "-fflags", "+bitexact", "-flags", "+bitexact",
+            str(clip), timeout=120)
+    provenance["bookmarks/bookmarks-clip.mkv"] = digest(clip)
+    return clip
 
 
 def track_fixtures(ffmpeg, video, provenance):
@@ -1488,6 +1564,31 @@ def run_playback_settings_appearance(executable, scenario, video, profile, outpu
     }
 
 
+def run_bookmarks_appearance(executable, scenario, video, profile, output, folder, appearance, negative_control):
+    phases = []
+    for phase in BOOKMARKS_PHASES:
+        phase_dir = folder / phase
+        phase_dir.mkdir()
+        result = run_process(executable, scenario, video, profile, output, phase_dir,
+                             appearance, negative_control, phase)
+        if result["status"] not in {"passed", "failed"}:
+            return result
+        phases.append(result)
+    last = phases[-1]
+    if not all(case.get("source_sha") == last.get("source_sha") and case.get("control") == last.get("control")
+               for case in phases):
+        return {**last, "status": "error", "error": "Bookmarks relaunches used different builds or controls"}
+    failures = [failure for case in phases for failure in case["assertion_failures"]]
+    return {
+        **last, "status": "failed" if failures else "passed",
+        "exit_code": int(bool(failures)),
+        "processes": [{"pid": case["pid"], "phase": case["phase"], "status": case["status"],
+                       "exit_code": case["exit_code"]} for case in phases],
+        "assertion_failures": failures,
+        "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
+    }
+
+
 def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control):
     folder = output / appearance
     folder.mkdir()
@@ -1538,6 +1639,10 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
         }
     if scenario.stem == PLAYBACK_SETTINGS:
         return run_playback_settings_appearance(
+            executable, scenario, video, profile, output, folder, appearance, negative_control
+        )
+    if scenario.stem == BOOKMARKS:
+        return run_bookmarks_appearance(
             executable, scenario, video, profile, output, folder, appearance, negative_control
         )
     if scenario.stem != SETTINGS:
@@ -1678,7 +1783,7 @@ def main():
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
                 if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
-                                  "compact-music", "lyrics-sidecar", "lyrics-lookup"} and any(
+                                  *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

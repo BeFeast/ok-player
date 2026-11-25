@@ -11,6 +11,7 @@
 //!
 //! The session decides; a shell only renders what it reports.
 
+pub mod chapters;
 mod coalesce;
 pub mod commands;
 mod engine;

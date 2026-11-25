@@ -24,6 +24,7 @@ use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
+use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
@@ -522,6 +523,7 @@ impl Session {
                 }
                 _ => rejected(RejectReason::Malformed),
             },
+            Route::Chapters(action) => state.dispatch_chapters(engine, action),
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings => rejected(RejectReason::Malformed),
             Route::Player(_) => {
@@ -601,6 +603,17 @@ impl Session {
                     view: state.playlist.queue_view(snapshot.title.as_deref()),
                 })
             }
+            Query::Chapters {} => self.with_refreshed_state(|state, snapshot| {
+                let bookmarks = snapshot
+                    .source
+                    .as_ref()
+                    .filter(|source| source.kind == crate::protocol::SourceKind::Local)
+                    .map(|source| state.history.bookmarks_for(&source.to_item()))
+                    .unwrap_or_default();
+                QueryResult::Chapters {
+                    view: ChaptersView::project(snapshot, &bookmarks, state.history.is_private()),
+                }
+            }),
             Query::AudioMetadata {} => {
                 let state = lock(&self.shared.state);
                 QueryResult::AudioMetadata {
@@ -1015,6 +1028,152 @@ impl State {
 
     fn history_action(&mut self, action: &HistoryAction) -> HistoryActionResult {
         self.history.act(action, &mut self.queue)
+    }
+
+    fn dispatch_chapters(
+        &mut self,
+        engine: &dyn Engine,
+        action: &ChaptersAction,
+    ) -> DispatchResult {
+        self.refresh(engine, Instant::now());
+        let snapshot = self.queue.published().clone();
+        match action {
+            ChaptersAction::Select { index } => {
+                if snapshot.source.is_none() {
+                    return rejected(RejectReason::NoActiveMedia);
+                }
+                let Some(chapter) = snapshot.chapters.get(*index) else {
+                    return DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message: format!("chapter index {index} is out of range"),
+                    };
+                };
+                if !chapter.time.is_finite() {
+                    return rejected(RejectReason::NotFinite);
+                }
+                let seek = Command::Seek {
+                    seconds: chapter.time.max(0.0),
+                    mode: crate::protocol::SeekMode::Absolute,
+                    precision: crate::protocol::SeekPrecision::Exact,
+                };
+                self.forward(engine, &seek)
+            }
+            ChaptersAction::Previous {} | ChaptersAction::Next {} => {
+                if snapshot.source.is_none() {
+                    return rejected(RejectReason::NoActiveMedia);
+                }
+                let delta = if matches!(action, ChaptersAction::Previous {}) {
+                    -1
+                } else {
+                    1
+                };
+                let Some(target) = chapters::jump_time(&snapshot, delta) else {
+                    return DispatchResult::NoOp {};
+                };
+                let seek = Command::Seek {
+                    seconds: target,
+                    mode: crate::protocol::SeekMode::Absolute,
+                    precision: crate::protocol::SeekPrecision::Exact,
+                };
+                self.forward(engine, &seek)
+            }
+            ChaptersAction::JumpBookmark { time } => {
+                if !time.is_finite() {
+                    return rejected(RejectReason::NotFinite);
+                }
+                if *time < 0.0 {
+                    return DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message: "bookmark time must not be negative".to_owned(),
+                    };
+                }
+                let seek = Command::Seek {
+                    seconds: *time,
+                    mode: crate::protocol::SeekMode::Absolute,
+                    precision: crate::protocol::SeekPrecision::Exact,
+                };
+                self.forward(engine, &seek)
+            }
+            ChaptersAction::AddBookmark { time, title } => {
+                let result = match &snapshot.source {
+                    None => ChaptersActionResult::Failed {
+                        message: "Open media first".to_owned(),
+                    },
+                    Some(source) if source.kind != crate::protocol::SourceKind::Local => {
+                        ChaptersActionResult::Failed {
+                            message: "Bookmarks need a local file".to_owned(),
+                        }
+                    }
+                    Some(source) => {
+                        let position = time
+                            .or(snapshot.time_pos)
+                            .filter(|value| value.is_finite() && *value >= 0.0);
+                        match position {
+                            Some(position) => self.history.add_bookmark(
+                                &source.to_item(),
+                                position,
+                                title.as_deref(),
+                                &mut self.queue,
+                            ),
+                            None => ChaptersActionResult::Failed {
+                                message: "Open media first".to_owned(),
+                            },
+                        }
+                    }
+                };
+                DispatchResult::Chapters { result }
+            }
+            ChaptersAction::RenameBookmark { time, title } => {
+                let result = match &snapshot.source {
+                    None => ChaptersActionResult::Failed {
+                        message: "Open media first".to_owned(),
+                    },
+                    Some(source) if source.kind != crate::protocol::SourceKind::Local => {
+                        ChaptersActionResult::Failed {
+                            message: "Bookmarks need a local file".to_owned(),
+                        }
+                    }
+                    Some(source) => {
+                        if !time.is_finite() || *time < 0.0 {
+                            ChaptersActionResult::Failed {
+                                message: "Invalid bookmark time".to_owned(),
+                            }
+                        } else {
+                            self.history.rename_bookmark(
+                                &source.to_item(),
+                                *time,
+                                title,
+                                &mut self.queue,
+                            )
+                        }
+                    }
+                };
+                DispatchResult::Chapters { result }
+            }
+            ChaptersAction::RemoveBookmark { time } => {
+                let result = match &snapshot.source {
+                    None => ChaptersActionResult::Failed {
+                        message: "Open media first".to_owned(),
+                    },
+                    Some(source) if source.kind != crate::protocol::SourceKind::Local => {
+                        ChaptersActionResult::Failed {
+                            message: "Bookmarks need a local file".to_owned(),
+                        }
+                    }
+                    Some(source) => {
+                        if !time.is_finite() || *time < 0.0 {
+                            ChaptersActionResult::Failed {
+                                message: "Invalid bookmark time".to_owned(),
+                            }
+                        } else {
+                            self.history
+                                .remove_bookmark(&source.to_item(), *time, &mut self.queue)
+                        }
+                    }
+                };
+                DispatchResult::Chapters { result }
+            }
+        }
     }
 
     fn commit_trashed_history(
@@ -3248,6 +3407,8 @@ mod tests {
         }
     }
 
+    /// Chapters and persistent bookmarks through the session.
+    mod chapters;
     /// The open panel's types and the plan for opened paths, through the session.
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.

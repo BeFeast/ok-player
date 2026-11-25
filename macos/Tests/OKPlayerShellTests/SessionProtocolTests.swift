@@ -89,6 +89,13 @@ final class SessionProtocolTests: XCTestCase {
         "playlist-command-set-shuffle-unseeded.json": .playlist(action: .setShuffle(enabled: false)),
         "playlist-command-set-auto-advance.json": .playlist(action: .setAutoAdvance(enabled: false)),
         "playlist-command-save-m3u.json": .playlist(action: .savePlaylist(path: "/Users/example/Music/queue.m3u")),
+        "chapters/command-select.json": .chapters(action: .select(index: 2)),
+        "chapters/command-previous.json": .chapters(action: .previous),
+        "chapters/command-next.json": .chapters(action: .next),
+        "chapters/command-add-bookmark.json": .chapters(action: .addBookmark(time: 42.5, title: "Key scene")),
+        "chapters/command-rename-bookmark.json": .chapters(action: .renameBookmark(time: 42.5, title: "Climax")),
+        "chapters/command-remove-bookmark.json": .chapters(action: .removeBookmark(time: 42.5)),
+        "chapters/command-jump-bookmark.json": .chapters(action: .jumpBookmark(time: 42.5)),
     ]
 
     static let replies: [String: DispatchResult] = [
@@ -101,6 +108,10 @@ final class SessionProtocolTests: XCTestCase {
         "history/reply-unchanged.json": .history(result: .unchanged),
         "history/reply-failed.json": .history(result: .failed(message: "the history could not be saved: Permission denied")),
         "playlist-reply-applied.json": .applied,
+        "chapters/reply-done.json": .chapters(result: .done(message: "Bookmarked 00:42")),
+        "chapters/reply-unchanged.json": .chapters(result: .unchanged(message: "Bookmark already here")),
+        "chapters/reply-suppressed.json": .chapters(result: .suppressed(message: "Private session — bookmark not saved")),
+        "chapters/reply-failed.json": .chapters(result: .failed(message: "Couldn’t save bookmark: Permission denied")),
     ]
 
     static let queries: [String: Query] = [
@@ -112,6 +123,7 @@ final class SessionProtocolTests: XCTestCase {
         "history/query-welcome-shelf.json": .history(query: .welcomeShelf(limit: 8, utcOffsetSeconds: 7200)),
         "history/query-privacy.json": .history(query: .privacy),
         "playlist-query.json": .playlist,
+        "chapters/query-chapters.json": .chapters,
     ]
 
     func testAudioMetadataReply() throws {
@@ -141,6 +153,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(ShortcutKeyTests.fixtures)
             .union(LyricsTests.fixtures)
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
+            .union(["chapters/query-reply-chapters.json"])
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }

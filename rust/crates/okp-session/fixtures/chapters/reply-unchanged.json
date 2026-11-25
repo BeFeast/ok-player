@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "chapters": {
+      "result": {
+        "unchanged": {
+          "message": "Bookmark already here"
+        }
+      }
+    }
+  }
+}

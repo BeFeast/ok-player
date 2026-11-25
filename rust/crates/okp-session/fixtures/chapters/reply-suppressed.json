@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "chapters": {
+      "result": {
+        "suppressed": {
+          "message": "Private session — bookmark not saved"
+        }
+      }
+    }
+  }
+}

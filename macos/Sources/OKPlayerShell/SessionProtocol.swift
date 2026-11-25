@@ -122,6 +122,8 @@ enum Command: Codable, Equatable {
     case handleLaunchArgs(args: [String], origin: LinkOrigin)
     /// Enable or disable handling incoming `ok-player://` links in OK Player.
     case setUriSchemeHandling(enabled: Bool)
+    /// Chapter selection/navigation and persistent bookmark management.
+    case chapters(action: ChaptersAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -149,6 +151,8 @@ enum DispatchResult: Codable, Equatable {
     case perform
     /// The answer to a `history` command.
     case history(result: HistoryActionResult)
+    /// The answer to a bookmark mutation inside a `chapters` command.
+    case chapters(result: ChaptersActionResult)
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report the
     /// effect.
@@ -190,6 +194,8 @@ enum Query: Codable, Equatable {
     /// The playlist as it is now.
     case playlist
     case queueView
+    /// Chapters, current chapter, OSC chapter step eligibility, and bookmarks.
+    case chapters
     /// What the transport controls show; with `at`, the readout at that position.
     case transport(at: Double? = nil)
     case oscLayout(width: Int, spacing: Int, padding: Int, slots: [OscSlotMeasure])
@@ -237,6 +243,7 @@ enum QueryResult: Codable, Equatable {
     case history(result: HistoryQueryResult)
     case playlist(playlist: PlaylistState)
     case queueView(view: UpNextList)
+    case chapters(view: ChaptersView)
     case transport(transport: TransportView)
     case oscLayout(layout: OscBarLayout)
     case statusSurface(surface: StatusSurface)

@@ -1,0 +1,412 @@
+import AppKit
+
+@MainActor
+extension VerifyRun {
+    private var sidePanel: UpNextPanel { app.upNext.panel }
+    private var chaptersPane: ChaptersPane { app.upNext.panel.chaptersPane }
+    private var chapterlessClip: URL {
+        options.fixture.deletingLastPathComponent().appendingPathComponent("02-chapterless.mp4")
+    }
+
+    func performChaptersStep(_ step: VerificationScenario.Step) async throws {
+        switch step.action {
+        case .chaptersOpenPopulated:
+            try await chaptersOpenPopulated()
+        case .chaptersJumpAndArrows:
+            try await chaptersJumpAndArrows()
+        case .chaptersFolderPageKeys:
+            try await chaptersFolderPageKeys()
+        case .bookmarksAddRenameAndJump:
+            try await bookmarksAddRenameAndJump()
+        case .bookmarksReopenPrivateDeleteAndUnwritable:
+            try await bookmarksReopenPrivateDeleteAndUnwritable()
+        case .capture:
+            guard let name = step.name, step.expect == .chaptersPanel else {
+                throw VerifyError("Chapters capture lacks a name or chapters_panel expectation")
+            }
+            try await captureChapters(name)
+        default:
+            throw VerifyError("Unsupported chapters step \(step.action.rawValue)")
+        }
+    }
+
+    private func positionStandardWindow() {
+        if let area = app.window.screen?.visibleFrame {
+            let width = min(1280, area.width)
+            let height = min(800, area.height)
+            app.window.setFrame(NSRect(x: area.midX - width / 2, y: area.midY - height / 2,
+                                       width: width, height: height), display: true)
+        }
+    }
+
+    // MARK: chapters-panel
+
+    private func chaptersOpenPopulated() async throws {
+        let before = swaps
+        app.application(NSApp, open: [options.fixture])
+        try await wait("chaptered fixture loaded with 3 chapters and 2-item folder playlist") {
+            self.snapshot.source?.location == self.options.fixture.path &&
+                self.snapshot.status == .playing && self.swaps > before &&
+                self.chaptersPane.view.chapters.count == 3 &&
+                !self.sidePanel.list.scanning && self.sidePanel.list.rows.count == 2
+        }
+
+        positionStandardWindow()
+        app.osc.noteActivity()
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused before populated chapters capture") { self.snapshot.status == .paused }
+        let seekSwaps = swaps
+        try seek(1.5)
+        try await wait("playhead inside chapter 0 at 1.5 s") {
+            abs((self.snapshot.timePos ?? -1) - 1.5) <= 0.20 && self.swaps > seekSwaps &&
+                self.chaptersPane.view.currentIndex == 0
+        }
+
+        app.upNext.button.performClick(nil)
+        guard app.upNext.isShown, sidePanel.selectedTab == .chapters else {
+            throw VerifyError("The OSC did not open the Chapters tab")
+        }
+        app.window.contentView?.layoutSubtreeIfNeeded()
+
+        let titles = chaptersPane.view.chapters.map(\.title)
+        if titles != ["Cold Open", "Main Titles", "The Confrontation"] ||
+            chaptersPane.chaptersHeadingLabel.stringValue != "CHAPTERS · 3" ||
+            chaptersPane.view.currentIndex != 0 ||
+            !chaptersPane.chapterRows[0].row.isCurrent ||
+            app.osc.previousButton.isEnabled ||
+            !app.osc.nextButton.isEnabled ||
+            app.osc.previousButton.toolTip != "Previous chapter" ||
+            app.osc.nextButton.toolTip != "Next chapter" {
+            failures.append("chapters_panel:initial_populated")
+        }
+    }
+
+    private func chaptersJumpAndArrows() async throws {
+        // 1. Click chapter 2 row ("The Confrontation", 12.0 s).
+        chaptersPane.chapterRows[2].activate()
+        try await wait("chapter row click jumped to chapter 2") {
+            self.chaptersPane.view.currentIndex == 2 &&
+                (self.snapshot.timePos ?? -1) >= 11.7 &&
+                self.app.osc.previousButton.isEnabled &&
+                !self.app.osc.nextButton.isEnabled
+        }
+
+        // 2. Click primary OSC Previous chapter arrow -> should seek to chapter 1 (6.0 s).
+        app.osc.previousButton.performClick(nil)
+        let movedBack = try await waitUntil(timeout: options.control == "chapter_arrows_disabled" ? 0.8 : 6.0) {
+            self.chaptersPane.view.currentIndex == 1 &&
+                abs((self.snapshot.timePos ?? -1) - 6.0) <= 0.45 &&
+                self.app.osc.previousButton.isEnabled &&
+                self.app.osc.nextButton.isEnabled
+        }
+        if !movedBack {
+            failures.append("chapters_panel:osc_chapter_arrows")
+            return
+        }
+
+        // 3. Click primary OSC Next chapter arrow -> should seek back to chapter 2 (12.0 s).
+        app.osc.nextButton.performClick(nil)
+        let movedForward = try await waitUntil(timeout: 6.0) {
+            self.chaptersPane.view.currentIndex == 2 &&
+                abs((self.snapshot.timePos ?? -1) - 12.0) <= 0.45 &&
+                self.app.osc.previousButton.isEnabled &&
+                !self.app.osc.nextButton.isEnabled
+        }
+        if !movedForward {
+            failures.append("chapters_panel:osc_chapter_arrows")
+        }
+    }
+
+    private func chaptersFolderPageKeys() async throws {
+        guard let video = app.video else { throw VerifyError("Video view unavailable") }
+        _ = app.window.makeFirstResponder(video)
+
+        // PageDown selects the next playlist item (02-chapterless.mp4).
+        try pressKey("\u{F72D}", code: 121)
+        try await wait("PageDown switched to chapterless clip") {
+            self.snapshot.source?.location == self.chapterlessClip.path &&
+                (self.snapshot.status == .playing || self.snapshot.status == .paused) &&
+                self.chaptersPane.view.chapters.isEmpty
+        }
+
+        // PageUp returns to the previous playlist item (01-chaptered.mkv).
+        try pressKey("\u{F72C}", code: 116)
+        try await wait("PageUp returned to chaptered clip") {
+            self.snapshot.source?.location == self.options.fixture.path &&
+                (self.snapshot.status == .playing || self.snapshot.status == .paused) &&
+                self.chaptersPane.view.chapters.count == 3
+        }
+
+        // PageDown again to inspect the honest empty Chapters state on the chapterless clip.
+        try pressKey("\u{F72D}", code: 121)
+        try await wait("PageDown returned to chapterless clip") {
+            self.snapshot.source?.location == self.chapterlessClip.path &&
+                (self.snapshot.status == .playing || self.snapshot.status == .paused) &&
+                self.chaptersPane.view.chapters.isEmpty
+        }
+        if snapshot.status != .paused {
+            _ = app.client?.dispatch(.setPaused(paused: true))
+            try await wait("paused on chapterless clip") { self.snapshot.status == .paused }
+        }
+        let before = swaps
+        try seek(1.5)
+        try await wait("chapterless reference frame at 1.5 s") {
+            abs((self.snapshot.timePos ?? -1) - 1.5) <= 0.25 && self.swaps > before
+        }
+        app.window.contentView?.layoutSubtreeIfNeeded()
+
+        if !chaptersPane.view.chapters.isEmpty ||
+            !chaptersPane.chapterRows.isEmpty ||
+            chaptersPane.emptyBox.isHidden ||
+            chaptersPane.emptyLabel.stringValue != "No chapters. Add a bookmark to mark moments." ||
+            chaptersPane.bookmarksHeadingLabel.stringValue != "BOOKMARKS · 0" ||
+            chaptersPane.addBookmarkButton.isHidden ||
+            app.osc.previousButton.isEnabled ||
+            app.osc.nextButton.isEnabled {
+            failures.append("chapters_panel:empty_state")
+        }
+    }
+
+    // MARK: bookmarks
+
+    private func bookmarksAddRenameAndJump() async throws {
+        let before = swaps
+        app.application(NSApp, open: [options.fixture])
+        try await wait("bookmarks fixture loaded with 2 chapters") {
+            self.snapshot.source?.location == self.options.fixture.path &&
+                self.snapshot.status == .playing && self.swaps > before &&
+                self.chaptersPane.view.chapters.count == 2
+        }
+
+        positionStandardWindow()
+        app.osc.noteActivity()
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused before adding bookmark") { self.snapshot.status == .paused }
+        let seekSwaps = swaps
+        try seek(4.5)
+        try await wait("playhead positioned at 4.5 s") {
+            abs((self.snapshot.timePos ?? -1) - 4.5) <= 0.20 && self.swaps > seekSwaps
+        }
+
+        app.upNext.button.performClick(nil)
+        guard app.upNext.isShown, sidePanel.selectedTab == .chapters else {
+            throw VerifyError("The OSC did not open the Chapters tab for bookmarks")
+        }
+
+        // Add a bookmark at 4.5 s via the panel button.
+        chaptersPane.addBookmarkButton.performClick(nil)
+        try await wait("bookmark added with real decoded thumbnail") {
+            self.chaptersPane.view.bookmarks.count == 1 &&
+                self.chaptersPane.bookmarksHeadingLabel.stringValue == "BOOKMARKS · 1" &&
+                self.chaptersPane.bookmarkRows.first?.hasDecodedThumbnail == true
+        }
+
+        // Rename the bookmark inline to "Key scene".
+        guard let row = chaptersPane.bookmarkRows.first else {
+            throw VerifyError("Bookmark row missing after add")
+        }
+        row.renameButton.performClick(nil)
+        guard row.isEditing else {
+            failures.append("bookmarks:inline_rename")
+            return
+        }
+        row.renameField.stringValue = "Key scene"
+        row.endEditing(commit: true)
+        try await wait("renamed bookmark reflected in panel") {
+            self.chaptersPane.view.bookmarks.first?.title == "Key scene" &&
+                self.chaptersPane.bookmarkRows.first?.titleLabel.stringValue == "Key scene" &&
+                self.chaptersPane.bookmarkRows.first?.hasDecodedThumbnail == true
+        }
+
+        // Move playhead into Chapter 1 (12.0 s) for the populated capture, then verify jump back.
+        let awaySwaps = swaps
+        try seek(12.0)
+        try await wait("playhead moved to 12.0 s inside chapter 1") {
+            abs((self.snapshot.timePos ?? -1) - 12.0) <= 0.25 && self.swaps > awaySwaps &&
+                self.chaptersPane.view.currentIndex == 1
+        }
+        app.window.contentView?.layoutSubtreeIfNeeded()
+
+        if app.osc.scrubber.bookmarkTicks.count != 1 {
+            failures.append("bookmarks:timeline_tick")
+        }
+    }
+
+    private func bookmarksReopenPrivateDeleteAndUnwritable() async throws {
+        let before = swaps
+        app.application(NSApp, open: [options.fixture])
+        try await wait("reopened bookmarks fixture in fresh process") {
+            self.snapshot.source?.location == self.options.fixture.path &&
+                self.snapshot.status == .playing && self.swaps > before &&
+                self.chaptersPane.view.chapters.count == 2
+        }
+
+        positionStandardWindow()
+        app.osc.noteActivity()
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused after reopen") { self.snapshot.status == .paused }
+        app.upNext.button.performClick(nil)
+        guard app.upNext.isShown, sidePanel.selectedTab == .chapters else {
+            throw VerifyError("Chapters tab did not open on relaunch")
+        }
+
+        // 1. Verify named bookmark and thumbnail survived relaunch.
+        let persisted = try await waitUntil(timeout: 6.0) {
+            self.chaptersPane.view.bookmarks.count == 1 &&
+                self.chaptersPane.view.bookmarks[0].title == "Key scene" &&
+                abs(self.chaptersPane.view.bookmarks[0].time - 4.5) <= 0.35 &&
+                self.chaptersPane.bookmarkRows.first?.hasDecodedThumbnail == true
+        }
+        if !persisted {
+            failures.append("bookmarks:relaunch_persistence")
+        }
+
+        // 2. Seek away to 12.0 s, then click the bookmark row and verify jump back to saved time.
+        try seek(12.0)
+        try await wait("positioned at 12.0 s before bookmark jump") {
+            abs((self.snapshot.timePos ?? -1) - 12.0) <= 0.30
+        }
+        let expectedTime = chaptersPane.view.bookmarks.first?.time ?? 4.5
+        chaptersPane.bookmarkRows.first?.jump()
+        let jumped = try await waitUntil(timeout: 6.0) {
+            abs((self.snapshot.timePos ?? -1) - expectedTime) <= 0.30
+        }
+        if !jumped {
+            failures.append("bookmarks:jump")
+        }
+
+        // 3. Repeat add and rename while Private Session is active.
+        guard app.commands.run("private-session") == .performed else {
+            throw VerifyError("Could not enable Private Session")
+        }
+        try await wait("Private Session active in Chapters view") {
+            self.chaptersPane.view.privateSession && !self.chaptersPane.privacyBanner.isHidden
+        }
+        try seek(14.0)
+        try await wait("positioned at 14.0 s while private") {
+            abs((self.snapshot.timePos ?? -1) - 14.0) <= 0.30
+        }
+
+        chaptersPane.addBookmarkButton.performClick(nil)
+        _ = try await waitUntil(timeout: 0.6) { self.chaptersPane.view.bookmarks.count > 1 }
+        let addedWhilePrivate = chaptersPane.view.bookmarks.count != 1
+        let suppressedAdd: Bool = {
+            if case .suppressed = app.upNext.lastChaptersActionResult { return true }
+            return false
+        }()
+        if addedWhilePrivate || !suppressedAdd {
+            failures.append("bookmarks:private_guard")
+            // Clean up any stray mark created by the negative control so later steps stay isolated.
+            for mark in chaptersPane.view.bookmarks where abs(mark.time - expectedTime) >= 0.5 {
+                _ = app.client?.dispatch(.chapters(action: .removeBookmark(time: mark.time)))
+            }
+            app.upNext.refreshChapters()
+        }
+
+        // Rename while private must also be suppressed.
+        chaptersPane.commitRename(at: expectedTime, title: "Private Rename")
+        let suppressedRename: Bool = {
+            if case .suppressed = app.upNext.lastChaptersActionResult { return true }
+            return false
+        }()
+        if !suppressedRename || chaptersPane.view.bookmarks.first?.title != "Key scene" {
+            failures.append("bookmarks:private_rename_guard")
+        }
+
+        // Turn Private Session back off.
+        guard app.commands.run("private-session") == .performed else {
+            throw VerifyError("Could not disable Private Session")
+        }
+        try await wait("Private Session disabled") { !self.chaptersPane.view.privateSession }
+
+        // 4. Delete the bookmark and verify it persists empty to history.json.
+        chaptersPane.bookmarkRows.first?.removeButton.performClick(nil)
+        try await wait("bookmark removed from panel") {
+            self.chaptersPane.view.bookmarks.isEmpty &&
+                self.chaptersPane.bookmarksHeadingLabel.stringValue == "BOOKMARKS · 0"
+        }
+        if !historyBookmarksEmpty() {
+            failures.append("bookmarks:delete_persistence")
+        }
+
+        // 5. Make data_dir unwritable and verify write failure is explicit and leaves 0 bookmarks.
+        let dataDir = options.profile.appendingPathComponent("data", isDirectory: true)
+        let savedError: Bool
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dataDir.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDir.path)
+            }
+            try seek(7.0)
+            try await wait("positioned at 7.0 s for unwritable storage test") {
+                abs((self.snapshot.timePos ?? -1) - 7.0) <= 0.30
+            }
+            chaptersPane.addBookmarkButton.performClick(nil)
+            let failedAction: Bool = {
+                if case .failed = app.upNext.lastChaptersActionResult { return true }
+                return false
+            }()
+            savedError = failedAction && !chaptersPane.errorBanner.isHidden &&
+                chaptersPane.view.bookmarks.isEmpty && historyBookmarksEmpty()
+        }
+        if !savedError {
+            failures.append("bookmarks:unwritable_storage")
+        }
+        app.window.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private func historyBookmarksEmpty() -> Bool {
+        let historyPath = options.profile.appendingPathComponent("data/history.json")
+        guard let data = try? Data(contentsOf: historyPath),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let files = json["files"] as? [String: Any] else { return true }
+        guard let entry = files[options.fixture.path] as? [String: Any] else { return true }
+        let marks = (entry["bookmarks"] as? [Any]) ?? []
+        let labels = (entry["bookmark_labels"] as? [Any]) ?? []
+        return marks.isEmpty && labels.isEmpty
+    }
+
+    private func captureChapters(_ name: String) async throws {
+        guard let root = app.window.contentView, let video = app.video else {
+            throw VerifyError("The player window is unavailable", blocked: true)
+        }
+        _ = try await waitUntil(timeout: 3) {
+            root.layoutSubtreeIfNeeded()
+            let rect = self.sidePanel.convert(self.sidePanel.bounds, to: root)
+            let bar = self.app.osc.panel.convert(self.app.osc.panel.bounds, to: root)
+            return !self.sidePanel.isHidden && self.sidePanel.selectedTab == .chapters
+                && abs(rect.maxX - root.bounds.maxX) <= 0.5
+                && abs(rect.minY - bar.maxY - 2) <= 0.5
+                && abs(rect.width - 316) <= 0.5 && rect.height > 0
+        }
+        root.layoutSubtreeIfNeeded()
+        app.window.displayIfNeeded()
+        let rect = sidePanel.convert(sidePanel.bounds, to: root)
+        let bar = app.osc.panel.convert(app.osc.panel.bounds, to: root)
+        let frameWidth = Int((video.bounds.width * 2).rounded())
+        let frameHeight = Int((video.bounds.height * 2).rounded())
+        guard let frame = try await captureVideoFrame(video, width: frameWidth, height: frameHeight) else {
+            throw VerifyError("No decoded 2× video frame for chapters", blocked: true)
+        }
+        let width = Int((root.bounds.width * 2).rounded())
+        let height = Int((root.bounds.height * 2).rounded())
+        let compositor = await captureCompositor(width: width, height: height)
+        guard let image = compositor ?? windowComposite(root: root, video: video, frame: frame.image),
+              let bytes = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw VerifyError("Cannot capture the chapters window", blocked: true)
+        }
+        let filename = name + ".png"
+        try bytes.write(to: options.output.appendingPathComponent(filename))
+        observations.append([
+            "name": name, "png": filename, "render_scale": 2,
+            "capture": compositor == nil ? "app_composite_2x" : "window_compositor_2x",
+            "panel_bounds_points": dimensions(rect), "osc_rect_points": dimensions(bar),
+            "chapters": chaptersPane.view.chapters.map(\.title),
+            "current_chapter": chaptersPane.view.currentIndex as Any,
+            "bookmarks": chaptersPane.view.bookmarks.map(\.title),
+            "bookmark_thumbnails_loaded": chaptersPane.bookmarkRows.filter(\.hasDecodedThumbnail).count,
+            "empty_message": chaptersPane.view.emptyMessage as Any,
+            "error_banner": chaptersPane.errorBanner.isHidden ? "" : chaptersPane.errorBanner.text,
+        ])
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "chapters-panel",
+  "fixture": "01-chaptered.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "chapters_open_populated" },
+    { "action": "capture", "name": "chapters-populated", "expect": "chapters_panel" },
+    { "action": "chapters_jump_and_arrows" },
+    { "action": "chapters_folder_page_keys" },
+    { "action": "capture", "name": "chapters-empty", "expect": "chapters_panel" }
+  ]
+}

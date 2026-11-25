@@ -1,14 +1,24 @@
-//! Pure add/remove/sort/dedup logic for the user's per-file position bookmarks — the
-//! marks a viewer drops at the current playhead to jump back to later. Port of the
+//! Pure add/remove/rename/sort/dedup logic for the user's per-file position bookmarks —
+//! the marks a viewer drops at the current playhead to jump back to later. Port of the
 //! `AddBookmark`/`RemoveBookmark` mutators in `src/OkPlayer.Core/HistoryService.cs`; the
 //! `Bookmarks_AddDedupeRemove` case in `tests/OkPlayer.Tests/HistoryServiceTests.cs` is
 //! the executable spec. This is list math only over the seconds stored in
-//! [`crate::history::FileEntry::bookmarks`]; where the history document lives and how it
-//! is read/written stays behind the shell seam, exactly like [`crate::history`] itself.
-//!
-//! A bookmark is a bare timestamp (Windows `BookmarkEntry` carries only `Time`), so this
-//! module deliberately has no title/rename surface — that is the separate
-//! `UserChapters` story ([`crate::history::ChapterMark`]), not yet surfaced on Linux.
+//! [`crate::history::FileEntry::bookmarks`] and optional labels in
+//! [`crate::history::FileEntry::bookmark_labels`]; where the history document lives and
+//! how it is read/written stays behind the shell seam, exactly like [`crate::history`]
+//! itself.
+
+use serde::{Deserialize, Serialize};
+
+/// Display title used when a bookmark has no user-assigned label.
+pub const DEFAULT_BOOKMARK_TITLE: &str = "Bookmark";
+
+/// An optional user-assigned label for a bookmark timestamp.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BookmarkLabel {
+    pub time: f64,
+    pub title: String,
+}
 
 /// A new bookmark within this many seconds of an existing one is treated as the same
 /// spot and refused, so a double-tap at one position does not stack two marks. Mirrors
@@ -45,9 +55,104 @@ pub fn add(bookmarks: &mut Vec<f64>, time: f64) -> bool {
 /// at least one mark was dropped. Matching a small window (rather than exact equality)
 /// lets a row built from a formatted/rounded timestamp still find its stored mark.
 pub fn remove(bookmarks: &mut Vec<f64>, time: f64) -> bool {
+    if !time.is_finite() {
+        return false;
+    }
     let before = bookmarks.len();
     bookmarks.retain(|existing| (existing - time).abs() >= REMOVE_MATCH_EPSILON);
     bookmarks.len() != before
+}
+
+/// Normalize a user-provided bookmark title: collapse control characters and runs of
+/// whitespace, returning `None` when empty so callers fall back to
+/// [`DEFAULT_BOOKMARK_TITLE`].
+pub fn normalize_title(title: &str) -> Option<String> {
+    let cleaned = title
+        .split_whitespace()
+        .map(|part| {
+            part.chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>()
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Find the stored bookmark timestamp closest to `time` within [`REMOVE_MATCH_EPSILON`].
+pub fn find_time(bookmarks: &[f64], time: f64) -> Option<f64> {
+    if !time.is_finite() {
+        return None;
+    }
+    bookmarks
+        .iter()
+        .copied()
+        .filter(|existing| (existing - time).abs() < REMOVE_MATCH_EPSILON)
+        .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
+}
+
+/// Look up the user-assigned label for a bookmark at `time`.
+pub fn label_for(labels: &[BookmarkLabel], time: f64) -> Option<&str> {
+    if !time.is_finite() {
+        return None;
+    }
+    labels
+        .iter()
+        .filter(|entry| (entry.time - time).abs() < REMOVE_MATCH_EPSILON)
+        .min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        .map(|entry| entry.title.as_str())
+        .filter(|title| !title.is_empty())
+}
+
+/// Set or clear the user-assigned label for the stored bookmark matching `time`.
+/// Returns `true` when the labels list changed, `false` when no bookmark matched or the
+/// label was already identical.
+pub fn set_label(
+    bookmarks: &[f64],
+    labels: &mut Vec<BookmarkLabel>,
+    time: f64,
+    title: &str,
+) -> bool {
+    let Some(matched_time) = find_time(bookmarks, time) else {
+        return false;
+    };
+    let normalized = normalize_title(title);
+    let existing_index = labels
+        .iter()
+        .position(|entry| (entry.time - matched_time).abs() < REMOVE_MATCH_EPSILON);
+
+    match (existing_index, normalized) {
+        (Some(index), Some(clean)) => {
+            if labels[index].title == clean {
+                return false;
+            }
+            labels[index].time = matched_time;
+            labels[index].title = clean;
+            labels.sort_by(|a, b| a.time.total_cmp(&b.time));
+            true
+        }
+        (None, Some(clean)) => {
+            labels.push(BookmarkLabel {
+                time: matched_time,
+                title: clean,
+            });
+            labels.sort_by(|a, b| a.time.total_cmp(&b.time));
+            true
+        }
+        (Some(_), None) => remove_label(labels, matched_time),
+        (None, None) => false,
+    }
+}
+
+/// Remove every bookmark label within [`REMOVE_MATCH_EPSILON`] of `time`.
+pub fn remove_label(labels: &mut Vec<BookmarkLabel>, time: f64) -> bool {
+    if !time.is_finite() {
+        return false;
+    }
+    let before = labels.len();
+    labels.retain(|entry| (entry.time - time).abs() >= REMOVE_MATCH_EPSILON);
+    labels.len() != before
 }
 
 #[cfg(test)]
@@ -114,5 +219,33 @@ mod tests {
         assert_eq!(bookmarks, [100.0]);
         assert!(remove(&mut bookmarks, 100.0));
         assert!(bookmarks.is_empty());
+    }
+
+    #[test]
+    fn labels_normalize_set_update_and_clear() {
+        let bookmarks = vec![10.0, 42.0];
+        let mut labels = Vec::new();
+
+        assert_eq!(
+            normalize_title("  Key \n\t scene  "),
+            Some("Key scene".to_owned())
+        );
+        assert_eq!(normalize_title("   \t\r\n "), None);
+
+        assert!(set_label(&bookmarks, &mut labels, 42.004, "  Key scene  "));
+        assert_eq!(label_for(&labels, 42.0), Some("Key scene"));
+        assert!(!set_label(&bookmarks, &mut labels, 42.0, "Key scene"));
+
+        assert!(set_label(&bookmarks, &mut labels, 10.0, "Opening"));
+        assert_eq!(labels[0].time, 10.0);
+        assert_eq!(labels[1].time, 42.0);
+
+        assert!(!set_label(&bookmarks, &mut labels, 99.0, "Missing"));
+        assert!(set_label(&bookmarks, &mut labels, 42.0, "   "));
+        assert_eq!(label_for(&labels, 42.0), None);
+        assert!(!set_label(&bookmarks, &mut labels, 42.0, ""));
+
+        assert!(remove_label(&mut labels, 10.005));
+        assert!(labels.is_empty());
     }
 }

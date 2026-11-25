@@ -18,6 +18,9 @@ use okp_core::playlist::PlaylistItem;
 use okp_core::shortcuts::ShortcutAction;
 use serde::{Deserialize, Serialize};
 
+pub use crate::chapters::{
+    BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView,
+};
 pub use crate::commands::{
     CommandGroup, CommandMenu, CommandSurface, CommandSurfaceEntry, RegistryCommand, ShortcutRow,
 };
@@ -243,6 +246,10 @@ pub enum Command {
     SetUriSchemeHandling {
         enabled: bool,
     },
+    /// Chapter selection/navigation and persistent bookmark management.
+    Chapters {
+        action: ChaptersAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +304,8 @@ pub enum DispatchResult {
     Perform {},
     /// The answer to a `history` command.
     History { result: HistoryActionResult },
+    /// The answer to a bookmark mutation inside a `chapters` command.
+    Chapters { result: ChaptersActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report
     /// the effect.
@@ -425,6 +434,8 @@ pub enum Query {
     Playlist {},
     /// The Up Next panel, projected from the active playlist and media title.
     QueueView {},
+    /// The Chapters & Bookmarks panel and OSC chapter arrows.
+    Chapters {},
     /// What the transport controls show for that state; with `at`, the time
     /// readout at that position instead of the playhead (a scrubber drag).
     Transport {
@@ -533,6 +544,9 @@ pub enum QueryResult {
     },
     QueueView {
         view: crate::queue::QueueView,
+    },
+    Chapters {
+        view: ChaptersView,
     },
     Transport {
         transport: TransportView,
@@ -839,6 +853,7 @@ pub(crate) enum Route<'a> {
     /// with an `open`, so the command itself is never forwarded.
     Playlist(&'a PlaylistAction),
     Lyrics(&'a LyricsAction),
+    Chapters(&'a ChaptersAction),
     Settings,
     UrlResolver,
     Integration,
@@ -901,6 +916,7 @@ impl Command {
             Self::InvokeCommand { .. } => return Route::Registry,
             Self::Playlist { action } => return Route::Playlist(action),
             Self::Lyrics { action } => return Route::Lyrics(action),
+            Self::Chapters { action } => return Route::Chapters(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {

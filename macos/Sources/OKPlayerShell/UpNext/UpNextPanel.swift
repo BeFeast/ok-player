@@ -4,15 +4,21 @@ import AppKit
 final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     enum Tab: Int { case chapters, upNext }
 
-    var dispatch: ((Command) -> Void)?
+    var dispatch: ((Command) -> Void)? {
+        didSet { chaptersPane.dispatch = dispatch }
+    }
     var onClose: (() -> Void)?
     var onAddFiles: (() -> Void)?
     var onSavePlaylist: (() -> Void)?
     var onDragInvalidated: (() -> Void)?
-    weak var focusReturn: NSView?
+    weak var focusReturn: NSView? {
+        didSet { chaptersPane.focusReturn = focusReturn }
+    }
 
     private(set) var list = UpNextList()
     private(set) var selectedTab: Tab = .chapters
+    var chaptersView: ChaptersView { chaptersPane.view }
+    let chaptersPane = ChaptersPane()
     let chaptersButton = NSButton(title: "Chapters", target: nil, action: nil)
     let upNextButton = NSButton(title: "Up Next", target: nil, action: nil)
     let closeButton = TransportOverlay.iconButton("xmark", "Close Chapters & Up Next")
@@ -32,12 +38,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let queue = NSView()
     private let footerBar = NSView()
     private let footerDivider = NSView()
-    private let chapters = NSScrollView()
-    private let chapterText = NSTextField(wrappingLabelWithString: "No chapters in this file")
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
     private let nowPlayingIcon = UpNextThumbnail()
     private let scrollView = NSScrollView()
-    private var displayedChapters: [Chapter] = []
     private(set) var rowMenu: NSView?
     private var rowMenuItems: [NSMenuItem] = []
     var drag: (row: Int, list: UpNextList)?
@@ -83,15 +86,12 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    func showChapters(_ entries: [Chapter]) {
-        guard displayedChapters != entries else { return }
-        displayedChapters = entries
-        chapterText.stringValue = entries.isEmpty ? "No chapters in this file" :
-            entries.enumerated().map { index, chapter in
-                let seconds = chapter.time.isFinite ? Int(min(max(0, chapter.time), Double(Int32.max))) : 0
-                let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
-                return "\(time)    \(chapter.title ?? "Chapter \(index + 1)")"
-            }.joined(separator: "\n\n")
+    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil) {
+        chaptersPane.show(view, source: source, thumbnails: thumbnails)
+    }
+
+    func showBookmarkError(_ message: String?) {
+        chaptersPane.showBookmarkError(message)
     }
 
     func select(_ tab: Tab) {
@@ -121,7 +121,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 .foregroundColor: selected ? UpNextMaterial.link : UpNextMaterial.muted,
             ])
         }
-        chapters.isHidden = selectedTab != .chapters
+        chaptersPane.isHidden = selectedTab != .chapters
         queue.isHidden = selectedTab != .upNext
     }
 
@@ -340,7 +340,6 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         buildRows()
         buildFooter()
-        buildChapters()
         nowPlayingIcon.contentTintColor = NSColor.black.withAlphaComponent(0.58)
         emptyDetail.textColor = UpNextMaterial.muted
         emptyDetail.font = .systemFont(ofSize: 12)
@@ -348,7 +347,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         addFilesButton.target = self
         addFilesButton.action = #selector(addFilesChosen)
 
-        for view in [tabs, closeButton, queue, chapters] as [NSView] {
+        for view in [tabs, closeButton, queue, chaptersPane] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -387,10 +386,10 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             queue.leadingAnchor.constraint(equalTo: leadingAnchor),
             queue.trailingAnchor.constraint(equalTo: trailingAnchor),
             queue.bottomAnchor.constraint(equalTo: bottomAnchor),
-            chapters.topAnchor.constraint(equalTo: queue.topAnchor),
-            chapters.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 14),
-            chapters.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -14),
-            chapters.bottomAnchor.constraint(equalTo: queue.bottomAnchor, constant: -10),
+            chaptersPane.topAnchor.constraint(equalTo: queue.topAnchor),
+            chaptersPane.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 6),
+            chaptersPane.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -6),
+            chaptersPane.bottomAnchor.constraint(equalTo: queue.bottomAnchor, constant: -6),
 
             nowPlayingCard.topAnchor.constraint(equalTo: queue.topAnchor),
             nowPlayingCard.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 14),
@@ -521,27 +520,5 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         insertionLine.layer?.cornerRadius = 1
         insertionLine.isHidden = true
         scrollView.contentView.addSubview(insertionLine, positioned: .above, relativeTo: tableView)
-    }
-
-    private func buildChapters() {
-        chapterText.textColor = UpNextMaterial.ink
-        chapterText.font = .systemFont(ofSize: 13)
-        chapters.drawsBackground = false
-        chapters.hasVerticalScroller = true
-        chapters.autohidesScrollers = true
-        let page = NSView()
-        chapters.documentView = page
-        page.translatesAutoresizingMaskIntoConstraints = false
-        chapterText.translatesAutoresizingMaskIntoConstraints = false
-        page.addSubview(chapterText)
-        NSLayoutConstraint.activate([
-            page.leadingAnchor.constraint(equalTo: chapters.contentView.leadingAnchor),
-            page.topAnchor.constraint(equalTo: chapters.contentView.topAnchor),
-            page.widthAnchor.constraint(equalTo: chapters.contentView.widthAnchor),
-            chapterText.topAnchor.constraint(equalTo: page.topAnchor, constant: 5),
-            chapterText.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -5),
-            chapterText.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 6),
-            chapterText.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -6),
-        ])
     }
 }

@@ -1,0 +1,58 @@
+import Foundation
+
+// Chapters and bookmarks wire types mirroring rust/crates/okp-session/src/chapters.rs.
+
+enum ChaptersAction: Codable, Equatable {
+    case select(index: Int)
+    case previous
+    case next
+    case addBookmark(time: Double? = nil, title: String? = nil)
+    case renameBookmark(time: Double, title: String)
+    case removeBookmark(time: Double)
+    case jumpBookmark(time: Double)
+}
+
+enum ChaptersActionResult: Codable, Equatable {
+    case done(message: String)
+    case unchanged(message: String)
+    case suppressed(message: String)
+    case failed(message: String)
+
+    var message: String {
+        switch self {
+        case .done(let text), .unchanged(let text), .suppressed(let text), .failed(let text):
+            return text
+        }
+    }
+}
+
+struct ChapterRow: Codable, Equatable {
+    var index: Int
+    var time: Double
+    var title: String
+    var timeLabel: String
+    var isCurrent: Bool
+}
+
+struct BookmarkRow: Codable, Equatable {
+    var time: Double
+    var customTitle: String?
+    var title: String
+    var timeLabel: String
+}
+
+struct ChaptersView: Codable, Equatable {
+    var chapters: [ChapterRow] = []
+    var currentIndex: Int?
+    var canPrevious = false
+    var canNext = false
+    var chaptersHeading: String?
+    var emptyMessage: String?
+    var bookmarks: [BookmarkRow] = []
+    var bookmarksHeading: String?
+    var bookmarkTicks: [Double] = []
+    var bookmarksSupported = false
+    var canAddBookmark = false
+    var privateSession = false
+    var privacyNotice: String?
+}

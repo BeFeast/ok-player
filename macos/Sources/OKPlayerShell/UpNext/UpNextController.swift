@@ -11,10 +11,13 @@ import UniformTypeIdentifiers
 /// answers `perform`. It closes from the button, the menu item while it is enabled,
 /// or its own close button. Playlist events invalidate the shared queue view.
 final class UpNextController: NSObject {
+    enum ChapterStep { case previous, next }
+
     /// The registry command that shows and hides the panel.
     static let commandID = "chapters-up-next"
 
     let panel = UpNextPanel()
+    let bookmarkThumbnails = BookmarkThumbnails()
     /// The transport controls' Up Next button.
     let button = TransportOverlay.iconButton("list.bullet.rectangle", "Chapters & Up Next")
     /// Sends a command to the session.
@@ -25,6 +28,7 @@ final class UpNextController: NSObject {
     var isFullscreen: () -> Bool = { false }
     private(set) var isShown = false
     var onVisibilityChange: ((Bool) -> Void)?
+    var onChaptersChange: ((ChaptersView) -> Void)?
     var onQueueError: ((String) -> Void)?
     /// The verifier can supply a selection while exercising the same picker completion.
     var chooseFiles: ((QueueMode, @escaping ([URL]) -> Void) -> Void)?
@@ -33,12 +37,16 @@ final class UpNextController: NSObject {
     var verifyMovesDisabled = false
     var verifyAddDisabled = false
     var verifyAutoAdvanceDisabled = false
+    var verifyChapterArrowsDisabled = false
+    var verifyBookmarkPrivateGuardDisabled = false
+    private(set) var lastChaptersActionResult: ChaptersActionResult?
     private weak var standardRoot: NSView?
     private weak var standardBar: NSView?
     private var standardLayout: [NSLayoutConstraint] = []
     private var musicLayout: [NSLayoutConstraint] = []
     private var shownPlaylist = PlaylistState()
     private var shownTitle: String?
+    private var shownSource: MediaSource?
 
     override init() {
         super.init()
@@ -47,6 +55,16 @@ final class UpNextController: NSObject {
             guard let self else { return }
             if self.verifyMovesDisabled, case .playlist(action: .move) = command { return }
             if self.verifyAutoAdvanceDisabled, case .playlist(action: .setAutoAdvance) = command { return }
+            if self.verifyBookmarkPrivateGuardDisabled,
+               case .chapters(action: .addBookmark) = command,
+               self.panel.chaptersView.privateSession {
+                // Negative control: temporarily bypass private session to prove the verifier catches leaky writes.
+                _ = self.dispatch?(.history(action: .setPrivate(enabled: false)))
+                self.send(command)
+                _ = self.dispatch?(.history(action: .setPrivate(enabled: true)))
+                self.refreshChapters()
+                return
+            }
             self.send(command)
         }
         panel.onAddFiles = { [weak self] in self?.presentAddFiles(mode: .append) }
@@ -102,6 +120,7 @@ final class UpNextController: NSObject {
     /// it with `commands` before the session starts.
     func register(with commands: PlayerCommands) {
         commands.register(Self.commandID) { [weak self] in self?.registryCommandRan() }
+        commands.register("add-bookmark") { [weak self] in self?.addBookmarkAtCurrentPosition() }
         commands.register("add-to-queue") { [weak self] in self?.presentAddFiles(mode: .append) }
         commands.register("play-next") { [weak self] in self?.presentAddFiles(mode: .playNext) }
         commands.register("repeat-mode") { [weak self] in
@@ -119,6 +138,15 @@ final class UpNextController: NSObject {
         commands.register("save-playlist") { [weak self] in self?.presentSavePlaylist() }
     }
 
+    func stepChapter(_ step: ChapterStep) {
+        guard !verifyChapterArrowsDisabled else { return }
+        send(.chapters(action: step == .previous ? .previous : .next))
+    }
+
+    func addBookmarkAtCurrentPosition() {
+        panel.dispatch?(.chapters(action: .addBookmark(time: nil, title: nil)))
+    }
+
     /// `PlayerCommands` ran the command and the session handed it to this shell:
     /// show a hidden panel, hide a shown one. The registry already enabled it.
     func registryCommandRan() {
@@ -128,13 +156,21 @@ final class UpNextController: NSObject {
     /// The session reported a batch; `playlist` and `snapshot` are the store's state
     /// after it.
     func sessionChanged(playlist: PlaylistState, snapshot: SessionSnapshot, playlistChanged: Bool = false) {
-        panel.showChapters(snapshot.chapters)
+        shownSource = snapshot.source
+        refreshChapters(source: snapshot.source)
         guard playlistChanged || playlist != shownPlaylist || snapshot.title != shownTitle else { return }
         if case .queueView(let view)? = query?(.queueView) {
             shownPlaylist = playlist
             shownTitle = snapshot.title
             panel.show(view)
         }
+    }
+
+    func refreshChapters(source: MediaSource? = nil) {
+        guard case .chapters(let view)? = query?(.chapters) else { return }
+        let resolvedSource = source ?? shownSource
+        panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails)
+        onChaptersChange?(view)
     }
 
     private func presentAddFiles(mode: QueueMode) {
@@ -177,9 +213,27 @@ final class UpNextController: NSObject {
     }
 
     private func send(_ command: Command) {
-        switch dispatch?(command) {
-        case .rejected(_, let message), .failed(_, let message): onQueueError?(message)
-        default: break
+        let reply = dispatch?(command)
+        switch reply {
+        case .rejected(_, let message), .failed(_, let message):
+            onQueueError?(message)
+        case .chapters(let result):
+            lastChaptersActionResult = result
+            switch result {
+            case .done(let message):
+                panel.showBookmarkError(nil)
+                if !message.isEmpty { onQueueError?(message) }
+                refreshChapters()
+            case .unchanged(let message):
+                panel.showBookmarkError(nil)
+                if !message.isEmpty { onQueueError?(message) }
+            case .suppressed(let message), .failed(let message):
+                panel.showBookmarkError(message)
+                if !message.isEmpty { onQueueError?(message) }
+                refreshChapters()
+            }
+        default:
+            break
         }
     }
 

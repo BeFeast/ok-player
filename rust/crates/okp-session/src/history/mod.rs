@@ -303,7 +303,8 @@ impl SessionHistory {
             | Command::ConfigureUrlResolver { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
-            | Command::SetUriSchemeHandling { .. } => return,
+            | Command::SetUriSchemeHandling { .. }
+            | Command::Chapters { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
@@ -571,6 +572,152 @@ impl SessionHistory {
     #[must_use]
     pub(crate) fn has_persistent_store(&self) -> bool {
         self.writer.is_some()
+    }
+
+    /// Sorted `(time, custom_title)` bookmarks persisted for `source`.
+    #[must_use]
+    pub(crate) fn bookmarks_for(&self, source: &PlaylistItem) -> Vec<(f64, Option<String>)> {
+        self.store.named_bookmarks(source)
+    }
+
+    /// Persist a bookmark at `time` (optionally named) for `source`. Rolls back on IO failure
+    /// and never mutates in Private Session.
+    pub(crate) fn add_bookmark(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: Option<&str>,
+        queue: &mut Coalescer,
+    ) -> crate::chapters::ChaptersActionResult {
+        use crate::chapters::ChaptersActionResult;
+        use okp_core::history::HistoryWriteResult;
+
+        self.collect(queue);
+        let writer = self.writer.as_ref();
+        match self
+            .store
+            .add_bookmark_with(source, time, title, self.private_session, |document| {
+                writer.map_or(Ok(()), |writer| writer.write_now(document))
+            }) {
+            Ok(HistoryWriteResult::Changed) => {
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                let clock = okp_core::time_code::format_clock(time);
+                let message = match title.and_then(okp_core::bookmarks::normalize_title) {
+                    Some(clean) => format!("Bookmarked “{clean}” at {clock}"),
+                    None => format!("Bookmarked {clock}"),
+                };
+                ChaptersActionResult::Done { message }
+            }
+            Ok(HistoryWriteResult::Unchanged) => ChaptersActionResult::Unchanged {
+                message: "Bookmark already here".to_owned(),
+            },
+            Ok(HistoryWriteResult::Suppressed) => ChaptersActionResult::Suppressed {
+                message: if self.private_session {
+                    "Private session — bookmark not saved".to_owned()
+                } else {
+                    "History recording paused for this file — bookmark not saved".to_owned()
+                },
+            },
+            Err(error) => {
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                ChaptersActionResult::Failed {
+                    message: format!("Couldn’t save bookmark: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Persist a bookmark rename for `source`. Rolls back on IO failure and never mutates
+    /// in Private Session.
+    pub(crate) fn rename_bookmark(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: &str,
+        queue: &mut Coalescer,
+    ) -> crate::chapters::ChaptersActionResult {
+        use crate::chapters::ChaptersActionResult;
+        use okp_core::history::HistoryWriteResult;
+
+        self.collect(queue);
+        let writer = self.writer.as_ref();
+        match self.store.rename_bookmark_with(
+            source,
+            time,
+            title,
+            self.private_session,
+            |document| writer.map_or(Ok(()), |writer| writer.write_now(document)),
+        ) {
+            Ok(HistoryWriteResult::Changed) => {
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                ChaptersActionResult::Done {
+                    message: "Bookmark renamed".to_owned(),
+                }
+            }
+            Ok(HistoryWriteResult::Unchanged) => ChaptersActionResult::Unchanged {
+                message: "Bookmark name unchanged".to_owned(),
+            },
+            Ok(HistoryWriteResult::Suppressed) => ChaptersActionResult::Suppressed {
+                message: if self.private_session {
+                    "Private session — bookmark not renamed".to_owned()
+                } else {
+                    "History recording paused for this file — bookmark not renamed".to_owned()
+                },
+            },
+            Err(error) => {
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                ChaptersActionResult::Failed {
+                    message: format!("Couldn’t save bookmark: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Persist a bookmark deletion for `source`. Allowed in Private Session; rolls back on IO failure.
+    pub(crate) fn remove_bookmark(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        queue: &mut Coalescer,
+    ) -> crate::chapters::ChaptersActionResult {
+        use crate::chapters::ChaptersActionResult;
+
+        self.collect(queue);
+        let writer = self.writer.as_ref();
+        match self.store.remove_bookmark_with(source, time, |document| {
+            writer.map_or(Ok(()), |writer| writer.write_now(document))
+        }) {
+            Ok(true) => {
+                self.save_failing = false;
+                self.unsaved_since = None;
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+                ChaptersActionResult::Done {
+                    message: "Bookmark removed".to_owned(),
+                }
+            }
+            Ok(false) => ChaptersActionResult::Unchanged {
+                message: String::new(),
+            },
+            Err(error) => {
+                self.store.mark_unsaved();
+                self.unsaved_since.get_or_insert_with(Instant::now);
+                ChaptersActionResult::Failed {
+                    message: format!("Couldn’t remove bookmark: {error}"),
+                }
+            }
+        }
     }
 
     /// Carry out a history action.

@@ -131,28 +131,30 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertEqual(asked, [nil])
     }
 
-    func testPreviousAndNextFollowThePlaylistAndRunTheirActions() {
+    func testPreviousAndNextFollowChaptersAndRunTheirActions() {
         var steps: [String] = []
         overlay.sessionChanged(snapshot(.playing, duration: 600))
-        XCTAssertFalse(overlay.previousButton.isEnabled, "no action, no playlist")
+        XCTAssertEqual(overlay.previousButton.toolTip, "Previous chapter")
+        XCTAssertEqual(overlay.nextButton.toolTip, "Next chapter")
+        XCTAssertFalse(overlay.previousButton.isEnabled, "no action, no chapters")
         XCTAssertFalse(overlay.nextButton.isEnabled)
         overlay.onPrevious = { steps.append("previous") }
         overlay.onNext = { steps.append("next") }
-        XCTAssertFalse(overlay.previousButton.isEnabled, "a lone item has nothing to step to")
+        XCTAssertFalse(overlay.previousButton.isEnabled, "a chapterless clip has nothing to step to")
         XCTAssertFalse(overlay.nextButton.isEnabled)
 
-        overlay.playlistSteps = (previous: true, next: true)
+        overlay.chapterSteps = (previous: true, next: true)
         XCTAssertTrue(overlay.previousButton.isEnabled)
         XCTAssertTrue(overlay.nextButton.isEnabled)
         overlay.nextButton.performClick(nil)
         overlay.previousButton.performClick(nil)
         XCTAssertEqual(steps, ["next", "previous"])
-        XCTAssertTrue(dispatched.isEmpty, "stepping is the playlist's, not a playback command")
+        XCTAssertTrue(dispatched.isEmpty, "stepping runs through the chapter action handler")
 
-        overlay.playlistSteps = (previous: false, next: false)
+        overlay.chapterSteps = (previous: false, next: false)
         XCTAssertFalse(overlay.previousButton.isEnabled)
         XCTAssertFalse(overlay.nextButton.isEnabled)
-        overlay.playlistSteps = (previous: true, next: true)
+        overlay.chapterSteps = (previous: true, next: true)
         overlay.onNext = nil
         XCTAssertTrue(overlay.previousButton.isEnabled)
         XCTAssertFalse(overlay.nextButton.isEnabled, "no action, no button")

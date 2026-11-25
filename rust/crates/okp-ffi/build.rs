@@ -26,5 +26,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/session.rs");
     println!("cargo:rerun-if-changed=src/c_text.rs");
+    println!("cargo:rerun-if-changed=src/history_poster.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 }
