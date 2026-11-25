@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "result": {
+    "clip_export": {
+      "result": {
+        "started": {
+          "job_id": 1,
+          "destination": "/Users/example/Movies/Demo Clip 00-02 to 00-05.mp4",
+          "requested_duration_seconds": 3.0
+        }
+      }
+    }
+  }
+}

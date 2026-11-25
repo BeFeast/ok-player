@@ -41,7 +41,8 @@ impl Store {
                 | Event::ReplayCacheChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
-                | Event::Screenshot { .. } => {}
+                | Event::Screenshot { .. }
+                | Event::ClipExportChanged {} => {}
             }
         }
     }

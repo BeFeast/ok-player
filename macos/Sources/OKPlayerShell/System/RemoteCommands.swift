@@ -75,11 +75,13 @@ enum RemoteCommandMapping {
              .chapters(.done), .chapters(.unchanged),
              .seekDetails(.stepped), .seekDetails(.jumped), .seekDetails(.copiedTime),
              .seekDetails(.abLoopUpdated), .seekDetails(.cleared),
-             .screenshot(.started), .screenshot(.done): return .success
+             .screenshot(.started), .screenshot(.done),
+             .clipExport(.configured), .clipExport(.started), .clipExport(.cancelling),
+             .clipExport(.dismissed): return .success
         case .rejected(.noActiveMedia, _): return .noActionableNowPlayingItem
         case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed),
              .seekDetails(.invalidTimecode), .seekDetails(.unavailable),
-             .screenshot(.unavailable): return .commandFailed
+             .screenshot(.unavailable), .clipExport(.rejected): return .commandFailed
         }
     }
 }

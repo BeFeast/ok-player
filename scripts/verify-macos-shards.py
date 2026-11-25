@@ -41,6 +41,8 @@ MEASURED_TASK_SECONDS = {
     "history-page-negative": 48.3,
     "open-youtube": 48.0,
     "osc-seek-and-ab-negative": 47.6,
+    "capture-export-clip-negative": 49.1,
+    "capture-export-clip": 47.4,
     "updates-status-negative": 47.4,
     "queue-single": 47.2,
     "osc-idle-and-pins-negative": 46.6,

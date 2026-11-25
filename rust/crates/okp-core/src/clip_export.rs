@@ -1,13 +1,28 @@
-//! Portable eligibility and command boundary for exporting an A-B selection.
+//! Portable eligibility, output naming, FFmpeg planning, progress parsing, and
+//! actual-duration verification for exporting an A-B clip or animated GIF.
 //!
-//! The GTK shell owns runtime tooling discovery and presentation. This module
-//! owns the selection rules so a future FFmpeg implementation, the Windows
-//! shell, and the planned C ABI can agree on the same states and request shape.
+//! Shells own presentation (native save picker, progress sheet, error display).
+//! This module owns the shared rules and command planning so macOS, Linux, and
+//! Windows agree on eligibility, naming, bounds, and duration checks.
+
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::time_code;
 
 /// The shortest deliberate export selection accepted by the product model.
 pub const MIN_EXPORT_DURATION_SECONDS: f64 = 1.0;
-/// The longest selection accepted by the placeholder export workflow.
+/// The longest selection accepted by the export workflow.
 pub const MAX_EXPORT_DURATION_SECONDS: f64 = 300.0;
+/// Default clip span used when opening Export Clip without an active A–B loop.
+pub const DEFAULT_CLIP_SPAN_SECONDS: f64 = 10.0;
+/// Small upper-bound slack when comparing an end timestamp against container duration.
+const DURATION_BOUND_EPSILON_SECONDS: f64 = 0.05;
 
 /// Duration policy supplied to the eligibility evaluator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,11 +49,31 @@ impl ClipExportLimits {
     }
 }
 
-/// Runtime support the shell has discovered for the future encoder path.
+/// Runtime support discovered for the FFmpeg encoder path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipExportTooling {
     Available,
     MissingFfmpeg,
+}
+
+/// How the session discovers or overrides `ffmpeg` for clip export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipExporterMode {
+    /// Discover `ffmpeg` on `PATH` and standard macOS package manager paths.
+    #[default]
+    Auto,
+    /// Use an explicit executable path (used by tests and hosted verification).
+    Executable,
+    /// Pretend `ffmpeg` is unavailable (used to verify missing-tooling UX).
+    Disabled,
+}
+
+/// Configuration for locating `ffmpeg`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipExporterConfig {
+    pub mode: ClipExporterMode,
+    pub executable: Option<PathBuf>,
 }
 
 /// A validated A-B interval in seconds.
@@ -54,14 +89,34 @@ impl ClipExportSelection {
     }
 }
 
-/// The format selected by the eventual export-options surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The format selected in the Export Clip sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipExportFormat {
+    #[default]
     VideoClip,
     AnimatedGif,
 }
 
-/// Pure command payload ready for a shell-owned encoder implementation.
+impl ClipExportFormat {
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::VideoClip => "mp4",
+            Self::AnimatedGif => "gif",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VideoClip => "Video Clip (MP4)",
+            Self::AnimatedGif => "Animated GIF",
+        }
+    }
+}
+
+/// Pure command payload ready for an encoder implementation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipExportRequest {
     pub selection: ClipExportSelection,
@@ -95,6 +150,28 @@ impl ClipExportEligibility {
         match self {
             Self::Ready(selection) => Some(ClipExportRequest { selection, format }),
             _ => None,
+        }
+    }
+
+    /// Human-readable status text for this eligibility outcome.
+    #[must_use]
+    pub fn reason(self) -> String {
+        match self {
+            Self::NoSelection => "Set both start and end times to export".to_owned(),
+            Self::InvalidRange => "End time must be after start time".to_owned(),
+            Self::SelectionTooShort { min_seconds, .. } => {
+                format!("Select at least {}", format_limit_label(min_seconds))
+            }
+            Self::SelectionTooLong { max_seconds, .. } => {
+                format!("Select {} or less", format_limit_label(max_seconds))
+            }
+            Self::MissingTooling => {
+                "FFmpeg is required to export clips. Install FFmpeg and try again.".to_owned()
+            }
+            Self::Ready(selection) => format!(
+                "Ready to export ({})",
+                format_duration_summary(selection.duration_seconds())
+            ),
         }
     }
 }
@@ -140,6 +217,761 @@ pub fn clip_export_eligibility(
     }
 
     ClipExportEligibility::Ready(selection)
+}
+
+/// Media source classification fed into source-level clip export eligibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipExportSourceKind {
+    None,
+    Local { duration_seconds: Option<f64> },
+    Network,
+}
+
+/// Source-level eligibility independent of a particular start/end selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipExportSourceEligibility {
+    NoMedia,
+    UnsupportedNetworkSource,
+    UnknownDuration,
+    SourceTooShort {
+        duration_seconds: f64,
+        min_seconds: f64,
+    },
+    MissingTooling,
+    Eligible {
+        duration_seconds: f64,
+    },
+}
+
+impl ClipExportSourceEligibility {
+    #[must_use]
+    pub const fn is_eligible(self) -> bool {
+        matches!(self, Self::Eligible { .. })
+    }
+
+    #[must_use]
+    pub const fn duration_seconds(self) -> Option<f64> {
+        match self {
+            Self::Eligible { duration_seconds }
+            | Self::SourceTooShort {
+                duration_seconds, ..
+            } => Some(duration_seconds),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn reason(self) -> Option<String> {
+        match self {
+            Self::NoMedia => Some("Open a local media file to export a clip.".to_owned()),
+            Self::UnsupportedNetworkSource => Some(
+                "Network streams cannot be exported as clips. Open a local file instead."
+                    .to_owned(),
+            ),
+            Self::UnknownDuration => {
+                Some("Cannot export a clip from media with an unknown duration.".to_owned())
+            }
+            Self::SourceTooShort { min_seconds, .. } => Some(format!(
+                "Media is shorter than the {} minimum clip duration.",
+                format_limit_label(min_seconds)
+            )),
+            Self::MissingTooling => {
+                Some("FFmpeg is required to export clips. Install FFmpeg and try again.".to_owned())
+            }
+            Self::Eligible { .. } => None,
+        }
+    }
+}
+
+/// Evaluate whether the currently loaded media and FFmpeg tooling can export a clip.
+#[must_use]
+pub fn evaluate_source_eligibility(
+    source: ClipExportSourceKind,
+    tooling: ClipExportTooling,
+    limits: ClipExportLimits,
+) -> ClipExportSourceEligibility {
+    let duration_seconds = match source {
+        ClipExportSourceKind::None => return ClipExportSourceEligibility::NoMedia,
+        ClipExportSourceKind::Network => {
+            return ClipExportSourceEligibility::UnsupportedNetworkSource;
+        }
+        ClipExportSourceKind::Local { duration_seconds } => duration_seconds,
+    };
+
+    let Some(duration_seconds) = duration_seconds.filter(|value| value.is_finite() && *value > 0.0)
+    else {
+        return ClipExportSourceEligibility::UnknownDuration;
+    };
+
+    if limits.is_valid() && duration_seconds < limits.min_seconds {
+        return ClipExportSourceEligibility::SourceTooShort {
+            duration_seconds,
+            min_seconds: limits.min_seconds,
+        };
+    }
+
+    if tooling == ClipExportTooling::MissingFfmpeg {
+        return ClipExportSourceEligibility::MissingTooling;
+    }
+
+    ClipExportSourceEligibility::Eligible { duration_seconds }
+}
+
+/// Full range validation combining source eligibility, range parsing, duration
+/// bounds, and `clip_export_eligibility`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipRangeValidation {
+    IneligibleSource(ClipExportSourceEligibility),
+    InvalidStartText(String),
+    InvalidEndText(String),
+    ExceedsDuration {
+        end_seconds: f64,
+        duration_seconds: f64,
+    },
+    Range(ClipExportEligibility),
+}
+
+impl ClipRangeValidation {
+    #[must_use]
+    pub const fn selection(&self) -> Option<ClipExportSelection> {
+        match self {
+            Self::Range(ClipExportEligibility::Ready(selection)) => Some(*selection),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::IneligibleSource(source) => source
+                .reason()
+                .unwrap_or_else(|| "Clip export is unavailable".to_owned()),
+            Self::InvalidStartText(message) | Self::InvalidEndText(message) => message.clone(),
+            Self::ExceedsDuration {
+                duration_seconds, ..
+            } => format!(
+                "End time exceeds media duration ({})",
+                time_code::format_clock(*duration_seconds)
+            ),
+            Self::Range(eligibility) => eligibility.reason(),
+        }
+    }
+}
+
+/// Validate a numeric `(start, end)` pair against an already-evaluated source.
+#[must_use]
+pub fn evaluate_range(
+    source: ClipExportSourceEligibility,
+    start_seconds: Option<f64>,
+    end_seconds: Option<f64>,
+    limits: ClipExportLimits,
+) -> ClipRangeValidation {
+    let ClipExportSourceEligibility::Eligible { duration_seconds } = source else {
+        return ClipRangeValidation::IneligibleSource(source);
+    };
+
+    if let Some(end) = end_seconds
+        && end.is_finite()
+        && end > duration_seconds + DURATION_BOUND_EPSILON_SECONDS
+    {
+        return ClipRangeValidation::ExceedsDuration {
+            end_seconds: end,
+            duration_seconds,
+        };
+    }
+
+    let clamped_end = end_seconds.map(|end| {
+        if end.is_finite() && end > duration_seconds {
+            duration_seconds
+        } else {
+            end
+        }
+    });
+
+    ClipRangeValidation::Range(clip_export_eligibility(
+        start_seconds,
+        clamped_end,
+        ClipExportTooling::Available,
+        limits,
+    ))
+}
+
+/// Parse user-entered start and end timecode strings (`MM:SS`, `HH:MM:SS`, or seconds)
+/// and evaluate them against the active source.
+#[must_use]
+pub fn evaluate_range_text(
+    source: ClipExportSourceEligibility,
+    start_text: &str,
+    end_text: &str,
+    limits: ClipExportLimits,
+) -> (Option<f64>, Option<f64>, ClipRangeValidation) {
+    if !source.is_eligible() {
+        return (None, None, ClipRangeValidation::IneligibleSource(source));
+    }
+    let Some(start) = time_code::parse(Some(start_text)) else {
+        return (
+            None,
+            time_code::parse(Some(end_text)),
+            ClipRangeValidation::InvalidStartText("Enter a valid start timecode".to_owned()),
+        );
+    };
+    let Some(end) = time_code::parse(Some(end_text)) else {
+        return (
+            Some(start),
+            None,
+            ClipRangeValidation::InvalidEndText("Enter a valid end timecode".to_owned()),
+        );
+    };
+    let validation = evaluate_range(source, Some(start), Some(end), limits);
+    (Some(start), Some(end), validation)
+}
+
+/// Choose initial start/end seconds for the Export Clip sheet.
+///
+/// Uses active A–B endpoints when both are set; when only A is set, spans up to
+/// [`DEFAULT_CLIP_SPAN_SECONDS`] from A; otherwise spans from the current playhead.
+#[must_use]
+pub fn default_range(
+    ab_a: Option<f64>,
+    ab_b: Option<f64>,
+    position: Option<f64>,
+    duration: Option<f64>,
+    limits: ClipExportLimits,
+) -> Option<(f64, f64)> {
+    let clean_a = ab_a.filter(|v| v.is_finite() && *v >= 0.0);
+    let clean_b = ab_b.filter(|v| v.is_finite() && *v >= 0.0);
+    let clean_duration = duration.filter(|v| v.is_finite() && *v > 0.0);
+
+    match (clean_a, clean_b) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (Some(a), None) => {
+            let dur = clean_duration?;
+            let start = a.min((dur - limits.min_seconds).max(0.0));
+            let end = (start + DEFAULT_CLIP_SPAN_SECONDS).min(dur);
+            Some((start, end))
+        }
+        (None, Some(b)) => {
+            let start = (b - DEFAULT_CLIP_SPAN_SECONDS).max(0.0);
+            Some((start, b))
+        }
+        (None, None) => {
+            let dur = clean_duration?;
+            if dur < limits.min_seconds {
+                return None;
+            }
+            let pos = position
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let start = pos.min((dur - limits.min_seconds).max(0.0));
+            let end = (start + DEFAULT_CLIP_SPAN_SECONDS).min(dur);
+            Some((start, end))
+        }
+    }
+}
+
+/// Format seconds for editable start/end timecode inputs.
+/// Whole seconds format as `MM:SS` (or `HH:MM:SS`); fractional seconds keep tenths/hundredths.
+#[must_use]
+pub fn format_editable_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "00:00".to_owned();
+    }
+    let rounded_tenths = (seconds * 10.0).round() / 10.0;
+    let whole = rounded_tenths.floor();
+    let frac = rounded_tenths - whole;
+    if frac < 0.05 {
+        time_code::format_clock(whole)
+    } else {
+        let base = time_code::format_clock(whole);
+        let tenths = (frac * 10.0).round() as u64;
+        format!("{base}.{tenths}")
+    }
+}
+
+/// Human-friendly duration label such as `"3.0 s"` or `"1m 05s"`.
+#[must_use]
+pub fn format_duration_summary(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "0.0 s".to_owned();
+    }
+    if seconds < 60.0 {
+        format!("{seconds:.1} s")
+    } else {
+        let total = seconds.round() as u64;
+        let minutes = total / 60;
+        let rem = total % 60;
+        format!("{minutes}m {rem:02}s")
+    }
+}
+
+fn format_limit_label(seconds: f64) -> String {
+    if seconds >= 60.0 && seconds % 60.0 == 0.0 {
+        let minutes = (seconds / 60.0) as u64;
+        format!(
+            "{minutes} {}",
+            if minutes == 1 { "minute" } else { "minutes" }
+        )
+    } else {
+        let whole = seconds as u64;
+        format!("{whole} {}", if whole == 1 { "second" } else { "seconds" })
+    }
+}
+
+/// Build a sanitized, collision-friendly default filename for the native Save panel.
+#[must_use]
+pub fn suggested_clip_filename(
+    title: &str,
+    selection: Option<ClipExportSelection>,
+    format: ClipExportFormat,
+) -> String {
+    let mut stem = String::with_capacity(title.len().min(80));
+    let mut prev_space = false;
+    for ch in title.trim().chars() {
+        if stem.chars().count() >= 80 {
+            break;
+        }
+        let replacement = if ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            ' '
+        } else {
+            ch
+        };
+        if replacement.is_whitespace() {
+            if !prev_space && !stem.is_empty() {
+                stem.push(' ');
+            }
+            prev_space = true;
+        } else {
+            stem.push(replacement);
+            prev_space = false;
+        }
+    }
+    let stem = stem.trim_matches([' ', '.']);
+    let stem = if stem.is_empty() { "clip" } else { stem };
+
+    let range_suffix = selection.map(|sel| {
+        let start = time_code::format_clock(sel.start_seconds).replace(':', "-");
+        let end = time_code::format_clock(sel.end_seconds).replace(':', "-");
+        format!(" {start} to {end}")
+    });
+
+    match range_suffix {
+        Some(suffix) => format!("{stem}{suffix}.{}", format.extension()),
+        None => format!("{stem}.{}", format.extension()),
+    }
+}
+
+/// Why a proposed clip export destination cannot be written safely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipExportDestinationError {
+    EmptyPath,
+    MissingParent,
+    ExtensionMismatch { expected: &'static str },
+    MatchesSource,
+    AlreadyExists,
+    InspectFailed(String),
+}
+
+impl fmt::Display for ClipExportDestinationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPath => f.write_str("Choose a valid local destination filename."),
+            Self::MissingParent => f.write_str("Choose a destination inside a local folder."),
+            Self::ExtensionMismatch { expected } => {
+                write!(f, "Destination filename must end with .{expected}.")
+            }
+            Self::MatchesSource => {
+                f.write_str("Export destination cannot overwrite the source media file.")
+            }
+            Self::AlreadyExists => {
+                f.write_str("A file already exists at that destination; choose another name.")
+            }
+            Self::InspectFailed(detail) => {
+                write!(f, "Could not inspect destination folder: {detail}")
+            }
+        }
+    }
+}
+
+/// Validate destination path safety before spawning FFmpeg.
+pub fn validate_destination(
+    source: &Path,
+    destination: &Path,
+    format: ClipExportFormat,
+) -> Result<(), ClipExportDestinationError> {
+    if destination.as_os_str().is_empty() || destination.file_name().is_none() {
+        return Err(ClipExportDestinationError::EmptyPath);
+    }
+    let Some(parent) = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(ClipExportDestinationError::MissingParent);
+    };
+
+    let expected_ext = format.extension();
+    let actual_ext = destination
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.trim().to_ascii_lowercase());
+    if actual_ext.as_deref() != Some(expected_ext) {
+        return Err(ClipExportDestinationError::ExtensionMismatch {
+            expected: expected_ext,
+        });
+    }
+
+    if paths_refer_to_same_target(source, destination) {
+        return Err(ClipExportDestinationError::MatchesSource);
+    }
+
+    if !parent.is_dir() {
+        return Err(ClipExportDestinationError::MissingParent);
+    }
+
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(ClipExportDestinationError::AlreadyExists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ClipExportDestinationError::InspectFailed(error.to_string())),
+    }
+}
+
+fn paths_refer_to_same_target(source: &Path, destination: &Path) -> bool {
+    if source == destination {
+        return true;
+    }
+    let canonical_source = fs::canonicalize(source).ok();
+    let canonical_dest_parent = destination.parent().and_then(|p| fs::canonicalize(p).ok());
+    if let (Some(src), Some(parent), Some(name)) = (
+        canonical_source,
+        canonical_dest_parent,
+        destination.file_name(),
+    ) && src == parent.join(name)
+    {
+        return true;
+    }
+    false
+}
+
+/// Prefix and suffix for an exclusive sibling staging file owned by one export job.
+/// Keeps `.partial` for cleanup identification and the container extension so FFmpeg
+/// recognizes the muxer format cleanly.
+#[must_use]
+pub fn staging_file_parts(destination: &Path, format: ClipExportFormat) -> (String, String) {
+    let stem = destination
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("clip");
+    let safe_stem: String = stem.chars().take(48).collect();
+    (
+        format!(".{safe_stem}.ok-player-clip-"),
+        format!(".partial.{}", format.extension()),
+    )
+}
+
+/// Discover an executable `ffmpeg` according to `config`.
+#[must_use]
+pub fn discover_ffmpeg(config: &ClipExporterConfig) -> Option<PathBuf> {
+    match config.mode {
+        ClipExporterMode::Disabled => None,
+        ClipExporterMode::Executable => config
+            .executable
+            .as_ref()
+            .filter(|path| is_executable_file(path))
+            .cloned(),
+        ClipExporterMode::Auto => find_ffmpeg_on_system(),
+    }
+}
+
+fn find_ffmpeg_on_system() -> Option<PathBuf> {
+    let binary_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(binary_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            let candidate = Path::new(dir).join(binary_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Build the FFmpeg argument vector for accurate clip/GIF encoding into `staged_output`.
+#[must_use]
+pub fn build_encode_args(
+    source: &Path,
+    selection: ClipExportSelection,
+    format: ClipExportFormat,
+    staged_output: &Path,
+) -> Vec<String> {
+    let start = format!("{:.3}", selection.start_seconds.max(0.0));
+    let duration = format!("{:.3}", selection.duration_seconds().max(0.0));
+    let mut args = vec![
+        "-nostdin".to_owned(),
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-progress".to_owned(),
+        "pipe:1".to_owned(),
+        "-nostats".to_owned(),
+        "-y".to_owned(),
+        "-ss".to_owned(),
+        start,
+        "-i".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "-t".to_owned(),
+        duration,
+    ];
+
+    match format {
+        ClipExportFormat::VideoClip => {
+            args.extend([
+                "-map".to_owned(),
+                "0:v:0?".to_owned(),
+                "-map".to_owned(),
+                "0:a:0?".to_owned(),
+                "-c:v".to_owned(),
+                "libx264".to_owned(),
+                "-preset".to_owned(),
+                "veryfast".to_owned(),
+                "-crf".to_owned(),
+                "20".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+                "-c:a".to_owned(),
+                "aac".to_owned(),
+                "-b:a".to_owned(),
+                "128k".to_owned(),
+                "-movflags".to_owned(),
+                "+faststart".to_owned(),
+                "-f".to_owned(),
+                "mp4".to_owned(),
+            ]);
+        }
+        ClipExportFormat::AnimatedGif => {
+            args.extend([
+                "-map".to_owned(),
+                "0:v:0".to_owned(),
+                "-an".to_owned(),
+                "-vf".to_owned(),
+                "fps=12,scale=min(640\\,iw):-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+                    .to_owned(),
+                "-loop".to_owned(),
+                "0".to_owned(),
+                "-f".to_owned(),
+                "gif".to_owned(),
+            ]);
+        }
+    }
+
+    args.push(staged_output.to_string_lossy().into_owned());
+    args
+}
+
+/// Build the FFmpeg argument vector that decodes `output` to null in order to
+/// measure actual decoded duration without requiring a separate `ffprobe` binary.
+#[must_use]
+pub fn build_probe_args(output: &Path) -> Vec<String> {
+    vec![
+        "-nostdin".to_owned(),
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "info".to_owned(),
+        "-i".to_owned(),
+        output.to_string_lossy().into_owned(),
+        "-f".to_owned(),
+        "null".to_owned(),
+        "-".to_owned(),
+        "-progress".to_owned(),
+        "pipe:1".to_owned(),
+        "-nostats".to_owned(),
+    ]
+}
+
+/// Parsed live progress sample from FFmpeg's `-progress pipe:1` output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipExportProgressSample {
+    pub encoded_seconds: Option<f64>,
+    pub fraction: Option<f64>,
+    pub percent: Option<u8>,
+    pub ended: bool,
+}
+
+/// Parse one line from FFmpeg `-progress pipe:1`.
+#[must_use]
+pub fn parse_progress_line(
+    line: &str,
+    requested_duration: f64,
+) -> Option<ClipExportProgressSample> {
+    let trimmed = line.trim();
+    if let Some(value) = trimmed.strip_prefix("out_time_us=") {
+        let micros: i64 = value.trim().parse().ok()?;
+        if micros < 0 {
+            return None;
+        }
+        return Some(progress_from_seconds(
+            micros as f64 / 1_000_000.0,
+            requested_duration,
+        ));
+    }
+    if let Some(value) = trimmed.strip_prefix("out_time_ms=") {
+        // FFmpeg historically names the microsecond field `out_time_ms`.
+        let micros: i64 = value.trim().parse().ok()?;
+        if micros < 0 {
+            return None;
+        }
+        return Some(progress_from_seconds(
+            micros as f64 / 1_000_000.0,
+            requested_duration,
+        ));
+    }
+    if let Some(value) = trimmed.strip_prefix("out_time=") {
+        let seconds = time_code::parse(Some(value.trim()))?;
+        return Some(progress_from_seconds(seconds, requested_duration));
+    }
+    if let Some(value) = trimmed.strip_prefix("progress=")
+        && value.trim() == "end"
+    {
+        return Some(ClipExportProgressSample {
+            encoded_seconds: None,
+            fraction: Some(1.0),
+            percent: Some(100),
+            ended: true,
+        });
+    }
+    None
+}
+
+fn progress_from_seconds(
+    encoded_seconds: f64,
+    requested_duration: f64,
+) -> ClipExportProgressSample {
+    let fraction = if requested_duration.is_finite() && requested_duration > 0.0 {
+        (encoded_seconds / requested_duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+    ClipExportProgressSample {
+        encoded_seconds: Some(encoded_seconds),
+        fraction: Some(fraction),
+        percent: Some(percent),
+        ended: false,
+    }
+}
+
+/// Extract actual media duration (seconds) from `build_probe_args` stdout/stderr.
+///
+/// Prefers the final decoded `out_time_us=` / `out_time=` emitted by `-progress pipe:1`,
+/// falling back to `Duration: HH:MM:SS.xx` in FFmpeg stderr.
+#[must_use]
+pub fn parse_probed_duration(stdout: &str, stderr: &str) -> Option<f64> {
+    let mut decoded_seconds: Option<f64> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed
+            .strip_prefix("out_time_us=")
+            .or_else(|| trimmed.strip_prefix("out_time_ms="))
+            && let Ok(micros) = value.trim().parse::<i64>()
+            && micros > 0
+        {
+            decoded_seconds = Some(micros as f64 / 1_000_000.0);
+        } else if let Some(value) = trimmed.strip_prefix("out_time=")
+            && let Some(seconds) = time_code::parse(Some(value.trim()))
+            && seconds > 0.0
+        {
+            decoded_seconds = Some(seconds);
+        }
+    }
+    if decoded_seconds.is_some() {
+        return decoded_seconds;
+    }
+
+    for line in stderr.lines() {
+        if let Some(after) = line.split("Duration:").nth(1) {
+            let token = after.split(',').next().unwrap_or("").trim();
+            if let Some(seconds) = time_code::parse(Some(token))
+                && seconds > 0.0
+            {
+                return Some(seconds);
+            }
+        }
+    }
+    None
+}
+
+/// Result of comparing probed output duration against the requested A–B range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DurationVerification {
+    pub requested_seconds: f64,
+    pub actual_seconds: f64,
+    pub delta_seconds: f64,
+    pub tolerance_seconds: f64,
+    pub within_bounds: bool,
+}
+
+/// Verify that the produced clip's actual duration agrees with the requested range.
+#[must_use]
+pub fn verify_actual_duration(requested_seconds: f64, actual_seconds: f64) -> DurationVerification {
+    let tolerance_seconds = if requested_seconds.is_finite() && requested_seconds > 0.0 {
+        (requested_seconds * 0.15).clamp(0.5, 1.5)
+    } else {
+        0.5
+    };
+    let delta_seconds = if requested_seconds.is_finite() && actual_seconds.is_finite() {
+        (actual_seconds - requested_seconds).abs()
+    } else {
+        f64::INFINITY
+    };
+    let within_bounds = requested_seconds.is_finite()
+        && requested_seconds > 0.0
+        && actual_seconds.is_finite()
+        && actual_seconds > 0.0
+        && delta_seconds <= tolerance_seconds;
+    DurationVerification {
+        requested_seconds,
+        actual_seconds,
+        delta_seconds,
+        tolerance_seconds,
+        within_bounds,
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +1072,156 @@ mod tests {
             ),
             ClipExportEligibility::InvalidRange
         );
+    }
+
+    #[test]
+    fn source_eligibility_explains_network_unknown_short_and_missing_ffmpeg() {
+        let net = evaluate_source_eligibility(
+            ClipExportSourceKind::Network,
+            ClipExportTooling::Available,
+            LIMITS,
+        );
+        assert_eq!(net, ClipExportSourceEligibility::UnsupportedNetworkSource);
+        assert!(net.reason().unwrap().contains("Network streams"));
+
+        let unknown = evaluate_source_eligibility(
+            ClipExportSourceKind::Local {
+                duration_seconds: None,
+            },
+            ClipExportTooling::Available,
+            LIMITS,
+        );
+        assert_eq!(unknown, ClipExportSourceEligibility::UnknownDuration);
+        assert!(unknown.reason().unwrap().contains("unknown duration"));
+
+        let short = evaluate_source_eligibility(
+            ClipExportSourceKind::Local {
+                duration_seconds: Some(0.4),
+            },
+            ClipExportTooling::Available,
+            LIMITS,
+        );
+        assert!(matches!(
+            short,
+            ClipExportSourceEligibility::SourceTooShort { .. }
+        ));
+
+        let missing = evaluate_source_eligibility(
+            ClipExportSourceKind::Local {
+                duration_seconds: Some(18.0),
+            },
+            ClipExportTooling::MissingFfmpeg,
+            LIMITS,
+        );
+        assert_eq!(missing, ClipExportSourceEligibility::MissingTooling);
+        assert!(missing.reason().unwrap().contains("FFmpeg"));
+
+        let ok = evaluate_source_eligibility(
+            ClipExportSourceKind::Local {
+                duration_seconds: Some(18.0),
+            },
+            ClipExportTooling::Available,
+            LIMITS,
+        );
+        assert!(ok.is_eligible());
+        assert_eq!(ok.reason(), None);
+    }
+
+    #[test]
+    fn range_text_parsing_validates_bounds_and_timecodes() {
+        let eligible = ClipExportSourceEligibility::Eligible {
+            duration_seconds: 18.0,
+        };
+        let (s, e, ok) = evaluate_range_text(eligible, "00:02", "00:05", LIMITS);
+        assert_eq!((s, e), (Some(2.0), Some(5.0)));
+        assert!(ok.is_ready());
+        assert_eq!(ok.selection().unwrap().duration_seconds(), 3.0);
+
+        let (_, _, beyond) = evaluate_range_text(eligible, "00:02", "00:25", LIMITS);
+        assert!(matches!(
+            beyond,
+            ClipRangeValidation::ExceedsDuration { .. }
+        ));
+        assert!(beyond.reason().contains("exceeds media duration"));
+
+        let (_, _, bad_start) = evaluate_range_text(eligible, "not-a-time", "00:05", LIMITS);
+        assert!(matches!(
+            bad_start,
+            ClipRangeValidation::InvalidStartText(_)
+        ));
+    }
+
+    #[test]
+    fn suggested_filename_sanitizes_title_and_includes_range_and_extension() {
+        let sel = Some(ClipExportSelection {
+            start_seconds: 2.0,
+            end_seconds: 5.0,
+        });
+        assert_eq!(
+            suggested_clip_filename("Episode: 01 / Cut?", sel, ClipExportFormat::VideoClip),
+            "Episode 01 Cut 00-02 to 00-05.mp4"
+        );
+        assert_eq!(
+            suggested_clip_filename("   ", sel, ClipExportFormat::AnimatedGif),
+            "clip 00-02 to 00-05.gif"
+        );
+    }
+
+    #[test]
+    fn validate_destination_blocks_source_overwrite_existing_file_and_wrong_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        fs::write(&source, b"original").unwrap();
+
+        assert_eq!(
+            validate_destination(&source, &source, ClipExportFormat::VideoClip),
+            Err(ClipExportDestinationError::MatchesSource)
+        );
+
+        let wrong_ext = root.path().join("out.mkv");
+        assert_eq!(
+            validate_destination(&source, &wrong_ext, ClipExportFormat::VideoClip),
+            Err(ClipExportDestinationError::ExtensionMismatch { expected: "mp4" })
+        );
+
+        let existing = root.path().join("existing.mp4");
+        fs::write(&existing, b"keep").unwrap();
+        assert_eq!(
+            validate_destination(&source, &existing, ClipExportFormat::VideoClip),
+            Err(ClipExportDestinationError::AlreadyExists)
+        );
+
+        let fresh = root.path().join("clip.mp4");
+        assert_eq!(
+            validate_destination(&source, &fresh, ClipExportFormat::VideoClip),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn progress_and_duration_verification_parse_and_bound_check() {
+        let half = parse_progress_line("out_time_us=1500000", 3.0).unwrap();
+        assert_eq!(half.percent, Some(50));
+        assert!(!half.ended);
+
+        let end = parse_progress_line("progress=end", 3.0).unwrap();
+        assert!(end.ended);
+        assert_eq!(end.percent, Some(100));
+
+        assert_eq!(
+            parse_probed_duration(
+                "out_time_us=1000000\nout_time_us=3040000\nprogress=end\n",
+                ""
+            ),
+            Some(3.04)
+        );
+        assert_eq!(
+            parse_probed_duration("", "  Duration: 00:00:03.12, start: 0.000000"),
+            Some(3.12)
+        );
+
+        assert!(verify_actual_duration(3.0, 3.04).within_bounds);
+        assert!(!verify_actual_duration(3.0, 6.5).within_bounds);
+        assert!(!verify_actual_duration(3.0, 0.0).within_bounds);
     }
 }

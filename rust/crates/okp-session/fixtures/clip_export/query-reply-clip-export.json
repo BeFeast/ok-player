@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "result": {
+    "clip_export": {
+      "view": {
+        "source_eligible": true,
+        "source_reason": null,
+        "ffmpeg_available": true,
+        "source_title": "Demo Clip",
+        "source_duration": 18.0,
+        "ab_loop_start": 2.0,
+        "ab_loop_end": 5.0,
+        "default_start": 2.0,
+        "default_end": 5.0,
+        "default_start_label": "00:02",
+        "default_end_label": "00:05",
+        "evaluated_start_seconds": 2.0,
+        "evaluated_end_seconds": 5.0,
+        "range_ready": true,
+        "range_reason": "Ready to export (3.0 s)",
+        "requested_duration_seconds": 3.0,
+        "requested_duration_label": "3.0 s",
+        "suggested_filename": "Demo Clip 00-02 to 00-05.mp4",
+        "format": "video_clip",
+        "job": {
+          "state": "completed",
+          "job_id": 1,
+          "format": "video_clip",
+          "destination": "/Users/example/Movies/Demo Clip 00-02 to 00-05.mp4",
+          "requested_start_seconds": 2.0,
+          "requested_end_seconds": 5.0,
+          "requested_duration_seconds": 3.0,
+          "actual_duration_seconds": 3.04,
+          "output_bytes": 131072,
+          "progress_fraction": 1.0,
+          "progress_percent": 100,
+          "status_label": "Exported 3.0 s clip",
+          "detail_message": "Actual duration 3.04 s (requested 3.00 s)",
+          "can_cancel": false
+        }
+      }
+    }
+  }
+}

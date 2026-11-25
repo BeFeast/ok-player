@@ -307,7 +307,8 @@ impl SessionHistory {
             | Command::Chapters { .. }
             | Command::ReplayCache { .. }
             | Command::SeekDetails { .. }
-            | Command::Screenshot { .. } => return,
+            | Command::Screenshot { .. }
+            | Command::ClipExport { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next

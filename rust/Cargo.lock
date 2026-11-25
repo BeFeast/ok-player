@@ -2228,6 +2228,7 @@ dependencies = [
  "okp-test-fixtures",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

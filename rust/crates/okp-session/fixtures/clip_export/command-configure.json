@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "clip_export": {
+      "action": {
+        "configure": {
+          "mode": "executable",
+          "executable": "/usr/local/bin/ffmpeg"
+        }
+      }
+    }
+  }
+}

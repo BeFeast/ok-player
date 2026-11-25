@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::chapters::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView,
 };
+pub use crate::clip_export::{
+    ClipExportAction, ClipExportActionResult, ClipExportJobState, ClipExportJobView, ClipExportView,
+};
 pub use crate::commands::{
     CommandGroup, CommandMenu, CommandSurface, CommandSurfaceEntry, RegistryCommand, ShortcutRow,
 };
@@ -55,6 +58,7 @@ pub use crate::status::{
 pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
+pub use okp_core::clip_export::{ClipExportFormat, ClipExporterMode};
 pub use okp_core::integration::{
     BrowserBridgeProbe, CompanionHandoffProbe, FileAssociationProbe, FileRevealProbe,
     IntegrationCapabilityId, IntegrationProbe, IntegrationStatusLevel, IntegrationStatusRow,
@@ -273,6 +277,10 @@ pub enum Command {
     Screenshot {
         action: ScreenshotAction,
     },
+    /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
+    ClipExport {
+        action: ClipExportAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +341,8 @@ pub enum DispatchResult {
     SeekDetails { result: SeekDetailsActionResult },
     /// The answer to a `screenshot` command.
     Screenshot { result: ScreenshotActionResult },
+    /// The answer to a `clip_export` command.
+    ClipExport { result: ClipExportActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report
     /// the effect.
@@ -467,6 +477,15 @@ pub enum Query {
     SeekDetails {},
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction` (`0..=1`).
     SeekPreview { fraction: f64 },
+    /// Scoped clip export eligibility, range validation, suggested filename, and active/recent job status.
+    ClipExport {
+        #[serde(default)]
+        start_text: Option<String>,
+        #[serde(default)]
+        end_text: Option<String>,
+        #[serde(default)]
+        format: Option<ClipExportFormat>,
+    },
     /// What the transport controls show for that state; with `at`, the time
     /// readout at that position instead of the playhead (a scrubber drag).
     Transport {
@@ -588,6 +607,9 @@ pub enum QueryResult {
     },
     SeekPreview {
         preview: SeekPreviewView,
+    },
+    ClipExport {
+        view: ClipExportView,
     },
     Transport {
         transport: TransportView,
@@ -713,6 +735,8 @@ pub enum Event {
     Screenshot {
         event: ScreenshotEvent,
     },
+    /// Clip export job state or progress changed (query `clip_export` again).
+    ClipExportChanged {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,6 +940,7 @@ pub(crate) enum Route<'a> {
     Chapters(&'a ChaptersAction),
     SeekDetails(&'a SeekDetailsAction),
     Screenshot(&'a ScreenshotAction),
+    ClipExport(&'a ClipExportAction),
     Settings,
     UrlResolver,
     Integration,
@@ -982,6 +1007,7 @@ impl Command {
             Self::Chapters { action } => return Route::Chapters(action),
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
+            Self::ClipExport { action } => return Route::ClipExport(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {

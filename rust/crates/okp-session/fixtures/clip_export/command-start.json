@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "command": {
+    "clip_export": {
+      "action": {
+        "start": {
+          "start_seconds": 2.0,
+          "end_seconds": 5.0,
+          "format": "video_clip",
+          "destination": "/Users/example/Movies/Demo Clip 00-02 to 00-05.mp4"
+        }
+      }
+    }
+  }
+}

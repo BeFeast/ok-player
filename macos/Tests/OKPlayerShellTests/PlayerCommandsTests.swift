@@ -272,7 +272,7 @@ final class PlayerAppCommandsTests: XCTestCase {
         XCTAssertEqual(app.commands.shellCommands,
                        ["ab-loop", "add-bookmark", "add-subtitle", "add-to-queue", "audio-track", "auto-advance",
                         "chapters-up-next", "clear-history", "compact-music", "copy-current-time", "copy-frame",
-                        "escape-fullscreen", "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
+                        "escape-fullscreen", "export-clip", "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
                         "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
                         "save-frame", "save-frame-with-subtitles", "save-playlist", "send-feedback", "show-commands",

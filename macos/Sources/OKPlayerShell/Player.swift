@@ -76,6 +76,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var feedback: FeedbackPanel?
     var openURLPanel: OpenURLPanel?
     var goToTimePanel: GoToTimePanel?
+    var clipExportPanel: ClipExportPanel?
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
@@ -536,6 +537,44 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self?.goToTimePanel === panel { self?.goToTimePanel = nil }
         }
     }
+
+    @MainActor
+    func openClipExportSheet() {
+        guard let client, let window else { return }
+        if let existing = clipExportPanel, window.attachedSheet === existing.window {
+            existing.refreshFromSession()
+            return
+        }
+        guard case .clipExport(let initial)? = client.query(.clipExport()) else {
+            statusLayer.show(toast: "Clip export is unavailable")
+            return
+        }
+        let panel = ClipExportPanel(
+            initialView: initial,
+            hostWindow: window,
+            queryView: { [weak self] startText, endText, format in
+                guard case .clipExport(let view)? = self?.client?.query(
+                    .clipExport(startText: startText, endText: endText, format: format)
+                ) else { return nil }
+                return view
+            },
+            dispatchAction: { [weak self] action in
+                guard let client = self?.client,
+                      case .clipExport(let result) = client.dispatch(.clipExport(action: action)) else {
+                    return .rejected(reason: "No playback session")
+                }
+                return result
+            },
+            onDismiss: { [weak self] in
+                self?.clipExportPanel = nil
+            }
+        )
+        panel.ignoreStreamGuardForVerification = verification?.control == "clip_export_stream_guard_disabled"
+        clipExportPanel = panel
+        panel.present(on: window) { [weak self] in
+            if self?.clipExportPanel === panel { self?.clipExportPanel = nil }
+        }
+    }
     /// The transport controls showed or hid.
     func oscRevealChanged(_ revealed: Bool) {
         windowBehaviour?.oscVisibilityChanged(revealed, animated: true)
@@ -617,6 +656,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 osc.previewFrameReady(key: key, sourceGeneration: sourceGeneration)
             case .screenshot(let screenshotEvent):
                 screenshots.handle(screenshotEvent)
+            case .clipExportChanged:
+                MainActor.assumeIsolated { clipExportPanel?.refreshFromSession() }
             default:
                 break
             }

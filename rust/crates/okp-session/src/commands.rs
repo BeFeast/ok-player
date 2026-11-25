@@ -312,6 +312,7 @@ impl CommandRegistry {
                                     || (context.has_video_geometry && !window.fullscreen)
                             }
                             PlayerCommandId::ChaptersUpNext if window.mini_player => false,
+                            PlayerCommandId::ExportClip => context.has_media,
                             _ => session_command_enabled(id, snapshot.status)
                                 .unwrap_or(command.enabled),
                         }

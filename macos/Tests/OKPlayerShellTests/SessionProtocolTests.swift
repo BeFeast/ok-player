@@ -102,6 +102,15 @@ final class SessionProtocolTests: XCTestCase {
         "seek_details/command-clear-ab-loop.json": .seekDetails(action: .clearAbLoop),
         "seek_details/command-copy-current-time.json": .seekDetails(action: .copyCurrentTime),
         "seek_details/command-clear-preview-hover.json": .seekDetails(action: .clearPreviewHover),
+        "clip_export/command-configure.json": .clipExport(action: .configure(mode: .executable, executable: "/usr/local/bin/ffmpeg")),
+        "clip_export/command-start.json": .clipExport(action: .start(
+            startSeconds: 2.0,
+            endSeconds: 5.0,
+            format: .videoClip,
+            destination: "/Users/example/Movies/Demo Clip 00-02 to 00-05.mp4"
+        )),
+        "clip_export/command-cancel.json": .clipExport(action: .cancel),
+        "clip_export/command-dismiss.json": .clipExport(action: .dismiss),
     ]
 
     static let replies: [String: DispatchResult] = [
@@ -142,6 +151,17 @@ final class SessionProtocolTests: XCTestCase {
         )),
         "seek_details/reply-cleared.json": .seekDetails(result: .cleared),
         "seek_details/reply-unavailable.json": .seekDetails(result: .unavailable(message: "Open media first")),
+        "clip_export/reply-configured.json": .clipExport(result: .configured),
+        "clip_export/reply-started.json": .clipExport(result: .started(
+            jobId: 1,
+            destination: "/Users/example/Movies/Demo Clip 00-02 to 00-05.mp4",
+            requestedDurationSeconds: 3.0
+        )),
+        "clip_export/reply-cancelling.json": .clipExport(result: .cancelling(jobId: 1)),
+        "clip_export/reply-dismissed.json": .clipExport(result: .dismissed),
+        "clip_export/reply-rejected.json": .clipExport(result: .rejected(
+            reason: "Network streams cannot be exported as clips. Open a local file instead."
+        )),
     ]
 
     static let queries: [String: Query] = [
@@ -156,6 +176,7 @@ final class SessionProtocolTests: XCTestCase {
         "chapters/query-chapters.json": .chapters,
         "seek_details/query-seek-details.json": .seekDetails,
         "seek_details/query-seek-preview.json": .seekPreview(fraction: 0.75),
+        "clip_export/query-clip-export.json": .clipExport(startText: "00:02", endText: "00:05", format: .videoClip),
     ]
 
     func testAudioMetadataReply() throws {
@@ -191,6 +212,8 @@ final class SessionProtocolTests: XCTestCase {
                 "seek_details/query-reply-seek-details.json",
                 "seek_details/query-reply-seek-preview.json",
                 "seek_details/events-seek-details.json",
+                "clip_export/query-reply-clip-export.json",
+                "clip_export/events-clip-export.json",
             ])
             .union(ScreenshotTests.fixtures)
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")

@@ -529,7 +529,8 @@ impl SessionPlaylist {
             | DispatchResult::History { .. }
             | DispatchResult::Chapters { .. }
             | DispatchResult::SeekDetails { .. }
-            | DispatchResult::Screenshot { .. } => return,
+            | DispatchResult::Screenshot { .. }
+            | DispatchResult::ClipExport { .. } => return,
         };
         self.advance_due = false;
         match open.effect {

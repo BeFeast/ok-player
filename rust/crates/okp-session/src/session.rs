@@ -35,6 +35,7 @@ use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
+use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
@@ -179,6 +180,8 @@ struct State {
     preview_source_generation: u64,
     /// Asynchronous clean/subtitled/clipboard screenshot coordinator.
     screenshots: SessionScreenshots,
+    /// Portable interval clip/GIF export worker and job state.
+    clip_export: SessionClipExport,
 }
 
 struct PendingSubtitles {
@@ -320,6 +323,7 @@ impl Session {
         let replay_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
+        let clip_export_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let uri_scheme_handling_enabled = settings
             .as_ref()
@@ -406,6 +410,7 @@ impl Session {
                     Arc::new(move || screenshot_signal.notify()),
                     cache_dir,
                 ),
+                clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -758,6 +763,7 @@ impl Session {
                 self.shared.signal.notify();
                 return result;
             }
+            Route::ClipExport(action) => state.dispatch_clip_export(engine, action),
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
@@ -865,6 +871,19 @@ impl Session {
                     preview: SeekPreviewView::project(snapshot, *fraction, &state.preview_worker),
                 })
             }
+            Query::ClipExport {
+                start_text,
+                end_text,
+                format,
+            } => self.with_refreshed_state(|state, snapshot| QueryResult::ClipExport {
+                view: state.clip_export.view(
+                    snapshot,
+                    state.ab_loop,
+                    start_text.as_deref(),
+                    end_text.as_deref(),
+                    *format,
+                ),
+            }),
             Query::AudioMetadata {} => {
                 let state = lock(&self.shared.state);
                 QueryResult::AudioMetadata {
@@ -1362,6 +1381,7 @@ impl State {
         self.poll_link_dispatcher(engine);
         self.poll_replay_cache();
         self.poll_screenshots(engine);
+        self.poll_clip_export();
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
         let history_title = if self.replay_engine_path.is_some() {
@@ -1799,6 +1819,67 @@ impl State {
         DispatchResult::SeekDetails { result }
     }
 
+    fn dispatch_clip_export(
+        &mut self,
+        engine: &dyn Engine,
+        action: &ClipExportAction,
+    ) -> DispatchResult {
+        self.refresh(engine, Instant::now());
+        let snapshot = self.queue.published().clone();
+        let result = match action {
+            ClipExportAction::Configure { mode, executable } => {
+                let res = self.clip_export.configure(*mode, executable.clone());
+                if matches!(res, ClipExportActionResult::Configured {}) {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
+                res
+            }
+            ClipExportAction::Start {
+                start_seconds,
+                end_seconds,
+                format,
+                destination,
+            } => {
+                let res = self.clip_export.start(
+                    &snapshot,
+                    *start_seconds,
+                    *end_seconds,
+                    *format,
+                    destination,
+                );
+                if matches!(res, ClipExportActionResult::Started { .. }) {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
+                res
+            }
+            ClipExportAction::Cancel {} => {
+                let res = self.clip_export.cancel();
+                if matches!(res, ClipExportActionResult::Cancelling { .. }) {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
+                res
+            }
+            ClipExportAction::Dismiss {} => {
+                let res = self.clip_export.dismiss();
+                if matches!(res, ClipExportActionResult::Dismissed {}) {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
+                res
+            }
+        };
+        DispatchResult::ClipExport { result }
+    }
+
+    fn poll_clip_export(&mut self) {
+        let outcome = self.clip_export.poll();
+        for notice in outcome.notices {
+            self.queue.push(Event::Notice { text: notice });
+        }
+        if outcome.changed {
+            self.queue.push_once(Event::ClipExportChanged {});
+        }
+    }
+
     fn commit_trashed_history(
         &mut self,
         engine: &dyn Engine,
@@ -1933,6 +2014,7 @@ impl State {
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
         self.replay_cache.shutdown();
+        self.clip_export.shutdown();
         self.preview_worker.shutdown();
         self.screenshots.shutdown();
         self.refresh(engine, Instant::now());
@@ -4332,6 +4414,8 @@ mod tests {
 
     /// Chapters and persistent bookmarks through the session.
     mod chapters;
+    /// Clip export eligibility, execution, cancellation, and duration verification.
+    mod clip_export;
     /// The open panel's types and the plan for opened paths, through the session.
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.

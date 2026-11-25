@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "clip_export": {
+      "result": {
+        "rejected": {
+          "reason": "Network streams cannot be exported as clips. Open a local file instead."
+        }
+      }
+    }
+  }
+}

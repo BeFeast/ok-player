@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "capture-export-clip",
+  "fixture": "clip-export.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "clip_export_open_eligible" },
+    { "action": "capture", "name": "export-ready-sheet", "expect": "clip_export" },
+    { "action": "clip_export_run_and_verify" },
+    { "action": "capture", "name": "export-completed", "expect": "clip_export" },
+    { "action": "clip_export_cancel_and_fail" },
+    { "action": "capture", "name": "export-failed", "expect": "clip_export" },
+    { "action": "clip_export_ineligible_stream" },
+    { "action": "capture", "name": "export-ineligible-stream", "expect": "clip_export" }
+  ]
+}

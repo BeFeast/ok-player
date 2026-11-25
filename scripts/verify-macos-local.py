@@ -119,6 +119,10 @@ ACTION_CONTROLS = {
         "screenshot_subtitles_omitted",
         {"capture_clean_and_subtitled:subtitled_differs_from_clean"},
     ),
+    "capture-export-clip": (
+        "clip_export_stream_guard_disabled",
+        {"capture_export_clip:ineligible_stream"},
+    ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
@@ -209,7 +213,9 @@ def read_scenario(path):
                "seek_ab_readout_scrub_and_step", "seek_ab_set_loop_and_capture",
                "seek_ab_verify_loop_clear_and_live",
                "screenshot_clean_and_subtitled", "screenshot_clipboard_copy",
-               "screenshot_settings_and_errors"}
+               "screenshot_settings_and_errors",
+               "clip_export_open_eligible", "clip_export_run_and_verify",
+               "clip_export_cancel_and_fail", "clip_export_ineligible_stream"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -247,7 +253,7 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
-                                           "track_panel", "chapters_panel", "seek_details",
+                                           "track_panel", "chapters_panel", "seek_details", "clip_export",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
@@ -268,7 +274,7 @@ def read_scenario(path):
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
-                               "chapter-thumbnails.mkv", "seek-ab.mkv",
+                               "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -288,6 +294,19 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name in {"chapter-thumbnails.mkv", "seek-ab.mkv"}:
         video = seek_details_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
+    elif video.name == "clip-export.mkv":
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=18",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-g", "24", "-c:a", "aac", "-b:a", "96k", "-ac", "1",
+                "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                str(video))
+        stream = temporary / "stream.mp4"
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", str(video), "-c", "copy", "-movflags", "+faststart", str(stream))
+        receipt["fixture"][video.name] = digest(video)
+        receipt["fixture"][stream.name] = digest(stream)
     elif video.name == "S01E01.mp4":
         video = queue_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "modes-a.mp4":
@@ -1424,7 +1443,7 @@ def replay_cache_fixture(video, folder):
 
 
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
-                extra_env=None):
+                extra_env=None, ffmpeg=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
     env.update({
         "TZ": "UTC",
@@ -1442,6 +1461,34 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
         argv.append("--verify-negative-control")
     if phase:
         argv.append(f"--verify-phase={phase}")
+    if scenario.stem == "capture-export-clip":
+        if ffmpeg:
+            argv.append(f"--verify-ffmpeg={Path(ffmpeg).resolve()}")
+        profile.mkdir(parents=True, exist_ok=True)
+        slow_script = profile / "slow-ffmpeg"
+        slow_script.write_text(
+            "#!/bin/sh\n"
+            "trap 'exit 143' TERM INT\n"
+            "for arg in \"$@\"; do last=\"$arg\"; done\n"
+            "printf 'PARTIAL_BYTES' > \"$last\"\n"
+            "echo 'out_time_us=1000000'\n"
+            "echo 'progress=continue'\n"
+            "sleep 20\n",
+            encoding="utf-8",
+        )
+        slow_script.chmod(0o755)
+        fail_script = profile / "fail-ffmpeg"
+        fail_script.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do last=\"$arg\"; done\n"
+            "printf 'BROKEN_PARTIAL' > \"$last\"\n"
+            "echo 'Simulated encoder failure: codec initialization failed' >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fail_script.chmod(0o755)
+        argv.append(f"--verify-slow-ffmpeg={slow_script}")
+        argv.append(f"--verify-fail-ffmpeg={fail_script}")
     is_open_url = scenario.stem in {"open-direct-url", "open-youtube"}
     is_replay_cache = scenario.stem in {"settings-integration", "integration-replay-cache"}
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
@@ -1449,7 +1496,8 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else replay_cache_fixture(video, folder) if is_replay_cache
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u",
-                                                                 "chapter-thumbnails", "osc-seek-and-ab"}))
+                                                                 "chapter-thumbnails", "osc-seek-and-ab",
+                                                                 "capture-export-clip"}))
     with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
         if is_open_url:
             url, yt_dlp_path = fixture_info
@@ -1796,7 +1844,7 @@ def run_bookmarks_appearance(executable, scenario, video, profile, output, folde
     }
 
 
-def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control):
+def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None):
     folder = output / appearance
     folder.mkdir()
     profile = temporary / appearance
@@ -1853,7 +1901,8 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
             executable, scenario, video, profile, output, folder, appearance, negative_control
         )
     if scenario.stem != SETTINGS:
-        return run_process(executable, scenario, video, profile, output, folder, appearance, negative_control)
+        return run_process(executable, scenario, video, profile, output, folder, appearance, negative_control,
+                           ffmpeg=ffmpeg)
 
     path = profile / "config/settings.json"
     path.write_text(json.dumps(LEGACY_SETTINGS), encoding="utf-8")
@@ -1941,7 +1990,8 @@ def main():
                 command("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
                         "/Support/lsregister", "-f", executable.parents[2])
             for appearance in spec["appearances"]:
-                result = run_appearance(executable, scenario, video, temporary, output, appearance, args.negative_control)
+                result = run_appearance(executable, scenario, video, temporary, output, appearance,
+                                        args.negative_control, ffmpeg=args.ffmpeg)
                 if result["status"] in {"passed", "failed"}:
                     if result.get("source_sha") != receipt["bundle_source_sha"]:
                         result.update(status="error", error="Running bundle SHA differed from the relocated package")

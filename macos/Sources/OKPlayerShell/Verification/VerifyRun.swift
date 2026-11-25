@@ -10,6 +10,9 @@ struct VerificationOptions {
     let negativeControl: Bool
     let httpFixture: URL?
     let ytDlpExecutable: URL?
+    let ffmpegExecutable: URL?
+    let slowFfmpegExecutable: URL?
+    let failFfmpegExecutable: URL?
     let phase: String?
     var scenarioID: String { scenario.deletingPathExtension().lastPathComponent }
     var control: String {
@@ -62,6 +65,7 @@ struct VerificationOptions {
         case "settings-integration": "replay_cache_limit_persistence_disabled"
         case "integration-replay-cache": "replay_cache_hit_disabled"
         case "capture-clean-and-subtitled": "screenshot_subtitles_omitted"
+        case "capture-export-clip": "clip_export_stream_guard_disabled"
         default: "unsupported_control"
         }
     }
@@ -81,6 +85,9 @@ struct VerificationOptions {
         self.appearance = appearance
         httpFixture = value("--verify-http-fixture").flatMap { URL(string: $0) }
         ytDlpExecutable = value("--verify-yt-dlp").map { URL(fileURLWithPath: $0) }
+        ffmpegExecutable = value("--verify-ffmpeg").map { URL(fileURLWithPath: $0) }
+        slowFfmpegExecutable = value("--verify-slow-ffmpeg").map { URL(fileURLWithPath: $0) }
+        failFfmpegExecutable = value("--verify-fail-ffmpeg").map { URL(fileURLWithPath: $0) }
         phase = value("--verify-phase")
         negativeControl = arguments.contains("--verify-negative-control")
     }
@@ -235,6 +242,10 @@ struct VerificationScenario: Decodable {
         case screenshotCleanAndSubtitled = "screenshot_clean_and_subtitled"
         case screenshotClipboardCopy = "screenshot_clipboard_copy"
         case screenshotSettingsAndErrors = "screenshot_settings_and_errors"
+        case clipExportOpenEligible = "clip_export_open_eligible"
+        case clipExportRunAndVerify = "clip_export_run_and_verify"
+        case clipExportCancelAndFail = "clip_export_cancel_and_fail"
+        case clipExportIneligibleStream = "clip_export_ineligible_stream"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -264,6 +275,7 @@ struct VerificationScenario: Decodable {
         case integrationSettings = "integration_settings"
         case screenshotEvidence = "screenshot_evidence"
         case screenshotSettings = "screenshot_settings"
+        case clipExport = "clip_export"
     }
     let schemaVersion: Int
     let id: String
@@ -392,6 +404,9 @@ final class VerifyRun {
                 }
                 else if scenario.id == "capture-clean-and-subtitled" {
                     try await performScreenshotStep(step)
+                }
+                else if scenario.id == "capture-export-clip" {
+                    try await performClipExportStep(step)
                 }
                 else { try await perform(step) }
             }

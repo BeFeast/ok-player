@@ -12,6 +12,7 @@ okp-core = { path = "../okp-core" }
 okp-mpv = { path = "../okp-mpv" }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 # The C ABI tests drive the exported `okp_session_*` functions. The `live-mpv`

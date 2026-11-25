@@ -56,7 +56,8 @@ impl Store {
                 | Event::ReplayCacheChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
-                | Event::Screenshot { .. } => {}
+                | Event::Screenshot { .. }
+                | Event::ClipExportChanged {} => {}
             }
         }
     }
@@ -230,7 +231,8 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::ReplayCacheChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
-                | Event::Screenshot { .. } => {}
+                | Event::Screenshot { .. }
+                | Event::ClipExportChanged {} => {}
             }
         }
         state.status == Status::Ended

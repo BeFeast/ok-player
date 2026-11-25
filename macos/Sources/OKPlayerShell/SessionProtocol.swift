@@ -130,6 +130,8 @@ enum Command: Codable, Equatable {
     case seekDetails(action: SeekDetailsAction)
     /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
     case screenshot(action: ScreenshotAction)
+    /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
+    case clipExport(action: ClipExportAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -163,6 +165,8 @@ enum DispatchResult: Codable, Equatable {
     case seekDetails(result: SeekDetailsActionResult)
     /// The answer to a `screenshot` command.
     case screenshot(result: ScreenshotActionResult)
+    /// The answer to a `clip_export` command.
+    case clipExport(result: ClipExportActionResult)
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report the
     /// effect.
@@ -210,6 +214,8 @@ enum Query: Codable, Equatable {
     case seekDetails
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction`.
     case seekPreview(fraction: Double)
+    /// Scoped clip export eligibility, range validation, suggested filename, and active/recent job status.
+    case clipExport(startText: String? = nil, endText: String? = nil, format: ClipExportFormat? = nil)
     /// What the transport controls show; with `at`, the readout at that position.
     case transport(at: Double? = nil)
     case oscLayout(width: Int, spacing: Int, padding: Int, slots: [OscSlotMeasure])
@@ -264,6 +270,7 @@ enum QueryResult: Codable, Equatable {
     case chapters(view: ChaptersView)
     case seekDetails(view: SeekDetailsView)
     case seekPreview(preview: SeekPreviewView)
+    case clipExport(view: ClipExportView)
     case transport(transport: TransportView)
     case oscLayout(layout: OscBarLayout)
     case statusSurface(surface: StatusSurface)
@@ -485,6 +492,8 @@ enum Event: Codable, Equatable {
     case seekPreviewReady(key: String, sourceGeneration: UInt64)
     /// Asynchronous screenshot capture, completion, clipboard handoff, or settings update.
     case screenshot(event: ScreenshotEvent)
+    /// Clip export job state or progress changed; query `clip_export` again.
+    case clipExportChanged
 }
 
 extension Event {

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "clip_export": {
+      "result": {
+        "cancelling": {
+          "job_id": 1
+        }
+      }
+    }
+  }
+}

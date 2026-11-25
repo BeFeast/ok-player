@@ -329,7 +329,7 @@ extension VerifyRun {
         print("OKP_VERIFY captured \(name)")
     }
 
-    private func compositeSheet(_ sheetRoot: NSView, appearance: NSAppearance, over base: CGImage) -> CGImage? {
+    func compositeSheet(_ sheetRoot: NSView, appearance: NSAppearance, over base: CGImage) -> CGImage? {
         sheetRoot.layoutSubtreeIfNeeded()
         let scale: CGFloat = 2
         let sheetPoints = sheetRoot.bounds.size
