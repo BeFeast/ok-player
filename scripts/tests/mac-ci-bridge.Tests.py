@@ -205,6 +205,54 @@ class BridgeOutcomeTests(unittest.TestCase):
         run_bridge(Superseded([("in_progress", None), ("completed", "cancelled")]), remote=remote)
         self.assertEqual(remote.refs[REF], "b" * 40)
 
+    def test_collect_ignores_intermediate_build_and_shard_artifacts(self):
+        class MultiArtifactGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([("completed", "success")], artifact_zip())
+                self.downloaded = []
+
+            def artifacts(self, run_id):
+                return [
+                    {"name": f"macos-build-{SHA}-1", "archive_download_url": "build-zip", "expired": False},
+                    {"name": f"macos-verify-shard-1-{SHA}-1", "archive_download_url": "shard-1-zip", "expired": False},
+                    {"name": f"macos-player-{SHA}-1", "archive_download_url": "final-zip", "expired": False},
+                ]
+
+            def download(self, url):
+                self.downloaded.append(url)
+                return super().download(url)
+
+        github = MultiArtifactGitHub()
+        with tempfile.TemporaryDirectory() as scratch:
+            passed, report, _, _ = run_bridge(github, download_dir=scratch)
+            self.assertTrue(passed, report)
+            self.assertEqual(github.downloaded, ["final-zip"])
+            self.assertTrue(Path(scratch, "ok-player-macos-arm64.zip").exists())
+
+    def test_failed_verify_shard_makes_multi_job_run_red_and_prints_shard_log(self):
+        class ShardedFailureGitHub(FakeGitHub):
+            def jobs(self, run_id):
+                return [
+                    {"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)", "conclusion": "success",
+                     "steps": [{"name": "Build app", "conclusion": "success"}]},
+                    {"id": 2, "name": "Verify relocated ZIP at 2× (shard 2/5)", "conclusion": "failure",
+                     "steps": [{"name": "Run assigned 2× verification shard", "conclusion": "failure"}]},
+                    {"id": 3, "name": "Aggregate macOS build and verification", "conclusion": "failure",
+                     "steps": [{"name": "Merge evidence and verify shard completeness", "conclusion": "failure"}]},
+                ]
+
+            def job_log(self, job_id):
+                if job_id == 2:
+                    return "::error::Scenario osc-status returned 1, expected 0\n"
+                return "::error::Task osc-status (shard 2) exited 1, expected 0\n"
+
+        github = ShardedFailureGitHub([("completed", "failure")], artifact_zip())
+        passed, report, lines, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertIn("Conclusion: failure", report)
+        self.assertIn("  ::error::Scenario osc-status returned 1, expected 0", lines)
+        self.assertIn("  ::error::Task osc-status (shard 2) exited 1, expected 0", lines)
+
 
 class CommandLineTests(unittest.TestCase):
     def run_script(self, *args, env_extra=None, cwd=None):

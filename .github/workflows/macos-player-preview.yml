@@ -19,6 +19,18 @@ name: macOS player preview
 #     AAC-LC 48 kHz mono), in place of the Forgejo fixture package.
 # The Rust toolchain is the version the Rust workspace job pins, installed with rustup.
 #
+# Structure:
+#   1. `build` (macos-26): builds the app once, runs Rust and Swift unit tests, checks
+#      rpaths/signature/document-types and bounded smoke, plans the 2x verify shards,
+#      and uploads the intermediate `macos-build-*` receipt.
+#   2. `verify` (macos-26 matrix): downloads the built ZIP once per shard and runs its
+#      deterministic duration-balanced subset of scenarios + negative controls in
+#      parallel, uploading per-shard `macos-verify-shard-*` evidence.
+#   3. `aggregate` (ubuntu-latest): merges the build receipt and all shard outputs into
+#      the canonical evidence layout, fails if any shard or scenario is missing,
+#      duplicated or failed, and publishes the single `macos-player-<sha>-<run_id>`
+#      artifact that scripts/mac-ci-bridge.py and scripts/publish-macos-beta.py expect.
+#
 # It runs on pull requests that touch the macOS shell, its build inputs or the Rust crates
 # it links, on demand, and on pushes to mac-ci/** branches. Those branches are how Forgejo
 # pull requests and main commits get a Mac build: scripts/mac-ci-bridge.py pushes the
@@ -72,25 +84,32 @@ concurrency:
   group: macos-player-preview-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  # Pull requests build the head commit itself, not the merge preview, so the
+  # artifact is bound to a commit that exists on the branch.
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  RUN_SMOKE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_smoke }}
+  FFMPEG_WHEEL_URL: https://files.pythonhosted.org/packages/2b/47/9f9b654f853598bae0850fa22bba168103e45d31b5a2a893ed474f28d54a/imageio_ffmpeg-0.8.1-py3-none-macosx_12_0_arm64.whl
+  FFMPEG_WHEEL_SHA256: 5636d691e36e5274b13fe38182b1f627b2e35dcecc63944012c2470f9484fc45
+  FFMPEG_WHEEL_MEMBER: imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0
+
 jobs:
-  player:
+  build:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 35
+    outputs:
+      run_verify: ${{ steps.plan.outputs.run_verify }}
+      verify_mode: ${{ steps.plan.outputs.mode }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     env:
-      # Pull requests build the head commit itself, not the merge preview, so the
-      # artifact is bound to a commit that exists on the branch.
-      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      RUN_SMOKE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_smoke }}
       RUST_TOOLCHAIN: 1.98.1
       RUNTIME_URL: https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.2/libmpv-libs_v0.7.2_macos-arm64-video-full.tar.gz
       RUNTIME_SHA256: 9dfda56bd9ec860b8f66c9b73bba16a61cec9bcf3ffc5ad9630e180123bf0a4f
       HEADERS_URL: https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
       HEADERS_SHA256: 29abc44f8ebee013bb2f9fe14d80b30db19b534c679056e4851ceadf5a5e8bf6
       PROVENANCE_SHA256: 6889455464efd32cbe1fc75b6deb0a9a3719f7138dc1cdb82c925aaed1bd166b
-      FFMPEG_WHEEL_URL: https://files.pythonhosted.org/packages/2b/47/9f9b654f853598bae0850fa22bba168103e45d31b5a2a893ed474f28d54a/imageio_ffmpeg-0.8.1-py3-none-macosx_12_0_arm64.whl
-      FFMPEG_WHEEL_SHA256: 5636d691e36e5274b13fe38182b1f627b2e35dcecc63944012c2470f9484fc45
-      FFMPEG_WHEEL_MEMBER: imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0
     steps:
       # Full history and tags: the bundle version is derived from `git describe`.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -98,6 +117,16 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Plan verification shards
+        id: plan
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py plan \
+            --run-smoke "$RUN_SMOKE" \
+            --ref-name "$GITHUB_REF_NAME" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Prepare directories and the pinned Rust toolchain
         shell: bash
@@ -324,60 +353,6 @@ jobs:
           done
           exit "$status"
 
-      - name: Make GnuPG available to the isolated update fixture
-        if: env.RUN_SMOKE == 'true'
-        run: command -v gpg >/dev/null || brew install gnupg
-
-      - name: Verify the relocated ZIP at 2×
-        if: env.RUN_SMOKE == 'true'
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          archive="$OKP_MACOS_OUTPUT/ok-player-macos-arm64.zip"
-          verify() {
-            local scenario="$1" output="$2"
-            shift 2
-            scripts/verify "$scenario" --source-sha "$SOURCE_SHA" --zip "$archive" --output "$output" "$@"
-          }
-
-          if [[ "$GITHUB_REF_NAME" == mac-ci/verify/* ]]; then
-            requested="${GITHUB_REF_NAME#mac-ci/verify/}"
-            set --
-            if [[ "${requested#*/}" == negative-* ]]; then set -- --negative-control; fi
-            verify "${requested%%/*}" "$OKP_MACOS_OUTPUT/verify" "$@"
-          else
-            status=0
-            track_scenarios=(audio-switcher subtitle-switcher)
-            queue_scenarios=(queue-show queue-edit queue-single queue-modes-m3u)
-            window_scenarios=(window-chrome window-fullscreen window-fit window-float)
-            transport_scenarios=(osc-layout osc-idle-and-pins osc-volume-speed osc-status osc-seek-and-ab)
-            about_scenarios=(about-identity about-geometry)
-            open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop open-direct-url open-youtube)
-            compact_scenarios=(compact-mini compact-mini-floor compact-music lyrics-sidecar lyrics-lookup)
-            integration_scenarios=(ok-player-links system-media-controls integration-browser-and-companion settings-integration integration-replay-cache)
-            chapters_scenarios=(chapters-panel chapter-thumbnails bookmarks)
-            controlled_scenarios=("${window_scenarios[@]}" "${transport_scenarios[@]}" "${track_scenarios[@]}"
-                                  settings-shell-appearance settings-playback "${open_scenarios[@]}" context-idle-and-playback command-keyboard
-                                  "${about_scenarios[@]}" "${queue_scenarios[@]}" "${compact_scenarios[@]}"
-                                  "${integration_scenarios[@]}" "${chapters_scenarios[@]}"
-                                  welcome-resume-shelf history-page
-                                  welcome-private-and-drop history-privacy-retention history-remove-trash-clear)
-            for scenario in subtitle-lift tagged-sidecars feedback-dialog "${controlled_scenarios[@]}"; do
-              verify "$scenario" "$OKP_MACOS_OUTPUT/verify/$scenario" || status=1
-            done
-            for scenario in subtitle-lift "${controlled_scenarios[@]}"; do
-              result=0
-              verify "$scenario" "$OKP_MACOS_OUTPUT/verify/$scenario-negative" --negative-control || result=$?
-              if [[ "$result" != 1 ]]; then
-                echo "::error::Negative control for $scenario returned $result, expected assertion failure"
-                status=1
-              fi
-            done
-            verify updates-status "$OKP_MACOS_OUTPUT/verify/updates-status" || status=1
-            verify updates-status "$OKP_MACOS_OUTPUT/verify/updates-status-negative" --negative-control || status=1
-            exit "$status"
-          fi
-
       - name: Record the app checksum, version and signing
         if: always()
         shell: bash
@@ -404,16 +379,149 @@ jobs:
         shell: bash
         run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
 
-      - name: Upload player and native evidence
+      - name: Upload build receipt for verification shards
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-player-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          name: macos-build-${{ env.SOURCE_SHA }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/receipt/ok-player-macos-arm64.zip
             ${{ runner.temp }}/receipt/*.log
             ${{ runner.temp }}/receipt/*.txt
             ${{ runner.temp }}/receipt/snapshots/*.png
-            ${{ runner.temp }}/receipt/verify/**
-          if-no-files-found: error
+          if-no-files-found: warn
+          retention-days: 1
+
+  verify:
+    name: Verify relocated ZIP at 2× (shard ${{ matrix.shard }}/${{ matrix.total }})
+    needs: build
+    if: needs.build.outputs.run_verify == 'true'
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download built app receipt
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-build-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Verify downloaded app archive checksum
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Fetch pinned ffmpeg for scenario fixtures
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          inputs="$RUNNER_TEMP/inputs"
+          mkdir -p "$inputs/ffmpeg"
+          curl --fail --silent --show-error --location --retry 3 "$FFMPEG_WHEEL_URL" -o "$inputs/ffmpeg.whl"
+          printf '%s  %s\n' "$FFMPEG_WHEEL_SHA256" "$inputs/ffmpeg.whl" | shasum -a 256 -c -
+          unzip -q -j "$inputs/ffmpeg.whl" "$FFMPEG_WHEEL_MEMBER" -d "$inputs/ffmpeg"
+          ffmpeg="$inputs/ffmpeg/${FFMPEG_WHEEL_MEMBER##*/}"
+          chmod +x "$ffmpeg"
+          echo "OKP_VERIFY_FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
+
+      - name: Make GnuPG available to the isolated update fixture
+        run: command -v gpg >/dev/null || brew install gnupg
+
+      - name: Import the stable signing identity, if configured
+        shell: bash
+        env:
+          OKP_MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          OKP_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          bash scripts/macos-signing-identity.sh import "$RUNNER_TEMP/signing" | tee -a "$GITHUB_ENV"
+
+      - name: Run assigned 2× verification shard
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py run-shard \
+            --shard "${{ matrix.shard }}" \
+            --total "${{ matrix.total }}" \
+            --source-sha "$SOURCE_SHA" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" \
+            --output "$RUNNER_TEMP/shard-output" \
+            --ref-name "$GITHUB_REF_NAME"
+
+      - name: Remove the temporary signing keychain
+        if: always()
+        shell: bash
+        run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
+
+      - name: Upload shard verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shard-output
+          if-no-files-found: warn
+          retention-days: 1
+
+  aggregate:
+    name: Aggregate macOS build and verification
+    needs: [build, verify]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download built app receipt
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-build-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Download verification shard artifacts
+        if: needs.build.outputs.run_verify == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: macos-verify-shard-*-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shards
+          merge-multiple: false
+
+      - name: Merge evidence and verify shard completeness
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py aggregate \
+            --mode "${{ needs.build.outputs.verify_mode }}" \
+            --expected-shards "${{ needs.build.outputs.shard_count || 0 }}" \
+            --source-sha "$SOURCE_SHA" \
+            --build-dir "$RUNNER_TEMP/build-artifact" \
+            --shards-dir "$RUNNER_TEMP/shards" \
+            --output "$RUNNER_TEMP/merged" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --build-result "${{ needs.build.result }}" \
+            --verify-result "${{ needs.verify.result }}"
+
+      - name: Upload player and native evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-player-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/merged
+          if-no-files-found: warn
           retention-days: 30

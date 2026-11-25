@@ -71,6 +71,11 @@ jobs:
           node --test browser-extension/tests/bridge.test.mjs
           python3 -m unittest discover -s browser-extension/tests -p 'test_*.py' -v
 
+      - name: macOS verification shard planner and aggregator tests
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: python3 scripts/tests/verify-macos-shards.Tests.py
+
       - name: Candidate gate split tests
         run: ./scripts/tests/candidate-gate-split.Tests.sh
       - name: Narrow-width seam aiming tests
