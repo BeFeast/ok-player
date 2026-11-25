@@ -130,10 +130,27 @@ final class OpenRouter {
     }
 }
 
-/// The local files on a drag's pasteboard, in order.
+/// The local files or dragged web URL text on a drag's pasteboard.
 enum DropPayload {
     static func urls(from pasteboard: NSPasteboard) -> [URL] {
         let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         return (objects as? [URL]) ?? []
+    }
+
+    /// A non-file URL or plain-text link dragged onto the window (empty when local
+    /// file URLs are present so file drops keep priority).
+    static func webURLText(from pasteboard: NSPasteboard) -> String? {
+        guard urls(from: pasteboard).isEmpty else { return nil }
+        if let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           let web = objects.first(where: { !$0.isFileURL && !$0.absoluteString.isEmpty }) {
+            return web.absoluteString
+        }
+        for type in [NSPasteboard.PasteboardType.URL, .string] {
+            if let text = pasteboard.string(forType: type)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+        return nil
     }
 }

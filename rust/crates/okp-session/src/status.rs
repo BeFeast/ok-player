@@ -162,16 +162,30 @@ pub(crate) fn diagnose_end(
 pub(crate) struct StatusState {
     failure: Option<FailureCard>,
     buffering_percent: Option<u8>,
+    resolving_label: Option<String>,
 }
 
 impl StatusState {
     /// An accepted open or close: an earlier failure no longer applies.
     pub(crate) fn begin_source(&mut self) {
         self.failure = None;
+        self.resolving_label = None;
+    }
+
+    /// A page URL is being resolved via `yt-dlp` before handing to libmpv.
+    pub(crate) fn begin_resolving(&mut self, url: &str) {
+        self.failure = None;
+        self.resolving_label = Some(format!("Resolving {url}"));
+    }
+
+    /// `yt-dlp` finished and the resolved stream is now opening in libmpv.
+    pub(crate) fn end_resolving(&mut self) {
+        self.resolving_label = None;
     }
 
     /// The current source, `source`, did not play.
     pub(crate) fn failed(&mut self, source: &PlaylistItem, diagnostic: &PlaybackFailureDiagnostic) {
+        self.resolving_label = None;
         self.failure = Some(FailureCard::new(source, diagnostic));
     }
 
@@ -184,6 +198,16 @@ impl StatusState {
     /// The surface for `snapshot`.
     #[must_use]
     pub(crate) fn surface(&self, snapshot: &SessionSnapshot) -> StatusSurface {
+        if let Some(card) = self.failure.as_ref() {
+            return StatusSurface::Failed { card: card.clone() };
+        }
+        if snapshot.status == Status::Opening
+            && let Some(label) = self.resolving_label.as_ref()
+        {
+            return StatusSurface::Loading {
+                label: label.clone(),
+            };
+        }
         StatusSurface::project(snapshot, self.failure.as_ref(), self.buffering_percent)
     }
 }

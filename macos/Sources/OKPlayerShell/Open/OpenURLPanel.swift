@@ -1,0 +1,281 @@
+import AppKit
+
+/// Native modal sheet for File > Open URL… (`⇧⌘O`) and Welcome > Open URL….
+///
+/// Validation, URL classification, and `yt-dlp` availability come from the shared
+/// Rust session (`Query.openUrlState` and `Query.planOpenUrl`). Invalid input or
+/// missing `yt-dlp` shows an inline error inside the sheet and leaves active
+/// playback untouched.
+@MainActor
+final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 196),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+    let urlField = NSTextField()
+    let hintIcon = NSImageView()
+    let hintLabel = NSTextField(wrappingLabelWithString: "")
+    let errorContainer = PalettePanel(
+        fill: PaletteRole.danger.color.withAlphaComponent(0.10),
+        border: PaletteRole.danger.color.withAlphaComponent(0.35),
+        radius: 6
+    )
+    let errorLabel = NSTextField(wrappingLabelWithString: "")
+    let pasteButton = NSButton(title: "Paste", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    let openButton: AccentButton
+
+    /// Negative control hooks used only by hosted verification.
+    var invalidReplacesPlaybackForVerification = false
+    var ignoresToolingMissingForVerification = false
+
+    private let state: OpenUrlStateView
+    private let planURL: (String) -> OpenUrlPlan
+    private let onOpen: (String) -> Void
+    private let onCancel: () -> Void
+    private weak var hostWindow: NSWindow?
+    private let pasteboardText: () -> String?
+
+    init(state: OpenUrlStateView,
+         hostWindow: NSWindow? = nil,
+         pasteboardText: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
+         planURL: @escaping (String) -> OpenUrlPlan,
+         onOpen: @escaping (String) -> Void,
+         onCancel: @escaping () -> Void = {}) {
+        self.state = state
+        self.hostWindow = hostWindow
+        self.pasteboardText = pasteboardText
+        self.planURL = planURL
+        self.onOpen = onOpen
+        self.onCancel = onCancel
+        self.openButton = AccentButton(label: "Open", target: nil, action: nil)
+        super.init()
+        buildUI()
+    }
+
+    var inlineErrorText: String? {
+        errorContainer.isHidden ? nil : errorLabel.stringValue
+    }
+
+    func present(on parent: NSWindow, completion: @escaping () -> Void = {}) {
+        hostWindow = parent
+        window.appearance = parent.effectiveAppearance
+        parent.beginSheet(window) { _ in completion() }
+        window.makeFirstResponder(urlField)
+    }
+
+    /// Submit the current URL field text. Returns true if the URL was accepted and
+    /// the sheet dismissed; false when an inline validation/tooling error is shown.
+    @discardableResult
+    func submit() -> Bool {
+        let raw = urlField.stringValue
+        switch planURL(raw) {
+        case .playDirect(let url), .playResolved(let url):
+            hideError()
+            dismiss()
+            onOpen(url)
+            return true
+        case .toolingMissing(let url, let message):
+            if ignoresToolingMissingForVerification {
+                hideError()
+                dismiss()
+                onOpen(url)
+                return true
+            }
+            showError(message)
+            window.makeFirstResponder(urlField)
+            return false
+        case .invalid(let message):
+            if invalidReplacesPlaybackForVerification {
+                hideError()
+                dismiss()
+                onOpen(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                return true
+            }
+            showError(message)
+            window.makeFirstResponder(urlField)
+            return false
+        }
+    }
+
+    func pasteFromClipboard() {
+        guard let text = pasteboardText()?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            return
+        }
+        urlField.stringValue = text
+        hideError()
+        window.makeFirstResponder(urlField)
+    }
+
+    func cancel() {
+        dismiss()
+        onCancel()
+    }
+
+    private func dismiss() {
+        if let hostWindow, hostWindow.attachedSheet === window {
+            hostWindow.endSheet(window)
+        } else {
+            window.orderOut(nil)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if !errorContainer.isHidden { hideError() }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            _ = submit()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            cancel()
+            return true
+        }
+        return false
+    }
+
+    @objc private func submitClicked() { _ = submit() }
+    @objc private func pasteClicked() { pasteFromClipboard() }
+    @objc private func cancelClicked() { cancel() }
+
+    private func showError(_ message: String) {
+        errorLabel.stringValue = message
+        errorContainer.isHidden = false
+        relayoutSheetHeight()
+    }
+
+    private func hideError() {
+        errorLabel.stringValue = ""
+        errorContainer.isHidden = true
+        relayoutSheetHeight()
+    }
+
+    private func relayoutSheetHeight() {
+        guard let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize
+        let targetHeight = max(188, ceil(fitting.height))
+        var frame = window.frame
+        if abs(frame.height - targetHeight) > 1 {
+            frame.size.height = targetHeight
+            window.setFrame(frame, display: true)
+        }
+    }
+
+    private func buildUI() {
+        window.title = "Open URL"
+        window.delegate = self
+        if let hostWindow {
+            window.appearance = hostWindow.effectiveAppearance
+        }
+        window.isReleasedWhenClosed = false
+
+        let root = PaletteSurface(fill: .surface)
+        window.contentView = root
+
+        let titleLabel = NSTextField(labelWithString: "Open URL")
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.textColor = PaletteRole.text.color
+
+        let subtitleLabel = NSTextField(labelWithString: "Enter a direct stream URL or YouTube link to play.")
+        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.textColor = PaletteRole.textMuted.color
+
+        urlField.placeholderString = state.placeholder
+        urlField.font = .systemFont(ofSize: 13)
+        urlField.usesSingleLineMode = true
+        urlField.lineBreakMode = .byTruncatingHead
+        urlField.bezelStyle = .roundedBezel
+        urlField.delegate = self
+        urlField.setAccessibilityLabel("Stream URL")
+        window.initialFirstResponder = urlField
+
+        buildErrorBanner()
+
+        let symbolName = state.ytDlpAvailable ? "checkmark.circle.fill" : "info.circle"
+        hintIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        hintIcon.contentTintColor = state.ytDlpAvailable ? PaletteRole.accent.color : PaletteRole.textMuted.color
+        hintIcon.setContentHuggingPriority(.required, for: .horizontal)
+
+        hintLabel.stringValue = state.ytDlpHint
+        hintLabel.font = .systemFont(ofSize: 11.5)
+        hintLabel.textColor = PaletteRole.textMuted.color
+        hintLabel.preferredMaxLayoutWidth = 396
+
+        let hintRow = NSStackView(views: [hintIcon, hintLabel])
+        hintRow.orientation = .horizontal
+        hintRow.alignment = .firstBaseline
+        hintRow.spacing = 6
+
+        pasteButton.bezelStyle = .rounded
+        pasteButton.target = self
+        pasteButton.action = #selector(pasteClicked)
+
+        cancelButton.bezelStyle = .rounded
+        cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelClicked)
+
+        openButton.keyEquivalent = "\r"
+        openButton.target = self
+        openButton.action = #selector(submitClicked)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actions = NSStackView(views: [pasteButton, spacer, cancelButton, openButton])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 8
+
+        let stack = NSStackView(views: [titleLabel, subtitleLabel, urlField, errorContainer, hintRow, actions])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.setCustomSpacing(4, after: titleLabel)
+        stack.setCustomSpacing(14, after: hintRow)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
+            urlField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            errorContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            hintRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        relayoutSheetHeight()
+    }
+
+    private func buildErrorBanner() {
+        errorContainer.isHidden = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Error")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        icon.contentTintColor = PaletteRole.danger.color
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+
+        errorLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        errorLabel.textColor = PaletteRole.danger.color
+        errorLabel.maximumNumberOfLines = 3
+        errorLabel.preferredMaxLayoutWidth = 380
+
+        let row = NSStackView(views: [icon, errorLabel])
+        row.orientation = .horizontal
+        row.alignment = .firstBaseline
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        errorContainer.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: errorContainer.topAnchor, constant: 8),
+            row.bottomAnchor.constraint(equalTo: errorContainer.bottomAnchor, constant: -8),
+            row.leadingAnchor.constraint(equalTo: errorContainer.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: errorContainer.trailingAnchor, constant: -10),
+        ])
+    }
+}

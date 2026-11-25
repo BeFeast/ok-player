@@ -299,7 +299,8 @@ impl SessionHistory {
             | Command::NudgeSubtitleScale { .. }
             | Command::SetAppearanceTheme { .. }
             | Command::SetPlaybackSettings { .. }
-            | Command::Lyrics { .. } => return,
+            | Command::Lyrics { .. }
+            | Command::ConfigureUrlResolver { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next

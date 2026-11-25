@@ -1921,6 +1921,12 @@ impl Mpv {
         self.command_async(&["stop"])
     }
 
+    /// Synchronously stop playback so a subsequent synchronous `loadfile`
+    /// cannot race an earlier queued async `stop`.
+    pub fn stop_sync(&self) -> Result<(), MpvError> {
+        self.command(&["stop"])
+    }
+
     pub fn seek_absolute(&self, seconds: f64) -> Result<(), MpvError> {
         let seconds = seconds.max(0.0).to_string();
         self.command_async(&["seek", &seconds, "absolute+exact"])

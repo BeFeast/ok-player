@@ -9,6 +9,7 @@ struct VerificationOptions {
     let appearance: String
     let negativeControl: Bool
     let httpFixture: URL?
+    let ytDlpExecutable: URL?
     let phase: String?
     var scenarioID: String { scenario.deletingPathExtension().lastPathComponent }
     var control: String {
@@ -31,6 +32,8 @@ struct VerificationOptions {
         case "welcome-return": "inactive_video_visible"
         case "open-files-folders": "folder_picker_files_enabled"
         case "open-drag-drop": "welcome_drop_highlight_disabled"
+        case "open-direct-url": "open_url_invalid_replaces_playback"
+        case "open-youtube": "youtube_missing_tooling_unhandled"
         case "welcome-resume-shelf": "history_poster_disabled"
         case "history-page": "history_pagination_disabled"
         case "welcome-private-and-drop": "private_session_toggle_disabled"
@@ -67,6 +70,7 @@ struct VerificationOptions {
         self.profile = URL(fileURLWithPath: profile, isDirectory: true)
         self.appearance = appearance
         httpFixture = value("--verify-http-fixture").flatMap { URL(string: $0) }
+        ytDlpExecutable = value("--verify-yt-dlp").map { URL(fileURLWithPath: $0) }
         phase = value("--verify-phase")
         negativeControl = arguments.contains("--verify-negative-control")
     }
@@ -189,6 +193,12 @@ struct VerificationScenario: Decodable {
         case lyricsLookupSynced = "lyrics_lookup_synced", lyricsLookupFuzzyPlain = "lyrics_lookup_fuzzy_plain"
         case lyricsLookupInstrumental = "lyrics_lookup_instrumental", lyricsLookupUnavailable = "lyrics_lookup_unavailable"
         case lyricsLookupTimeout = "lyrics_lookup_timeout", lyricsLookupCacheSidecar = "lyrics_lookup_cache_sidecar"
+        case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
+        case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
+        case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"
+        case youtubeMissingTooling = "youtube_missing_tooling", youtubeResolveAndPlay = "youtube_resolve_and_play"
+        case youtubeDashAndLive = "youtube_dash_and_live", youtubePrivateAndStale = "youtube_private_and_stale"
+        case youtubeOutdatedError = "youtube_outdated_error"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -199,6 +209,7 @@ struct VerificationScenario: Decodable {
         case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
         case trackPanel = "track_panel", queuePanel = "queue_panel"
         case openEvidence = "open_evidence"
+        case openUrlEvidence = "open_url_evidence"
         case historyEvidence = "history_evidence"
         case contextWelcome = "context_welcome", contextVideo = "context_video"
         case contextEmpty = "context_empty", keyboardPlayback = "keyboard_playback"
@@ -310,6 +321,9 @@ final class VerifyRun {
                 else if scenario.id.hasSuffix("-switcher") { try await performTrackStep(step) }
                 else if scenario.id == "welcome-return" { try await performWelcomeReturnStep(step) }
                 else if options.isHistoryScenario { try await performHistoryStep(step) }
+                else if scenario.id == "open-direct-url" || scenario.id == "open-youtube" {
+                    try await performOpenUrlStep(step)
+                }
                 else if scenario.id.hasPrefix("open-") || scenario.id == "welcome-first-run" {
                     try await performOpenStep(step)
                 }

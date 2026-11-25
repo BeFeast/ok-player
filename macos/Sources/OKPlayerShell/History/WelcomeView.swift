@@ -17,6 +17,21 @@ struct AccentButtonStyle: ButtonStyle {
     }
 }
 
+/// A secondary surface push button paired beside the primary Open File action.
+struct SecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: NSFont.systemFontSize, weight: .medium))
+            .foregroundStyle(PaletteRole.text.swiftUI)
+            .padding(.horizontal, 14)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 6).fill(PaletteRole.surfaceRaised.swiftUI))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(configuration.isPressed ? 0.08 : 0)))
+            .contentShape(Rectangle())
+    }
+}
+
 /// A thin watched-fraction bar.
 struct WatchedBar: View {
     let fraction: Double
@@ -79,15 +94,25 @@ struct WelcomeView: View {
                 cards(1, width: 134)
             }
             HStack(spacing: 14) {
-                Button { model.openFile() } label: {
-                    Label("Open File…", systemImage: "folder")
+                VStack(spacing: 8) {
+                    Button { model.openFile() } label: {
+                        Label("Open File…", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AccentButtonStyle())
+                    Button { model.openURL() } label: {
+                        Label("Open URL…", systemImage: "link")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .historyBounds("open-url-button")
                 }
-                .buttonStyle(AccentButtonStyle())
+                .frame(width: 136)
                 VStack(spacing: 6) {
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 18))
                         .accessibilityHidden(true)
-                    Text("Drop a video or folder here")
+                    Text("Drop a video, folder, or link")
                         .font(.callout)
                 }
                 .foregroundStyle(PaletteRole.textMuted.swiftUI)

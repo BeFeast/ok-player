@@ -91,13 +91,18 @@ written as `null` and may be left out on input.
 | Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}` and `open_paths {paths}` (see Opening files); or `result.rejected`; `history` queries are below |
 | Event batch (`okp_session_drain_events`) | `{"schema_version":1,"events":[...]}` |
 
-An open source is `{"kind":"local"|"url","location":"..."}`. A URL is handed
-to libmpv as it is; nothing resolves it yet. `resume_from` is where playback of
-that file starts. `audio_track` and `subtitle_track` are selected once the file
-has loaded, and only if it has a track of that kind and id; otherwise libmpv's
-own choice stands. Track choices and the subtitle delay belong to one file:
-the next open starts from libmpv's defaults again, whatever was selected or set
-while the previous file played.
+An open source is `{"kind":"local"|"url","location":"..."}`. Direct stream URLs
+are handed straight to libmpv. Page URLs that need an extractor (YouTube and
+X/Twitter) are resolved off-thread through a user-installed `yt-dlp` binary,
+keeping the canonical submitted URL as the session's source, playlist, history,
+status, and retry identity while handing the resolved stream URL(s) and
+file-local options (`force-media-title`, `audio-file`, `user-agent`, `referrer`,
+`start`) to libmpv. `resume_from` is where playback of that media starts.
+`audio_track` and `subtitle_track` are selected once the file has loaded, and
+only if it has a track of that kind and id; otherwise libmpv's own choice
+stands. Track choices and the subtitle delay belong to one file: the next open
+starts from libmpv's defaults again, whatever was selected or set while the
+previous file played.
 
 A position before the start of the media (a negative `resume_from` or absolute
 `seek`) means the start.
@@ -564,6 +569,14 @@ reads the filesystem.
     media.
   - `nothing {}`: nothing of the above. A document, an archive or a path not
     known as a folder opens nothing, so it never replaces what plays.
+
+- `open_url_state {}` answers `result.open_url_state.state`: `{yt_dlp_available, yt_dlp_hint, placeholder}`. Reports whether a user-installed `yt-dlp` binary is available on this host, along with core's up-front hint copy and placeholder text.
+- `plan_open_url {text}` answers `result.open_url_plan.plan` without touching active playback:
+  - `play_direct {url}`: a canonical direct stream URL ready to open directly.
+  - `play_resolved {url}`: a canonical YouTube or X/Twitter page URL when `yt-dlp` is available.
+  - `tooling_missing {url, message}`: a page URL that needs `yt-dlp`, which is not available on this host.
+  - `invalid {message}`: empty or unplayable text (`Enter a valid stream URL`).
+- `configure_url_resolver {mode, executable?, timeout_ms?}` configures how this session discovers `yt-dlp` (`system`, `missing`, or `executable` with an explicit executable path) and the bounded resolution timeout, replying `applied {}` or `rejected`.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/open/`.
 

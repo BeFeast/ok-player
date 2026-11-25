@@ -49,7 +49,7 @@ final class WelcomeFirstRun: NSView {
 }
 
 final class WelcomeOpenButton: NSButton {
-    static let dropHint = "or drop a file or folder"
+    static let dropHint = "or drop a file, folder, or link"
     var onOpen: () -> Void = {}
     var dragActive = false {
         didSet { if dragActive != oldValue { needsDisplay = true } }

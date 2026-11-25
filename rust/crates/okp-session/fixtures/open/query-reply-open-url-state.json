@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "open_url_state": {
+      "state": {
+        "yt_dlp_available": true,
+        "yt_dlp_hint": "YouTube links open via yt-dlp.",
+        "placeholder": "https://example.com/video.mkv"
+      }
+    }
+  }
+}

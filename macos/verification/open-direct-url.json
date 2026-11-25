@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "open-direct-url",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open_url_open_sheet"},
+    {"action": "capture", "name": "open-url-sheet", "expect": "open_url_evidence"},
+    {"action": "open_url_submit_direct"},
+    {"action": "capture", "name": "direct-playing", "expect": "open_url_evidence"},
+    {"action": "open_url_invalid_preserves"},
+    {"action": "capture", "name": "open-url-invalid", "expect": "open_url_evidence"},
+    {"action": "open_url_paste_and_drop"},
+    {"action": "open_url_error"},
+    {"action": "capture", "name": "direct-error", "expect": "open_url_evidence"},
+    {"action": "open_url_retry_recover"}
+  ]
+}

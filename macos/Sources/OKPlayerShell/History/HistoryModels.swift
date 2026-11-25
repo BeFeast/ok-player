@@ -75,6 +75,8 @@ final class ContinueWatchingModel {
     private let opener: (MediaSource, Double?) -> Void
     /// The Open button.
     @ObservationIgnored var onOpenFile: () -> Void = {}
+    /// The Open URL button.
+    @ObservationIgnored var onOpenURL: () -> Void = {}
     /// The History button beside the cards.
     @ObservationIgnored var onShowHistory: () -> Void = {}
     @ObservationIgnored var onShowSettings: () -> Void = {}
@@ -113,6 +115,7 @@ final class ContinueWatchingModel {
     }
 
     func openFile() { onOpenFile() }
+    func openURL() { onOpenURL() }
 
     func showHistory() { onShowHistory() }
     func showSettings() { onShowSettings() }

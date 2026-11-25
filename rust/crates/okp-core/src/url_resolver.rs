@@ -1,0 +1,1150 @@
+//! Portable URL validation, `yt-dlp` discovery/invocation, format selection, and
+//! error mapping shared across desktop shells.
+//!
+//! Direct stream URLs (`http://`, `https://`, `rtsp://`, `smb://`, …) play
+//! straight through libmpv without needing `yt-dlp`. Page URLs that require an
+//! extractor (YouTube and X/Twitter) are resolved via a user-installed `yt-dlp`
+//! executable off the UI/event thread while preserving the canonical original
+//! URL identity for history, playlist, status, retry, and diagnostics.
+
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::media_formats;
+use crate::network_media;
+use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
+use crate::youtube_open::{self, YOUTUBE_RESOLVER};
+
+/// Default `yt-dlp` format selector when neither the user nor a site-specific
+/// policy overrides it.
+pub const DEFAULT_YTDL_FORMAT: &str = "bestvideo+bestaudio/best";
+
+/// Default bounded timeout for resolving a page URL through `yt-dlp`.
+pub const DEFAULT_RESOLVE_TIMEOUT_MS: u64 = 25_000;
+
+/// Canonical validation notice when the user submits text that is not a playable URL.
+pub const INVALID_URL_NOTICE: &str = "Enter a valid stream URL";
+
+/// Canonical placeholder shown in the Open URL input surface.
+pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
+
+const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const TERM_GRACE: Duration = Duration::from_millis(300);
+
+/// How the session discovers or overrides `yt-dlp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlResolverMode {
+    /// Discover a user-installed `yt-dlp` on `PATH` and standard macOS locations.
+    #[default]
+    System,
+    /// Report `yt-dlp` unavailable regardless of host state (deterministic testing).
+    Missing,
+    /// Invoke an explicit executable path (deterministic fake `yt-dlp` testing).
+    Executable,
+}
+
+/// Active `yt-dlp` discovery and timeout configuration for a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlResolverConfig {
+    pub mode: UrlResolverMode,
+    pub executable: Option<PathBuf>,
+    pub timeout_ms: u64,
+}
+
+impl Default for UrlResolverConfig {
+    fn default() -> Self {
+        Self {
+            mode: UrlResolverMode::System,
+            executable: None,
+            timeout_ms: DEFAULT_RESOLVE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// What the Open URL surface shows before submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenUrlStateView {
+    pub yt_dlp_available: bool,
+    pub yt_dlp_hint: String,
+    pub placeholder: String,
+}
+
+impl OpenUrlStateView {
+    #[must_use]
+    pub fn new(yt_dlp_available: bool) -> Self {
+        Self {
+            yt_dlp_available,
+            yt_dlp_hint: youtube_open::youtube_support_hint(yt_dlp_available),
+            placeholder: OPEN_URL_PLACEHOLDER.to_owned(),
+        }
+    }
+}
+
+/// What opening user-supplied URL text does (from Open URL modal, paste, or drop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenUrlPlan {
+    /// A direct stream URL played straight through libmpv.
+    PlayDirect { url: String },
+    /// A page URL (YouTube / X) with `yt-dlp` available to resolve it.
+    PlayResolved { url: String },
+    /// A page URL that needs `yt-dlp`, which is not available on this host.
+    ToolingMissing { url: String, message: String },
+    /// Not a playable stream URL.
+    Invalid { message: String },
+}
+
+/// Resolved playback target produced by `yt-dlp` for one canonical page URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedUrlStream {
+    pub original_url: String,
+    pub media_url: String,
+    pub audio_url: Option<String>,
+    pub title: Option<String>,
+    pub duration: Option<f64>,
+    pub is_live: bool,
+    pub user_agent: Option<String>,
+    pub referrer: Option<String>,
+}
+
+/// Portable error categories produced during `yt-dlp` discovery or resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlResolveError {
+    ToolMissing,
+    OutdatedResolver { detail: String },
+    NotPlayableMedia { detail: String },
+    TimedOut,
+    Cancelled,
+    Failed { detail: String },
+}
+
+/// Cancellation handle shared between the session and an in-flight `yt-dlp` worker.
+#[derive(Default)]
+pub struct ResolveControl {
+    cancelled: AtomicBool,
+    #[cfg(unix)]
+    process_group: Mutex<Option<libc::pid_t>>,
+}
+
+impl ResolveControl {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) -> bool {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        #[cfg(unix)]
+        self.signal_process_group(libc::SIGTERM);
+        true
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    fn register_pid(&self, pid: u32) -> io::Result<()> {
+        let pid = libc::pid_t::try_from(pid)
+            .map_err(|_| io::Error::other("child process id is outside pid_t range"))?;
+        *self
+            .process_group
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pid);
+        if self.is_cancelled() {
+            self.signal_process_group(libc::SIGTERM);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn clear_pid(&self, pid: u32) {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return;
+        };
+        let mut active = self
+            .process_group
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *active == Some(pid) {
+            *active = None;
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_process_group(&self, signal: libc::c_int) {
+        let active = self
+            .process_group
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pid) = *active {
+            // SAFETY: child calls setpgid(0, 0) in pre_exec, so -pid targets only
+            // this child's process group while the lock guards against PID reuse.
+            unsafe {
+                libc::kill(-pid, signal);
+            }
+        }
+    }
+}
+
+/// True when `url` is a supported extractor page URL that needs `yt-dlp`
+/// rather than direct libmpv streaming.
+#[must_use]
+pub fn needs_yt_dlp(url: &str) -> bool {
+    youtube_open::is_youtube_url(url) || network_media::is_x_twitter_url(url)
+}
+
+/// Validate and classify user-supplied text for Open URL, paste, or drop.
+#[must_use]
+pub fn plan_open_url(raw: &str, resolver_available: bool) -> OpenUrlPlan {
+    let trimmed = raw.trim();
+    if !media_formats::is_playable_url(Some(trimmed)) {
+        return OpenUrlPlan::Invalid {
+            message: INVALID_URL_NOTICE.to_owned(),
+        };
+    }
+    if needs_yt_dlp(trimmed) {
+        if resolver_available {
+            OpenUrlPlan::PlayResolved {
+                url: trimmed.to_owned(),
+            }
+        } else {
+            OpenUrlPlan::ToolingMissing {
+                url: trimmed.to_owned(),
+                message: youtube_open::tooling_missing_notice(),
+            }
+        }
+    } else {
+        OpenUrlPlan::PlayDirect {
+            url: trimmed.to_owned(),
+        }
+    }
+}
+
+/// Select the `yt-dlp` format string for `url`, respecting explicit user
+/// `ytdl-format` options first, then site policy (X/Twitter), then the default.
+#[must_use]
+pub fn select_ytdl_format<'a>(
+    url: &str,
+    configured_options: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    network_media::url_load_options(url, configured_options)
+        .ytdl_format()
+        .unwrap_or(DEFAULT_YTDL_FORMAT)
+        .to_owned()
+}
+
+/// Discover `yt-dlp` according to `config`.
+#[must_use]
+pub fn discover_yt_dlp(config: &UrlResolverConfig) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let extra_dirs = standard_user_tool_dirs();
+    discover_yt_dlp_in(config, path_env.as_deref(), &extra_dirs)
+}
+
+/// Deterministic `yt-dlp` discovery over explicit `PATH` and fallback search directories.
+#[must_use]
+pub fn discover_yt_dlp_in(
+    config: &UrlResolverConfig,
+    path_env: Option<&OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    match config.mode {
+        UrlResolverMode::Missing => None,
+        UrlResolverMode::Executable => config
+            .executable
+            .as_ref()
+            .filter(|path| is_executable_file(path))
+            .cloned(),
+        UrlResolverMode::System => {
+            if let Some(path_var) = path_env {
+                for dir in std::env::split_paths(path_var) {
+                    let candidate = dir.join(YOUTUBE_RESOLVER);
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            for dir in extra_dirs {
+                let candidate = dir.join(YOUTUBE_RESOLVER);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn standard_user_tool_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        // GUI apps launched by Launch Services inherit a minimal PATH without
+        // Homebrew, MacPorts, or user-local bin directories.
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/bin"));
+        }
+        dirs
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// True when `path` resolves (following symlinks) to a regular executable file.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    }
+}
+
+/// Build the `yt-dlp` command-line arguments for resolving `url` with `format`.
+#[must_use]
+pub fn yt_dlp_resolve_args(url: &str, format: &str) -> Vec<String> {
+    vec![
+        "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
+        "--skip-download".to_owned(),
+        "--dump-single-json".to_owned(),
+        "--socket-timeout".to_owned(),
+        "15".to_owned(),
+        "--format".to_owned(),
+        format.to_owned(),
+        "--".to_owned(),
+        url.to_owned(),
+    ]
+}
+
+/// Run `executable` (`yt-dlp`) off-thread to resolve `url` into playable stream(s).
+pub fn resolve_with_yt_dlp(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &Arc<ResolveControl>,
+) -> Result<ResolvedUrlStream, UrlResolveError> {
+    if control.is_cancelled() {
+        return Err(UrlResolveError::Cancelled);
+    }
+
+    let mut command = Command::new(executable);
+    command
+        .args(yt_dlp_resolve_args(url, format))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid(0, 0) is async-signal-safe and isolates the child in its
+        // own process group so cancellation kills yt-dlp and any helper subprocesses.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            UrlResolveError::ToolMissing
+        } else {
+            UrlResolveError::Failed {
+                detail: format!("yt-dlp could not be started: {error}"),
+            }
+        }
+    })?;
+
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Err(error) = control.register_pid(pid) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(UrlResolveError::Failed {
+            detail: format!("Could not track yt-dlp process: {error}"),
+        });
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
+    let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+
+    let deadline = Instant::now() + timeout;
+    let outcome: Result<ExitStatus, UrlResolveError> = loop {
+        if control.is_cancelled() {
+            terminate_child(&mut child, control);
+            break Err(UrlResolveError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_child(&mut child, control);
+                    break Err(UrlResolveError::TimedOut);
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) => {
+                terminate_child(&mut child, control);
+                break Err(UrlResolveError::Failed {
+                    detail: format!("yt-dlp wait failed: {error}"),
+                });
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    control.clear_pid(pid);
+
+    let stdout = stdout_reader
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("stdout reader panicked")));
+    let stderr = stderr_reader
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")));
+
+    let status = outcome?;
+    if control.is_cancelled() {
+        return Err(UrlResolveError::Cancelled);
+    }
+
+    let stderr_text = stderr
+        .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(classify_yt_dlp_stderr(&stderr_text, status.code()));
+    }
+
+    let (stdout_bytes, truncated) = stdout.map_err(|error| UrlResolveError::Failed {
+        detail: format!("Failed reading yt-dlp output: {error}"),
+    })?;
+    if truncated {
+        return Err(UrlResolveError::Failed {
+            detail: "yt-dlp returned more metadata than OK Player can safely inspect.".to_owned(),
+        });
+    }
+
+    let stdout_text = String::from_utf8(stdout_bytes).map_err(|_| UrlResolveError::Failed {
+        detail: "yt-dlp returned non-UTF-8 metadata.".to_owned(),
+    })?;
+    parse_yt_dlp_json(&stdout_text, url)
+}
+
+fn terminate_child(child: &mut std::process::Child, control: &ResolveControl) {
+    #[cfg(unix)]
+    {
+        control.signal_process_group(libc::SIGTERM);
+        let grace = Instant::now() + TERM_GRACE;
+        while Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        control.signal_process_group(libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = control;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn read_bounded(pipe: Option<impl Read>, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let Some(mut pipe) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = pipe.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            let take = read.min(remaining);
+            out.extend_from_slice(&buf[..take]);
+        }
+        if read > remaining {
+            truncated = true;
+        }
+    }
+    Ok((out, truncated))
+}
+
+/// Parse `yt-dlp --dump-single-json` output into a validated [`ResolvedUrlStream`].
+pub fn parse_yt_dlp_json(
+    raw: &str,
+    original_url: &str,
+) -> Result<ResolvedUrlStream, UrlResolveError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UrlResolveError::NotPlayableMedia {
+            detail: "yt-dlp returned no stream metadata.".to_owned(),
+        });
+    }
+    let root: Value = serde_json::from_str(trimmed).map_err(|_| UrlResolveError::Failed {
+        detail: "yt-dlp returned unreadable JSON metadata.".to_owned(),
+    })?;
+    let entry = select_playable_entry(&root).ok_or_else(|| UrlResolveError::NotPlayableMedia {
+        detail: "This link does not contain a playable video or audio stream.".to_owned(),
+    })?;
+
+    let title = non_empty_string(entry.get("title"));
+    let is_live = entry
+        .get("is_live")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || entry
+            .get("live_status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.eq_ignore_ascii_case("is_live"));
+    let duration = if is_live {
+        None
+    } else {
+        entry
+            .get("duration")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+
+    let (media_url, audio_url, format_headers) = extract_streams(entry)?;
+    let top_headers = entry.get("http_headers");
+    let user_agent = header_value(format_headers, "User-Agent")
+        .or_else(|| header_value(top_headers, "User-Agent"));
+    let referrer =
+        header_value(format_headers, "Referer").or_else(|| header_value(top_headers, "Referer"));
+
+    Ok(ResolvedUrlStream {
+        original_url: original_url.to_owned(),
+        media_url,
+        audio_url,
+        title,
+        duration,
+        is_live,
+        user_agent,
+        referrer,
+    })
+}
+
+fn select_playable_entry(root: &Value) -> Option<&Value> {
+    if root
+        .get("_type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("playlist"))
+    {
+        return root
+            .get("entries")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|entry| entry.is_object());
+    }
+    root.is_object().then_some(root)
+}
+
+fn extract_streams(
+    entry: &Value,
+) -> Result<(String, Option<String>, Option<&Value>), UrlResolveError> {
+    if let Some(formats) = entry.get("requested_formats").and_then(Value::as_array) {
+        let mut video: Option<(String, Option<&Value>)> = None;
+        let mut audio: Option<(String, Option<&Value>)> = None;
+        for format in formats {
+            let Some(url) = playable_network_stream_url(format.get("url")) else {
+                continue;
+            };
+            if is_non_media_format(format) {
+                continue;
+            }
+            let has_video = codec_present(format.get("vcodec"));
+            let has_audio = codec_present(format.get("acodec"));
+            if has_video && video.is_none() {
+                video = Some((url, format.get("http_headers")));
+            } else if has_audio && audio.is_none() {
+                audio = Some((url, format.get("http_headers")));
+            } else if !has_video && !has_audio {
+                continue;
+            }
+        }
+        if let Some((video_url, headers)) = video {
+            let separate_audio = audio
+                .map(|(url, _)| url)
+                .filter(|audio_url| audio_url != &video_url);
+            return Ok((video_url, separate_audio, headers));
+        }
+        if let Some((audio_url, headers)) = audio {
+            return Ok((audio_url, None, headers));
+        }
+        return Err(UrlResolveError::NotPlayableMedia {
+            detail: "This link does not contain a playable video or audio stream.".to_owned(),
+        });
+    }
+
+    if is_non_media_format(entry) {
+        return Err(UrlResolveError::NotPlayableMedia {
+            detail: "This link does not contain a playable video or audio stream.".to_owned(),
+        });
+    }
+    let Some(url) = playable_network_stream_url(entry.get("url")) else {
+        return Err(UrlResolveError::NotPlayableMedia {
+            detail: "This link does not contain a playable video or audio stream.".to_owned(),
+        });
+    };
+    Ok((url, None, entry.get("http_headers")))
+}
+
+fn is_non_media_format(value: &Value) -> bool {
+    const NON_MEDIA_EXTS: &[&str] = &[
+        "mhtml", "html", "htm", "jpg", "jpeg", "png", "webp", "gif", "svg", "vtt", "srt", "json",
+    ];
+    if value
+        .get("ext")
+        .and_then(Value::as_str)
+        .is_some_and(|ext| NON_MEDIA_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let vcodec_none = value
+        .get("vcodec")
+        .and_then(Value::as_str)
+        .is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
+    let acodec_none = value
+        .get("acodec")
+        .and_then(Value::as_str)
+        .is_some_and(|codec| codec.eq_ignore_ascii_case("none"));
+    vcodec_none && acodec_none
+}
+
+fn codec_present(value: Option<&Value>) -> bool {
+    match value.and_then(Value::as_str) {
+        Some(codec) => {
+            let trimmed = codec.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+        }
+        // When yt-dlp omits vcodec/acodec on a muxed stream, treat it as present.
+        None => true,
+    }
+}
+
+fn playable_network_stream_url(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_str)?.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if rest.is_empty() || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
+    let map = headers?.as_object()?;
+    map.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains('\r') && !value.contains('\n'))
+        .map(ToOwned::to_owned)
+}
+
+/// Classify a non-zero `yt-dlp` exit from its stderr into a concise, actionable error.
+#[must_use]
+pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolveError {
+    let lower = stderr.to_ascii_lowercase();
+    let summary = sanitize_stderr_summary(stderr, exit_code);
+
+    const OUTDATED_PATTERNS: &[&str] = &[
+        "please update yt-dlp",
+        "yt-dlp -u",
+        "update yt-dlp",
+        "sign in to confirm",
+        "nsig extraction failed",
+        "unable to extract",
+        "extractor error",
+        "extractorerror",
+        "outdated",
+        "unsupported version",
+        "sabr",
+        "http error 403",
+    ];
+    if OUTDATED_PATTERNS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return UrlResolveError::OutdatedResolver { detail: summary };
+    }
+
+    const NON_PLAYABLE_PATTERNS: &[&str] = &[
+        "no video formats found",
+        "unsupported url",
+        "not a video",
+        "this live event will begin",
+        "premieres in",
+        "private video",
+        "video unavailable",
+        "this video is unavailable",
+        "requested format is not available",
+    ];
+    if NON_PLAYABLE_PATTERNS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return UrlResolveError::NotPlayableMedia { detail: summary };
+    }
+
+    UrlResolveError::Failed { detail: summary }
+}
+
+fn sanitize_stderr_summary(stderr: &str, exit_code: Option<i32>) -> String {
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()));
+    match line {
+        Some(raw) => {
+            let cleaned = raw
+                .strip_prefix("ERROR:")
+                .unwrap_or(raw)
+                .trim()
+                .replace(['\r', '\n'], " ");
+            let mut truncated: String = cleaned.chars().take(200).collect();
+            if cleaned.chars().count() > 200 {
+                truncated.push('…');
+            }
+            if truncated.is_empty() {
+                fallback_exit_detail(exit_code)
+            } else {
+                truncated
+            }
+        }
+        None => fallback_exit_detail(exit_code),
+    }
+}
+
+fn fallback_exit_detail(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("yt-dlp exited with status {code}"),
+        None => "yt-dlp terminated unexpectedly".to_owned(),
+    }
+}
+
+/// Convert a [`UrlResolveError`] into the shared failure card diagnostic.
+#[must_use]
+pub fn diagnose_resolve_error(error: &UrlResolveError) -> PlaybackFailureDiagnostic {
+    match error {
+        UrlResolveError::ToolMissing => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "yt-dlp unavailable".to_owned(),
+            message: youtube_open::tooling_missing_notice(),
+            detail: format!("{YOUTUBE_RESOLVER} is not installed."),
+        },
+        UrlResolveError::OutdatedResolver { detail } => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "Update yt-dlp".to_owned(),
+            message: "yt-dlp could not extract a playable stream from this link. Update yt-dlp and retry."
+                .to_owned(),
+            detail: detail.clone(),
+        },
+        UrlResolveError::NotPlayableMedia { detail } => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "No playable video found".to_owned(),
+            message: "This link does not point to a playable video stream.".to_owned(),
+            detail: detail.clone(),
+        },
+        UrlResolveError::TimedOut => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "Stream lookup timed out".to_owned(),
+            message: "yt-dlp took too long to resolve this link. Check your connection and retry."
+                .to_owned(),
+            detail: "yt-dlp timed out while resolving the stream.".to_owned(),
+        },
+        UrlResolveError::Cancelled => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "Stream lookup cancelled".to_owned(),
+            message: "Stream resolution was cancelled.".to_owned(),
+            detail: "yt-dlp resolution was cancelled.".to_owned(),
+        },
+        UrlResolveError::Failed { detail } => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "Playback failed".to_owned(),
+            message: "yt-dlp could not resolve this link. You can retry or choose another source."
+                .to_owned(),
+            detail: detail.clone(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn plan_open_url_validates_and_routes_direct_and_extractor_urls() {
+        assert_eq!(
+            plan_open_url("  https://example.com/stream.mp4  ", false),
+            OpenUrlPlan::PlayDirect {
+                url: "https://example.com/stream.mp4".to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url("rtsp://camera.local/live", false),
+            OpenUrlPlan::PlayDirect {
+                url: "rtsp://camera.local/live".to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url("https://www.youtube.com/watch?v=abc123", true),
+            OpenUrlPlan::PlayResolved {
+                url: "https://www.youtube.com/watch?v=abc123".to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url("https://youtu.be/abc123", false),
+            OpenUrlPlan::ToolingMissing {
+                url: "https://youtu.be/abc123".to_owned(),
+                message: youtube_open::tooling_missing_notice(),
+            }
+        );
+        assert_eq!(
+            plan_open_url("https://x.com/user/status/123", true),
+            OpenUrlPlan::PlayResolved {
+                url: "https://x.com/user/status/123".to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url("https://x.com/user/status/123", false),
+            OpenUrlPlan::ToolingMissing {
+                url: "https://x.com/user/status/123".to_owned(),
+                message: youtube_open::tooling_missing_notice(),
+            }
+        );
+        for invalid in [
+            "",
+            "   ",
+            "not a url",
+            "file:///Users/me/clip.mp4",
+            "watch https://youtu.be/abc",
+        ] {
+            assert_eq!(
+                plan_open_url(invalid, true),
+                OpenUrlPlan::Invalid {
+                    message: INVALID_URL_NOTICE.to_owned()
+                },
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_ytdl_format_honors_user_override_then_site_policy_then_default() {
+        assert_eq!(
+            select_ytdl_format("https://www.youtube.com/watch?v=abc", std::iter::empty()),
+            DEFAULT_YTDL_FORMAT
+        );
+        assert_eq!(
+            select_ytdl_format("https://x.com/user/status/1", std::iter::empty()),
+            network_media::X_TWITTER_YTDL_FORMAT
+        );
+        assert_eq!(
+            select_ytdl_format(
+                "https://x.com/user/status/1",
+                [("ytdl-format", "best[height<=720]")]
+            ),
+            "best[height<=720]"
+        );
+    }
+
+    #[test]
+    fn discover_yt_dlp_in_requires_executable_regular_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        let fallback = root.path().join("homebrew/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&fallback).unwrap();
+
+        let non_exec = bin.join(YOUTUBE_RESOLVER);
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_tool = fallback.join(YOUTUBE_RESOLVER);
+        fs::write(&exec_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&exec_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let system = UrlResolverConfig::default();
+        assert_eq!(
+            discover_yt_dlp_in(&system, Some(bin.as_os_str()), &[]),
+            None,
+            "non-executable file on PATH must not count"
+        );
+        assert_eq!(
+            discover_yt_dlp_in(
+                &system,
+                Some(bin.as_os_str()),
+                std::slice::from_ref(&fallback)
+            ),
+            Some(exec_tool.clone()),
+            "fallback directory supplies executable yt-dlp"
+        );
+
+        let missing = UrlResolverConfig {
+            mode: UrlResolverMode::Missing,
+            ..UrlResolverConfig::default()
+        };
+        assert_eq!(
+            discover_yt_dlp_in(
+                &missing,
+                Some(fallback.as_os_str()),
+                std::slice::from_ref(&fallback)
+            ),
+            None
+        );
+
+        let explicit = UrlResolverConfig {
+            mode: UrlResolverMode::Executable,
+            executable: Some(exec_tool.clone()),
+            timeout_ms: DEFAULT_RESOLVE_TIMEOUT_MS,
+        };
+        assert_eq!(discover_yt_dlp_in(&explicit, None, &[]), Some(exec_tool));
+    }
+
+    #[test]
+    fn parse_yt_dlp_json_supports_muxed_dash_live_playlist_and_rejects_non_video() {
+        let original = "https://www.youtube.com/watch?v=abc123";
+        let muxed = parse_yt_dlp_json(
+            r#"{
+                "title": "Muxed Talk",
+                "duration": 125.5,
+                "url": "https://cdn.example/video.mp4",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "http_headers": {"User-Agent": "OKP-Test/1.0", "Referer": "https://www.youtube.com/"}
+            }"#,
+            original,
+        )
+        .expect("muxed stream parses");
+        assert_eq!(muxed.original_url, original);
+        assert_eq!(muxed.media_url, "https://cdn.example/video.mp4");
+        assert_eq!(muxed.audio_url, None);
+        assert_eq!(muxed.title.as_deref(), Some("Muxed Talk"));
+        assert_eq!(muxed.duration, Some(125.5));
+        assert!(!muxed.is_live);
+        assert_eq!(muxed.user_agent.as_deref(), Some("OKP-Test/1.0"));
+        assert_eq!(muxed.referrer.as_deref(), Some("https://www.youtube.com/"));
+
+        let dash = parse_yt_dlp_json(
+            r#"{
+                "title": "DASH Video",
+                "duration": 60,
+                "requested_formats": [
+                    {"url": "https://cdn.example/v.mp4", "vcodec": "avc1", "acodec": "none"},
+                    {"url": "https://cdn.example/a.m4a", "vcodec": "none", "acodec": "mp4a"}
+                ]
+            }"#,
+            original,
+        )
+        .expect("DASH formats parse");
+        assert_eq!(dash.media_url, "https://cdn.example/v.mp4");
+        assert_eq!(dash.audio_url.as_deref(), Some("https://cdn.example/a.m4a"));
+
+        let live = parse_yt_dlp_json(
+            r#"{
+                "title": "Live News",
+                "is_live": true,
+                "duration": 999,
+                "url": "https://cdn.example/live.m3u8"
+            }"#,
+            original,
+        )
+        .expect("live stream parses");
+        assert!(live.is_live);
+        assert_eq!(live.duration, None);
+
+        let playlist = parse_yt_dlp_json(
+            r#"{
+                "_type": "playlist",
+                "entries": [
+                    {"title": "First Entry", "url": "https://cdn.example/first.mp4"}
+                ]
+            }"#,
+            original,
+        )
+        .expect("playlist entry parses");
+        assert_eq!(playlist.title.as_deref(), Some("First Entry"));
+        assert_eq!(playlist.media_url, "https://cdn.example/first.mp4");
+
+        // Non-video / storyboard / file:// URLs must be rejected.
+        assert!(matches!(
+            parse_yt_dlp_json(
+                r#"{"title": "Storyboard", "ext": "mhtml", "vcodec": "none", "acodec": "none", "url": "https://cdn.example/sb.mhtml"}"#,
+                original
+            ),
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+        assert!(matches!(
+            parse_yt_dlp_json(
+                r#"{"title": "Local Escape", "url": "file:///etc/passwd"}"#,
+                original
+            ),
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+    }
+
+    #[test]
+    fn classify_yt_dlp_stderr_maps_outdated_non_video_and_generic_errors() {
+        let outdated = classify_yt_dlp_stderr(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Please update yt-dlp\n",
+            Some(1),
+        );
+        assert!(matches!(outdated, UrlResolveError::OutdatedResolver { .. }));
+        let diag = diagnose_resolve_error(&outdated);
+        assert_eq!(diag.title, "Update yt-dlp");
+        assert!(diag.message.contains("Update yt-dlp"));
+
+        let non_video =
+            classify_yt_dlp_stderr("ERROR: [youtube] abc: No video formats found!\n", Some(1));
+        assert!(matches!(
+            non_video,
+            UrlResolveError::NotPlayableMedia { .. }
+        ));
+        assert_eq!(
+            diagnose_resolve_error(&non_video).title,
+            "No playable video found"
+        );
+
+        let generic = classify_yt_dlp_stderr("ERROR: network unreachable\n", Some(1));
+        assert!(matches!(generic, UrlResolveError::Failed { .. }));
+        assert_eq!(diagnose_resolve_error(&generic).title, "Playback failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_with_fake_yt_dlp_handles_success_timeout_and_cancellation() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let fake = root.path().join("fake-yt-dlp");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+case "$*" in
+  *okvideo*)
+    printf '{"title":"Fake Clip","duration":12,"url":"http://127.0.0.1:9999/clip.mp4"}\n'
+    exit 0
+    ;;
+  *outdated*)
+    printf 'ERROR: [youtube] outdated: Please update yt-dlp\n' >&2
+    exit 1
+    ;;
+  *slow*)
+    sleep 30
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let control = Arc::new(ResolveControl::new());
+        let ok = resolve_with_yt_dlp(
+            &fake,
+            "https://www.youtube.com/watch?v=okvideo",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &control,
+        )
+        .expect("fake yt-dlp succeeds");
+        assert_eq!(ok.title.as_deref(), Some("Fake Clip"));
+        assert_eq!(ok.media_url, "http://127.0.0.1:9999/clip.mp4");
+
+        let outdated = resolve_with_yt_dlp(
+            &fake,
+            "https://www.youtube.com/watch?v=outdated",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &control,
+        );
+        assert!(matches!(
+            outdated,
+            Err(UrlResolveError::OutdatedResolver { .. })
+        ));
+
+        let timed_out = resolve_with_yt_dlp(
+            &fake,
+            "https://www.youtube.com/watch?v=slow",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_millis(120),
+            &control,
+        );
+        assert_eq!(timed_out, Err(UrlResolveError::TimedOut));
+
+        let cancel_control = Arc::new(ResolveControl::new());
+        let canceller = Arc::clone(&cancel_control);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            canceller.cancel();
+        });
+        let cancelled = resolve_with_yt_dlp(
+            &fake,
+            "https://www.youtube.com/watch?v=slow",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &cancel_control,
+        );
+        cancel_thread.join().unwrap();
+        assert_eq!(cancelled, Err(UrlResolveError::Cancelled));
+    }
+}

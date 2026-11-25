@@ -40,6 +40,8 @@ CONTROLS = {
     "welcome-return": "inactive_video_visible",
     "open-files-folders": "folder_picker_files_enabled",
     "open-drag-drop": "welcome_drop_highlight_disabled",
+    "open-direct-url": "open_url_invalid_replaces_playback",
+    "open-youtube": "youtube_missing_tooling_unhandled",
     "context-idle-and-playback": "context_clamp_disabled",
     "command-keyboard": "text_priority_disabled",
     "about-identity": "about_copy_disabled",

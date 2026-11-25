@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "open_url_plan": {
+      "plan": {
+        "play_direct": {
+          "url": "https://example.com/video.mkv"
+        }
+      }
+    }
+  }
+}

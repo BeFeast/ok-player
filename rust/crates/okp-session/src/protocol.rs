@@ -41,6 +41,7 @@ pub use crate::status::{
 pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
+pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
 
 /// Version of every envelope below. Bump on any change a shell built against
 /// the previous version could not decode or would misread. A new command,
@@ -212,6 +213,14 @@ pub enum Command {
     /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
     Lyrics {
         action: LyricsAction,
+    },
+    /// Configure how `yt-dlp` is discovered/invoked for this session.
+    ConfigureUrlResolver {
+        mode: UrlResolverMode,
+        #[serde(default)]
+        executable: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
 }
 
@@ -423,6 +432,10 @@ pub enum Query {
         #[serde(default)]
         folders: Vec<String>,
     },
+    /// Current Open URL dialog state (`yt-dlp` availability and user-facing hint).
+    OpenUrlState {},
+    /// Validate and classify user-supplied URL text without altering active media.
+    PlanOpenUrl { text: String },
     /// What the audio and subtitle menus show: the tracks with their labels,
     /// and the subtitle delay and size.
     Tracks {},
@@ -508,6 +521,12 @@ pub enum QueryResult {
     },
     OpenPaths {
         plan: OpenPlan,
+    },
+    OpenUrlState {
+        state: OpenUrlStateView,
+    },
+    OpenUrlPlan {
+        plan: OpenUrlPlan,
     },
     Tracks {
         tracks: TracksView,
@@ -788,6 +807,7 @@ pub(crate) enum Route<'a> {
     Playlist(&'a PlaylistAction),
     Lyrics(&'a LyricsAction),
     Settings,
+    UrlResolver,
 }
 
 impl Command {
@@ -850,6 +870,7 @@ impl Command {
             Self::SetAppearanceTheme { .. } | Self::SetPlaybackSettings { .. } => {
                 return Route::Settings;
             }
+            Self::ConfigureUrlResolver { .. } => return Route::UrlResolver,
         })
     }
 }

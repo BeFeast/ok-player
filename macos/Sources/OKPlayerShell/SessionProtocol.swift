@@ -114,6 +114,8 @@ enum Command: Codable, Equatable {
                              shuffle: Bool? = nil, gapless: Bool? = nil, defaultVolume: Double? = nil)
     /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
     case lyrics(action: LyricsAction)
+    /// Configure how `yt-dlp` is discovered or overridden for this session.
+    case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -192,6 +194,10 @@ enum Query: Codable, Equatable {
     /// What opening these local paths does, `folders` being those known to be
     /// folders (Open/OpenRouter.swift).
     case openPaths(paths: [String], folders: [String])
+    /// Up-front Open URL state: `yt-dlp` availability, hint, and placeholder.
+    case openUrlState
+    /// Validate and plan user-supplied URL text without touching active playback.
+    case planOpenUrl(text: String)
     /// What the audio and subtitle menus show (Tracks/TracksProtocol.swift).
     case tracks
     case settings
@@ -226,6 +232,8 @@ enum QueryResult: Codable, Equatable {
     case statusSurface(surface: StatusSurface)
     case openFormats(formats: OpenFormats)
     case openPaths(plan: OpenPlan)
+    case openUrlState(state: OpenUrlStateView)
+    case openUrlPlan(plan: OpenUrlPlan)
     case tracks(tracks: TracksView)
     case settings(settings: SettingsState)
     case playbackSettings(playback: PlaybackSettingsState)

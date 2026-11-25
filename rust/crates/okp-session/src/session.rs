@@ -16,6 +16,7 @@ use okp_core::player::{
 };
 use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
 use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
+use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::coalesce::Coalescer;
@@ -29,14 +30,15 @@ use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
     EventBatch, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply, QueryResult,
-    RejectReason, Route, SCHEMA_VERSION, SessionConfig, SessionSnapshot, Track, TrackKind,
-    VideoGeometry, parse_envelope, to_json,
+    RejectReason, Route, SCHEMA_VERSION, SessionConfig, SessionSnapshot, SourceKind, Track,
+    TrackKind, VideoGeometry, parse_envelope, to_json,
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
+use crate::url_resolve::SessionUrlResolver;
 use crate::window;
 
 /// Called from the session's event thread when a new batch of events is ready.
@@ -104,6 +106,15 @@ struct State {
     tracks: TrackState,
     /// Local sidecar lyrics for the current audio track.
     lyrics: SessionLyrics,
+    /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
+    url_resolver: SessionUrlResolver,
+    /// Resolved media stream URL handed to libmpv while `machine.source` keeps
+    /// the canonical original page URL.
+    resolved_engine_url: Option<String>,
+    /// Title reported by `yt-dlp` for the current resolved URL.
+    resolved_title: Option<String>,
+    /// True when `yt-dlp` marked the current resolved URL as a live stream.
+    resolved_is_live: bool,
 }
 
 struct PendingSubtitles {
@@ -160,11 +171,17 @@ impl Session {
         let engine = MpvEngine::new(config)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
         let retention = settings.history_retention();
-        let mut session = Self::start_with_cache(
+        let mpv_options = config
+            .mpv_options
+            .iter()
+            .map(|option| (option.name.clone(), option.value.clone()))
+            .collect();
+        let mut session = Self::start_with_options(
             Box::new(engine),
             SessionHistory::open_with_retention(&config.data_dir, retention),
             Some(settings),
             Some(config.cache_dir.clone()),
+            mpv_options,
         );
         session.commands = commands;
         Ok(session)
@@ -196,11 +213,22 @@ impl Session {
         Self::start_with_cache(engine, history, settings, None)
     }
 
+    #[cfg(test)]
     fn start_with_cache(
+        engine: Box<dyn Engine>,
+        history: SessionHistory,
+        settings: Option<SettingsStore>,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::start_with_options(engine, history, settings, cache_dir, Vec::new())
+    }
+
+    fn start_with_options(
         engine: Box<dyn Engine>,
         mut history: SessionHistory,
         settings: Option<SettingsStore>,
         cache_dir: Option<std::path::PathBuf>,
+        mpv_options: Vec<(String, String)>,
     ) -> Self {
         let signal = Arc::new(Signal::default());
         let listener_signal = Arc::clone(&signal);
@@ -208,6 +236,7 @@ impl Session {
         let playlist_signal = Arc::clone(&signal);
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
+        let url_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
         if let Some(store) = settings.as_ref() {
@@ -250,6 +279,13 @@ impl Session {
                     cache_dir,
                     configured_lrclib,
                 ),
+                url_resolver: SessionUrlResolver::new(
+                    Arc::new(move || url_signal.notify()),
+                    mpv_options,
+                ),
+                resolved_engine_url: None,
+                resolved_title: None,
+                resolved_is_live: false,
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -401,6 +437,27 @@ impl Session {
                     state.queue.push_once(Event::LyricsChanged {});
                 }
                 result
+            }
+            Route::UrlResolver => {
+                if let Command::ConfigureUrlResolver {
+                    mode,
+                    executable,
+                    timeout_ms,
+                } = command
+                {
+                    match state
+                        .url_resolver
+                        .configure(*mode, executable.clone(), *timeout_ms)
+                    {
+                        Ok(()) => DispatchResult::Applied {},
+                        Err(message) => DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message,
+                        },
+                    }
+                } else {
+                    rejected(RejectReason::Malformed)
+                }
             }
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings => rejected(RejectReason::Malformed),
@@ -589,6 +646,12 @@ impl Session {
             },
             Query::OpenPaths { paths, folders } => QueryResult::OpenPaths {
                 plan: open_paths::plan(paths, folders, self.snapshot().status),
+            },
+            Query::OpenUrlState {} => QueryResult::OpenUrlState {
+                state: lock(&self.shared.state).url_resolver.open_url_state(),
+            },
+            Query::PlanOpenUrl { text } => QueryResult::OpenUrlPlan {
+                plan: lock(&self.shared.state).url_resolver.plan_open_url(text),
             },
             Query::RepeatingShortcuts {} => QueryResult::RepeatingShortcuts {
                 actions: self.commands.repeating_shortcuts(),
@@ -801,13 +864,17 @@ impl State {
             loaded |= self.reconcile_event(event, &observation);
         }
         self.reconcile_observation(&observation);
+        self.poll_url_resolver(engine);
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
-                title: observation.title.as_deref(),
+                title: observation
+                    .title
+                    .as_deref()
+                    .or(self.resolved_title.as_deref()),
             },
             self.machine.machine(),
             engine,
@@ -902,9 +969,91 @@ impl State {
         );
     }
 
+    fn clear_resolved_url(&mut self) {
+        self.resolved_engine_url = None;
+        self.resolved_title = None;
+        self.resolved_is_live = false;
+    }
+
+    fn poll_url_resolver(&mut self, engine: &dyn Engine) {
+        let Some(completion) = self.url_resolver.poll() else {
+            return;
+        };
+        let still_opening_same_url = {
+            let core = self.machine.machine();
+            core.status() == PlaybackStatus::Opening
+                && matches!(
+                    core.snapshot().source.as_ref(),
+                    Some(PlaylistItem::Url(url)) if url == &completion.original_url
+                )
+        };
+        if !still_opening_same_url {
+            return;
+        }
+        match completion.outcome {
+            Ok(resolved) => {
+                self.status.end_resolving();
+                self.resolved_engine_url = Some(resolved.media_url.clone());
+                self.resolved_title = resolved.title.clone();
+                self.resolved_is_live = resolved.is_live;
+                match engine.forward_resolved_url(&resolved, completion.resume_from) {
+                    Ok(entry) => {
+                        self.load = entry;
+                    }
+                    Err(message) => {
+                        let diagnostic =
+                            okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                                message,
+                            );
+                        self.fail_resolved_open(
+                            &completion.original_url,
+                            completion.request_id,
+                            &diagnostic,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let diagnostic = url_resolver::diagnose_resolve_error(&error);
+                self.fail_resolved_open(
+                    &completion.original_url,
+                    completion.request_id,
+                    &diagnostic,
+                );
+            }
+        }
+    }
+
+    fn fail_resolved_open(
+        &mut self,
+        original_url: &str,
+        request_id: u64,
+        diagnostic: &okp_core::playback_failure::PlaybackFailureDiagnostic,
+    ) {
+        self.clear_resolved_url();
+        self.pending_subtitles = None;
+        self.pending_tracks.clear();
+        self.load = None;
+        self.end_failed = true;
+        let source = PlaylistItem::Url(original_url.to_owned());
+        self.status.failed(&source, diagnostic);
+        self.machine.apply_event(PlayerEvent::Error(PlayerError {
+            kind: PlayerErrorKind::LoadFailed,
+            message: diagnostic.message.clone(),
+        }));
+        self.queue.push(Event::Error {
+            kind: ErrorKind::LoadFailed,
+            message: diagnostic.message.clone(),
+            request_id: Some(request_id),
+        });
+        self.machine
+            .apply_event(PlayerEvent::Ended(CoreEndReason::Error));
+    }
+
     /// Fold in the engine's last report and save the history: the session is
     /// closing.
     fn quit(&mut self, engine: &dyn Engine) {
+        self.url_resolver.cancel();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
     }
@@ -944,11 +1093,47 @@ impl State {
             return rejected(RejectReason::Malformed);
         };
         let mut load = None;
-        let (outcome, engine_result) = self.machine.dispatch(&core, |_, request_id| {
-            engine
-                .forward(&command, request_id)
-                .map(|entry| load = entry)
-        });
+        let mut resolving_url: Option<String> = None;
+        let mut resolve_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic> =
+            None;
+        let (outcome, engine_result) = {
+            let machine = &mut self.machine;
+            let url_resolver = &mut self.url_resolver;
+            machine.dispatch(&core, |_, request_id| match &*command {
+                Command::Open {
+                    source:
+                        MediaSource {
+                            kind: SourceKind::Url,
+                            location,
+                        },
+                    resume_from,
+                    ..
+                } if url_resolver::needs_yt_dlp(location) => {
+                    url_resolver.cancel();
+                    if let Some(executable) = url_resolver.discover() {
+                        engine.stop_for_resolution();
+                        url_resolver.start(executable, location.clone(), *resume_from, request_id);
+                        resolving_url = Some(location.clone());
+                        Ok(())
+                    } else {
+                        let diagnostic =
+                            url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
+                        let message = diagnostic.message.clone();
+                        resolve_diagnostic = Some(diagnostic);
+                        Err(message)
+                    }
+                }
+                Command::Open { .. } | Command::Close {} => {
+                    url_resolver.cancel();
+                    engine
+                        .forward(&command, request_id)
+                        .map(|entry| load = entry)
+                }
+                _ => engine
+                    .forward(&command, request_id)
+                    .map(|entry| load = entry),
+            })
+        };
         if engine_result.is_ok() {
             self.track_load(&command, outcome, load);
             if matches!(outcome, CommandOutcome::Accepted { .. }) {
@@ -965,9 +1150,14 @@ impl State {
         {
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
+            self.clear_resolved_url();
+            self.end_failed = false;
             self.pending_subtitles = None;
             self.fit.begin_source();
             self.status.begin_source();
+            if let Some(url) = resolving_url.as_deref() {
+                self.status.begin_resolving(url);
+            }
             if self.lyrics.begin_source() {
                 self.queue.push_once(Event::LyricsChanged {});
             }
@@ -983,12 +1173,13 @@ impl State {
             }
             (CommandOutcome::Accepted { request_id }, Err(message)) => {
                 if let PlayerCommand::Open(request) = &core {
-                    self.status.failed(
-                        &request.source,
-                        &okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                    let diagnostic = resolve_diagnostic.unwrap_or_else(|| {
+                        okp_core::playback_failure::PlaybackFailureDiagnostic::application(
                             message.clone(),
-                        ),
-                    );
+                        )
+                    });
+                    self.status.failed(&request.source, &diagnostic);
+                    self.end_failed = true;
                 }
                 self.queue.push(Event::Error {
                     kind: if matches!(core, PlayerCommand::Open(_)) {
@@ -1197,11 +1388,13 @@ impl State {
         } = event;
         match event {
             MpvEvent::FileLoaded { .. } => {
-                if !self.is_current_load(entry) {
+                if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
                     return false;
                 }
                 self.machine.apply_event(PlayerEvent::Loaded {
-                    duration: observation.playback.duration,
+                    duration: (!self.resolved_is_live)
+                        .then_some(observation.playback.duration)
+                        .flatten(),
                 });
                 // Pause persists across loads in the engine; take its current
                 // value for the new media whatever it was before.
@@ -1289,6 +1482,9 @@ impl State {
         failed: bool,
         path: Option<&str>,
     ) -> bool {
+        if self.url_resolver.is_resolving() {
+            return false;
+        }
         let core = self.machine.machine();
         let Some(source) = core.snapshot().source.as_ref() else {
             return false;
@@ -1306,6 +1502,13 @@ impl State {
         // The path is read after the fact, so it is no proof of a match.
         if core.status() == PlaybackStatus::Opening && !failed {
             return false;
+        }
+        if self
+            .resolved_engine_url
+            .as_deref()
+            .is_some_and(|resolved| path.is_some_and(|p| p == resolved))
+        {
+            return true;
         }
         event_matches_source(Some(source), path)
     }
@@ -1333,7 +1536,11 @@ impl State {
             )));
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::Duration(
-                playback.duration,
+                if self.resolved_is_live {
+                    None
+                } else {
+                    playback.duration
+                },
             )));
         if self.observed_paused != Some(playback.paused) {
             self.observed_paused = Some(playback.paused);
@@ -1370,7 +1577,11 @@ impl State {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
             time_pos: core.time_pos,
-            duration: core.duration,
+            duration: if self.resolved_is_live {
+                None
+            } else {
+                core.duration
+            },
             volume: core.volume,
             mute: core.mute,
             speed: core.speed,
@@ -1380,10 +1591,18 @@ impl State {
             end_reason: core.end_reason.map(Into::into),
             title: if idle {
                 None
-            } else {
+            } else if self.url_resolver.is_resolving() {
+                core.source.as_ref().map(source_title)
+            } else if loaded {
                 observation
                     .title
                     .clone()
+                    .or_else(|| self.resolved_title.clone())
+                    .or_else(|| core.source.as_ref().map(source_title))
+            } else {
+                self.resolved_title
+                    .clone()
+                    .or_else(|| observation.title.clone())
                     .or_else(|| core.source.as_ref().map(source_title))
             },
             video: observation
@@ -1479,6 +1698,8 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         forwarded: Mutex<Vec<(Command, u64)>>,
+        resolved_opens: Mutex<Vec<(okp_core::url_resolver::ResolvedUrlStream, Option<f64>)>>,
+        stopped_for_resolution: AtomicUsize,
         observation: Mutex<Observation>,
         events: Mutex<Vec<EntryEvent>>,
         /// Give each open a load id, as libmpv 0.33 and later do.
@@ -1543,6 +1764,23 @@ mod tests {
             let reports = self.0.report_loads.load(Ordering::SeqCst);
             Ok((reports && matches!(command, Command::Open { .. }))
                 .then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+
+        fn forward_resolved_url(
+            &self,
+            resolved: &okp_core::url_resolver::ResolvedUrlStream,
+            resume_from: Option<f64>,
+        ) -> Result<Option<i64>, String> {
+            lock(&self.0.resolved_opens).push((resolved.clone(), resume_from));
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            let reports = self.0.report_loads.load(Ordering::SeqCst);
+            Ok(reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+
+        fn stop_for_resolution(&self) {
+            self.0.stopped_for_resolution.fetch_add(1, Ordering::SeqCst);
         }
 
         fn observe(&self) -> Observation {
@@ -2636,4 +2874,398 @@ mod tests {
     mod status;
     /// The track menus, the subtitle delay and size through the session.
     mod tracks;
+
+    #[cfg(unix)]
+    mod url_resolver_session_tests {
+        use super::*;
+        use crate::history::{HistoryQuery, HistoryQueryResult};
+        use crate::protocol::{OpenUrlPlan, UrlResolverMode};
+        use crate::status::StatusSurface;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::AtomicU64;
+
+        struct TestDir(PathBuf);
+
+        impl TestDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("okp-session-url-test-{}-{id}", std::process::id()));
+                fs::create_dir_all(&path).expect("create test tempdir");
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_fake_yt_dlp(dir: &Path, script: &str) -> String {
+            let path = dir.join("fake-yt-dlp");
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write fake yt-dlp");
+            let mut perms = fs::metadata(&path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).expect("chmod");
+            path.to_string_lossy().into_owned()
+        }
+
+        fn open_url_cmd(url: &str) -> Command {
+            Command::Open {
+                source: MediaSource {
+                    kind: SourceKind::Url,
+                    location: url.to_owned(),
+                },
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }
+        }
+
+        #[test]
+        fn open_url_state_and_plan_respect_configured_resolver() {
+            let (session, _engine) = fake_session();
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Missing,
+                    executable: None,
+                    timeout_ms: None,
+                }),
+                DispatchResult::Applied {}
+            );
+            let QueryResult::OpenUrlState { state } = session.query(&Query::OpenUrlState {}) else {
+                panic!("expected OpenUrlState");
+            };
+            assert!(!state.yt_dlp_available);
+            assert!(state.yt_dlp_hint.contains("yt-dlp"));
+
+            let QueryResult::OpenUrlPlan { plan } = session.query(&Query::PlanOpenUrl {
+                text: "https://www.youtube.com/watch?v=abc123".to_owned(),
+            }) else {
+                panic!("expected OpenUrlPlan");
+            };
+            assert!(matches!(plan, OpenUrlPlan::ToolingMissing { .. }));
+
+            let QueryResult::OpenUrlPlan { plan } = session.query(&Query::PlanOpenUrl {
+                text: "https://example.com/clip.mp4".to_owned(),
+            }) else {
+                panic!("expected OpenUrlPlan");
+            };
+            assert_eq!(
+                plan,
+                OpenUrlPlan::PlayDirect {
+                    url: "https://example.com/clip.mp4".to_owned()
+                }
+            );
+        }
+
+        #[test]
+        fn youtube_url_resolves_off_thread_preserves_original_identity_and_records_history() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Fixture YouTube","duration":120,"is_live":false,"requested_formats":[{"url":"http://127.0.0.1:9001/video.mp4","vcodec":"avc1","acodec":"none","http_headers":{"User-Agent":"FakeUA/1.0","Referer":"https://www.youtube.com/"}},{"url":"http://127.0.0.1:9001/audio.m4a","vcodec":"none","acodec":"mp4a"}]}'"#,
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+
+            let original = "https://www.youtube.com/watch?v=fixture01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let resolved_opens = lock(&engine.resolved_opens).clone();
+            assert_eq!(resolved_opens.len(), 1);
+            assert_eq!(
+                resolved_opens[0].0.media_url,
+                "http://127.0.0.1:9001/video.mp4"
+            );
+            assert_eq!(
+                resolved_opens[0].0.audio_url.as_deref(),
+                Some("http://127.0.0.1:9001/audio.m4a")
+            );
+            assert_eq!(
+                resolved_opens[0].0.title.as_deref(),
+                Some("Fixture YouTube")
+            );
+            assert_eq!(
+                resolved_opens[0].0.user_agent.as_deref(),
+                Some("FakeUA/1.0")
+            );
+            assert_eq!(
+                resolved_opens[0].0.referrer.as_deref(),
+                Some("https://www.youtube.com/")
+            );
+
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(10.0);
+                    obs.title = Some("Fixture YouTube".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            let snap = session.snapshot();
+            assert_eq!(
+                snap.source,
+                Some(MediaSource {
+                    kind: SourceKind::Url,
+                    location: original.to_owned(),
+                })
+            );
+            assert_eq!(snap.title.as_deref(), Some("Fixture YouTube"));
+            assert_eq!(snap.duration, Some(120.0));
+
+            let QueryResult::History {
+                result: HistoryQueryResult::WelcomeShelf { entries, .. },
+            } = session.query(&Query::History {
+                query: HistoryQuery::WelcomeShelf {
+                    limit: 5,
+                    utc_offset_seconds: 0,
+                },
+            })
+            else {
+                panic!("expected WelcomeShelf");
+            };
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].source.location, original);
+            assert_eq!(entries[0].title, "Fixture YouTube");
+        }
+
+        #[test]
+        fn live_resolved_url_suppresses_finite_duration() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Live Stream","is_live":true,"url":"http://127.0.0.1:9002/live.m3u8"}'"#,
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let original = "https://www.youtube.com/watch?v=live01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(60.0);
+                    obs.playback.time_pos = Some(2.0);
+                    obs.title = Some("Live Stream".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            assert_eq!(session.snapshot().duration, None);
+            assert_eq!(
+                session
+                    .snapshot()
+                    .source
+                    .as_ref()
+                    .map(|s| s.location.as_str()),
+                Some(original)
+            );
+        }
+
+        #[test]
+        fn stale_yt_dlp_completion_cannot_replace_newer_source() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"sleep 0.4; printf '{"title":"Late Video","url":"http://127.0.0.1:9003/late.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+
+            let slow_yt = "https://www.youtube.com/watch?v=slow01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(slow_yt)),
+                DispatchResult::Accepted { .. }
+            ));
+            // Immediately open a direct local file before the slow yt-dlp finishes.
+            assert!(matches!(
+                session.dispatch(&open("/media/winner.mkv")),
+                DispatchResult::Accepted { .. }
+            ));
+            engine.publish_for_loads(
+                |obs| obs.playback.duration = Some(30.0),
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(
+                session.snapshot().source,
+                Some(MediaSource {
+                    kind: SourceKind::Local,
+                    location: "/media/winner.mkv".to_owned(),
+                })
+            );
+            assert!(lock(&engine.resolved_opens).is_empty());
+        }
+
+        #[test]
+        fn missing_yt_dlp_and_outdated_error_keep_original_url_in_failure_card() {
+            let (session, _engine) = fake_session();
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Missing,
+                    executable: None,
+                    timeout_ms: None,
+                }),
+                DispatchResult::Applied {}
+            );
+            let original = "https://www.youtube.com/watch?v=missing01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Failed { .. }
+            ));
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::Failed { card },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("expected failed status surface");
+            };
+            assert_eq!(card.source.location, original);
+            assert!(card.message.contains("yt-dlp"));
+
+            // Outdated yt-dlp stderr classification.
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"echo "ERROR: Unable to extract uploader id; please report this issue" >&2; exit 1"#,
+            );
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let outdated_url = "https://www.youtube.com/watch?v=outdated01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(outdated_url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| session.snapshot().status == Status::Ended));
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::Failed { card },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("expected failed status surface");
+            };
+            assert_eq!(card.source.location, outdated_url);
+            assert!(card.message.contains("Update yt-dlp"));
+        }
+
+        #[test]
+        fn private_session_suppresses_url_history_writes() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Private Clip","duration":45,"url":"http://127.0.0.1:9004/v.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            let original = "https://www.youtube.com/watch?v=private01";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(45.0);
+                    obs.playback.time_pos = Some(10.0);
+                    obs.title = Some("Private Clip".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let QueryResult::History {
+                result:
+                    HistoryQueryResult::WelcomeShelf {
+                        entries,
+                        private_session,
+                    },
+            } = session.query(&Query::History {
+                query: HistoryQuery::WelcomeShelf {
+                    limit: 5,
+                    utc_offset_seconds: 0,
+                },
+            })
+            else {
+                panic!("expected WelcomeShelf");
+            };
+            assert!(private_session);
+            assert!(entries.is_empty());
+        }
+    }
 }

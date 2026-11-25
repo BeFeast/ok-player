@@ -34,11 +34,83 @@ extension PlayerApp {
         configuration.present(on: window) { [weak self] urls in self?.open(urls) }
     }
 
+    /// File > Open URL… (`⇧⌘O`) and Welcome > Open URL….
+    @MainActor
+    @objc func openURLSheet() {
+        guard let window, window.attachedSheet == nil else { return }
+        let state = queryOpenUrlState()
+        let panel = OpenURLPanel(
+            state: state,
+            hostWindow: window,
+            planURL: { [weak self] text in self?.planOpenURL(text) ?? .invalid(message: "Enter a valid stream URL") },
+            onOpen: { [weak self] url in self?.openURL(url) }
+        )
+        panel.invalidReplacesPlaybackForVerification = verification?.control == "open_url_invalid_replaces_playback"
+        panel.ignoresToolingMissingForVerification = verification?.control == "youtube_missing_tooling_unhandled"
+        openURLPanel = panel
+        panel.present(on: window) { [weak self] in self?.openURLPanel = nil }
+    }
+
+    /// Open a canonical direct or extractor URL through the shared session.
+    func openURL(_ url: String) {
+        history.hideHistory()
+        play(MediaSource(kind: .url, location: url))
+        osc.noteActivity()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Validate and open URL text from paste or drag-and-drop without touching
+    /// current playback when the input is invalid or `yt-dlp` is unavailable.
+    @discardableResult
+    func openURLText(_ raw: String) -> Bool {
+        switch planOpenURL(raw) {
+        case .playDirect(let url), .playResolved(let url):
+            openURL(url)
+            return true
+        case .toolingMissing(_, let message), .invalid(let message):
+            statusLayer.show(toast: message)
+            return false
+        }
+    }
+
+    /// Paste a URL directly onto the player window (`⌘V` when no text input is active).
+    func pasteURLFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string) else { return }
+        _ = openURLText(text)
+    }
+
+    func queryOpenUrlState() -> OpenUrlStateView {
+        if case .openUrlState(let state)? = client?.query(.openUrlState) {
+            return state
+        }
+        return OpenUrlStateView(
+            ytDlpAvailable: false,
+            ytDlpHint: "YouTube links need yt-dlp, which isn't installed.",
+            placeholder: "https://example.com/video.mkv"
+        )
+    }
+
+    func planOpenURL(_ text: String) -> OpenUrlPlan {
+        if case .openUrlPlan(let plan)? = client?.query(.planOpenUrl(text: text)) {
+            return plan
+        }
+        return .invalid(message: "Enter a valid stream URL")
+    }
+
+    private func acceptsDraggedURLText(_ text: String) -> Bool {
+        switch planOpenURL(text) {
+        case .playDirect, .playResolved, .toolingMissing: return true
+        case .invalid: return false
+        }
+    }
+
     /// The window's content inside the drop target, which asks the router.
     func makeDropTarget(content: NSView) -> FileDropView {
         let drop = FileDropView(content: content)
         drop.accepts = { [weak self] urls in self?.openRouter.accepts(urls) ?? false }
         drop.perform = { [weak self] urls in self?.dropped(urls) ?? false }
+        drop.acceptsURLText = { [weak self] text in self?.acceptsDraggedURLText(text) ?? false }
+        drop.performURLText = { [weak self] text in self?.openURLText(text) ?? false }
         drop.onRejection = { [weak self] in self?.showNotice(.nothingToOpen) }
         if verification?.control != "welcome_drop_highlight_disabled" {
             drop.onInlineHighlight = { [weak self] active in self?.history.setDropActive(active) }

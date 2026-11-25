@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "command": {
+    "configure_url_resolver": {
+      "mode": "executable",
+      "executable": "/opt/homebrew/bin/yt-dlp",
+      "timeout_ms": 15000
+    }
+  }
+}

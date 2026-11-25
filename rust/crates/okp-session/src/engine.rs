@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use okp_core::playlist::PlaylistItem;
+use okp_core::url_resolver::ResolvedUrlStream;
 use okp_mpv::{
     Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track, VideoDimensions,
 };
@@ -42,6 +43,31 @@ pub(crate) trait Engine: Send + Sync {
     /// An open's track choices are not applied here: the session selects them
     /// once the file has loaded and shows it has those tracks.
     fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String>;
+
+    /// Load a resolved stream produced by `yt-dlp`, keeping file-local title,
+    /// separate audio track, and HTTP headers isolated to this entry.
+    fn forward_resolved_url(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+    ) -> Result<Option<i64>, String> {
+        self.forward(
+            &Command::Open {
+                source: MediaSource {
+                    kind: crate::protocol::SourceKind::Url,
+                    location: resolved.media_url.clone(),
+                },
+                resume_from,
+                audio_track: None,
+                subtitle_track: None,
+            },
+            0,
+        )
+    }
+
+    /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
+    fn stop_for_resolution(&self) {}
+
     fn observe(&self) -> Observation;
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
@@ -250,6 +276,9 @@ impl Engine for MpvEngine {
             Command::Lyrics { .. } => {
                 return Err("a lyrics action is not an engine command".to_owned());
             }
+            Command::ConfigureUrlResolver { .. } => {
+                return Err("url resolver configuration is not an engine command".to_owned());
+            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {
@@ -265,6 +294,37 @@ impl Engine for MpvEngine {
             }
         };
         result.map(|()| None).map_err(|error| error.to_string())
+    }
+
+    fn forward_resolved_url(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+    ) -> Result<Option<i64>, String> {
+        let mut options: Vec<(&str, String)> = Vec::new();
+        if let Some(seconds) = resume_from {
+            options.push(("start", media_position(seconds).to_string()));
+        }
+        if let Some(title) = resolved.title.as_ref() {
+            options.push(("force-media-title", title.clone()));
+        }
+        if let Some(audio_url) = resolved.audio_url.as_ref() {
+            options.push(("audio-file", audio_url.clone()));
+        }
+        if let Some(user_agent) = resolved.user_agent.as_ref() {
+            options.push(("user-agent", user_agent.clone()));
+        }
+        if let Some(referrer) = resolved.referrer.as_ref() {
+            options.push(("referrer", referrer.clone()));
+        }
+        self.mpv.set_media_source(None);
+        self.mpv
+            .load_with_file_options(&resolved.media_url, &options)
+            .map_err(|error| error.to_string())
+    }
+
+    fn stop_for_resolution(&self) {
+        let _ = self.mpv.stop_sync();
     }
 
     fn observe(&self) -> Observation {

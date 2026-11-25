@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "open-youtube",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "youtube_missing_tooling"},
+    {"action": "capture", "name": "youtube-missing-tooling", "expect": "open_url_evidence"},
+    {"action": "youtube_resolve_and_play"},
+    {"action": "capture", "name": "youtube-playing", "expect": "open_url_evidence"},
+    {"action": "youtube_dash_and_live"},
+    {"action": "youtube_private_and_stale"},
+    {"action": "youtube_outdated_error"},
+    {"action": "capture", "name": "youtube-outdated-error", "expect": "open_url_evidence"}
+  ]
+}

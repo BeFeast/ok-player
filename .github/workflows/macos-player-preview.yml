@@ -76,7 +76,7 @@ jobs:
   player:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       # Pull requests build the head commit itself, not the merge preview, so the
       # artifact is bound to a commit that exists on the branch.
@@ -352,7 +352,7 @@ jobs:
             window_scenarios=(window-chrome window-fullscreen window-fit window-float)
             transport_scenarios=(osc-layout osc-idle-and-pins osc-volume-speed osc-status)
             about_scenarios=(about-identity about-geometry)
-            open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop)
+            open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop open-direct-url open-youtube)
             compact_scenarios=(compact-mini compact-mini-floor compact-music lyrics-sidecar lyrics-lookup)
             controlled_scenarios=("${window_scenarios[@]}" "${transport_scenarios[@]}" "${track_scenarios[@]}"
                                   settings-shell-appearance settings-playback "${open_scenarios[@]}" context-idle-and-playback command-keyboard

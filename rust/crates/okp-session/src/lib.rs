@@ -27,6 +27,7 @@ mod settings;
 pub mod status;
 mod tracks;
 mod transport;
+pub mod url_resolve;
 pub mod window;
 
 pub use coalesce::TIMELINE_INTERVAL;

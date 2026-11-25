@@ -63,6 +63,8 @@ OPEN_CONTROLS = {
     "welcome-first-run": ("welcome_focus_disabled", {"welcome_first_run:focus"}),
     "open-files-folders": ("folder_picker_files_enabled", {"open_files_folders:folder-filter"}),
     "open-drag-drop": ("welcome_drop_highlight_disabled", {"open_drag_drop:welcome-accent"}),
+    "open-direct-url": ("open_url_invalid_replaces_playback", {"open_direct_url:invalid_preserves_playback"}),
+    "open-youtube": ("youtube_missing_tooling_unhandled", {"open_youtube:missing_tooling_inline"}),
 }
 HISTORY_CONTROLS = {
     "welcome-resume-shelf": ("history_poster_disabled", {"welcome_resume_shelf:poster"}),
@@ -162,7 +164,11 @@ def read_scenario(path):
                "lyrics_switch_plain", "lyrics_switch_malformed", "lyrics_switch_missing",
                "lyrics_lookup_loading", "lyrics_lookup_cancel_switch", "lyrics_lookup_synced",
                "lyrics_lookup_fuzzy_plain", "lyrics_lookup_instrumental", "lyrics_lookup_unavailable",
-               "lyrics_lookup_timeout", "lyrics_lookup_cache_sidecar"}
+               "lyrics_lookup_timeout", "lyrics_lookup_cache_sidecar",
+               "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
+               "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
+               "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
+               "youtube_private_and_stale", "youtube_outdated_error"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -199,7 +205,7 @@ def read_scenario(path):
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
                                            "track_panel",
-                                           "open_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
+                                           "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
                                            "music_hidden", "music_queue", "music_placeholder", "music_video",
@@ -261,13 +267,32 @@ def fixture(ffmpeg, temporary, spec, receipt):
                     "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact", str(path))
             receipt["fixture"][path.name] = digest(path)
     elif video.name == OPEN_FIXTURE:
-        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18", "-c:v", "libx264",
-                "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
-                "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
-                "-movflags", "+faststart", str(video))
-        receipt["fixture"][video.name] = digest(video)
-        if spec["id"] != "welcome-first-run":
+        if spec["id"] in {"open-direct-url", "open-youtube"}:
+            command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=18",
+                    "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-ac", "1", "-threads", "1",
+                    "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                    "-movflags", "+faststart", str(video))
+            receipt["fixture"][video.name] = digest(video)
+            if spec["id"] == "open-youtube":
+                video_only = temporary / "open-preview-video.mp4"
+                audio_only = temporary / "open-preview-audio.m4a"
+                command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                        "-i", str(video), "-map", "0:v", "-c:v", "copy", "-movflags", "+faststart", str(video_only))
+                command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                        "-i", str(video), "-map", "0:a", "-c:a", "copy", "-movflags", "+faststart", str(audio_only))
+                receipt["fixture"][video_only.name] = digest(video_only)
+                receipt["fixture"][audio_only.name] = digest(audio_only)
+        else:
+            command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                    "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                    "-movflags", "+faststart", str(video))
+            receipt["fixture"][video.name] = digest(video)
+        if spec["id"] not in {"welcome-first-run", "open-direct-url", "open-youtube"}:
             folder = temporary / "Episodes"
             folder.mkdir()
             for clip in [temporary / "second.mp4", folder / "Episode 10.mp4", folder / "Episode 2.mp4"]:
@@ -963,6 +988,157 @@ def lrclib_fixture(folder):
                 (folder / "lrclib-loopback.json").write_text(json.dumps(requests, indent=2) + "\n")
 
 
+@contextmanager
+def open_url_fixture(video, folder, with_yt_dlp):
+    body = video.read_bytes()
+    video_only_path = video.with_name("open-preview-video.mp4")
+    audio_only_path = video.with_name("open-preview-audio.m4a")
+    video_only = video_only_path.read_bytes() if video_only_path.is_file() else body
+    audio_only = audio_only_path.read_bytes() if audio_only_path.is_file() else b""
+    allow_retry = Event()
+    release_stale = Event()
+    requests_log = []
+    requests_lock = Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def serve_bytes(self, payload, content_type):
+            start = 0
+            end = len(payload) - 1
+            range_header = self.headers.get("Range")
+            if range_header:
+                first, _, last = range_header.removeprefix("bytes=").partition("-")
+                start = int(first) if first else 0
+                end = min(int(last), end) if last else end
+                if start > end or start < 0:
+                    self.send_error(416)
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            try:
+                self.wfile.write(payload[start:end + 1])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            path = urlsplit(self.path).path.removeprefix("/")
+            with requests_lock:
+                requests_log.append(path)
+            if path == "control/allow-retry":
+                allow_retry.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path == "control/release-stale":
+                release_stale.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path == "control/wait-stale":
+                release_stale.wait(12)
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path == "flaky.mp4":
+                if not allow_retry.is_set():
+                    self.send_error(404)
+                    return
+                self.serve_bytes(body, "video/mp4")
+                return
+            if path in {"direct.mp4", "pasted.mp4", "dropped.mp4", "yt-muxed.mp4", "yt-live.mp4", "yt-stale.mp4"}:
+                self.serve_bytes(body, "video/mp4")
+                return
+            if path == "yt-video.mp4":
+                self.serve_bytes(video_only, "video/mp4")
+                return
+            if path == "yt-audio.m4a" and audio_only:
+                self.serve_bytes(audio_only, "audio/mp4")
+                return
+            self.send_error(404)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}/"
+        yt_dlp_path = None
+        if with_yt_dlp:
+            yt_dlp_path = folder / "fake-yt-dlp"
+            yt_dlp_path.write_text(
+                f"""#!/usr/bin/env python3
+import json, sys, urllib.request
+
+base = {base!r}
+url = sys.argv[-1]
+if "v=okmuxed" in url:
+    print(json.dumps({{
+        "title": "Loopback YouTube Fixture",
+        "duration": 18,
+        "is_live": False,
+        "url": base + "yt-muxed.mp4",
+    }}))
+elif "v=okdash" in url:
+    print(json.dumps({{
+        "title": "Loopback DASH Fixture",
+        "duration": 18,
+        "is_live": False,
+        "requested_formats": [
+            {{"url": base + "yt-video.mp4", "vcodec": "avc1", "acodec": "none", "http_headers": {{"User-Agent": "OKPlayerVerify/1.0"}}}},
+            {{"url": base + "yt-audio.m4a", "vcodec": "none", "acodec": "mp4a"}},
+        ],
+    }}))
+elif "v=oklive" in url:
+    print(json.dumps({{
+        "title": "Loopback Live Stream",
+        "is_live": True,
+        "url": base + "yt-live.mp4",
+    }}))
+elif "v=okprivate" in url:
+    print(json.dumps({{
+        "title": "Loopback Private Fixture",
+        "duration": 18,
+        "is_live": False,
+        "url": base + "yt-muxed.mp4",
+    }}))
+elif "v=slowstale" in url:
+    try:
+        urllib.request.urlopen(base + "control/wait-stale", timeout=15).read()
+    except Exception:
+        pass
+    print(json.dumps({{
+        "title": "Late Stale Video",
+        "duration": 18,
+        "is_live": False,
+        "url": base + "yt-stale.mp4",
+    }}))
+elif "v=outdated" in url:
+    sys.stderr.write("ERROR: Unable to extract uploader id; please report this issue\\n")
+    raise SystemExit(1)
+else:
+    sys.stderr.write("ERROR: Unsupported fixture URL: " + url + "\\n")
+    raise SystemExit(1)
+""",
+                encoding="utf-8",
+            )
+            yt_dlp_path.chmod(0o755)
+        try:
+            yield (base, yt_dlp_path)
+        finally:
+            allow_retry.set()
+            release_stale.set()
+            server.shutdown()
+            thread.join()
+            with requests_lock:
+                (folder / "open-url-loopback.json").write_text(json.dumps(requests_log, indent=2) + "\n")
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -975,12 +1151,19 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
         argv.append("--verify-negative-control")
     if phase:
         argv.append(f"--verify-phase={phase}")
+    is_open_url = scenario.stem in {"open-direct-url", "open-youtube"}
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
+                      else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u"}))
-    with fixture_server as url, (folder / "app.log").open("w") as log:
-        if url:
+    with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
+        if is_open_url:
+            url, yt_dlp_path = fixture_info
             argv.append(f"--verify-http-fixture={url}")
+            if yt_dlp_path:
+                argv.append(f"--verify-yt-dlp={yt_dlp_path}")
+        elif fixture_info:
+            argv.append(f"--verify-http-fixture={fixture_info}")
         try:
             run = subprocess.run(
                 argv,
@@ -1028,6 +1211,11 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                 "midnight_echo_get_count": count("/api/get", "Midnight Echo"),
                 "lost_transmission_get_count": count("/api/get", "Lost Transmission"),
             }
+        if scenario.stem == "open-youtube":
+            requests = json.loads((folder / "open-url-loopback.json").read_text())
+            if "yt-stale.mp4" in requests:
+                return {**result, "status": "error", "error": "Stale yt-dlp stream yt-stale.mp4 was fetched"}
+            result["open_url_loopback"] = {"request_count": len(requests)}
         for checkpoint in result["checkpoints"]:
             path = folder / checkpoint["png"]
             checkpoint["png"] = path.relative_to(output).as_posix()

@@ -23,9 +23,17 @@ enum OpenNotice: Equatable {
         }
     }
 
+    /// Display label for a source before libmpv reports a media title.
+    static func displayName(for source: MediaSource) -> String {
+        switch source.kind {
+        case .local: return (source.location as NSString).lastPathComponent
+        case .url: return source.location
+        }
+    }
+
     /// The window title while `source` is loaded, as an open sets it.
     static func windowTitle(loaded source: MediaSource?) -> String {
         guard let source else { return "OK Player" }
-        return "\((source.location as NSString).lastPathComponent) — OK Player"
+        return "\(displayName(for: source)) — OK Player"
     }
 }

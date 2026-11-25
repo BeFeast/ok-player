@@ -64,6 +64,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let commands = PlayerCommands()
     let settings = PlayerSettings()
     var feedback: FeedbackPanel?
+    var openURLPanel: OpenURLPanel?
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
@@ -214,6 +215,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return trackInput || self.osc.handleWindowInput(event)
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }
+        behaviour.window.onPasteURL = { [weak self] in self?.pasteURLFromClipboard() }
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
         guard let video else { fail("No OpenGL pixel format is available for video"); return }
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("--") }
@@ -337,7 +339,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let result = client.dispatch(.open(source: source, resumeFrom: resumeFrom))
         statusLayer.opened(result)
         if case .rejected = result { return }
-        showOpening((source.location as NSString).lastPathComponent)
+        showOpening(OpenNotice.displayName(for: source))
     }
     /// A file or folder named `name` is opening: the status layer shows it loading,
     /// in the Welcome view's and the Open prompt's place.

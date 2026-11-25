@@ -13,6 +13,7 @@ class PlayerWindow: NSWindow {
     /// the transport controls count it as activity.
     var onKeyDown: (() -> Void)?
     var onPlayerInput: ((NSEvent) -> Bool)?
+    var onPasteURL: (() -> Void)?
     var inputRouter: PlayerInputRouter?
     private var dispatchingWindowEvent: NSEvent?
 
@@ -87,6 +88,22 @@ class PlayerWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) {
         if inputRouter?.cancel(in: self) == true { return }
         _ = onCommand?(.exitFullscreen)
+    }
+
+    @objc func paste(_ sender: Any?) {
+        guard attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder) else { return }
+        onPasteURL?()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSText.paste(_:)) {
+            guard attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder), onPasteURL != nil else {
+                return false
+            }
+            return !(NSPasteboard.general.string(forType: .string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        return super.validateUserInterfaceItem(item)
     }
 }
 
@@ -234,7 +251,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     func sessionChanged(_ snapshot: SessionSnapshot, standardFrame: CGRect? = nil) {
         if let source = snapshot.source {
             if !chrome.hasMedia && !chrome.fullscreen { idleFrame = standardFrame ?? window.frame }
-            titleChrome.title = snapshot.title ?? (source.location as NSString).lastPathComponent
+            titleChrome.title = snapshot.title ?? OpenNotice.displayName(for: source)
         } else if chrome.hasMedia {
             titleChrome.title = "OK Player"
         }

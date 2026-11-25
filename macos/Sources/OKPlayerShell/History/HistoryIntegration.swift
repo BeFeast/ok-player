@@ -30,6 +30,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     /// and `reveal` shows a local file in Finder.
     init(session: HistorySessionLink, open: @escaping (MediaSource, Double?) -> Void,
          openFile: @escaping () -> Void,
+         openURL: @escaping () -> Void = {},
          openSettings: @escaping () -> Void = {},
          posters: HistoryPosters = HistoryPosters(),
          pageSize: UInt32 = 24,
@@ -66,6 +67,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
             ])
         }
         welcome.onOpenFile = openFile
+        welcome.onOpenURL = openURL
         firstRun.openButton.onOpen = { [weak welcome] in welcome?.openFile() }
         welcome.onShowHistory = { [weak self] in self?.showHistory() }
         welcome.onShowSettings = openSettings
@@ -349,6 +351,7 @@ extension HistoryIntegration {
                       app?.window?.makeKeyAndOrderFront(nil)
                   },
                   openFile: { [weak app] in app?.openFile() },
+                  openURL: { [weak app] in MainActor.assumeIsolated { app?.openURLSheet() } },
                   openSettings: { [weak app] in app?.showSettings() },
                   posters: HistoryPosters(directory: posterDirectory,
                                           canDecode: app.verification?.control != "history_poster_disabled"),

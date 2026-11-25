@@ -26,3 +26,25 @@ enum OpenPlan: Codable, Equatable {
     /// No paths, or only subtitle files with no media loaded.
     case nothing
 }
+
+/// How the session discovers or overrides `yt-dlp`.
+enum UrlResolverMode: String, Codable, CaseIterable {
+    case system
+    case missing
+    case executable
+}
+
+/// What the Open URL surface shows before submission.
+struct OpenUrlStateView: Codable, Equatable {
+    var ytDlpAvailable: Bool
+    var ytDlpHint: String
+    var placeholder: String
+}
+
+/// What opening user-supplied URL text does (from Open URL modal, paste, or drop).
+enum OpenUrlPlan: Codable, Equatable {
+    case playDirect(url: String)
+    case playResolved(url: String)
+    case toolingMissing(url: String, message: String)
+    case invalid(message: String)
+}

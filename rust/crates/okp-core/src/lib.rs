@@ -81,6 +81,7 @@ pub mod track_label;
 pub mod track_tags;
 pub mod update_lifecycle;
 pub mod update_selection;
+pub mod url_resolver;
 pub mod velopack_artifacts;
 pub mod video_click;
 pub mod video_geometry;
