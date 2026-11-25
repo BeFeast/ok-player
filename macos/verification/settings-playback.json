@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "settings-playback",
+  "fixture": "playback-eligible.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"phase": "edit", "action": "settings_shortcut"},
+    {"phase": "edit", "action": "playback_open_page"},
+    {"phase": "edit", "action": "capture", "name": "playback-defaults", "expect": "settings_playback"},
+    {"phase": "edit", "action": "playback_check_initial_resume"},
+    {"phase": "edit", "action": "playback_edit_controls"},
+    {"phase": "edit", "action": "capture", "name": "playback-edited", "expect": "settings_playback"},
+    {"phase": "relaunch", "action": "settings_shortcut"},
+    {"phase": "relaunch", "action": "playback_verify_relaunch"},
+    {"phase": "relaunch", "action": "capture", "name": "playback-relaunch", "expect": "settings_playback"}
+  ]
+}

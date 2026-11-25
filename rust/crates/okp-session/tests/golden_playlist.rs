@@ -39,6 +39,8 @@ const CHECKED: &[&str] = &[
     "playlist-command-set-repeat.json",
     "playlist-command-set-shuffle.json",
     "playlist-command-set-shuffle-unseeded.json",
+    "playlist-command-set-auto-advance.json",
+    "playlist-command-save-m3u.json",
     "playlist-reply-applied.json",
     "playlist-query.json",
     "playlist-query-reply.json",
@@ -157,6 +159,16 @@ fn every_playlist_command_matches_its_fixture() {
         playlist(PlaylistAction::SetShuffle {
             enabled: false,
             seed: None,
+        }),
+    );
+    golden(
+        "playlist-command-set-auto-advance.json",
+        playlist(PlaylistAction::SetAutoAdvance { enabled: false }),
+    );
+    golden(
+        "playlist-command-save-m3u.json",
+        playlist(PlaylistAction::SavePlaylist {
+            path: "/Users/example/Music/queue.m3u".to_owned(),
         }),
     );
 }

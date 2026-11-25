@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import UniformTypeIdentifiers
 
 /// The Up Next panel in the player window (#884), with the transport controls'
 /// Up Next button and the menu bar's registry item that show and hide it.
@@ -27,8 +28,11 @@ final class UpNextController: NSObject {
     var onQueueError: ((String) -> Void)?
     /// The verifier can supply a selection while exercising the same picker completion.
     var chooseFiles: ((QueueMode, @escaping ([URL]) -> Void) -> Void)?
+    /// The verifier can supply a destination path while exercising the same Save M3U flow.
+    var chooseSavePath: ((@escaping (URL) -> Void) -> Void)?
     var verifyMovesDisabled = false
     var verifyAddDisabled = false
+    var verifyAutoAdvanceDisabled = false
     private weak var standardRoot: NSView?
     private weak var standardBar: NSView?
     private var standardLayout: [NSLayoutConstraint] = []
@@ -42,9 +46,11 @@ final class UpNextController: NSObject {
         panel.dispatch = { [weak self] command in
             guard let self else { return }
             if self.verifyMovesDisabled, case .playlist(action: .move) = command { return }
+            if self.verifyAutoAdvanceDisabled, case .playlist(action: .setAutoAdvance) = command { return }
             self.send(command)
         }
         panel.onAddFiles = { [weak self] in self?.presentAddFiles(mode: .append) }
+        panel.onSavePlaylist = { [weak self] in self?.presentSavePlaylist() }
         panel.onDragInvalidated = { [weak self] in self?.onQueueError?("Queue changed. Drag the item again.") }
         panel.onClose = { [weak self] in self?.hide() }
         button.target = self
@@ -98,6 +104,19 @@ final class UpNextController: NSObject {
         commands.register(Self.commandID) { [weak self] in self?.registryCommandRan() }
         commands.register("add-to-queue") { [weak self] in self?.presentAddFiles(mode: .append) }
         commands.register("play-next") { [weak self] in self?.presentAddFiles(mode: .playNext) }
+        commands.register("repeat-mode") { [weak self] in
+            guard let self else { return }
+            self.send(.playlist(action: .setRepeat(mode: self.panel.list.nextRepeatMode)))
+        }
+        commands.register("shuffle") { [weak self] in
+            guard let self else { return }
+            self.send(.playlist(action: .setShuffle(enabled: !self.panel.list.shuffle, seed: nil)))
+        }
+        commands.register("auto-advance") { [weak self] in
+            guard let self, !self.verifyAutoAdvanceDisabled else { return }
+            self.send(.playlist(action: .setAutoAdvance(enabled: !self.panel.list.autoAdvance)))
+        }
+        commands.register("save-playlist") { [weak self] in self?.presentSavePlaylist() }
     }
 
     /// `PlayerCommands` ran the command and the session handed it to this shell:
@@ -134,6 +153,27 @@ final class UpNextController: NSObject {
             formats = media
         }
         OpenPanelConfiguration.files(formats).present(on: window, prompt: mode == .append ? "Add" : "Play Next", open: append)
+    }
+
+    private func presentSavePlaylist() {
+        let save: (URL) -> Void = { [weak self] url in
+            guard let self, url.isFileURL else { return }
+            self.send(.playlist(action: .savePlaylist(path: url.path)))
+        }
+        if let chooseSavePath { chooseSavePath(save); return }
+        guard let window = panel.window, window.attachedSheet == nil else { return }
+        let savePanel = NSSavePanel()
+        savePanel.title = "Save playlist"
+        savePanel.prompt = "Save"
+        savePanel.nameFieldStringValue = "OK Player Playlist.m3u"
+        savePanel.canCreateDirectories = true
+        if let m3u = UTType(filenameExtension: "m3u") {
+            savePanel.allowedContentTypes = [m3u]
+        }
+        savePanel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = savePanel.url else { return }
+            save(url)
+        }
     }
 
     private func send(_ command: Command) {

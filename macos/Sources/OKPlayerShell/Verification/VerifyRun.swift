@@ -24,6 +24,7 @@ struct VerificationOptions {
         case "osc-volume-speed": "volume_wheel_disabled"
         case "osc-status": "copy_details_disabled"
         case "settings-shell-appearance": "appearance_persistence_disabled"
+        case "settings-playback": "playback_persistence_disabled"
         case "updates-status": "bad_manifest_signature"
         case "audio-switcher", "subtitle-switcher": "track_pin_disabled"
         case "welcome-first-run": "welcome_focus_disabled"
@@ -42,6 +43,7 @@ struct VerificationOptions {
         case "queue-show": "queue_pin_disabled"
         case "queue-edit": "queue_move_disabled"
         case "queue-single": "queue_add_disabled"
+        case "queue-modes-m3u": "auto_advance_toggle_disabled"
         case "compact-mini": "compact_snap_disabled"
         case "compact-mini-floor": "compact_clearance_disabled"
         case "compact-music": "music_auto_entry_disabled"
@@ -170,6 +172,10 @@ struct VerificationScenario: Decodable {
         case checkQueueJump = "check_queue_jump", previewQueueMove = "preview_queue_move"
         case checkQueueEdit = "check_queue_edit", openQueueMenu = "open_queue_menu"
         case checkQueueActions = "check_queue_actions", checkQueueAdd = "check_queue_add"
+        case openQueueModes = "open_queue_modes", checkQueueRepeatOne = "check_queue_repeat_one"
+        case checkQueueShuffleAll = "check_queue_shuffle_all", checkQueueShuffleEofAndM3u = "check_queue_shuffle_eof_and_m3u"
+        case playbackOpenPage = "playback_open_page", playbackCheckInitialResume = "playback_check_initial_resume"
+        case playbackEditControls = "playback_edit_controls", playbackVerifyRelaunch = "playback_verify_relaunch"
         case enterMini = "enter_mini", dragMini = "drag_mini", resizeMini = "resize_mini"
         case restoreMini = "restore_mini", wheelMini = "wheel_mini", seekMini = "seek_mini"
         case idleMini = "idle_mini", accessibleMini = "accessible_mini"
@@ -190,7 +196,7 @@ struct VerificationScenario: Decodable {
         case welcome, playing, fullscreen, restored, landscape, portrait, idle, floating, normal, repinned
         case oscRow = "osc_row", oscHidden = "osc_hidden", oscPinned = "osc_pinned"
         case volume, speed, loading, buffering, failure, recovered
-        case settingsLight = "settings_light", settingsAuto = "settings_auto"
+        case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
         case trackPanel = "track_panel", queuePanel = "queue_panel"
         case openEvidence = "open_evidence"
         case historyEvidence = "history_evidence"
@@ -274,8 +280,9 @@ final class VerifyRun {
             }
             guard let window = app.window else { throw VerifyError("The mapped player window disappeared", blocked: true) }
             let appearance: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
-            if scenario.id == "settings-shell-appearance" || scenario.id == "updates-status"
-                || scenario.id.hasPrefix("about-") || scenario.id == "welcome-private-and-drop"
+            if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
+                || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
+                || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
@@ -295,8 +302,10 @@ final class VerifyRun {
                 if scenario.id.hasPrefix("window-") { try await performWindowStep(step) }
                 else if scenario.id.hasPrefix("osc-") { try await performTransportStep(step) }
                 else if scenario.id == "settings-shell-appearance" { try await performSettingsStep(step) }
+                else if scenario.id == "settings-playback" { try await performPlaybackSettingsStep(step) }
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
+                else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }
                 else if scenario.id.hasPrefix("queue-") { try await performQueueStep(step) }
                 else if scenario.id.hasSuffix("-switcher") { try await performTrackStep(step) }
                 else if scenario.id == "welcome-return" { try await performWelcomeReturnStep(step) }

@@ -243,7 +243,7 @@ extension VerifyRun {
         }
     }
 
-    private func captureQueue(_ name: String) async throws {
+    func captureQueue(_ name: String) async throws {
         guard let root = app.window.contentView, let video = app.video else {
             throw VerifyError("The player window is unavailable", blocked: true)
         }
@@ -286,6 +286,10 @@ extension VerifyRun {
             "panel_bounds_points": dimensions(rect), "osc_rect_points": dimensions(bar),
             "rows": queueNames, "states": queuePanel.list.rows.map { $0.state.rawValue },
             "heading": queuePanel.headingLabel.stringValue,
+            "repeat": queuePanel.list.repeat.rawValue,
+            "shuffle": queuePanel.list.shuffle,
+            "auto_advance": queuePanel.list.autoAdvance,
+            "can_save_playlist": queuePanel.list.canSavePlaylist,
             "row_menu": menuLabels, "insertion_visible": !queuePanel.insertionLine.isHidden,
         ])
     }

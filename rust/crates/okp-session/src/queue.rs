@@ -3,7 +3,7 @@
 use okp_core::playlist::PlaylistItem;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::MediaSource;
+use crate::protocol::{MediaSource, RepeatMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,12 +23,39 @@ pub struct QueueRow {
     pub can_play_next: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+const fn default_auto_advance() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueView {
     pub rows: Vec<QueueRow>,
     pub current_index: Option<usize>,
     pub heading: Option<String>,
     pub scanning: bool,
+    #[serde(default)]
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default = "default_auto_advance")]
+    pub auto_advance: bool,
+    #[serde(default)]
+    pub can_save_playlist: bool,
+}
+
+impl Default for QueueView {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            current_index: None,
+            heading: None,
+            scanning: false,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            auto_advance: true,
+            can_save_playlist: false,
+        }
+    }
 }
 
 impl QueueView {
@@ -42,7 +69,7 @@ impl QueueView {
         scanning: bool,
     ) -> Self {
         let current_index = current_index.filter(|index| *index < items.len());
-        let rows = items
+        let rows: Vec<QueueRow> = items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -82,12 +109,25 @@ impl QueueView {
             let label = if from_folder { "FROM THIS FOLDER" } else { "QUEUE" };
             format!("{label} · {}", items.len())
         });
+        let can_save_playlist = !rows.is_empty();
         Self {
             rows,
             current_index,
             heading,
             scanning,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            auto_advance: true,
+            can_save_playlist,
         }
+    }
+
+    #[must_use]
+    pub fn with_modes(mut self, repeat: RepeatMode, shuffle: bool, auto_advance: bool) -> Self {
+        self.repeat = repeat;
+        self.shuffle = shuffle;
+        self.auto_advance = auto_advance;
+        self
     }
 }
 

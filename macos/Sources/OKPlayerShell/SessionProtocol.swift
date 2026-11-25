@@ -109,6 +109,9 @@ enum Command: Codable, Equatable {
     case nudgeSubtitleScale(delta: Double)
     /// Write the app theme through the shared settings profile.
     case setAppearanceTheme(theme: AppearanceSelection)
+    /// Persist and apply scoped playback settings defaults.
+    case setPlaybackSettings(resume: Bool? = nil, autoAdvance: Bool? = nil, `repeat`: RepeatMode? = nil,
+                             shuffle: Bool? = nil, gapless: Bool? = nil, defaultVolume: Double? = nil)
     /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
     case lyrics(action: LyricsAction)
 }
@@ -192,6 +195,7 @@ enum Query: Codable, Equatable {
     /// What the audio and subtitle menus show (Tracks/TracksProtocol.swift).
     case tracks
     case settings
+    case playbackSettings
     case settingsSearch(text: String)
     case engineDiagnostics
 }
@@ -224,6 +228,7 @@ enum QueryResult: Codable, Equatable {
     case openPaths(plan: OpenPlan)
     case tracks(tracks: TracksView)
     case settings(settings: SettingsState)
+    case playbackSettings(playback: PlaybackSettingsState)
     case settingsSearch(hits: [SettingsSearchHit])
     case engineDiagnostics(diagnostics: EngineDiagnostics)
     case rejected(reason: RejectReason, message: String)
@@ -640,6 +645,10 @@ enum PlaylistAction: Codable, Equatable {
     case setRepeat(mode: RepeatMode)
     /// A `seed` makes the order reproducible.
     case setShuffle(enabled: Bool, seed: UInt64? = nil)
+    /// Enable or disable automatic advancement at EOF.
+    case setAutoAdvance(enabled: Bool)
+    /// Save the current playlist in identity order as an M3U file.
+    case savePlaylist(path: String)
 }
 
 /// One item of the playlist.

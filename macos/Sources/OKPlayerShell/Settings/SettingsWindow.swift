@@ -22,19 +22,24 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var shownRetention: HistoryRetention = .forever
     private(set) var shownRetentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
     private(set) var shownHistoryEntryCount: UInt64 = 0
+    private(set) var playbackState: PlaybackSettingsState
+    private(set) var playbackPane: PlaybackSettingsPane?
     private(set) var aboutPane: AboutPane?
     private var saveProblem: String?
     private var privacyProblem: String?
+    private var playbackProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
     var onSelectTheme: ((AppearanceSelection) -> Void)?
     var onTogglePrivateSession: ((Bool) -> Void)?
     var onSelectRetention: ((HistoryRetention) -> Void)?
     var onClearHistory: (() -> Void)?
+    var onUpdatePlayback: ((PlaybackSettingsPatch) -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
 
-    init(state: SettingsState) {
+    init(state: SettingsState, playback: PlaybackSettingsState = .default) {
         shownTheme = state.theme
+        playbackState = playback
         destinations = state.sections + [state.about]
         super.init(contentRect: NSRect(x: 0, y: 0, width: 940, height: 698),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -135,6 +140,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         guard !text.isEmpty else { showPage(); return }
         let hits = search(text)
         aboutPane = nil
+        playbackPane = nil
         resultButtons = hits.map { hit in
             let label = hit.label == hit.destination.title ? hit.label : "\(hit.label) — \(hit.destination.title)"
             return makeButton(hit.destination, label: label)
@@ -176,8 +182,15 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         }
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
         aboutPane = nil
+        playbackPane = nil
         if destination.available && selectedPage == .appearance {
             content.setRows([appearanceCard()])
+        } else if destination.available && selectedPage == .playback {
+            let pane = PlaybackSettingsPane(state: playbackState)
+            pane.show(playbackState, problem: playbackProblem)
+            pane.onUpdate = { [weak self] patch in self?.onUpdatePlayback?(patch) }
+            playbackPane = pane
+            content.setRows([pane])
         } else if destination.available && selectedPage == .integration {
             content.setRows([integrationCard()])
         } else if destination.available && selectedPage == .updates, let updates {
@@ -264,6 +277,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         shownTheme = theme
         saveProblem = problem
         updateThemeControls()
+    }
+
+    func showPlayback(_ state: PlaybackSettingsState, problem: String?) {
+        playbackState = state
+        playbackProblem = problem
+        playbackPane?.show(state, problem: problem)
     }
 
     private func updateThemeControls() {

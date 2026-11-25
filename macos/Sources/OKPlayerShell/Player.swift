@@ -290,6 +290,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.onQueueError = { [weak self] message in self?.statusLayer.show(toast: message) }
         upNext.verifyMovesDisabled = verification?.control == "queue_move_disabled"
         upNext.verifyAddDisabled = verification?.control == "queue_add_disabled"
+        upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         statusLayer.overlay.focusReturn = video
         video.videoLayer.onError = { [weak self] message, transient in self?.fail(message, clearsOnOpen: transient) }
         if let handle = client.handle { video.videoLayer.attach(session: handle) }

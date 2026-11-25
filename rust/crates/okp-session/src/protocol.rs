@@ -32,7 +32,8 @@ pub use crate::lyrics::{
 pub use crate::open_paths::{OpenFormats, OpenPlan};
 pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
 pub use crate::settings::{
-    AppearanceSelection, SettingsDestination, SettingsSearchHit, SettingsView,
+    AppearanceSelection, GaplessSettingView, PlaybackSettingsView, SettingsDestination,
+    SettingsSearchHit, SettingsView,
 };
 pub use crate::status::{
     FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface,
@@ -192,6 +193,21 @@ pub enum Command {
     /// Save a supported app theme before the shell applies it.
     SetAppearanceTheme {
         theme: AppearanceSelection,
+    },
+    /// Persist and apply scoped playback settings defaults.
+    SetPlaybackSettings {
+        #[serde(default)]
+        resume: Option<bool>,
+        #[serde(default)]
+        auto_advance: Option<bool>,
+        #[serde(default)]
+        repeat: Option<RepeatMode>,
+        #[serde(default)]
+        shuffle: Option<bool>,
+        #[serde(default)]
+        gapless: Option<bool>,
+        #[serde(default)]
+        default_volume: Option<f64>,
     },
     /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
     Lyrics {
@@ -412,6 +428,8 @@ pub enum Query {
     Tracks {},
     /// The current app theme and the Settings navigation destinations.
     Settings {},
+    /// The persisted playback settings and truthful gapless capability.
+    PlaybackSettings {},
     /// Match controls and section names in the Settings catalogue.
     SettingsSearch { text: String },
     /// Versions and renderer of the engine serving this session.
@@ -496,6 +514,9 @@ pub enum QueryResult {
     },
     Settings {
         settings: SettingsView,
+    },
+    PlaybackSettings {
+        playback: PlaybackSettingsView,
     },
     SettingsSearch {
         hits: Vec<SettingsSearchHit>,
@@ -826,7 +847,9 @@ impl Command {
             Self::InvokeCommand { .. } => return Route::Registry,
             Self::Playlist { action } => return Route::Playlist(action),
             Self::Lyrics { action } => return Route::Lyrics(action),
-            Self::SetAppearanceTheme { .. } => return Route::Settings,
+            Self::SetAppearanceTheme { .. } | Self::SetPlaybackSettings { .. } => {
+                return Route::Settings;
+            }
         })
     }
 }

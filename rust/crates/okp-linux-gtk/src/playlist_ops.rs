@@ -799,33 +799,22 @@ pub(crate) fn save_m3u_playlist(
     path: PathBuf,
     status_toast: &StatusToast,
 ) -> bool {
-    let paths = {
-        let state = state.borrow();
-        state
-            .playlist
-            .items()
-            .iter()
-            .map(PlaylistItem::m3u_entry)
-            .collect::<Vec<_>>()
-    };
-
-    if paths.is_empty() {
-        status_toast.show("No playlist to save");
-        return false;
-    }
-
-    let text = m3u::write(paths.iter().map(String::as_str));
-    match fs::write(&path, text) {
-        Ok(()) => {
+    let items = state.borrow().playlist.items().to_vec();
+    match m3u::save_items(path.clone(), &items) {
+        Ok(saved) => {
             status_toast.show(&format!(
                 "Playlist saved: {} item{}",
-                paths.len(),
-                plural_s(paths.len())
+                saved.count,
+                plural_s(saved.count)
             ));
             true
         }
-        Err(error) => {
-            eprintln!("Failed to save playlist '{}': {error}", path.display());
+        Err(m3u::SaveM3uError::Empty) => {
+            status_toast.show("No playlist to save");
+            false
+        }
+        Err(m3u::SaveM3uError::InvalidPath | m3u::SaveM3uError::Io(_)) => {
+            eprintln!("Failed to save playlist '{}'", path.display());
             status_toast.show("Could not save playlist");
             false
         }
@@ -923,14 +912,8 @@ pub(crate) fn playlist_items_from_m3u_entries(entries: &[String]) -> Vec<Playlis
         .collect()
 }
 
-pub(crate) fn playlist_save_path(mut path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .is_none_or(|extension| extension.is_empty())
-    {
-        path.set_extension("m3u");
-    }
-    path
+pub(crate) fn playlist_save_path(path: PathBuf) -> PathBuf {
+    m3u::normalize_save_path(path)
 }
 
 pub(crate) fn plural_s(count: usize) -> &'static str {

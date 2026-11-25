@@ -591,36 +591,7 @@ pub(crate) fn settings_shuffle_row(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GaplessSettingState {
-    pub enabled: bool,
-    pub can_toggle: bool,
-    pub state_label: &'static str,
-    pub action_label: &'static str,
-    pub detail: &'static str,
-}
-
-pub(crate) fn gapless_setting_state(
-    enabled: bool,
-    capability: GaplessPlaybackCapability,
-) -> GaplessSettingState {
-    match capability {
-        GaplessPlaybackCapability::Available => GaplessSettingState {
-            enabled,
-            can_toggle: true,
-            state_label: if enabled { "On" } else { "Off" },
-            action_label: if enabled { "Turn off" } else { "Turn on" },
-            detail: "Keep compatible playlist entries on one continuous audio output path.",
-        },
-        GaplessPlaybackCapability::Deferred => GaplessSettingState {
-            enabled: false,
-            can_toggle: false,
-            state_label: "Deferred",
-            action_label: "Unavailable",
-            detail: "OK Player currently loads the next item after end-of-file, so continuous audio cannot be guaranteed.",
-        },
-    }
-}
+pub(crate) use okp_core::gapless::gapless_setting_state;
 
 pub(crate) fn settings_gapless_row(
     state: Rc<RefCell<PlayerState>>,

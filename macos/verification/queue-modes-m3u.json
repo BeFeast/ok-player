@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "queue-modes-m3u",
+  "fixture": "modes-a.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open_queue_modes"},
+    {"action": "capture", "name": "modes-initial", "expect": "queue_panel"},
+    {"action": "check_queue_repeat_one"},
+    {"action": "check_queue_shuffle_all"},
+    {"action": "capture", "name": "modes-shuffled", "expect": "queue_panel"},
+    {"action": "check_queue_shuffle_eof_and_m3u"}
+  ]
+}

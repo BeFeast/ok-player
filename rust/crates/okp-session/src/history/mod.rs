@@ -66,6 +66,7 @@ pub(crate) struct SessionHistory {
     writer: Option<Writer>,
     private_session: bool,
     retention: HistoryRetention,
+    resume_enabled: bool,
     current: Option<Current>,
     /// The remembered position [`SessionHistory::prepare`] gave the open being
     /// dispatched.
@@ -150,11 +151,21 @@ impl SessionHistory {
             writer,
             private_session: false,
             retention,
+            resume_enabled: true,
             current: None,
             prepared_resume: None,
             save_failing,
             unsaved_since,
         }
+    }
+
+    /// Enable or disable automatic resume on future opens.
+    pub(crate) fn set_resume_enabled(&mut self, enabled: bool) -> bool {
+        if self.resume_enabled == enabled {
+            return false;
+        }
+        self.resume_enabled = enabled;
+        true
     }
 
     /// Have `waker` called after each write of the history file, so the
@@ -195,7 +206,7 @@ impl SessionHistory {
         else {
             return Cow::Borrowed(command);
         };
-        if self.private_session {
+        if self.private_session || !self.resume_enabled {
             return Cow::Borrowed(command);
         }
         let Some(position) = self.store.resume_position_for_source(&source.to_item()) else {
@@ -287,6 +298,7 @@ impl SessionHistory {
             | Command::SetSubtitleScale { .. }
             | Command::NudgeSubtitleScale { .. }
             | Command::SetAppearanceTheme { .. }
+            | Command::SetPlaybackSettings { .. }
             | Command::Lyrics { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
@@ -884,7 +896,7 @@ impl SessionHistory {
                 now_local,
             ),
             updated_at_unix: item.updated_at_unix,
-            resume_from: if self.private_session {
+            resume_from: if self.private_session || !self.resume_enabled {
                 None
             } else {
                 self.store.resume_position_for_source(&source)

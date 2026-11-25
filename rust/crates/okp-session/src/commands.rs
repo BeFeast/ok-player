@@ -147,6 +147,15 @@ pub struct WindowState {
     pub mini_player: bool,
 }
 
+/// Playlist state that drives command labels, checked marks and enablement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaylistContext {
+    pub count: usize,
+    pub repeat: okp_core::playlist::RepeatMode,
+    pub shuffle: bool,
+    pub auto_advance: bool,
+}
+
 /// The keyboard actions no core registry command covers, with the group each
 /// is listed under.
 const KEYBOARD_COMMANDS: &[(ShortcutAction, CommandGroup)] = &[
@@ -257,18 +266,27 @@ impl CommandRegistry {
         window: WindowState,
         playlist_items: usize,
     ) -> Vec<RegistryCommand> {
-        self.resolve_with_privacy(snapshot, window, playlist_items, false)
+        self.resolve_with_context(
+            snapshot,
+            window,
+            PlaylistContext {
+                count: playlist_items,
+                ..PlaylistContext::default()
+            },
+            false,
+        )
     }
 
+    /// Resolve every command against `snapshot`, `window`, live playlist modes, and privacy state.
     #[must_use]
-    pub(crate) fn resolve_with_privacy(
+    pub fn resolve_with_context(
         &self,
         snapshot: &SessionSnapshot,
         window: WindowState,
-        playlist_items: usize,
+        playlist: PlaylistContext,
         private_session: bool,
     ) -> Vec<RegistryCommand> {
-        let context = player_context(snapshot, window, playlist_items, private_session);
+        let context = player_context(snapshot, window, playlist, private_session);
         let bindings = default_bindings_on(self.platform);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
@@ -360,20 +378,30 @@ impl CommandRegistry {
         page: CommandMenu,
         query: &str,
     ) -> CommandSurface {
-        self.surface_with_privacy(snapshot, window, playlist_items, false, page, query)
+        self.surface_with_context(
+            snapshot,
+            window,
+            PlaylistContext {
+                count: playlist_items,
+                ..PlaylistContext::default()
+            },
+            false,
+            page,
+            query,
+        )
     }
 
     #[must_use]
-    pub(crate) fn surface_with_privacy(
+    pub fn surface_with_context(
         &self,
         snapshot: &SessionSnapshot,
         window: WindowState,
-        playlist_items: usize,
+        playlist: PlaylistContext,
         private_session: bool,
         page: CommandMenu,
         query: &str,
     ) -> CommandSurface {
-        let rows = self.resolve_with_privacy(snapshot, window, playlist_items, private_session);
+        let rows = self.resolve_with_context(snapshot, window, playlist, private_session);
         let entry = |id: PlayerCommandId, top: bool| {
             let mut row = rows.iter().find(|row| row.id == id.id())?.clone();
             if top && let Some(label) = player_command_menu_top_level_label(id) {
@@ -609,7 +637,7 @@ fn session_command_enabled(id: &str, status: Status) -> Option<bool> {
 fn player_context(
     snapshot: &SessionSnapshot,
     window: WindowState,
-    playlist_items: usize,
+    playlist: PlaylistContext,
     private_session: bool,
 ) -> PlayerCommandContext {
     let source = snapshot.source.as_ref();
@@ -618,8 +646,10 @@ fn player_context(
         has_local_media: source.is_some_and(|source| source.kind == SourceKind::Local),
         has_online_media: source.is_some_and(|source| source.kind == SourceKind::Url),
         has_video_geometry: snapshot.video.is_some(),
-        playlist_count: playlist_items.max(usize::from(source.is_some())),
-        auto_advance_enabled: false,
+        playlist_count: playlist.count.max(usize::from(source.is_some())),
+        repeat_mode: playlist.repeat,
+        shuffle_enabled: playlist.shuffle,
+        auto_advance_enabled: playlist.auto_advance,
         private_session,
         compact_mode: window.mini_player,
         fullscreen: window.fullscreen,

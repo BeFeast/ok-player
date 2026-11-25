@@ -104,4 +104,84 @@ final class UpNextPanelTests: XCTestCase {
                       "a hidden panel leaves the scroll to the volume")
         controls.removeFromSuperview()
     }
+
+    func testFooterModeButtonsAndSaveM3uDispatchExpectedPlaylistActions() {
+        var saveRequests = 0
+        panel.onSavePlaylist = { saveRequests += 1 }
+        XCTAssertTrue(panel.saveM3uButton.isEnabled)
+        XCTAssertEqual(panel.repeatButton.accessibilityLabel(), "Repeat: Off")
+        XCTAssertEqual(panel.shuffleButton.accessibilityLabel(), "Shuffle: Off")
+        XCTAssertEqual(panel.autoAdvanceButton.accessibilityLabel(), "Auto-advance: On")
+
+        panel.repeatButton.performClick(nil)
+        panel.shuffleButton.performClick(nil)
+        panel.autoAdvanceButton.performClick(nil)
+        panel.saveM3uButton.performClick(nil)
+
+        XCTAssertEqual(dispatched, [
+            .playlist(action: .setRepeat(mode: .one)),
+            .playlist(action: .setShuffle(enabled: true, seed: nil)),
+            .playlist(action: .setAutoAdvance(enabled: false)),
+        ])
+        XCTAssertEqual(saveRequests, 1)
+
+        var updated = panel.list
+        updated.repeat = .one
+        updated.shuffle = true
+        updated.autoAdvance = false
+        panel.show(updated)
+        XCTAssertEqual(panel.repeatButton.accessibilityLabel(), "Repeat: One")
+        XCTAssertEqual(panel.shuffleButton.accessibilityLabel(), "Shuffle: On")
+        XCTAssertEqual(panel.autoAdvanceButton.accessibilityLabel(), "Auto-advance: Off")
+
+        dispatched.removeAll()
+        panel.repeatButton.performClick(nil)
+        XCTAssertEqual(dispatched, [.playlist(action: .setRepeat(mode: .all))])
+
+        panel.show(UpNextList())
+        XCTAssertFalse(panel.saveM3uButton.isEnabled)
+    }
+
+    func testInstalledPanelWithFooterDoesNotRaiseWindowFloorAbove280Points() {
+        let floorWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 705, height: 397),
+            styleMask: [.titled, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: true
+        )
+        floorWindow.isReleasedWhenClosed = false
+        floorWindow.minSize = NSSize(width: 440, height: 280)
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 705, height: 397))
+        floorWindow.contentView = root
+        let osc = TransportOverlay(hideTimer: ManualHideTimer())
+        osc.translatesAutoresizingMaskIntoConstraints = false
+        let strip = NSView()
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(osc)
+        root.addSubview(strip)
+        NSLayoutConstraint.activate([
+            osc.topAnchor.constraint(equalTo: root.topAnchor),
+            osc.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            osc.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            osc.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            strip.topAnchor.constraint(equalTo: root.topAnchor),
+            strip.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            strip.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            strip.heightAnchor.constraint(equalToConstant: 32),
+        ])
+        let controller = UpNextController()
+        controller.install(in: root, below: strip, above: osc.panel)
+        controller.panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0), title: "A"))
+        controller.panel.select(.upNext)
+
+        for target in [NSSize(width: 546, height: 307), NSSize(width: 440, height: 280)] {
+            floorWindow.setFrame(NSRect(origin: .zero, size: target), display: true)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(floorWindow.frame.size.width, target.width, accuracy: 1)
+            XCTAssertEqual(floorWindow.frame.size.height, target.height, accuracy: 1)
+        }
+        floorWindow.setFrame(NSRect(origin: .zero, size: NSSize(width: 960, height: 580)), display: true)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controller.panel.nowPlayingCard.frame.height, 66, accuracy: 1)
+        floorWindow.close()
+    }
 }

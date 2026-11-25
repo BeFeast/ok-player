@@ -7,6 +7,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var dispatch: ((Command) -> Void)?
     var onClose: (() -> Void)?
     var onAddFiles: (() -> Void)?
+    var onSavePlaylist: (() -> Void)?
     var onDragInvalidated: (() -> Void)?
     weak var focusReturn: NSView?
 
@@ -21,10 +22,16 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let headingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
     let emptyLabel = UpNextMaterial.label("Just this file", size: 13, weight: .semibold)
     let addFilesButton = AccentButton(label: "Add files…", target: nil, action: nil)
+    let repeatButton = NSButton(title: "", target: nil, action: nil)
+    let shuffleButton = NSButton(title: "", target: nil, action: nil)
+    let autoAdvanceButton = NSButton(title: "", target: nil, action: nil)
+    let saveM3uButton = NSButton(title: "Save .m3u", target: nil, action: nil)
     let tableView = UpNextTableView()
     let insertionLine = NSView()
 
     private let queue = NSView()
+    private let footerBar = NSView()
+    private let footerDivider = NSView()
     private let chapters = NSScrollView()
     private let chapterText = NSTextField(wrappingLabelWithString: "No chapters in this file")
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
@@ -134,8 +141,52 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         emptyDetail.stringValue = now?.source.kind == .url
             ? "Single URL — no folder. Add files to build a queue."
             : "Add files to build a queue."
+        refreshFooter()
         showInsertion(before: nil)
         tableView.reloadData()
+    }
+
+    private func refreshFooter() {
+        let repeatActive = list.repeat != .off
+        let repeatTitle: String
+        let repeatValue: String
+        switch list.repeat {
+        case .off:
+            repeatTitle = "Repeat: Off"
+            repeatValue = "Off"
+            repeatButton.image = UpNextMaterial.symbol("repeat", size: 12)
+        case .one:
+            repeatTitle = "Repeat: One"
+            repeatValue = "One"
+            repeatButton.image = UpNextMaterial.symbol("repeat.1", size: 12)
+        case .all:
+            repeatTitle = "Repeat: All"
+            repeatValue = "All"
+            repeatButton.image = UpNextMaterial.symbol("repeat", size: 12)
+        }
+        styleFooterToggle(repeatButton, active: repeatActive, label: repeatTitle, value: repeatValue)
+        styleFooterToggle(shuffleButton, active: list.shuffle,
+                          label: list.shuffle ? "Shuffle: On" : "Shuffle: Off",
+                          value: list.shuffle ? "On" : "Off")
+        styleFooterToggle(autoAdvanceButton, active: list.autoAdvance,
+                          label: list.autoAdvance ? "Auto-advance: On" : "Auto-advance: Off",
+                          value: list.autoAdvance ? "On" : "Off")
+
+        saveM3uButton.isEnabled = list.canSavePlaylist
+        saveM3uButton.alphaValue = list.canSavePlaylist ? 1.0 : 0.45
+        saveM3uButton.attributedTitle = NSAttributedString(string: "Save .m3u", attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: list.canSavePlaylist ? UpNextMaterial.ink : UpNextMaterial.muted,
+        ])
+    }
+
+    private func styleFooterToggle(_ button: NSButton, active: Bool, label: String, value: String) {
+        button.state = active ? .on : .off
+        button.contentTintColor = active ? UpNextMaterial.link : UpNextMaterial.muted
+        button.layer?.backgroundColor = active ? UpNextMaterial.tint(0.14).cgColor : nil
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        button.setAccessibilityValue(value)
     }
 
     // MARK: Rows and actions
@@ -260,6 +311,10 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     @objc private func addFilesChosen() { onAddFiles?() }
     @objc private func closeChosen() { onClose?() }
+    @objc private func repeatChosen() { dispatch?(.playlist(action: .setRepeat(mode: list.nextRepeatMode))) }
+    @objc private func shuffleChosen() { dispatch?(.playlist(action: .setShuffle(enabled: !list.shuffle, seed: nil))) }
+    @objc private func autoAdvanceChosen() { dispatch?(.playlist(action: .setAutoAdvance(enabled: !list.autoAdvance))) }
+    @objc private func savePlaylistChosen() { onSavePlaylist?() }
 
     // MARK: Layout
 
@@ -284,6 +339,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         closeButton.action = #selector(closeChosen)
 
         buildRows()
+        buildFooter()
         buildChapters()
         nowPlayingIcon.contentTintColor = NSColor.black.withAlphaComponent(0.58)
         emptyDetail.textColor = UpNextMaterial.muted
@@ -296,7 +352,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        for view in [nowPlayingCard, headingLabel, scrollView, emptyLabel, emptyDetail, addFilesButton] as [NSView] {
+        for view in [nowPlayingCard, headingLabel, scrollView, emptyLabel, emptyDetail, addFilesButton, footerBar] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             queue.addSubview(view)
         }
@@ -304,6 +360,14 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             view.translatesAutoresizingMaskIntoConstraints = false
             nowPlayingCard.addSubview(view)
         }
+        let nowPlayingHeight = nowPlayingCard.heightAnchor.constraint(equalToConstant: 66)
+        nowPlayingHeight.priority = .dragThatCannotResizeWindow
+        let scrollBottom = scrollView.bottomAnchor.constraint(equalTo: footerBar.topAnchor, constant: -6)
+        scrollBottom.priority = .dragThatCannotResizeWindow
+        let footerHeight = footerBar.heightAnchor.constraint(equalToConstant: 44)
+        footerHeight.priority = .dragThatCannotResizeWindow
+        scrollView.setContentCompressionResistancePriority(.dragThatCannotResizeWindow, for: .vertical)
+        queue.clipsToBounds = true
         NSLayoutConstraint.activate([
             tabs.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
@@ -331,7 +395,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             nowPlayingCard.topAnchor.constraint(equalTo: queue.topAnchor),
             nowPlayingCard.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 14),
             nowPlayingCard.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -14),
-            nowPlayingCard.heightAnchor.constraint(equalToConstant: 66),
+            nowPlayingHeight,
             nowPlayingIcon.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor, constant: 8),
             nowPlayingIcon.centerYAnchor.constraint(equalTo: nowPlayingCard.centerYAnchor),
             nowPlayingIcon.widthAnchor.constraint(equalTo: nowPlayingCard.widthAnchor, multiplier: 0.42),
@@ -348,7 +412,12 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             scrollView.topAnchor.constraint(equalTo: headingLabel.bottomAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 8),
             scrollView.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -8),
-            scrollView.bottomAnchor.constraint(equalTo: queue.bottomAnchor, constant: -10),
+            scrollBottom,
+
+            footerBar.leadingAnchor.constraint(equalTo: queue.leadingAnchor),
+            footerBar.trailingAnchor.constraint(equalTo: queue.trailingAnchor),
+            footerBar.bottomAnchor.constraint(equalTo: queue.bottomAnchor),
+            footerHeight,
 
             emptyLabel.topAnchor.constraint(equalTo: nowPlayingCard.bottomAnchor, constant: 18),
             emptyLabel.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor),
@@ -357,6 +426,65 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             emptyDetail.trailingAnchor.constraint(equalTo: nowPlayingCard.trailingAnchor),
             addFilesButton.topAnchor.constraint(equalTo: emptyDetail.bottomAnchor, constant: 8),
             addFilesButton.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
+        ])
+    }
+
+    private func buildFooter() {
+        footerDivider.wantsLayer = true
+        footerDivider.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        for (button, symbol, action) in [
+            (repeatButton, "repeat", #selector(repeatChosen)),
+            (shuffleButton, "shuffle", #selector(shuffleChosen)),
+            (autoAdvanceButton, "forward.end", #selector(autoAdvanceChosen)),
+        ] {
+            button.isBordered = false
+            button.image = UpNextMaterial.symbol(symbol, size: 12)
+            button.imagePosition = .imageOnly
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 7
+            button.target = self
+            button.action = action
+        }
+        saveM3uButton.isBordered = false
+        saveM3uButton.wantsLayer = true
+        saveM3uButton.layer?.cornerRadius = 7
+        saveM3uButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
+        saveM3uButton.layer?.borderWidth = 1
+        saveM3uButton.layer?.borderColor = NSColor.black.withAlphaComponent(0.14).cgColor
+        saveM3uButton.toolTip = "Save playlist as .m3u"
+        saveM3uButton.setAccessibilityLabel("Save .m3u")
+        saveM3uButton.target = self
+        saveM3uButton.action = #selector(savePlaylistChosen)
+
+        for view in [footerDivider, repeatButton, shuffleButton, autoAdvanceButton, saveM3uButton] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            footerBar.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            footerDivider.topAnchor.constraint(equalTo: footerBar.topAnchor),
+            footerDivider.leadingAnchor.constraint(equalTo: footerBar.leadingAnchor, constant: 14),
+            footerDivider.trailingAnchor.constraint(equalTo: footerBar.trailingAnchor, constant: -14),
+            footerDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            repeatButton.leadingAnchor.constraint(equalTo: footerBar.leadingAnchor, constant: 14),
+            repeatButton.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor, constant: 1),
+            repeatButton.widthAnchor.constraint(equalToConstant: 30),
+            repeatButton.heightAnchor.constraint(equalToConstant: 30),
+
+            shuffleButton.leadingAnchor.constraint(equalTo: repeatButton.trailingAnchor, constant: 6),
+            shuffleButton.centerYAnchor.constraint(equalTo: repeatButton.centerYAnchor),
+            shuffleButton.widthAnchor.constraint(equalToConstant: 30),
+            shuffleButton.heightAnchor.constraint(equalToConstant: 30),
+
+            autoAdvanceButton.leadingAnchor.constraint(equalTo: shuffleButton.trailingAnchor, constant: 6),
+            autoAdvanceButton.centerYAnchor.constraint(equalTo: repeatButton.centerYAnchor),
+            autoAdvanceButton.widthAnchor.constraint(equalToConstant: 30),
+            autoAdvanceButton.heightAnchor.constraint(equalToConstant: 30),
+
+            saveM3uButton.trailingAnchor.constraint(equalTo: footerBar.trailingAnchor, constant: -14),
+            saveM3uButton.centerYAnchor.constraint(equalTo: repeatButton.centerYAnchor),
+            saveM3uButton.heightAnchor.constraint(equalToConstant: 28),
+            saveM3uButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
         ])
     }
 

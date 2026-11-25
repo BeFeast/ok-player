@@ -1,4 +1,8 @@
+use std::fmt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use crate::playlist::PlaylistItem;
 
 pub fn write<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
     let mut text = String::from("#EXTM3U\n");
@@ -13,6 +17,77 @@ pub fn parse(text: &str, base_dir: Option<&Path>) -> Vec<String> {
     text.split('\n')
         .filter_map(|raw| parse_line(raw, base_dir))
         .collect()
+}
+
+/// Ensure a chosen M3U save destination carries an extension (defaulting to `.m3u`).
+pub fn normalize_save_path(mut path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .is_none_or(|extension| extension.is_empty())
+    {
+        path.set_extension("m3u");
+    }
+    path
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedM3u {
+    pub path: PathBuf,
+    pub count: usize,
+}
+
+#[derive(Debug)]
+pub enum SaveM3uError {
+    Empty,
+    InvalidPath,
+    Io(io::Error),
+}
+
+impl fmt::Display for SaveM3uError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("No playlist to save"),
+            Self::InvalidPath => f.write_str("Invalid playlist destination path"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveM3uError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Empty | Self::InvalidPath => None,
+        }
+    }
+}
+
+/// Atomically save ordered playlist items as an `#EXTM3U` document.
+pub fn save_items(path: PathBuf, items: &[PlaylistItem]) -> Result<SavedM3u, SaveM3uError> {
+    if items.is_empty() {
+        return Err(SaveM3uError::Empty);
+    }
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(SaveM3uError::InvalidPath);
+    }
+    let target = normalize_save_path(path);
+    let entries: Vec<String> = items.iter().map(PlaylistItem::m3u_entry).collect();
+    let text = write(entries.iter().map(String::as_str));
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staging = tempfile::NamedTempFile::new_in(parent).map_err(SaveM3uError::Io)?;
+    staging
+        .write_all(text.as_bytes())
+        .map_err(SaveM3uError::Io)?;
+    staging
+        .persist(&target)
+        .map_err(|error| SaveM3uError::Io(error.error))?;
+    Ok(SavedM3u {
+        path: target,
+        count: entries.len(),
+    })
 }
 
 fn parse_line(raw: &str, base_dir: Option<&Path>) -> Option<String> {
@@ -79,5 +154,52 @@ mod tests {
         let back = parse(&write(paths), None);
 
         assert_eq!(back, paths);
+    }
+
+    #[test]
+    fn normalize_save_path_appends_m3u_only_when_extension_is_absent() {
+        assert_eq!(
+            normalize_save_path(PathBuf::from("/tmp/queue")),
+            PathBuf::from("/tmp/queue.m3u")
+        );
+        assert_eq!(
+            normalize_save_path(PathBuf::from("/tmp/queue.m3u8")),
+            PathBuf::from("/tmp/queue.m3u8")
+        );
+    }
+
+    #[test]
+    fn save_items_writes_ordered_local_and_url_sources_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![
+            PlaylistItem::Local(dir.path().join("first.mp4")),
+            PlaylistItem::Url("http://127.0.0.1:8080/stream.mp4".to_owned()),
+            PlaylistItem::Local(dir.path().join("second.mkv")),
+        ];
+
+        let saved = save_items(dir.path().join("my-queue"), &items).unwrap();
+        assert_eq!(saved.count, 3);
+        assert_eq!(saved.path, dir.path().join("my-queue.m3u"));
+
+        let content = std::fs::read_to_string(&saved.path).unwrap();
+        let reparsed: Vec<PlaylistItem> = parse(&content, saved.path.parent())
+            .iter()
+            .filter_map(|entry| PlaylistItem::from_m3u_entry(entry))
+            .collect();
+        assert_eq!(reparsed, items);
+    }
+
+    #[test]
+    fn save_items_rejects_empty_playlist_and_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            save_items(dir.path().join("empty.m3u"), &[]),
+            Err(SaveM3uError::Empty)
+        ));
+        let item = vec![PlaylistItem::Local(dir.path().join("clip.mp4"))];
+        assert!(matches!(
+            save_items(dir.path().join("no-such-dir/queue.m3u"), &item),
+            Err(SaveM3uError::Io(_))
+        ));
     }
 }

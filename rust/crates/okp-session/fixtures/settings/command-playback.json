@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "set_playback_settings": {
+      "resume": false,
+      "auto_advance": false,
+      "repeat": "one",
+      "shuffle": true,
+      "gapless": null,
+      "default_volume": 75.0
+    }
+  }
+}

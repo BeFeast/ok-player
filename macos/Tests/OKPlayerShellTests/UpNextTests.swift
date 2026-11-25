@@ -15,6 +15,10 @@ func upNextView(_ playlist: PlaylistState, title: String? = nil) -> UpNextList {
     var view = UpNextList()
     view.currentIndex = playlist.currentIndex
     view.scanning = playlist.scanning
+    view.repeat = playlist.repeat
+    view.shuffle = playlist.shuffle
+    view.autoAdvance = true
+    view.canSavePlaylist = !playlist.items.isEmpty
     if playlist.items.count > 1 { view.heading = "FROM THIS FOLDER · \(playlist.items.count)" }
     view.rows = playlist.items.enumerated().map { index, item in
         let current = index == playlist.currentIndex
@@ -170,7 +174,10 @@ final class UpNextControllerTests: XCTestCase {
     func testTheMenuBarsRegistryItemOpensAndClosesThePanel() {
         let commands = PlayerCommands()
         controller.register(with: commands)
-        XCTAssertEqual(commands.shellCommands, ["add-to-queue", UpNextController.commandID, "play-next"])
+        XCTAssertEqual(commands.shellCommands, [
+            "add-to-queue", "auto-advance", UpNextController.commandID, "play-next",
+            "repeat-mode", "save-playlist", "shuffle",
+        ])
         commands.connect(session: { [unowned self] command in self.session.dispatch(command) },
                          registry: { [unowned self] _ in
                              guard case .commandRegistry(let rows)? = self.session.query(.commandRegistry()) else {
@@ -219,6 +226,15 @@ final class UpNextControllerTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(controller.panel.tableView))
         controller.hide()
         XCTAssertTrue(window.firstResponder === video, "Space would not reach the video")
+    }
+
+    func testSavePlaylistFooterActionDispatchesSaveM3uThroughChosenPath() {
+        let playlist = upNextPlaylist(["first.mkv", "second.mkv"], current: 0)
+        session.view = upNextView(playlist)
+        controller.sessionChanged(playlist: playlist, snapshot: SessionSnapshot())
+        controller.chooseSavePath = { choose in choose(URL(fileURLWithPath: "/Users/example/Music/export.m3u")) }
+        controller.panel.saveM3uButton.performClick(nil)
+        XCTAssertEqual(session.dispatched, [.playlist(action: .savePlaylist(path: "/Users/example/Music/export.m3u"))])
     }
 }
 

@@ -42,14 +42,17 @@ QUEUE_CONTROLS = {
     "queue-show": ("queue_pin_disabled", {"queue_show:pin"}),
     "queue-edit": ("queue_move_disabled", {"queue_edit:reorder"}),
     "queue-single": ("queue_add_disabled", {"queue_single:add"}),
+    "queue-modes-m3u": ("auto_advance_toggle_disabled", {"queue_modes_m3u:auto_advance_stop"}),
 }
 SETTINGS = "settings-shell-appearance"
+PLAYBACK_SETTINGS = "settings-playback"
 UPDATES = "updates-status"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
     "about-geometry": ("about_owner_cleanup_disabled", {"about-geometry:owner_close"}),
 }
 SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
+PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
 LEGACY_SETTINGS = {
     "version": 1,
     "appearance": {"theme": " Dark ", "accent_source": "System"},
@@ -87,6 +90,7 @@ ACTION_CONTROLS = {
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),
     "lyrics-sidecar": ("lyrics_active_highlight_disabled", {"lyrics_sidecar:active_highlight"}),
     "lyrics-lookup": ("lyrics_lookup_cancel_disabled", {"lyrics_lookup:cancel_in_flight"}),
+    PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -142,6 +146,8 @@ def read_scenario(path):
                "check_playback_keys", "check_queue_keys", "check_escape_priority", "check_text_priority",
                "open_queue", "open_queue_url", "show_queue", "check_queue_jump", "preview_queue_move",
                "check_queue_edit", "open_queue_menu", "check_queue_actions", "check_queue_add",
+               "open_queue_modes", "check_queue_repeat_one", "check_queue_shuffle_all",
+               "check_queue_shuffle_eof_and_m3u",
                "enter_mini", "drag_mini", "resize_mini", "restore_mini", "wheel_mini", "seek_mini",
                "idle_mini", "accessible_mini", "feedback_open", "feedback_send",
                "history_play", "history_arrow", "history_footer", "history_search", "history_clear",
@@ -161,6 +167,9 @@ def read_scenario(path):
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
                         "settings_player_input"})
+    if path.stem == PLAYBACK_SETTINGS:
+        actions.update({"settings_shortcut", "playback_open_page", "playback_check_initial_resume",
+                        "playback_edit_controls", "playback_verify_relaunch"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem in ABOUT_CONTROLS:
@@ -174,6 +183,8 @@ def read_scenario(path):
             raise ValueError("Settings steps require a relaunch phase")
         if spec["id"] == HISTORY_RETENTION and step.get("phase") not in HISTORY_RETENTION_PHASES:
             raise ValueError("History retention steps require a relaunch phase")
+        if spec["id"] == PLAYBACK_SETTINGS and step.get("phase") not in PLAYBACK_SETTINGS_PHASES:
+            raise ValueError("Playback Settings steps require a relaunch phase")
         if step["action"] not in actions:
             raise ValueError(f"Unsupported action {step['action']!r}")
         if step["action"] in {"seek", "seek_mini", "music_seek", "lyrics_advance", "lyrics_seek_back", "play_to"} and not isinstance(step.get("seconds"), (float, int)):
@@ -186,7 +197,8 @@ def read_scenario(path):
                                            "floating", "normal", "repinned", "osc_row", "osc_hidden", "osc_pinned",
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
-                                           "keyboard_playback", "settings_light", "settings_auto", "track_panel",
+                                           "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
+                                           "track_panel",
                                            "open_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
@@ -203,6 +215,7 @@ def read_scenario(path):
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
+                               "modes-a.mp4", "playback-eligible.mp4",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -220,6 +233,10 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "S01E01.mp4":
         video = queue_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
+    elif video.name == "modes-a.mp4":
+        video = queue_modes_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "playback-eligible.mp4":
+        video = playback_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "04-mkv-2audio-2subs.mkv":
         track_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "welcome-return.mp4":
@@ -472,6 +489,43 @@ def queue_fixtures(ffmpeg, temporary, scenario, provenance):
     return video
 
 
+def queue_modes_fixtures(ffmpeg, temporary, provenance):
+    folder = temporary / "modes"
+    folder.mkdir()
+    clips = (
+        (folder / "modes-a.mp4", "modes/modes-a.mp4", "0x2563eb"),
+        (folder / "modes-b.mp4", "modes/modes-b.mp4", "0x16a34a"),
+        (temporary / "modes-url.mp4", "modes-url.mp4", "0xd97706"),
+    )
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    for clip, key, color in clips:
+        command(*prefix, "-f", "lavfi", "-i", f"color=c={color}:s=960x540:r=24:d=4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                "-g", "12", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                "-movflags", "+faststart", str(clip))
+        provenance[key] = digest(clip)
+    bad = folder / "bad.m3u"
+    bad.write_text("#EXTM3U\n", encoding="utf-8")
+    provenance["modes/bad.m3u"] = digest(bad)
+    return folder / "modes-a.mp4"
+
+
+def playback_settings_fixtures(ffmpeg, temporary, provenance):
+    folder = temporary / "playback"
+    folder.mkdir()
+    eligible = folder / "playback-eligible.mp4"
+    ineligible = folder / "playback-ineligible.mp4"
+    command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x1e293b:s=320x180:r=24:d=60",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+            "-g", "12", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+            "-movflags", "+faststart", str(eligible))
+    os.link(eligible, ineligible)
+    provenance["playback/playback-eligible.mp4"] = digest(eligible)
+    provenance["playback/playback-ineligible.mp4"] = digest(ineligible)
+    return eligible
+
+
 def track_fixtures(ffmpeg, video, provenance):
     # Saturated bars keep neutral-white subtitle glyphs independently measurable.
     bars = ",".join(f"drawbox=x={320 * column}:y=0:w=320:h=1080:color={color}:t=fill"
@@ -639,6 +693,8 @@ def http_fixture(video, enabled):
         return
 
     body = video.read_bytes()
+    modes_url = video.parent.parent / "modes-url.mp4"
+    modes_url_body = modes_url.read_bytes() if modes_url.is_file() else body
     release = {name: Event() for name in ("release-stall", "release-buffer", "release-stale", "allow-retry")}
 
     class Handler(BaseHTTPRequestHandler):
@@ -659,13 +715,14 @@ def http_fixture(video, enabled):
                 release["release-stale"].wait(20)
                 self.send_error(404)
                 return
-            elif path not in {"buffer.mp4", "single.mp4"}:
+            elif path not in {"buffer.mp4", "single.mp4", "modes-url.mp4"}:
                 if path != "failure.mp4" or not release["allow-retry"].is_set():
                     self.send_error(404)
                     return
 
+            payload = modes_url_body if path == "modes-url.mp4" else body
             start = 0
-            end = len(body) - 1
+            end = len(payload) - 1
             range_header = self.headers.get("Range")
             if range_header:
                 first, _, last = range_header.removeprefix("bytes=").partition("-")
@@ -675,7 +732,7 @@ def http_fixture(video, enabled):
                     self.send_error(416)
                     return
                 self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
             else:
                 self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
@@ -686,12 +743,12 @@ def http_fixture(video, enabled):
                 if path == "buffer.mp4":
                     # Let mpv open and play an initial portion before the
                     # server stops delivering bytes. Hold all ranges after it.
-                    boundary = min(end + 1, max(start, len(body) // 22))
-                    self.wfile.write(body[start:boundary])
+                    boundary = min(end + 1, max(start, len(payload) // 22))
+                    self.wfile.write(payload[start:boundary])
                     if boundary < end + 1 and release["release-buffer"].wait(20):
-                        self.wfile.write(body[boundary:end + 1])
+                        self.wfile.write(payload[boundary:end + 1])
                 else:
-                    self.wfile.write(body[start:end + 1])
+                    self.wfile.write(payload[start:end + 1])
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
@@ -920,7 +977,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
         argv.append(f"--verify-phase={phase}")
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
-                      else http_fixture(video, scenario.stem in {"osc-status", "queue-single"}))
+                      else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u"}))
     with fixture_server as url, (folder / "app.log").open("w") as log:
         if url:
             argv.append(f"--verify-http-fixture={url}")
@@ -1167,6 +1224,71 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
             thread.join()
 
 
+def run_playback_settings_appearance(executable, scenario, video, profile, output, folder, appearance,
+                                     negative_control):
+    ineligible = video.with_name("playback-ineligible.mp4")
+    (profile / "data/history.json").write_text(json.dumps({
+        "version": 2,
+        "files": {
+            str(video): {
+                "title": "Eligible playback", "position": 20.0, "duration": 60.0,
+                "finished": False, "updated_at_unix": 1700000000,
+            },
+            str(ineligible): {
+                "title": "Ineligible playback", "position": 1.5, "duration": 60.0,
+                "finished": False, "updated_at_unix": 1700000001,
+            },
+        },
+    }), encoding="utf-8")
+    initial_settings = {
+        "version": 2,
+        "appearance": {"theme": "Auto"},
+        "profile_extension": {"keep_playback_sibling": True},
+    }
+    path = profile / "config/settings.json"
+    path.write_text(json.dumps(initial_settings), encoding="utf-8")
+
+    phases = []
+    for phase in PLAYBACK_SETTINGS_PHASES:
+        phase_dir = folder / phase
+        phase_dir.mkdir()
+        result = run_process(executable, scenario, video, profile, output, phase_dir,
+                             appearance, negative_control, phase)
+        if result["status"] not in {"passed", "failed"}:
+            return result
+        phases.append(result)
+
+    last = phases[-1]
+    if not all(case.get("source_sha") == last.get("source_sha") and case.get("control") == last.get("control")
+               for case in phases):
+        return {**last, "status": "error", "error": "Playback Settings relaunches used different builds or controls"}
+
+    with path.open(encoding="utf-8") as settings:
+        profile_after = json.load(settings)
+    failures = [failure for case in phases for failure in case["assertion_failures"]]
+    preserved = (profile_after.get("appearance") == initial_settings["appearance"]
+                 and profile_after.get("profile_extension") == initial_settings["profile_extension"])
+    if not negative_control:
+        playback = profile_after.get("playback", {})
+        playback_ok = (playback.get("resume") is False
+                       and playback.get("auto_advance") is False
+                       and playback.get("repeat") == "off"
+                       and playback.get("shuffle") is True
+                       and abs(float(playback.get("volume", -1)) - 75.0) < 0.01
+                       and not playback.get("gapless", False))
+        if not preserved or not playback_ok:
+            failures.append("settings_playback:profile_file")
+    return {
+        **last, "status": "failed" if failures else "passed",
+        "exit_code": int(bool(failures)),
+        "processes": [{"pid": case["pid"], "phase": case["phase"], "status": case["status"],
+                       "exit_code": case["exit_code"]} for case in phases],
+        "profile_preserved": preserved,
+        "assertion_failures": failures,
+        "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
+    }
+
+
 def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control):
     folder = output / appearance
     folder.mkdir()
@@ -1215,6 +1337,10 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
             "assertion_failures": failures,
             "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
         }
+    if scenario.stem == PLAYBACK_SETTINGS:
+        return run_playback_settings_appearance(
+            executable, scenario, video, profile, output, folder, appearance, negative_control
+        )
     if scenario.stem != SETTINGS:
         return run_process(executable, scenario, video, profile, output, folder, appearance, negative_control)
 
@@ -1352,7 +1478,7 @@ def main():
                 if not all(expected_failures <= set(result["assertion_failures"])
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
-                if spec["id"] in {SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
+                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   "compact-music", "lyrics-sidecar", "lyrics-lookup"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):

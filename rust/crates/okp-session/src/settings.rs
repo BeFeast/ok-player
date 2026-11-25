@@ -1,11 +1,20 @@
+use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath, gapless_setting_state};
+use okp_core::playlist::RepeatMode as CoreRepeatMode;
 use okp_core::settings::{AppearanceTheme, HistoryRetention};
 use okp_core::settings_navigation::{
     SETTINGS_RAIL_ORDER, SettingsPage, SettingsSearchResult, search_settings_with,
 };
-use okp_core::settings_store::SettingsStore;
+use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{DispatchResult, RejectReason};
+use crate::protocol::{DispatchResult, RejectReason, RepeatMode};
+
+/// The shared session opens the next item after libmpv reports end-of-file, so
+/// continuous gapless audio cannot be promised until engine-managed transitions exist.
+pub const SESSION_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
+    GaplessPlaybackCapability::for_transition_path(
+        PlaylistTransitionPath::ShellManagedAfterEndFile,
+    );
 
 /// The controls offered by this shell. A previously stored Dark theme can
 /// still be read and displayed through `SettingsView`.
@@ -14,6 +23,68 @@ use crate::protocol::{DispatchResult, RejectReason};
 pub enum AppearanceSelection {
     Light,
     Auto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GaplessSettingView {
+    pub enabled: bool,
+    pub available: bool,
+    pub state_label: String,
+    pub action_label: String,
+    pub detail: String,
+}
+
+impl GaplessSettingView {
+    pub fn project(enabled: bool, capability: GaplessPlaybackCapability) -> Self {
+        let state = gapless_setting_state(enabled, capability);
+        Self {
+            enabled: state.enabled,
+            available: state.can_toggle,
+            state_label: state.state_label.to_owned(),
+            action_label: state.action_label.to_owned(),
+            detail: state.detail.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackSettingsView {
+    pub resume: bool,
+    pub auto_advance: bool,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub default_volume: f64,
+    pub gapless: GaplessSettingView,
+}
+
+impl PlaybackSettingsView {
+    pub(crate) fn new(store: Option<&SettingsStore>) -> Self {
+        Self::from_store_with_capability(store, SESSION_GAPLESS_CAPABILITY)
+    }
+
+    pub fn from_store_with_capability(
+        store: Option<&SettingsStore>,
+        capability: GaplessPlaybackCapability,
+    ) -> Self {
+        let resume = store.is_none_or(SettingsStore::resume_enabled);
+        let auto_advance = store.is_none_or(SettingsStore::auto_advance_enabled);
+        let repeat = store.map_or(RepeatMode::Off, |store| {
+            CoreRepeatMode::from_settings_value(store.repeat_mode()).into()
+        });
+        let shuffle = store.is_some_and(SettingsStore::shuffle_enabled);
+        let default_volume = store.map_or(100.0, SettingsStore::volume);
+        let gapless_enabled = store.is_some_and(|store| store.gapless_enabled(capability));
+        Self {
+            resume,
+            auto_advance,
+            repeat,
+            shuffle,
+            default_volume,
+            gapless: GaplessSettingView::project(gapless_enabled, capability),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +121,7 @@ impl From<SettingsPage> for SettingsDestination {
             available: matches!(
                 page,
                 SettingsPage::Appearance
+                    | SettingsPage::Playback
                     | SettingsPage::Integration
                     | SettingsPage::Updates
                     | SettingsPage::About
@@ -66,18 +138,53 @@ pub struct SettingsSearchHit {
 }
 
 pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
-    let appearance = [
-        "App theme",
-        "Player surface",
-        "Window chrome",
-        "Fullscreen caption",
-        "Accent",
-    ]
-    .map(|label| SettingsSearchResult {
-        label,
-        page: SettingsPage::Appearance,
-    });
-    search_settings_with(text, &appearance)
+    let controls = [
+        SettingsSearchResult {
+            label: "App theme",
+            page: SettingsPage::Appearance,
+        },
+        SettingsSearchResult {
+            label: "Player surface",
+            page: SettingsPage::Appearance,
+        },
+        SettingsSearchResult {
+            label: "Window chrome",
+            page: SettingsPage::Appearance,
+        },
+        SettingsSearchResult {
+            label: "Fullscreen caption",
+            page: SettingsPage::Appearance,
+        },
+        SettingsSearchResult {
+            label: "Accent",
+            page: SettingsPage::Appearance,
+        },
+        SettingsSearchResult {
+            label: "Resume playback",
+            page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Auto-advance",
+            page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Repeat default",
+            page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Shuffle default",
+            page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Gapless playback",
+            page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Default volume",
+            page: SettingsPage::Playback,
+        },
+    ];
+    search_settings_with(text, &controls)
         .into_iter()
         .map(|hit| SettingsSearchHit {
             label: hit.label.to_owned(),
@@ -132,6 +239,46 @@ pub(crate) fn save_history_retention(
     }
 }
 
+pub(crate) fn save_playback(
+    store: Option<&mut SettingsStore>,
+    patch: PlaybackSettingsPatch,
+) -> Result<(PlaybackSettingsView, bool), DispatchResult> {
+    if patch.volume.is_some_and(|value| !value.is_finite()) {
+        return Err(DispatchResult::Rejected {
+            reason: RejectReason::NotFinite,
+            message: RejectReason::NotFinite.describe().to_owned(),
+        });
+    }
+    if patch.gapless.is_some() && !SESSION_GAPLESS_CAPABILITY.allows_enablement() {
+        return Err(DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: gapless_setting_state(false, SESSION_GAPLESS_CAPABILITY)
+                .detail
+                .to_owned(),
+        });
+    }
+    let Some(store) = store else {
+        return Err(DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: "No settings profile is available.".to_owned(),
+        });
+    };
+    match SettingsStore::edit_playback_at(
+        store.path().to_owned(),
+        patch,
+        SESSION_GAPLESS_CAPABILITY,
+    ) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok((PlaybackSettingsView::new(Some(store)), changed))
+        }
+        Err(error) => Err(DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: format!("Could not save playback settings: {error}"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,10 +303,34 @@ mod tests {
             serde_json::to_value(&command).unwrap(),
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
         );
+        let playback_command = CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::SetPlaybackSettings {
+                resume: Some(false),
+                auto_advance: Some(false),
+                repeat: Some(RepeatMode::One),
+                shuffle: Some(true),
+                gapless: None,
+                default_volume: Some(75.0),
+            },
+        };
+        let playback_command_fixture = include_str!("../fixtures/settings/command-playback.json");
+        assert_eq!(
+            serde_json::from_str::<CommandEnvelope>(playback_command_fixture).unwrap(),
+            playback_command
+        );
+        assert_eq!(
+            serde_json::to_value(&playback_command).unwrap(),
+            serde_json::from_str::<serde_json::Value>(playback_command_fixture).unwrap()
+        );
         let queries = [
             (
                 Query::Settings {},
                 include_str!("../fixtures/settings/query-settings.json"),
+            ),
+            (
+                Query::PlaybackSettings {},
+                include_str!("../fixtures/settings/query-playback.json"),
             ),
             (
                 Query::SettingsSearch {
@@ -186,6 +357,12 @@ mod tests {
                 include_str!("../fixtures/settings/reply-settings.json"),
             ),
             (
+                QueryResult::PlaybackSettings {
+                    playback: PlaybackSettingsView::new(None),
+                },
+                include_str!("../fixtures/settings/reply-playback.json"),
+            ),
+            (
                 QueryResult::SettingsSearch {
                     hits: search("history retention"),
                 },
@@ -204,5 +381,35 @@ mod tests {
         }
         assert!(search("no such preference").is_empty());
         assert!(search("app theme")[0].destination.available);
+        assert!(
+            search("auto-advance").iter().any(
+                |hit| hit.destination.id == SettingsPage::Playback && hit.destination.available
+            )
+        );
+        assert!(
+            search("gapless").iter().any(
+                |hit| hit.destination.id == SettingsPage::Playback && hit.destination.available
+            )
+        );
+    }
+
+    #[test]
+    fn gapless_projection_reflects_both_available_and_deferred_capabilities() {
+        let available = PlaybackSettingsView::from_store_with_capability(
+            None,
+            GaplessPlaybackCapability::Available,
+        );
+        assert!(available.gapless.available);
+        assert!(!available.gapless.enabled);
+        assert_eq!(available.gapless.state_label, "Off");
+
+        let deferred = PlaybackSettingsView::from_store_with_capability(
+            None,
+            GaplessPlaybackCapability::Deferred,
+        );
+        assert!(!deferred.gapless.available);
+        assert!(!deferred.gapless.enabled);
+        assert_eq!(deferred.gapless.state_label, "Deferred");
+        assert_eq!(deferred.gapless.action_label, "Unavailable");
     }
 }

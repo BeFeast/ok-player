@@ -348,14 +348,14 @@ jobs:
           else
             status=0
             track_scenarios=(audio-switcher subtitle-switcher)
-            queue_scenarios=(queue-show queue-edit queue-single)
+            queue_scenarios=(queue-show queue-edit queue-single queue-modes-m3u)
             window_scenarios=(window-chrome window-fullscreen window-fit window-float)
             transport_scenarios=(osc-layout osc-idle-and-pins osc-volume-speed osc-status)
             about_scenarios=(about-identity about-geometry)
             open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop)
             compact_scenarios=(compact-mini compact-mini-floor compact-music lyrics-sidecar lyrics-lookup)
             controlled_scenarios=("${window_scenarios[@]}" "${transport_scenarios[@]}" "${track_scenarios[@]}"
-                                  settings-shell-appearance "${open_scenarios[@]}" context-idle-and-playback command-keyboard
+                                  settings-shell-appearance settings-playback "${open_scenarios[@]}" context-idle-and-playback command-keyboard
                                   "${about_scenarios[@]}" "${queue_scenarios[@]}" "${compact_scenarios[@]}"
                                   welcome-resume-shelf history-page
                                   welcome-private-and-drop history-privacy-retention history-remove-trash-clear)

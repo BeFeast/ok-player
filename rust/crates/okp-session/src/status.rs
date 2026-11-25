@@ -304,8 +304,39 @@ pub(crate) fn playlist_notice(action: &PlaylistAction, result: &DispatchResult) 
             ..
         }
         | PlaylistAction::PlayNext { .. } => Some("Plays next".to_owned()),
+        PlaylistAction::SetRepeat { mode } => Some(
+            match mode {
+                crate::protocol::RepeatMode::Off => "Repeat Off",
+                crate::protocol::RepeatMode::One => "Repeat One",
+                crate::protocol::RepeatMode::All => "Repeat All",
+            }
+            .to_owned(),
+        ),
+        PlaylistAction::SetShuffle { enabled, .. } => Some(
+            if *enabled {
+                "Shuffle on"
+            } else {
+                "Shuffle off"
+            }
+            .to_owned(),
+        ),
+        PlaylistAction::SetAutoAdvance { enabled } => Some(
+            if *enabled {
+                "Auto-advance on"
+            } else {
+                "Auto-advance off"
+            }
+            .to_owned(),
+        ),
         _ => None,
     }
+}
+
+pub(crate) fn saved_playlist_notice(count: usize) -> String {
+    format!(
+        "Playlist saved: {count} item{}",
+        if count == 1 { "" } else { "s" }
+    )
 }
 
 /// The notice for an open whose folders and playlist files held nothing to

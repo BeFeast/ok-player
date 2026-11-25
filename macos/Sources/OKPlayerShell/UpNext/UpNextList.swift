@@ -22,8 +22,20 @@ struct UpNextList: Codable, Equatable {
     var currentIndex: Int?
     var heading: String?
     var scanning = false
+    var `repeat`: RepeatMode = .off
+    var shuffle = false
+    var autoAdvance = true
+    var canSavePlaylist = false
 
     var nowPlaying: UpNextRow? { currentIndex.flatMap(row(at:)) }
+
+    var nextRepeatMode: RepeatMode {
+        switch `repeat` {
+        case .off: return .one
+        case .one: return .all
+        case .all: return .off
+        }
+    }
 
     func row(at index: Int) -> UpNextRow? {
         rows.indices.contains(index) ? rows[index] : nil

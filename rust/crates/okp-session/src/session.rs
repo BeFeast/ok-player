@@ -14,8 +14,8 @@ use okp_core::player::{
     PlaybackStatus, PlayerCommand, PlayerError, PlayerErrorKind, PlayerEvent, PropertyChange,
     TrackInfo, TrackKind as CoreTrackKind,
 };
-use okp_core::playlist::PlaylistItem;
-use okp_core::settings_store::SettingsStore;
+use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
+use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::coalesce::Coalescer;
@@ -33,7 +33,7 @@ use crate::protocol::{
     VideoGeometry, parse_envelope, to_json,
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
-use crate::settings::{self, SettingsView};
+use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
@@ -198,7 +198,7 @@ impl Session {
 
     fn start_with_cache(
         engine: Box<dyn Engine>,
-        history: SessionHistory,
+        mut history: SessionHistory,
         settings: Option<SettingsStore>,
         cache_dir: Option<std::path::PathBuf>,
     ) -> Self {
@@ -209,6 +209,23 @@ impl Session {
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
+        let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
+        if let Some(store) = settings.as_ref() {
+            history.set_resume_enabled(store.resume_enabled());
+            playlist.apply_defaults(
+                CoreRepeatMode::from_settings_value(store.repeat_mode()),
+                store.shuffle_enabled(),
+                store.auto_advance_enabled(),
+            );
+            if store.has_configured_volume() {
+                let _ = engine.forward(
+                    &Command::SetVolume {
+                        volume: store.volume(),
+                    },
+                    0,
+                );
+            }
+        }
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
             engine,
@@ -221,7 +238,7 @@ impl Session {
                 load: None,
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
-                playlist: SessionPlaylist::new(Arc::new(move || playlist_signal.notify())),
+                playlist,
                 fit: window::SourceFit::default(),
                 end_failed: false,
                 history,
@@ -304,6 +321,63 @@ impl Session {
             self.shared.signal.notify();
             return DispatchResult::History { result };
         }
+
+        if let Command::SetPlaybackSettings {
+            resume,
+            auto_advance,
+            repeat,
+            shuffle,
+            gapless,
+            default_volume,
+        } = command
+        {
+            let patch = PlaybackSettingsPatch {
+                resume: *resume,
+                auto_advance: *auto_advance,
+                repeat: repeat.map(CoreRepeatMode::from),
+                shuffle: *shuffle,
+                gapless: *gapless,
+                volume: *default_volume,
+            };
+            let (updated, changed) =
+                match settings::save_playback(lock(&self.settings).as_mut(), patch) {
+                    Ok(outcome) => outcome,
+                    Err(rejected) => return rejected,
+                };
+            let engine = &*self.shared.engine;
+            let mut state = lock(&self.shared.state);
+            let mut live_changed = false;
+            if resume.is_some() && state.history.set_resume_enabled(updated.resume) {
+                state.queue.push(Event::History {
+                    event: crate::protocol::HistoryEvent::Changed {},
+                });
+                live_changed = true;
+            }
+            if state.playlist.apply_playback_settings(
+                repeat.map(|_| CoreRepeatMode::from(updated.repeat)),
+                shuffle.map(|_| updated.shuffle),
+                auto_advance.map(|_| updated.auto_advance),
+            ) {
+                live_changed = true;
+            }
+            if default_volume.is_some() {
+                state.volume.forget();
+                let _ = engine.forward(
+                    &Command::SetVolume {
+                        volume: updated.default_volume,
+                    },
+                    0,
+                );
+                live_changed = true;
+            }
+            drop(state);
+            self.shared.signal.notify();
+            return if changed || live_changed {
+                DispatchResult::Applied {}
+            } else {
+                DispatchResult::NoOp {}
+            };
+        }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
@@ -345,6 +419,9 @@ impl Session {
         match query {
             Query::Settings {} => QueryResult::Settings {
                 settings: SettingsView::new(lock(&self.settings).as_ref()),
+            },
+            Query::PlaybackSettings {} => QueryResult::PlaybackSettings {
+                playback: PlaybackSettingsView::new(lock(&self.settings).as_ref()),
             },
             Query::SettingsSearch { text } => QueryResult::SettingsSearch {
                 hits: settings::search(text),
@@ -474,13 +551,13 @@ impl Session {
                 fullscreen,
                 mini_player,
             } => self.with_refreshed_state(|state, snapshot| QueryResult::CommandRegistry {
-                commands: self.commands.resolve_with_privacy(
+                commands: self.commands.resolve_with_context(
                     snapshot,
                     WindowState {
                         fullscreen: *fullscreen,
                         mini_player: *mini_player,
                     },
-                    state.playlist.len(),
+                    state.playlist.command_context(),
                     state.history.is_private(),
                 ),
             }),
@@ -521,10 +598,10 @@ impl Session {
 
     fn command_surface(&self, window: WindowState, page: CommandMenu, query: &str) -> QueryResult {
         self.with_refreshed_state(|state, snapshot| QueryResult::CommandSurface {
-            surface: self.commands.surface_with_privacy(
+            surface: self.commands.surface_with_context(
                 snapshot,
                 window,
-                state.playlist.len(),
+                state.playlist.command_context(),
                 state.history.is_private(),
                 page,
                 query,
@@ -943,9 +1020,14 @@ impl State {
             None
         };
         let current = self.machine.machine().snapshot().source.clone();
+        let mut saved_count = None;
         let result = match self.playlist.dispatch(action, current.as_ref()) {
             Step::Reply(result) => result,
             Step::Open(open) => self.open_planned(engine, open),
+            Step::SavedM3u { count } => {
+                saved_count = Some(count);
+                DispatchResult::Applied {}
+            }
         };
         if matches!(
             result,
@@ -954,7 +1036,11 @@ impl State {
         {
             self.pending_subtitles = previous_subtitles;
         }
-        if let Some(text) = status::playlist_notice(action, &result) {
+        if let Some(count) = saved_count {
+            self.queue.push(Event::Notice {
+                text: status::saved_playlist_notice(count),
+            });
+        } else if let Some(text) = status::playlist_notice(action, &result) {
             self.queue.push(Event::Notice { text });
         }
         result

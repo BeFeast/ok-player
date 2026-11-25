@@ -4,7 +4,7 @@
     "theme": "auto",
     "sections": [
       {"id":"appearance","title":"Appearance","available":true},
-      {"id":"playback","title":"Playback","available":false},
+      {"id":"playback","title":"Playback","available":true},
       {"id":"subtitles","title":"Subtitles","available":false},
       {"id":"video","title":"Video","available":false},
       {"id":"audio","title":"Audio","available":false},

@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "result": {
+    "playback_settings": {
+      "playback": {
+        "resume": true,
+        "auto_advance": true,
+        "repeat": "off",
+        "shuffle": false,
+        "default_volume": 100.0,
+        "gapless": {
+          "enabled": false,
+          "available": false,
+          "state_label": "Deferred",
+          "action_label": "Unavailable",
+          "detail": "OK Player currently loads the next item after end-of-file, so continuous audio cannot be guaranteed."
+        }
+      }
+    }
+  }
+}

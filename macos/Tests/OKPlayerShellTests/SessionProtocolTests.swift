@@ -87,6 +87,8 @@ final class SessionProtocolTests: XCTestCase {
         "playlist-command-set-repeat.json": .playlist(action: .setRepeat(mode: .one)),
         "playlist-command-set-shuffle.json": .playlist(action: .setShuffle(enabled: true, seed: 42)),
         "playlist-command-set-shuffle-unseeded.json": .playlist(action: .setShuffle(enabled: false)),
+        "playlist-command-set-auto-advance.json": .playlist(action: .setAutoAdvance(enabled: false)),
+        "playlist-command-save-m3u.json": .playlist(action: .savePlaylist(path: "/Users/example/Music/queue.m3u")),
     ]
 
     static let replies: [String: DispatchResult] = [

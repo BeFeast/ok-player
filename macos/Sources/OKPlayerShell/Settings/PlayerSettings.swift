@@ -10,17 +10,21 @@ final class PlayerSettings {
     private(set) var retention: HistoryRetention = .forever
     private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
     private(set) var historyEntryCount: UInt64 = 0
+    private(set) var playback: PlaybackSettingsState = .default
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
+    var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
     var onClearHistory: (() -> Void)?
     let updates = PlayerUpdates()
 
     func connect(_ client: SessionClient) {
         self.client = client
         if case .settings(let state)? = client.query(.settings) { theme = state.theme }
+        if case .playbackSettings(let state)? = client.query(.playbackSettings) { playback = state }
         applyAppearance()
         window?.showTheme(theme, problem: nil)
+        window?.showPlayback(playback, problem: nil)
         refreshPrivacy()
     }
 
@@ -38,8 +42,9 @@ final class PlayerSettings {
 
     func show(page: SettingsPage? = nil, rememberFrame: Bool) {
         guard let client, case .settings(let state)? = client.query(.settings) else { return }
+        if case .playbackSettings(let current)? = client.query(.playbackSettings) { playback = current }
         if window == nil {
-            let made = SettingsWindow(state: state)
+            let made = SettingsWindow(state: state, playback: playback)
             made.updates = updates
             updates.changed = { [weak made] in made?.refreshUpdates() }
             made.search = { [weak self] text in
@@ -50,6 +55,7 @@ final class PlayerSettings {
             made.onTogglePrivateSession = { [weak self] enabled in self?.setPrivateSession(enabled) }
             made.onSelectRetention = { [weak self] choice in self?.selectRetention(choice) }
             made.onClearHistory = { [weak self] in self?.onClearHistory?() }
+            made.onUpdatePlayback = { [weak self] patch in self?.updatePlayback(patch) }
             made.aboutDiagnostics = { [weak self] in
                 let runtime: EngineDiagnostics?
                 if case .engineDiagnostics(let diagnostics)? = self?.client?.query(.engineDiagnostics) {
@@ -62,6 +68,9 @@ final class PlayerSettings {
             made.center()
             if rememberFrame { _ = made.setFrameAutosaveName("OKPlayerSettings") }
             window = made
+        } else {
+            window?.showTheme(state.theme, problem: nil)
+            window?.showPlayback(playback, problem: nil)
         }
         refreshPrivacy()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
@@ -134,6 +143,31 @@ final class PlayerSettings {
         default:
             return .failure(SessionClientError(description: "Could not update history retention."))
         }
+    }
+
+    private func updatePlayback(_ patch: PlaybackSettingsPatch) {
+        let result = writePlayback?(patch) ?? savePlayback(patch)
+        switch result {
+        case .success(let confirmed):
+            playback = confirmed
+            window?.showPlayback(confirmed, problem: nil)
+        case .failure(let error):
+            window?.showPlayback(playback, problem: error.description)
+        }
+    }
+
+    private func savePlayback(_ patch: PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError> {
+        let command = Command.setPlaybackSettings(
+            resume: patch.resume, autoAdvance: patch.autoAdvance, repeat: patch.repeat,
+            shuffle: patch.shuffle, gapless: patch.gapless, defaultVolume: patch.defaultVolume
+        )
+        switch client?.dispatch(command) {
+        case .applied?, .noOp?:
+            if case .playbackSettings(let state)? = client?.query(.playbackSettings) { return .success(state) }
+        case .rejected(_, let message)?: return .failure(SessionClientError(description: message))
+        default: break
+        }
+        return .failure(SessionClientError(description: "Could not read playback settings."))
     }
 }
 

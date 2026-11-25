@@ -38,6 +38,17 @@ pub struct VideoAdjustments {
     pub gamma: f64,
 }
 
+/// Scoped edits to the Playback section of the shared settings document.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlaybackSettingsPatch {
+    pub resume: Option<bool>,
+    pub auto_advance: Option<bool>,
+    pub repeat: Option<crate::playlist::RepeatMode>,
+    pub shuffle: Option<bool>,
+    pub gapless: Option<bool>,
+    pub volume: Option<f64>,
+}
+
 #[derive(Debug)]
 pub struct SettingsStore {
     path: PathBuf,
@@ -62,6 +73,11 @@ impl SettingsStore {
 
     pub fn volume(&self) -> f64 {
         normalized_volume(self.data.playback.volume).unwrap_or(DEFAULT_VOLUME)
+    }
+
+    /// Whether the profile explicitly persisted a default volume.
+    pub fn has_configured_volume(&self) -> bool {
+        normalized_volume(self.data.playback.volume).is_some()
     }
 
     pub fn resume_enabled(&self) -> bool {
@@ -560,6 +576,123 @@ impl SettingsStore {
                     raw["privacy"] = serde_json::json!({});
                 }
                 raw["privacy"]["history_retention_days"] = retention.days().into();
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
+    /// Edit only the on-disk playback preferences and return a new, clean view
+    /// of the profile. Other members of a canonical document are preserved,
+    /// including fields from other shells. An existing store is untouched on error.
+    pub fn edit_playback_at(
+        path: PathBuf,
+        patch: PlaybackSettingsPatch,
+        gapless_capability: GaplessPlaybackCapability,
+    ) -> io::Result<(Self, bool)> {
+        if patch.gapless.is_some() && !gapless_capability.allows_enablement() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "gapless playback is unavailable on the current transition path",
+            ));
+        }
+        let volume = match patch.volume {
+            Some(value) => Some(normalized_volume(Some(value)).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "volume must be finite")
+            })?),
+            None => None,
+        };
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut changed = false;
+        let current = Self {
+            path: path.clone(),
+            data: data.clone(),
+            dirty: false,
+        };
+        if let Some(resume) = patch.resume
+            && current.resume_enabled() != resume
+        {
+            data.playback.resume = Some(resume);
+            changed = true;
+        }
+        if let Some(auto_advance) = patch.auto_advance
+            && current.auto_advance_enabled() != auto_advance
+        {
+            data.playback.auto_advance = Some(auto_advance);
+            changed = true;
+        }
+        if let Some(repeat) = patch.repeat {
+            let value = repeat.settings_value();
+            if current.repeat_mode() != value {
+                data.playback.repeat = Some(value.to_owned());
+                changed = true;
+            }
+        }
+        if let Some(shuffle) = patch.shuffle
+            && current.shuffle_enabled() != shuffle
+        {
+            data.playback.shuffle = Some(shuffle);
+            changed = true;
+        }
+        if let Some(gapless) = patch.gapless
+            && current.gapless_enabled(gapless_capability) != gapless
+        {
+            data.playback.gapless = Some(gapless);
+            changed = true;
+        }
+        if let Some(volume) = volume
+            && !same_volume(data.playback.volume, volume)
+        {
+            data.playback.volume = Some(volume);
+            changed = true;
+        }
+
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["playback"].is_object() {
+                    raw["playback"] = serde_json::json!({});
+                }
+                if let Some(resume) = patch.resume {
+                    raw["playback"]["resume"] = resume.into();
+                }
+                if let Some(auto_advance) = patch.auto_advance {
+                    raw["playback"]["auto_advance"] = auto_advance.into();
+                }
+                if let Some(repeat) = patch.repeat {
+                    raw["playback"]["repeat"] = repeat.settings_value().into();
+                }
+                if let Some(shuffle) = patch.shuffle {
+                    raw["playback"]["shuffle"] = shuffle.into();
+                }
+                if let Some(gapless) = patch.gapless {
+                    raw["playback"]["gapless"] = gapless.into();
+                }
+                if let Some(volume) = volume {
+                    raw["playback"]["volume"] = volume.into();
+                }
                 Self::write_document(&path, &raw)?;
             } else {
                 Self::write_document(&path, &data)?;
@@ -1431,5 +1564,86 @@ mod tests {
             restored.screenshots.directory.as_deref(),
             directory.path().to_str()
         );
+    }
+
+    #[test]
+    fn scoped_playback_edit_persists_and_preserves_unrelated_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"appearance":{"theme":"Light","accent_source":"System"},"custom":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let (store, changed) = SettingsStore::edit_playback_at(
+            path.clone(),
+            PlaybackSettingsPatch {
+                resume: Some(false),
+                auto_advance: Some(false),
+                repeat: Some(crate::playlist::RepeatMode::One),
+                shuffle: Some(true),
+                gapless: None,
+                volume: Some(75.0),
+            },
+            GaplessPlaybackCapability::Deferred,
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(!store.resume_enabled());
+        assert!(!store.auto_advance_enabled());
+        assert_eq!(store.repeat_mode(), "one");
+        assert!(store.shuffle_enabled());
+        assert_eq!(store.volume(), 75.0);
+        assert!(store.has_configured_volume());
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["appearance"]["theme"], "Light");
+        assert_eq!(saved["appearance"]["accent_source"], "System");
+        assert_eq!(saved["custom"]["keep"], true);
+        assert_eq!(saved["playback"]["resume"], false);
+        assert_eq!(saved["playback"]["auto_advance"], false);
+        assert_eq!(saved["playback"]["repeat"], "one");
+        assert_eq!(saved["playback"]["shuffle"], true);
+        assert_eq!(saved["playback"]["volume"], 75.0);
+
+        let (_, repeated) = SettingsStore::edit_playback_at(
+            path.clone(),
+            PlaybackSettingsPatch {
+                resume: Some(false),
+                volume: Some(75.0),
+                ..PlaybackSettingsPatch::default()
+            },
+            GaplessPlaybackCapability::Deferred,
+        )
+        .unwrap();
+        assert!(!repeated);
+
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            SettingsStore::edit_playback_at(
+                path.clone(),
+                PlaybackSettingsPatch {
+                    gapless: Some(true),
+                    ..PlaybackSettingsPatch::default()
+                },
+                GaplessPlaybackCapability::Deferred,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let (store, changed) = SettingsStore::edit_playback_at(
+            path.clone(),
+            PlaybackSettingsPatch {
+                gapless: Some(true),
+                ..PlaybackSettingsPatch::default()
+            },
+            GaplessPlaybackCapability::Available,
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(store.gapless_enabled(GaplessPlaybackCapability::Available));
+        assert!(!store.gapless_enabled(GaplessPlaybackCapability::Deferred));
     }
 }

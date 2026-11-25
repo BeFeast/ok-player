@@ -1116,3 +1116,275 @@ fn mixed_open_subtitles_discard_only_the_failed_open_request() {
         }
     }
 }
+
+#[test]
+fn auto_advance_toggle_and_repeat_one_govern_eof_and_queue_view() {
+    let folders = FakeFolders::default().folder("/show", &["a.mkv", "b.mkv", "c.mkv"]);
+    let (session, engine, _) = session_with(folders);
+    let _ = session.dispatch(&open("/show/a.mkv"));
+    loaded(&engine, 30.0);
+    settled_on(&session, &["/show/a.mkv", "/show/b.mkv", "/show/c.mkv"]);
+
+    // Turning auto-advance off removes the NEXT badge and stops at EOF.
+    assert_eq!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::SetAutoAdvance { enabled: false },
+        }),
+        DispatchResult::Applied {}
+    );
+    let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+        panic!("expected queue view");
+    };
+    assert!(!view.auto_advance);
+    assert!(view.can_save_playlist);
+    assert!(
+        view.rows
+            .iter()
+            .all(|row| row.state != crate::queue::QueueRowState::Next)
+    );
+
+    let before = opened(&engine).len();
+    end_of_file(&engine);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert_eq!(
+        opened(&engine).len(),
+        before,
+        "disabling auto-advance must stop at EOF"
+    );
+
+    // Repeat=One replays the current item from 0 even while auto-advance is off.
+    let _ = session.dispatch(&open("/show/a.mkv"));
+    loaded(&engine, 30.0);
+    assert_eq!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::SetRepeat {
+                mode: RepeatMode::One,
+            },
+        }),
+        DispatchResult::Applied {}
+    );
+    let before = opened(&engine).len();
+    end_of_file(&engine);
+    assert!(wait_for(|| opened(&engine).len() == before + 1));
+    assert_eq!(
+        opened(&engine).last().map(String::as_str),
+        Some("/show/a.mkv")
+    );
+}
+
+#[test]
+fn save_m3u_writes_ordered_local_and_url_sources_and_rejects_bad_paths() {
+    let dir = okp_test_fixtures::unique_temp_dir("okp-session-save-m3u");
+    let first = dir.path().join("ep1.mp4");
+    let second = dir.path().join("ep2.mp4");
+    std::fs::write(&first, b"").unwrap();
+    std::fs::write(&second, b"").unwrap();
+
+    let (session, engine) = fake_session();
+    let url = "http://127.0.0.1:9999/ep3.mp4";
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Open {
+                sources: vec![
+                    source(&first.to_string_lossy()),
+                    MediaSource {
+                        kind: SourceKind::Url,
+                        location: url.to_owned(),
+                    },
+                    source(&second.to_string_lossy()),
+                ],
+                subtitles: Vec::new(),
+            },
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    loaded(&engine, 30.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+    // Relative path is rejected.
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::SavePlaylist {
+                path: "relative.m3u".to_owned(),
+            },
+        }),
+        DispatchResult::Rejected {
+            reason: RejectReason::InvalidArgument,
+            ..
+        }
+    ));
+
+    // Extensionless absolute path gets `.m3u` and preserves exact order.
+    let target = dir.path().join("saved-list");
+    assert_eq!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::SavePlaylist {
+                path: target.to_string_lossy().into_owned(),
+            },
+        }),
+        DispatchResult::Applied {}
+    );
+    let written = dir.path().join("saved-list.m3u");
+    let text = std::fs::read_to_string(&written).expect("saved m3u exists");
+    let expected_lines = vec![
+        "#EXTM3U".to_owned(),
+        first.to_string_lossy().into_owned(),
+        url.to_owned(),
+        second.to_string_lossy().into_owned(),
+    ];
+    assert_eq!(
+        text.lines().map(str::to_owned).collect::<Vec<_>>(),
+        expected_lines
+    );
+}
+
+#[test]
+fn playback_settings_persist_apply_to_session_and_gate_resume_and_gapless() {
+    let dir = okp_test_fixtures::unique_temp_dir("okp-session-playback-settings");
+    let settings_path = dir.path().join("settings.json");
+
+    // Seed an eligible watch-history entry (position 30s of 120s).
+    let eligible_path = dir.path().join("eligible.mp4");
+    std::fs::write(
+        dir.path().join(crate::history::HISTORY_FILE_NAME),
+        serde_json::json!({
+            "version": 2,
+            "files": {
+                eligible_path.to_string_lossy().as_ref(): {
+                    "title": "Eligible",
+                    "position": 30.0,
+                    "duration": 120.0,
+                    "finished": false,
+                    "updated_at_unix": 1_700_000_000
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let history_store = crate::history::HistoryStore::open(dir.path());
+
+    let engine = Arc::new(FakeState::default());
+    let session = Session::start(
+        Box::new(FakeEngine(Arc::clone(&engine))),
+        crate::history::SessionHistory::with_store(history_store),
+        Some(okp_core::settings_store::SettingsStore::open_at(
+            settings_path.clone(),
+        )),
+    );
+
+    // Defaults: resume on, auto-advance on, repeat off, shuffle off, volume 100, gapless deferred.
+    let QueryResult::PlaybackSettings { playback } = session.query(&Query::PlaybackSettings {})
+    else {
+        panic!("expected playback settings");
+    };
+    assert!(playback.resume);
+    assert!(playback.auto_advance);
+    assert_eq!(playback.repeat, RepeatMode::Off);
+    assert!(!playback.shuffle);
+    assert_eq!(playback.default_volume, 100.0);
+    assert!(!playback.gapless.available);
+    assert_eq!(playback.gapless.state_label, "Deferred");
+
+    // Deferred gapless is honestly rejected.
+    assert!(matches!(
+        session.dispatch(&Command::SetPlaybackSettings {
+            resume: None,
+            auto_advance: None,
+            repeat: None,
+            shuffle: None,
+            gapless: Some(true),
+            default_volume: None,
+        }),
+        DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            ..
+        }
+    ));
+
+    // Edit playback defaults.
+    assert_eq!(
+        session.dispatch(&Command::SetPlaybackSettings {
+            resume: Some(false),
+            auto_advance: Some(false),
+            repeat: Some(RepeatMode::All),
+            shuffle: Some(true),
+            gapless: None,
+            default_volume: Some(72.0),
+        }),
+        DispatchResult::Applied {}
+    );
+
+    // Live command registry reflects updated playlist modes.
+    let QueryResult::CommandRegistry { commands } = session.query(&Query::CommandRegistry {
+        fullscreen: false,
+        mini_player: false,
+    }) else {
+        panic!("expected command registry");
+    };
+    assert_eq!(
+        commands
+            .iter()
+            .find(|c| c.id == "repeat-mode")
+            .unwrap()
+            .label,
+        "Repeat: All"
+    );
+    assert!(commands.iter().find(|c| c.id == "shuffle").unwrap().checked);
+    assert!(
+        !commands
+            .iter()
+            .find(|c| c.id == "auto-advance")
+            .unwrap()
+            .checked
+    );
+
+    // Resume=false disables resume on next open.
+    let _ = session.dispatch(&open(&eligible_path.to_string_lossy()));
+    let sent_open = engine
+        .forwarded()
+        .into_iter()
+        .rev()
+        .find_map(|command| match command {
+            Command::Open { resume_from, .. } => Some(resume_from),
+            _ => None,
+        })
+        .expect("open command sent");
+    assert_eq!(
+        sent_open, None,
+        "disabling resume must open eligible entry from the start"
+    );
+    drop(session);
+
+    // Relaunch with the same settings file: new session adopts all persisted defaults.
+    let relaunched_engine = Arc::new(FakeState::default());
+    let relaunched = Session::start(
+        Box::new(FakeEngine(Arc::clone(&relaunched_engine))),
+        crate::history::SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+        Some(okp_core::settings_store::SettingsStore::open_at(
+            settings_path,
+        )),
+    );
+    let QueryResult::PlaybackSettings { playback } = relaunched.query(&Query::PlaybackSettings {})
+    else {
+        panic!("expected playback settings");
+    };
+    assert!(!playback.resume);
+    assert!(!playback.auto_advance);
+    assert_eq!(playback.repeat, RepeatMode::All);
+    assert!(playback.shuffle);
+    assert_eq!(playback.default_volume, 72.0);
+    let QueryResult::QueueView { view } = relaunched.query(&Query::QueueView {}) else {
+        panic!("expected queue view");
+    };
+    assert_eq!(view.repeat, RepeatMode::All);
+    assert!(view.shuffle);
+    assert!(!view.auto_advance);
+    assert!(
+        relaunched_engine
+            .forwarded()
+            .iter()
+            .any(|command| matches!(command, Command::SetVolume { volume } if (volume - 72.0).abs() < 0.01)),
+        "relaunch must apply the persisted default volume"
+    );
+}

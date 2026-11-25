@@ -94,13 +94,23 @@ pub enum PlaylistAction {
         #[serde(default)]
         seed: Option<u64>,
     },
+    /// Enable or disable automatic advancement to the next playlist entry at EOF.
+    /// Repeat=One replays the current item regardless of this setting.
+    SetAutoAdvance {
+        enabled: bool,
+    },
+    /// Save the current playlist items in identity order to an M3U file.
+    SavePlaylist {
+        path: String,
+    },
 }
 
 /// What happens when an item ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepeatMode {
     /// Stop after the last item.
+    #[default]
     Off,
     /// Play the current item again.
     One,
@@ -163,11 +173,12 @@ impl From<RepeatMode> for CoreRepeatMode {
 }
 
 /// An item the session should open, and what the playlist does once it has.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlannedOpen {
     pub(crate) subtitles: Vec<String>,
     pub(crate) automatic: bool,
     item: PlaylistItem,
+    resume_from: Option<f64>,
     effect: Effect,
 }
 
@@ -187,7 +198,7 @@ impl PlannedOpen {
     pub(crate) fn command(&self) -> Command {
         Command::Open {
             source: MediaSource::from_item(&self.item),
-            resume_from: None,
+            resume_from: self.resume_from,
             audio_track: None,
             subtitle_track: None,
         }
@@ -199,6 +210,7 @@ impl PlannedOpen {
 pub(crate) enum Step {
     Reply(DispatchResult),
     Open(PlannedOpen),
+    SavedM3u { count: usize },
 }
 
 /// Work that falls due on the session's event thread.
@@ -292,11 +304,64 @@ impl SessionPlaylist {
             media_title,
             self.active.is_some(),
         )
+        .with_modes(
+            self.list.repeat().into(),
+            self.list.shuffle(),
+            self.list.auto_advance(),
+        )
     }
 
-    /// How many items the playlist holds.
-    pub(crate) fn len(&self) -> usize {
-        self.list.items().len()
+    /// Apply persisted playback defaults when a session starts.
+    pub(crate) fn apply_defaults(
+        &mut self,
+        repeat: CoreRepeatMode,
+        shuffle: bool,
+        auto_advance: bool,
+    ) {
+        self.list.set_repeat(repeat);
+        self.list.set_shuffle(shuffle);
+        self.list.set_auto_advance(auto_advance);
+    }
+
+    /// Apply live playback settings changes and mark the playlist dirty if any mode changed.
+    pub(crate) fn apply_playback_settings(
+        &mut self,
+        repeat: Option<CoreRepeatMode>,
+        shuffle: Option<bool>,
+        auto_advance: Option<bool>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(repeat) = repeat
+            && self.list.repeat() != repeat
+        {
+            self.list.set_repeat(repeat);
+            changed = true;
+        }
+        if let Some(shuffle) = shuffle
+            && self.list.shuffle() != shuffle
+        {
+            self.list.set_shuffle(shuffle);
+            changed = true;
+        }
+        if let Some(auto_advance) = auto_advance
+            && self.list.auto_advance() != auto_advance
+        {
+            self.list.set_auto_advance(auto_advance);
+            changed = true;
+        }
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    pub(crate) fn command_context(&self) -> crate::commands::PlaylistContext {
+        crate::commands::PlaylistContext {
+            count: self.list.items().len(),
+            repeat: self.list.repeat(),
+            shuffle: self.list.shuffle(),
+            auto_advance: self.list.auto_advance(),
+        }
     }
 
     /// Remove a source that became unavailable (such as a file moved to Trash).
@@ -332,6 +397,7 @@ impl SessionPlaylist {
                     subtitles: Vec::new(),
                     automatic: false,
                     item: item.clone(),
+                    resume_from: None,
                     effect: Effect::Cursor(*index),
                 }),
                 None => Step::Reply(DispatchResult::NoOp {}),
@@ -373,6 +439,41 @@ impl SessionPlaylist {
                 self.list.set_shuffle(*enabled);
                 Step::Reply(self.edited(true))
             }
+            PlaylistAction::SetAutoAdvance { enabled } => {
+                let changed = self.list.auto_advance() != *enabled;
+                self.list.set_auto_advance(*enabled);
+                Step::Reply(self.edited(changed))
+            }
+            PlaylistAction::SavePlaylist { path } => {
+                let destination = PathBuf::from(path);
+                if path.trim().is_empty() || !destination.is_absolute() {
+                    return Step::Reply(DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message: "Choose an absolute file path for the playlist.".to_owned(),
+                    });
+                }
+                match okp_core::m3u::save_items(destination, self.list.items()) {
+                    Ok(saved) => Step::SavedM3u { count: saved.count },
+                    Err(okp_core::m3u::SaveM3uError::Empty) => {
+                        Step::Reply(DispatchResult::Rejected {
+                            reason: RejectReason::NoActiveMedia,
+                            message: "No playlist to save".to_owned(),
+                        })
+                    }
+                    Err(okp_core::m3u::SaveM3uError::InvalidPath) => {
+                        Step::Reply(DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message: "Choose a valid file path for the playlist.".to_owned(),
+                        })
+                    }
+                    Err(okp_core::m3u::SaveM3uError::Io(error)) => {
+                        Step::Reply(DispatchResult::Rejected {
+                            reason: RejectReason::Unavailable,
+                            message: format!("Could not save playlist: {error}"),
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -394,6 +495,7 @@ impl SessionPlaylist {
                 self.opened(
                     PlannedOpen {
                         item,
+                        resume_from: None,
                         effect,
                         subtitles: Vec::new(),
                         automatic: false,
@@ -505,10 +607,13 @@ impl SessionPlaylist {
             && let Some(index) = self.list.auto_advance_target_index()
             && let Some(item) = self.list.get(index)
         {
+            let replay_from_start = self.list.repeat() == CoreRepeatMode::One
+                && Some(index) == self.list.current_index();
             steps.push(Background::Open(PlannedOpen {
                 subtitles: Vec::new(),
                 automatic: true,
                 item: item.clone(),
+                resume_from: replay_from_start.then_some(0.0),
                 effect: Effect::Cursor(index),
             }));
         }
@@ -534,6 +639,7 @@ impl SessionPlaylist {
                 subtitles: subtitles.to_vec(),
                 automatic: false,
                 item: PlaylistItem::Local(path),
+                resume_from: None,
                 effect: Effect::Folder {
                     queued: queued.collect(),
                 },
@@ -548,6 +654,7 @@ impl SessionPlaylist {
                     subtitles: subtitles.to_vec(),
                     automatic: false,
                     item: items[0].clone(),
+                    resume_from: None,
                     effect: Effect::List(items),
                 })
             }
@@ -563,12 +670,14 @@ impl SessionPlaylist {
                 subtitles: subtitles.to_vec(),
                 automatic: false,
                 item: PlaylistItem::Local(path),
+                resume_from: None,
                 effect: Effect::Folder { queued: Vec::new() },
             }),
             Classified::Resolved(scan::Resolution::List(items)) => Step::Open(PlannedOpen {
                 subtitles: subtitles.to_vec(),
                 automatic: false,
                 item: items[0].clone(),
+                resume_from: None,
                 effect: Effect::List(items),
             }),
             Classified::NeedsFilesystem => {
@@ -595,6 +704,7 @@ impl SessionPlaylist {
                 subtitles: Vec::new(),
                 automatic: false,
                 item,
+                resume_from: None,
                 effect: Effect::Cursor(index),
             }),
             None => Step::Reply(DispatchResult::NoOp {}),
