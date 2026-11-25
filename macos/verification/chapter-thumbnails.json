@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "chapter-thumbnails",
+  "fixture": "chapter-thumbnails.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "seek_thumb_open_and_hover_rapid" },
+    { "action": "capture", "name": "local-hover-preview", "expect": "seek_details" },
+    { "action": "seek_thumb_switch_to_stream" },
+    { "action": "capture", "name": "stream-time-only", "expect": "seek_details" }
+  ]
+}

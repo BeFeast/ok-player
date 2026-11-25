@@ -73,6 +73,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let settings = PlayerSettings()
     var feedback: FeedbackPanel?
     var openURLPanel: OpenURLPanel?
+    var goToTimePanel: GoToTimePanel?
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
@@ -323,6 +324,21 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .transport(let view)? = client?.query(.transport(at: at)) else { return nil }
             return view
         }
+        osc.querySeekDetails = { [weak client] in
+            guard case .seekDetails(let view)? = client?.query(.seekDetails) else { return nil }
+            return view
+        }
+        osc.querySeekPreview = { [weak client] fraction in
+            guard case .seekPreview(let preview)? = client?.query(.seekPreview(fraction: fraction)) else {
+                return nil
+            }
+            return preview
+        }
+        osc.copyPreviewFrame = { [weak client] key in
+            client?.copyPreviewFrame(key: key)
+        }
+        osc.onClearAbLoop = { [weak self] in self?.clearAbLoop() }
+        osc.seekPreview.ignoreStaleGuardForVerification = verification?.control == "seek_preview_stale_guard_disabled"
         osc.queryLayout = { [weak client] width, slots in client?.oscLayout(width: width, slots: slots) }
         tracks.dispatch = { [weak client] command in
             client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
@@ -432,6 +448,66 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         prompt.isHidden = true
     }
     @objc func togglePause() { client?.dispatch(.togglePause) }
+
+    func stepFrame(forward: Bool) {
+        _ = client?.dispatch(.seekDetails(action: .frameStep(forward: forward)))
+    }
+
+    func toggleAbLoop() {
+        guard verification?.control != "ab_loop_disabled" else { return }
+        _ = client?.dispatch(.seekDetails(action: .toggleAbLoop))
+        osc.refreshSeekDetails()
+        commands.invalidate()
+    }
+
+    func clearAbLoop() {
+        _ = client?.dispatch(.seekDetails(action: .clearAbLoop))
+        osc.refreshSeekDetails()
+        commands.invalidate()
+    }
+
+    func copyCurrentTimeToPasteboard() {
+        guard let client,
+              case .seekDetails(result: .copiedTime(let text, _)) = client.dispatch(.seekDetails(action: .copyCurrentTime))
+        else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    @MainActor
+    func openGoToTimeSheet() {
+        guard let client, let window else { return }
+        guard case .seekDetails(let details)? = client.query(.seekDetails), details.hasMedia else {
+            statusLayer.show(toast: "Open media first")
+            return
+        }
+        if let existing = goToTimePanel, window.attachedSheet === existing.window {
+            existing.window.makeFirstResponder(existing.timeField)
+            return
+        }
+        let panel = GoToTimePanel(
+            initialText: details.goToTimeInitial,
+            hintText: details.goToTimeHint,
+            hostWindow: window,
+            onSubmit: { [weak self] text in
+                guard let self, let client = self.client else {
+                    return .unavailable(message: "No playback session")
+                }
+                if case .seekDetails(let result) = client.dispatch(.seekDetails(action: .goToTime(text: text))) {
+                    return result
+                }
+                return .unavailable(message: "Could not seek")
+            },
+            onCancel: { [weak self] in
+                self?.goToTimePanel = nil
+            }
+        )
+        goToTimePanel = panel
+        panel.present(on: window) { [weak self] in
+            if self?.goToTimePanel === panel { self?.goToTimePanel = nil }
+        }
+    }
     /// The transport controls showed or hid.
     func oscRevealChanged(_ revealed: Bool) {
         windowBehaviour?.oscVisibilityChanged(revealed, animated: true)
@@ -505,6 +581,16 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if snapshot.source == nil { upNext.hide() }
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
+        for event in batch.events {
+            switch event {
+            case .seekDetailsChanged:
+                osc.refreshSeekDetails()
+            case .seekPreviewReady(let key, let sourceGeneration):
+                osc.previewFrameReady(key: key, sourceGeneration: sourceGeneration)
+            default:
+                break
+            }
+        }
         tracks.sessionChanged(snapshot)
         prompt.isHidden = snapshot.source != nil || !statusLayer.display.isClear
         updateWelcome(snapshot)

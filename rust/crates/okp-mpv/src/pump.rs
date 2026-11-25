@@ -41,6 +41,7 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     // Playback scalars projected onto the transport bar.
     ("time-pos", ffi::MPV_FORMAT_NONE),
     ("duration", ffi::MPV_FORMAT_NONE),
+    ("seekable", ffi::MPV_FORMAT_NONE),
     ("pause", ffi::MPV_FORMAT_NONE),
     ("volume", ffi::MPV_FORMAT_NONE),
     ("speed", ffi::MPV_FORMAT_NONE),

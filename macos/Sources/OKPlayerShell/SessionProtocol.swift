@@ -126,6 +126,8 @@ enum Command: Codable, Equatable {
     case chapters(action: ChaptersAction)
     /// Replay-cache settings, cancellation, and clear actions.
     case replayCache(action: ReplayCacheAction)
+    /// Frame stepping, Go to Time, Copy current time, A–B loop, and seek preview hover cleanup.
+    case seekDetails(action: SeekDetailsAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -155,6 +157,8 @@ enum DispatchResult: Codable, Equatable {
     case history(result: HistoryActionResult)
     /// The answer to a bookmark mutation inside a `chapters` command.
     case chapters(result: ChaptersActionResult)
+    /// The answer to a `seek_details` command.
+    case seekDetails(result: SeekDetailsActionResult)
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report the
     /// effect.
@@ -198,6 +202,10 @@ enum Query: Codable, Equatable {
     case queueView
     /// Chapters, current chapter, OSC chapter step eligibility, and bookmarks.
     case chapters
+    /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
+    case seekDetails
+    /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction`.
+    case seekPreview(fraction: Double)
     /// What the transport controls show; with `at`, the readout at that position.
     case transport(at: Double? = nil)
     case oscLayout(width: Int, spacing: Int, padding: Int, slots: [OscSlotMeasure])
@@ -248,6 +256,8 @@ enum QueryResult: Codable, Equatable {
     case playlist(playlist: PlaylistState)
     case queueView(view: UpNextList)
     case chapters(view: ChaptersView)
+    case seekDetails(view: SeekDetailsView)
+    case seekPreview(preview: SeekPreviewView)
     case transport(transport: TransportView)
     case oscLayout(layout: OscBarLayout)
     case statusSurface(surface: StatusSurface)
@@ -462,6 +472,10 @@ enum Event: Codable, Equatable {
     case lyricsChanged
     /// Replay-cache status, progress, or storage changed; query `replayCache` again.
     case replayCacheChanged
+    /// A–B loop, source generation, or seek details changed; query `seek_details` again.
+    case seekDetailsChanged
+    /// A requested seek-preview thumbnail decoded for `sourceGeneration` and is ready to copy.
+    case seekPreviewReady(key: String, sourceGeneration: UInt64)
 }
 
 extension Event {

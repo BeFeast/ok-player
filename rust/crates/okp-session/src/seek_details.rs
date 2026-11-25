@@ -1,0 +1,496 @@
+//! Portable seek details, A–B loop projection, frame stepping, Go to Time,
+//! Copy current time, and single-worker seek-preview thumbnail scheduling/caching.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use okp_core::ab_loop::{self, AbLoopMarker, AbLoopPoints, AbLoopRegion};
+use okp_core::clip_export::{ClipExportLimits, ClipExportTooling, clip_export_eligibility};
+use okp_core::seek_preview::{
+    self, DEFAULT_CACHE_CAPACITY, PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH, PreviewCapability,
+    PreviewChapter, PreviewCompletion, PreviewJob, PreviewScheduleDecision, PreviewScheduler,
+};
+use okp_core::{seek_readout, time_code};
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{SessionSnapshot, SourceKind, Status};
+
+/// Expected byte length of one decoded 160×90 BGRx preview frame.
+pub const PREVIEW_FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
+
+/// `{"seek_details":{"action":{...}}}` inside a command envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SeekDetailsAction {
+    /// Step playback by one video frame (`forward: true` = `.`, `false` = `,`).
+    FrameStep { forward: bool },
+    /// Parse and seek to a user-supplied timecode or seconds value.
+    GoToTime { text: String },
+    /// Cycle A–B loop: inactive -> set A -> set B -> clear.
+    ToggleAbLoop {},
+    /// Clear any active A–B loop endpoints.
+    ClearAbLoop {},
+    /// Format the current playhead timestamp for the clipboard and emit confirmation.
+    CopyCurrentTime {},
+    /// Pointer left the scrubber; cancel queued hover probes while keeping cache warm.
+    ClearPreviewHover {},
+}
+
+/// The answer to a `seek_details` command inside `{"result":{"seek_details":{"result":{...}}}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SeekDetailsActionResult {
+    Stepped {
+        target: f64,
+        readout: String,
+    },
+    Jumped {
+        target: f64,
+        readout: String,
+    },
+    InvalidTimecode {
+        message: String,
+    },
+    CopiedTime {
+        text: String,
+        readout: String,
+    },
+    AbLoopUpdated {
+        ab_loop: Box<AbLoopView>,
+        notice: Option<String>,
+    },
+    Cleared {},
+    Unavailable {
+        message: String,
+    },
+}
+
+/// Projected A–B loop state for the scrubber, badge, menus, and M30 Clip Export.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbLoopView {
+    pub a: Option<f64>,
+    pub b: Option<f64>,
+    pub active: bool,
+    pub looping: bool,
+    pub a_label: Option<String>,
+    pub b_label: Option<String>,
+    pub indicator: Option<String>,
+    pub markers: Vec<AbLoopMarker>,
+    pub region: Option<AbLoopRegion>,
+    pub clip_export_ready: bool,
+}
+
+impl AbLoopView {
+    #[must_use]
+    pub fn project(points: AbLoopPoints, duration: Option<f64>) -> Self {
+        let clean = points.sanitized();
+        let (markers, region) = ab_loop::markers_and_region(clean, duration);
+        let clip_export_ready = clip_export_eligibility(
+            clean.a,
+            clean.b,
+            ClipExportTooling::Available,
+            ClipExportLimits::default(),
+        )
+        .is_ready();
+        Self {
+            a: clean.a,
+            b: clean.b,
+            active: clean.is_active(),
+            looping: clean.is_looping(),
+            a_label: clean.a.map(time_code::format_clock),
+            b_label: clean.b.map(time_code::format_clock),
+            indicator: ab_loop::format_indicator(clean),
+            markers,
+            region,
+            clip_export_ready,
+        }
+    }
+}
+
+/// Scoped seek details projection returned by `Query::SeekDetails {}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeekDetailsView {
+    pub has_media: bool,
+    pub seekable: bool,
+    pub live_unknown_duration: bool,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub container_fps: Option<f64>,
+    pub current_frame: Option<i64>,
+    pub current_readout: Option<String>,
+    pub copy_time_text: Option<String>,
+    pub go_to_time_initial: String,
+    pub go_to_time_hint: String,
+    pub preview_capability: PreviewCapability,
+    pub source_generation: u64,
+    pub ab_loop: AbLoopView,
+}
+
+impl SeekDetailsView {
+    #[must_use]
+    pub fn project(
+        snapshot: &SessionSnapshot,
+        container_fps: Option<f64>,
+        ab_loop: AbLoopPoints,
+        source_generation: u64,
+    ) -> Self {
+        let has_media = snapshot.source.is_some();
+        let is_local = snapshot
+            .source
+            .as_ref()
+            .is_some_and(|source| source.kind == SourceKind::Local);
+        let is_url = snapshot
+            .source
+            .as_ref()
+            .is_some_and(|source| source.kind == SourceKind::Url);
+        let duration = snapshot
+            .duration
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let position = snapshot
+            .time_pos
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        let loaded = matches!(
+            snapshot.status,
+            Status::Playing | Status::Paused | Status::Ended
+        );
+        let seekable = has_media && loaded && duration.is_some();
+        let live_unknown_duration = has_media && is_url && duration.is_none();
+        let fps = container_fps.filter(|value| value.is_finite() && *value > 0.0);
+        let current_frame = position.and_then(|pos| seek_readout::frame_number(pos, fps));
+        let current_readout = position.map(|pos| seek_readout::format_readout(pos, fps));
+        let copy_time_text = position.and_then(seek_readout::format_copy_time);
+        let go_to_time_initial = position
+            .map(time_code::format)
+            .unwrap_or_else(|| "0:00".to_owned());
+        let go_to_time_hint = match duration {
+            Some(dur) => format!("Duration {}", time_code::format(dur)),
+            None => "Duration unknown".to_owned(),
+        };
+        let preview_capability = seek_preview::capability(has_media && loaded, is_local, duration);
+
+        Self {
+            has_media,
+            seekable,
+            live_unknown_duration,
+            position,
+            duration,
+            container_fps: fps,
+            current_frame,
+            current_readout,
+            copy_time_text,
+            go_to_time_initial,
+            go_to_time_hint,
+            preview_capability,
+            source_generation,
+            ab_loop: AbLoopView::project(ab_loop, duration),
+        }
+    }
+}
+
+/// Hover preview projection returned by `Query::SeekPreview { fraction }`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeekPreviewView {
+    pub visible: bool,
+    pub capability: PreviewCapability,
+    pub source_generation: u64,
+    pub fraction: f64,
+    pub time: f64,
+    pub time_label: String,
+    pub chapter_index: Option<usize>,
+    pub chapter_title: Option<String>,
+    pub thumbnail_time: Option<f64>,
+    pub thumbnail_key: Option<String>,
+    pub thumbnail_ready: bool,
+}
+
+impl SeekPreviewView {
+    #[must_use]
+    pub fn project(
+        snapshot: &SessionSnapshot,
+        fraction: f64,
+        worker: &SessionPreviewWorker,
+    ) -> Self {
+        let loaded = matches!(
+            snapshot.status,
+            Status::Playing | Status::Paused | Status::Ended
+        );
+        let has_media = snapshot.source.is_some() && loaded;
+        let is_local = snapshot
+            .source
+            .as_ref()
+            .is_some_and(|source| source.kind == SourceKind::Local);
+        let duration = snapshot
+            .duration
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let chapters: Vec<PreviewChapter<'_>> = snapshot
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(index, chapter)| PreviewChapter {
+                index,
+                time: chapter.time,
+                title: chapter.title.as_deref(),
+            })
+            .collect();
+        let hover = seek_preview::project_hover(has_media, is_local, duration, &chapters, fraction);
+        let generation = worker.generation();
+
+        if !hover.visible {
+            worker.clear_hover();
+            return Self {
+                visible: false,
+                capability: hover.capability,
+                source_generation: generation,
+                fraction: hover.fraction,
+                time: hover.time,
+                time_label: hover.time_label,
+                chapter_index: None,
+                chapter_title: None,
+                thumbnail_time: None,
+                thumbnail_key: None,
+                thumbnail_ready: false,
+            };
+        }
+
+        let (thumbnail_key, thumbnail_ready) = match hover.thumbnail_time {
+            Some(thumb_time) => {
+                let (key, ready) = worker.request_frame(thumb_time);
+                (key, ready)
+            }
+            None => (None, false),
+        };
+
+        Self {
+            visible: true,
+            capability: hover.capability,
+            source_generation: generation,
+            fraction: hover.fraction,
+            time: hover.time,
+            time_label: hover.time_label,
+            chapter_index: hover.chapter_index,
+            chapter_title: hover.chapter_title,
+            thumbnail_time: hover.thumbnail_time,
+            thumbnail_key,
+            thumbnail_ready,
+        }
+    }
+}
+
+/// Pluggable frame decoder for [`SessionPreviewWorker`].
+pub(crate) type FrameDecoder = Arc<dyn Fn(&str, f64) -> Option<Vec<u8>> + Send + Sync>;
+
+struct PreviewWorkerState {
+    scheduler: PreviewScheduler,
+    frames: HashMap<String, Vec<u8>>,
+    next_job: Option<PreviewJob>,
+    ready_events: Vec<(String, u64)>,
+    shutdown: bool,
+}
+
+struct PreviewWorkerShared {
+    state: Mutex<PreviewWorkerState>,
+    wake: Condvar,
+    notify_session: Arc<dyn Fn() + Send + Sync>,
+    decoder: FrameDecoder,
+}
+
+/// Single-thread background preview frame decoder + bounded in-memory cache
+/// driven by [`okp_core::seek_preview::PreviewScheduler`].
+///
+/// Never writes seek-hover thumbnails to disk (Private Session safe by construction).
+pub struct SessionPreviewWorker {
+    shared: Arc<PreviewWorkerShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SessionPreviewWorker {
+    pub(crate) fn new(notify_session: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_decoder(
+            notify_session,
+            Arc::new(okp_mpv::decode_frame_at),
+            DEFAULT_CACHE_CAPACITY,
+        )
+    }
+
+    pub(crate) fn with_decoder(
+        notify_session: Arc<dyn Fn() + Send + Sync>,
+        decoder: FrameDecoder,
+        capacity: usize,
+    ) -> Self {
+        let shared = Arc::new(PreviewWorkerShared {
+            state: Mutex::new(PreviewWorkerState {
+                scheduler: PreviewScheduler::new(capacity),
+                frames: HashMap::new(),
+                next_job: None,
+                ready_events: Vec::new(),
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+            notify_session,
+            decoder,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("okp-seek-preview".to_owned())
+            .spawn(move || preview_worker_loop(&worker_shared))
+            .ok();
+        Self { shared, thread }
+    }
+
+    pub fn generation(&self) -> u64 {
+        lock(&self.shared.state).scheduler.generation()
+    }
+
+    /// Update the active local source path (`None` for idle or streams).
+    /// Returns `(generation, changed)`.
+    pub fn set_source(&self, source_path: Option<&str>) -> (u64, bool) {
+        let mut state = lock(&self.shared.state);
+        let before = state.scheduler.generation();
+        let after = state.scheduler.set_source(source_path);
+        if after != before {
+            state.frames.clear();
+            state.next_job = None;
+            state.ready_events.clear();
+            (after, true)
+        } else {
+            (after, false)
+        }
+    }
+
+    pub fn clear_hover(&self) {
+        let mut state = lock(&self.shared.state);
+        state.scheduler.clear_hover();
+        state.next_job = None;
+    }
+
+    /// Schedule or look up a quantized timestamp for the active local source.
+    /// Returns `(Some(key), ready)` when a local source is active.
+    pub fn request_frame(&self, time: f64) -> (Option<String>, bool) {
+        if self.thread.is_none() {
+            return (None, false);
+        }
+        let mut state = lock(&self.shared.state);
+        match state.scheduler.request(time) {
+            Some(PreviewScheduleDecision::Cached { key }) => {
+                let ready = state.frames.contains_key(&key);
+                (Some(key), ready)
+            }
+            Some(PreviewScheduleDecision::Failed { key }) => (Some(key), false),
+            Some(PreviewScheduleDecision::InFlight { key, .. })
+            | Some(PreviewScheduleDecision::Queued { key, .. }) => (Some(key), false),
+            Some(PreviewScheduleDecision::DecodeNow(job)) => {
+                let key = job.key.clone();
+                state.next_job = Some(job);
+                self.shared.wake.notify_one();
+                (Some(key), false)
+            }
+            None => (None, false),
+        }
+    }
+
+    /// Drain newly decoded `(key, source_generation)` notifications for the session event loop.
+    pub fn drain_ready(&self) -> Vec<(String, u64)> {
+        let mut state = lock(&self.shared.state);
+        std::mem::take(&mut state.ready_events)
+    }
+
+    /// Copy one cached 160×90 BGRx preview frame into `output`.
+    pub fn copy_frame(&self, key: &str, output: &mut [u8]) -> bool {
+        if output.len() != PREVIEW_FRAME_BYTES {
+            return false;
+        }
+        let state = lock(&self.shared.state);
+        let Some(pixels) = state.frames.get(key) else {
+            return false;
+        };
+        if pixels.len() != PREVIEW_FRAME_BYTES {
+            return false;
+        }
+        output.copy_from_slice(pixels);
+        true
+    }
+
+    pub fn shutdown(&self) {
+        let mut state = lock(&self.shared.state);
+        state.shutdown = true;
+        state.next_job = None;
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Drop for SessionPreviewWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
+    loop {
+        let job = {
+            let mut state = lock(&shared.state);
+            while state.next_job.is_none() && !state.shutdown {
+                state = shared
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.shutdown {
+                return;
+            }
+            state.next_job.take()
+        };
+        let Some(job) = job else {
+            continue;
+        };
+
+        let decoded = (shared.decoder)(&job.source_path, job.time)
+            .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES);
+        let succeeded = decoded.is_some();
+
+        let should_notify = {
+            let mut state = lock(&shared.state);
+            match state
+                .scheduler
+                .complete(job.generation, &job.key, succeeded)
+            {
+                PreviewCompletion::Stale => false,
+                PreviewCompletion::Applied {
+                    show_now,
+                    evicted,
+                    next,
+                } => {
+                    if let Some(evicted_key) = evicted {
+                        state.frames.remove(&evicted_key);
+                    }
+                    if let Some(bytes) = decoded {
+                        state.frames.insert(job.key.clone(), bytes);
+                    }
+                    if let Some(next_job) = next {
+                        state.next_job = Some(next_job);
+                    }
+                    if show_now {
+                        state.ready_events.push((job.key.clone(), job.generation));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+
+        if should_notify {
+            (shared.notify_session)();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

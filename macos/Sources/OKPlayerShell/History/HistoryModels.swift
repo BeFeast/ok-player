@@ -376,7 +376,7 @@ final class HistoryPageModel {
         switch reply {
         case .history(.done), .history(.unchanged): return nil
         case .history(.failed(let message)), .rejected(_, let message), .failed(_, let message): return message
-        case .accepted, .noOp, .perform, .applied, .chapters: return "the session answered \(reply)"
+        case .accepted, .noOp, .perform, .applied, .chapters, .seekDetails: return "the session answered \(reply)"
         }
     }
 

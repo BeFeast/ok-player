@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use okp_core::ab_loop::{self, AbLoopPoints};
 use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
@@ -24,6 +25,7 @@ use okp_core::replay_cache::{
     DEFAULT_REPLAY_CACHE_CAPACITY_BYTES, MAX_REPLAY_CACHE_CAPACITY_BYTES,
     MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCachePin,
 };
+use okp_core::seek_readout::{self, PendingNav};
 use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
@@ -47,6 +49,10 @@ use crate::protocol::{
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
+use crate::seek_details::{
+    AbLoopView, SeekDetailsAction, SeekDetailsActionResult, SeekDetailsView, SeekPreviewView,
+    SessionPreviewWorker,
+};
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState};
 use crate::tracks::{self, TrackState};
@@ -146,6 +152,21 @@ struct State {
     pending_replay_fallback: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
+    /// Latest container frame rate reported by the engine, for real-FPS frame readouts.
+    container_fps: Option<f64>,
+    /// Current A–B loop endpoints observed or set on the engine.
+    ab_loop: AbLoopPoints,
+    /// Last A–B loop endpoints observed from the engine's async event pump.
+    /// Updated optimistically on dispatch; only a change in the pump's report overrides it.
+    observed_ab_loop: AbLoopPoints,
+    /// Accumulated projection across rapid relative seeks / frame steps before the pump updates.
+    pending_nav: Option<PendingNav>,
+    /// Single-worker seek hover preview scheduler and bounded frame cache.
+    preview_worker: SessionPreviewWorker,
+    /// Last active source observed by `refresh`, to bump preview source generation on transitions.
+    last_observed_source: Option<MediaSource>,
+    /// Monotonic preview-worker counter incremented whenever media source changes or unloads.
+    preview_source_generation: u64,
 }
 
 struct PendingSubtitles {
@@ -236,6 +257,21 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_preview_decoder(
+        &self,
+        decoder: crate::seek_details::FrameDecoder,
+        capacity: usize,
+    ) {
+        let signal = Arc::clone(&self.shared.signal);
+        let mut state = lock(&self.shared.state);
+        state.preview_worker = crate::seek_details::SessionPreviewWorker::with_decoder(
+            Arc::new(move || signal.notify()),
+            decoder,
+            capacity,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn start(
         engine: Box<dyn Engine>,
         history: SessionHistory,
@@ -270,6 +306,7 @@ impl Session {
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
+        let preview_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let uri_scheme_handling_enabled = settings
             .as_ref()
@@ -342,6 +379,15 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 source_generation: 0,
+                container_fps: None,
+                ab_loop: AbLoopPoints::default(),
+                observed_ab_loop: AbLoopPoints::default(),
+                pending_nav: None,
+                preview_worker: SessionPreviewWorker::new(Arc::new(move || {
+                    preview_signal.notify()
+                })),
+                last_observed_source: None,
+                preview_source_generation: 0,
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -687,6 +733,7 @@ impl Session {
                 _ => rejected(RejectReason::Malformed),
             },
             Route::Chapters(action) => state.dispatch_chapters(engine, action),
+            Route::SeekDetails(action) => state.dispatch_seek_details(engine, action),
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
@@ -779,6 +826,21 @@ impl Session {
                     view: ChaptersView::project(snapshot, &bookmarks, state.history.is_private()),
                 }
             }),
+            Query::SeekDetails {} => {
+                self.with_refreshed_state(|state, snapshot| QueryResult::SeekDetails {
+                    view: SeekDetailsView::project(
+                        snapshot,
+                        state.container_fps,
+                        state.ab_loop,
+                        state.preview_source_generation,
+                    ),
+                })
+            }
+            Query::SeekPreview { fraction } => {
+                self.with_refreshed_state(|state, snapshot| QueryResult::SeekPreview {
+                    preview: SeekPreviewView::project(snapshot, *fraction, &state.preview_worker),
+                })
+            }
             Query::AudioMetadata {} => {
                 let state = lock(&self.shared.state);
                 QueryResult::AudioMetadata {
@@ -860,6 +922,7 @@ impl Session {
                     },
                     state.playlist.command_context(),
                     state.history.is_private(),
+                    state.ab_loop.is_active(),
                 ),
             }),
             Query::ShortcutTable {} => QueryResult::ShortcutTable {
@@ -941,6 +1004,7 @@ impl Session {
                 window,
                 state.playlist.command_context(),
                 state.history.is_private(),
+                state.ab_loop.is_active(),
                 page,
                 query,
             ),
@@ -1049,6 +1113,13 @@ impl Session {
         self.shared
             .engine
             .set_subtitle_clearance(surface_height, obscured_bottom)
+    }
+
+    /// Copy one cached 160×90 native-order BGRx seek-preview frame into `output`.
+    pub fn copy_preview_frame(&self, key: &str, output: &mut [u8]) -> bool {
+        lock(&self.shared.state)
+            .preview_worker
+            .copy_frame(key, output)
     }
 
     /// [`Session::dispatch`] for a command document; returns a reply document.
@@ -1190,6 +1261,61 @@ impl State {
         );
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
+        }
+        let mut seek_details_changed = false;
+        if current.source != self.last_observed_source {
+            self.last_observed_source = current.source.clone();
+            self.pending_nav = None;
+            let local_path = current
+                .source
+                .as_ref()
+                .filter(|source| source.kind == SourceKind::Local)
+                .map(|source| source.location.as_str());
+            let (generation, _) = self.preview_worker.set_source(local_path);
+            self.preview_source_generation = generation;
+            if current.source.is_none() && self.ab_loop.is_active() {
+                self.ab_loop = AbLoopPoints::default();
+            }
+            seek_details_changed = true;
+        }
+        let next_fps = if is_loaded(self.machine.machine().status()) && !self.end_failed {
+            observation
+                .playback
+                .container_fps
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+        } else {
+            None
+        };
+        if next_fps != self.container_fps {
+            self.container_fps = next_fps;
+            seek_details_changed = true;
+        }
+        let observed_ab = if is_loaded(self.machine.machine().status()) && !self.end_failed {
+            AbLoopPoints::new(observation.ab_loop.a, observation.ab_loop.b)
+        } else {
+            AbLoopPoints::default()
+        };
+        if !is_loaded(self.machine.machine().status()) || self.end_failed {
+            self.observed_ab_loop = AbLoopPoints::default();
+            if self.ab_loop.is_active() {
+                self.ab_loop = AbLoopPoints::default();
+                seek_details_changed = true;
+            }
+        } else if observed_ab != self.observed_ab_loop {
+            self.observed_ab_loop = observed_ab;
+            if observed_ab != self.ab_loop {
+                self.ab_loop = observed_ab;
+                seek_details_changed = true;
+            }
+        }
+        if seek_details_changed {
+            self.queue.push_once(Event::SeekDetailsChanged {});
+        }
+        for (key, source_generation) in self.preview_worker.drain_ready() {
+            self.queue.push(Event::SeekPreviewReady {
+                key,
+                source_generation,
+            });
         }
         self.fit.observe(current.video.as_ref());
         let held = self.queue.observe(&current, now);
@@ -1355,6 +1481,177 @@ impl State {
         }
     }
 
+    fn dispatch_seek_details(
+        &mut self,
+        engine: &dyn Engine,
+        action: &SeekDetailsAction,
+    ) -> DispatchResult {
+        match action {
+            SeekDetailsAction::ClearPreviewHover {} => {
+                self.preview_worker.clear_hover();
+                return DispatchResult::SeekDetails {
+                    result: SeekDetailsActionResult::Cleared {},
+                };
+            }
+            _ => {
+                self.refresh(engine, Instant::now());
+            }
+        }
+        let snapshot = self.queue.published().clone();
+        let active = matches!(snapshot.status, Status::Playing | Status::Paused);
+        let result = match action {
+            SeekDetailsAction::FrameStep { forward } => {
+                if !active || snapshot.source.is_none() {
+                    SeekDetailsActionResult::Unavailable {
+                        message: "Open media first".to_owned(),
+                    }
+                } else {
+                    match engine.frame_step(*forward, 0) {
+                        Ok(()) => {
+                            let pos = snapshot.time_pos.unwrap_or(0.0).max(0.0);
+                            let duration = snapshot.duration.unwrap_or(0.0).max(0.0);
+                            let next = seek_readout::advance_frame_step(
+                                pos,
+                                self.container_fps,
+                                *forward,
+                                duration,
+                                self.pending_nav,
+                            );
+                            self.pending_nav = Some(next);
+                            let readout = seek_readout::format_readout(
+                                next.projected_target,
+                                self.container_fps,
+                            );
+                            self.queue.push(Event::Notice {
+                                text: readout.clone(),
+                            });
+                            SeekDetailsActionResult::Stepped {
+                                target: next.projected_target,
+                                readout,
+                            }
+                        }
+                        Err(message) => SeekDetailsActionResult::Unavailable { message },
+                    }
+                }
+            }
+            SeekDetailsAction::GoToTime { text } => {
+                let loaded = matches!(
+                    snapshot.status,
+                    Status::Playing | Status::Paused | Status::Ended
+                );
+                if !loaded || snapshot.source.is_none() {
+                    SeekDetailsActionResult::Unavailable {
+                        message: "Open media first".to_owned(),
+                    }
+                } else {
+                    match seek_readout::parse_go_to_time(text, snapshot.duration) {
+                        Err(message) => SeekDetailsActionResult::InvalidTimecode {
+                            message: message.to_owned(),
+                        },
+                        Ok(target) => {
+                            self.pending_nav = None;
+                            match self.forward(
+                                engine,
+                                &Command::Seek {
+                                    seconds: target,
+                                    mode: SeekMode::Absolute,
+                                    precision: SeekPrecision::Exact,
+                                },
+                            ) {
+                                DispatchResult::Accepted { .. } | DispatchResult::NoOp {} => {
+                                    let readout =
+                                        seek_readout::format_readout(target, self.container_fps);
+                                    self.queue.push(Event::Notice {
+                                        text: readout.clone(),
+                                    });
+                                    SeekDetailsActionResult::Jumped { target, readout }
+                                }
+                                DispatchResult::Failed { message, .. }
+                                | DispatchResult::Rejected { message, .. } => {
+                                    SeekDetailsActionResult::Unavailable { message }
+                                }
+                                _ => SeekDetailsActionResult::Unavailable {
+                                    message: "Could not seek".to_owned(),
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            SeekDetailsAction::CopyCurrentTime {} => {
+                let pos = snapshot
+                    .source
+                    .as_ref()
+                    .and(snapshot.time_pos)
+                    .and_then(seek_readout::format_copy_time);
+                match pos {
+                    Some(text) => {
+                        let readout = format!("Copied {text}");
+                        self.queue.push(Event::Notice {
+                            text: readout.clone(),
+                        });
+                        SeekDetailsActionResult::CopiedTime { text, readout }
+                    }
+                    None => SeekDetailsActionResult::Unavailable {
+                        message: "Open media first".to_owned(),
+                    },
+                }
+            }
+            SeekDetailsAction::ToggleAbLoop {} => {
+                if !active || snapshot.source.is_none() {
+                    SeekDetailsActionResult::Unavailable {
+                        message: "Open media first".to_owned(),
+                    }
+                } else {
+                    let was_active = self.ab_loop.is_active();
+                    match engine.toggle_ab_loop() {
+                        Ok(updated) => {
+                            self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
+                            let notice = ab_loop::format_notice(self.ab_loop, was_active);
+                            if let Some(ref text) = notice {
+                                self.queue.push(Event::Notice { text: text.clone() });
+                            }
+                            self.queue.push_once(Event::SeekDetailsChanged {});
+                            SeekDetailsActionResult::AbLoopUpdated {
+                                ab_loop: Box::new(AbLoopView::project(
+                                    self.ab_loop,
+                                    snapshot.duration,
+                                )),
+                                notice,
+                            }
+                        }
+                        Err(message) => {
+                            self.queue.push(Event::Notice {
+                                text: "Could not update A-B loop".to_owned(),
+                            });
+                            SeekDetailsActionResult::Unavailable { message }
+                        }
+                    }
+                }
+            }
+            SeekDetailsAction::ClearAbLoop {} => {
+                let was_active = self.ab_loop.is_active();
+                if snapshot.source.is_some() {
+                    let _ = engine.clear_ab_loop();
+                }
+                self.ab_loop = AbLoopPoints::default();
+                let notice = ab_loop::format_notice(self.ab_loop, was_active);
+                if let Some(ref text) = notice {
+                    self.queue.push(Event::Notice { text: text.clone() });
+                }
+                if was_active {
+                    self.queue.push_once(Event::SeekDetailsChanged {});
+                }
+                SeekDetailsActionResult::AbLoopUpdated {
+                    ab_loop: Box::new(AbLoopView::project(self.ab_loop, snapshot.duration)),
+                    notice,
+                }
+            }
+            SeekDetailsAction::ClearPreviewHover {} => SeekDetailsActionResult::Cleared {},
+        };
+        DispatchResult::SeekDetails { result }
+    }
+
     fn commit_trashed_history(
         &mut self,
         engine: &dyn Engine,
@@ -1489,6 +1786,7 @@ impl State {
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
         self.replay_cache.shutdown();
+        self.preview_worker.shutdown();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
     }
@@ -2015,12 +2313,44 @@ impl State {
             if self.lyrics.begin_source() {
                 self.queue.push_once(Event::LyricsChanged {});
             }
+            self.pending_nav = None;
+            self.container_fps = None;
+            self.ab_loop = AbLoopPoints::default();
+            self.observed_ab_loop = AbLoopPoints::default();
+            let local_path = match &*command {
+                Command::Open { source, .. } if source.kind == SourceKind::Local => {
+                    Some(source.location.as_str())
+                }
+                _ => None,
+            };
+            let (generation, _) = self.preview_worker.set_source(local_path);
+            self.preview_source_generation = generation;
+            self.queue.push_once(Event::SeekDetailsChanged {});
         }
         match (outcome, engine_result) {
             (CommandOutcome::Accepted { request_id }, Ok(())) => {
-                if let Some(text) =
-                    status::command_notice(&command, self.machine.machine().snapshot())
-                {
+                let notice = match &*command {
+                    Command::Seek {
+                        seconds,
+                        mode: SeekMode::Relative,
+                        ..
+                    } => self.machine.machine().snapshot().time_pos.map(|pos| {
+                        let duration = self.machine.machine().snapshot().duration.unwrap_or(0.0);
+                        let next =
+                            seek_readout::advance_seek(pos, *seconds, duration, self.pending_nav);
+                        self.pending_nav = Some(next);
+                        seek_readout::format_readout(next.projected_target, self.container_fps)
+                    }),
+                    Command::Seek {
+                        mode: SeekMode::Absolute,
+                        ..
+                    } => {
+                        self.pending_nav = None;
+                        None
+                    }
+                    _ => status::command_notice(&command, self.machine.machine().snapshot()),
+                };
+                if let Some(text) = notice {
                     self.queue.push(Event::Notice { text });
                 }
                 DispatchResult::Accepted { request_id }
@@ -2248,7 +2578,7 @@ impl State {
                     return false;
                 }
                 self.machine.apply_event(PlayerEvent::Loaded {
-                    duration: (!self.resolved_is_live)
+                    duration: (!self.is_unseekable_live(&observation.playback))
                         .then_some(observation.playback.duration)
                         .flatten(),
                 });
@@ -2407,7 +2737,7 @@ impl State {
             )));
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::Duration(
-                if self.resolved_is_live {
+                if self.is_unseekable_live(&playback) {
                     None
                 } else {
                     playback.duration
@@ -2440,6 +2770,10 @@ impl State {
         ));
     }
 
+    fn is_unseekable_live(&self, playback: &okp_mpv::PlaybackState) -> bool {
+        self.resolved_is_live || playback.seekable == Some(false)
+    }
+
     fn project(&self, observation: &Observation) -> SessionSnapshot {
         let core = self.machine.machine().snapshot();
         let idle = core.status == PlaybackStatus::Idle;
@@ -2448,7 +2782,7 @@ impl State {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
             time_pos: core.time_pos,
-            duration: if self.resolved_is_live {
+            duration: if self.is_unseekable_live(&observation.playback) {
                 None
             } else {
                 core.duration
@@ -2594,6 +2928,7 @@ mod tests {
         render_update: Mutex<Option<RenderUpdate>>,
         frame_due: AtomicBool,
         swaps: AtomicUsize,
+        frame_steps: Mutex<Vec<bool>>,
     }
 
     impl FakeState {
@@ -2641,6 +2976,9 @@ mod tests {
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
             }
+            if matches!(command, Command::Open { .. } | Command::Close {}) {
+                lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState::default();
+            }
             let reports = self.0.report_loads.load(Ordering::SeqCst);
             Ok((reports && matches!(command, Command::Open { .. }))
                 .then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
@@ -2661,6 +2999,35 @@ mod tests {
 
         fn stop_for_resolution(&self) {
             self.0.stopped_for_resolution.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn frame_step(&self, forward: bool, _request_id: u64) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.frame_steps).push(forward);
+            Ok(())
+        }
+
+        fn toggle_ab_loop(&self) -> Result<okp_mpv::AbLoopState, String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            let mut obs = lock(&self.0.observation);
+            let current = AbLoopPoints::new(obs.ab_loop.a, obs.ab_loop.b);
+            let pos = obs.playback.time_pos.unwrap_or(0.0);
+            let next = ab_loop::next_cycle_state(current, pos, obs.playback.duration);
+            obs.ab_loop = okp_mpv::AbLoopState {
+                a: next.a,
+                b: next.b,
+            };
+            Ok(obs.ab_loop)
+        }
+
+        fn clear_ab_loop(&self) -> Result<okp_mpv::AbLoopState, String> {
+            let mut obs = lock(&self.0.observation);
+            obs.ab_loop = okp_mpv::AbLoopState::default();
+            Ok(obs.ab_loop)
         }
 
         fn observe(&self) -> Observation {
@@ -3752,6 +4119,8 @@ mod tests {
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.
     mod playlist;
+    /// Seek details, hover preview scheduling, and A-B loop through the session.
+    mod seek_details;
     /// The status surface and notices through the session.
     mod status;
     /// The track menus, the subtitle delay and size through the session.

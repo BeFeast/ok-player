@@ -33,6 +33,7 @@ TRANSPORT_CONTROLS = {
     "osc-idle-and-pins": ("panel_pin_disabled", {"osc_idle_and_pins:panel"}),
     "osc-volume-speed": ("volume_wheel_disabled", {"osc_volume_speed:wheel"}),
     "osc-status": ("copy_details_disabled", {"osc_status:copy_details"}),
+    "osc-seek-and-ab": ("ab_loop_disabled", {"osc_seek_and_ab:ab_loop"}),
 }
 TRACK_CONTROLS = {
     "audio-switcher": "track_pin_disabled",
@@ -77,6 +78,7 @@ HISTORY_RETENTION = "history-privacy-retention"
 HISTORY_RETENTION_PHASES = ("configure", "relaunch")
 CHAPTERS_CONTROLS = {
     "chapters-panel": ("chapter_arrows_disabled", {"chapters_panel:osc_chapter_arrows"}),
+    "chapter-thumbnails": ("seek_preview_stale_guard_disabled", {"chapter_thumbnails:stale_source_guard"}),
     "bookmarks": ("bookmark_private_guard_disabled", {"bookmarks:private_guard"}),
 }
 BOOKMARKS = "bookmarks"
@@ -197,7 +199,10 @@ def read_scenario(path):
                "chapters_open_populated", "chapters_jump_and_arrows", "chapters_folder_page_keys",
                "bookmarks_add_rename_and_jump", "bookmarks_reopen_private_delete_and_unwritable",
                "settings_integration_prepare", "settings_integration_inspect_and_toggle",
-               "replay_cache_capture_and_hit", "replay_cache_evict_miss_privacy_clear"}
+               "replay_cache_capture_and_hit", "replay_cache_evict_miss_privacy_clear",
+               "seek_thumb_open_and_hover_rapid", "seek_thumb_switch_to_stream",
+               "seek_ab_readout_scrub_and_step", "seek_ab_set_loop_and_capture",
+               "seek_ab_verify_loop_clear_and_live"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -235,7 +240,7 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
-                                           "track_panel", "chapters_panel",
+                                           "track_panel", "chapters_panel", "seek_details",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
@@ -255,6 +260,7 @@ def read_scenario(path):
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
+                               "chapter-thumbnails.mkv", "seek-ab.mkv",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -272,6 +278,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
+    elif video.name in {"chapter-thumbnails.mkv", "seek-ab.mkv"}:
+        video = seek_details_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "S01E01.mp4":
         video = queue_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "modes-a.mp4":
@@ -655,6 +663,69 @@ def chapters_fixtures(ffmpeg, temporary, scenario_id, provenance):
     return clip
 
 
+def seek_details_fixtures(ffmpeg, temporary, scenario_id, provenance):
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    meta = temporary / f"{scenario_id}.ffmetadata"
+    meta.write_text(
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6000\ntitle=Cold Open\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=6000\nEND=12000\ntitle=Main Titles\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=12000\nEND=18000\ntitle=The Confrontation\n",
+        encoding="utf-8",
+    )
+    if scenario_id == "chapter-thumbnails":
+        folder = temporary / "seek-thumbnails"
+        folder.mkdir()
+        chaptered = folder / "chapter-thumbnails.mkv"
+        stream_mp4 = folder / "stream.mp4"
+        command(*prefix,
+                "-f", "lavfi", "-i", "color=c=0xc82828:s=640x360:r=24:d=6",
+                "-f", "lavfi", "-i", "color=c=0x20a040:s=640x360:r=24:d=6",
+                "-f", "lavfi", "-i", "color=c=0x2860d8:s=640x360:r=24:d=6",
+                "-i", str(meta),
+                "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                "-map", "[v]", "-map_chapters", "3",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+                "-fflags", "+bitexact", "-flags", "+bitexact",
+                str(chaptered), timeout=120)
+        command(*prefix,
+                "-f", "lavfi", "-i", "smptebars=s=640x360:r=24:d=16",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+                "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+                "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                "-movflags", "+faststart",
+                str(stream_mp4), timeout=120)
+        provenance["seek-thumbnails/chapter-thumbnails.mkv"] = digest(chaptered)
+        provenance["seek-thumbnails/stream.mp4"] = digest(stream_mp4)
+        return chaptered
+
+    folder = temporary / "seek-ab"
+    folder.mkdir()
+    chaptered = folder / "seek-ab.mkv"
+    live_ts = folder / "live.ts"
+    command(*prefix,
+            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=6",
+            "-f", "lavfi", "-i", "smptebars=s=640x360:r=24:d=6",
+            "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=640x360:r=24:d=6",
+            "-i", str(meta),
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map", "[v]", "-map_chapters", "3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+            "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+            "-fflags", "+bitexact", "-flags", "+bitexact",
+            str(chaptered), timeout=120)
+    command(*prefix,
+            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=10",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+            "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+            "-f", "mpegts",
+            str(live_ts), timeout=120)
+    provenance["seek-ab/seek-ab.mkv"] = digest(chaptered)
+    provenance["seek-ab/live.ts"] = digest(live_ts)
+    return chaptered
+
+
 def track_fixtures(ffmpeg, video, provenance):
     # Saturated bars keep neutral-white subtitle glyphs independently measurable.
     bars = ",".join(f"drawbox=x={320 * column}:y=0:w=320:h=1080:color={color}:t=fill"
@@ -824,6 +895,11 @@ def http_fixture(video, enabled):
     body = video.read_bytes()
     modes_url = video.parent.parent / "modes-url.mp4"
     modes_url_body = modes_url.read_bytes() if modes_url.is_file() else body
+    stream_mp4 = video.parent / "stream.mp4"
+    stream_mp4_body = stream_mp4.read_bytes() if stream_mp4.is_file() else body
+    live_ts = video.parent / "live.ts"
+    live_ts_body = live_ts.read_bytes() if live_ts.is_file() else None
+    stop_live = Event()
     release = {name: Event() for name in ("release-stall", "release-buffer", "release-stale", "allow-retry")}
 
     class Handler(BaseHTTPRequestHandler):
@@ -837,6 +913,29 @@ def http_fixture(video, enabled):
                 self.send_response(204)
                 self.end_headers()
                 return
+            if path == "live.ts" and live_ts_body is not None:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    initial = min(len(live_ts_body), max(65536, len(live_ts_body) // 3))
+                    self.wfile.write(live_ts_body[:initial])
+                    self.wfile.flush()
+                    offset = initial
+                    chunk = max(4096, (len(live_ts_body) - initial) // 30)
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline and not stop_live.wait(0.15):
+                        if offset >= len(live_ts_body):
+                            offset = 0
+                        nxt = min(len(live_ts_body), offset + chunk)
+                        self.wfile.write(live_ts_body[offset:nxt])
+                        self.wfile.flush()
+                        offset = nxt
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
             if path == "stall.mp4":
                 if not release["release-stall"].wait(20):
                     return
@@ -844,12 +943,14 @@ def http_fixture(video, enabled):
                 release["release-stale"].wait(20)
                 self.send_error(404)
                 return
-            elif path not in {"buffer.mp4", "single.mp4", "modes-url.mp4"}:
+            elif path not in {"buffer.mp4", "single.mp4", "modes-url.mp4", "stream.mp4"}:
                 if path != "failure.mp4" or not release["allow-retry"].is_set():
                     self.send_error(404)
                     return
 
-            payload = modes_url_body if path == "modes-url.mp4" else body
+            payload = (modes_url_body if path == "modes-url.mp4"
+                       else stream_mp4_body if path == "stream.mp4"
+                       else body)
             start = 0
             end = len(payload) - 1
             range_header = self.headers.get("Range")
@@ -887,6 +988,7 @@ def http_fixture(video, enabled):
         try:
             yield f"http://127.0.0.1:{server.server_port}/"
         finally:
+            stop_live.set()
             for event in release.values():
                 event.set()
             server.shutdown()
@@ -1331,7 +1433,8 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else replay_cache_fixture(video, folder) if is_replay_cache
-                      else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u"}))
+                      else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u",
+                                                                 "chapter-thumbnails", "osc-seek-and-ab"}))
     with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
         if is_open_url:
             url, yt_dlp_path = fixture_info

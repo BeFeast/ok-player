@@ -274,10 +274,11 @@ impl CommandRegistry {
                 ..PlaylistContext::default()
             },
             false,
+            false,
         )
     }
 
-    /// Resolve every command against `snapshot`, `window`, live playlist modes, and privacy state.
+    /// Resolve every command against `snapshot`, `window`, live playlist modes, privacy, and A–B loop state.
     #[must_use]
     pub fn resolve_with_context(
         &self,
@@ -285,8 +286,9 @@ impl CommandRegistry {
         window: WindowState,
         playlist: PlaylistContext,
         private_session: bool,
+        ab_loop_active: bool,
     ) -> Vec<RegistryCommand> {
-        let context = player_context(snapshot, window, playlist, private_session);
+        let context = player_context(snapshot, window, playlist, private_session, ab_loop_active);
         let bindings = default_bindings_on(self.platform);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
@@ -386,22 +388,26 @@ impl CommandRegistry {
                 ..PlaylistContext::default()
             },
             false,
+            false,
             page,
             query,
         )
     }
 
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn surface_with_context(
         &self,
         snapshot: &SessionSnapshot,
         window: WindowState,
         playlist: PlaylistContext,
         private_session: bool,
+        ab_loop_active: bool,
         page: CommandMenu,
         query: &str,
     ) -> CommandSurface {
-        let rows = self.resolve_with_context(snapshot, window, playlist, private_session);
+        let rows =
+            self.resolve_with_context(snapshot, window, playlist, private_session, ab_loop_active);
         let entry = |id: PlayerCommandId, top: bool| {
             let mut row = rows.iter().find(|row| row.id == id.id())?.clone();
             if top && let Some(label) = player_command_menu_top_level_label(id) {
@@ -639,6 +645,7 @@ fn player_context(
     window: WindowState,
     playlist: PlaylistContext,
     private_session: bool,
+    ab_loop_active: bool,
 ) -> PlayerCommandContext {
     let source = snapshot.source.as_ref();
     PlayerCommandContext {
@@ -647,6 +654,7 @@ fn player_context(
         has_online_media: source.is_some_and(|source| source.kind == SourceKind::Url),
         has_video_geometry: snapshot.video.is_some(),
         playlist_count: playlist.count.max(usize::from(source.is_some())),
+        ab_loop_active,
         repeat_mode: playlist.repeat,
         shuffle_enabled: playlist.shuffle,
         auto_advance_enabled: playlist.auto_advance,

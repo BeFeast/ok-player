@@ -216,6 +216,10 @@ pub struct PlaybackState {
     /// the transient seek/frame-step readout (PRD P4-N4); `None` for audio-only
     /// or frame-rate-less sources, which then show a timecode without a frame.
     pub container_fps: Option<f64>,
+    /// Whether libmpv reports the active stream as seekable (`seekable` flag).
+    /// `Some(false)` distinguishes unseekable live HTTP/TS/MJPEG streams even
+    /// when libmpv's demuxer cache reports a growing buffered duration.
+    pub seekable: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -510,6 +514,7 @@ impl RawReader {
             container_fps: self
                 .get_double("container-fps")?
                 .filter(|fps| fps.is_finite() && *fps > 0.0),
+            seekable: self.get_flag("seekable")?,
         })
     }
 
@@ -560,7 +565,7 @@ impl RawReader {
         Ok(None)
     }
 
-    pub(crate) fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
+    pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
         Ok(AbLoopState {
             a: self
                 .get_string("ab-loop-a")?
@@ -1943,8 +1948,16 @@ impl Mpv {
         self.command_async(&["frame-step"])
     }
 
+    pub fn frame_step_async_with_userdata(&self, request_id: u64) -> Result<(), MpvError> {
+        self.command_async_with_userdata(&["frame-step"], request_id)
+    }
+
     pub fn frame_back_step(&self) -> Result<(), MpvError> {
         self.command_async(&["frame-back-step"])
+    }
+
+    pub fn frame_back_step_async_with_userdata(&self, request_id: u64) -> Result<(), MpvError> {
+        self.command_async_with_userdata(&["frame-back-step"], request_id)
     }
 
     pub fn seek_previous_subtitle_cue(&self) -> Result<(), MpvError> {
@@ -1955,8 +1968,17 @@ impl Mpv {
         self.command_async(&["sub-seek", "1"])
     }
 
+    pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
+        RawReader::new(self.handle).ab_loop_state()
+    }
+
     pub fn toggle_ab_loop(&self) -> Result<(), MpvError> {
         self.command(&["ab-loop"])
+    }
+
+    pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
+        self.set_string_property("ab-loop-a", "no")?;
+        self.set_string_property("ab-loop-b", "no")
     }
 
     pub fn screenshot_to_file_async(

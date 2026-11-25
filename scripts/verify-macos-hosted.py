@@ -58,9 +58,11 @@ CONTROLS = {
     "system-media-controls": "system_media_controls_disabled",
     "integration-browser-and-companion": "integration_status_misreported",
     "chapters-panel": "chapter_arrows_disabled",
+    "chapter-thumbnails": "seek_preview_stale_guard_disabled",
     "bookmarks": "bookmark_private_guard_disabled",
     "settings-integration": "replay_cache_limit_persistence_disabled",
     "integration-replay-cache": "replay_cache_hit_disabled",
+    "osc-seek-and-ab": "ab_loop_disabled",
 }
 
 

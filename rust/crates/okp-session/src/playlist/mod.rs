@@ -527,7 +527,8 @@ impl SessionPlaylist {
             | DispatchResult::Applied {}
             | DispatchResult::Perform {}
             | DispatchResult::History { .. }
-            | DispatchResult::Chapters { .. } => return,
+            | DispatchResult::Chapters { .. }
+            | DispatchResult::SeekDetails { .. } => return,
         };
         self.advance_due = false;
         match open.effect {

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "osc-seek-and-ab",
+  "fixture": "seek-ab.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "seek_ab_readout_scrub_and_step" },
+    { "action": "seek_ab_set_loop_and_capture" },
+    { "action": "capture", "name": "ab-loop-active", "expect": "seek_details" },
+    { "action": "seek_ab_verify_loop_clear_and_live" },
+    { "action": "capture", "name": "live-unknown-duration", "expect": "seek_details" }
+  ]
+}

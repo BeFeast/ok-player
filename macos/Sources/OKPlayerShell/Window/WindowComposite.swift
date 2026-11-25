@@ -30,7 +30,7 @@ extension PlayerApp {
                    statusLayer.overlay, prompt,
                    history.welcomeView, controller.titleChrome.label]
         if !music.isActive { planes.append(upNext.panel) }
-        planes += [osc.volumeCapsule, tracks.panel, statusLayer.toastView]
+        planes += [osc.volumeCapsule, osc.abLoopBadge, osc.seekPreview, tracks.panel, statusLayer.toastView]
             + controller.trafficLights + [controller.pinButton]
         if let dropTarget = dropTarget { planes.append(dropTarget.highlight) }
         if commandPopover.isShown { planes.append(commandPopover) }

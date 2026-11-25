@@ -72,9 +72,12 @@ enum RemoteCommandMapping {
         // `applied`: the session carried it out itself (a playlist step whose
         // folder is still being read, for instance).
         case .accepted, .noOp, .applied, .perform, .history(.done), .history(.unchanged),
-             .chapters(.done), .chapters(.unchanged): return .success
+             .chapters(.done), .chapters(.unchanged),
+             .seekDetails(.stepped), .seekDetails(.jumped), .seekDetails(.copiedTime),
+             .seekDetails(.abLoopUpdated), .seekDetails(.cleared): return .success
         case .rejected(.noActiveMedia, _): return .noActionableNowPlayingItem
-        case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed): return .commandFailed
+        case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed),
+             .seekDetails(.invalidTimecode), .seekDetails(.unavailable): return .commandFailed
         }
     }
 }

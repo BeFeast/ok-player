@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "result": {
+        "copied_time": {
+          "text": "1:30",
+          "readout": "Copied 1:30"
+        }
+      }
+    }
+  }
+}

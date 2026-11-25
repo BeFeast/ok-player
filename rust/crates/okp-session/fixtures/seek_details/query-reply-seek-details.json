@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "view": {
+        "has_media": true,
+        "seekable": true,
+        "live_unknown_duration": false,
+        "position": 5.0,
+        "duration": 20.0,
+        "container_fps": 24.0,
+        "current_frame": 120,
+        "current_readout": "00:05 · Frame 120",
+        "copy_time_text": "0:05",
+        "go_to_time_initial": "0:05",
+        "go_to_time_hint": "Duration 0:20",
+        "preview_capability": "local_thumbnail",
+        "source_generation": 3,
+        "ab_loop": {
+          "a": 4.0,
+          "b": 12.0,
+          "active": true,
+          "looping": true,
+          "a_label": "00:04",
+          "b_label": "00:12",
+          "indicator": "A–B 00:04–00:12",
+          "markers": [
+            {
+              "time": 4.0,
+              "fraction": 0.2,
+              "kind": "start",
+              "label": "A"
+            },
+            {
+              "time": 12.0,
+              "fraction": 0.6,
+              "kind": "end",
+              "label": "B"
+            }
+          ],
+          "region": {
+            "start_fraction": 0.2,
+            "end_fraction": 0.6
+          },
+          "clip_export_ready": true
+        }
+      }
+    }
+  }
+}

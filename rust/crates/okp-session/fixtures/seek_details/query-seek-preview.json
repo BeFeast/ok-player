@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "query": {
+    "seek_preview": {
+      "fraction": 0.75
+    }
+  }
+}

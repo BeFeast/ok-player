@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "result": {
+        "jumped": {
+          "target": 90.0,
+          "readout": "01:30 · Frame 2160"
+        }
+      }
+    }
+  }
+}

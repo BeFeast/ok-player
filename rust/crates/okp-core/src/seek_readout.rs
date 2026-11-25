@@ -148,6 +148,22 @@ pub fn format_readout(time_pos: f64, fps: Option<f64>) -> String {
     }
 }
 
+/// Format a position for copying to the clipboard (`0:05`, `1:30`, `1:23:45`),
+/// matching Linux GTK's `Copy current time` action. Returns `None` for invalid
+/// or negative positions.
+pub fn format_copy_time(time_pos: f64) -> Option<String> {
+    if !time_pos.is_finite() || time_pos < 0.0 {
+        return None;
+    }
+    Some(time_code::format(time_pos))
+}
+
+/// Parse user input for `Go to Time` and clamp it to `duration` when known.
+pub fn parse_go_to_time(text: &str, duration: Option<f64>) -> Result<f64, &'static str> {
+    let parsed = time_code::parse(Some(text)).ok_or("Enter a valid timecode")?;
+    Ok(clamp_target(parsed, duration.unwrap_or(0.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +308,26 @@ mod tests {
         assert_eq!(
             frame_number(rebased.projected_target, Some(24.0)),
             Some(122)
+        );
+    }
+
+    #[test]
+    fn copy_time_and_go_to_time_parse_clamp_and_reject_invalid_input() {
+        assert_eq!(format_copy_time(5.0).as_deref(), Some("0:05"));
+        assert_eq!(format_copy_time(90.9).as_deref(), Some("1:30"));
+        assert_eq!(format_copy_time(-1.0), None);
+        assert_eq!(format_copy_time(f64::NAN), None);
+
+        assert_eq!(parse_go_to_time("1:30", Some(120.0)), Ok(90.0));
+        assert_eq!(parse_go_to_time("999", Some(120.0)), Ok(120.0));
+        assert_eq!(parse_go_to_time("12.5", None), Ok(12.5));
+        assert_eq!(
+            parse_go_to_time("not-a-time", Some(120.0)),
+            Err("Enter a valid timecode")
+        );
+        assert_eq!(
+            parse_go_to_time("", Some(120.0)),
+            Err("Enter a valid timecode")
         );
     }
 }

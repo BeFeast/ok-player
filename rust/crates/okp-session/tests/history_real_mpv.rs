@@ -38,7 +38,9 @@ impl Store {
                 | Event::PlaylistChanged { .. }
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
-                | Event::ReplayCacheChanged {} => {}
+                | Event::ReplayCacheChanged {}
+                | Event::SeekDetailsChanged {}
+                | Event::SeekPreviewReady { .. } => {}
             }
         }
     }

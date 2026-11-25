@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "command": {
+    "seek_details": {
+      "action": {
+        "toggle_ab_loop": {}
+      }
+    }
+  }
+}

@@ -96,6 +96,12 @@ final class SessionProtocolTests: XCTestCase {
         "chapters/command-rename-bookmark.json": .chapters(action: .renameBookmark(time: 42.5, title: "Climax")),
         "chapters/command-remove-bookmark.json": .chapters(action: .removeBookmark(time: 42.5)),
         "chapters/command-jump-bookmark.json": .chapters(action: .jumpBookmark(time: 42.5)),
+        "seek_details/command-frame-step.json": .seekDetails(action: .frameStep(forward: true)),
+        "seek_details/command-go-to-time.json": .seekDetails(action: .goToTime(text: "1:30")),
+        "seek_details/command-toggle-ab-loop.json": .seekDetails(action: .toggleAbLoop),
+        "seek_details/command-clear-ab-loop.json": .seekDetails(action: .clearAbLoop),
+        "seek_details/command-copy-current-time.json": .seekDetails(action: .copyCurrentTime),
+        "seek_details/command-clear-preview-hover.json": .seekDetails(action: .clearPreviewHover),
     ]
 
     static let replies: [String: DispatchResult] = [
@@ -112,6 +118,30 @@ final class SessionProtocolTests: XCTestCase {
         "chapters/reply-unchanged.json": .chapters(result: .unchanged(message: "Bookmark already here")),
         "chapters/reply-suppressed.json": .chapters(result: .suppressed(message: "Private session — bookmark not saved")),
         "chapters/reply-failed.json": .chapters(result: .failed(message: "Couldn’t save bookmark: Permission denied")),
+        "seek_details/reply-stepped.json": .seekDetails(result: .stepped(target: 5.041666666666667, readout: "00:05 · Frame 121")),
+        "seek_details/reply-jumped.json": .seekDetails(result: .jumped(target: 90.0, readout: "01:30 · Frame 2160")),
+        "seek_details/reply-invalid-timecode.json": .seekDetails(result: .invalidTimecode(message: "Enter a valid timecode")),
+        "seek_details/reply-copied-time.json": .seekDetails(result: .copiedTime(text: "1:30", readout: "Copied 1:30")),
+        "seek_details/reply-ab-loop-updated.json": .seekDetails(result: .abLoopUpdated(
+            abLoop: AbLoopView(
+                a: 4.0,
+                b: 12.0,
+                active: true,
+                looping: true,
+                aLabel: "00:04",
+                bLabel: "00:12",
+                indicator: "A–B 00:04–00:12",
+                markers: [
+                    AbLoopMarker(time: 4.0, fraction: 0.2, kind: .start, label: "A"),
+                    AbLoopMarker(time: 12.0, fraction: 0.6, kind: .end, label: "B"),
+                ],
+                region: AbLoopRegion(startFraction: 0.2, endFraction: 0.6),
+                clipExportReady: true
+            ),
+            notice: "A-B loop: 00:04 - 00:12"
+        )),
+        "seek_details/reply-cleared.json": .seekDetails(result: .cleared),
+        "seek_details/reply-unavailable.json": .seekDetails(result: .unavailable(message: "Open media first")),
     ]
 
     static let queries: [String: Query] = [
@@ -124,6 +154,8 @@ final class SessionProtocolTests: XCTestCase {
         "history/query-privacy.json": .history(query: .privacy),
         "playlist-query.json": .playlist,
         "chapters/query-chapters.json": .chapters,
+        "seek_details/query-seek-details.json": .seekDetails,
+        "seek_details/query-seek-preview.json": .seekPreview(fraction: 0.75),
     ]
 
     func testAudioMetadataReply() throws {
@@ -155,6 +187,11 @@ final class SessionProtocolTests: XCTestCase {
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
             .union(["chapters/query-reply-chapters.json"])
             .union(ReplayCacheProtocolTests.covered.map { "replay_cache/\($0)" })
+            .union([
+                "seek_details/query-reply-seek-details.json",
+                "seek_details/query-reply-seek-preview.json",
+                "seek_details/events-seek-details.json",
+            ])
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }

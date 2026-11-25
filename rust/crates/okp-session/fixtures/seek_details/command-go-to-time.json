@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "seek_details": {
+      "action": {
+        "go_to_time": {
+          "text": "1:30"
+        }
+      }
+    }
+  }
+}

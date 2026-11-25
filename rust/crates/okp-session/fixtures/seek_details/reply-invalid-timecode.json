@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "result": {
+        "invalid_timecode": {
+          "message": "Enter a valid timecode"
+        }
+      }
+    }
+  }
+}

@@ -62,6 +62,13 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         commands.register(CompactMusic.commandID) { [weak self] in self?.music.toggle() }
         commands.register("previous-item") { [weak self] in _ = self?.playlist.step(.previous) }
         commands.register("next-item") { [weak self] in _ = self?.playlist.step(.next) }
+        commands.register("frame-forward") { [weak self] in self?.stepFrame(forward: true) }
+        commands.register("frame-back") { [weak self] in self?.stepFrame(forward: false) }
+        commands.register("go-to-time") { [weak self] in
+            MainActor.assumeIsolated { self?.openGoToTimeSheet() }
+        }
+        commands.register("copy-current-time") { [weak self] in self?.copyCurrentTimeToPasteboard() }
+        commands.register("ab-loop") { [weak self] in self?.toggleAbLoop() }
         commands.register("show-commands") { [weak self] in
             guard let context = self?.commandPopover else { return }
             if !context.dismiss() { context.show() }

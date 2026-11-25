@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "seek_details": {
+      "action": {
+        "frame_step": {
+          "forward": true
+        }
+      }
+    }
+  }
+}

@@ -350,12 +350,12 @@ jobs:
             track_scenarios=(audio-switcher subtitle-switcher)
             queue_scenarios=(queue-show queue-edit queue-single queue-modes-m3u)
             window_scenarios=(window-chrome window-fullscreen window-fit window-float)
-            transport_scenarios=(osc-layout osc-idle-and-pins osc-volume-speed osc-status)
+            transport_scenarios=(osc-layout osc-idle-and-pins osc-volume-speed osc-status osc-seek-and-ab)
             about_scenarios=(about-identity about-geometry)
             open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop open-direct-url open-youtube)
             compact_scenarios=(compact-mini compact-mini-floor compact-music lyrics-sidecar lyrics-lookup)
             integration_scenarios=(ok-player-links system-media-controls integration-browser-and-companion settings-integration integration-replay-cache)
-            chapters_scenarios=(chapters-panel bookmarks)
+            chapters_scenarios=(chapters-panel chapter-thumbnails bookmarks)
             controlled_scenarios=("${window_scenarios[@]}" "${transport_scenarios[@]}" "${track_scenarios[@]}"
                                   settings-shell-appearance settings-playback "${open_scenarios[@]}" context-idle-and-playback command-keyboard
                                   "${about_scenarios[@]}" "${queue_scenarios[@]}" "${compact_scenarios[@]}"

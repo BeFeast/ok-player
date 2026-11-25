@@ -120,6 +120,15 @@ final class ChaptersPane: NSView {
             rowView.onActivate = { [weak self] index in
                 self?.dispatch?(.chapters(action: .select(index: index)))
             }
+            if let path = activeSourcePath, let thumbnails {
+                if let cached = thumbnails.cachedImage(path: path, time: row.time) {
+                    rowView.setThumbnail(cached)
+                } else {
+                    thumbnails.request(path: path, time: row.time) { [weak rowView] image in
+                        rowView?.setThumbnail(image)
+                    }
+                }
+            }
             chapterRows.append(rowView)
             chaptersContainer.addArrangedSubview(rowView)
             rowView.widthAnchor.constraint(equalTo: chaptersContainer.widthAnchor).isActive = true
@@ -404,19 +413,42 @@ final class ChapterRowView: NSView {
     func activate() {
         onActivate?(row.index)
     }
+
+    var hasDecodedThumbnail: Bool { thumbBox.hasImage }
+    var decodedImage: NSImage? { thumbBox.image }
+
+    func setThumbnail(_ image: NSImage?) {
+        thumbBox.setImage(image)
+    }
 }
 
 private final class ChapterThumbBox: NSView {
     var isCurrent = false { didSet { needsDisplay = true } }
+    private let imageView = NSImageView()
     private let icon = NSImageView()
+    private(set) var hasImage = false
+    var image: NSImage? { imageView.image }
 
     init() {
         super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.masksToBounds = true
+
+        imageView.imageScaling = .scaleAxesIndependently
+        imageView.isHidden = true
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageView)
+
         icon.image = UpNextMaterial.symbol("photo", size: 13)
         icon.contentTintColor = UpNextMaterial.muted
         icon.translatesAutoresizingMaskIntoConstraints = false
         addSubview(icon)
         NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
             icon.centerXAnchor.constraint(equalTo: centerXAnchor),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -424,7 +456,16 @@ private final class ChapterThumbBox: NSView {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
+    func setImage(_ image: NSImage?) {
+        hasImage = image != nil
+        imageView.image = image
+        imageView.isHidden = image == nil
+        icon.isHidden = image != nil
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        guard !hasImage else { return }
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
         (isCurrent ? UpNextMaterial.tint(0.10) : NSColor.black.withAlphaComponent(0.06)).setFill()

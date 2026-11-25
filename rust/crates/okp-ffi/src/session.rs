@@ -261,6 +261,31 @@ pub unsafe extern "C" fn okp_session_set_subtitle_clearance(
     })
 }
 
+/// Copy one cached 160×90 native-order BGRx seek-preview frame for `key` into
+/// `output` (`160 * 90 * 4` bytes). Returns false when the session is null,
+/// `key` is invalid, the buffer size is wrong, or the frame is not cached for
+/// the active source generation.
+///
+/// # Safety
+/// `session` must be null or live. `key` must be null or a valid nul-terminated
+/// UTF-8 string. `output` must point to `output_len` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_session_copy_preview_frame(
+    session: *const OkpSession,
+    key: *const c_char,
+    output: *mut u8,
+    output_len: usize,
+) -> bool {
+    let (Some(session), Some(key)) = (unsafe { session.as_ref() }, unsafe { utf8(key) }) else {
+        return false;
+    };
+    if output.is_null() || output_len != okp_session::seek_details::PREVIEW_FRAME_BYTES {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(output, output_len) };
+    session.inner.copy_preview_frame(key, slice)
+}
+
 /// Release a string returned by an `okp_session_*` function. Null is ignored.
 ///
 /// # Safety
@@ -361,6 +386,17 @@ mod tests {
         assert!(!unsafe { okp_session_render(ptr::null(), 16, 16) });
         assert_eq!(unsafe { okp_session_render_report_swap(ptr::null()) }, 0);
         unsafe { okp_session_render_destroy(ptr::null()) };
+        let key = CString::new("g1:t1000").unwrap();
+        let mut frame = vec![7u8; okp_session::seek_details::PREVIEW_FRAME_BYTES];
+        assert!(!unsafe {
+            okp_session_copy_preview_frame(
+                ptr::null(),
+                key.as_ptr(),
+                frame.as_mut_ptr(),
+                frame.len(),
+            )
+        });
+        assert!(frame.iter().all(|&b| b == 7));
     }
 
     #[test]

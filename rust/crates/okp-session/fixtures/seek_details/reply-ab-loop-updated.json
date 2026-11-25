@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "result": {
+        "ab_loop_updated": {
+          "ab_loop": {
+            "a": 4.0,
+            "b": 12.0,
+            "active": true,
+            "looping": true,
+            "a_label": "00:04",
+            "b_label": "00:12",
+            "indicator": "A–B 00:04–00:12",
+            "markers": [
+              {
+                "time": 4.0,
+                "fraction": 0.2,
+                "kind": "start",
+                "label": "A"
+              },
+              {
+                "time": 12.0,
+                "fraction": 0.6,
+                "kind": "end",
+                "label": "B"
+              }
+            ],
+            "region": {
+              "start_fraction": 0.2,
+              "end_fraction": 0.6
+            },
+            "clip_export_ready": true
+          },
+          "notice": "A-B loop: 00:04 - 00:12"
+        }
+      }
+    }
+  }
+}

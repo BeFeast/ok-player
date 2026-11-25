@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_preview": {
+      "preview": {
+        "visible": true,
+        "capability": "local_thumbnail",
+        "source_generation": 3,
+        "fraction": 0.75,
+        "time": 15.0,
+        "time_label": "00:15",
+        "chapter_index": 2,
+        "chapter_title": "The Confrontation",
+        "thumbnail_time": 15.0,
+        "thumbnail_key": "g3:t15000",
+        "thumbnail_ready": true
+      }
+    }
+  }
+}

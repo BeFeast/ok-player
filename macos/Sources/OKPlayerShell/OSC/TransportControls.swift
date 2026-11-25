@@ -14,6 +14,7 @@ final class ScrubberView: NSView {
     var buffered = 0.0 { didSet { if buffered != oldValue { needsDisplay = true } } }
     var ticks: [Double] = [] { didSet { if ticks != oldValue { needsDisplay = true } } }
     var bookmarkTicks: [Double] = [] { didSet { if bookmarkTicks != oldValue { needsDisplay = true } } }
+    var abLoop: AbLoopView? { didSet { if abLoop != oldValue { needsDisplay = true } } }
     var isEnabled = false { didSet { if isEnabled != oldValue { needsDisplay = true } } }
     /// The controls are shown, so the bar may take keyboard focus.
     var allowsFocus = true
@@ -57,6 +58,17 @@ final class ScrubberView: NSView {
         NSBezierPath(roundedRect: span(buffered), xRadius: 2, yRadius: 2).fill()
         (themed ? NSColor.controlAccentColor : PaletteRole.accent.overVideo).setFill()
         NSBezierPath(roundedRect: span(progress), xRadius: 2, yRadius: 2).fill()
+        if let region = abLoop?.region {
+            let startX = track.minX + track.width * CGFloat(Swift.min(Swift.max(region.startFraction, 0), 1))
+            let endX = track.minX + track.width * CGFloat(Swift.min(Swift.max(region.endFraction, 0), 1))
+            let width = Swift.max(2, endX - startX)
+            AbLoopBadgeView.amber.withAlphaComponent(0.42).setFill()
+            NSBezierPath(
+                roundedRect: NSRect(x: startX, y: track.minY - 1, width: width, height: track.height + 2),
+                xRadius: 2,
+                yRadius: 2
+            ).fill()
+        }
         (themed ? NSColor.labelColor : PaletteRole.text.overVideo).setFill()
         for tick in ticks where tick > 0 && tick < 1 {
             let x = track.minX + track.width * CGFloat(tick)
@@ -68,6 +80,25 @@ final class ScrubberView: NSView {
             let mark = NSBezierPath(roundedRect: NSRect(x: x - 1.25, y: track.minY - 3, width: 2.5, height: track.height + 6),
                                     xRadius: 1, yRadius: 1)
             mark.fill()
+        }
+        if let markers = abLoop?.markers, !markers.isEmpty {
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+                .foregroundColor: AbLoopBadgeView.amber.withAlphaComponent(0.98),
+            ]
+            for marker in markers {
+                let x = track.minX + track.width * CGFloat(Swift.min(Swift.max(marker.fraction, 0), 1))
+                AbLoopBadgeView.amber.withAlphaComponent(0.96).setFill()
+                NSBezierPath(
+                    roundedRect: NSRect(x: x - 1.5, y: track.minY - 3.5, width: 3, height: track.height + 7),
+                    xRadius: 1,
+                    yRadius: 1
+                ).fill()
+                let label = NSAttributedString(string: marker.label, attributes: labelAttrs)
+                let labelSize = label.size()
+                let labelX = Swift.min(Swift.max(track.minX, x + 3), track.maxX - labelSize.width)
+                label.draw(at: NSPoint(x: labelX, y: bounds.maxY - labelSize.height))
+            }
         }
         let knob = NSRect(x: span(progress).maxX - 6, y: bounds.midY - 6, width: 12, height: 12)
         (themed ? NSColor.labelColor : PaletteRole.onAccent.overVideo).setFill()

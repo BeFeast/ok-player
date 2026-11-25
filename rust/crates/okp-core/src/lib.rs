@@ -1,3 +1,4 @@
+pub mod ab_loop;
 pub mod acceptance_evidence;
 pub mod app;
 pub mod apt_policy;
@@ -57,6 +58,7 @@ pub mod replay_cache;
 pub mod save_export;
 pub mod screenshot;
 pub mod scribe_subtitles;
+pub mod seek_preview;
 pub mod seek_readout;
 pub mod settings;
 pub mod settings_geometry;

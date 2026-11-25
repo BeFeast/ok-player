@@ -16,6 +16,10 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     var dispatch: ((Command) -> Void)?
     /// The session's transport view, at a drag position when one is given.
     var query: ((Double?) -> TransportView?)?
+    var querySeekDetails: (() -> SeekDetailsView?)?
+    var querySeekPreview: ((Double) -> SeekPreviewView?)?
+    var copyPreviewFrame: ((String) -> NSImage?)?
+    var onClearAbLoop: (() -> Void)?
     var queryLayout: ((Int, [OscSlotMeasure]) -> OscBarLayout?)? {
         didSet { invalidateSlotLayout() }
     }
@@ -52,6 +56,10 @@ final class TransportOverlay: NSView, NSMenuDelegate {
                                      border: PaletteRole.borderSubtle.overVideo, radius: 13)
     let fullscreenButton = TransportOverlay.iconButton("arrow.up.left.and.arrow.down.right", "Enter Full Screen")
     let moreButton = TransportOverlay.iconButton("ellipsis", "More")
+    let seekPreview = SeekPreviewTooltip()
+    let abLoopBadge = AbLoopBadgeView()
+    private(set) var seekDetails: SeekDetailsView?
+    private var hoverAnchorX: CGFloat?
     private(set) var slots: [Slot] = []
     private(set) var collapsed: [Slot] = []
     private var pins: Set<Pin> = []
@@ -84,7 +92,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         buildPanel()
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
-        for view in [scrim, panel, volumeCapsule] { view.isHidden = true }
+        for view in [scrim, panel, volumeCapsule, abLoopBadge, seekPreview] { view.isHidden = true }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(hideTimer:)") }
@@ -113,13 +121,86 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     /// The session reported a batch; `snapshot` is the store's state after it.
     func sessionChanged(_ snapshot: SessionSnapshot) {
-        if self.snapshot.source != snapshot.source || (snapshot.status == .opening && self.snapshot.status != .opening) {
+        let sourceChanged = self.snapshot.source != snapshot.source
+            || (snapshot.status == .opening && self.snapshot.status != .opening)
+        if sourceChanged {
             endScrub()
             closeVolume()
+            hideSeekPreview()
             volumeSuppressed = false
         }
         self.snapshot = snapshot
-        if !suspended { refresh() }
+        if !suspended {
+            refresh()
+            refreshSeekDetails(sourceChanged: sourceChanged)
+        }
+    }
+
+    func refreshSeekDetails(sourceChanged: Bool = false) {
+        guard let view = querySeekDetails?() else { return }
+        let generationChanged = seekDetails?.sourceGeneration != view.sourceGeneration
+        seekDetails = view
+        scrubber.abLoop = view.abLoop
+        abLoopBadge.update(view.abLoop)
+        if sourceChanged || generationChanged {
+            seekPreview.resetForSourceChange(generation: view.sourceGeneration)
+            hoverAnchorX = nil
+        }
+        syncAbLoopBadgeVisibility()
+    }
+
+    private func syncAbLoopBadgeVisibility() {
+        let active = seekDetails?.abLoop.active == true
+        let mapped = surface?.mapped ?? true
+        abLoopBadge.isHidden = !(active && mapped)
+        abLoopBadge.alphaValue = (surface?.hitTestable ?? true) ? 1 : 0
+        if !abLoopBadge.isHidden {
+            positionAbLoopBadge()
+        }
+    }
+
+    func previewFrameReady(key: String, sourceGeneration: UInt64) {
+        guard let image = copyPreviewFrame?(key) else { return }
+        seekPreview.applyDecodedFrame(image, key: key, sourceGeneration: sourceGeneration)
+        if !seekPreview.isHidden {
+            positionSeekPreview()
+        }
+    }
+
+    func hoverScrubber(atFraction fraction: Double) {
+        guard surface?.hitTestable == true, !scrubber.isHidden else {
+            hideSeekPreview()
+            return
+        }
+        let clamped = Swift.min(Swift.max(fraction, 0), 1)
+        let scrubberInSelf = scrubber.convert(scrubber.bounds, to: self)
+        let usable = Swift.max(0, scrubberInSelf.width - 2 * ScrubberView.inset)
+        let anchorX = scrubberInSelf.minX + ScrubberView.inset + usable * CGFloat(clamped)
+        updateSeekPreview(fraction: clamped, anchorX: anchorX)
+    }
+
+    private func updateSeekPreview(fraction: Double, anchorX: CGFloat) {
+        guard let preview = querySeekPreview?(fraction), preview.visible else {
+            hideSeekPreview()
+            return
+        }
+        let image: NSImage? = if preview.thumbnailReady, let key = preview.thumbnailKey {
+            copyPreviewFrame?(key)
+        } else {
+            nil
+        }
+        hoverAnchorX = anchorX
+        seekPreview.show(preview, image: image)
+        positionSeekPreview()
+    }
+
+    func hideSeekPreview() {
+        let wasShown = !seekPreview.isHidden || hoverAnchorX != nil
+        hoverAnchorX = nil
+        seekPreview.hide()
+        if wasShown {
+            dispatch?(.seekDetails(action: .clearPreviewHover))
+        }
     }
 
     func suspend(_ suspend: Bool) {
@@ -128,12 +209,14 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         isHidden = suspend
         if suspend {
             closeVolume()
+            hideSeekPreview()
             endScrub()
             pointerLeft()
             autoHide.update(allowed: false, hideAfter: 0)
         } else {
             noteActivity()
             refresh()
+            refreshSeekDetails()
         }
     }
 
@@ -193,6 +276,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         let next = view.osc.surface(revealed: autoHide.revealed)
         let previous = surface
         surface = next
+        if !next.mapped || !next.hitTestable {
+            hideSeekPreview()
+        }
         if !next.mapped {
             endScrub()
             closeVolume()
@@ -200,6 +286,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
         if next.hitTestable != previous?.hitTestable || next.mapped != previous?.mapped {
             for view in [scrim, panel] { present(view, visible: next.hitTestable, mapped: next.mapped) }
+            syncAbLoopBadgeVisibility()
         }
         updateSubtitleClearance()
         scrubber.allowsFocus = next.focusable
@@ -270,7 +357,20 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         guard surface?.hitTestable == true else { return }
         let overPanel = panel.frame.contains(local)
         setPinned(overPanel, by: .pointer)
-        let overSpeaker = overPanel && muteButton.frame.contains(panel.convert(local, from: self))
+        let inPanel = panel.convert(local, from: self)
+        let overScrubber = overPanel && !scrubber.isHidden && scrubber.frame.contains(inPanel)
+        if overScrubber {
+            let localInScrubber = scrubber.convert(local, from: self)
+            let fraction = TrackGeometry.fraction(
+                atX: Double(localInScrubber.x),
+                width: Double(scrubber.bounds.width),
+                inset: Double(ScrubberView.inset)
+            )
+            updateSeekPreview(fraction: fraction, anchorX: local.x)
+        } else if !scrub.isDragging {
+            hideSeekPreview()
+        }
+        let overSpeaker = overPanel && muteButton.frame.contains(inPanel)
         if !overSpeaker { volumeSuppressed = false }
         if overSpeaker && !volumeSuppressed {
             openVolume()
@@ -287,6 +387,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         pointerInside = false
         volumeSuppressed = false
         showCursor()
+        hideSeekPreview()
         setPinned(false, by: .pointer)
         if !volumeSlider.isPressed && volumeReadout.currentEditor() == nil { scheduleVolumeClose() }
     }
@@ -484,11 +585,14 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         case .began:
             command = scrub.begin(at: fraction, duration: duration)
             setPinned(scrub.isDragging, by: .scrub)
+            if scrub.isDragging { hoverScrubber(atFraction: fraction) }
         case .moved:
             command = scrub.move(to: fraction, duration: duration)
+            if scrub.isDragging { hoverScrubber(atFraction: fraction) }
         case .ended:
             command = scrub.end(at: fraction, duration: duration)
             setPinned(false, by: .scrub)
+            hideSeekPreview()
         }
         if let command { dispatch?(command) }
         refresh()
@@ -555,6 +659,11 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
+        for view in [abLoopBadge, seekPreview] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(view)
+        }
+        abLoopBadge.onClear = { [weak self] in self?.onClearAbLoop?() }
         for view in [panel, volumeCapsule] { view.appearance = NSAppearance(named: .darkAqua) }
         let fill = panel.widthAnchor.constraint(equalTo: widthAnchor, constant: -32)
         fill.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10)
@@ -651,6 +760,29 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             volumeWick.frame = NSRect(x: 8, y: 3, width: 18, height: 3)
         }
         if !volumeCapsule.isHidden { positionVolume() }
+        if !abLoopBadge.isHidden { positionAbLoopBadge() }
+        if !seekPreview.isHidden { positionSeekPreview() }
+    }
+
+    private func positionSeekPreview() {
+        guard let anchorX = hoverAnchorX else { return }
+        let size = seekPreview.preferredSize()
+        let width = Swift.max(size.width, 48)
+        let height = Swift.max(size.height, 28)
+        let maxX = Swift.max(8, bounds.width - width - 8)
+        let left = Swift.min(Swift.max(8, anchorX - width / 2), maxX)
+        let top = panel.frame.maxY + 10
+        seekPreview.frame = NSRect(x: left.rounded(), y: top.rounded(), width: width.rounded(), height: height.rounded())
+    }
+
+    private func positionAbLoopBadge() {
+        let size = abLoopBadge.preferredSize()
+        let width = Swift.max(size.width, 64)
+        let height = Swift.max(size.height, 24)
+        let left = Swift.min(Swift.max(8, panel.frame.minX + 10), Swift.max(8, bounds.width - width - 8))
+        let top = panel.frame.maxY + 10
+        abLoopBadge.frame = NSRect(x: left.rounded(), y: top.rounded(), width: width.rounded(), height: height.rounded())
+        abLoopBadge.layoutSubtreeIfNeeded()
     }
 
     private var capsuleRect: NSRect { volumeCapsule.convert(volumeCapsule.bounds, to: self) }

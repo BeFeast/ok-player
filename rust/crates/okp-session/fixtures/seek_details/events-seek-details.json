@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "events": [
+    {
+      "seek_details_changed": {}
+    },
+    {
+      "seek_preview_ready": {
+        "key": "g3:t15000",
+        "source_generation": 3
+      }
+    }
+  ]
+}

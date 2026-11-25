@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use okp_core::playlist::PlaylistItem;
 use okp_core::url_resolver::ResolvedUrlStream;
 use okp_mpv::{
-    Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track, VideoDimensions,
+    AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track,
+    VideoDimensions,
 };
 
 use crate::protocol::{
@@ -33,6 +34,7 @@ pub(crate) struct Observation {
     pub(crate) title: Option<String>,
     pub(crate) video: Option<VideoDimensions>,
     pub(crate) audio_metadata: Option<okp_mpv::AudioMetadata>,
+    pub(crate) ab_loop: AbLoopState,
 }
 
 pub(crate) trait Engine: Send + Sync {
@@ -87,6 +89,21 @@ pub(crate) trait Engine: Send + Sync {
             },
             0,
         )
+    }
+
+    /// Step playback by one frame (`forward` = `.`, `!forward` = `,`).
+    fn frame_step(&self, _forward: bool, _request_id: u64) -> Result<(), String> {
+        Err("frame stepping is unavailable on this engine".to_owned())
+    }
+
+    /// Cycle A–B loop (`ab-loop`) and return the resulting endpoints.
+    fn toggle_ab_loop(&self) -> Result<AbLoopState, String> {
+        Err("A-B loop is unavailable on this engine".to_owned())
+    }
+
+    /// Clear both A–B loop endpoints and return the cleared state.
+    fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
+        Err("A-B loop is unavailable on this engine".to_owned())
     }
 
     fn observe(&self) -> Observation;
@@ -215,7 +232,7 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
         // would carry into the next file (which may then have nothing to play).
         (
             "reset-on-next-file".to_owned(),
-            "aid,sid,sub-delay".to_owned(),
+            "aid,sid,sub-delay,ab-loop-a,ab-loop-b".to_owned(),
         ),
         // The pinned macOS runtime has no Lua, so it exposes no osc option.
         #[cfg(not(target_os = "macos"))]
@@ -312,6 +329,9 @@ impl Engine for MpvEngine {
             Command::Chapters { .. } => {
                 return Err("a chapters action is not an engine command".to_owned());
             }
+            Command::SeekDetails { .. } => {
+                return Err("a seek details action is not an engine command".to_owned());
+            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {
@@ -360,6 +380,29 @@ impl Engine for MpvEngine {
         let _ = self.mpv.stop_sync();
     }
 
+    fn frame_step(&self, forward: bool, request_id: u64) -> Result<(), String> {
+        let result = if forward {
+            self.mpv.frame_step_async_with_userdata(request_id)
+        } else {
+            self.mpv.frame_back_step_async_with_userdata(request_id)
+        };
+        result.map_err(|error| error.to_string())
+    }
+
+    fn toggle_ab_loop(&self) -> Result<AbLoopState, String> {
+        self.mpv
+            .toggle_ab_loop()
+            .map_err(|error| error.to_string())?;
+        self.mpv.ab_loop_state().map_err(|error| error.to_string())
+    }
+
+    fn clear_ab_loop(&self) -> Result<AbLoopState, String> {
+        self.mpv
+            .clear_ab_loop()
+            .map_err(|error| error.to_string())?;
+        self.mpv.ab_loop_state().map_err(|error| error.to_string())
+    }
+
     fn observe(&self) -> Observation {
         let engine = &self.mpv;
         let diagnostics = engine.observed_playback_diagnostics();
@@ -374,6 +417,7 @@ impl Engine for MpvEngine {
             title: engine.observed_media_info().map(|info| info.title),
             video: engine.observed_video_dimensions(),
             audio_metadata: engine.observed_audio_metadata(),
+            ab_loop: engine.observed_ab_loop_state(),
         }
     }
 

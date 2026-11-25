@@ -38,6 +38,9 @@ pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMod
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };
+pub use crate::seek_details::{
+    AbLoopView, SeekDetailsAction, SeekDetailsActionResult, SeekDetailsView, SeekPreviewView,
+};
 pub use crate::settings::{
     AppearanceSelection, GaplessSettingView, PlaybackSettingsView, SettingsDestination,
     SettingsSearchHit, SettingsView,
@@ -258,6 +261,10 @@ pub enum Command {
     ReplayCache {
         action: ReplayCacheAction,
     },
+    /// Frame stepping, Go to Time, Copy current time, A–B loop, and seek preview hover cleanup.
+    SeekDetails {
+        action: SeekDetailsAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +298,7 @@ pub struct DispatchReply {
     pub result: DispatchResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DispatchResult {
     /// Validated and handed to the engine. A later `error` event with the same
@@ -314,6 +321,8 @@ pub enum DispatchResult {
     History { result: HistoryActionResult },
     /// The answer to a bookmark mutation inside a `chapters` command.
     Chapters { result: ChaptersActionResult },
+    /// The answer to a `seek_details` command.
+    SeekDetails { result: SeekDetailsActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report
     /// the effect.
@@ -444,6 +453,10 @@ pub enum Query {
     QueueView {},
     /// The Chapters & Bookmarks panel and OSC chapter arrows.
     Chapters {},
+    /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
+    SeekDetails {},
+    /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction` (`0..=1`).
+    SeekPreview { fraction: f64 },
     /// What the transport controls show for that state; with `at`, the time
     /// readout at that position instead of the playhead (a scrubber drag).
     Transport {
@@ -558,6 +571,12 @@ pub enum QueryResult {
     Chapters {
         view: ChaptersView,
     },
+    SeekDetails {
+        view: SeekDetailsView,
+    },
+    SeekPreview {
+        preview: SeekPreviewView,
+    },
     Transport {
         transport: TransportView,
     },
@@ -668,6 +687,13 @@ pub enum Event {
     LyricsChanged {},
     /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
     ReplayCacheChanged {},
+    /// A–B loop, source generation, or seek details changed (query `seek_details` again).
+    SeekDetailsChanged {},
+    /// A requested seek-preview thumbnail decoded for `source_generation` and is ready to copy.
+    SeekPreviewReady {
+        key: String,
+        source_generation: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +895,7 @@ pub(crate) enum Route<'a> {
     Playlist(&'a PlaylistAction),
     Lyrics(&'a LyricsAction),
     Chapters(&'a ChaptersAction),
+    SeekDetails(&'a SeekDetailsAction),
     Settings,
     UrlResolver,
     Integration,
@@ -933,6 +960,7 @@ impl Command {
             Self::Playlist { action } => return Route::Playlist(action),
             Self::Lyrics { action } => return Route::Lyrics(action),
             Self::Chapters { action } => return Route::Chapters(action),
+            Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {

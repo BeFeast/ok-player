@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "result": {
+    "seek_details": {
+      "result": {
+        "stepped": {
+          "target": 5.041666666666667,
+          "readout": "00:05 · Frame 121"
+        }
+      }
+    }
+  }
+}

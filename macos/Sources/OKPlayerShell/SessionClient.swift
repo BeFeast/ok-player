@@ -46,6 +46,9 @@ final class SessionStore {
             case .replayCacheChanged:
                 // Handled by PlayerSettings; nothing to keep in the store.
                 break
+            case .seekDetailsChanged, .seekPreviewReady:
+                // Handled by TransportOverlay; nothing to keep in the store.
+                break
             case .error(_, let message, _):
                 lastError = message
             case .shutdown:

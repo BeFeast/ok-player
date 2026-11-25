@@ -53,7 +53,9 @@ impl Store {
                 | Event::History { .. }
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
-                | Event::ReplayCacheChanged {} => {}
+                | Event::ReplayCacheChanged {}
+                | Event::SeekDetailsChanged {}
+                | Event::SeekPreviewReady { .. } => {}
             }
         }
     }
@@ -224,7 +226,9 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::History { .. }
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
-                | Event::ReplayCacheChanged {} => {}
+                | Event::ReplayCacheChanged {}
+                | Event::SeekDetailsChanged {}
+                | Event::SeekPreviewReady { .. } => {}
             }
         }
         state.status == Status::Ended
