@@ -40,7 +40,8 @@ impl Store {
                 | Event::LyricsChanged {}
                 | Event::ReplayCacheChanged {}
                 | Event::SeekDetailsChanged {}
-                | Event::SeekPreviewReady { .. } => {}
+                | Event::SeekPreviewReady { .. }
+                | Event::Screenshot { .. } => {}
             }
         }
     }

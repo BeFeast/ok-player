@@ -86,6 +86,17 @@ pub struct mpv_node_list {
 }
 
 #[repr(C)]
+pub struct mpv_byte_array {
+    pub data: *mut c_void,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub struct mpv_event_command {
+    pub result: mpv_node,
+}
+
+#[repr(C)]
 pub struct mpv_event_log_message {
     pub prefix: *const c_char,
     pub level: *const c_char,
@@ -146,6 +157,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 pub const MPV_FORMAT_NODE: c_int = 6;
 pub const MPV_FORMAT_NODE_ARRAY: c_int = 7;
 pub const MPV_FORMAT_NODE_MAP: c_int = 8;
+pub const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
 pub const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
 pub const GL_VIEWPORT: c_uint = 0x0BA2;
 
@@ -184,6 +196,11 @@ unsafe extern "C" {
         ctx: *mut mpv_handle,
         reply_userdata: u64,
         args: *const *const c_char,
+    ) -> c_int;
+    pub fn mpv_command_node_async(
+        ctx: *mut mpv_handle,
+        reply_userdata: u64,
+        args: *mut mpv_node,
     ) -> c_int;
     pub fn mpv_observe_property(
         ctx: *mut mpv_handle,

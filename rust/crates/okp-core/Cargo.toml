@@ -11,6 +11,7 @@ signed-updates = ["dep:sequoia-openpgp"]
 
 [dependencies]
 base64 = "0.22.1"
+image.workspace = true
 libc.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

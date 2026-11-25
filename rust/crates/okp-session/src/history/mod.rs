@@ -306,7 +306,8 @@ impl SessionHistory {
             | Command::SetUriSchemeHandling { .. }
             | Command::Chapters { .. }
             | Command::ReplayCache { .. }
-            | Command::SeekDetails { .. } => return,
+            | Command::SeekDetails { .. }
+            | Command::Screenshot { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next

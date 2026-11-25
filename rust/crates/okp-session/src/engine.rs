@@ -106,6 +106,11 @@ pub(crate) trait Engine: Send + Sync {
         Err("A-B loop is unavailable on this engine".to_owned())
     }
 
+    /// Capture the current video frame (clean or with subtitles) as raw pixels asynchronously.
+    fn screenshot_raw(&self, _include_subtitles: bool, _request_id: u64) -> Result<(), String> {
+        Err("screenshots are unavailable on this engine".to_owned())
+    }
+
     fn observe(&self) -> Observation;
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
@@ -332,6 +337,9 @@ impl Engine for MpvEngine {
             Command::SeekDetails { .. } => {
                 return Err("a seek details action is not an engine command".to_owned());
             }
+            Command::Screenshot { .. } => {
+                return Err("a screenshot action is not an engine command".to_owned());
+            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {
@@ -401,6 +409,12 @@ impl Engine for MpvEngine {
             .clear_ab_loop()
             .map_err(|error| error.to_string())?;
         self.mpv.ab_loop_state().map_err(|error| error.to_string())
+    }
+
+    fn screenshot_raw(&self, include_subtitles: bool, request_id: u64) -> Result<(), String> {
+        self.mpv
+            .screenshot_raw_async_with_userdata(include_subtitles, request_id)
+            .map_err(|error| error.to_string())
     }
 
     fn observe(&self) -> Observation {

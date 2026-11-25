@@ -40,6 +40,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let upNext = UpNextController()
     /// Audio and subtitle popovers, the subtitle file panel, the delay and size keys.
     let tracks = TrackControls()
+    /// Clean/subtitled screenshots and clipboard frame copy (Screenshots/).
+    let screenshots = ScreenshotController()
     var client: SessionClient?
     /// Where opened, dropped and Finder-opened files go (Open/).
     let openRouter = OpenRouter()
@@ -194,6 +196,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         behaviour.onPinChanged = { [weak self] pinned in self?.pinItem.state = pinned ? .on : .off }
         tracks.install(in: osc, over: root)
         osc.addTrailingControl(upNext.button, id: "chapters")
+        osc.addTrailingControl(screenshots.button, id: "screenshot")
         osc.installVolume(in: root, above: upNext.panel)
         osc.moreActions = { [weak self] in self?.oscMenuActions() ?? [] }
         osc.collapsesSlots = verification?.control != "slot_collapse_disabled"
@@ -241,6 +244,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.onRetry = { [weak self] source in self?.play(source) }
         statusLayer.onOpenAnother = { [weak self] in self?.openFile() }
         statusLayer.onToast = { [weak self] text in self?.smokeRun?.toastShown(text) }
+        statusLayer.onRevealSavedScreenshot = { [weak self] path in self?.revealSavedScreenshotInFinder(path) }
         // The track readouts (delay, size, a subtitle file that did not load) are toasts.
         tracks.toast = { [weak self] text in self?.statusLayer.show(toast: text) }
         // The title bar's traffic lights and title strip show and hide with the
@@ -351,6 +355,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.verification?.control != "track_pin_disabled" else { return }
             self.osc.setPinned(hold, by: .tracks)
         }
+        screenshots.dispatch = { [weak client] command in
+            client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        }
+        screenshots.onCaptureDispatched = { [weak self] in self?.video?.renderForScreenshot() }
+        screenshots.onSettingsChanged = { [weak self] in self?.settings.refreshScreenshots() }
+        screenshots.showToast = { [weak self] message in self?.statusLayer.show(toast: message) }
+        screenshots.showSavedToast = { [weak self] path, displayPath, thumbnail in
+            self?.statusLayer.showSavedScreenshotToast(path: path, displayPath: displayPath, thumbnail: thumbnail)
+        }
+        screenshots.showClipboardToast = { [weak self] text, thumbnail in
+            self?.statusLayer.show(toast: text, thumbnail: thumbnail)
+        }
+        screenshots.forceCleanModeForVerification = verification?.control == "screenshot_subtitles_omitted"
         osc.onPrevious = { [weak self] in self?.upNext.stepChapter(.previous) }
         osc.onNext = { [weak self] in self?.upNext.stepChapter(.next) }
         osc.focusReturn = video
@@ -475,6 +492,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pasteboard.setString(text, forType: .string)
     }
 
+    func revealSavedScreenshotInFinder(_ path: String) {
+        switch fileReveal.reveal(path: path) {
+        case .success:
+            statusLayer.show(toast: "Opened file location")
+        case .failure(.missingOnDisk):
+            statusLayer.show(toast: "Screenshot no longer exists")
+        case .failure(let error):
+            statusLayer.show(toast: error.userMessage)
+        }
+    }
+
     @MainActor
     func openGoToTimeSheet() {
         guard let client, let window else { return }
@@ -587,10 +615,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 osc.refreshSeekDetails()
             case .seekPreviewReady(let key, let sourceGeneration):
                 osc.previewFrameReady(key: key, sourceGeneration: sourceGeneration)
+            case .screenshot(let screenshotEvent):
+                screenshots.handle(screenshotEvent)
             default:
                 break
             }
         }
+        screenshots.sessionChanged(presented)
         tracks.sessionChanged(snapshot)
         prompt.isHidden = snapshot.source != nil || !statusLayer.display.isClear
         updateWelcome(snapshot)

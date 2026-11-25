@@ -9,8 +9,8 @@ pub mod version;
 pub use player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, InfoRow,
     InfoSection, InfoTrack, MediaInfo, Mpv, MpvError, MpvEvent, NativeWaylandDisplay,
-    OpenGlRenderer, PlaybackDiagnostics, PlaybackState, RenderTargetSize, RenderUpdate,
-    RenderUpdateHandle, Track, TrackKind, VideoDimensions, WaylandDmabufTarget,
+    OpenGlRenderer, PlaybackDiagnostics, PlaybackState, RawScreenshot, RenderTargetSize,
+    RenderUpdate, RenderUpdateHandle, Track, TrackKind, VideoDimensions, WaylandDmabufTarget,
     WaylandPresentationFeedback, current_render_target_size, error_description,
     resolve_render_target_size, software_render_format,
 };

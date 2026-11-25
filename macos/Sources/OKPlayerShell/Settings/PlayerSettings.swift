@@ -11,6 +11,7 @@ final class PlayerSettings {
     private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
     private(set) var historyEntryCount: UInt64 = 0
     private(set) var playback: PlaybackSettingsState = .default
+    private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
@@ -18,6 +19,7 @@ final class PlayerSettings {
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
     var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
     var writeReplayCacheLimit: ((UInt64) -> Result<ReplayCacheView, SessionClientError>)?
+    var chooseScreenshotFolder: ((String) -> String?)?
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     let updates = PlayerUpdates()
@@ -29,9 +31,17 @@ final class PlayerSettings {
         applyAppearance()
         window?.showTheme(theme, problem: nil)
         window?.showPlayback(playback, problem: nil)
+        refreshScreenshots()
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
+    }
+
+    func refreshScreenshots(problem: String? = nil) {
+        if case .screenshotSettings(let view)? = client?.query(.screenshotSettings) {
+            screenshotSettings = view
+        }
+        window?.showScreenshots(screenshotSettings, problem: problem)
     }
 
     func refreshIntegration(problem: String? = nil) {
@@ -77,6 +87,9 @@ final class PlayerSettings {
             made.onSelectRetention = { [weak self] choice in self?.selectRetention(choice) }
             made.onClearHistory = { [weak self] in self?.onClearHistory?() }
             made.onUpdatePlayback = { [weak self] patch in self?.updatePlayback(patch) }
+            made.onSelectScreenshotFormat = { [weak self] format in self?.setScreenshotFormat(format) }
+            made.onChooseScreenshotDirectory = { [weak self] in self?.pickScreenshotDirectory() }
+            made.onResetScreenshotDirectory = { [weak self] in self?.resetScreenshotDirectory() }
             made.onToggleUriScheme = { [weak self] enabled in self?.setUriSchemeHandling(enabled) }
             made.onRefreshIntegration = { [weak self] in
                 self?.refreshIntegration()
@@ -104,6 +117,7 @@ final class PlayerSettings {
             window?.showTheme(state.theme, problem: nil)
             window?.showPlayback(playback, problem: nil)
         }
+        refreshScreenshots()
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
@@ -290,6 +304,75 @@ final class PlayerSettings {
             refreshReplayCache(problem: message)
         default:
             refreshReplayCache(problem: "Could not clear replay cache.")
+        }
+    }
+
+    func setScreenshotFormat(_ format: ScreenshotFormat) {
+        switch client?.dispatch(.screenshot(action: .setSettings(format: format, directory: nil, resetDirectory: false))) {
+        case .screenshot(result: .done(let updated))?:
+            screenshotSettings = updated
+            window?.showScreenshots(updated, problem: nil)
+            window?.showScreenshotsFeedback("Format set to \(updated.format.label)")
+        case .screenshot(result: .unavailable(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
+            refreshScreenshots(problem: message)
+        default:
+            refreshScreenshots(problem: "Could not update screenshot format.")
+        }
+    }
+
+    func setScreenshotDirectory(_ path: String) {
+        switch client?.dispatch(.screenshot(action: .setSettings(format: nil, directory: path, resetDirectory: false))) {
+        case .screenshot(result: .done(let updated))?:
+            screenshotSettings = updated
+            window?.showScreenshots(updated, problem: nil)
+            window?.showScreenshotsFeedback("Screenshot folder updated")
+        case .screenshot(result: .unavailable(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
+            refreshScreenshots(problem: message)
+        default:
+            refreshScreenshots(problem: "Could not update screenshot folder.")
+        }
+    }
+
+    func resetScreenshotDirectory() {
+        switch client?.dispatch(.screenshot(action: .setSettings(format: nil, directory: nil, resetDirectory: true))) {
+        case .screenshot(result: .done(let updated))?:
+            screenshotSettings = updated
+            window?.showScreenshots(updated, problem: nil)
+            window?.showScreenshotsFeedback("Using default screenshot folder")
+        case .screenshot(result: .unavailable(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
+            refreshScreenshots(problem: message)
+        default:
+            refreshScreenshots(problem: "Could not reset screenshot folder.")
+        }
+    }
+
+    private func pickScreenshotDirectory() {
+        let initial = screenshotSettings.effectiveDirectory.isEmpty
+            ? screenshotSettings.defaultDirectory
+            : screenshotSettings.effectiveDirectory
+        if let picker = chooseScreenshotFolder {
+            if let chosen = picker(initial) {
+                setScreenshotDirectory(chosen)
+            }
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Screenshot Folder"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if !initial.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initial, isDirectory: true)
+        }
+        if let parent = window {
+            panel.beginSheetModal(for: parent) { [weak self] response in
+                guard response == .OK, let path = panel.url?.path else { return }
+                self?.setScreenshotDirectory(path)
+            }
+        } else if panel.runModal() == .OK, let path = panel.url?.path {
+            setScreenshotDirectory(path)
         }
     }
 }

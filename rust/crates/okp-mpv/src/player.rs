@@ -356,6 +356,15 @@ pub enum TrackKind {
 /// read and can drop a stale event whose source has already been superseded.
 /// Not `Copy` because `path` is a `String`.
 /// Not `Eq` because `EndFile::last_duration` is an `f64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawScreenshot {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    /// Raw pixel rows in libmpv's `bgr0` format (4 bytes per pixel: B, G, R, unused).
+    pub bgr0: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MpvEvent {
     /// libmpv logged a decoder problem while the source was open. This is
@@ -379,6 +388,10 @@ pub enum MpvEvent {
     CommandReply {
         request_id: u64,
         error: c_int,
+    },
+    ScreenshotRawReply {
+        request_id: u64,
+        frame: RawScreenshot,
     },
     FileLoaded {
         video_dimensions: Option<VideoDimensions>,
@@ -1986,8 +1999,18 @@ impl Mpv {
         path: &Path,
         include_subtitles: bool,
     ) -> Result<u64, MpvError> {
-        let path = path.to_string_lossy();
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        self.screenshot_to_file_async_with_userdata(path, include_subtitles, request_id)?;
+        Ok(request_id)
+    }
+
+    pub fn screenshot_to_file_async_with_userdata(
+        &self,
+        path: &Path,
+        include_subtitles: bool,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let path = path.to_string_lossy();
         self.command_async_with_userdata(
             &[
                 "screenshot-to-file",
@@ -1995,8 +2018,45 @@ impl Mpv {
                 screenshot_mode(include_subtitles),
             ],
             request_id,
-        )?;
-        Ok(request_id)
+        )
+    }
+
+    /// Capture the current frame in memory via libmpv's `screenshot-raw` command,
+    /// returning raw `bgr0` pixels in `MpvEvent::ScreenshotRawReply` without
+    /// depending on FFmpeg image encoders compiled into libmpv.
+    pub fn screenshot_raw_async_with_userdata(
+        &self,
+        include_subtitles: bool,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let cmd = CString::new("screenshot-raw")?;
+        let mode = CString::new(screenshot_mode(include_subtitles))?;
+        let mut values = [
+            ffi::mpv_node {
+                value: ffi::mpv_node_value {
+                    string: cmd.as_ptr().cast_mut(),
+                },
+                format: ffi::MPV_FORMAT_STRING,
+            },
+            ffi::mpv_node {
+                value: ffi::mpv_node_value {
+                    string: mode.as_ptr().cast_mut(),
+                },
+                format: ffi::MPV_FORMAT_STRING,
+            },
+        ];
+        let mut list = ffi::mpv_node_list {
+            num: values.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut args = ffi::mpv_node {
+            value: ffi::mpv_node_value {
+                list: &mut list as *mut ffi::mpv_node_list,
+            },
+            format: ffi::MPV_FORMAT_NODE_ARRAY,
+        };
+        check(unsafe { ffi::mpv_command_node_async(self.handle.as_ptr(), request_id, &mut args) })
     }
 
     pub fn set_volume(&self, volume: f64) -> Result<(), MpvError> {

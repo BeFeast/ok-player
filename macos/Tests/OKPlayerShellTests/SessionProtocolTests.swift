@@ -192,6 +192,7 @@ final class SessionProtocolTests: XCTestCase {
                 "seek_details/query-reply-seek-preview.json",
                 "seek_details/events-seek-details.json",
             ])
+            .union(ScreenshotTests.fixtures)
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }

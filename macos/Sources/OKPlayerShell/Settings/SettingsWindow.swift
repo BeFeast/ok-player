@@ -24,6 +24,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var shownHistoryEntryCount: UInt64 = 0
     private(set) var playbackState: PlaybackSettingsState
     private(set) var playbackPane: PlaybackSettingsPane?
+    private(set) var screenshotSettings: ScreenshotSettingsView = .default
+    private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
@@ -32,6 +34,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private var saveProblem: String?
     private var privacyProblem: String?
     private var playbackProblem: String?
+    private var screenshotProblem: String?
     private var integrationProblem: String?
     private var replayCacheProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
@@ -40,6 +43,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onSelectRetention: ((HistoryRetention) -> Void)?
     var onClearHistory: (() -> Void)?
     var onUpdatePlayback: ((PlaybackSettingsPatch) -> Void)?
+    var onSelectScreenshotFormat: ((ScreenshotFormat) -> Void)?
+    var onChooseScreenshotDirectory: (() -> Void)?
+    var onResetScreenshotDirectory: (() -> Void)?
     var onToggleUriScheme: ((Bool) -> Void)?
     var onRefreshIntegration: (() -> Void)?
     var onCopyIntegrationDiagnostics: (() -> Void)?
@@ -155,6 +161,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let hits = search(text)
         aboutPane = nil
         playbackPane = nil
+        videoPane = nil
         integrationPane = nil
         replayCachePane = nil
         resultButtons = hits.map { hit in
@@ -199,6 +206,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
         aboutPane = nil
         playbackPane = nil
+        videoPane = nil
         integrationPane = nil
         replayCachePane = nil
         if destination.available && selectedPage == .appearance {
@@ -208,6 +216,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.show(playbackState, problem: playbackProblem)
             pane.onUpdate = { [weak self] patch in self?.onUpdatePlayback?(patch) }
             playbackPane = pane
+            content.setRows([pane])
+        } else if destination.available && selectedPage == .video {
+            let pane = VideoSettingsPane(view: screenshotSettings)
+            pane.show(screenshotSettings, problem: screenshotProblem)
+            pane.onSelectFormat = { [weak self] format in self?.onSelectScreenshotFormat?(format) }
+            pane.onChooseDirectory = { [weak self] in self?.onChooseScreenshotDirectory?() }
+            pane.onResetDirectory = { [weak self] in self?.onResetScreenshotDirectory?() }
+            videoPane = pane
             content.setRows([pane])
         } else if destination.available && selectedPage == .integration {
             let pane = IntegrationSettingsPane(status: integrationStatus)
@@ -316,6 +332,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackState = state
         playbackProblem = problem
         playbackPane?.show(state, problem: problem)
+    }
+
+    func showScreenshots(_ view: ScreenshotSettingsView, problem: String?) {
+        screenshotSettings = view
+        screenshotProblem = problem
+        videoPane?.show(view, problem: problem)
+    }
+
+    func showScreenshotsFeedback(_ message: String?) {
+        videoPane?.showFeedback(message)
     }
 
     func showIntegration(_ status: IntegrationStatusView, problem: String?) {

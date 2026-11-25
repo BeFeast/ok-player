@@ -38,6 +38,10 @@ pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMod
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };
+pub use crate::screenshots::{
+    ScreenshotAction, ScreenshotActionResult, ScreenshotEvent, ScreenshotFormatOption,
+    ScreenshotSettingsView,
+};
 pub use crate::seek_details::{
     AbLoopView, SeekDetailsAction, SeekDetailsActionResult, SeekDetailsView, SeekPreviewView,
 };
@@ -265,6 +269,10 @@ pub enum Command {
     SeekDetails {
         action: SeekDetailsAction,
     },
+    /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
+    Screenshot {
+        action: ScreenshotAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +331,8 @@ pub enum DispatchResult {
     Chapters { result: ChaptersActionResult },
     /// The answer to a `seek_details` command.
     SeekDetails { result: SeekDetailsActionResult },
+    /// The answer to a `screenshot` command.
+    Screenshot { result: ScreenshotActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report
     /// the effect.
@@ -508,6 +518,8 @@ pub enum Query {
     IntegrationStatus { probe: IntegrationProbe },
     /// Current replay-cache status, active-source coverage, storage usage, and limits.
     ReplayCache {},
+    /// Persisted screenshot format and save destination preferences.
+    ScreenshotSettings {},
 }
 
 /// `{"schema_version":1,"result":{...}}`, the answer to a query.
@@ -622,6 +634,9 @@ pub enum QueryResult {
     ReplayCache {
         replay_cache: ReplayCacheView,
     },
+    ScreenshotSettings {
+        settings: ScreenshotSettingsView,
+    },
     Rejected {
         reason: RejectReason,
         message: String,
@@ -693,6 +708,10 @@ pub enum Event {
     SeekPreviewReady {
         key: String,
         source_generation: u64,
+    },
+    /// Asynchronous screenshot lifecycle event (dispatched, saved, clipboard ready, canceled, failed, settings changed).
+    Screenshot {
+        event: ScreenshotEvent,
     },
 }
 
@@ -896,6 +915,7 @@ pub(crate) enum Route<'a> {
     Lyrics(&'a LyricsAction),
     Chapters(&'a ChaptersAction),
     SeekDetails(&'a SeekDetailsAction),
+    Screenshot(&'a ScreenshotAction),
     Settings,
     UrlResolver,
     Integration,
@@ -961,6 +981,7 @@ impl Command {
             Self::Lyrics { action } => return Route::Lyrics(action),
             Self::Chapters { action } => return Route::Chapters(action),
             Self::SeekDetails { action } => return Route::SeekDetails(action),
+            Self::Screenshot { action } => return Route::Screenshot(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {

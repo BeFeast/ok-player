@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "events": [
+    {
+      "screenshot": {
+        "event": {
+          "capture_dispatched": {
+            "request_id": 4611686018427387905
+          }
+        }
+      }
+    },
+    {
+      "screenshot": {
+        "event": {
+          "saved": {
+            "request_id": 4611686018427387905,
+            "path": "/Users/example/Pictures/OK Player/clip-00m04s-1700000000000.png",
+            "display_path": "/Users/example/Pictures/OK Player/clip-00m04s-1700000000000.png",
+            "mode": "with_subtitles",
+            "format": "png"
+          }
+        }
+      }
+    },
+    {
+      "screenshot": {
+        "event": {
+          "clipboard_ready": {
+            "request_id": 4611686018427387906,
+            "path": "/Users/example/Library/Caches/uk.oklabs.ok-player/screenshots/.ok-player-clipboard-frame-1.png"
+          }
+        }
+      }
+    },
+    {
+      "screenshot": {
+        "event": {
+          "canceled": {
+            "request_id": 4611686018427387907,
+            "message": "Screenshot canceled"
+          }
+        }
+      }
+    },
+    {
+      "screenshot": {
+        "event": {
+          "failed": {
+            "request_id": 4611686018427387908,
+            "message": "Couldn't save screenshot to /readonly: permission denied"
+          }
+        }
+      }
+    },
+    {
+      "screenshot": {
+        "event": {
+          "settings_changed": {}
+        }
+      }
+    }
+  ]
+}

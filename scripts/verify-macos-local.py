@@ -115,6 +115,10 @@ ACTION_CONTROLS = {
         "replay_cache_hit_disabled",
         {"integration_replay_cache:cached_hit_and_coverage"},
     ),
+    "capture-clean-and-subtitled": (
+        "screenshot_subtitles_omitted",
+        {"capture_clean_and_subtitled:subtitled_differs_from_clean"},
+    ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
@@ -129,6 +133,7 @@ OPEN_FIXTURE = "open-preview.mp4"
 HISTORY_FIXTURE = "history-preview.mkv"
 FIXTURE_SUBTITLES = {
     "subtitle-lift.mp4": (".srt",),
+    "capture-subtitled.mp4": (".srt",),
     "A Serious Man (2009) {tmdb-12573}.mp4": (".en.hi.srt", ".he.srt", ".ru.hi.srt"),
 }
 # Keep both lines active across the exact seeks and the real OSC timeout.
@@ -202,7 +207,9 @@ def read_scenario(path):
                "replay_cache_capture_and_hit", "replay_cache_evict_miss_privacy_clear",
                "seek_thumb_open_and_hover_rapid", "seek_thumb_switch_to_stream",
                "seek_ab_readout_scrub_and_step", "seek_ab_set_loop_and_capture",
-               "seek_ab_verify_loop_clear_and_live"}
+               "seek_ab_verify_loop_clear_and_live",
+               "screenshot_clean_and_subtitled", "screenshot_clipboard_copy",
+               "screenshot_settings_and_errors"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -247,7 +254,8 @@ def read_scenario(path):
                                            "music_hidden", "music_queue", "music_placeholder", "music_video",
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
-                                           "integration_evidence", "integration_settings"}
+                                           "integration_evidence", "integration_settings",
+                                           "screenshot_evidence", "screenshot_settings"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -1418,7 +1426,14 @@ def replay_cache_fixture(video, folder):
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
-    env.update({"TZ": "UTC", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"})
+    env.update({
+        "TZ": "UTC",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "OKP_PICTURES_DIR": str(profile / "pictures"),
+    })
+    if scenario.stem == "capture-clean-and-subtitled":
+        env["OKP_SCREENSHOT_TIMESTAMP_MS"] = "1700000000000"
     env.update(extra_env or {})
     argv = [executable, f"--verify-scenario={scenario}", f"--verify-fixture={video}",
             f"--verify-output={folder}", f"--verify-profile={profile}",
@@ -1975,7 +1990,8 @@ def main():
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
                 if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
-                                  *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup"} and any(
+                                  *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
+                                  "capture-clean-and-subtitled"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

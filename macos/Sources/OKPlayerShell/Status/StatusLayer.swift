@@ -23,6 +23,8 @@ final class StatusLayer {
     }
     /// Called with every toast line that shows.
     var onToast: ((String) -> Void)?
+    /// Called when the user clicks a saved-screenshot toast's Finder reveal link.
+    var onRevealSavedScreenshot: ((String) -> Void)?
 
     private(set) var surface = StatusSurface.clear
     private(set) var shellFailure: String?
@@ -33,9 +35,12 @@ final class StatusLayer {
     init(timer: HideTimer = MainQueueHideTimer()) {
         toast = Toast(timer: timer)
         toast.onChange = { [weak self] text in
-            self?.toastView.show(self?.display.isClear == true ? text : nil)
             if let text { self?.onToast?(text) }
         }
+        toast.onContentChange = { [weak self] content in
+            self?.toastView.showContent(self?.display.isClear == true ? content : nil)
+        }
+        toastView.onReveal = { [weak self] path in self?.onRevealSavedScreenshot?(path) }
         overlay.onAction = { [weak self] action, card in self?.perform(action, card) }
     }
 
@@ -108,8 +113,13 @@ final class StatusLayer {
     }
 
     /// Show a short notice. The one way for any part of the shell to toast.
-    func show(toast text: String) {
-        toast.show(text)
+    func show(toast text: String, thumbnail: NSImage? = nil) {
+        toast.show(text, thumbnail: thumbnail)
+    }
+
+    /// Show an interactive saved-screenshot toast with a mini-thumbnail and clickable Finder reveal path.
+    func showSavedScreenshotToast(path: String, displayPath: String, thumbnail: NSImage?) {
+        toast.showSavedScreenshot(path: path, displayPath: displayPath, thumbnail: thumbnail)
     }
 
     private func perform(_ action: FailureAction, _ card: FailureCard) {

@@ -68,6 +68,9 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
             MainActor.assumeIsolated { self?.openGoToTimeSheet() }
         }
         commands.register("copy-current-time") { [weak self] in self?.copyCurrentTimeToPasteboard() }
+        commands.register("save-frame") { [weak self] in self?.screenshots.saveClean() }
+        commands.register("save-frame-with-subtitles") { [weak self] in self?.screenshots.saveWithSubtitles() }
+        commands.register("copy-frame") { [weak self] in self?.screenshots.copyFrame() }
         commands.register("ab-loop") { [weak self] in self?.toggleAbLoop() }
         commands.register("show-commands") { [weak self] in
             guard let context = self?.commandPopover else { return }

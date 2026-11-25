@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "screenshot": {
+      "action": {
+        "consume_clipboard": {
+          "request_id": 4611686018427387905
+        }
+      }
+    }
+  }
+}

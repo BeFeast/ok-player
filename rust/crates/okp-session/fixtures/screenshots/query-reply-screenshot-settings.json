@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "result": {
+    "screenshot_settings": {
+      "settings": {
+        "format": "png",
+        "available_formats": [
+          { "format": "png", "label": "PNG", "extension": "png" },
+          { "format": "jpeg", "label": "JPEG", "extension": "jpg" },
+          { "format": "webp", "label": "WebP", "extension": "webp" }
+        ],
+        "configured_directory": null,
+        "effective_directory": "/Users/example/Pictures/OK Player",
+        "default_directory": "/Users/example/Pictures/OK Player",
+        "can_reset_directory": false
+      }
+    }
+  }
+}

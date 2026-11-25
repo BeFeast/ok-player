@@ -61,6 +61,7 @@ struct VerificationOptions {
         case "integration-browser-and-companion": "integration_status_misreported"
         case "settings-integration": "replay_cache_limit_persistence_disabled"
         case "integration-replay-cache": "replay_cache_hit_disabled"
+        case "capture-clean-and-subtitled": "screenshot_subtitles_omitted"
         default: "unsupported_control"
         }
     }
@@ -231,6 +232,9 @@ struct VerificationScenario: Decodable {
         case settingsIntegrationInspectAndToggle = "settings_integration_inspect_and_toggle"
         case replayCacheCaptureAndHit = "replay_cache_capture_and_hit"
         case replayCacheEvictMissPrivacyClear = "replay_cache_evict_miss_privacy_clear"
+        case screenshotCleanAndSubtitled = "screenshot_clean_and_subtitled"
+        case screenshotClipboardCopy = "screenshot_clipboard_copy"
+        case screenshotSettingsAndErrors = "screenshot_settings_and_errors"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -258,6 +262,8 @@ struct VerificationScenario: Decodable {
         case lyricsNotFound = "lyrics_not_found"
         case integrationEvidence = "integration_evidence"
         case integrationSettings = "integration_settings"
+        case screenshotEvidence = "screenshot_evidence"
+        case screenshotSettings = "screenshot_settings"
     }
     let schemaVersion: Int
     let id: String
@@ -331,7 +337,8 @@ final class VerifyRun {
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
                 || scenario.id == "integration-browser-and-companion"
-                || scenario.id == "settings-integration" || scenario.id == "integration-replay-cache" {
+                || scenario.id == "settings-integration" || scenario.id == "integration-replay-cache"
+                || scenario.id == "capture-clean-and-subtitled" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
                 window.appearance = NSAppearance(named: appearance)
@@ -382,6 +389,9 @@ final class VerifyRun {
                 }
                 else if scenario.id == "settings-integration" || scenario.id == "integration-replay-cache" {
                     try await performReplayCacheStep(step)
+                }
+                else if scenario.id == "capture-clean-and-subtitled" {
+                    try await performScreenshotStep(step)
                 }
                 else { try await perform(step) }
             }

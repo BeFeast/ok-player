@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "command": {
+    "screenshot": {
+      "action": {
+        "set_settings": {
+          "format": "jpeg",
+          "directory": "/Users/example/Pictures/Captures",
+          "reset_directory": false
+        }
+      }
+    }
+  }
+}

@@ -128,6 +128,8 @@ enum Command: Codable, Equatable {
     case replayCache(action: ReplayCacheAction)
     /// Frame stepping, Go to Time, Copy current time, A–B loop, and seek preview hover cleanup.
     case seekDetails(action: SeekDetailsAction)
+    /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
+    case screenshot(action: ScreenshotAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -159,6 +161,8 @@ enum DispatchResult: Codable, Equatable {
     case chapters(result: ChaptersActionResult)
     /// The answer to a `seek_details` command.
     case seekDetails(result: SeekDetailsActionResult)
+    /// The answer to a `screenshot` command.
+    case screenshot(result: ScreenshotActionResult)
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report the
     /// effect.
@@ -232,6 +236,8 @@ enum Query: Codable, Equatable {
     case integrationStatus(probe: IntegrationProbe)
     /// Current replay-cache status, active-source coverage, storage usage, and limits.
     case replayCache
+    /// Current screenshot format and save folder settings.
+    case screenshotSettings
 }
 
 struct QueryEnvelope: Codable, Equatable {
@@ -273,6 +279,7 @@ enum QueryResult: Codable, Equatable {
     case linkInspection(inspection: LinkInspection)
     case integrationStatus(status: IntegrationStatusView)
     case replayCache(replayCache: ReplayCacheView)
+    case screenshotSettings(settings: ScreenshotSettingsView)
     case rejected(reason: RejectReason, message: String)
 }
 
@@ -476,6 +483,8 @@ enum Event: Codable, Equatable {
     case seekDetailsChanged
     /// A requested seek-preview thumbnail decoded for `sourceGeneration` and is ready to copy.
     case seekPreviewReady(key: String, sourceGeneration: UInt64)
+    /// Asynchronous screenshot capture, completion, clipboard handoff, or settings update.
+    case screenshot(event: ScreenshotEvent)
 }
 
 extension Event {

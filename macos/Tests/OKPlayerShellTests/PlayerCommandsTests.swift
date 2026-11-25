@@ -271,11 +271,12 @@ final class PlayerAppCommandsTests: XCTestCase {
         app.registerPlayerCommands()
         XCTAssertEqual(app.commands.shellCommands,
                        ["ab-loop", "add-bookmark", "add-subtitle", "add-to-queue", "audio-track", "auto-advance",
-                        "chapters-up-next", "clear-history", "compact-music", "copy-current-time", "escape-fullscreen",
-                        "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
+                        "chapters-up-next", "clear-history", "compact-music", "copy-current-time", "copy-frame",
+                        "escape-fullscreen", "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
                         "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
-                        "save-playlist", "send-feedback", "show-commands", "shuffle", "subtitles"])
+                        "save-frame", "save-frame-with-subtitles", "save-playlist", "send-feedback", "show-commands",
+                        "shuffle", "subtitles"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-menu-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let client = try SessionClient(config: SessionConfig(

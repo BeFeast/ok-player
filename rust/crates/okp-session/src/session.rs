@@ -25,8 +25,12 @@ use okp_core::replay_cache::{
     DEFAULT_REPLAY_CACHE_CAPACITY_BYTES, MAX_REPLAY_CACHE_CAPACITY_BYTES,
     MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCachePin,
 };
+use okp_core::screenshot::{
+    SavedCaptureContext, ScreenshotMode, default_screenshot_dir, resolve_screenshot_dir,
+};
 use okp_core::seek_readout::{self, PendingNav};
-use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
+use okp_core::settings::ScreenshotFormat;
+use okp_core::settings_store::{PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
@@ -49,6 +53,10 @@ use crate::protocol::{
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
+use crate::screenshots::{
+    ScreenshotAction, ScreenshotActionResult, ScreenshotEvent, ScreenshotSettingsView,
+    SessionScreenshots,
+};
 use crate::seek_details::{
     AbLoopView, SeekDetailsAction, SeekDetailsActionResult, SeekDetailsView, SeekPreviewView,
     SessionPreviewWorker,
@@ -152,6 +160,8 @@ struct State {
     pending_replay_fallback: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
+    /// Monotonic counter incremented on every accepted seek or frame step.
+    seek_generation: u64,
     /// Latest container frame rate reported by the engine, for real-FPS frame readouts.
     container_fps: Option<f64>,
     /// Current A–B loop endpoints observed or set on the engine.
@@ -167,6 +177,8 @@ struct State {
     last_observed_source: Option<MediaSource>,
     /// Monotonic preview-worker counter incremented whenever media source changes or unloads.
     preview_source_generation: u64,
+    /// Asynchronous clean/subtitled/clipboard screenshot coordinator.
+    screenshots: SessionScreenshots,
 }
 
 struct PendingSubtitles {
@@ -307,6 +319,7 @@ impl Session {
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
+        let screenshot_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let uri_scheme_handling_enabled = settings
             .as_ref()
@@ -370,7 +383,7 @@ impl Session {
                 uri_scheme_handling_enabled,
                 user_open_serial: 0,
                 replay_cache: SessionReplayCache::new(
-                    cache_dir,
+                    cache_dir.clone(),
                     replay_cache_enabled,
                     replay_cache_capacity,
                     Arc::new(move || replay_signal.notify()),
@@ -379,6 +392,7 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 source_generation: 0,
+                seek_generation: 0,
                 container_fps: None,
                 ab_loop: AbLoopPoints::default(),
                 observed_ab_loop: AbLoopPoints::default(),
@@ -388,6 +402,10 @@ impl Session {
                 })),
                 last_observed_source: None,
                 preview_source_generation: 0,
+                screenshots: SessionScreenshots::new(
+                    Arc::new(move || screenshot_signal.notify()),
+                    cache_dir,
+                ),
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -734,6 +752,12 @@ impl Session {
             },
             Route::Chapters(action) => state.dispatch_chapters(engine, action),
             Route::SeekDetails(action) => state.dispatch_seek_details(engine, action),
+            Route::Screenshot(action) => {
+                drop(state);
+                let result = self.dispatch_screenshot(action);
+                self.shared.signal.notify();
+                return result;
+            }
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
@@ -994,6 +1018,9 @@ impl Session {
                     replay_cache: state.replay_cache_view(),
                 })
             }
+            Query::ScreenshotSettings {} => QueryResult::ScreenshotSettings {
+                settings: ScreenshotSettingsView::from_store(lock(&self.settings).as_ref()),
+            },
         }
     }
 
@@ -1009,6 +1036,124 @@ impl Session {
                 query,
             ),
         })
+    }
+
+    fn dispatch_screenshot(&self, action: &ScreenshotAction) -> DispatchResult {
+        match action {
+            ScreenshotAction::SetSettings {
+                format,
+                directory,
+                reset_directory,
+            } => {
+                if *reset_directory && directory.is_some() {
+                    return DispatchResult::Screenshot {
+                        result: ScreenshotActionResult::Unavailable {
+                            message:
+                                "Choose either a custom screenshot folder or reset to default."
+                                    .to_owned(),
+                        },
+                    };
+                }
+                let dir_patch = if *reset_directory {
+                    Some(None)
+                } else if let Some(raw) = directory {
+                    let trimmed = raw.trim();
+                    let path = PathBuf::from(trimmed);
+                    if trimmed.is_empty() || !path.is_absolute() {
+                        return DispatchResult::Screenshot {
+                            result: ScreenshotActionResult::Unavailable {
+                                message: "Screenshot folder must be an absolute path.".to_owned(),
+                            },
+                        };
+                    }
+                    Some(Some(path))
+                } else {
+                    None
+                };
+                let patch = ScreenshotSettingsPatch {
+                    format: *format,
+                    directory: dir_patch,
+                };
+                let mut guard = lock(&self.settings);
+                match settings::save_screenshots(guard.as_mut(), patch) {
+                    Ok(changed) => {
+                        let view = ScreenshotSettingsView::from_store(guard.as_ref());
+                        drop(guard);
+                        if changed {
+                            lock(&self.shared.state).queue.push_once(Event::Screenshot {
+                                event: ScreenshotEvent::SettingsChanged {},
+                            });
+                        }
+                        DispatchResult::Screenshot {
+                            result: ScreenshotActionResult::Done { settings: view },
+                        }
+                    }
+                    Err(message) => DispatchResult::Screenshot {
+                        result: ScreenshotActionResult::Unavailable { message },
+                    },
+                }
+            }
+            ScreenshotAction::ConsumeClipboard { request_id } => {
+                lock(&self.shared.state)
+                    .screenshots
+                    .consume_clipboard(*request_id);
+                let view = ScreenshotSettingsView::from_store(lock(&self.settings).as_ref());
+                DispatchResult::Screenshot {
+                    result: ScreenshotActionResult::Done { settings: view },
+                }
+            }
+            ScreenshotAction::SaveClean {} | ScreenshotAction::SaveWithSubtitles {} => {
+                let mode = if matches!(action, ScreenshotAction::SaveWithSubtitles {}) {
+                    ScreenshotMode::WithSubtitles
+                } else {
+                    ScreenshotMode::Clean
+                };
+                let (directory, format) = {
+                    let guard = lock(&self.settings);
+                    let default_dir = default_screenshot_dir();
+                    let configured = guard.as_ref().and_then(SettingsStore::screenshot_directory);
+                    let format = guard
+                        .as_ref()
+                        .map_or(ScreenshotFormat::Png, SettingsStore::screenshot_format);
+                    (
+                        resolve_screenshot_dir(configured.as_deref(), &default_dir),
+                        format,
+                    )
+                };
+                let mut state = lock(&self.shared.state);
+                state.refresh(&*self.shared.engine, Instant::now());
+                let (media_path, context) = match state.capture_eligibility() {
+                    Ok(eligible) => eligible,
+                    Err(message) => {
+                        return DispatchResult::Screenshot {
+                            result: ScreenshotActionResult::Unavailable { message },
+                        };
+                    }
+                };
+                let request_id = state
+                    .screenshots
+                    .start_saved(directory, media_path, context, format, mode);
+                DispatchResult::Screenshot {
+                    result: ScreenshotActionResult::Started { request_id },
+                }
+            }
+            ScreenshotAction::CopyFrame {} => {
+                let mut state = lock(&self.shared.state);
+                state.refresh(&*self.shared.engine, Instant::now());
+                let (_, context) = match state.capture_eligibility() {
+                    Ok(eligible) => eligible,
+                    Err(message) => {
+                        return DispatchResult::Screenshot {
+                            result: ScreenshotActionResult::Unavailable { message },
+                        };
+                    }
+                };
+                let request_id = state.screenshots.start_clipboard(context);
+                DispatchResult::Screenshot {
+                    result: ScreenshotActionResult::Started { request_id },
+                }
+            }
+        }
     }
 
     /// Run a registry command: forward the session command it stands for, or
@@ -1216,6 +1361,7 @@ impl State {
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
         self.poll_replay_cache();
+        self.poll_screenshots(engine);
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
         let history_title = if self.replay_engine_path.is_some() {
@@ -1508,6 +1654,7 @@ impl State {
                 } else {
                     match engine.frame_step(*forward, 0) {
                         Ok(()) => {
+                            self.seek_generation = self.seek_generation.wrapping_add(1);
                             let pos = snapshot.time_pos.unwrap_or(0.0).max(0.0);
                             let duration = snapshot.duration.unwrap_or(0.0).max(0.0);
                             let next = seek_readout::advance_frame_step(
@@ -1787,8 +1934,45 @@ impl State {
         self.replay_engine_path = None;
         self.replay_cache.shutdown();
         self.preview_worker.shutdown();
+        self.screenshots.shutdown();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
+    }
+
+    fn capture_eligibility(&self) -> Result<(Option<PathBuf>, SavedCaptureContext), String> {
+        let snapshot = self.queue.published();
+        let loaded = matches!(
+            snapshot.status,
+            Status::Playing | Status::Paused | Status::Ended
+        );
+        let Some(source) = snapshot.source.as_ref() else {
+            return Err("Open media first".to_owned());
+        };
+        if !loaded || self.end_failed {
+            return Err("Open media first".to_owned());
+        }
+        if snapshot.video.is_none() {
+            return Err("No video frame to capture".to_owned());
+        }
+        let media_path = match source.kind {
+            SourceKind::Local => Some(PathBuf::from(&source.location)),
+            SourceKind::Url => None,
+        };
+        Ok((
+            media_path,
+            SavedCaptureContext {
+                source_generation: self.source_generation,
+                seek_generation: self.seek_generation,
+                position: snapshot.time_pos,
+            },
+        ))
+    }
+
+    fn poll_screenshots(&mut self, engine: &dyn Engine) {
+        let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
+        for event in self.screenshots.poll(engine, current_context) {
+            self.queue.push(Event::Screenshot { event });
+        }
     }
 
     fn replay_cache_view(&self) -> ReplayCacheView {
@@ -2329,6 +2513,9 @@ impl State {
         }
         match (outcome, engine_result) {
             (CommandOutcome::Accepted { request_id }, Ok(())) => {
+                if matches!(*command, Command::Seek { .. }) {
+                    self.seek_generation = self.seek_generation.wrapping_add(1);
+                }
                 let notice = match &*command {
                     Command::Seek {
                         seconds,
@@ -2633,7 +2820,27 @@ impl State {
                 self.machine
                     .apply_event(PlayerEvent::Ended(core_end_reason(reason)));
             }
+            MpvEvent::ScreenshotRawReply { request_id, frame } => {
+                let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
+                if let Some(Some(event)) =
+                    self.screenshots
+                        .handle_raw_screenshot_reply(request_id, frame, current_context)
+                {
+                    self.queue.push(Event::Screenshot { event });
+                }
+                return false;
+            }
             MpvEvent::CommandReply { request_id, error } => {
+                let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
+                if let Some(maybe_event) =
+                    self.screenshots
+                        .handle_command_reply(request_id, error, current_context)
+                {
+                    if let Some(event) = maybe_event {
+                        self.queue.push(Event::Screenshot { event });
+                    }
+                    return false;
+                }
                 let result = if error < 0 {
                     if self
                         .pending_subtitles
@@ -2929,6 +3136,8 @@ mod tests {
         frame_due: AtomicBool,
         swaps: AtomicUsize,
         frame_steps: Mutex<Vec<bool>>,
+        screenshots: Mutex<Vec<(bool, u64)>>,
+        screenshot_refuse: Mutex<Option<String>>,
     }
 
     impl FakeState {
@@ -3028,6 +3237,14 @@ mod tests {
             let mut obs = lock(&self.0.observation);
             obs.ab_loop = okp_mpv::AbLoopState::default();
             Ok(obs.ab_loop)
+        }
+
+        fn screenshot_raw(&self, include_subtitles: bool, request_id: u64) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.screenshot_refuse).clone() {
+                return Err(message);
+            }
+            lock(&self.0.screenshots).push((include_subtitles, request_id));
+            Ok(())
         }
 
         fn observe(&self) -> Observation {
@@ -4119,6 +4336,8 @@ mod tests {
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.
     mod playlist;
+    /// Clean/subtitled screenshots, clipboard capture, and screenshot settings.
+    mod screenshots;
     /// Seek details, hover preview scheduling, and A-B loop through the session.
     mod seek_details;
     /// The status surface and notices through the session.

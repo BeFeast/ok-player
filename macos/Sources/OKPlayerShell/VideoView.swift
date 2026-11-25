@@ -199,6 +199,12 @@ final class VideoLayer: CAOpenGLLayer {
         renderQueue.async { [self] in drawFrame() }
     }
 
+    /// Ask libmpv's render context to service any pending VOCTRL (such as an async
+    /// screenshot taken while paused) on the render queue.
+    func renderForScreenshot() {
+        updateRequested()
+    }
+
     private func serveUpdate() {
         pacer.with { $0.updateStarted() }
         guard let session else { return }
@@ -355,6 +361,13 @@ final class VideoView: NSView {
         if videoLayer.pacer.with({ $0.redrawRequested() }) {
             frameLink?.isPaused = false
         }
+    }
+
+    /// Nudge libmpv's render context and schedule a redraw so async screenshots complete promptly even while paused.
+    func renderForScreenshot() {
+        guard hasVideo, !tornDown else { return }
+        videoLayer.renderForScreenshot()
+        redraw()
     }
 
     @objc private func frameLinkFired(_ link: CADisplayLink) {

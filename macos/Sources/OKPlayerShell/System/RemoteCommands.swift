@@ -74,10 +74,12 @@ enum RemoteCommandMapping {
         case .accepted, .noOp, .applied, .perform, .history(.done), .history(.unchanged),
              .chapters(.done), .chapters(.unchanged),
              .seekDetails(.stepped), .seekDetails(.jumped), .seekDetails(.copiedTime),
-             .seekDetails(.abLoopUpdated), .seekDetails(.cleared): return .success
+             .seekDetails(.abLoopUpdated), .seekDetails(.cleared),
+             .screenshot(.started), .screenshot(.done): return .success
         case .rejected(.noActiveMedia, _): return .noActionableNowPlayingItem
         case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed),
-             .seekDetails(.invalidTimecode), .seekDetails(.unavailable): return .commandFailed
+             .seekDetails(.invalidTimecode), .seekDetails(.unavailable),
+             .screenshot(.unavailable): return .commandFailed
         }
     }
 }

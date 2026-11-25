@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "capture-clean-and-subtitled",
+  "fixture": "capture-subtitled.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "screenshot_clean_and_subtitled" },
+    { "action": "capture", "name": "saved-subtitled-toast", "expect": "screenshot_evidence" },
+    { "action": "screenshot_clipboard_copy" },
+    { "action": "capture", "name": "clipboard-copied-toast", "expect": "screenshot_evidence" },
+    { "action": "screenshot_settings_and_errors" },
+    { "action": "capture", "name": "settings-video-screenshots", "expect": "screenshot_settings" }
+  ]
+}

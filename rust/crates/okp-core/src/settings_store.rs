@@ -49,6 +49,15 @@ pub struct PlaybackSettingsPatch {
     pub volume: Option<f64>,
 }
 
+/// Scoped edits to the Screenshots section of the shared settings document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenshotSettingsPatch {
+    pub format: Option<ScreenshotFormat>,
+    /// `None` leaves the directory unchanged; `Some(None)` resets to default;
+    /// `Some(Some(path))` sets an absolute custom directory.
+    pub directory: Option<Option<PathBuf>>,
+}
+
 #[derive(Debug)]
 pub struct SettingsStore {
     path: PathBuf,
@@ -860,6 +869,109 @@ impl SettingsStore {
         ))
     }
 
+    /// Edit `screenshots.format` and/or `screenshots.directory` on disk,
+    /// preserving unrelated sections and fields of the canonical settings
+    /// document. Rejects relative or empty directory paths before writing.
+    pub fn edit_screenshots_at(
+        path: PathBuf,
+        patch: ScreenshotSettingsPatch,
+    ) -> io::Result<(Self, bool)> {
+        let normalized_dir: Option<Option<String>> = match patch.directory {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(directory)) => {
+                if !directory.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "screenshot folder must be an absolute path",
+                    ));
+                }
+                let text = directory
+                    .to_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "screenshot folder must be valid UTF-8",
+                        )
+                    })?;
+                Some(Some(text.to_owned()))
+            }
+        };
+
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+
+        let current = Self {
+            path: path.clone(),
+            data: data.clone(),
+            dirty: false,
+        };
+        let mut changed = false;
+        if let Some(format) = patch.format
+            && current.screenshot_format() != format
+        {
+            data.screenshots.format = Some(format);
+            changed = true;
+        }
+        if let Some(ref directory) = normalized_dir
+            && data.screenshots.directory != *directory
+        {
+            data.screenshots.directory = directory.clone();
+            changed = true;
+        }
+
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["screenshots"].is_object() {
+                    raw["screenshots"] = serde_json::json!({});
+                }
+                if let Some(format) = patch.format {
+                    raw["screenshots"]["format"] =
+                        serde_json::to_value(format).map_err(io::Error::other)?;
+                }
+                if let Some(directory) = normalized_dir {
+                    match directory {
+                        Some(path_text) => {
+                            raw["screenshots"]["directory"] = path_text.into();
+                        }
+                        None => {
+                            if let Some(object) = raw["screenshots"].as_object_mut() {
+                                object.remove("directory");
+                            }
+                        }
+                    }
+                }
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
     fn write_document(path: &Path, data: &impl serde::Serialize) -> io::Result<()> {
         let parent = path
             .parent()
@@ -1253,6 +1365,84 @@ mod tests {
             SettingsStore::edit_replay_cache_at(path, Some(false), Some(2 * 1024 * 1024 * 1024))
                 .expect("idempotent edit should succeed");
         assert!(!changed_again);
+        dir.close().expect("temp settings dir should be removed");
+    }
+
+    #[test]
+    fn edit_screenshots_at_persists_format_and_directory_and_preserves_other_fields() {
+        let dir = unique_temp_dir("okp-screenshot-settings-edit");
+        let path = dir.path().join("settings.json");
+        let custom_dir = dir.path().join("captures");
+        fs::write(
+            &path,
+            r#"{"version":1,"appearance":{"theme":"Dark"},"custom_shell":{"keep":42}}"#,
+        )
+        .unwrap();
+
+        // Relative paths are rejected before writing.
+        assert!(
+            SettingsStore::edit_screenshots_at(
+                path.clone(),
+                ScreenshotSettingsPatch {
+                    format: None,
+                    directory: Some(Some(PathBuf::from("relative/captures"))),
+                },
+            )
+            .is_err()
+        );
+
+        let (updated, changed) = SettingsStore::edit_screenshots_at(
+            path.clone(),
+            ScreenshotSettingsPatch {
+                format: Some(ScreenshotFormat::Jpeg),
+                directory: Some(Some(custom_dir.clone())),
+            },
+        )
+        .expect("screenshot settings edit should succeed");
+        assert!(changed);
+        assert_eq!(updated.screenshot_format(), ScreenshotFormat::Jpeg);
+        assert_eq!(updated.screenshot_directory(), Some(custom_dir.clone()));
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["appearance"]["theme"], "Dark");
+        assert_eq!(raw["custom_shell"]["keep"], 42);
+        assert_eq!(raw["screenshots"]["format"], "jpeg");
+        assert_eq!(
+            raw["screenshots"]["directory"],
+            custom_dir.to_string_lossy().as_ref()
+        );
+
+        // Idempotent edit reports unchanged.
+        let (_, changed_again) = SettingsStore::edit_screenshots_at(
+            path.clone(),
+            ScreenshotSettingsPatch {
+                format: Some(ScreenshotFormat::Jpeg),
+                directory: Some(Some(custom_dir)),
+            },
+        )
+        .expect("idempotent screenshot edit should succeed");
+        assert!(!changed_again);
+
+        // Resetting directory removes the field while keeping format and unrelated sections.
+        let (reset, reset_changed) = SettingsStore::edit_screenshots_at(
+            path.clone(),
+            ScreenshotSettingsPatch {
+                format: None,
+                directory: Some(None),
+            },
+        )
+        .expect("resetting screenshot directory should succeed");
+        assert!(reset_changed);
+        assert_eq!(reset.screenshot_format(), ScreenshotFormat::Jpeg);
+        assert_eq!(reset.screenshot_directory(), None);
+
+        let raw_after_reset: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_after_reset["screenshots"]["format"], "jpeg");
+        assert!(raw_after_reset["screenshots"].get("directory").is_none());
+        assert_eq!(raw_after_reset["custom_shell"]["keep"], 42);
+
         dir.close().expect("temp settings dir should be removed");
     }
 

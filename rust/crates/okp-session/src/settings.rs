@@ -4,7 +4,7 @@ use okp_core::settings::{AppearanceTheme, HistoryRetention};
 use okp_core::settings_navigation::{
     SETTINGS_RAIL_ORDER, SettingsPage, SettingsSearchResult, search_settings_with,
 };
-use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
+use okp_core::settings_store::{PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{DispatchResult, RejectReason, RepeatMode};
@@ -122,6 +122,7 @@ impl From<SettingsPage> for SettingsDestination {
                 page,
                 SettingsPage::Appearance
                     | SettingsPage::Playback
+                    | SettingsPage::Video
                     | SettingsPage::Integration
                     | SettingsPage::Updates
                     | SettingsPage::About
@@ -182,6 +183,18 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
         SettingsSearchResult {
             label: "Default volume",
             page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Screenshots",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Screenshot format",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Screenshot save folder",
+            page: SettingsPage::Video,
         },
         SettingsSearchResult {
             label: "Open ok-player:// links",
@@ -311,6 +324,22 @@ pub(crate) fn save_replay_cache(
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save replay cache setting: {error}")),
+    }
+}
+
+pub(crate) fn save_screenshots(
+    store: Option<&mut SettingsStore>,
+    patch: ScreenshotSettingsPatch,
+) -> Result<bool, String> {
+    let Some(store) = store else {
+        return Err("No settings profile is available.".to_owned());
+    };
+    match SettingsStore::edit_screenshots_at(store.path().to_owned(), patch) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(format!("Could not save screenshot settings: {error}")),
     }
 }
 

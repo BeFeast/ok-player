@@ -626,10 +626,19 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                 }
             }
             ffi::MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
-                lifecycle.push(MpvEvent::CommandReply {
-                    request_id: event.reply_userdata,
-                    error: event.error,
-                });
+                if event.error >= 0
+                    && let Some(frame) = unsafe { extract_raw_screenshot(event) }
+                {
+                    lifecycle.push(MpvEvent::ScreenshotRawReply {
+                        request_id: event.reply_userdata,
+                        frame,
+                    });
+                } else {
+                    lifecycle.push(MpvEvent::CommandReply {
+                        request_id: event.reply_userdata,
+                        error: event.error,
+                    });
+                }
             }
             ffi::MPV_EVENT_COMMAND_REPLY if event.error < 0 => {
                 eprintln!("[okp-mpv] async command failed with code {}", event.error);
@@ -840,6 +849,90 @@ unsafe fn node_map_string(node: &ffi::mpv_node, wanted: &[u8]) -> Option<String>
                     .to_string_lossy()
                     .into_owned(),
             );
+        }
+    }
+    None
+}
+
+unsafe fn extract_raw_screenshot(event: &ffi::mpv_event) -> Option<super::player::RawScreenshot> {
+    if event.data.is_null() {
+        return None;
+    }
+    let command = unsafe { event.data.cast::<ffi::mpv_event_command>().as_ref() }?;
+    let result = &command.result;
+    if result.format != ffi::MPV_FORMAT_NODE_MAP {
+        return None;
+    }
+    let format = unsafe { node_map_string(result, b"format") }?;
+    if format != "bgr0" && format != "bgra" {
+        return None;
+    }
+    let width = u32::try_from(unsafe { node_map_int64(result, b"w") }?).ok()?;
+    let height = u32::try_from(unsafe { node_map_int64(result, b"h") }?).ok()?;
+    let stride = usize::try_from(unsafe { node_map_int64(result, b"stride") }?).ok()?;
+    if width == 0 || height == 0 || stride < (width as usize).checked_mul(4)? {
+        return None;
+    }
+    let required = stride.checked_mul(height as usize)?;
+    let bytes = unsafe { node_map_byte_array(result, b"data") }?;
+    if bytes.len() < required {
+        return None;
+    }
+    Some(super::player::RawScreenshot {
+        width,
+        height,
+        stride,
+        bgr0: bytes[..required].to_vec(),
+    })
+}
+
+unsafe fn node_map_int64(node: &ffi::mpv_node, wanted: &[u8]) -> Option<i64> {
+    if node.format != ffi::MPV_FORMAT_NODE_MAP {
+        return None;
+    }
+    let list = unsafe { node.value.list.as_ref() }?;
+    if list.num <= 0 || list.values.is_null() || list.keys.is_null() {
+        return None;
+    }
+    let values = unsafe { std::slice::from_raw_parts(list.values, list.num as usize) };
+    let keys = unsafe { std::slice::from_raw_parts(list.keys, list.num as usize) };
+    for (key, value) in keys.iter().zip(values) {
+        if key.is_null() || value.format != ffi::MPV_FORMAT_INT64 {
+            continue;
+        }
+        if unsafe { CStr::from_ptr(*key) }.to_bytes() == wanted {
+            return Some(unsafe { value.value.int64 });
+        }
+    }
+    None
+}
+
+unsafe fn node_map_byte_array<'a>(node: &'a ffi::mpv_node, wanted: &[u8]) -> Option<&'a [u8]> {
+    if node.format != ffi::MPV_FORMAT_NODE_MAP {
+        return None;
+    }
+    let list = unsafe { node.value.list.as_ref() }?;
+    if list.num <= 0 || list.values.is_null() || list.keys.is_null() {
+        return None;
+    }
+    let values = unsafe { std::slice::from_raw_parts(list.values, list.num as usize) };
+    let keys = unsafe { std::slice::from_raw_parts(list.keys, list.num as usize) };
+    for (key, value) in keys.iter().zip(values) {
+        if key.is_null() || value.format != ffi::MPV_FORMAT_BYTE_ARRAY {
+            continue;
+        }
+        if unsafe { CStr::from_ptr(*key) }.to_bytes() == wanted {
+            let arr = unsafe {
+                value
+                    .value
+                    .byte_array
+                    .cast::<ffi::mpv_byte_array>()
+                    .as_ref()
+            }?;
+            if arr.size == 0 || arr.data.is_null() {
+                return None;
+            }
+            return Some(unsafe { std::slice::from_raw_parts(arr.data.cast::<u8>(), arr.size) });
         }
     }
     None
