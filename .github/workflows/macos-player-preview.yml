@@ -354,7 +354,7 @@ jobs:
             about_scenarios=(about-identity about-geometry)
             open_scenarios=(welcome-first-run welcome-return open-files-folders open-drag-drop open-direct-url open-youtube)
             compact_scenarios=(compact-mini compact-mini-floor compact-music lyrics-sidecar lyrics-lookup)
-            integration_scenarios=(ok-player-links system-media-controls integration-browser-and-companion)
+            integration_scenarios=(ok-player-links system-media-controls integration-browser-and-companion settings-integration integration-replay-cache)
             chapters_scenarios=(chapters-panel bookmarks)
             controlled_scenarios=("${window_scenarios[@]}" "${transport_scenarios[@]}" "${track_scenarios[@]}"
                                   settings-shell-appearance settings-playback "${open_scenarios[@]}" context-idle-and-playback command-keyboard

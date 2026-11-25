@@ -466,12 +466,16 @@ pub struct OnlineVideoSettings {
     /// Keep a complete local replay of eligible public on-demand videos.
     #[serde(default = "default_replay_cache_enabled")]
     pub replay_cache_enabled: bool,
+    /// Optional byte budget override for completed cached replays; absent uses the 5 GiB default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_cache_max_bytes: Option<u64>,
 }
 
 impl Default for OnlineVideoSettings {
     fn default() -> Self {
         Self {
             replay_cache_enabled: default_replay_cache_enabled(),
+            replay_cache_max_bytes: None,
         }
     }
 }

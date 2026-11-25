@@ -1,7 +1,7 @@
 //! The session: engine, core state machine, event thread and coalescing queue.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -20,6 +20,10 @@ use okp_core::player::{
     TrackInfo, TrackKind as CoreTrackKind,
 };
 use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
+use okp_core::replay_cache::{
+    DEFAULT_REPLAY_CACHE_CAPACITY_BYTES, MAX_REPLAY_CACHE_CAPACITY_BYTES,
+    MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCachePin,
+};
 use okp_core::settings_store::{PlaybackSettingsPatch, SettingsStore};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
@@ -37,10 +41,12 @@ use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
     EventBatch, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply, QueryResult,
-    QueueMode, RejectReason, Route, SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig,
-    SessionSnapshot, SourceKind, Status, Track, TrackKind, VideoGeometry, parse_envelope, to_json,
+    QueueMode, RejectReason, ReplayCacheAction, ReplayCacheView, Route, SCHEMA_VERSION, SeekMode,
+    SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status, Track, TrackKind,
+    VideoGeometry, parse_envelope, to_json,
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
+use crate::replay_cache::SessionReplayCache;
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState};
 use crate::tracks::{self, TrackState};
@@ -130,6 +136,16 @@ struct State {
     /// Monotonic counter incremented when the user directly opens/changes/closes
     /// media so an in-flight `ok-player://` open/seek never overwrites a newer user action.
     user_open_serial: u64,
+    /// Shared replay-cache policy, storage, background downloads, and coverage.
+    replay_cache: SessionReplayCache,
+    /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
+    replay_engine_path: Option<PathBuf>,
+    /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
+    replay_cache_pin: Option<ReplayCachePin>,
+    /// Deferred streaming fallback when libmpv rejects a cached local replay file.
+    pending_replay_fallback: Option<String>,
+    /// Monotonic counter incremented on every accepted Open or Close.
+    source_generation: u64,
 }
 
 struct PendingSubtitles {
@@ -253,10 +269,18 @@ impl Session {
         let lyrics_signal = Arc::clone(&signal);
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
+        let replay_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let uri_scheme_handling_enabled = settings
             .as_ref()
             .is_none_or(SettingsStore::uri_scheme_handling_enabled);
+        let replay_cache_enabled = settings
+            .as_ref()
+            .is_none_or(SettingsStore::replay_cache_enabled);
+        let replay_cache_capacity = settings.as_ref().map_or(
+            DEFAULT_REPLAY_CACHE_CAPACITY_BYTES,
+            SettingsStore::replay_cache_max_bytes,
+        );
         let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
         if let Some(store) = settings.as_ref() {
             history.set_resume_enabled(store.resume_enabled());
@@ -295,7 +319,7 @@ impl Session {
                 tracks: TrackState::default(),
                 lyrics: SessionLyrics::new(
                     Arc::new(move || lyrics_signal.notify()),
-                    cache_dir,
+                    cache_dir.clone(),
                     configured_lrclib,
                 ),
                 url_resolver: SessionUrlResolver::new(
@@ -308,6 +332,16 @@ impl Session {
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
                 user_open_serial: 0,
+                replay_cache: SessionReplayCache::new(
+                    cache_dir,
+                    replay_cache_enabled,
+                    replay_cache_capacity,
+                    Arc::new(move || replay_signal.notify()),
+                ),
+                replay_engine_path: None,
+                replay_cache_pin: None,
+                pending_replay_fallback: None,
+                source_generation: 0,
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -378,6 +412,132 @@ impl Session {
                 DispatchResult::Applied {}
             } else {
                 DispatchResult::NoOp {}
+            };
+        }
+        if let Command::ReplayCache { action } = command {
+            return match action {
+                ReplayCacheAction::SetEnabled { enabled } => {
+                    let saved_changed = match settings::save_replay_cache(
+                        lock(&self.settings).as_mut(),
+                        Some(*enabled),
+                        None,
+                    ) {
+                        Ok(changed) => changed,
+                        Err(message) => {
+                            return DispatchResult::Rejected {
+                                reason: RejectReason::Unavailable,
+                                message,
+                            };
+                        }
+                    };
+                    let live_changed = {
+                        let mut state = lock(&self.shared.state);
+                        let changed = state.replay_cache.set_enabled(*enabled);
+                        if changed || saved_changed {
+                            state.queue.push(Event::Notice {
+                                text: if *enabled {
+                                    "Replay cache on".to_owned()
+                                } else {
+                                    "Replay cache off".to_owned()
+                                },
+                            });
+                            state.queue.push_once(Event::ReplayCacheChanged {});
+                        }
+                        changed
+                    };
+                    self.shared.signal.notify();
+                    if saved_changed || live_changed {
+                        DispatchResult::Applied {}
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                }
+                ReplayCacheAction::SetLimit { max_bytes } => {
+                    if !(MIN_REPLAY_CACHE_CAPACITY_BYTES..=MAX_REPLAY_CACHE_CAPACITY_BYTES)
+                        .contains(max_bytes)
+                    {
+                        return DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message: "Replay cache limit must be between 1 byte and 50 GiB."
+                                .to_owned(),
+                        };
+                    }
+                    let saved_changed = match settings::save_replay_cache(
+                        lock(&self.settings).as_mut(),
+                        None,
+                        Some(*max_bytes),
+                    ) {
+                        Ok(changed) => changed,
+                        Err(message) => {
+                            return DispatchResult::Rejected {
+                                reason: RejectReason::Unavailable,
+                                message,
+                            };
+                        }
+                    };
+                    let (live_changed, evicted) = {
+                        let mut state = lock(&self.shared.state);
+                        let prev = state.replay_cache.capacity_bytes();
+                        match state.replay_cache.set_capacity(*max_bytes) {
+                            Ok(evicted) => {
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                                (prev != *max_bytes, evicted)
+                            }
+                            Err(message) => {
+                                return DispatchResult::Rejected {
+                                    reason: RejectReason::Unavailable,
+                                    message,
+                                };
+                            }
+                        }
+                    };
+                    self.shared.signal.notify();
+                    if saved_changed || live_changed || evicted > 0 {
+                        DispatchResult::Applied {}
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                }
+                ReplayCacheAction::CancelDownload {} => {
+                    let cancelled = {
+                        let mut state = lock(&self.shared.state);
+                        let cancelled = state.replay_cache.cancel_active();
+                        if cancelled {
+                            state.queue.push(Event::Notice {
+                                text: "Canceling replay download…".to_owned(),
+                            });
+                            state.queue.push_once(Event::ReplayCacheChanged {});
+                        }
+                        cancelled
+                    };
+                    self.shared.signal.notify();
+                    if cancelled {
+                        DispatchResult::Applied {}
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                }
+                ReplayCacheAction::Clear {} => {
+                    let outcome = {
+                        let mut state = lock(&self.shared.state);
+                        match state.replay_cache.clear() {
+                            Ok(notice) => {
+                                state.queue.push(Event::Notice { text: notice });
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                                Ok(())
+                            }
+                            Err(message) => Err(message),
+                        }
+                    };
+                    self.shared.signal.notify();
+                    match outcome {
+                        Ok(()) => DispatchResult::Applied {},
+                        Err(message) => DispatchResult::Rejected {
+                            reason: RejectReason::Unavailable,
+                            message,
+                        },
+                    }
+                }
             };
         }
         if let Command::History {
@@ -486,6 +646,9 @@ impl Session {
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
                 }
+                if state.replay_cache.set_private(private) {
+                    state.queue.push_once(Event::ReplayCacheChanged {});
+                }
                 DispatchResult::History { result }
             }
             Route::Lyrics(action) => {
@@ -525,7 +688,9 @@ impl Session {
             },
             Route::Chapters(action) => state.dispatch_chapters(engine, action),
             // Handled above, before the state is locked.
-            Route::Registry | Route::Settings => rejected(RejectReason::Malformed),
+            Route::Registry | Route::Settings | Route::ReplayCache => {
+                rejected(RejectReason::Malformed)
+            }
             Route::Player(_) => {
                 if matches!(command, Command::Open { .. } | Command::Close {}) {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
@@ -761,6 +926,11 @@ impl Session {
                     status: evaluate_integration_status(&effective),
                 }
             }),
+            Query::ReplayCache {} => {
+                self.with_refreshed_state(|state, _| QueryResult::ReplayCache {
+                    replay_cache: state.replay_cache_view(),
+                })
+            }
         }
     }
 
@@ -968,19 +1138,28 @@ impl State {
         for event in events {
             loaded |= self.reconcile_event(event, &observation);
         }
+        if let Some(fallback_url) = self.pending_replay_fallback.take() {
+            self.fallback_cached_replay_to_stream(engine, fallback_url);
+        }
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
+        self.poll_replay_cache();
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
+        let history_title = if self.replay_engine_path.is_some() {
+            None
+        } else {
+            observation
+                .title
+                .as_deref()
+                .or(self.resolved_title.as_deref())
+        };
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
-                title: observation
-                    .title
-                    .as_deref()
-                    .or(self.resolved_title.as_deref()),
+                title: history_title,
             },
             self.machine.machine(),
             engine,
@@ -1307,8 +1486,77 @@ impl State {
     fn quit(&mut self, engine: &dyn Engine) {
         self.url_resolver.cancel();
         self.link_dispatcher.cancel();
+        self.replay_cache_pin = None;
+        self.replay_engine_path = None;
+        self.replay_cache.shutdown();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
+    }
+
+    fn replay_cache_view(&self) -> ReplayCacheView {
+        let current_source = self.machine.machine().snapshot().source.as_ref();
+        let format_selector = match current_source {
+            Some(PlaylistItem::Url(url)) if url_resolver::needs_yt_dlp(url) => {
+                Some(self.url_resolver.select_format_for(url))
+            }
+            _ => None,
+        };
+        self.replay_cache.view(
+            current_source,
+            self.source_generation,
+            self.replay_engine_path.is_some(),
+            format_selector.as_deref(),
+        )
+    }
+
+    fn poll_replay_cache(&mut self) {
+        let snapshot = self.machine.machine().snapshot();
+        let current_url = match snapshot.source.as_ref() {
+            Some(PlaylistItem::Url(url)) => Some(url.clone()),
+            _ => None,
+        };
+        let playing = self.machine.machine().status() == PlaybackStatus::Playing
+            && !self.end_failed
+            && !self.url_resolver.is_resolving()
+            && self.replay_engine_path.is_none();
+        let yt_dlp = current_url
+            .as_deref()
+            .filter(|url| url_resolver::needs_yt_dlp(url))
+            .and_then(|_| self.url_resolver.discover());
+        let outcome = self.replay_cache.poll(
+            self.source_generation,
+            current_url.as_deref(),
+            snapshot.duration,
+            playing,
+            self.resolved_is_live,
+            yt_dlp,
+        );
+        for notice in outcome.notices {
+            self.queue.push(Event::Notice { text: notice });
+        }
+        if outcome.changed {
+            self.queue.push_once(Event::ReplayCacheChanged {});
+        }
+    }
+
+    fn fallback_cached_replay_to_stream(&mut self, engine: &dyn Engine, url: String) {
+        self.replay_cache_pin = None;
+        self.replay_engine_path = None;
+        self.replay_cache.invalidate(&url);
+        self.queue.push(Event::Notice {
+            text: "Cached replay unavailable — streaming instead".to_owned(),
+        });
+        self.queue.push_once(Event::ReplayCacheChanged {});
+        let fallback_cmd = Command::Open {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: url,
+            },
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        };
+        let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic);
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -1635,9 +1883,13 @@ impl State {
         let mut resolving_url: Option<String> = None;
         let mut resolve_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic> =
             None;
+        let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
+        let mut replay_format_selector: Option<String> = None;
+        let is_private = self.history.is_private();
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
+            let replay_cache = &mut self.replay_cache;
             machine.dispatch(&core, |_, request_id| match &*command {
                 Command::Open {
                     source:
@@ -1647,19 +1899,54 @@ impl State {
                         },
                     resume_from,
                     ..
-                } if url_resolver::needs_yt_dlp(location) => {
-                    url_resolver.cancel();
-                    if let Some(executable) = url_resolver.discover() {
-                        engine.stop_for_resolution();
-                        url_resolver.start(executable, location.clone(), *resume_from, request_id);
-                        resolving_url = Some(location.clone());
-                        Ok(())
+                } => {
+                    let needs_extractor = url_resolver::needs_yt_dlp(location);
+                    let selector =
+                        needs_extractor.then(|| url_resolver.select_format_for(location));
+                    replay_format_selector = selector.clone();
+
+                    if !is_private
+                        && replay_cache.is_enabled()
+                        && let Some(cached) = replay_cache.acquire(location, selector.as_deref())
+                    {
+                        url_resolver.cancel();
+                        match engine.forward_cached_replay(&cached.path, *resume_from) {
+                            Ok(entry) => {
+                                load = entry;
+                                acquired_replay = Some(cached);
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                drop(cached);
+                                replay_cache.invalidate(location);
+                            }
+                        }
+                    }
+
+                    if needs_extractor {
+                        url_resolver.cancel();
+                        if let Some(executable) = url_resolver.discover() {
+                            engine.stop_for_resolution();
+                            url_resolver.start(
+                                executable,
+                                location.clone(),
+                                *resume_from,
+                                request_id,
+                            );
+                            resolving_url = Some(location.clone());
+                            Ok(())
+                        } else {
+                            let diagnostic =
+                                url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
+                            let message = diagnostic.message.clone();
+                            resolve_diagnostic = Some(diagnostic);
+                            Err(message)
+                        }
                     } else {
-                        let diagnostic =
-                            url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
-                        let message = diagnostic.message.clone();
-                        resolve_diagnostic = Some(diagnostic);
-                        Err(message)
+                        url_resolver.cancel();
+                        engine
+                            .forward(&command, request_id)
+                            .map(|entry| load = entry)
                     }
                 }
                 Command::Open { .. } | Command::Close {} => {
@@ -1689,7 +1976,12 @@ impl State {
         {
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
+            self.source_generation = self.source_generation.wrapping_add(1);
             self.clear_resolved_url();
+            self.replay_cache_pin = None;
+            self.replay_engine_path = None;
+            self.pending_replay_fallback = None;
+            self.replay_cache.source_changed();
             self.end_failed = false;
             self.pending_subtitles = None;
             self.fit.begin_source();
@@ -1697,6 +1989,29 @@ impl State {
             if let Some(url) = resolving_url.as_deref() {
                 self.status.begin_resolving(url);
             }
+            if engine_result.is_ok() {
+                if let Some(acquired) = acquired_replay {
+                    self.replay_engine_path = Some(acquired.path);
+                    self.replay_cache_pin = Some(acquired.pin);
+                } else if let Command::Open {
+                    source:
+                        MediaSource {
+                            kind: SourceKind::Url,
+                            location,
+                        },
+                    ..
+                } = &*command
+                {
+                    let yt_dlp_available = self.url_resolver.discover().is_some();
+                    self.replay_cache.offer_stream(
+                        location.clone(),
+                        self.source_generation,
+                        replay_format_selector,
+                        yt_dlp_available,
+                    );
+                }
+            }
+            self.queue.push_once(Event::ReplayCacheChanged {});
             if self.lyrics.begin_source() {
                 self.queue.push_once(Event::LyricsChanged {});
             }
@@ -1952,6 +2267,14 @@ impl State {
                 if !self.ends_current_media(entry, reason, error.is_some(), path.as_deref()) {
                     return false;
                 }
+                if error.is_some()
+                    && self.replay_engine_path.is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                {
+                    self.pending_replay_fallback = Some(url);
+                    return false;
+                }
                 self.pending_subtitles = None;
                 self.end_failed = error.is_some();
                 if reason == EndFileReason::Eof && error.is_none() {
@@ -2051,6 +2374,13 @@ impl State {
         {
             return true;
         }
+        if self
+            .replay_engine_path
+            .as_deref()
+            .is_some_and(|cached| path.is_some_and(|p| p == cached.to_string_lossy()))
+        {
+            return true;
+        }
         event_matches_source(Some(source), path)
     }
 
@@ -2134,17 +2464,26 @@ impl State {
                 None
             } else if self.url_resolver.is_resolving() {
                 core.source.as_ref().map(source_title)
-            } else if loaded {
-                observation
+            } else {
+                let cached_filename = self
+                    .replay_engine_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str());
+                let observed_title = observation
                     .title
                     .clone()
-                    .or_else(|| self.resolved_title.clone())
-                    .or_else(|| core.source.as_ref().map(source_title))
-            } else {
-                self.resolved_title
-                    .clone()
-                    .or_else(|| observation.title.clone())
-                    .or_else(|| core.source.as_ref().map(source_title))
+                    .filter(|title| cached_filename.is_none_or(|name| title != name));
+                if loaded {
+                    observed_title
+                        .or_else(|| self.resolved_title.clone())
+                        .or_else(|| core.source.as_ref().map(source_title))
+                } else {
+                    self.resolved_title
+                        .clone()
+                        .or(observed_title)
+                        .or_else(|| core.source.as_ref().map(source_title))
+                }
             },
             video: observation
                 .video
@@ -4217,6 +4556,531 @@ mod tests {
             let _ = session.dispatch(&Command::Playlist {
                 action: PlaylistAction::ClearQueue {},
             });
+        }
+    }
+
+    mod replay_cache_session_tests {
+        use super::*;
+        use std::fs;
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        use crate::replay_cache::{ReplayCacheSourceState, ReplayCacheStatusKind};
+
+        struct TestDir(PathBuf);
+
+        impl TestDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("okp-replay-cache-test-{}-{id}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).expect("create temp test dir");
+                Self(dir)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_fake_engine() -> (Box<dyn Engine>, Arc<FakeState>) {
+            let state = Arc::new(FakeState::default());
+            state.report_loads.store(true, Ordering::SeqCst);
+            (Box::new(FakeEngine(Arc::clone(&state))), state)
+        }
+
+        fn replay_query(session: &Session) -> ReplayCacheView {
+            match session.query(&Query::ReplayCache {}) {
+                QueryResult::ReplayCache { replay_cache } => replay_cache,
+                other => panic!("expected ReplayCache query result, got {other:?}"),
+            }
+        }
+
+        fn open_url_cmd(url: &str) -> Command {
+            Command::Open {
+                source: MediaSource {
+                    kind: SourceKind::Url,
+                    location: url.to_owned(),
+                },
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }
+        }
+
+        fn spawn_media_server(
+            clips: Vec<(&'static str, Vec<u8>)>,
+        ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                            loop {
+                                let mut header = String::new();
+                                if reader.read_line(&mut header).unwrap_or(0) == 0
+                                    || header == "\r\n"
+                                {
+                                    break;
+                                }
+                            }
+                            hits_bg.fetch_add(1, Ordering::AcqRel);
+                            if let Some((_, body)) = clips.iter().find(|(p, _)| *p == path) {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(body);
+                            } else {
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{addr}"), hits, stop, handle)
+        }
+
+        #[test]
+        fn direct_http_replay_caches_hits_without_refetch_evicts_on_limit_and_falls_back_on_miss() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let settings_path = root.path().join("settings.json");
+            let store = SettingsStore::open_at(settings_path.clone());
+            let (base, hits, stop, server) = spawn_media_server(vec![
+                ("/clip-a.mp4", vec![0xAA; 1024]),
+                ("/clip-b.mp4", vec![0xBB; 1024]),
+            ]);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(store),
+                Some(cache_dir.clone()),
+            );
+
+            // Configure a tight 1536-byte limit: holds 1 clip (1024 B), evicts on 2nd.
+            assert_eq!(
+                session.dispatch(&Command::ReplayCache {
+                    action: ReplayCacheAction::SetLimit { max_bytes: 1536 },
+                }),
+                DispatchResult::Applied {}
+            );
+            let url_a = format!("{base}/clip-a.mp4");
+            let url_b = format!("{base}/clip-b.mp4");
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url_a)),
+                DispatchResult::Accepted { .. }
+            ));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(12.0);
+                    obs.playback.paused = false;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| {
+                let v = replay_query(&session);
+                v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
+            }));
+            let ready_view = replay_query(&session);
+            assert_eq!(ready_view.used_bytes, 1024);
+            assert_eq!(
+                ready_view.active_source_state,
+                ReplayCacheSourceState::CachedReady
+            );
+            let hits_after_cache = hits.load(Ordering::Acquire);
+            assert!(hits_after_cache >= 1);
+
+            // Close and reopen clip-a: must hit local cache without a new HTTP request,
+            // while keeping the canonical URL as the logical source.
+            let _ = session.dispatch(&Command::Close {});
+            let forwarded_before = lock(&handle.forwarded).len();
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url_a)),
+                DispatchResult::Accepted { .. }
+            ));
+            let opened_local = lock(&handle.forwarded)
+                .iter()
+                .skip(forwarded_before)
+                .find_map(|(cmd, _)| match cmd {
+                    Command::Open { source, .. } => Some(source.clone()),
+                    _ => None,
+                })
+                .expect("cached replay open should reach engine as local file");
+            assert_eq!(opened_local.kind, SourceKind::Local);
+            let canonical_cache =
+                fs::canonicalize(&cache_dir).unwrap_or_else(|_| cache_dir.clone());
+            let canonical_opened = fs::canonicalize(&opened_local.location)
+                .unwrap_or_else(|_| Path::new(&opened_local.location).to_path_buf());
+            assert!(canonical_opened.starts_with(&canonical_cache));
+            assert_eq!(
+                session.snapshot().source,
+                Some(MediaSource {
+                    kind: SourceKind::Url,
+                    location: url_a.clone(),
+                })
+            );
+            let hit_view = replay_query(&session);
+            assert_eq!(
+                hit_view.active_source_state,
+                ReplayCacheSourceState::PlayingCached
+            );
+            assert_eq!(hit_view.pinned_count, 1);
+            assert_eq!(hits.load(Ordering::Acquire), hits_after_cache);
+
+            // Clear while pinned retains the active cached replay and never deletes unowned files.
+            let unowned = cache_dir.join("replay-cache/files/user-note.txt");
+            fs::write(&unowned, b"keep").unwrap();
+            assert_eq!(
+                session.dispatch(&Command::ReplayCache {
+                    action: ReplayCacheAction::Clear {},
+                }),
+                DispatchResult::Applied {}
+            );
+            assert_eq!(replay_query(&session).entry_count, 1);
+            assert!(unowned.exists());
+
+            // Release pin by opening clip-b; clip-b downloads and evicts clip-a under 1536 B cap.
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url_b)),
+                DispatchResult::Accepted { .. }
+            ));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(12.0);
+                    obs.playback.paused = false;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(3),
+                )],
+            );
+            assert!(wait_for(|| {
+                let v = replay_query(&session);
+                v.active_source_state == ReplayCacheSourceState::CachedReady && v.entry_count == 1
+            }));
+            assert_eq!(replay_query(&session).used_bytes, 1024);
+
+            // Reopening evicted clip-a falls back to streaming URL.
+            let forwarded_before_miss = lock(&handle.forwarded).len();
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url_a)),
+                DispatchResult::Accepted { .. }
+            ));
+            let opened_miss = lock(&handle.forwarded)
+                .iter()
+                .skip(forwarded_before_miss)
+                .find_map(|(cmd, _)| match cmd {
+                    Command::Open { source, .. } => Some(source.clone()),
+                    _ => None,
+                })
+                .expect("cache miss should stream original URL");
+            assert_eq!(opened_miss.kind, SourceKind::Url);
+            assert_eq!(opened_miss.location, url_a);
+
+            // Lowering limit to 512 B immediately evicts clip-b when unpinned.
+            assert_eq!(
+                session.dispatch(&Command::ReplayCache {
+                    action: ReplayCacheAction::SetLimit { max_bytes: 512 },
+                }),
+                DispatchResult::Applied {}
+            );
+            assert_eq!(replay_query(&session).entry_count, 0);
+            assert_eq!(replay_query(&session).used_bytes, 0);
+            assert!(unowned.exists());
+
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn private_session_never_creates_or_writes_replay_cache() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let replay_dir = cache_dir.join("replay-cache");
+            let (base, hits, stop, server) =
+                spawn_media_server(vec![("/private.mp4", vec![0xCC; 512])]);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+
+            assert_eq!(
+                session.dispatch(&Command::History {
+                    action: HistoryAction::SetPrivate { enabled: true },
+                }),
+                DispatchResult::History {
+                    result: HistoryActionResult::Done {},
+                }
+            );
+            let url = format!("{base}/private.mp4");
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url)),
+                DispatchResult::Accepted { .. }
+            ));
+            handle.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(10.0);
+                    obs.playback.paused = false;
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            thread::sleep(Duration::from_millis(80));
+
+            let view = replay_query(&session);
+            assert!(view.private_session);
+            assert_eq!(view.status, ReplayCacheStatusKind::Private);
+            assert_eq!(
+                view.active_source_state,
+                ReplayCacheSourceState::ExcludedPrivate
+            );
+            assert_eq!(view.entry_count, 0);
+            assert_eq!(hits.load(Ordering::Acquire), 0);
+            assert!(
+                !replay_dir.exists(),
+                "Private Session must never create or write the replay cache directory"
+            );
+
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn cached_replay_engine_error_invalidates_and_falls_back_to_streaming() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let url = "http://127.0.0.1:9/corrupt.mp4";
+            let cache = okp_core::replay_cache::ReplayCache::open(
+                cache_dir.join("replay-cache"),
+                1024 * 1024,
+            )
+            .unwrap();
+            let staging = cache
+                .begin_download(url, okp_core::media_download::DownloadJobId(1))
+                .unwrap();
+            let staged_file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            fs::write(&staged_file, b"corrupt-bytes").unwrap();
+            let cached_path = cache
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(staged_file, 13).unwrap(),
+                    1,
+                )
+                .unwrap()
+                .path;
+            drop(cache);
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir),
+            );
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert_eq!(
+                replay_query(&session).active_source_state,
+                ReplayCacheSourceState::PlayingCached
+            );
+
+            // Simulate libmpv rejecting the corrupted local replay file asynchronously.
+            handle.publish_for_loads(
+                |_| {},
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Error(-13),
+                        diagnostic_messages: vec!["Failed to recognize file format".to_owned()],
+                        path: Some(cached_path.to_string_lossy().into_owned()),
+                        last_duration: None,
+                    },
+                    Some(1),
+                )],
+            );
+
+            assert!(wait_for(|| {
+                lock(&handle.forwarded).iter().any(|(cmd, _)| {
+                    matches!(
+                        cmd,
+                        Command::Open {
+                            source: MediaSource {
+                                kind: SourceKind::Url,
+                                location
+                            },
+                            ..
+                        } if location == url
+                    )
+                })
+            }));
+            assert!(!cached_path.exists());
+            assert_eq!(replay_query(&session).entry_count, 0);
+        }
+
+        #[test]
+        fn yt_dlp_replay_cache_downloads_vod_and_rejects_live_and_playlist() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                let root = TestDir::new();
+                let cache_dir = root.path().join("cache");
+                let fake_yt_dlp = root.path().join("fake-yt-dlp");
+                let script = r#"#!/usr/bin/env bash
+set -eu
+url="${@: -1}"
+dump=0
+paths=""
+for ((i=1; i<=$#; i++)); do
+  arg="${!i}"
+  if [[ "$arg" == "--dump-single-json" ]]; then dump=1; fi
+  if [[ "$arg" == "--paths" ]]; then
+    next=$((i+1))
+    paths="${!next}"
+  fi
+done
+if [[ "$dump" == "1" ]]; then
+  if [[ "$url" == *"playlist"* ]]; then
+    echo '{"_type":"playlist","entries":[{"id":"1"}]}'
+    exit 0
+  fi
+  if [[ "$url" == *"live"* ]]; then
+    echo '{"id":"live","title":"Fixture Live","url":"http://127.0.0.1:9/live.m3u8","is_live":true,"live_status":"is_live"}'
+    exit 0
+  fi
+  echo '{"id":"vod","title":"Fixture VOD","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
+  exit 0
+fi
+if [[ -n "$paths" ]]; then
+  out="$paths/media.mp4"
+  printf 'fixture-vod-bytes' > "$out"
+  printf 'OKP-PROGRESS\t17\t17\t17\n'
+  printf 'OKP-OUTPUT\t"%s"\n' "$out"
+  exit 0
+fi
+exit 1
+"#;
+                fs::write(&fake_yt_dlp, script).unwrap();
+                fs::set_permissions(&fake_yt_dlp, fs::Permissions::from_mode(0o755)).unwrap();
+
+                let (engine, handle) = make_fake_engine();
+                let session = Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    None,
+                    Some(cache_dir),
+                );
+                assert_eq!(
+                    session.dispatch(&Command::ConfigureUrlResolver {
+                        mode: okp_core::url_resolver::UrlResolverMode::Executable,
+                        executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+                        timeout_ms: Some(5_000),
+                    }),
+                    DispatchResult::Applied {}
+                );
+
+                // 1. Eligible YouTube VOD caches via fake yt-dlp and hits locally on reopen.
+                let vod_url = "https://www.youtube.com/watch?v=okvod12345";
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(vod_url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| !lock(&handle.resolved_opens).is_empty()));
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(60.0);
+                        obs.playback.paused = false;
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(1),
+                    )],
+                );
+                assert!(wait_for(|| {
+                    let v = replay_query(&session);
+                    v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
+                }));
+
+                // 2. Live YouTube stream is never cached.
+                let live_url = "https://www.youtube.com/watch?v=oklive1234";
+                let _ = session.dispatch(&Command::Close {});
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(live_url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| lock(&handle.resolved_opens).len() >= 2));
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = None;
+                        obs.playback.paused = false;
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(2),
+                    )],
+                );
+                thread::sleep(Duration::from_millis(60));
+                assert_eq!(replay_query(&session).entry_count, 1);
+            }
         }
     }
 }

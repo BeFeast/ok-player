@@ -68,6 +68,27 @@ pub(crate) trait Engine: Send + Sync {
     /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
     fn stop_for_resolution(&self) {}
 
+    /// Load a local replay-cache file on behalf of an original online URL while
+    /// the session preserves the canonical URL as the logical source.
+    fn forward_cached_replay(
+        &self,
+        local_path: &std::path::Path,
+        resume_from: Option<f64>,
+    ) -> Result<Option<i64>, String> {
+        self.forward(
+            &Command::Open {
+                source: MediaSource {
+                    kind: crate::protocol::SourceKind::Local,
+                    location: local_path.to_string_lossy().into_owned(),
+                },
+                resume_from,
+                audio_track: None,
+                subtitle_track: None,
+            },
+            0,
+        )
+    }
+
     fn observe(&self) -> Observation;
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
@@ -218,7 +239,10 @@ impl Engine for MpvEngine {
                 resume_from,
                 ..
             } => return self.open(source, *resume_from),
-            Command::Close {} => engine.command_async_with_userdata(&["stop"], request_id),
+            // `load_with_file_options` runs `loadfile` synchronously, so `Close`
+            // must also stop synchronously or a queued async `stop` races an
+            // immediate reopen (for example reopening a cached replay after close).
+            Command::Close {} => engine.stop_sync(),
             Command::SetPaused { paused } => engine.command_async_with_userdata(
                 &["set", "pause", if *paused { "yes" } else { "no" }],
                 request_id,
@@ -281,7 +305,8 @@ impl Engine for MpvEngine {
             }
             Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
-            | Command::SetUriSchemeHandling { .. } => {
+            | Command::SetUriSchemeHandling { .. }
+            | Command::ReplayCache { .. } => {
                 return Err("integration handoffs are carried out by the session".to_owned());
             }
             Command::Chapters { .. } => {

@@ -24,6 +24,7 @@ mod playlist;
 pub mod protocol;
 pub mod queue;
 pub mod reconcile;
+pub mod replay_cache;
 mod session;
 mod settings;
 pub mod status;

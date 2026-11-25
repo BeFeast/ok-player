@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "integration-replay-cache",
+  "fixture": "replay-cache.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "replay_cache_capture_and_hit" },
+    { "action": "capture", "name": "replay-cache-hit", "expect": "integration_settings" },
+    { "action": "replay_cache_evict_miss_privacy_clear" },
+    { "action": "capture", "name": "replay-cache-cleared", "expect": "integration_settings" }
+  ]
+}

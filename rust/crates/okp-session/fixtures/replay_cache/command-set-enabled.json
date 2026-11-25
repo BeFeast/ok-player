@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "replay_cache": {
+      "action": {
+        "set_enabled": {
+          "enabled": false
+        }
+      }
+    }
+  }
+}

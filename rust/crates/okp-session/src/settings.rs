@@ -211,6 +211,18 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             label: "Companion library",
             page: SettingsPage::Integration,
         },
+        SettingsSearchResult {
+            label: "Replay cache",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Replay cache limit",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Clear replay cache",
+            page: SettingsPage::Integration,
+        },
     ];
     search_settings_with(text, &controls)
         .into_iter()
@@ -282,6 +294,23 @@ pub(crate) fn save_uri_scheme_handling(
         Err(error) => Err(format!(
             "Could not save URI scheme handling setting: {error}"
         )),
+    }
+}
+
+pub(crate) fn save_replay_cache(
+    store: Option<&mut SettingsStore>,
+    enabled: Option<bool>,
+    max_bytes: Option<u64>,
+) -> Result<bool, String> {
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match SettingsStore::edit_replay_cache_at(store.path().to_owned(), enabled, max_bytes) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(format!("Could not save replay cache setting: {error}")),
     }
 }
 

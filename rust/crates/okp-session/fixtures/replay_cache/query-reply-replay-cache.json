@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "result": {
+    "replay_cache": {
+      "replay_cache": {
+        "enabled": true,
+        "private_session": false,
+        "status": "ready",
+        "status_label": "Replay ready for History",
+        "downloading": false,
+        "download_percent": null,
+        "can_cancel": false,
+        "can_clear": true,
+        "entry_count": 2,
+        "pinned_count": 1,
+        "used_bytes": 1048576,
+        "staged_bytes": 0,
+        "capacity_bytes": 5368709120,
+        "usage_label": "1 MiB of 5 GiB · 2 items, 1 active",
+        "limit_options": [
+          { "bytes": 1073741824, "label": "1 GiB" },
+          { "bytes": 2147483648, "label": "2 GiB" },
+          { "bytes": 5368709120, "label": "5 GiB" },
+          { "bytes": 10737418240, "label": "10 GiB" }
+        ],
+        "active_source_state": "playing_cached",
+        "active_source_label": "Playing from replay cache",
+        "last_notice": "Replay ready for History"
+      }
+    }
+  }
+}

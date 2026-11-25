@@ -43,6 +43,9 @@ final class SessionStore {
             case .lyricsChanged:
                 // Handled by LyricsController; nothing to keep in the store.
                 break
+            case .replayCacheChanged:
+                // Handled by PlayerSettings; nothing to keep in the store.
+                break
             case .error(_, let message, _):
                 lastError = message
             case .shutdown:

@@ -105,6 +105,14 @@ ACTION_CONTROLS = {
         "integration_status_misreported",
         {"integration_browser_and_companion:truthful_file_associations"},
     ),
+    "settings-integration": (
+        "replay_cache_limit_persistence_disabled",
+        {"settings_integration:limit_persistence"},
+    ),
+    "integration-replay-cache": (
+        "replay_cache_hit_disabled",
+        {"integration_replay_cache:cached_hit_and_coverage"},
+    ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
@@ -187,7 +195,9 @@ def read_scenario(path):
                "integration_companion_launch", "integration_browser_bridge",
                "integration_settings_page", "integration_toggle_scheme_ui",
                "chapters_open_populated", "chapters_jump_and_arrows", "chapters_folder_page_keys",
-               "bookmarks_add_rename_and_jump", "bookmarks_reopen_private_delete_and_unwritable"}
+               "bookmarks_add_rename_and_jump", "bookmarks_reopen_private_delete_and_unwritable",
+               "settings_integration_prepare", "settings_integration_inspect_and_toggle",
+               "replay_cache_capture_and_hit", "replay_cache_evict_miss_privacy_clear"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -243,7 +253,7 @@ def read_scenario(path):
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
-                               "modes-a.mp4", "playback-eligible.mp4",
+                               "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
@@ -268,6 +278,13 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = queue_modes_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "playback-eligible.mp4":
         video = playback_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "replay-cache.mp4":
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact",
+                "-flags", "+bitexact", "-movflags", "+faststart", str(video))
+        receipt["fixture"][video.name] = digest(video)
     elif video.name == "04-mkv-2audio-2subs.mkv":
         track_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "welcome-return.mp4":
@@ -865,7 +882,7 @@ def http_fixture(video, enabled):
                 pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/"
@@ -921,7 +938,7 @@ def feedback_fixture(folder, appearance):
             self.wfile.write(payload)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/"
@@ -1062,7 +1079,7 @@ def lrclib_fixture(folder):
             self.send_json(404, {"code": 404, "name": "NotFound"})
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}"
@@ -1152,7 +1169,7 @@ def open_url_fixture(video, folder, with_yt_dlp):
             self.send_error(404)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}/"
         yt_dlp_path = None
@@ -1226,6 +1243,76 @@ else:
                 (folder / "open-url-loopback.json").write_text(json.dumps(requests_log, indent=2) + "\n")
 
 
+@contextmanager
+def replay_cache_fixture(video, folder):
+    body = video.read_bytes()
+    counts = {}
+    counts_lock = Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def serve_bytes(self, payload, content_type):
+            start = 0
+            end = len(payload) - 1
+            range_header = self.headers.get("Range")
+            if range_header:
+                first, _, last = range_header.removeprefix("bytes=").partition("-")
+                start = int(first) if first else 0
+                end = min(int(last), end) if last else end
+                if start > end or start < 0:
+                    self.send_error(416)
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            try:
+                self.wfile.write(payload[start:end + 1])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            path = urlsplit(self.path).path.removeprefix("/")
+            if path == "stats.json":
+                with counts_lock:
+                    snapshot = {"clip_size": len(body), "counts": dict(counts)}
+                payload = json.dumps(snapshot).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            with counts_lock:
+                counts[path] = counts.get(path, 0) + 1
+            if path in {"clip-a.mp4", "clip-b.mp4", "clip-c.mp4"}:
+                self.serve_bytes(body, "video/mp4")
+                return
+            if path == "live.m3u8":
+                self.serve_bytes(b"#EXTM3U\n", "application/vnd.apple.mpegurl")
+                return
+            self.send_error(404)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+            with counts_lock:
+                (folder / "replay-cache-loopback.json").write_text(
+                    json.dumps({"clip_size": len(body), "counts": counts}, indent=2) + "\n"
+                )
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -1239,9 +1326,11 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     if phase:
         argv.append(f"--verify-phase={phase}")
     is_open_url = scenario.stem in {"open-direct-url", "open-youtube"}
+    is_replay_cache = scenario.stem in {"settings-integration", "integration-replay-cache"}
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
+                      else replay_cache_fixture(video, folder) if is_replay_cache
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u"}))
     with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
         if is_open_url:
@@ -1437,7 +1526,7 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
             super().do_GET()
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             result = run_process(app / "Contents/MacOS/ok-player", scenario, video, profile, output, folder,

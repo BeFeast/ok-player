@@ -12,10 +12,12 @@ final class PlayerSettings {
     private(set) var historyEntryCount: UInt64 = 0
     private(set) var playback: PlaybackSettingsState = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
+    private(set) var replayCache: ReplayCacheView = .empty
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
     var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
+    var writeReplayCacheLimit: ((UInt64) -> Result<ReplayCacheView, SessionClientError>)?
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     let updates = PlayerUpdates()
@@ -29,6 +31,7 @@ final class PlayerSettings {
         window?.showPlayback(playback, problem: nil)
         refreshPrivacy()
         refreshIntegration()
+        refreshReplayCache()
     }
 
     func refreshIntegration(problem: String? = nil) {
@@ -37,6 +40,13 @@ final class PlayerSettings {
             integrationStatus = status
         }
         window?.showIntegration(integrationStatus, problem: problem)
+    }
+
+    func refreshReplayCache(problem: String? = nil) {
+        if case .replayCache(let view)? = client?.query(.replayCache) {
+            replayCache = view
+        }
+        window?.showReplayCache(replayCache, problem: problem)
     }
 
     func refreshPrivacy(problem: String? = nil) {
@@ -70,9 +80,14 @@ final class PlayerSettings {
             made.onToggleUriScheme = { [weak self] enabled in self?.setUriSchemeHandling(enabled) }
             made.onRefreshIntegration = { [weak self] in
                 self?.refreshIntegration()
+                self?.refreshReplayCache()
                 self?.window?.showIntegrationFeedback("Status refreshed")
             }
             made.onCopyIntegrationDiagnostics = { [weak self] in self?.copyIntegrationDiagnostics() }
+            made.onToggleReplayCache = { [weak self] enabled in self?.setReplayCacheEnabled(enabled) }
+            made.onSelectReplayCacheLimit = { [weak self] bytes in self?.setReplayCacheLimit(bytes) }
+            made.onCancelReplayCacheDownload = { [weak self] in self?.cancelReplayCacheDownload() }
+            made.onClearReplayCache = { [weak self] in self?.clearReplayCache() }
             made.aboutDiagnostics = { [weak self] in
                 let runtime: EngineDiagnostics?
                 if case .engineDiagnostics(let diagnostics)? = self?.client?.query(.engineDiagnostics) {
@@ -91,6 +106,7 @@ final class PlayerSettings {
         }
         refreshPrivacy()
         refreshIntegration()
+        refreshReplayCache()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         window?.makeKeyAndOrderFront(nil)
@@ -131,6 +147,8 @@ final class PlayerSettings {
         switch client?.dispatch(.history(action: .setPrivate(enabled: enabled))) {
         case .history(.done)?, .history(.unchanged)?:
             refreshPrivacy()
+            refreshIntegration()
+            refreshReplayCache()
         case .history(.failed(let message))?, .rejected(_, let message)?, .failed(_, let message)?:
             refreshPrivacy(problem: message)
         default:
@@ -209,6 +227,70 @@ final class PlayerSettings {
         pasteboard.setString(text, forType: .string)
         window?.showIntegrationFeedback("Diagnostics copied")
         return text
+    }
+
+    private func setReplayCacheEnabled(_ enabled: Bool) {
+        switch client?.dispatch(.replayCache(action: .setEnabled(enabled: enabled))) {
+        case .applied?, .noOp?:
+            refreshReplayCache()
+            window?.showReplayCacheFeedback(replayCache.lastNotice ?? (enabled ? "Replay cache on" : "Replay cache off"))
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshReplayCache(problem: message)
+        default:
+            refreshReplayCache(problem: "Could not update replay cache.")
+        }
+    }
+
+    private func setReplayCacheLimit(_ maxBytes: UInt64) {
+        let result = writeReplayCacheLimit?(maxBytes) ?? saveReplayCacheLimit(maxBytes)
+        switch result {
+        case .success(let updated):
+            replayCache = updated
+            window?.showReplayCache(updated, problem: nil)
+            window?.showReplayCacheFeedback(updated.lastNotice)
+        case .failure(let error):
+            refreshReplayCache(problem: error.description)
+        }
+    }
+
+    func saveReplayCacheLimit(_ maxBytes: UInt64) -> Result<ReplayCacheView, SessionClientError> {
+        switch client?.dispatch(.replayCache(action: .setLimit(maxBytes: maxBytes))) {
+        case .applied?, .noOp?:
+            if case .replayCache(let view)? = client?.query(.replayCache) {
+                return .success(view)
+            }
+            return .success(replayCache)
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            return .failure(SessionClientError(description: message))
+        default:
+            return .failure(SessionClientError(description: "Could not update replay cache limit."))
+        }
+    }
+
+    private func cancelReplayCacheDownload() {
+        switch client?.dispatch(.replayCache(action: .cancelDownload)) {
+        case .applied?:
+            refreshReplayCache()
+            window?.showReplayCacheFeedback(replayCache.lastNotice ?? "Canceling replay download…")
+        case .noOp?:
+            refreshReplayCache()
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshReplayCache(problem: message)
+        default:
+            refreshReplayCache(problem: "Could not cancel replay download.")
+        }
+    }
+
+    private func clearReplayCache() {
+        switch client?.dispatch(.replayCache(action: .clear)) {
+        case .applied?, .noOp?:
+            refreshReplayCache()
+            window?.showReplayCacheFeedback(replayCache.lastNotice ?? "Replay cache cleared")
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshReplayCache(problem: message)
+        default:
+            refreshReplayCache(problem: "Could not clear replay cache.")
+        }
     }
 }
 

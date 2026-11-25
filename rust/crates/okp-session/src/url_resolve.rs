@@ -103,6 +103,17 @@ impl SessionUrlResolver {
         url_resolver::plan_open_url(text, self.discover().is_some())
     }
 
+    /// Format selector chosen for `original_url` given this session's mpv options.
+    #[must_use]
+    pub(crate) fn select_format_for(&self, original_url: &str) -> String {
+        url_resolver::select_ytdl_format(
+            original_url,
+            self.mpv_options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+    }
+
     /// True while an off-thread `yt-dlp` job for the current source is still running.
     #[must_use]
     pub(crate) fn is_resolving(&self) -> bool {

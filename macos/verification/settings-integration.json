@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "settings-integration",
+  "fixture": "replay-cache.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "settings_integration_prepare" },
+    { "action": "settings_integration_inspect_and_toggle" },
+    { "action": "capture", "name": "settings-integration", "expect": "integration_settings" }
+  ]
+}

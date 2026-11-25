@@ -154,6 +154,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(LyricsTests.fixtures)
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
             .union(["chapters/query-reply-chapters.json"])
+            .union(ReplayCacheProtocolTests.covered.map { "replay_cache/\($0)" })
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }

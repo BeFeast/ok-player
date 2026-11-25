@@ -124,6 +124,8 @@ enum Command: Codable, Equatable {
     case setUriSchemeHandling(enabled: Bool)
     /// Chapter selection/navigation and persistent bookmark management.
     case chapters(action: ChaptersAction)
+    /// Replay-cache settings, cancellation, and clear actions.
+    case replayCache(action: ReplayCacheAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -220,6 +222,8 @@ enum Query: Codable, Equatable {
     case inspectLink(uri: String)
     /// Evaluate platform probes + live session state for Settings → Integration.
     case integrationStatus(probe: IntegrationProbe)
+    /// Current replay-cache status, active-source coverage, storage usage, and limits.
+    case replayCache
 }
 
 struct QueryEnvelope: Codable, Equatable {
@@ -258,6 +262,7 @@ enum QueryResult: Codable, Equatable {
     case engineDiagnostics(diagnostics: EngineDiagnostics)
     case linkInspection(inspection: LinkInspection)
     case integrationStatus(status: IntegrationStatusView)
+    case replayCache(replayCache: ReplayCacheView)
     case rejected(reason: RejectReason, message: String)
 }
 
@@ -455,6 +460,8 @@ enum Event: Codable, Equatable {
     case notice(text: String)
     /// Local sidecar lyrics state changed; query `lyrics` again.
     case lyricsChanged
+    /// Replay-cache status, progress, or storage changed; query `replayCache` again.
+    case replayCacheChanged
 }
 
 extension Event {

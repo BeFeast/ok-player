@@ -35,6 +35,9 @@ pub use crate::lyrics::{
 };
 pub use crate::open_paths::{OpenFormats, OpenPlan};
 pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
+pub use crate::replay_cache::{
+    ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
+};
 pub use crate::settings::{
     AppearanceSelection, GaplessSettingView, PlaybackSettingsView, SettingsDestination,
     SettingsSearchHit, SettingsView,
@@ -50,6 +53,7 @@ pub use okp_core::integration::{
     IntegrationCapabilityId, IntegrationProbe, IntegrationStatusLevel, IntegrationStatusRow,
     IntegrationStatusView, MediaControlsProbe, UriSchemeProbe,
 };
+pub use okp_core::replay_cache::ReplayCacheLimitOption;
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
 
 /// Version of every envelope below. Bump on any change a shell built against
@@ -249,6 +253,10 @@ pub enum Command {
     /// Chapter selection/navigation and persistent bookmark management.
     Chapters {
         action: ChaptersAction,
+    },
+    /// Replay-cache settings, cancellation, and cleanup actions.
+    ReplayCache {
+        action: ReplayCacheAction,
     },
 }
 
@@ -485,6 +493,8 @@ pub enum Query {
     /// Evaluate platform integration probes plus live session state into
     /// Settings → Integration status rows and sanitized Copy Diagnostics text.
     IntegrationStatus { probe: IntegrationProbe },
+    /// Current replay-cache status, active-source coverage, storage usage, and limits.
+    ReplayCache {},
 }
 
 /// `{"schema_version":1,"result":{...}}`, the answer to a query.
@@ -590,6 +600,9 @@ pub enum QueryResult {
     IntegrationStatus {
         status: IntegrationStatusView,
     },
+    ReplayCache {
+        replay_cache: ReplayCacheView,
+    },
     Rejected {
         reason: RejectReason,
         message: String,
@@ -653,6 +666,8 @@ pub enum Event {
     },
     /// Local lyrics for the active audio track changed (query `lyrics` again).
     LyricsChanged {},
+    /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
+    ReplayCacheChanged {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +872,7 @@ pub(crate) enum Route<'a> {
     Settings,
     UrlResolver,
     Integration,
+    ReplayCache,
 }
 
 impl Command {
@@ -924,6 +940,7 @@ impl Command {
             }
             Self::ConfigureUrlResolver { .. } => return Route::UrlResolver,
             Self::HandleLink { .. } | Self::HandleLaunchArgs { .. } => return Route::Integration,
+            Self::ReplayCache { .. } => return Route::ReplayCache,
         })
     }
 }

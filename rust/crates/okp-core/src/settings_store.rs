@@ -253,6 +253,15 @@ impl SettingsStore {
         self.data.online_video.replay_cache_enabled
     }
 
+    pub fn replay_cache_max_bytes(&self) -> u64 {
+        self.data
+            .online_video
+            .replay_cache_max_bytes
+            .filter(|bytes| *bytes >= crate::replay_cache::MIN_REPLAY_CACHE_CAPACITY_BYTES)
+            .map(|bytes| bytes.min(crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES))
+            .unwrap_or(crate::replay_cache::DEFAULT_REPLAY_CACHE_CAPACITY_BYTES)
+    }
+
     /// Whether turning `ok-player://` link handling back on should make OK Player the scheme's
     /// default handler again (#850).
     pub fn restore_uri_scheme_default(&self) -> bool {
@@ -490,6 +499,20 @@ impl SettingsStore {
             self.data.online_video.replay_cache_enabled = enabled;
             self.dirty = true;
         }
+    }
+
+    pub fn set_replay_cache_max_bytes(&mut self, max_bytes: u64) -> bool {
+        if !(crate::replay_cache::MIN_REPLAY_CACHE_CAPACITY_BYTES
+            ..=crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES)
+            .contains(&max_bytes)
+        {
+            return false;
+        }
+        if self.replay_cache_max_bytes() != max_bytes {
+            self.data.online_video.replay_cache_max_bytes = Some(max_bytes);
+            self.dirty = true;
+        }
+        true
     }
 
     pub fn set_restore_uri_scheme_default(&mut self, restore: bool) {
@@ -746,6 +769,82 @@ impl SettingsStore {
                     raw["integration"] = serde_json::json!({});
                 }
                 raw["integration"]["handle_uri_scheme"] = enabled.into();
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
+    /// Edit `online_video.replay_cache_enabled` and/or `online_video.replay_cache_max_bytes`
+    /// on disk, preserving unrelated sections and fields of the canonical settings document.
+    pub fn edit_replay_cache_at(
+        path: PathBuf,
+        enabled: Option<bool>,
+        max_bytes: Option<u64>,
+    ) -> io::Result<(Self, bool)> {
+        if let Some(limit) = max_bytes
+            && !(crate::replay_cache::MIN_REPLAY_CACHE_CAPACITY_BYTES
+                ..=crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES)
+                .contains(&limit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replay cache limit is out of bounds",
+            ));
+        }
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let current = Self {
+            path: path.clone(),
+            data: data.clone(),
+            dirty: false,
+        };
+        let mut changed = false;
+        if let Some(enabled) = enabled
+            && current.replay_cache_enabled() != enabled
+        {
+            data.online_video.replay_cache_enabled = enabled;
+            changed = true;
+        }
+        if let Some(limit) = max_bytes
+            && current.replay_cache_max_bytes() != limit
+        {
+            data.online_video.replay_cache_max_bytes = Some(limit);
+            changed = true;
+        }
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["online_video"].is_object() {
+                    raw["online_video"] = serde_json::json!({});
+                }
+                if let Some(enabled) = enabled {
+                    raw["online_video"]["replay_cache_enabled"] = enabled.into();
+                }
+                if let Some(limit) = max_bytes {
+                    raw["online_video"]["replay_cache_max_bytes"] = limit.into();
+                }
                 Self::write_document(&path, &raw)?;
             } else {
                 Self::write_document(&path, &data)?;
@@ -1115,6 +1214,45 @@ mod tests {
             dirty: false,
         };
         assert!(!reloaded.replay_cache_enabled());
+        dir.close().expect("temp settings dir should be removed");
+    }
+
+    #[test]
+    fn edit_replay_cache_at_persists_limit_and_enabled_while_preserving_other_fields() {
+        let dir = unique_temp_dir("okp-replay-cache-edit");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"appearance":{"theme":"Light"},"custom_shell":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        assert!(SettingsStore::edit_replay_cache_at(path.clone(), None, Some(0)).is_err());
+
+        let (updated, changed) = SettingsStore::edit_replay_cache_at(
+            path.clone(),
+            Some(false),
+            Some(2 * 1024 * 1024 * 1024),
+        )
+        .expect("edit replay cache should succeed");
+        assert!(changed);
+        assert!(!updated.replay_cache_enabled());
+        assert_eq!(updated.replay_cache_max_bytes(), 2 * 1024 * 1024 * 1024);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["appearance"]["theme"], "Light");
+        assert_eq!(raw["custom_shell"]["keep"], true);
+        assert_eq!(raw["online_video"]["replay_cache_enabled"], false);
+        assert_eq!(
+            raw["online_video"]["replay_cache_max_bytes"],
+            2_u64 * 1024 * 1024 * 1024
+        );
+
+        let (_, changed_again) =
+            SettingsStore::edit_replay_cache_at(path, Some(false), Some(2 * 1024 * 1024 * 1024))
+                .expect("idempotent edit should succeed");
+        assert!(!changed_again);
         dir.close().expect("temp settings dir should be removed");
     }
 

@@ -3,18 +3,86 @@
 //! Only a successful native download can be promoted. Pins protect files used by
 //! playback or export; filenames and partial directories remain cache-owned.
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::media_download::{DownloadJobId, DownloadTarget, DownloadedMedia};
+use crate::media_download::{
+    DownloadJobId, DownloadRejection, DownloadTarget, DownloadedMedia, MediaDownloadOutcome,
+    MediaDownloadProgress, MediaDownloadRequest, validate_public_http_url,
+};
+use crate::url_resolver;
 
 pub const DEFAULT_REPLAY_CACHE_CAPACITY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const MIN_REPLAY_CACHE_CAPACITY_BYTES: u64 = 1;
+pub const MAX_REPLAY_CACHE_CAPACITY_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const KIB: u64 = 1024;
+
+/// A selectable replay-cache capacity preset for Settings → Integration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayCacheLimitOption {
+    pub bytes: u64,
+    pub label: String,
+}
+
+/// Standard capacity presets offered by Settings → Integration.
+#[must_use]
+pub fn replay_cache_limit_options() -> Vec<ReplayCacheLimitOption> {
+    [1, 2, 5, 10]
+        .into_iter()
+        .map(|gib| ReplayCacheLimitOption {
+            bytes: gib * GIB,
+            label: format!("{gib} GiB"),
+        })
+        .collect()
+}
+
+/// Deterministic human-readable byte size formatting shared across shells.
+#[must_use]
+pub fn format_byte_size(bytes: u64) -> String {
+    if bytes >= GIB {
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GiB", bytes / GIB)
+        } else {
+            format!("{:.1} GiB", bytes as f64 / GIB as f64)
+        }
+    } else if bytes >= MIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{} MiB", bytes / MIB)
+        } else {
+            format!("{:.1} MiB", bytes as f64 / MIB as f64)
+        }
+    } else if bytes >= KIB {
+        if bytes.is_multiple_of(KIB) {
+            format!("{} KiB", bytes / KIB)
+        } else {
+            format!("{:.1} KiB", bytes as f64 / KIB as f64)
+        }
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Point-in-time storage and pin accounting for a replay cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayCacheStats {
+    pub entry_count: u64,
+    pub pinned_count: u64,
+    pub used_bytes: u64,
+    pub staged_bytes: u64,
+    pub capacity_bytes: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
@@ -411,6 +479,487 @@ impl ReplayCache {
             retained_pinned: inner.index.entries.len(),
         })
     }
+
+    /// Configured byte budget for completed cached replays.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity
+    }
+
+    /// Update the byte budget and immediately evict oldest unpinned entries
+    /// until retained owned files fit within the new limit.
+    pub fn set_capacity(&self, capacity_bytes: u64) -> io::Result<usize> {
+        if !(MIN_REPLAY_CACHE_CAPACITY_BYTES..=MAX_REPLAY_CACHE_CAPACITY_BYTES)
+            .contains(&capacity_bytes)
+        {
+            return Err(invalid("cache capacity is out of bounds"));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.capacity = capacity_bytes;
+        let used: u64 = inner
+            .index
+            .entries
+            .values()
+            .fold(0_u64, |acc, e| acc.saturating_add(e.byte_len));
+        let mut required = used.saturating_sub(inner.capacity);
+        if required == 0 {
+            return Ok(0);
+        }
+        let mut eviction_urls = Vec::new();
+        for url in eviction_order(&inner) {
+            if required == 0 {
+                break;
+            }
+            let bytes = inner.index.entries.get(&url).map_or(0, |e| e.byte_len);
+            eviction_urls.push(url);
+            required = required.saturating_sub(bytes);
+        }
+        if eviction_urls.is_empty() {
+            return Ok(0);
+        }
+        let previous_index = inner.index.clone();
+        let evicted = eviction_urls.len();
+        let retired: Vec<Entry> = eviction_urls
+            .into_iter()
+            .filter_map(|url| inner.index.entries.remove(&url))
+            .collect();
+        if let Err(error) = persist(&inner) {
+            inner.index = previous_index;
+            return Err(error);
+        }
+        for old in retired {
+            let _ = fs::remove_file(inner.root.join("files").join(old.file));
+        }
+        Ok(evicted)
+    }
+
+    /// Non-mutating check for whether a valid, uncorrupted replay file exists
+    /// for `(source_url, format_selector)`.
+    #[must_use]
+    pub fn contains_for_format(&self, source_url: &str, format_selector: Option<&str>) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = inner.index.entries.get(source_url) else {
+            return false;
+        };
+        if entry.format_selector.as_deref() != format_selector {
+            return false;
+        }
+        let path = inner.root.join("files").join(&entry.file);
+        fs::symlink_metadata(&path).is_ok_and(|m| {
+            m.file_type().is_file()
+                && m.len() == entry.byte_len
+                && modified_ns(&m) == entry.modified_ns
+        })
+    }
+
+    /// Current entry counts, pin count, owned bytes on disk, and capacity.
+    pub fn stats(&self) -> io::Result<ReplayCacheStats> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entry_count = 0_u64;
+        let mut used_bytes = 0_u64;
+        for entry in inner.index.entries.values() {
+            let path = inner.root.join("files").join(&entry.file);
+            if fs::symlink_metadata(&path).is_ok_and(|m| {
+                m.file_type().is_file()
+                    && m.len() == entry.byte_len
+                    && modified_ns(&m) == entry.modified_ns
+            }) {
+                entry_count += 1;
+                used_bytes = used_bytes.saturating_add(entry.byte_len);
+            }
+        }
+        let pinned_count = inner
+            .index
+            .entries
+            .values()
+            .filter(|entry| inner.pins.contains_key(&entry.file))
+            .count() as u64;
+        let staged_bytes = owned_bytes(&inner.root.join("staging"))?;
+        Ok(ReplayCacheStats {
+            entry_count,
+            pinned_count,
+            used_bytes,
+            staged_bytes,
+            capacity_bytes: inner.capacity,
+        })
+    }
+
+    /// Pure read-only inspection of a cache directory on disk. Never creates
+    /// directories or writes files, so callers can report truthful storage
+    /// usage during Private Session or before first open.
+    #[must_use]
+    pub fn inspect(root: &Path, capacity_bytes: u64) -> ReplayCacheStats {
+        let empty = ReplayCacheStats {
+            entry_count: 0,
+            pinned_count: 0,
+            used_bytes: 0,
+            staged_bytes: 0,
+            capacity_bytes,
+        };
+        if !root.is_dir() {
+            return empty;
+        }
+        let index = fs::read(root.join("index.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
+            .filter(|i| i.version == 1)
+            .unwrap_or_default();
+        let files_dir = root.join("files");
+        let staging_dir = root.join("staging");
+        let mut entry_count = 0_u64;
+        let mut used_bytes = 0_u64;
+        for entry in index.entries.values() {
+            if valid_name(&entry.file)
+                && fs::symlink_metadata(files_dir.join(&entry.file)).is_ok_and(|m| {
+                    m.file_type().is_file()
+                        && m.len() == entry.byte_len
+                        && modified_ns(&m) == entry.modified_ns
+                })
+            {
+                entry_count += 1;
+                used_bytes = used_bytes.saturating_add(entry.byte_len);
+            }
+        }
+        let staged_bytes = if staging_dir.is_dir() {
+            owned_bytes(&staging_dir).unwrap_or(0)
+        } else {
+            0
+        };
+        ReplayCacheStats {
+            entry_count,
+            pinned_count: 0,
+            used_bytes,
+            staged_bytes,
+            capacity_bytes,
+        }
+    }
+}
+
+/// Whether `url` is eligible for direct HTTP(S) replay caching without `yt-dlp`.
+///
+/// Accepts public, credential-free `http://` and `https://` media URLs that do
+/// not require a page extractor (`yt-dlp`) and are not playlist/adaptive
+/// manifests (`.m3u8`, `.m3u`, `.mpd`, `.pls`).
+#[must_use]
+pub fn is_direct_replay_eligible(url: &str) -> bool {
+    if validate_public_http_url(url).is_err() {
+        return false;
+    }
+    if url_resolver::needs_yt_dlp(url) {
+        return false;
+    }
+    !has_manifest_extension(url)
+}
+
+fn url_path_extension(url: &str) -> Option<String> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let after_scheme = without_query.split_once("://")?.1;
+    let path_start = after_scheme.find('/')?;
+    let path = &after_scheme[path_start..];
+    let segment = path.rsplit('/').next()?;
+    let (_, ext) = segment.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    (!ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(ext)
+}
+
+fn has_manifest_extension(url: &str) -> bool {
+    matches!(
+        url_path_extension(url).as_deref(),
+        Some("m3u8" | "m3u" | "mpd" | "pls" | "ism" | "f4m")
+    )
+}
+
+fn is_manifest_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "application/dash+xml"
+            | "application/pls+xml"
+    )
+}
+
+/// Infer a normalized media file extension for a direct HTTP(S) response.
+/// Rejects manifests, HTML, JSON, and plain text.
+#[must_use]
+pub fn infer_direct_media_extension(url: &str, content_type: Option<&str>) -> Option<String> {
+    if has_manifest_extension(url) {
+        return None;
+    }
+    if let Some(ct) = content_type {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if is_manifest_content_type(&mime)
+            || mime.starts_with("text/")
+            || mime == "application/json"
+            || mime == "application/xml"
+            || mime == "application/xhtml+xml"
+        {
+            return None;
+        }
+        let from_mime = match mime.as_str() {
+            "video/mp4" => Some("mp4"),
+            "video/x-m4v" => Some("m4v"),
+            "video/webm" => Some("webm"),
+            "video/x-matroska" => Some("mkv"),
+            "video/quicktime" => Some("mov"),
+            "video/mp2t" => Some("ts"),
+            "video/ogg" => Some("ogv"),
+            "audio/mpeg" => Some("mp3"),
+            "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+            "audio/webm" => Some("weba"),
+            "audio/ogg" => Some("ogg"),
+            "audio/opus" => Some("opus"),
+            "audio/flac" => Some("flac"),
+            "audio/wav" | "audio/x-wav" => Some("wav"),
+            _ => None,
+        };
+        if let Some(ext) = from_mime {
+            return Some(ext.to_owned());
+        }
+    }
+    let ext = url_path_extension(url)?;
+    match ext.as_str() {
+        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "ts" | "ogv" | "mp3" | "m4a" | "ogg" | "opus"
+        | "flac" | "wav" | "aac" => Some(ext),
+        _ => None,
+    }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://127.0.0.1/")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://localhost/")
+        || lower.starts_with("http://[::1]:")
+        || lower.starts_with("http://[::1]/")
+}
+
+/// Download a direct public HTTP(S) on-demand media file into caller-owned
+/// staging, enforcing `request.max_bytes`, cancellation, and non-manifest checks.
+pub fn download_direct_http_media(
+    request: &MediaDownloadRequest,
+    job_id: DownloadJobId,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(MediaDownloadProgress),
+) -> MediaDownloadOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return MediaDownloadOutcome::Cancelled;
+    }
+    if let Err(rejection) = MediaDownloadRequest::public_vod(
+        request.source_url.clone(),
+        request.target.clone(),
+        request.purpose,
+        request.container,
+        request.max_bytes,
+    ) {
+        return MediaDownloadOutcome::Rejected(rejection);
+    }
+    if has_manifest_extension(&request.source_url) {
+        return MediaDownloadOutcome::Rejected(DownloadRejection::Playlist);
+    }
+    if !is_direct_replay_eligible(&request.source_url) {
+        return MediaDownloadOutcome::Rejected(DownloadRejection::InvalidUrl);
+    }
+
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .max_redirects(3)
+        .http_status_as_error(false);
+    if is_loopback_http_url(&request.source_url) {
+        config = config.proxy(None);
+    }
+    let agent = ureq::Agent::new_with_config(config.build());
+    let response = match agent
+        .get(&request.source_url)
+        .header("User-Agent", "OK-Player-ReplayCache/1.0")
+        .call()
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return if cancel.load(Ordering::Acquire) {
+                MediaDownloadOutcome::Cancelled
+            } else {
+                MediaDownloadOutcome::Failed {
+                    message: format!("Direct replay download failed: {error}"),
+                }
+            };
+        }
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return MediaDownloadOutcome::Cancelled;
+    }
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return MediaDownloadOutcome::Failed {
+            message: format!("Replay source returned HTTP {status}"),
+        };
+    }
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if content_type
+        .as_deref()
+        .is_some_and(is_manifest_content_type)
+    {
+        return MediaDownloadOutcome::Rejected(DownloadRejection::Playlist);
+    }
+    let Some(extension) =
+        infer_direct_media_extension(&request.source_url, content_type.as_deref())
+    else {
+        return MediaDownloadOutcome::Failed {
+            message: "Replay source is not a supported downloadable media file".to_owned(),
+        };
+    };
+
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    if let Some(total) = content_length
+        && total > request.max_bytes
+    {
+        return MediaDownloadOutcome::Failed {
+            message: "Exceeds replay cache limit".to_owned(),
+        };
+    }
+
+    let part_path = request
+        .target
+        .staging_directory
+        .join(format!("{}.{extension}.part", request.target.file_stem));
+    let final_path = request
+        .target
+        .staging_directory
+        .join(format!("{}.{extension}", request.target.file_stem));
+
+    let mut file = match File::create(&part_path) {
+        Ok(file) => file,
+        Err(error) => {
+            return MediaDownloadOutcome::Failed {
+                message: format!("Could not create replay staging file: {error}"),
+            };
+        }
+    };
+
+    let mut reader = response.into_body().into_reader();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_reported: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return MediaDownloadOutcome::Cancelled;
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let next_total = downloaded.saturating_add(read as u64);
+                if next_total > request.max_bytes {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return MediaDownloadOutcome::Failed {
+                        message: "Exceeds replay cache limit".to_owned(),
+                    };
+                }
+                if let Err(error) = file.write_all(&buffer[..read]) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return MediaDownloadOutcome::Failed {
+                        message: format!("Could not write replay staging file: {error}"),
+                    };
+                }
+                downloaded = next_total;
+                if downloaded == read as u64
+                    || downloaded.saturating_sub(last_reported) >= 64 * 1024
+                {
+                    last_reported = downloaded;
+                    on_progress(MediaDownloadProgress {
+                        job_id,
+                        downloaded_bytes: downloaded,
+                        total_bytes: content_length,
+                    });
+                }
+            }
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return if cancel.load(Ordering::Acquire) {
+                    MediaDownloadOutcome::Cancelled
+                } else {
+                    MediaDownloadOutcome::Failed {
+                        message: format!("Direct replay download interrupted: {error}"),
+                    }
+                };
+            }
+        }
+    }
+
+    if downloaded == 0 {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return MediaDownloadOutcome::Failed {
+            message: "Replay source returned an empty file".to_owned(),
+        };
+    }
+    if downloaded != last_reported {
+        on_progress(MediaDownloadProgress {
+            job_id,
+            downloaded_bytes: downloaded,
+            total_bytes: content_length.or(Some(downloaded)),
+        });
+    }
+    if let Err(error) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(&part_path);
+        return MediaDownloadOutcome::Failed {
+            message: format!("Could not flush replay staging file: {error}"),
+        };
+    }
+    drop(file);
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(&part_path);
+        return MediaDownloadOutcome::Cancelled;
+    }
+    if let Err(error) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return MediaDownloadOutcome::Failed {
+            message: format!("Could not finalize replay staging file: {error}"),
+        };
+    }
+    match DownloadedMedia::new(final_path, downloaded) {
+        Ok(media) => MediaDownloadOutcome::Completed(media),
+        Err(rejection) => MediaDownloadOutcome::Rejected(rejection),
+    }
 }
 
 fn artifact_owner(name: &str) -> Option<u32> {
@@ -683,5 +1232,212 @@ mod tests {
         );
         assert!(user.exists());
         assert!(!owned.exists());
+    }
+
+    #[test]
+    fn set_capacity_evicts_oldest_unpinned_and_protects_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 12).unwrap();
+        let a = complete(&cache, "https://example.com/a", 1, None);
+        let b = complete(&cache, "https://example.com/b", 2, None);
+        let c = complete(&cache, "https://example.com/c", 3, None);
+        let _pin_a = cache.acquire("https://example.com/a", 4).unwrap().unwrap();
+        assert_eq!(cache.stats().unwrap().entry_count, 3);
+        assert_eq!(cache.stats().unwrap().pinned_count, 1);
+
+        let evicted = cache.set_capacity(8).unwrap();
+        assert_eq!(evicted, 1);
+        assert!(a.exists());
+        assert!(!b.exists());
+        assert!(c.exists());
+        assert_eq!(cache.capacity_bytes(), 8);
+        assert_eq!(cache.stats().unwrap().used_bytes, 8);
+        assert!(cache.contains_for_format("https://example.com/a", None));
+        assert!(!cache.contains_for_format("https://example.com/b", None));
+        assert!(cache.contains_for_format("https://example.com/c", None));
+    }
+
+    #[test]
+    fn inspect_is_read_only_and_never_creates_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-created");
+        let stats = ReplayCache::inspect(&missing, 4096);
+        assert_eq!(stats.entry_count, 0);
+        assert_eq!(stats.used_bytes, 0);
+        assert_eq!(stats.capacity_bytes, 4096);
+        assert!(!missing.exists());
+
+        let cache = ReplayCache::open(&missing, 4096).unwrap();
+        complete(&cache, "https://example.com/one", 1, None);
+        let populated = ReplayCache::inspect(&missing, 4096);
+        assert_eq!(populated.entry_count, 1);
+        assert_eq!(populated.used_bytes, 4);
+    }
+
+    #[test]
+    fn direct_replay_eligibility_and_extension_rules() {
+        assert!(is_direct_replay_eligible("http://127.0.0.1:8080/clip.mp4"));
+        assert!(is_direct_replay_eligible(
+            "https://cdn.example.test/video.mkv?token=1"
+        ));
+        assert!(!is_direct_replay_eligible(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(!is_direct_replay_eligible(
+            "https://cdn.example.test/live/index.m3u8"
+        ));
+        assert!(!is_direct_replay_eligible(
+            "https://cdn.example.test/manifest.mpd"
+        ));
+        assert!(!is_direct_replay_eligible("file:///tmp/local.mp4"));
+        assert!(!is_direct_replay_eligible(
+            "https://user:pass@cdn.example.test/clip.mp4"
+        ));
+
+        assert_eq!(
+            infer_direct_media_extension("http://127.0.0.1:8080/stream", Some("video/mp4")),
+            Some("mp4".to_owned())
+        );
+        assert_eq!(
+            infer_direct_media_extension(
+                "http://127.0.0.1:8080/clip.webm",
+                Some("application/octet-stream")
+            ),
+            Some("webm".to_owned())
+        );
+        assert_eq!(
+            infer_direct_media_extension(
+                "http://127.0.0.1:8080/clip.mp4",
+                Some("application/vnd.apple.mpegurl")
+            ),
+            None
+        );
+        assert_eq!(
+            infer_direct_media_extension(
+                "http://127.0.0.1:8080/page.html",
+                Some("text/html; charset=utf-8")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn download_direct_http_media_completes_bounds_size_and_rejects_manifests_over_loopback() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                match path {
+                    "/clip.mp4" => {
+                        let body = b"0123456789abcdef";
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    "/big.mp4" => {
+                        let body = [b'x'; 64];
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    "/stream" => {
+                        let body = b"#EXTM3U\n";
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Valid direct download completes and reports progress.
+        let stage1 = dir.path().join("s1");
+        fs::create_dir(&stage1).unwrap();
+        let req1 = MediaDownloadRequest::public_vod(
+            format!("http://{addr}/clip.mp4"),
+            DownloadTarget::new(&stage1, "media").unwrap(),
+            crate::media_download::DownloadPurpose::ReplayCache,
+            crate::media_download::DownloadContainer::Preserve,
+            32,
+        )
+        .unwrap();
+        let mut saw_progress = false;
+        let outcome1 = download_direct_http_media(&req1, DownloadJobId(1), &cancel, &mut |p| {
+            if p.downloaded_bytes > 0 {
+                saw_progress = true;
+            }
+        });
+        assert!(saw_progress);
+        match outcome1 {
+            MediaDownloadOutcome::Completed(media) => {
+                assert_eq!(media.extension, "mp4");
+                assert_eq!(media.byte_len, 16);
+                assert_eq!(fs::read(&media.path).unwrap(), b"0123456789abcdef");
+            }
+            other => panic!("expected completed download, got {other:?}"),
+        }
+
+        // 2. Oversized direct download is rejected before filling disk.
+        let stage2 = dir.path().join("s2");
+        fs::create_dir(&stage2).unwrap();
+        let req2 = MediaDownloadRequest::public_vod(
+            format!("http://{addr}/big.mp4"),
+            DownloadTarget::new(&stage2, "media").unwrap(),
+            crate::media_download::DownloadPurpose::ReplayCache,
+            crate::media_download::DownloadContainer::Preserve,
+            32,
+        )
+        .unwrap();
+        let outcome2 = download_direct_http_media(&req2, DownloadJobId(2), &cancel, &mut |_| {});
+        assert!(matches!(outcome2, MediaDownloadOutcome::Failed { .. }));
+
+        // 3. HLS manifest content-type is rejected as Playlist.
+        let stage3 = dir.path().join("s3");
+        fs::create_dir(&stage3).unwrap();
+        let req3 = MediaDownloadRequest::public_vod(
+            format!("http://{addr}/stream"),
+            DownloadTarget::new(&stage3, "media").unwrap(),
+            crate::media_download::DownloadPurpose::ReplayCache,
+            crate::media_download::DownloadContainer::Preserve,
+            1024,
+        )
+        .unwrap();
+        let outcome3 = download_direct_http_media(&req3, DownloadJobId(3), &cancel, &mut |_| {});
+        assert_eq!(
+            outcome3,
+            MediaDownloadOutcome::Rejected(DownloadRejection::Playlist)
+        );
+
+        server.join().unwrap();
     }
 }

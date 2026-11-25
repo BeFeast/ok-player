@@ -2163,6 +2163,7 @@ dependencies = [
 name = "okp-session"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "okp-core",
  "okp-ffi",
  "okp-mpv",

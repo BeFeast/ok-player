@@ -89,6 +89,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let verification else { return true }
         return verification.scenarioID == "system-media-controls"
             || verification.scenarioID == "integration-browser-and-companion"
+            || verification.scenarioID == "settings-integration"
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -454,7 +455,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.refreshPrivacy()
             if settings.window?.isVisible == true && settings.window?.selectedPage == .integration {
                 settings.refreshIntegration()
+                settings.refreshReplayCache()
             }
+        }
+        if batch.events.contains(.replayCacheChanged) {
+            settings.refreshReplayCache()
         }
         commands.invalidate()
         playlist.state = client.store.playlist

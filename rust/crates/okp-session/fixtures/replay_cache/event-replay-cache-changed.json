@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "events": [
+    {
+      "replay_cache_changed": {}
+    }
+  ]
+}

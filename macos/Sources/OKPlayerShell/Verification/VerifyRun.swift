@@ -57,6 +57,8 @@ struct VerificationOptions {
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
+        case "settings-integration": "replay_cache_limit_persistence_disabled"
+        case "integration-replay-cache": "replay_cache_hit_disabled"
         default: "unsupported_control"
         }
     }
@@ -218,6 +220,10 @@ struct VerificationScenario: Decodable {
         case integrationBrowserBridge = "integration_browser_bridge"
         case integrationSettingsPage = "integration_settings_page"
         case integrationToggleSchemeUi = "integration_toggle_scheme_ui"
+        case settingsIntegrationPrepare = "settings_integration_prepare"
+        case settingsIntegrationInspectAndToggle = "settings_integration_inspect_and_toggle"
+        case replayCacheCaptureAndHit = "replay_cache_capture_and_hit"
+        case replayCacheEvictMissPrivacyClear = "replay_cache_evict_miss_privacy_clear"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -316,7 +322,8 @@ final class VerifyRun {
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
-                || scenario.id == "integration-browser-and-companion" {
+                || scenario.id == "integration-browser-and-companion"
+                || scenario.id == "settings-integration" || scenario.id == "integration-replay-cache" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
                 window.appearance = NSAppearance(named: appearance)
@@ -361,6 +368,9 @@ final class VerifyRun {
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"
                     || scenario.id == "integration-browser-and-companion" {
                     try await performIntegrationStep(step)
+                }
+                else if scenario.id == "settings-integration" || scenario.id == "integration-replay-cache" {
+                    try await performReplayCacheStep(step)
                 }
                 else { try await perform(step) }
             }

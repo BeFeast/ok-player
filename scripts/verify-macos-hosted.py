@@ -59,6 +59,8 @@ CONTROLS = {
     "integration-browser-and-companion": "integration_status_misreported",
     "chapters-panel": "chapter_arrows_disabled",
     "bookmarks": "bookmark_private_guard_disabled",
+    "settings-integration": "replay_cache_limit_persistence_disabled",
+    "integration-replay-cache": "replay_cache_hit_disabled",
 }
 
 

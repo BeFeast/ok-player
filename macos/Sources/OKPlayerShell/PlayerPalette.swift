@@ -41,8 +41,8 @@ final class PaletteSurface: NSView {
 
 /// A rounded chrome surface with a palette fill and a one-point separator.
 class PalettePanel: NSView {
-    private let fill: NSColor
-    private let border: NSColor
+    var fill: NSColor { didSet { needsDisplay = true } }
+    var border: NSColor { didSet { needsDisplay = true } }
     private let radius: CGFloat
 
     init(fill: NSColor = PaletteRole.surface.color, border: NSColor = PaletteRole.borderSubtle.color, radius: CGFloat) {

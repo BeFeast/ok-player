@@ -26,11 +26,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var playbackPane: PlaybackSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
+    private(set) var replayCacheView: ReplayCacheView = .empty
+    private(set) var replayCachePane: ReplayCacheSettingsPane?
     private(set) var aboutPane: AboutPane?
     private var saveProblem: String?
     private var privacyProblem: String?
     private var playbackProblem: String?
     private var integrationProblem: String?
+    private var replayCacheProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
     var onSelectTheme: ((AppearanceSelection) -> Void)?
     var onTogglePrivateSession: ((Bool) -> Void)?
@@ -40,6 +43,10 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onToggleUriScheme: ((Bool) -> Void)?
     var onRefreshIntegration: (() -> Void)?
     var onCopyIntegrationDiagnostics: (() -> Void)?
+    var onToggleReplayCache: ((Bool) -> Void)?
+    var onSelectReplayCacheLimit: ((UInt64) -> Void)?
+    var onCancelReplayCacheDownload: (() -> Void)?
+    var onClearReplayCache: (() -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
 
@@ -149,6 +156,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         aboutPane = nil
         playbackPane = nil
         integrationPane = nil
+        replayCachePane = nil
         resultButtons = hits.map { hit in
             let label = hit.label == hit.destination.title ? hit.label : "\(hit.label) — \(hit.destination.title)"
             return makeButton(hit.destination, label: label)
@@ -192,6 +200,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         aboutPane = nil
         playbackPane = nil
         integrationPane = nil
+        replayCachePane = nil
         if destination.available && selectedPage == .appearance {
             content.setRows([appearanceCard()])
         } else if destination.available && selectedPage == .playback {
@@ -207,7 +216,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.onRefresh = { [weak self] in self?.onRefreshIntegration?() }
             pane.onCopyDiagnostics = { [weak self] in self?.onCopyIntegrationDiagnostics?() }
             integrationPane = pane
-            content.setRows([pane, integrationCard()])
+
+            let replayPane = ReplayCacheSettingsPane(view: replayCacheView)
+            replayPane.show(replayCacheView, problem: replayCacheProblem)
+            replayPane.onToggleEnabled = { [weak self] enabled in self?.onToggleReplayCache?(enabled) }
+            replayPane.onSelectLimit = { [weak self] bytes in self?.onSelectReplayCacheLimit?(bytes) }
+            replayPane.onCancelDownload = { [weak self] in self?.onCancelReplayCacheDownload?() }
+            replayPane.onClearCache = { [weak self] in self?.onClearReplayCache?() }
+            replayCachePane = replayPane
+
+            content.setRows([pane, replayPane, integrationCard()])
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates)])
         } else if destination.available && selectedPage == .about {
@@ -308,6 +326,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     func showIntegrationFeedback(_ message: String?) {
         integrationPane?.showFeedback(message)
+    }
+
+    func showReplayCache(_ view: ReplayCacheView, problem: String?) {
+        replayCacheView = view
+        replayCacheProblem = problem
+        replayCachePane?.show(view, problem: problem)
+    }
+
+    func showReplayCacheFeedback(_ message: String?) {
+        replayCachePane?.showFeedback(message)
     }
 
     private func updateThemeControls() {

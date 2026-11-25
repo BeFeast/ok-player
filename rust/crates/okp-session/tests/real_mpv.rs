@@ -52,7 +52,8 @@ impl Store {
                 | Event::Shutdown {}
                 | Event::History { .. }
                 | Event::Notice { .. }
-                | Event::LyricsChanged {} => {}
+                | Event::LyricsChanged {}
+                | Event::ReplayCacheChanged {} => {}
             }
         }
     }
@@ -222,7 +223,8 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::Shutdown {}
                 | Event::History { .. }
                 | Event::Notice { .. }
-                | Event::LyricsChanged {} => {}
+                | Event::LyricsChanged {}
+                | Event::ReplayCacheChanged {} => {}
             }
         }
         state.status == Status::Ended
@@ -372,6 +374,28 @@ fn an_absolute_seek_before_the_start_goes_to_the_start() {
         at.is_some_and(|at| (at - 0.25).abs() < 0.05)
     });
     assert!(settled, "the playhead went to {at:?}, not 0.25");
+    drop(session);
+    root.close().expect("fixture directory is removed");
+}
+
+#[test]
+fn close_followed_immediately_by_reopen_loads_cleanly() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-close-reopen");
+    let media = write_media_fixture(root.path());
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    let mut store = Store::new();
+
+    for round in 0..3 {
+        accepted(session.dispatch(&open(&media, None, None)));
+        assert!(
+            wait_until_loaded(&mut store, &session, &media),
+            "round {round} should load after immediate close->open"
+        );
+        accepted(session.dispatch(&Command::Close {}));
+        assert_eq!(session.snapshot().source, None);
+    }
+
     drop(session);
     root.close().expect("fixture directory is removed");
 }
