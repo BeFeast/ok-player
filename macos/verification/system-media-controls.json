@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "system-media-controls",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "integration_media_playing" },
+    { "action": "capture", "name": "media-playing", "expect": "integration_evidence" },
+    { "action": "integration_media_remote_control" },
+    { "action": "capture", "name": "media-remote-resumed", "expect": "integration_evidence" }
+  ]
+}

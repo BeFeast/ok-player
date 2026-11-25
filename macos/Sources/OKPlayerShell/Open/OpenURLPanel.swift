@@ -30,6 +30,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let state: OpenUrlStateView
     private let planURL: (String) -> OpenUrlPlan
     private let onOpen: (String) -> Void
+    private let onOpenLink: ((String) -> Void)?
     private let onCancel: () -> Void
     private weak var hostWindow: NSWindow?
     private let pasteboardText: () -> String?
@@ -39,12 +40,14 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
          pasteboardText: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
          planURL: @escaping (String) -> OpenUrlPlan,
          onOpen: @escaping (String) -> Void,
+         onOpenLink: ((String) -> Void)? = nil,
          onCancel: @escaping () -> Void = {}) {
         self.state = state
         self.hostWindow = hostWindow
         self.pasteboardText = pasteboardText
         self.planURL = planURL
         self.onOpen = onOpen
+        self.onOpenLink = onOpenLink
         self.onCancel = onCancel
         self.openButton = AccentButton(label: "Open", target: nil, action: nil)
         super.init()
@@ -67,6 +70,12 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     @discardableResult
     func submit() -> Bool {
         let raw = urlField.stringValue
+        if let onOpenLink, HandoffRouter.isOkPlayerURI(raw) {
+            hideError()
+            dismiss()
+            onOpenLink(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            return true
+        }
         switch planURL(raw) {
         case .playDirect(let url), .playResolved(let url):
             hideError()

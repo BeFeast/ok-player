@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "command": {
+    "set_uri_scheme_handling": {
+      "enabled": false
+    }
+  }
+}

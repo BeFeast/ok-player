@@ -24,16 +24,22 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var shownHistoryEntryCount: UInt64 = 0
     private(set) var playbackState: PlaybackSettingsState
     private(set) var playbackPane: PlaybackSettingsPane?
+    private(set) var integrationStatus: IntegrationStatusView = .empty
+    private(set) var integrationPane: IntegrationSettingsPane?
     private(set) var aboutPane: AboutPane?
     private var saveProblem: String?
     private var privacyProblem: String?
     private var playbackProblem: String?
+    private var integrationProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
     var onSelectTheme: ((AppearanceSelection) -> Void)?
     var onTogglePrivateSession: ((Bool) -> Void)?
     var onSelectRetention: ((HistoryRetention) -> Void)?
     var onClearHistory: (() -> Void)?
     var onUpdatePlayback: ((PlaybackSettingsPatch) -> Void)?
+    var onToggleUriScheme: ((Bool) -> Void)?
+    var onRefreshIntegration: (() -> Void)?
+    var onCopyIntegrationDiagnostics: (() -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
 
@@ -87,6 +93,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         rail.list.spacing = 2
         railButtons = sections.map { makeButton($0) }
         rail.setRows(railButtons)
+        content.list.spacing = 16
         content.list.edgeInsets = NSEdgeInsets(top: 28, left: 24, bottom: 28, right: 44)
 
         for view in [sidebar, divider, content] as [NSView] {
@@ -141,6 +148,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let hits = search(text)
         aboutPane = nil
         playbackPane = nil
+        integrationPane = nil
         resultButtons = hits.map { hit in
             let label = hit.label == hit.destination.title ? hit.label : "\(hit.label) — \(hit.destination.title)"
             return makeButton(hit.destination, label: label)
@@ -183,6 +191,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
         aboutPane = nil
         playbackPane = nil
+        integrationPane = nil
         if destination.available && selectedPage == .appearance {
             content.setRows([appearanceCard()])
         } else if destination.available && selectedPage == .playback {
@@ -192,7 +201,13 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             playbackPane = pane
             content.setRows([pane])
         } else if destination.available && selectedPage == .integration {
-            content.setRows([integrationCard()])
+            let pane = IntegrationSettingsPane(status: integrationStatus)
+            pane.show(integrationStatus, problem: integrationProblem)
+            pane.onToggleUriScheme = { [weak self] enabled in self?.onToggleUriScheme?(enabled) }
+            pane.onRefresh = { [weak self] in self?.onRefreshIntegration?() }
+            pane.onCopyDiagnostics = { [weak self] in self?.onCopyIntegrationDiagnostics?() }
+            integrationPane = pane
+            content.setRows([pane, integrationCard()])
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates)])
         } else if destination.available && selectedPage == .about {
@@ -283,6 +298,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackState = state
         playbackProblem = problem
         playbackPane?.show(state, problem: problem)
+    }
+
+    func showIntegration(_ status: IntegrationStatusView, problem: String?) {
+        integrationStatus = status
+        integrationProblem = problem
+        integrationPane?.show(status, problem: problem)
+    }
+
+    func showIntegrationFeedback(_ message: String?) {
+        integrationPane?.showFeedback(message)
     }
 
     private func updateThemeControls() {

@@ -272,7 +272,7 @@ final class PlayerAppCommandsTests: XCTestCase {
         XCTAssertEqual(app.commands.shellCommands,
                        ["add-subtitle", "add-to-queue", "audio-track", "auto-advance", "chapters-up-next",
                         "clear-history", "compact-music", "escape-fullscreen", "fullscreen", "lyrics",
-                        "mini-player", "next-item", "open-file", "open-folder", "open-settings", "open-url",
+                        "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
                         "save-playlist", "send-feedback", "show-commands", "shuffle", "subtitles"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-menu-\(UUID().uuidString)")

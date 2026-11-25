@@ -262,6 +262,11 @@ impl SettingsStore {
             .unwrap_or(false)
     }
 
+    /// Whether inbound `ok-player://` links are enabled in this profile (defaults to true).
+    pub fn uri_scheme_handling_enabled(&self) -> bool {
+        self.data.integration.handle_uri_scheme.unwrap_or(true)
+    }
+
     pub fn set_volume(&mut self, volume: f64) {
         let Some(volume) = normalized_volume(Some(volume)) else {
             return;
@@ -495,6 +500,13 @@ impl SettingsStore {
         }
     }
 
+    pub fn set_uri_scheme_handling_enabled(&mut self, enabled: bool) {
+        if self.uri_scheme_handling_enabled() != enabled {
+            self.data.integration.handle_uri_scheme = Some(enabled);
+            self.dirty = true;
+        }
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
@@ -693,6 +705,47 @@ impl SettingsStore {
                 if let Some(volume) = volume {
                     raw["playback"]["volume"] = volume.into();
                 }
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
+    /// Edit only `integration.handle_uri_scheme` on disk, preserving unrelated
+    /// sections and fields of the canonical settings document.
+    pub fn edit_uri_scheme_handling_at(path: PathBuf, enabled: bool) -> io::Result<(Self, bool)> {
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let changed = data.integration.handle_uri_scheme.unwrap_or(true) != enabled;
+        if changed {
+            data.integration.handle_uri_scheme = Some(enabled);
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["integration"].is_object() {
+                    raw["integration"] = serde_json::json!({});
+                }
+                raw["integration"]["handle_uri_scheme"] = enabled.into();
                 Self::write_document(&path, &raw)?;
             } else {
                 Self::write_document(&path, &data)?;

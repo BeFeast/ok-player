@@ -279,6 +279,11 @@ impl Engine for MpvEngine {
             Command::ConfigureUrlResolver { .. } => {
                 return Err("url resolver configuration is not an engine command".to_owned());
             }
+            Command::HandleLink { .. }
+            | Command::HandleLaunchArgs { .. }
+            | Command::SetUriSchemeHandling { .. } => {
+                return Err("integration handoffs are carried out by the session".to_owned());
+            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {

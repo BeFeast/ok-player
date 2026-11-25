@@ -52,6 +52,9 @@ struct VerificationOptions {
         case "compact-music": "music_auto_entry_disabled"
         case "lyrics-sidecar": "lyrics_active_highlight_disabled"
         case "lyrics-lookup": "lyrics_lookup_cancel_disabled"
+        case "ok-player-links": "ok_player_link_validation_disabled"
+        case "system-media-controls": "system_media_controls_disabled"
+        case "integration-browser-and-companion": "integration_status_misreported"
         default: "unsupported_control"
         }
     }
@@ -199,6 +202,16 @@ struct VerificationScenario: Decodable {
         case youtubeMissingTooling = "youtube_missing_tooling", youtubeResolveAndPlay = "youtube_resolve_and_play"
         case youtubeDashAndLive = "youtube_dash_and_live", youtubePrivateAndStale = "youtube_private_and_stale"
         case youtubeOutdatedError = "youtube_outdated_error"
+        case integrationLinkOpen = "integration_link_open"
+        case integrationLinkQueue = "integration_link_queue"
+        case integrationLinkReject = "integration_link_reject"
+        case integrationLinkDisable = "integration_link_disable"
+        case integrationMediaPlaying = "integration_media_playing"
+        case integrationMediaRemoteControl = "integration_media_remote_control"
+        case integrationCompanionLaunch = "integration_companion_launch"
+        case integrationBrowserBridge = "integration_browser_bridge"
+        case integrationSettingsPage = "integration_settings_page"
+        case integrationToggleSchemeUi = "integration_toggle_scheme_ui"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -223,6 +236,8 @@ struct VerificationScenario: Decodable {
         case lyricsSynced = "lyrics_synced", lyricsPlain = "lyrics_plain", lyricsMissing = "lyrics_missing"
         case lyricsLoading = "lyrics_loading", lyricsInstrumental = "lyrics_instrumental"
         case lyricsNotFound = "lyrics_not_found"
+        case integrationEvidence = "integration_evidence"
+        case integrationSettings = "integration_settings"
     }
     let schemaVersion: Int
     let id: String
@@ -294,7 +309,8 @@ final class VerifyRun {
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
-                || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear" {
+                || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
+                || scenario.id == "integration-browser-and-companion" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
                 window.appearance = NSAppearance(named: appearance)
@@ -335,6 +351,10 @@ final class VerifyRun {
                 else if scenario.id == "lyrics-lookup" { try await performLyricsLookupStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
+                else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"
+                    || scenario.id == "integration-browser-and-companion" {
+                    try await performIntegrationStep(step)
+                }
                 else { try await perform(step) }
             }
             result["status"] = failures.isEmpty ? "passed" : "failed"

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "ok-player-links",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "integration_link_open" },
+    { "action": "capture", "name": "link-open", "expect": "integration_evidence" },
+    { "action": "integration_link_queue" },
+    { "action": "capture", "name": "link-queued", "expect": "integration_evidence" },
+    { "action": "integration_link_reject" },
+    { "action": "capture", "name": "link-rejected", "expect": "integration_evidence" },
+    { "action": "integration_link_disable" }
+  ]
+}

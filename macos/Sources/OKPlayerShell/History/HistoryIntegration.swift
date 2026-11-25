@@ -355,7 +355,13 @@ extension HistoryIntegration {
                   openSettings: { [weak app] in app?.showSettings() },
                   posters: HistoryPosters(directory: posterDirectory,
                                           canDecode: app.verification?.control != "history_poster_disabled"),
-                  pageSize: app.verification?.scenarioID == "history-page" ? VerificationOptions.historyPageSize : 24)
+                  pageSize: app.verification?.scenarioID == "history-page" ? VerificationOptions.historyPageSize : 24,
+                  reveal: { [weak app] url in
+                      guard let app else { return }
+                      if case .failure(let error) = app.fileReveal.reveal(fileURL: url) {
+                          app.statusLayer.show(toast: error.userMessage)
+                      }
+                  })
         page.allowsPagination = app.verification?.control != "history_pagination_disabled"
         page.trashFailureRemovesRowForVerification = app.verification?.control == "history_trash_failure_removes_row"
         onHistoryCleared = { [weak app] in app?.system.clearRecentDocuments() }

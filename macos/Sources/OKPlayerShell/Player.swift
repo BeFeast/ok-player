@@ -43,6 +43,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var client: SessionClient?
     /// Where opened, dropped and Finder-opened files go (Open/).
     let openRouter = OpenRouter()
+    /// Arrival-ordered `ok-player://` Launch Services and companion CLI handoff router.
+    let handoffRouter = HandoffRouter()
+    /// Validated Finder reveal helper (`File > Open File Location` and History reveal).
+    var fileReveal = FileReveal()
+    /// Live macOS platform integration probe for Settings → Integration.
+    var integrationProbe = MacIntegrationProbe()
+    /// Count of times a handoff requested bringing the player window forward.
+    private(set) var windowPresentCount = 0
     let smoke = CommandLine.arguments.contains("--smoke-test")
     let snapshotDirectory = CommandLine.arguments.first { $0.hasPrefix("--snapshot-dir=") }
         .map { String($0.dropFirst("--snapshot-dir=".count)) }
@@ -74,6 +82,38 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var keyPresses = 0
     var shuttingDown = false
     var closing = false
+
+    /// Whether live macOS Now Playing / MPRemoteCommandCenter / display sleep integration is active.
+    var shouldRunSystemIntegration: Bool {
+        if verification?.control == "system_media_controls_disabled" { return false }
+        guard let verification else { return true }
+        return verification.scenarioID == "system-media-controls"
+            || verification.scenarioID == "integration-browser-and-companion"
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AppleEventCodes.internetEventClass,
+            andEventID: AppleEventCodes.getURL
+        )
+    }
+
+    @objc func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
+        if HandoffRouter.isOkPlayerURI(raw) {
+            _ = handoffRouter.handleLink(raw, origin: .launchServices)
+        } else if let url = URL(string: raw), url.isFileURL {
+            open([url])
+        }
+    }
+
+    func presentPlayerWindowForHandoff() {
+        windowPresentCount += 1
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // One player window: no window tabs, so no tab items in View and Window.
@@ -244,13 +284,27 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settings.onClearHistory = { [weak self] in
             self?.history.requestClearHistory(from: self?.settings.window)
         }
+        settings.probeIntegration = { [weak self] in
+            guard let self else { return IntegrationProbe() }
+            var probe = self.integrationProbe.collect(
+                system: self.system,
+                systemStarted: self.system.isStarted
+            )
+            if self.verification?.control == "integration_status_misreported" {
+                probe.fileAssociations.defaultKeyTypes = max(1, probe.fileAssociations.checkedKeyTypes)
+            }
+            return probe
+        }
+        handoffRouter.onPresentWindow = { [weak self] in self?.presentPlayerWindowForHandoff() }
+        handoffRouter.bypassValidationForVerification = verification?.control == "ok_player_link_validation_disabled"
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
         playlist.state = client.store.playlist
-        if verification == nil {
+        if shouldRunSystemIntegration {
             system.playlist = playlist
             system.start()
+            settings.refreshIntegration()
         }
         statusLayer.copyFailureDetails = verification?.control != "copy_details_disabled"
         statusLayer.query = { [weak client] in
@@ -310,15 +364,31 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let verification {
             connectOpenRouter(client)
+            handoffRouter.connect(client)
             Task { @MainActor in
                 await VerifyRun(app: self, options: verification).run()
             }
         } else if smoke {
             connectOpenRouter(client)
+            handoffRouter.connect(client)
             smokeRun = SmokeRun(app: self, path: smokePath)
             smokeRun?.start()
-        } else if !connectOpenRouter(client), let path = args.first {
-            self.open([URL(fileURLWithPath: path)])
+        } else {
+            let hadHeldHandoff = handoffRouter.connect(client)
+            let hadHeldOpen = connectOpenRouter(client)
+            if !hadHeldHandoff && !hadHeldOpen {
+                let launchArgs = HandoffRouter.extractLaunchArgs(from: Array(CommandLine.arguments.dropFirst()))
+                if !launchArgs.isEmpty {
+                    let hasLinkOrFlags = launchArgs.contains {
+                        HandoffRouter.isOkPlayerURI($0) || $0.hasPrefix("-")
+                    }
+                    if hasLinkOrFlags {
+                        _ = handoffRouter.handleLaunchArgs(launchArgs, origin: .commandLine)
+                    } else if let path = launchArgs.first {
+                        self.open([URL(fileURLWithPath: path)])
+                    }
+                }
+            }
         }
     }
     private func oscMenuActions() -> [NSMenuItem] {
@@ -371,10 +441,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         history.sessionChanged(batch)
         if batch.events.contains(where: { if case .history = $0 { return true } else { return false } }) {
             settings.refreshPrivacy()
+            if settings.window?.isVisible == true && settings.window?.selectedPage == .integration {
+                settings.refreshIntegration()
+            }
         }
         commands.invalidate()
         playlist.state = client.store.playlist
-        if verification == nil {
+        if shouldRunSystemIntegration {
             system.privateSession = client.store.privateSession
             system.update(client.store.snapshot)
         }
@@ -447,7 +520,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !shuttingDown else { return }; shuttingDown = true
         if verification?.control != "about_owner_cleanup_disabled" { settings.close() }
         smokeRun?.cancel()
-        if verification == nil { system.shutdown() }
+        if shouldRunSystemIntegration { system.shutdown() }
         if let client {
             client.dispatch(.close)
             video?.shutdown()

@@ -300,7 +300,10 @@ impl SessionHistory {
             | Command::SetAppearanceTheme { .. }
             | Command::SetPlaybackSettings { .. }
             | Command::Lyrics { .. }
-            | Command::ConfigureUrlResolver { .. } => return,
+            | Command::ConfigureUrlResolver { .. }
+            | Command::HandleLink { .. }
+            | Command::HandleLaunchArgs { .. }
+            | Command::SetUriSchemeHandling { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
@@ -562,6 +565,12 @@ impl SessionHistory {
     #[must_use]
     pub(crate) fn is_private(&self) -> bool {
         self.private_session
+    }
+
+    /// Whether watch history is backed by a persistent on-disk `history.json` writer.
+    #[must_use]
+    pub(crate) fn has_persistent_store(&self) -> bool {
+        self.writer.is_some()
     }
 
     /// Carry out a history action.

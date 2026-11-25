@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "query": {
+    "inspect_link": {
+      "uri": "ok-player://add?url=https%3A%2F%2Fexample.com%2Fclip.mp4"
+    }
+  }
+}

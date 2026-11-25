@@ -116,6 +116,12 @@ enum Command: Codable, Equatable {
     case lyrics(action: LyricsAction)
     /// Configure how `yt-dlp` is discovered or overridden for this session.
     case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
+    /// Validate and execute an `ok-player://` link off the caller's thread.
+    case handleLink(uri: String, origin: LinkOrigin)
+    /// Route a command-line / companion / browser handoff argv.
+    case handleLaunchArgs(args: [String], origin: LinkOrigin)
+    /// Enable or disable handling incoming `ok-player://` links in OK Player.
+    case setUriSchemeHandling(enabled: Bool)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -204,6 +210,10 @@ enum Query: Codable, Equatable {
     case playbackSettings
     case settingsSearch(text: String)
     case engineDiagnostics
+    /// Cheap pre-validation inspection of a candidate URI string.
+    case inspectLink(uri: String)
+    /// Evaluate platform probes + live session state for Settings → Integration.
+    case integrationStatus(probe: IntegrationProbe)
 }
 
 struct QueryEnvelope: Codable, Equatable {
@@ -239,6 +249,8 @@ enum QueryResult: Codable, Equatable {
     case playbackSettings(playback: PlaybackSettingsState)
     case settingsSearch(hits: [SettingsSearchHit])
     case engineDiagnostics(diagnostics: EngineDiagnostics)
+    case linkInspection(inspection: LinkInspection)
+    case integrationStatus(status: IntegrationStatusView)
     case rejected(reason: RejectReason, message: String)
 }
 

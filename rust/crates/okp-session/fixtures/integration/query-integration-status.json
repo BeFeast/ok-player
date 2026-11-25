@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "query": {
+    "integration_status": {
+      "probe": {
+        "uri_scheme": {
+          "bundle_registered": true,
+          "handling_enabled": true,
+          "default_handler_matches": true
+        },
+        "file_associations": {
+          "declared_video_types": 20,
+          "declared_audio_types": 12,
+          "declared_playlist_types": 2,
+          "declared_folder_type": true,
+          "default_key_types": 0,
+          "checked_key_types": 5
+        },
+        "media_controls": {
+          "now_playing_active": true,
+          "remote_commands_registered": true,
+          "dock_menu_available": true,
+          "display_sleep_available": true,
+          "host_privilege_note": null
+        },
+        "file_reveal": {
+          "supported": true,
+          "active_source_revealable": true
+        },
+        "browser_bridge": {
+          "native_host_installed": false,
+          "native_host_executable": false,
+          "player_path_valid": false,
+          "configured_browsers": [],
+          "detail_note": null
+        },
+        "companion_handoff": {
+          "cli_handoff_supported": true,
+          "history_index_available": true,
+          "private_session": false,
+          "last_handoff_summary": "open (Launch Services): open"
+        }
+      }
+    }
+  }
+}

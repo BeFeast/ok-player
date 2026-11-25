@@ -8,6 +8,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
+use okp_core::integration::evaluate_integration_status;
+use okp_core::launch_args::{self, TrackSelection};
+use okp_core::ok_player_uri::{
+    self, LaunchShape, Plan, PlaybackSummary, QueueMode as LinkQueueMode, Reason,
+};
 use okp_core::osc_overflow;
 use okp_core::player::{
     ChapterInfo, CommandOutcome, CommandReply, CommandResult, EndReason as CoreEndReason,
@@ -23,6 +28,7 @@ use crate::coalesce::Coalescer;
 use crate::commands::{CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
 use crate::history::{HistoryAction, HistoryActionResult, Report, SessionHistory};
+use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::lyrics::SessionLyrics;
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
@@ -30,8 +36,8 @@ use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
     EventBatch, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply, QueryResult,
-    RejectReason, Route, SCHEMA_VERSION, SessionConfig, SessionSnapshot, SourceKind, Track,
-    TrackKind, VideoGeometry, parse_envelope, to_json,
+    QueueMode, RejectReason, Route, SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig,
+    SessionSnapshot, SourceKind, Status, Track, TrackKind, VideoGeometry, parse_envelope, to_json,
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
@@ -87,7 +93,8 @@ struct State {
     /// older load are about media the shell has already replaced.
     load: Option<i64>,
     /// Tracks the current open asked for, selected once its file has loaded.
-    pending_tracks: Vec<(TrackKind, i64)>,
+    /// `None` means explicitly turning that track kind off (companion `--sub no` / `--audio off`).
+    pending_tracks: Vec<(TrackKind, Option<i64>)>,
     /// External subtitles owed to this engine load, never to a later open.
     pending_subtitles: Option<PendingSubtitles>,
     playlist: SessionPlaylist,
@@ -115,6 +122,13 @@ struct State {
     resolved_title: Option<String>,
     /// True when `yt-dlp` marked the current resolved URL as a live stream.
     resolved_is_live: bool,
+    /// Ordered off-thread `ok-player://` link validator and sanitized handoff tracker.
+    link_dispatcher: SessionLinkDispatcher,
+    /// Whether incoming `ok-player://` links are enabled in Settings → Integration.
+    uri_scheme_handling_enabled: bool,
+    /// Monotonic counter incremented when the user directly opens/changes/closes
+    /// media so an in-flight `ok-player://` open/seek never overwrites a newer user action.
+    user_open_serial: u64,
 }
 
 struct PendingSubtitles {
@@ -237,7 +251,11 @@ impl Session {
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
         let url_signal = Arc::clone(&signal);
+        let link_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
+        let uri_scheme_handling_enabled = settings
+            .as_ref()
+            .is_none_or(SettingsStore::uri_scheme_handling_enabled);
         let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
         if let Some(store) = settings.as_ref() {
             history.set_resume_enabled(store.resume_enabled());
@@ -286,6 +304,9 @@ impl Session {
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_is_live: false,
+                link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
+                uri_scheme_handling_enabled,
+                user_open_serial: 0,
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -333,6 +354,30 @@ impl Session {
         }
         if let Command::SetAppearanceTheme { theme } = command {
             return settings::save_theme(lock(&self.settings).as_mut(), *theme);
+        }
+        if let Command::SetUriSchemeHandling { enabled } = command {
+            let saved_changed =
+                match settings::save_uri_scheme_handling(lock(&self.settings).as_mut(), *enabled) {
+                    Ok(changed) => changed,
+                    Err(message) => {
+                        return DispatchResult::Rejected {
+                            reason: RejectReason::Unavailable,
+                            message,
+                        };
+                    }
+                };
+            let live_changed = {
+                let mut state = lock(&self.shared.state);
+                let prev = state.uri_scheme_handling_enabled;
+                state.uri_scheme_handling_enabled = *enabled;
+                prev != *enabled
+            };
+            self.shared.signal.notify();
+            return if saved_changed || live_changed {
+                DispatchResult::Applied {}
+            } else {
+                DispatchResult::NoOp {}
+            };
         }
         if let Command::History {
             action: HistoryAction::SetRetention { retention },
@@ -417,7 +462,18 @@ impl Session {
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
-            Route::Playlist(action) => state.dispatch_playlist(engine, action),
+            Route::Playlist(action) => {
+                if matches!(
+                    action,
+                    PlaylistAction::Open { .. }
+                        | PlaylistAction::Next {}
+                        | PlaylistAction::Previous {}
+                        | PlaylistAction::Jump { .. }
+                ) {
+                    state.user_open_serial = state.user_open_serial.wrapping_add(1);
+                }
+                state.dispatch_playlist(engine, action)
+            }
             Route::History(action) => {
                 let result = match action {
                     HistoryAction::CommitTrashed { source } => {
@@ -459,9 +515,19 @@ impl Session {
                     rejected(RejectReason::Malformed)
                 }
             }
+            Route::Integration => match command {
+                Command::HandleLink { uri, origin } => state.handle_link(engine, uri, *origin),
+                Command::HandleLaunchArgs { args, origin } => {
+                    state.handle_launch_args(engine, args, *origin)
+                }
+                _ => rejected(RejectReason::Malformed),
+            },
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings => rejected(RejectReason::Malformed),
             Route::Player(_) => {
+                if matches!(command, Command::Open { .. } | Command::Close {}) {
+                    state.user_open_serial = state.user_open_serial.wrapping_add(1);
+                }
                 let result = state.forward(engine, command);
                 state.playlist.follow(command, &result);
                 result
@@ -656,6 +722,32 @@ impl Session {
             Query::RepeatingShortcuts {} => QueryResult::RepeatingShortcuts {
                 actions: self.commands.repeating_shortcuts(),
             },
+            Query::InspectLink { uri } => {
+                self.with_refreshed_state(|state, _| QueryResult::LinkInspection {
+                    inspection: integration::inspect_link(uri, &state.link_playback_summary()),
+                })
+            }
+            Query::IntegrationStatus { probe } => self.with_refreshed_state(|state, snapshot| {
+                let mut effective = probe.clone();
+                effective.uri_scheme.handling_enabled = state.uri_scheme_handling_enabled;
+                effective.file_reveal.active_source_revealable = matches!(
+                    snapshot.source.as_ref().map(|source| source.kind),
+                    Some(SourceKind::Local)
+                ) && matches!(
+                    snapshot.status,
+                    Status::Opening | Status::Playing | Status::Paused
+                );
+                effective.companion_handoff.private_session = state.history.is_private();
+                effective.companion_handoff.history_index_available =
+                    state.history.has_persistent_store();
+                if effective.companion_handoff.last_handoff_summary.is_none() {
+                    effective.companion_handoff.last_handoff_summary =
+                        state.link_dispatcher.last_summary().map(str::to_owned);
+                }
+                QueryResult::IntegrationStatus {
+                    status: evaluate_integration_status(&effective),
+                }
+            }),
         }
     }
 
@@ -865,6 +957,7 @@ impl State {
         }
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
+        self.poll_link_dispatcher(engine);
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
         self.history.refresh(
@@ -1054,8 +1147,295 @@ impl State {
     /// closing.
     fn quit(&mut self, engine: &dyn Engine) {
         self.url_resolver.cancel();
+        self.link_dispatcher.cancel();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
+    }
+
+    fn link_playback_summary(&self) -> PlaybackSummary {
+        integration::playback_summary(self.machine.machine(), self.end_failed)
+    }
+
+    fn handle_link(
+        &mut self,
+        _engine: &dyn Engine,
+        uri: &str,
+        origin: LinkOrigin,
+    ) -> DispatchResult {
+        let Some(parsed) = integration::parse_link(uri) else {
+            return DispatchResult::Rejected {
+                reason: RejectReason::InvalidArgument,
+                message: "not an ok-player:// link".to_owned(),
+            };
+        };
+        let action = match &parsed {
+            Ok(request) => Some(request.action),
+            Err((action, _)) => *action,
+        };
+        if !self.uri_scheme_handling_enabled {
+            self.queue.push(Event::Notice {
+                text: integration::LINK_DISABLED_MESSAGE.to_owned(),
+            });
+            self.link_dispatcher
+                .record_summary(integration::format_handoff_summary(
+                    action,
+                    origin,
+                    "declined (disabled)",
+                ));
+            return DispatchResult::NoOp {};
+        }
+        match parsed {
+            Ok(request) => {
+                self.link_dispatcher
+                    .enqueue(request, origin, self.user_open_serial);
+                DispatchResult::Applied {}
+            }
+            Err((action, reason)) => {
+                self.queue.push(Event::Notice {
+                    text: reason.message().to_owned(),
+                });
+                self.link_dispatcher
+                    .record_summary(integration::format_handoff_summary(
+                        action,
+                        origin,
+                        &format!("rejected ({})", reason.as_str()),
+                    ));
+                DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    message: reason.message().to_owned(),
+                }
+            }
+        }
+    }
+
+    fn handle_launch_args(
+        &mut self,
+        engine: &dyn Engine,
+        args: &[String],
+        origin: LinkOrigin,
+    ) -> DispatchResult {
+        match ok_player_uri::launch_shape(args) {
+            LaunchShape::Link(uri) => self.handle_link(engine, &uri, origin),
+            LaunchShape::Rejected(reason) => {
+                self.queue.push(Event::Notice {
+                    text: reason.message().to_owned(),
+                });
+                self.link_dispatcher
+                    .record_summary(integration::format_handoff_summary(
+                        None,
+                        origin,
+                        &format!("rejected ({})", reason.as_str()),
+                    ));
+                DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    message: reason.message().to_owned(),
+                }
+            }
+            LaunchShape::NoLink => {
+                let parsed = launch_args::parse(args);
+                let Some(source) = parsed
+                    .files
+                    .iter()
+                    .find_map(|token| integration::classify_launch_target(token))
+                else {
+                    return DispatchResult::NoOp {};
+                };
+                let audio_track = match parsed.audio {
+                    Some(TrackSelection::Id(id)) => Some(i64::from(id)),
+                    _ => None,
+                };
+                let subtitle_track = match parsed.sub {
+                    Some(TrackSelection::Id(id)) => Some(i64::from(id)),
+                    _ => None,
+                };
+                let command = Command::Open {
+                    source,
+                    resume_from: parsed.resume_seconds,
+                    audio_track,
+                    subtitle_track,
+                };
+                let result = self.forward(engine, &command);
+                if matches!(result, DispatchResult::Accepted { .. }) {
+                    if parsed.audio == Some(TrackSelection::Off) {
+                        self.pending_tracks.push((TrackKind::Audio, None));
+                    }
+                    if parsed.sub == Some(TrackSelection::Off) {
+                        self.pending_tracks.push((TrackKind::Subtitle, None));
+                    }
+                    self.link_dispatcher
+                        .record_summary(format!("companion ({}): accepted", origin.as_str()));
+                }
+                self.playlist.follow(&command, &result);
+                result
+            }
+        }
+    }
+
+    fn poll_link_dispatcher(&mut self, engine: &dyn Engine) {
+        let completed = self.link_dispatcher.poll();
+        for evaluated in completed {
+            let validated = match evaluated.verdict {
+                Ok(validated) => validated,
+                Err(reason) => {
+                    self.queue.push(Event::Notice {
+                        text: reason.message().to_owned(),
+                    });
+                    self.link_dispatcher
+                        .record_summary(integration::format_handoff_summary(
+                            Some(evaluated.action),
+                            evaluated.origin,
+                            &format!("rejected ({})", reason.as_str()),
+                        ));
+                    continue;
+                }
+            };
+            if !self.uri_scheme_handling_enabled {
+                self.queue.push(Event::Notice {
+                    text: integration::LINK_DISABLED_MESSAGE.to_owned(),
+                });
+                self.link_dispatcher
+                    .record_summary(integration::format_handoff_summary(
+                        Some(validated.action()),
+                        evaluated.origin,
+                        "declined (disabled)",
+                    ));
+                continue;
+            }
+            let playback = self.link_playback_summary();
+            let plan = ok_player_uri::plan(&validated, &playback);
+            if self.user_open_serial != evaluated.user_open_serial
+                && matches!(plan, Plan::Open { .. } | Plan::Seek { .. })
+            {
+                self.link_dispatcher
+                    .record_summary(integration::format_handoff_summary(
+                        Some(validated.action()),
+                        evaluated.origin,
+                        "dropped (superseded)",
+                    ));
+                continue;
+            }
+            match plan {
+                Plan::Open { target, start } => {
+                    let command = Command::Open {
+                        source: integration::target_to_media_source(&target),
+                        resume_from: start,
+                        audio_track: None,
+                        subtitle_track: None,
+                    };
+                    let result = self.forward(engine, &command);
+                    self.playlist.follow(&command, &result);
+                    if validated.start_dropped() {
+                        self.queue.push(Event::Notice {
+                            text: integration::START_DROPPED_MESSAGE.to_owned(),
+                        });
+                    }
+                    self.link_dispatcher
+                        .record_summary(integration::format_handoff_summary(
+                            Some(validated.action()),
+                            evaluated.origin,
+                            "open",
+                        ));
+                }
+                Plan::Seek { start } => {
+                    let _ = self.forward(
+                        engine,
+                        &Command::Seek {
+                            seconds: start,
+                            mode: SeekMode::Absolute,
+                            precision: SeekPrecision::Exact,
+                        },
+                    );
+                    self.link_dispatcher
+                        .record_summary(integration::format_handoff_summary(
+                            Some(validated.action()),
+                            evaluated.origin,
+                            "seek",
+                        ));
+                }
+                Plan::Queue {
+                    item,
+                    mode,
+                    start_ignored,
+                } => {
+                    let proto_mode = match mode {
+                        LinkQueueMode::Append => QueueMode::Append,
+                        LinkQueueMode::AfterCurrent => QueueMode::PlayNext,
+                    };
+                    let source = integration::target_to_media_source(&item);
+                    let current = self.machine.machine().snapshot().source.clone();
+                    match self.playlist.dispatch(
+                        &PlaylistAction::Queue {
+                            sources: vec![source.clone()],
+                            mode: proto_mode,
+                        },
+                        current.as_ref(),
+                    ) {
+                        Step::Reply(DispatchResult::Applied {}) => {
+                            if let Some(playlist) = self.playlist.take_changed() {
+                                self.queue.set_playlist(playlist);
+                            }
+                            let base = match mode {
+                                LinkQueueMode::Append => integration::ADDED_TO_UP_NEXT_MESSAGE,
+                                LinkQueueMode::AfterCurrent => integration::PLAYS_NEXT_MESSAGE,
+                            };
+                            let suffix = if start_ignored || validated.start_dropped() {
+                                integration::START_IGNORED_SUFFIX
+                            } else {
+                                ""
+                            };
+                            self.queue.push(Event::Notice {
+                                text: format!("{base}{suffix}"),
+                            });
+                            self.link_dispatcher.record_summary(
+                                integration::format_handoff_summary(
+                                    Some(validated.action()),
+                                    evaluated.origin,
+                                    "queued",
+                                ),
+                            );
+                        }
+                        Step::Reply(DispatchResult::NoOp {}) => {
+                            self.queue.push(Event::Notice {
+                                text: integration::ALREADY_IN_UP_NEXT_MESSAGE.to_owned(),
+                            });
+                            self.link_dispatcher.record_summary(
+                                integration::format_handoff_summary(
+                                    Some(validated.action()),
+                                    evaluated.origin,
+                                    "already queued",
+                                ),
+                            );
+                        }
+                        Step::Open(open) => {
+                            let _ = self.open_planned(engine, open);
+                            self.link_dispatcher.record_summary(
+                                integration::format_handoff_summary(
+                                    Some(validated.action()),
+                                    evaluated.origin,
+                                    "open",
+                                ),
+                            );
+                        }
+                        Step::Reply(_) | Step::SavedM3u { .. } => {
+                            let reason = match source.kind {
+                                SourceKind::Local => Reason::NotMediaFile,
+                                SourceKind::Url => Reason::InvalidUrl,
+                            };
+                            self.queue.push(Event::Notice {
+                                text: reason.message().to_owned(),
+                            });
+                            self.link_dispatcher.record_summary(
+                                integration::format_handoff_summary(
+                                    Some(validated.action()),
+                                    evaluated.origin,
+                                    &format!("rejected ({})", reason.as_str()),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Validate `command` with the core state machine and, only if it accepts,
@@ -1307,7 +1687,7 @@ impl State {
                     (TrackKind::Subtitle, *subtitle_track),
                 ]
                 .into_iter()
-                .filter_map(|(kind, id)| id.map(|id| (kind, id)))
+                .filter_map(|(kind, id)| id.map(|id| (kind, Some(id))))
                 .collect();
             }
             Command::Close {} => {
@@ -1336,17 +1716,19 @@ impl State {
     fn select_pending_tracks(&mut self, engine: &dyn Engine) {
         let available = &self.machine.machine().snapshot().tracks;
         for (kind, id) in std::mem::take(&mut self.pending_tracks) {
-            let core_kind = match kind {
-                TrackKind::Audio => CoreTrackKind::Audio,
-                TrackKind::Subtitle => CoreTrackKind::Subtitle,
-            };
-            if !available
-                .iter()
-                .any(|track| track.kind == core_kind && track.id == id)
-            {
-                continue;
+            if let Some(track_id) = id {
+                let core_kind = match kind {
+                    TrackKind::Audio => CoreTrackKind::Audio,
+                    TrackKind::Subtitle => CoreTrackKind::Subtitle,
+                };
+                if !available
+                    .iter()
+                    .any(|track| track.kind == core_kind && track.id == track_id)
+                {
+                    continue;
+                }
             }
-            let select = Command::SelectTrack { kind, id: Some(id) };
+            let select = Command::SelectTrack { kind, id };
             if let Err(message) = engine.forward(&select, 0) {
                 self.queue.push(Event::Error {
                     kind: ErrorKind::CommandFailed,
@@ -3266,6 +3648,414 @@ mod tests {
             };
             assert!(private_session);
             assert!(entries.is_empty());
+        }
+    }
+
+    mod integration_handoffs {
+        use super::*;
+        use crate::protocol::{
+            IntegrationCapabilityId, IntegrationProbe, LinkAction, LinkOrigin, PlaylistAction,
+            Query, QueryResult,
+        };
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicU64;
+
+        struct TestDir(PathBuf);
+
+        impl TestDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("okp-integration-test-{}-{id}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).expect("create temp test dir");
+                Self(dir)
+            }
+
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn ok_player_links_open_seek_add_next_and_reject_unsafe_targets() {
+            let tmp = TestDir::new();
+            let dir_a = tmp.path().join("a");
+            let dir_b = tmp.path().join("b");
+            let dir_c = tmp.path().join("c");
+            fs::create_dir_all(&dir_a).unwrap();
+            fs::create_dir_all(&dir_b).unwrap();
+            fs::create_dir_all(&dir_c).unwrap();
+            let clip_a = dir_a.join("alpha.mp4");
+            let clip_b = dir_b.join("beta.mp4");
+            let clip_c = dir_c.join("gamma.mp4");
+            let note = tmp.path().join("notes.txt");
+            fs::write(&clip_a, b"mp4").unwrap();
+            fs::write(&clip_b, b"mp4").unwrap();
+            fs::write(&clip_c, b"mp4").unwrap();
+            fs::write(&note, b"txt").unwrap();
+
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+
+            let open_uri = format!("ok-player://open?path={}&t=42", clip_a.display());
+            let QueryResult::LinkInspection { inspection } = session.query(&Query::InspectLink {
+                uri: open_uri.clone(),
+            }) else {
+                panic!("expected LinkInspection");
+            };
+            assert!(inspection.is_link);
+            assert_eq!(inspection.action, Some(LinkAction::Open));
+            assert!(inspection.presents_window);
+
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: open_uri,
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(wait_for(|| {
+                session
+                    .snapshot()
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.location == clip_a.to_string_lossy())
+            }));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(120.0);
+                    obs.playback.time_pos = Some(42.0);
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+            // `add` while playing must not raise the window (`presents_window == false`).
+            let add_uri = format!("ok-player://add?path={}", clip_b.display());
+            let QueryResult::LinkInspection { inspection } = session.query(&Query::InspectLink {
+                uri: add_uri.clone(),
+            }) else {
+                panic!("expected LinkInspection");
+            };
+            assert!(!inspection.presents_window);
+            assert_eq!(inspection.action, Some(LinkAction::Add));
+
+            // Queue `beta` (`add`) and then `gamma` (`next` -> plays right after current `alpha`).
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: add_uri,
+                    origin: LinkOrigin::BrowserBridge,
+                }),
+                DispatchResult::Applied {}
+            );
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: format!("ok-player://next?path={}", clip_c.display()),
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(wait_for(|| {
+                let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+                    return false;
+                };
+                playlist.items.len() >= 3
+                    && playlist
+                        .items
+                        .iter()
+                        .any(|i| i.source.location == clip_b.to_string_lossy())
+                    && playlist
+                        .items
+                        .iter()
+                        .any(|i| i.source.location == clip_c.to_string_lossy())
+            }));
+            let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+                panic!("expected playlist");
+            };
+            let current_idx = playlist.current_index.expect("current index");
+            assert_eq!(
+                playlist.items[current_idx + 1].source.location,
+                clip_c.to_string_lossy(),
+                "next must insert immediately after current"
+            );
+
+            // Re-opening the same active target with a new timestamp seeks instead of reloading.
+            let opens_before = lock(&engine.forwarded)
+                .iter()
+                .filter(|(cmd, _)| matches!(cmd, Command::Open { .. }))
+                .count();
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: format!("ok-player://open?path={}&t=75", clip_a.display()),
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(wait_for(|| {
+                lock(&engine.forwarded).iter().any(|(cmd, _)| {
+                    matches!(
+                        cmd,
+                        Command::Seek {
+                            seconds,
+                            mode: SeekMode::Absolute,
+                            ..
+                        } if (*seconds - 75.0).abs() < 0.01
+                    )
+                })
+            }));
+            let opens_after = lock(&engine.forwarded)
+                .iter()
+                .filter(|(cmd, _)| matches!(cmd, Command::Open { .. }))
+                .count();
+            assert_eq!(
+                opens_before, opens_after,
+                "same target + t= must seek without reloading"
+            );
+
+            // Hostile / invalid links (non-media file, unsupported scheme, command injection)
+            // must be rejected with fixed link-free notices and never disturb active playback.
+            let _ = session.drain_events();
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: format!("ok-player://open?path={}", note.display()),
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::Applied {}
+            );
+            assert!(wait_for(|| {
+                session.drain_events().into_iter().any(|ev| {
+                    matches!(ev, Event::Notice { text } if text.starts_with("Link ignored:") && !text.contains("notes.txt"))
+                })
+            }));
+            assert!(matches!(
+                session.dispatch(&Command::HandleLink {
+                    uri: "ok-player://exec?cmd=rm".to_owned(),
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::Rejected { .. }
+            ));
+            assert_eq!(
+                session
+                    .snapshot()
+                    .source
+                    .as_ref()
+                    .map(|s| s.location.as_str()),
+                Some(clip_a.to_string_lossy().as_ref()),
+                "rejected links must never disrupt active playback"
+            );
+        }
+
+        #[test]
+        fn disabling_uri_scheme_handling_declines_links_and_reports_off_in_status() {
+            let tmp = TestDir::new();
+            let clip = tmp.path().join("clip.mp4");
+            fs::write(&clip, b"mp4").unwrap();
+            let settings = SettingsStore::open_at(tmp.path().join("settings.json"));
+            let fake = Arc::new(FakeState::default());
+            let session = Session::start(
+                Box::new(FakeEngine(Arc::clone(&fake))),
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(settings),
+            );
+
+            assert_eq!(
+                session.dispatch(&Command::SetUriSchemeHandling { enabled: false }),
+                DispatchResult::Applied {}
+            );
+            let _ = session.drain_events();
+            assert_eq!(
+                session.dispatch(&Command::HandleLink {
+                    uri: format!("ok-player://open?path={}", clip.display()),
+                    origin: LinkOrigin::LaunchServices,
+                }),
+                DispatchResult::NoOp {}
+            );
+            let notices: Vec<String> = session
+                .drain_events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Notice { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(notices.iter().any(|n| n.contains("disabled in Settings")));
+            assert_eq!(session.snapshot().source, None);
+
+            let mut probe = IntegrationProbe::default();
+            probe.uri_scheme.bundle_registered = true;
+            let QueryResult::IntegrationStatus { status } =
+                session.query(&Query::IntegrationStatus { probe })
+            else {
+                panic!("expected IntegrationStatus");
+            };
+            assert!(!status.uri_scheme_handling_enabled);
+            let uri_row = status
+                .rows
+                .iter()
+                .find(|r| r.id == IntegrationCapabilityId::UriScheme)
+                .unwrap();
+            assert_eq!(uri_row.value, "Off");
+        }
+
+        #[test]
+        fn companion_launch_args_apply_resume_and_track_selection_and_reject_mixed_link_argv() {
+            let tmp = TestDir::new();
+            let clip = tmp.path().join("episode.mkv");
+            fs::write(&clip, b"mkv").unwrap();
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+
+            // Link mixed with extra CLI switches is rejected as a whole.
+            assert!(matches!(
+                session.dispatch(&Command::HandleLaunchArgs {
+                    args: vec![
+                        "--resume".to_owned(),
+                        "15".to_owned(),
+                        format!("ok-player://open?path={}", clip.display()),
+                    ],
+                    origin: LinkOrigin::CommandLine,
+                }),
+                DispatchResult::Rejected { .. }
+            ));
+            assert_eq!(session.snapshot().source, None);
+
+            // Companion launch with --resume, --audio 2, --sub off opens and selects tracks on load.
+            assert!(matches!(
+                session.dispatch(&Command::HandleLaunchArgs {
+                    args: vec![
+                        clip.to_string_lossy().into_owned(),
+                        "--resume".to_owned(),
+                        "1:30".to_owned(),
+                        "--audio".to_owned(),
+                        "2".to_owned(),
+                        "--sub".to_owned(),
+                        "off".to_owned(),
+                    ],
+                    origin: LinkOrigin::CommandLine,
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            let opened = lock(&engine.forwarded)
+                .iter()
+                .find_map(|(cmd, _)| match cmd {
+                    Command::Open {
+                        source,
+                        resume_from,
+                        audio_track,
+                        ..
+                    } => Some((source.clone(), *resume_from, *audio_track)),
+                    _ => None,
+                })
+                .expect("expected Open forwarded");
+            assert_eq!(opened.0.location, clip.to_string_lossy());
+            assert_eq!(opened.1, Some(90.0));
+            assert_eq!(opened.2, Some(2));
+
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(600.0);
+                    obs.tracks = vec![
+                        okp_mpv::Track {
+                            id: 1,
+                            kind: okp_mpv::TrackKind::Audio,
+                            selected: true,
+                            external: false,
+                            default: true,
+                            title: Some("English".to_owned()),
+                            lang: Some("eng".to_owned()),
+                            codec: None,
+                            audio_channels: None,
+                            external_filename: None,
+                        },
+                        okp_mpv::Track {
+                            id: 2,
+                            kind: okp_mpv::TrackKind::Audio,
+                            selected: false,
+                            external: false,
+                            default: false,
+                            title: Some("Japanese".to_owned()),
+                            lang: Some("jpn".to_owned()),
+                            codec: None,
+                            audio_channels: None,
+                            external_filename: None,
+                        },
+                        okp_mpv::Track {
+                            id: 1,
+                            kind: okp_mpv::TrackKind::Subtitle,
+                            selected: true,
+                            external: false,
+                            default: true,
+                            title: Some("English".to_owned()),
+                            lang: Some("eng".to_owned()),
+                            codec: None,
+                            audio_channels: None,
+                            external_filename: None,
+                        },
+                    ];
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            let forwarded = lock(&engine.forwarded);
+            assert!(forwarded.iter().any(|(c, _)| matches!(
+                c,
+                Command::SelectTrack {
+                    kind: TrackKind::Audio,
+                    id: Some(2)
+                }
+            )));
+            assert!(forwarded.iter().any(|(c, _)| matches!(
+                c,
+                Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id: None
+                }
+            )));
+            drop(forwarded);
+
+            // Query IntegrationStatus under private session vs normal session.
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            let mut probe = IntegrationProbe::default();
+            probe.companion_handoff.cli_handoff_supported = true;
+            let QueryResult::IntegrationStatus { status } =
+                session.query(&Query::IntegrationStatus { probe })
+            else {
+                panic!("expected IntegrationStatus");
+            };
+            let comp = status
+                .rows
+                .iter()
+                .find(|r| r.id == IntegrationCapabilityId::CompanionHandoff)
+                .unwrap();
+            assert_eq!(comp.value, "Paused (Private)");
+            assert!(
+                !status.diagnostics_text.contains("episode.mkv"),
+                "diagnostics must never leak raw media paths"
+            );
+            let _ = session.dispatch(&Command::Playlist {
+                action: PlaylistAction::ClearQueue {},
+            });
         }
     }
 }

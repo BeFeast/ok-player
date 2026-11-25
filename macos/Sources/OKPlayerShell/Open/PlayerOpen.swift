@@ -10,7 +10,15 @@ extension PlayerApp {
         if verification?.scenarioID == "open-files-folders" {
             print("OKP_VERIFY received native Open Documents with \(urls.count) URL(s)")
         }
-        open(urls)
+        var fileURLs: [URL] = []
+        for url in urls {
+            if HandoffRouter.isOkPlayerURI(url.absoluteString) {
+                _ = handoffRouter.handleLink(url.absoluteString, origin: .launchServices)
+            } else {
+                fileURLs.append(url)
+            }
+        }
+        if !fileURLs.isEmpty { open(fileURLs) }
     }
 
     /// Open `urls` through the router and show the outcome; returns whether
@@ -43,7 +51,8 @@ extension PlayerApp {
             state: state,
             hostWindow: window,
             planURL: { [weak self] text in self?.planOpenURL(text) ?? .invalid(message: "Enter a valid stream URL") },
-            onOpen: { [weak self] url in self?.openURL(url) }
+            onOpen: { [weak self] url in self?.openURL(url) },
+            onOpenLink: { [weak self] uri in _ = self?.handoffRouter.handleLink(uri, origin: .openUrl) }
         )
         panel.invalidReplacesPlaybackForVerification = verification?.control == "open_url_invalid_replaces_playback"
         panel.ignoresToolingMissingForVerification = verification?.control == "youtube_missing_tooling_unhandled"
@@ -63,6 +72,10 @@ extension PlayerApp {
     /// current playback when the input is invalid or `yt-dlp` is unavailable.
     @discardableResult
     func openURLText(_ raw: String) -> Bool {
+        if HandoffRouter.isOkPlayerURI(raw) {
+            _ = handoffRouter.handleLink(raw, origin: .openUrl)
+            return true
+        }
         switch planOpenURL(raw) {
         case .playDirect(let url), .playResolved(let url):
             openURL(url)
@@ -70,6 +83,16 @@ extension PlayerApp {
         case .toolingMissing(_, let message), .invalid(let message):
             statusLayer.show(toast: message)
             return false
+        }
+    }
+
+    /// File > Open File Location: validate local file and reveal it in Finder.
+    func revealCurrentFileInFinder() {
+        switch fileReveal.reveal(source: client?.store.snapshot.source) {
+        case .success:
+            break
+        case .failure(let error):
+            statusLayer.show(toast: error.userMessage)
         }
     }
 

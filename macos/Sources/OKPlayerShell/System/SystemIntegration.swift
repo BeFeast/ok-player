@@ -17,8 +17,13 @@ final class SystemIntegration: NSObject {
     private let open: (String) -> Void
     private var openRecentMenu: OpenRecentMenu?
     private(set) var snapshot = SessionSnapshot()
+    private(set) var isStarted = false
     /// The display-sleep assertion the smoke saw while playing.
     private var smokeAssertion: UInt32?
+
+    var isRemoteCommandsActive: Bool { isStarted }
+    var publishedNowPlaying: NowPlayingState? { nowPlaying.published }
+    var displaySleepAssertionID: UInt32? { displaySleep.assertion }
 
     /// While on, loaded files are not added to the recent documents. The app follows
     /// the session's `history.private_session` event (`SessionStore.privateSession`).
@@ -65,6 +70,7 @@ final class SystemIntegration: NSObject {
 
     /// Start receiving remote commands.
     func start() {
+        isStarted = true
         remote.start()
     }
 
@@ -79,9 +85,26 @@ final class SystemIntegration: NSObject {
 
     /// Stop remote commands, let the display sleep and clear Now Playing.
     func shutdown() {
+        isStarted = false
         remote.stop()
         displaySleep.release()
         nowPlaying.clear()
+    }
+
+    /// Deliver one system remote command through the registered `MPRemoteCommandCenter` handler.
+    func deliverRemoteCommand(_ command: MPRemoteCommand) -> MPRemoteCommandHandlerStatus? {
+        (remoteSource as? SystemRemoteCommandSource)?.deliver(command)
+    }
+
+    /// Deliver a typed remote command (such as position seek or playback rate) through the live controller.
+    func deliverRemote(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
+        guard isStarted else { return .commandFailed }
+        return remote.handle(command)
+    }
+
+    /// Current live `MPNowPlayingInfoCenter` dictionary and playback state.
+    func currentNowPlayingCenter() -> (info: [String: Any]?, playbackState: MPNowPlayingPlaybackState)? {
+        (nowPlayingCenter as? SystemNowPlayingCenter)?.current
     }
 
     /// Clear macOS recent documents (File > Open Recent and Dock recents).

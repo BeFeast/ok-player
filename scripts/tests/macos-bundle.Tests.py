@@ -52,6 +52,10 @@ DOCUMENT_TYPES = {
          "UTTypeConformsTo": ["public.movie"],
          "UTTypeTagSpecification": {"public.filename-extension": ["mkv"]}},
     ],
+    "CFBundleURLTypes": [
+        {"CFBundleTypeRole": "Viewer", "CFBundleURLName": "uk.oklabs.ok-player",
+         "CFBundleURLSchemes": ["ok-player"]},
+    ],
 }
 
 
@@ -159,27 +163,31 @@ class InfoPlistTests(unittest.TestCase):
         template = plistlib.loads(TEMPLATE.read_bytes())
         self.assertNotIn("CFBundleDocumentTypes", template)
         self.assertNotIn("UTImportedTypeDeclarations", template)
+        self.assertNotIn("CFBundleURLTypes", template)
 
     def test_the_generated_document_types_are_the_whole_of_both_keys(self):
         code, info, stderr = stamp(self.repo)
         self.assertEqual(code, 0, stderr)
         self.assertEqual(info["CFBundleDocumentTypes"], DOCUMENT_TYPES["CFBundleDocumentTypes"])
         self.assertEqual(info["UTImportedTypeDeclarations"], DOCUMENT_TYPES["UTImportedTypeDeclarations"])
+        self.assertEqual(info["CFBundleURLTypes"], DOCUMENT_TYPES["CFBundleURLTypes"])
 
     def test_stale_document_types_in_a_template_are_replaced_not_merged(self):
         stale = plistlib.loads(TEMPLATE.read_bytes())
         stale["CFBundleDocumentTypes"] = [{"CFBundleTypeName": "Old", "LSHandlerRank": "Alternate",
                                            "LSItemContentTypes": ["public.video"]}]
         stale["UTImportedTypeDeclarations"] = [{"UTTypeIdentifier": "com.example.old"}]
+        stale["CFBundleURLTypes"] = [{"CFBundleURLSchemes": ["old-scheme"]}]
         template = Path(self.scratch.name, "Info.plist")
         template.write_bytes(plistlib.dumps(stale))
         code, info, stderr = stamp(self.repo, template=template)
         self.assertEqual(code, 0, stderr)
         self.assertEqual(info["CFBundleDocumentTypes"], DOCUMENT_TYPES["CFBundleDocumentTypes"])
         self.assertEqual(info["UTImportedTypeDeclarations"], DOCUMENT_TYPES["UTImportedTypeDeclarations"])
+        self.assertEqual(info["CFBundleURLTypes"], DOCUMENT_TYPES["CFBundleURLTypes"])
 
     def test_document_types_without_either_key_are_refused(self):
-        for key in ("CFBundleDocumentTypes", "UTImportedTypeDeclarations"):
+        for key in ("CFBundleDocumentTypes", "UTImportedTypeDeclarations", "CFBundleURLTypes"):
             partial = {name: value for name, value in DOCUMENT_TYPES.items() if name != key}
             code, info, stderr = stamp(self.repo, document_types=partial)
             self.assertNotEqual(code, 0, key)

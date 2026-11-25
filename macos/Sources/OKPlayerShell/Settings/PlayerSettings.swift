@@ -11,10 +11,12 @@ final class PlayerSettings {
     private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
     private(set) var historyEntryCount: UInt64 = 0
     private(set) var playback: PlaybackSettingsState = .default
+    private(set) var integrationStatus: IntegrationStatusView = .empty
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
     var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
+    var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     let updates = PlayerUpdates()
 
@@ -26,6 +28,15 @@ final class PlayerSettings {
         window?.showTheme(theme, problem: nil)
         window?.showPlayback(playback, problem: nil)
         refreshPrivacy()
+        refreshIntegration()
+    }
+
+    func refreshIntegration(problem: String? = nil) {
+        let probe = probeIntegration()
+        if case .integrationStatus(let status)? = client?.query(.integrationStatus(probe: probe)) {
+            integrationStatus = status
+        }
+        window?.showIntegration(integrationStatus, problem: problem)
     }
 
     func refreshPrivacy(problem: String? = nil) {
@@ -56,6 +67,12 @@ final class PlayerSettings {
             made.onSelectRetention = { [weak self] choice in self?.selectRetention(choice) }
             made.onClearHistory = { [weak self] in self?.onClearHistory?() }
             made.onUpdatePlayback = { [weak self] patch in self?.updatePlayback(patch) }
+            made.onToggleUriScheme = { [weak self] enabled in self?.setUriSchemeHandling(enabled) }
+            made.onRefreshIntegration = { [weak self] in
+                self?.refreshIntegration()
+                self?.window?.showIntegrationFeedback("Status refreshed")
+            }
+            made.onCopyIntegrationDiagnostics = { [weak self] in self?.copyIntegrationDiagnostics() }
             made.aboutDiagnostics = { [weak self] in
                 let runtime: EngineDiagnostics?
                 if case .engineDiagnostics(let diagnostics)? = self?.client?.query(.engineDiagnostics) {
@@ -73,6 +90,7 @@ final class PlayerSettings {
             window?.showPlayback(playback, problem: nil)
         }
         refreshPrivacy()
+        refreshIntegration()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         window?.makeKeyAndOrderFront(nil)
@@ -168,6 +186,29 @@ final class PlayerSettings {
         default: break
         }
         return .failure(SessionClientError(description: "Could not read playback settings."))
+    }
+
+    private func setUriSchemeHandling(_ enabled: Bool) {
+        switch client?.dispatch(.setUriSchemeHandling(enabled: enabled)) {
+        case .applied?, .noOp?:
+            refreshIntegration()
+            window?.showIntegrationFeedback(enabled ? "ok-player:// links enabled" : "ok-player:// links turned off")
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshIntegration(problem: message)
+        default:
+            refreshIntegration(problem: "Could not update URI scheme handling.")
+        }
+    }
+
+    @discardableResult
+    func copyIntegrationDiagnostics() -> String {
+        refreshIntegration()
+        let text = integrationStatus.diagnosticsText
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        window?.showIntegrationFeedback("Diagnostics copied")
+        return text
     }
 }
 

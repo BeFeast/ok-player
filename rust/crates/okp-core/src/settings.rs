@@ -480,7 +480,7 @@ const fn default_replay_cache_enabled() -> bool {
     true
 }
 
-/// Desktop-integration state a shell has to remember across runs. Linux-only today.
+/// Desktop-integration state a shell has to remember across runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct IntegrationSettings {
     /// OK Player should become the default handler for `ok-player://` links again when the user
@@ -488,11 +488,15 @@ pub struct IntegrationSettings {
     /// scheme's default, or when the user chose Make Default while handling was off (#850).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_uri_scheme_default: Option<bool>,
+    /// Whether this shell accepts inbound `ok-player://` links. Absent means enabled (the
+    /// default), keeping existing settings files byte-identical until explicitly toggled off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_uri_scheme: Option<bool>,
 }
 
 impl IntegrationSettings {
     fn is_empty(&self) -> bool {
-        self.restore_uri_scheme_default.is_none()
+        self.restore_uri_scheme_default.is_none() && self.handle_uri_scheme.is_none()
     }
 }
 

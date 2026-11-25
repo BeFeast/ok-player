@@ -133,9 +133,48 @@ class NativeHostTests(unittest.TestCase):
         )
         self.assertEqual(wrong_shape["code"], "invalid_request")
 
+        wrong_action = parse_single_frame(
+            self.run_host(frame({"url": "https://example.test", "action": "exec"})).stdout
+        )
+        self.assertEqual(wrong_action["code"], "invalid_request")
+
         oversized = parse_single_frame(self.run_host(struct.pack("<I", 64 * 1024 + 1)).stdout)
         self.assertEqual(oversized["code"], "invalid_request")
         self.assertIn("too large", oversized["message"])
+
+    def test_queue_and_next_actions_emit_ok_player_links(self) -> None:
+        capture = self.root / "captured-queue.jsonl"
+        player = self.root / "ok-player"
+        player.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['OKP_BROWSER_TEST_CAPTURE'], 'a', encoding='utf-8') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8",
+        )
+        player.chmod(0o755)
+        self.configure(player)
+        url = "https://example.test/clip.mp4?a=1&b=2"
+        environment = dict(os.environ)
+        environment["OKP_BROWSER_TEST_CAPTURE"] = os.fspath(capture)
+
+        for action, verb in (("queue", "add"), ("next", "next")):
+            completed = self.run_host(frame({"url": url, "action": action}), environment)
+            self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8"))
+            response = parse_single_frame(completed.stdout)
+            self.assertEqual(response["ok"], True)
+
+        deadline = time.monotonic() + 3
+        while (not capture.exists() or len(capture.read_text(encoding="utf-8").splitlines()) < 2) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        invocations = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            invocations,
+            [
+                ["ok-player://add?url=https%3A%2F%2Fexample.test%2Fclip.mp4%3Fa%3D1%26b%3D2"],
+                ["ok-player://next?url=https%3A%2F%2Fexample.test%2Fclip.mp4%3Fa%3D1%26b%3D2"],
+            ],
+        )
 
 
 if __name__ == "__main__":

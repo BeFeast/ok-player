@@ -140,6 +140,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(SettingsProtocolTests.fixtures)
             .union(ShortcutKeyTests.fixtures)
             .union(LyricsTests.fixtures)
+            .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }

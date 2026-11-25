@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "command": {
+    "handle_launch_args": {
+      "args": [
+        "/Users/example/Movies/film.mkv",
+        "--resume",
+        "90",
+        "--sub",
+        "off",
+        "--audio",
+        "2"
+      ],
+      "origin": "command_line"
+    }
+  }
+}

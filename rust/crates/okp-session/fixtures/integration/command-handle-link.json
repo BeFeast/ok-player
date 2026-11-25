@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "command": {
+    "handle_link": {
+      "uri": "ok-player://open?url=https%3A%2F%2Fexample.com%2Fclip.mp4&t=90",
+      "origin": "launch_services"
+    }
+  }
+}

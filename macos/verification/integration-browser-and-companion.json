@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "integration-browser-and-companion",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "integration_companion_launch" },
+    { "action": "integration_browser_bridge" },
+    { "action": "integration_settings_page" },
+    { "action": "capture", "name": "settings-integration", "expect": "integration_settings" },
+    { "action": "integration_toggle_scheme_ui" },
+    { "action": "capture", "name": "settings-integration-updated", "expect": "integration_settings" }
+  ]
+}

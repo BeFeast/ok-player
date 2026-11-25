@@ -18,10 +18,11 @@ commit) for display. OKPSourceSHA records the full commit for verification.
 A shallow clone has neither the tags nor the true commit count. It is refused rather
 than stamped with a wrong version.
 
-CFBundleDocumentTypes and UTImportedTypeDeclarations come from the property list that
-okp-core's `okp-macos-document-types` generator writes from `media_formats`. They
-replace whatever the template holds under those keys (a PlistBuddy merge would keep the
-old arrays next to the new ones); the template itself carries neither.
+CFBundleDocumentTypes, UTImportedTypeDeclarations and CFBundleURLTypes come from the
+property list that okp-core's `okp-macos-document-types` generator writes from
+`media_formats` and `ok_player_uri`. They replace whatever the template holds under those
+keys (a PlistBuddy merge would keep the old arrays next to the new ones); the template
+itself carries none of them.
 """
 import argparse
 import plistlib
@@ -32,7 +33,7 @@ import sys
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 DESCRIBE = re.compile(r"^(?P<tag>.+)-(?P<distance>\d+)-g(?P<commit>[0-9a-f]+)$")
 BUILD_NUMBER = re.compile(r"^\d+$")
-DOCUMENT_TYPE_KEYS = ("CFBundleDocumentTypes", "UTImportedTypeDeclarations")
+DOCUMENT_TYPE_KEYS = ("CFBundleDocumentTypes", "UTImportedTypeDeclarations", "CFBundleURLTypes")
 
 
 class VersionError(Exception):

@@ -102,7 +102,9 @@ enum DocumentTypeCheck {
             fputs("OK Player: \(error)\n", stderr)
             return 1
         }
-        let claimed = claims(Bundle.main.infoDictionary ?? [:])
+        let info = Bundle.main.infoDictionary ?? [:]
+        let claimed = claims(info)
+        let urlSchemeDeclared = MacIntegrationProbe.declaresUrlScheme("ok-player", in: info)
         let found = Self.failures(formats, claims: claimed)
         for failure in found { print("OKP_DOCUMENT_TYPES failure \(failure)") }
         // Extensions offered only through a claimed identifier, not as a movie or audio.
@@ -127,12 +129,14 @@ enum DocumentTypeCheck {
                       + "supertypes=\(supertypes)")
             }
         }
+        print("OKP_DOCUMENT_TYPES url_scheme=ok-player declared=\(urlSchemeDeclared)")
         print("OKP_DOCUMENT_TYPES video=\(formats.video.count) audio=\(formats.audio.count) "
               + "playlist=\(formats.playlist.count) claimed_video=\(claimed.video.count) "
               + "claimed_audio=\(claimed.audio.count) claimed_playlist=\(claimed.playlist.count) "
               + "claimed_folder=\(claimed.folder.count) failures=\(found.count)")
         let complete = !formats.video.isEmpty && !formats.audio.isEmpty && !formats.playlist.isEmpty
             && !claimed.video.isEmpty && !claimed.audio.isEmpty && !claimed.playlist.isEmpty && !claimed.folder.isEmpty
+            && urlSchemeDeclared
         return found.isEmpty && complete ? 0 : 1
     }
 

@@ -92,6 +92,12 @@ ACTION_CONTROLS = {
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),
     "lyrics-sidecar": ("lyrics_active_highlight_disabled", {"lyrics_sidecar:active_highlight"}),
     "lyrics-lookup": ("lyrics_lookup_cancel_disabled", {"lyrics_lookup:cancel_in_flight"}),
+    "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
+    "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
+    "integration-browser-and-companion": (
+        "integration_status_misreported",
+        {"integration_browser_and_companion:truthful_file_associations"},
+    ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
@@ -168,7 +174,11 @@ def read_scenario(path):
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
-               "youtube_private_and_stale", "youtube_outdated_error"}
+               "youtube_private_and_stale", "youtube_outdated_error",
+               "integration_link_open", "integration_link_queue", "integration_link_reject",
+               "integration_link_disable", "integration_media_playing", "integration_media_remote_control",
+               "integration_companion_launch", "integration_browser_bridge",
+               "integration_settings_page", "integration_toggle_scheme_ui"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -210,7 +220,8 @@ def read_scenario(path):
                                            "history_evidence", "music_artwork",
                                            "music_hidden", "music_queue", "music_placeholder", "music_video",
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
-                                           "lyrics_loading", "lyrics_instrumental", "lyrics_not_found"}
+                                           "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
+                                           "integration_evidence", "integration_settings"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -1614,7 +1625,7 @@ def main():
             if spec["id"] == "about-identity" and not args.negative_control:
                 receipt["about_expected"] = about_expected(executable, receipt)
             video = fixture(args.ffmpeg, temporary, spec, receipt)
-            if spec["id"] == "open-files-folders":
+            if spec["id"] in {"open-files-folders", "ok-player-links", "integration-browser-and-companion"}:
                 command("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
                         "/Support/lsregister", "-f", executable.parents[2])
             for appearance in spec["appearances"]:

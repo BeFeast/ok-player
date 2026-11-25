@@ -183,6 +183,34 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             label: "Default volume",
             page: SettingsPage::Playback,
         },
+        SettingsSearchResult {
+            label: "Open ok-player:// links",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "URI scheme",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "File associations",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "System media controls",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Finder reveal",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Browser extension",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
+            label: "Companion library",
+            page: SettingsPage::Integration,
+        },
     ];
     search_settings_with(text, &controls)
         .into_iter()
@@ -236,6 +264,24 @@ pub(crate) fn save_history_retention(
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save history retention: {error}")),
+    }
+}
+
+pub(crate) fn save_uri_scheme_handling(
+    store: Option<&mut SettingsStore>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match SettingsStore::edit_uri_scheme_handling_at(store.path().to_owned(), enabled) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(format!(
+            "Could not save URI scheme handling setting: {error}"
+        )),
     }
 }
 

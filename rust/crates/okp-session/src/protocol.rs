@@ -25,6 +25,7 @@ pub use crate::history::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetention, HistoryRetentionOption, HistorySection, HistoryState,
 };
+pub use crate::integration::{LinkAction, LinkInspection, LinkOrigin};
 pub use crate::lyrics::{
     LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,
     LyricsState, LyricsView,
@@ -41,6 +42,11 @@ pub use crate::status::{
 pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
+pub use okp_core::integration::{
+    BrowserBridgeProbe, CompanionHandoffProbe, FileAssociationProbe, FileRevealProbe,
+    IntegrationCapabilityId, IntegrationProbe, IntegrationStatusLevel, IntegrationStatusRow,
+    IntegrationStatusView, MediaControlsProbe, UriSchemeProbe,
+};
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
 
 /// Version of every envelope below. Bump on any change a shell built against
@@ -221,6 +227,21 @@ pub enum Command {
         executable: Option<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+    },
+    /// Validate and execute an `ok-player://` link off the caller's thread.
+    HandleLink {
+        uri: String,
+        origin: LinkOrigin,
+    },
+    /// Route a command-line / companion / browser handoff argv (either one
+    /// `ok-player://` link or a media target with optional `--resume`/`--sub`/`--audio`).
+    HandleLaunchArgs {
+        args: Vec<String>,
+        origin: LinkOrigin,
+    },
+    /// Enable or disable handling incoming `ok-player://` links in OK Player.
+    SetUriSchemeHandling {
+        enabled: bool,
     },
 }
 
@@ -447,6 +468,12 @@ pub enum Query {
     SettingsSearch { text: String },
     /// Versions and renderer of the engine serving this session.
     EngineDiagnostics {},
+    /// Pre-validation inspection of a candidate URI so the shell can decide
+    /// whether to raise its window without leaking target validity.
+    InspectLink { uri: String },
+    /// Evaluate platform integration probes plus live session state into
+    /// Settings → Integration status rows and sanitized Copy Diagnostics text.
+    IntegrationStatus { probe: IntegrationProbe },
 }
 
 /// `{"schema_version":1,"result":{...}}`, the answer to a query.
@@ -542,6 +569,12 @@ pub enum QueryResult {
     },
     EngineDiagnostics {
         diagnostics: EngineDiagnostics,
+    },
+    LinkInspection {
+        inspection: LinkInspection,
+    },
+    IntegrationStatus {
+        status: IntegrationStatusView,
     },
     Rejected {
         reason: RejectReason,
@@ -808,6 +841,7 @@ pub(crate) enum Route<'a> {
     Lyrics(&'a LyricsAction),
     Settings,
     UrlResolver,
+    Integration,
 }
 
 impl Command {
@@ -867,10 +901,13 @@ impl Command {
             Self::InvokeCommand { .. } => return Route::Registry,
             Self::Playlist { action } => return Route::Playlist(action),
             Self::Lyrics { action } => return Route::Lyrics(action),
-            Self::SetAppearanceTheme { .. } | Self::SetPlaybackSettings { .. } => {
+            Self::SetAppearanceTheme { .. }
+            | Self::SetPlaybackSettings { .. }
+            | Self::SetUriSchemeHandling { .. } => {
                 return Route::Settings;
             }
             Self::ConfigureUrlResolver { .. } => return Route::UrlResolver,
+            Self::HandleLink { .. } | Self::HandleLaunchArgs { .. } => return Route::Integration,
         })
     }
 }

@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "result": {
+    "integration_status": {
+      "status": {
+        "uri_scheme_handling_enabled": true,
+        "rows": [
+          {
+            "id": "uri_scheme",
+            "title": "URI scheme (ok-player://)",
+            "value": "Default",
+            "detail": "OK Player is the default Launch Services handler for ok-player:// links (open, add, next).",
+            "level": "good"
+          },
+          {
+            "id": "file_associations",
+            "title": "File associations",
+            "value": "Registered",
+            "detail": "Registered for 20 video, 12 audio, 2 playlist types and folders in Finder Open With, not set as the system default. Registration alone does not make OK Player the default app.",
+            "level": "warning"
+          },
+          {
+            "id": "media_controls",
+            "title": "System media controls",
+            "value": "Operational",
+            "detail": "Now Playing, media keys / Control Center, Dock menu, display sleep guard are active without Accessibility or Input Monitoring permissions.",
+            "level": "good"
+          },
+          {
+            "id": "file_reveal",
+            "title": "Finder reveal",
+            "value": "Ready",
+            "detail": "File → Open File Location reveals the current local file in Finder.",
+            "level": "good"
+          },
+          {
+            "id": "browser_bridge",
+            "title": "Browser extension",
+            "value": "Not configured",
+            "detail": "No browser native-messaging host manifest is installed. Direct ok-player:// links still work without the extension.",
+            "level": "warning"
+          },
+          {
+            "id": "companion_handoff",
+            "title": "Companion library",
+            "value": "Operational",
+            "detail": "CLI launch handoffs (--resume, --sub, --audio) and atomic history.json progress report-back are active.",
+            "level": "good"
+          }
+        ],
+        "diagnostics_text": "OK Player Integration Diagnostics\n  URI scheme (ok-player://): Default (OK Player is the default Launch Services handler for ok-player:// links (open, add, next).)\n  File associations: Registered (Registered for 20 video, 12 audio, 2 playlist types and folders in Finder Open With, not set as the system default. Registration alone does not make OK Player the default app.)\n  System media controls: Operational (Now Playing, media keys / Control Center, Dock menu, display sleep guard are active without Accessibility or Input Monitoring permissions.)\n  Finder reveal: Ready (File → Open File Location reveals the current local file in Finder.)\n  Browser extension: Not configured (No browser native-messaging host manifest is installed. Direct ok-player:// links still work without the extension.)\n  Companion library: Operational (CLI launch handoffs (--resume, --sub, --audio) and atomic history.json progress report-back are active.)\n  Last handoff: open (Launch Services): open"
+      }
+    }
+  }
+}

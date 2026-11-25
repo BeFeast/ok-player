@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "link_inspection": {
+      "inspection": {
+        "is_link": true,
+        "action": "add",
+        "presents_window": false
+      }
+    }
+  }
+}

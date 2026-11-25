@@ -33,6 +33,7 @@ use std::fmt::Write as _;
 
 use crate::app::MACOS_BUNDLE_ID;
 use crate::media_formats::{AUDIO_EXTENSIONS, VIDEO_EXTENSIONS};
+use crate::ok_player_uri::SCHEME as URI_SCHEME;
 
 /// Which document type an extension belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,7 +238,18 @@ pub fn info_plist_fragment() -> String {
         );
         plist.push_str("\t\t\t</dict>\n\t\t</dict>\n");
     }
-    plist.push_str("\t</array>\n</dict>\n</plist>\n");
+    plist.push_str("\t</array>\n");
+
+    plist.push_str("\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n");
+    push_string(&mut plist, 3, "CFBundleTypeRole", "Viewer");
+    push_string(&mut plist, 3, "CFBundleURLName", MACOS_BUNDLE_ID);
+    push_string_array(
+        &mut plist,
+        3,
+        "CFBundleURLSchemes",
+        &[URI_SCHEME.to_owned()],
+    );
+    plist.push_str("\t\t</dict>\n\t</array>\n</dict>\n</plist>\n");
     plist
 }
 
@@ -552,5 +564,17 @@ mod tests {
                     && entry.declaration != Declaration::System),
             "public.* types belong to Apple and are never imported"
         );
+    }
+
+    #[test]
+    fn url_types_register_the_ok_player_scheme() {
+        let plist = read_plist(&info_plist_fragment());
+        let url_types = plist["CFBundleURLTypes"]
+            .as_array()
+            .expect("url types are an array");
+        assert_eq!(url_types.len(), 1);
+        assert_eq!(url_types[0]["CFBundleTypeRole"], "Viewer");
+        assert_eq!(url_types[0]["CFBundleURLName"], MACOS_BUNDLE_ID);
+        assert_eq!(strings(&url_types[0]["CFBundleURLSchemes"]), [URI_SCHEME]);
     }
 }

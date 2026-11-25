@@ -10,11 +10,12 @@ import struct
 import subprocess
 import sys
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 MAX_MESSAGE_BYTES = 64 * 1024
 MAX_URL_BYTES = 32 * 1024
 MAX_CONFIG_BYTES = 16 * 1024
+ALLOWED_ACTIONS = {"open", "queue", "next"}
 
 
 class RequestError(Exception):
@@ -129,8 +130,11 @@ def load_player_path(config_path: Path) -> Path:
 
 
 def launch_request(message: object, config_path: Path) -> dict[str, object]:
-    if not isinstance(message, dict) or set(message) != {"url"}:
+    if not isinstance(message, dict) or not ({"url"} <= set(message) <= {"url", "action"}):
         raise RequestError("invalid_request", "The browser request has an unsupported shape.")
+    action = message.get("action", "open")
+    if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
+        raise RequestError("invalid_request", "The browser request action is not supported.")
     url = validate_http_url(message["url"])
     player = load_player_path(config_path)
     if not player.is_file():
@@ -144,9 +148,16 @@ def launch_request(message: object, config_path: Path) -> dict[str, object]:
             "The configured OK Player launcher is not executable. Fix its permissions or reinstall the browser integration.",
         )
 
+    if action == "queue":
+        launch_arg = f"ok-player://add?url={quote(url, safe='')}"
+    elif action == "next":
+        launch_arg = f"ok-player://next?url={quote(url, safe='')}"
+    else:
+        launch_arg = url
+
     try:
         subprocess.Popen(
-            [os.fspath(player), url],
+            [os.fspath(player), launch_arg],
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
