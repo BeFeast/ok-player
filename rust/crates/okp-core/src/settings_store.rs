@@ -112,6 +112,15 @@ impl SettingsStore {
         &self.path
     }
 
+    /// Configured custom LRCLIB base URL when present and valid.
+    pub fn lrclib_base_url(&self) -> Option<String> {
+        self.data
+            .lyrics
+            .lrclib_base_url
+            .as_deref()
+            .and_then(|raw| crate::lrclib::normalize_base_url(raw).ok())
+    }
+
     pub fn auto_check_updates(&self) -> bool {
         self.data.updates.auto_check
     }

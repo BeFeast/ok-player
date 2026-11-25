@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_lookup": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Midnight Echo.mp3"
+        },
+        "generation": 7,
+        "header": "LYRICS",
+        "state": "synced",
+        "origin": "lrclib_exact",
+        "message": null,
+        "detail": null,
+        "lines": [
+          {
+            "time_seconds": 0.5,
+            "text": "Echoes across the midnight sky",
+            "is_gap": false
+          },
+          {
+            "time_seconds": 4.0,
+            "text": "♪",
+            "is_gap": true
+          }
+        ],
+        "active_index": 0,
+        "lookup_in_flight": false,
+        "can_lookup_online": false,
+        "private_session": false
+      }
+    }
+  }
+}

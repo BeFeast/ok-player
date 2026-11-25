@@ -57,6 +57,8 @@ pub struct Settings {
     pub online_video: OnlineVideoSettings,
     #[serde(default, skip_serializing_if = "IntegrationSettings::is_empty")]
     pub integration: IntegrationSettings,
+    #[serde(default, skip_serializing_if = "LyricsSettings::is_empty")]
+    pub lyrics: LyricsSettings,
 }
 
 impl Default for Settings {
@@ -74,6 +76,7 @@ impl Default for Settings {
             privacy: PrivacySettings::default(),
             online_video: OnlineVideoSettings::default(),
             integration: IntegrationSettings::default(),
+            lyrics: LyricsSettings::default(),
         }
     }
 }
@@ -566,7 +569,23 @@ impl WindowsSettings {
             },
             online_video: OnlineVideoSettings::default(),
             integration: IntegrationSettings::default(),
+            lyrics: LyricsSettings::default(),
         }
+    }
+}
+
+/// Optional lyrics lookup preferences. Absent by default so existing settings
+/// files stay byte-identical until configured.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LyricsSettings {
+    /// Custom LRCLIB base URL (defaults to `https://lrclib.net` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lrclib_base_url: Option<String>,
+}
+
+impl LyricsSettings {
+    fn is_empty(&self) -> bool {
+        self.lrclib_base_url.is_none()
     }
 }
 

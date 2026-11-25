@@ -26,6 +26,7 @@ pub mod key_press;
 pub mod launch_args;
 pub mod linux_renderer;
 pub mod lrc;
+pub mod lrclib;
 pub mod lyrics;
 pub mod m3u;
 pub mod macos_document_types;

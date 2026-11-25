@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "lyrics": {
+      "action": {
+        "configure": {
+          "base_url": "http://127.0.0.1:41234",
+          "timeout_ms": 1500
+        }
+      }
+    }
+  }
+}

@@ -4,20 +4,45 @@ import XCTest
 
 final class LyricsTests: XCTestCase {
     static let fixtures: [String] = [
+        "lyrics/command-cancel.json",
+        "lyrics/command-configure.json",
+        "lyrics/command-lookup.json",
         "lyrics/enums.json",
         "lyrics/events.json",
-        "lyrics/query-lyrics.json",
+        "lyrics/lookup-enums.json",
         "lyrics/query-lyrics-at.json",
-        "lyrics/query-reply-synced.json",
-        "lyrics/query-reply-plain.json",
-        "lyrics/query-reply-missing.json",
+        "lyrics/query-lyrics-lookup-at.json",
+        "lyrics/query-lyrics-lookup.json",
+        "lyrics/query-lyrics.json",
         "lyrics/query-reply-invalid.json",
+        "lyrics/query-reply-lookup-error.json",
+        "lyrics/query-reply-lookup-instrumental.json",
+        "lyrics/query-reply-lookup-loading.json",
+        "lyrics/query-reply-lookup-not-found.json",
+        "lyrics/query-reply-lookup-synced.json",
+        "lyrics/query-reply-missing.json",
+        "lyrics/query-reply-plain.json",
+        "lyrics/query-reply-synced.json",
     ]
 
     func testGoldenLyricsProtocolDocumentsRoundTrip() throws {
+        let commands: [(String, Command)] = [
+            ("lyrics/command-lookup.json", .lyrics(action: .lookup)),
+            ("lyrics/command-cancel.json", .lyrics(action: .cancel)),
+            ("lyrics/command-configure.json", .lyrics(action: .configure(
+                baseUrl: "http://127.0.0.1:41234", timeoutMs: 1500))),
+        ]
+        for (name, command) in commands {
+            let envelope = CommandEnvelope(command: command)
+            XCTAssertEqual(try GoldenFixtures.decode(CommandEnvelope.self, name), envelope, name)
+            XCTAssertEqual(try GoldenFixtures.encodedObject(envelope), try GoldenFixtures.object(name), name)
+        }
+
         let queries: [(String, Query)] = [
             ("lyrics/query-lyrics.json", .lyrics(at: nil)),
             ("lyrics/query-lyrics-at.json", .lyrics(at: 17.5)),
+            ("lyrics/query-lyrics-lookup.json", .lyricsLookup(at: nil)),
+            ("lyrics/query-lyrics-lookup-at.json", .lyricsLookup(at: 13.5)),
         ]
         for (name, query) in queries {
             let envelope = QueryEnvelope(query: query)
@@ -66,6 +91,64 @@ final class LyricsTests: XCTestCase {
                 lines: [], activeIndex: nil))))
         XCTAssertEqual(try GoldenFixtures.encodedObject(invalid), try GoldenFixtures.object("lyrics/query-reply-invalid.json"))
 
+        let lookupLoading = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-loading.json")
+        XCTAssertEqual(lookupLoading, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
+            lyrics: LyricsLookupSnapshot(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Slow Signal.mp3"),
+                generation: 6, header: "LYRICS", state: .loading, origin: .none,
+                message: "Searching LRCLIB for lyrics…",
+                detail: "Matching track metadata against LRCLIB.",
+                lines: [], activeIndex: nil, lookupInFlight: true,
+                canLookupOnline: false, privateSession: false))))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(lookupLoading), try GoldenFixtures.object("lyrics/query-reply-lookup-loading.json"))
+
+        let lookupSynced = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-synced.json")
+        XCTAssertEqual(lookupSynced, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
+            lyrics: LyricsLookupSnapshot(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Midnight Echo.mp3"),
+                generation: 7, header: "LYRICS", state: .synced, origin: .lrclibExact,
+                message: nil, detail: nil,
+                lines: [
+                    LyricsLineView(timeSeconds: 0.5, text: "Echoes across the midnight sky", isGap: false),
+                    LyricsLineView(timeSeconds: 4.0, text: "♪", isGap: true),
+                ],
+                activeIndex: 0, lookupInFlight: false,
+                canLookupOnline: false, privateSession: false))))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(lookupSynced), try GoldenFixtures.object("lyrics/query-reply-lookup-synced.json"))
+
+        let lookupInstrumental = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-instrumental.json")
+        XCTAssertEqual(lookupInstrumental, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
+            lyrics: LyricsLookupSnapshot(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Glass Horizon.mp3"),
+                generation: 8, header: "LYRICS", state: .instrumental, origin: .lrclibExact,
+                message: "Instrumental track",
+                detail: "LRCLIB marks this track as instrumental.",
+                lines: [], activeIndex: nil, lookupInFlight: false,
+                canLookupOnline: false, privateSession: false))))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(lookupInstrumental), try GoldenFixtures.object("lyrics/query-reply-lookup-instrumental.json"))
+
+        let lookupNotFound = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-not-found.json")
+        XCTAssertEqual(lookupNotFound, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
+            lyrics: LyricsLookupSnapshot(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Lost Transmission.mp3"),
+                generation: 9, header: "LYRICS", state: .notFound, origin: .none,
+                message: "No lyrics found on LRCLIB",
+                detail: "No matching lyrics were returned for this track's metadata.",
+                lines: [], activeIndex: nil, lookupInFlight: false,
+                canLookupOnline: true, privateSession: false))))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(lookupNotFound), try GoldenFixtures.object("lyrics/query-reply-lookup-not-found.json"))
+
+        let lookupError = try GoldenFixtures.decode(QueryReply.self, "lyrics/query-reply-lookup-error.json")
+        XCTAssertEqual(lookupError, QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .lyricsLookup(
+            lyrics: LyricsLookupSnapshot(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Stalled Relay.mp3"),
+                generation: 10, header: "LYRICS", state: .error, origin: .none,
+                message: "Lyrics lookup timed out",
+                detail: "LRCLIB did not respond in time. Try again.",
+                lines: [], activeIndex: nil, lookupInFlight: false,
+                canLookupOnline: true, privateSession: false))))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(lookupError), try GoldenFixtures.object("lyrics/query-reply-lookup-error.json"))
+
         let events = try GoldenFixtures.decode(EventBatch.self, "lyrics/events.json")
         XCTAssertEqual(events.events, [.lyricsChanged])
         let store = SessionStore()
@@ -74,6 +157,12 @@ final class LyricsTests: XCTestCase {
 
         let lists = try XCTUnwrap(JSONSerialization.jsonObject(with: GoldenFixtures.data("lyrics/enums.json")) as? [String: [String]])
         XCTAssertEqual(lists, ["lyrics_state": LyricsState.allCases.map(\.rawValue)])
+
+        let lookupLists = try XCTUnwrap(JSONSerialization.jsonObject(with: GoldenFixtures.data("lyrics/lookup-enums.json")) as? [String: [String]])
+        XCTAssertEqual(lookupLists, [
+            "lyrics_lookup_state": LyricsLookupState.allCases.map(\.rawValue),
+            "lyrics_source_kind": LyricsSourceKind.allCases.map(\.rawValue),
+        ])
     }
 
     func testSyncedLyricsViewHighlightsScrollsAndSeeksOnClick() {
@@ -90,13 +179,16 @@ final class LyricsTests: XCTestCase {
         var sought: [Double] = []
         panel.onSeek = { sought.append($0) }
 
-        var view = LyricsSnapshot(source: source, generation: 1, header: "LYRICS", state: .synced,
-                                  message: nil, lines: lines, activeIndex: 0)
+        var view = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .synced, origin: .sidecar,
+            message: nil, detail: nil, lines: lines, activeIndex: 0,
+            lookupInFlight: false, canLookupOnline: false, privateSession: false)
         panel.show(view)
         panel.layoutSubtreeIfNeeded()
         XCTAssertEqual(panel.syncedRowButtons.count, 16)
         XCTAssertTrue(panel.syncedRowButtons[0].isActiveLine)
         XCTAssertFalse(panel.syncedRowButtons[10].isActiveLine)
+        XCTAssertTrue(panel.originBadgeLabel.isHidden)
 
         // Advancing moves highlight and auto-scrolls the later line into view.
         view.activeIndex = 12
@@ -132,11 +224,12 @@ final class LyricsTests: XCTestCase {
         let trackC = MediaSource(kind: .local, location: "/music/track-c.mp3")
         let audio = AudioMetadata(title: "Track", artist: "Artist", album: "Album")
 
-        var reply = LyricsSnapshot(
-            source: trackA, generation: 1, header: "LYRICS", state: .synced, message: nil,
+        var reply = LyricsLookupSnapshot(
+            source: trackA, generation: 1, header: "LYRICS", state: .synced, origin: .sidecar,
+            message: nil, detail: nil,
             lines: [LyricsLineView(timeSeconds: 1.0, text: "Track A line", isGap: false)],
-            activeIndex: 0)
-        controller.query = { _ in .lyrics(lyrics: reply) }
+            activeIndex: 0, lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        controller.query = { _ in .lyricsLookup(lyrics: reply) }
 
         var snapshot = SessionSnapshot(status: .playing, source: trackA, timePos: 1.5, duration: 20)
         controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
@@ -153,13 +246,14 @@ final class LyricsTests: XCTestCase {
         XCTAssertTrue(controller.panel.syncedRowButtons.isEmpty, "stale Track A rows must never linger on Track B")
 
         // Plain LRC renders readable labels without seek buttons.
-        reply = LyricsSnapshot(
-            source: trackB, generation: 2, header: "LYRICS · NOT SYNCED", state: .plain, message: nil,
+        reply = LyricsLookupSnapshot(
+            source: trackB, generation: 2, header: "LYRICS · NOT SYNCED", state: .plain, origin: .sidecar,
+            message: nil, detail: nil,
             lines: [
                 LyricsLineView(timeSeconds: 0, text: "Plain verse one", isGap: false),
                 LyricsLineView(timeSeconds: 0, text: "Plain verse two", isGap: false),
             ],
-            activeIndex: nil)
+            activeIndex: nil, lookupInFlight: false, canLookupOnline: false, privateSession: false)
         controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
                                   batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
         XCTAssertEqual(controller.panel.displayedState, .plain)
@@ -169,9 +263,10 @@ final class LyricsTests: XCTestCase {
 
         // Invalid / malformed sidecar shows honest fallback and clears previous rows.
         snapshot.source = trackC
-        reply = LyricsSnapshot(
-            source: trackC, generation: 3, header: "LYRICS", state: .invalid,
-            message: "Local lyrics file could not be read", lines: [], activeIndex: nil)
+        reply = LyricsLookupSnapshot(
+            source: trackC, generation: 3, header: "LYRICS", state: .invalid, origin: .sidecar,
+            message: "Local lyrics file could not be read", detail: "Check UTF-8.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: false, privateSession: false)
         controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
                                   batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
         XCTAssertEqual(controller.panel.displayedState, .invalid)
@@ -179,12 +274,102 @@ final class LyricsTests: XCTestCase {
         XCTAssertTrue(controller.panel.plainRowLabels.isEmpty)
 
         // Missing sidecar shows honest fallback.
-        reply = LyricsSnapshot(
-            source: trackC, generation: 4, header: "LYRICS", state: .missing,
-            message: "No lyrics found for this track", lines: [], activeIndex: nil)
+        reply = LyricsLookupSnapshot(
+            source: trackC, generation: 4, header: "LYRICS", state: .missing, origin: .none,
+            message: "No lyrics found for this track", detail: "Place a matching .lrc file.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: false, privateSession: false)
         controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
                                   batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
         XCTAssertEqual(controller.panel.displayedState, .missing)
         XCTAssertEqual(controller.panel.fallbackText, "No lyrics found for this track")
+        XCTAssertTrue(controller.panel.lookupButton.isHidden)
+    }
+
+    func testOnlineLookupLoadingCancelInstrumentalUnavailableAndCacheStates() {
+        _ = NSApplication.shared
+        let controller = LyricsController()
+        let panel = controller.panel
+        panel.reduceMotion = true
+        panel.frame = NSRect(x: 0, y: 0, width: 346, height: 240)
+
+        let source = MediaSource(kind: .local, location: "/music/online.mp3")
+        let audio = AudioMetadata(title: "Midnight Echo", artist: "Fixture Band", album: "Sessions")
+        var dispatched: [Command] = []
+        controller.dispatch = { command in
+            dispatched.append(command)
+            return .applied
+        }
+        var reply = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .missing, origin: .none,
+            message: "No lyrics found for this track",
+            detail: "Look up online with LRCLIB or place a matching .lrc file next to the audio file.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: true, privateSession: false)
+        controller.query = { _ in .lyricsLookup(lyrics: reply) }
+
+        let snapshot = SessionSnapshot(status: .playing, source: source, timePos: 0, duration: 30)
+        controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                  batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
+        XCTAssertTrue(controller.show())
+        XCTAssertFalse(panel.lookupButton.isHidden)
+        XCTAssertEqual(panel.lookupButton.title, "Look up online")
+        XCTAssertTrue(panel.cancelButton.isHidden)
+
+        // Clicking "Look up online" dispatches Command.lyrics(.lookup).
+        panel.lookupButton.performClick(nil)
+        XCTAssertEqual(dispatched.last, .lyrics(action: .lookup))
+
+        // Loading state shows spinner and Cancel button.
+        reply = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .loading, origin: .none,
+            message: "Searching LRCLIB for lyrics…", detail: "Matching track metadata against LRCLIB.",
+            lines: [], activeIndex: nil, lookupInFlight: true, canLookupOnline: false, privateSession: false)
+        controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                  batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
+        XCTAssertEqual(panel.displayedState, .loading)
+        XCTAssertFalse(panel.loadingSpinner.isHidden)
+        XCTAssertFalse(panel.cancelButton.isHidden)
+        XCTAssertTrue(panel.lookupButton.isHidden)
+
+        // Clicking Cancel dispatches Command.lyrics(.cancel).
+        panel.cancelButton.performClick(nil)
+        XCTAssertEqual(dispatched.last, .lyrics(action: .cancel))
+
+        // Instrumental state hides both buttons and shows honest copy + origin badge.
+        reply = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .instrumental, origin: .lrclibExact,
+            message: "Instrumental track", detail: "LRCLIB marks this track as instrumental.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                  batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
+        XCTAssertEqual(panel.displayedState, .instrumental)
+        XCTAssertEqual(panel.fallbackText, "Instrumental track")
+        XCTAssertTrue(panel.lookupButton.isHidden)
+        XCTAssertTrue(panel.cancelButton.isHidden)
+        XCTAssertEqual(panel.originBadgeLabel.stringValue, "LRCLIB")
+
+        // Not-found and timeout/error states offer "Try again".
+        reply = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .notFound, origin: .none,
+            message: "No lyrics found on LRCLIB", detail: "No match.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: true, privateSession: false)
+        controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                  batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
+        XCTAssertEqual(panel.displayedState, .notFound)
+        XCTAssertFalse(panel.lookupButton.isHidden)
+        XCTAssertEqual(panel.lookupButton.title, "Try again")
+
+        // Cached synced hit displays "Cached" badge and hides fallback controls.
+        reply = LyricsLookupSnapshot(
+            source: source, generation: 1, header: "LYRICS", state: .synced, origin: .cache,
+            message: nil, detail: nil,
+            lines: [LyricsLineView(timeSeconds: 1.0, text: "Cached line", isGap: false)],
+            activeIndex: 0, lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        controller.sessionChanged(snapshot: snapshot, audioMetadata: audio,
+                                  batch: EventBatch(schemaVersion: 1, events: [.lyricsChanged]))
+        XCTAssertEqual(panel.displayedState, .synced)
+        XCTAssertEqual(panel.displayedOrigin, .cache)
+        XCTAssertEqual(panel.originBadgeLabel.stringValue, "Cached")
+        XCTAssertFalse(panel.originBadgeLabel.isHidden)
+        XCTAssertTrue(panel.lookupButton.isHidden)
     }
 }

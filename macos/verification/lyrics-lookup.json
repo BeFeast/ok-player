@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "lyrics-lookup",
+  "fixture": "lyrics-lookup-slow.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "lyrics_lookup_loading"},
+    {"action": "capture", "name": "lyrics-loading", "expect": "lyrics_loading"},
+    {"action": "lyrics_lookup_cancel_switch"},
+    {"action": "lyrics_lookup_synced"},
+    {"action": "capture", "name": "lyrics-lookup-synced", "expect": "lyrics_synced"},
+    {"action": "lyrics_lookup_fuzzy_plain"},
+    {"action": "lyrics_lookup_instrumental"},
+    {"action": "capture", "name": "lyrics-instrumental", "expect": "lyrics_instrumental"},
+    {"action": "lyrics_lookup_unavailable"},
+    {"action": "capture", "name": "lyrics-unavailable", "expect": "lyrics_not_found"},
+    {"action": "lyrics_lookup_timeout"},
+    {"action": "lyrics_lookup_cache_sidecar"},
+    {"action": "close_media"}
+  ]
+}

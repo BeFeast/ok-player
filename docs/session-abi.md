@@ -381,7 +381,22 @@ event threads: `source`, monotonic `generation`, canonical `header` (`LYRICS` or
 `time_pos` (synced only). An accepted `open` or `close` advances `generation`,
 cancels any in-flight sidecar read, and clears previous track lyrics immediately
 so stale results never follow a track switch. A discrete `lyrics_changed {}`
-event announces when the session's local lyrics state updates.
+event announces when the session's lyrics state updates.
+
+On-demand Level 1 LRCLIB lookup and local disk caching are exposed through the
+additive `lyrics_lookup {at}` query (`result.lyrics_lookup.lyrics`) and the
+`lyrics {action}` command (`lookup {}`, `cancel {}`, and
+`configure {base_url, timeout_ms}`). Opening an audio track only reads a local
+sidecar `.lrc` and the metadata-keyed disk cache under `cache_dir/lyrics` — no
+outbound network request leaves until the shell explicitly dispatches
+`lyrics {action: {lookup: {}}}`. Sidecar `.lrc` always wins over cache and
+LRCLIB; cache wins over LRCLIB; Private Session suppresses both outbound
+requests and cache writes and cancels any in-flight online lookup immediately.
+`lyrics_lookup` reports `state` (`unavailable`, `loading`, `synced`, `plain`,
+`instrumental`, `missing`, `invalid`, `not_found`, `error`), `origin` (`none`,
+`sidecar`, `cache`, `lrclib_exact`, `lrclib_search`), `message`, `detail`,
+`lines`, `active_index`, `lookup_in_flight`, `can_lookup_online`, and
+`private_session`.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/lyrics/`.
 

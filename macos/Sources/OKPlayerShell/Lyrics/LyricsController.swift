@@ -1,6 +1,7 @@
 import AppKit
 
-/// Coordinates the shared Rust local-lyrics state (`Query.lyrics`, `Event.lyricsChanged`)
+/// Coordinates the shared Rust local + LRCLIB lyrics state
+/// (`Query.lyricsLookup`, `Command.lyrics`, `Event.lyricsChanged`)
 /// with `LyricsPanelView` across both Compact Music and the standard player window.
 final class LyricsController: NSObject {
     static let commandID = "lyrics"
@@ -12,6 +13,9 @@ final class LyricsController: NSObject {
     /// Disconnected only by the `lyrics-sidecar` negative control so the verifier
     /// proves active-line highlighting and auto-scroll are checked live.
     var syncsActiveLine = true
+    /// Disconnected only by the `lyrics-lookup` negative control so the verifier
+    /// proves in-flight online lookup cancellation is checked live.
+    var allowsCancel = true
 
     private(set) var isShown = false
     private(set) var hasAudio = false
@@ -27,6 +31,13 @@ final class LyricsController: NSObject {
         super.init()
         panel.onSeek = { [weak self] seconds in
             _ = self?.dispatch?(.seek(seconds: seconds, mode: .absolute, precision: .exact))
+        }
+        panel.onLookupOnline = { [weak self] in
+            _ = self?.requestOnlineLookup()
+        }
+        panel.onCancelLookup = { [weak self] in
+            guard let self, self.allowsCancel else { return }
+            _ = self.cancelOnlineLookup()
         }
         panel.onClose = { [weak self] in self?.hide() }
     }
@@ -111,6 +122,32 @@ final class LyricsController: NSObject {
         onVisibilityChange?(false)
     }
 
+    @discardableResult
+    func requestOnlineLookup() -> DispatchResult {
+        let result = dispatch?(.lyrics(action: .lookup))
+            ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        if case .applied = result {
+            refreshFromSession(expectedSource: lastSource)
+        }
+        return result
+    }
+
+    @discardableResult
+    func cancelOnlineLookup() -> DispatchResult {
+        let result = dispatch?(.lyrics(action: .cancel))
+            ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        if case .applied = result {
+            refreshFromSession(expectedSource: lastSource)
+        }
+        return result
+    }
+
+    @discardableResult
+    func configureLookup(baseUrl: String?, timeoutMs: UInt64?) -> DispatchResult {
+        dispatch?(.lyrics(action: .configure(baseUrl: baseUrl, timeoutMs: timeoutMs)))
+            ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+    }
+
     func sessionChanged(snapshot: SessionSnapshot, audioMetadata: AudioMetadata?, batch: EventBatch) {
         let sourceChanged = snapshot.source != lastSource || snapshot.status == .opening
         if sourceChanged {
@@ -151,7 +188,7 @@ final class LyricsController: NSObject {
             panel.clear()
             return
         }
-        guard case .lyrics(var view)? = query?(.lyrics(at: position)) else { return }
+        guard case .lyricsLookup(var view)? = query?(.lyricsLookup(at: position)) else { return }
         // Reject stale replies whose source does not match the active track.
         guard view.source == expectedSource || view.state == .unavailable else {
             panel.clear()

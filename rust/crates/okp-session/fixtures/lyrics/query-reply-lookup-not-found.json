@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_lookup": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Lost Transmission.mp3"
+        },
+        "generation": 9,
+        "header": "LYRICS",
+        "state": "not_found",
+        "origin": "none",
+        "message": "No lyrics found on LRCLIB",
+        "detail": "No matching lyrics were returned for this track's metadata.",
+        "lines": [],
+        "active_index": null,
+        "lookup_in_flight": false,
+        "can_lookup_online": true,
+        "private_session": false
+      }
+    }
+  }
+}

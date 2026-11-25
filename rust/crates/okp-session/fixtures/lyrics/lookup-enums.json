@@ -1,0 +1,20 @@
+{
+  "lyrics_lookup_state": [
+    "unavailable",
+    "loading",
+    "synced",
+    "plain",
+    "instrumental",
+    "missing",
+    "invalid",
+    "not_found",
+    "error"
+  ],
+  "lyrics_source_kind": [
+    "none",
+    "sidecar",
+    "cache",
+    "lrclib_exact",
+    "lrclib_search"
+  ]
+}

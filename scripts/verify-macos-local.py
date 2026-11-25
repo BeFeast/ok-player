@@ -15,7 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -80,6 +81,7 @@ ACTION_CONTROLS = {
     "compact-mini-floor": ("compact_clearance_disabled", {"compact_mini_floor:clearance"}),
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),
     "lyrics-sidecar": ("lyrics_active_highlight_disabled", {"lyrics_sidecar:active_highlight"}),
+    "lyrics-lookup": ("lyrics_lookup_cancel_disabled", {"lyrics_lookup:cancel_in_flight"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -142,7 +144,10 @@ def read_scenario(path):
                "music_pause", "music_idle", "music_seek", "music_queue",
                "music_next", "music_round_trip", "open_music_video", "music_video_round_trip",
                "lyrics_advance", "lyrics_seek_back", "lyrics_click_row",
-               "lyrics_switch_plain", "lyrics_switch_malformed", "lyrics_switch_missing"}
+               "lyrics_switch_plain", "lyrics_switch_malformed", "lyrics_switch_missing",
+               "lyrics_lookup_loading", "lyrics_lookup_cancel_switch", "lyrics_lookup_synced",
+               "lyrics_lookup_fuzzy_plain", "lyrics_lookup_instrumental", "lyrics_lookup_unavailable",
+               "lyrics_lookup_timeout", "lyrics_lookup_cache_sidecar"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -175,7 +180,8 @@ def read_scenario(path):
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
                                            "history_evidence", "music_artwork",
                                            "music_hidden", "music_queue", "music_placeholder", "music_video",
-                                           "lyrics_synced", "lyrics_plain", "lyrics_missing"}
+                                           "lyrics_synced", "lyrics_plain", "lyrics_missing",
+                                           "lyrics_loading", "lyrics_instrumental", "lyrics_not_found"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -185,7 +191,8 @@ def read_scenario(path):
                 raise ValueError("Subtitle menu check needs labels and an expected selected item")
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
-                               "music-with-art.mp3", "lyrics-synced.mp3", OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
+                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
+                               OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
 
@@ -198,6 +205,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         music_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-sidecar":
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
+    elif spec["id"] == "lyrics-lookup":
+        lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "S01E01.mp4":
         video = queue_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name == "04-mkv-2audio-2subs.mkv":
@@ -380,6 +389,53 @@ def lyrics_fixtures(ffmpeg, audio, provenance):
     malformed_lrc.write_bytes(b"\xff\xfe\x00\x01corrupt-lrc-bytes")
 
     for path in (audio, synced_lrc, plain, plain_lrc, malformed, malformed_lrc, base, cover):
+        provenance[str(path.relative_to(audio.parent))] = digest(path)
+
+
+def lyrics_lookup_fixtures(ffmpeg, audio, provenance):
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    extras = audio.parent / "extras"
+    extras.mkdir()
+    base = audio.parent / "assets" / "lookup-base.mp3"
+    cover = audio.parent / "assets" / "lookup-cover.jpg"
+    cover.parent.mkdir()
+    command(*prefix, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=30",
+            "-c:a", "libmp3lame", "-b:a", "64k", "-fflags", "+bitexact", str(base))
+    command(*prefix, "-f", "lavfi", "-i", "color=c=0x163065:s=512x512:r=1",
+            "-vf", "drawbox=x=48:y=48:w=416:h=416:c=0x2563eb:t=14,"
+                   "drawbox=x=112:y=112:w=288:h=288:c=0x0ea5e9:t=fill",
+            "-frames:v", "1", "-threads", "1", str(cover))
+
+    tracks = [
+        (audio, "Slow Signal", "Fixture Band", "Lookup Sessions", True),
+        (extras / "lyrics-lookup-synced.mp3", "Midnight Echo", "Fixture Band", "Lookup Sessions", True),
+        (extras / "lyrics-lookup-fuzzy-plain.mp3", "Harbor Drift", "Fixture Band", "Wrong Album Tag", False),
+        (extras / "lyrics-lookup-instrumental.mp3", "Glass Horizon", "Fixture Band", "Lookup Sessions", True),
+        (extras / "lyrics-lookup-miss.mp3", "Lost Transmission", "Fixture Band", "Lookup Sessions", True),
+        (extras / "lyrics-lookup-timeout.mp3", "Stalled Relay", "Fixture Band", "Lookup Sessions", False),
+        (extras / "lyrics-lookup-sidecar.mp3", "Midnight Echo", "Fixture Band", "Lookup Sessions", False),
+    ]
+    recorded = [cover]
+    for path, title, artist, album, with_cover in tracks:
+        if with_cover:
+            command(*prefix, "-i", str(base), "-i", str(cover), "-map", "0:a", "-map", "1:v",
+                    "-c", "copy", "-id3v2_version", "3", "-disposition:v:0", "attached_pic",
+                    "-metadata", f"title={title}", "-metadata", f"artist={artist}",
+                    "-metadata", f"album={album}", "-metadata:s:v:0", "comment=Cover (front)", str(path))
+        else:
+            command(*prefix, "-i", str(base), "-c", "copy", "-id3v2_version", "3",
+                    "-metadata", f"title={title}", "-metadata", f"artist={artist}",
+                    "-metadata", f"album={album}", str(path))
+        recorded.append(path)
+
+    sidecar_lrc = (extras / "lyrics-lookup-sidecar.mp3").with_suffix(".lrc")
+    sidecar_lrc.write_text(
+        "[00:01.00]Sidecar always wins over cache\n"
+        "[00:04.00]Zero network requests allowed\n",
+        encoding="utf-8",
+    )
+    recorded.append(sidecar_lrc)
+    for path in recorded:
         provenance[str(path.relative_to(audio.parent))] = digest(path)
 
 
@@ -695,6 +751,150 @@ def feedback_fixture(folder, appearance):
             (folder / "feedback-loopback.json").write_text(json.dumps(requests, indent=2))
 
 
+@contextmanager
+def lrclib_fixture(folder):
+    requests = []
+    requests_lock = Lock()
+    slow_gate = Event()
+    timeout_gate = Event()
+
+    synced_sheet = "\n".join([
+        "[00:00.50]Echoes across the midnight sky",
+        "[00:01.80]Silver rails go rushing by",
+        "[00:03.20]Headlights paint the quiet lane",
+        "[00:04.60]Soft reflections in the rain",
+        "[00:06.00]Every signal finds its home",
+        "[00:07.20]Far away from all we roam",
+        "[00:08.00]",
+        "[00:09.10]Static fades into the blue",
+        "[00:10.30]Every pulse is ringing true",
+        "[00:11.50]Hold the frequency in view",
+        "[00:12.60]Waiting for the morning dew",
+        "[00:13.50]Midnight echoes fill the room",
+        "[00:15.00]Lanterns glowing in the gloom",
+        "[00:16.50]Turn the dial and let it play",
+        "[00:18.00]Carry shadows far away",
+        "[00:20.00]Until the quiet break of day",
+    ]) + "\n"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def send_json(self, status, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/control/release-slow":
+                slow_gate.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+
+            params = {key: values[0] for key, values in parse_qs(parsed.query).items() if values}
+            with requests_lock:
+                requests.append({
+                    "path": parsed.path,
+                    "query": params,
+                    "user_agent": self.headers.get("User-Agent", ""),
+                })
+
+            track = params.get("track_name", "")
+            if parsed.path == "/api/get":
+                if track == "Slow Signal":
+                    slow_gate.wait(12)
+                    self.send_json(200, {
+                        "trackName": "Slow Signal",
+                        "artistName": "Fixture Band",
+                        "albumName": "Lookup Sessions",
+                        "duration": 30.0,
+                        "instrumental": False,
+                        "syncedLyrics": "[00:01.00]Late stale slow track lyrics\n",
+                        "plainLyrics": "Late stale slow track lyrics\n",
+                    })
+                    return
+                if track == "Midnight Echo":
+                    self.send_json(200, {
+                        "trackName": "Midnight Echo",
+                        "artistName": "Fixture Band",
+                        "albumName": "Lookup Sessions",
+                        "duration": 30.0,
+                        "instrumental": False,
+                        "syncedLyrics": synced_sheet,
+                        "plainLyrics": "Echoes across the midnight sky\n",
+                    })
+                    return
+                if track == "Glass Horizon":
+                    self.send_json(200, {
+                        "trackName": "Glass Horizon",
+                        "artistName": "Fixture Band",
+                        "albumName": "Lookup Sessions",
+                        "duration": 30.0,
+                        "instrumental": True,
+                        "syncedLyrics": None,
+                        "plainLyrics": None,
+                    })
+                    return
+                if track == "Stalled Relay":
+                    timeout_gate.wait(6)
+                    self.send_json(504, {"code": 504, "name": "GatewayTimeout"})
+                    return
+                self.send_json(404, {"code": 404, "name": "TrackNotFound"})
+                return
+
+            if parsed.path == "/api/search":
+                if track == "Harbor Drift":
+                    self.send_json(200, [
+                        {
+                            "trackName": "Other Song",
+                            "artistName": "Different Band",
+                            "duration": 210.0,
+                            "instrumental": False,
+                            "plainLyrics": "Unrelated track",
+                        },
+                        {
+                            "trackName": "Harbor Drift",
+                            "artistName": "Fixture Band",
+                            "duration": 30.0,
+                            "instrumental": False,
+                            "syncedLyrics": None,
+                            "plainLyrics": (
+                                "Fog lifts softly from the pier\n"
+                                "Lanterns glow along the quay\n"
+                                "Every tide is drawing near\n"
+                                "Carrying the night away\n"
+                            ),
+                        },
+                    ])
+                    return
+                self.send_json(200, [])
+                return
+
+            self.send_json(404, {"code": 404, "name": "NotFound"})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            slow_gate.set()
+            timeout_gate.set()
+            server.shutdown()
+            thread.join()
+            with requests_lock:
+                (folder / "lrclib-loopback.json").write_text(json.dumps(requests, indent=2) + "\n")
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -708,6 +908,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     if phase:
         argv.append(f"--verify-phase={phase}")
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
+                      else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single"}))
     with fixture_server as url, (folder / "app.log").open("w") as log:
         if url:
@@ -737,6 +938,28 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                     or requests[0]["screenshot_sha256"] != digest(folder / "attached-player.png")):
                 return {**result, "status": "error", "error": "Feedback did not deliver the attached PNG exactly once"}
             result["feedback_loopback"] = requests[0]
+        if scenario.stem == "lyrics-lookup":
+            requests = json.loads((folder / "lrclib-loopback.json").read_text())
+            if not requests or not all(req["user_agent"].startswith("OK Player/") for req in requests):
+                return {**result, "status": "error", "error": "LRCLIB requests lacked the required OK Player User-Agent"}
+            def count(path, track):
+                return sum(1 for req in requests if req["path"] == path and req["query"].get("track_name") == track)
+            if (count("/api/get", "Midnight Echo") != 1
+                    or count("/api/search", "Midnight Echo") != 0
+                    or count("/api/get", "Harbor Drift") != 1
+                    or count("/api/search", "Harbor Drift") != 1
+                    or count("/api/get", "Glass Horizon") != 1
+                    or count("/api/search", "Glass Horizon") != 0
+                    or count("/api/get", "Lost Transmission") != 1
+                    or count("/api/search", "Lost Transmission") != 1
+                    or count("/api/get", "Stalled Relay") != 1):
+                return {**result, "status": "error",
+                        "error": f"LRCLIB loopback request counts violated cache/sidecar/privacy contract: {requests}"}
+            result["lrclib_loopback"] = {
+                "request_count": len(requests),
+                "midnight_echo_get_count": count("/api/get", "Midnight Echo"),
+                "lost_transmission_get_count": count("/api/get", "Lost Transmission"),
+            }
         for checkpoint in result["checkpoints"]:
             path = folder / checkpoint["png"]
             checkpoint["png"] = path.relative_to(output).as_posix()
@@ -1088,7 +1311,7 @@ def main():
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
                 if spec["id"] in {SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
-                                  "compact-music", "lyrics-sidecar"} and any(
+                                  "compact-music", "lyrics-sidecar", "lyrics-lookup"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

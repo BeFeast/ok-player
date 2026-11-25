@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_lookup": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Stalled Relay.mp3"
+        },
+        "generation": 10,
+        "header": "LYRICS",
+        "state": "error",
+        "origin": "none",
+        "message": "Lyrics lookup timed out",
+        "detail": "LRCLIB did not respond in time. Try again.",
+        "lines": [],
+        "active_index": null,
+        "lookup_in_flight": false,
+        "can_lookup_online": true,
+        "private_session": false
+      }
+    }
+  }
+}

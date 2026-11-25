@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_lookup": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Glass Horizon.mp3"
+        },
+        "generation": 8,
+        "header": "LYRICS",
+        "state": "instrumental",
+        "origin": "lrclib_exact",
+        "message": "Instrumental track",
+        "detail": "LRCLIB marks this track as instrumental.",
+        "lines": [],
+        "active_index": null,
+        "lookup_in_flight": false,
+        "can_lookup_online": false,
+        "private_session": false
+      }
+    }
+  }
+}

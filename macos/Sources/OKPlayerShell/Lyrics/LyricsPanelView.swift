@@ -1,12 +1,15 @@
 import AppKit
 
-/// Pure AppKit presentation for local sidecar lyrics.
+/// Pure AppKit presentation for local sidecar, cached, and on-demand LRCLIB lyrics.
 ///
-/// All LRC parsing, sidecar discovery, fallback text, and active-line timing
-/// come from `okp-core` via `okp-session` (`LyricsSnapshot`); this view only
-/// renders rows, highlights/scrolls the active line, and forwards clicks to seek.
+/// All LRC parsing, sidecar discovery, LRCLIB HTTP matching, disk caching,
+/// privacy/opt-in rules, fallback text, and active-line timing come from
+/// `okp-core` via `okp-session` (`LyricsLookupSnapshot`); this view only
+/// renders rows/status states and forwards explicit user actions.
 final class LyricsPanelView: NSView {
     var onSeek: ((Double) -> Void)?
+    var onLookupOnline: (() -> Void)?
+    var onCancelLookup: (() -> Void)?
     var onClose: (() -> Void)?
     var usesMusicSurface = true {
         didSet {
@@ -18,16 +21,20 @@ final class LyricsPanelView: NSView {
     }
     var reduceMotion = false
 
-    private(set) var displayed = LyricsSnapshot.empty
+    private(set) var displayed = LyricsLookupSnapshot.empty
     private(set) var syncedRowButtons: [LyricLineButton] = []
     private(set) var plainRowLabels: [NSTextField] = []
 
     let headerLabel = NSTextField(labelWithString: "LYRICS")
+    let originBadgeLabel = NSTextField(labelWithString: "")
     let closeButton = TransportOverlay.iconButton("xmark", "Hide Lyrics")
     let scrollView = NSScrollView()
     let fallbackIcon = NSImageView()
+    let loadingSpinner = NSProgressIndicator()
     let fallbackMessageLabel = NSTextField(wrappingLabelWithString: "")
     let fallbackDetailLabel = NSTextField(wrappingLabelWithString: "")
+    let lookupButton = AccentButton(label: "Look up online", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
     private let headerDivider = NSView()
     private let listView = FlippedLyricsDocumentView()
@@ -38,18 +45,25 @@ final class LyricsPanelView: NSView {
     private struct SheetKey: Equatable {
         let source: MediaSource?
         let generation: UInt64
-        let state: LyricsState
+        let state: LyricsLookupState
+        let origin: LyricsSourceKind
         let header: String
         let message: String?
+        let detail: String?
         let lines: [LyricsLineView]
+        let lookupInFlight: Bool
+        let canLookupOnline: Bool
+        let privateSession: Bool
     }
 
-    var displayedState: LyricsState { displayed.state }
+    var displayedState: LyricsLookupState { displayed.state }
+    var displayedOrigin: LyricsSourceKind { displayed.origin }
     var displayedSource: MediaSource? { displayed.source }
     var displayedGeneration: UInt64 { displayed.generation }
     var displayedActiveIndex: Int? { displayed.activeIndex }
     var headerText: String { headerLabel.stringValue }
     var fallbackText: String { fallbackMessageLabel.stringValue }
+    var fallbackDetailText: String { fallbackDetailLabel.stringValue }
     var scrollOffsetY: CGFloat { scrollView.contentView.bounds.origin.y }
 
     override var isFlipped: Bool { true }
@@ -64,6 +78,10 @@ final class LyricsPanelView: NSView {
 
         headerLabel.alignment = .center
         headerLabel.lineBreakMode = .byTruncatingTail
+        originBadgeLabel.alignment = .left
+        originBadgeLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        originBadgeLabel.textColor = PaletteRole.textMuted.color
+        originBadgeLabel.isHidden = true
         closeButton.contentTintColor = PaletteRole.textMuted.color
         closeButton.target = self
         closeButton.action = #selector(closePressed)
@@ -77,17 +95,36 @@ final class LyricsPanelView: NSView {
         scrollView.documentView = listView
 
         fallbackIcon.imageScaling = .scaleProportionallyDown
+        loadingSpinner.style = .spinning
+        loadingSpinner.controlSize = .small
+        loadingSpinner.isDisplayedWhenStopped = false
+        loadingSpinner.isHidden = true
+
         fallbackMessageLabel.alignment = .center
         fallbackMessageLabel.font = .systemFont(ofSize: 14, weight: .medium)
         fallbackMessageLabel.textColor = PaletteRole.text.color
         fallbackDetailLabel.alignment = .center
         fallbackDetailLabel.font = .systemFont(ofSize: 12, weight: .regular)
         fallbackDetailLabel.textColor = PaletteRole.textMuted.color
-        fallbackView.addSubview(fallbackIcon)
-        fallbackView.addSubview(fallbackMessageLabel)
-        fallbackView.addSubview(fallbackDetailLabel)
 
-        for view in [headerLabel, closeButton, headerDivider, scrollView, fallbackView] as [NSView] {
+        lookupButton.target = self
+        lookupButton.action = #selector(lookupPressed)
+        lookupButton.isHidden = true
+        lookupButton.setAccessibilityLabel("Look up lyrics online")
+
+        cancelButton.bezelStyle = .rounded
+        cancelButton.controlSize = .regular
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelPressed)
+        cancelButton.isHidden = true
+        cancelButton.setAccessibilityLabel("Cancel lyrics lookup")
+
+        for view in [fallbackIcon, loadingSpinner, fallbackMessageLabel, fallbackDetailLabel,
+                     lookupButton, cancelButton] as [NSView] {
+            fallbackView.addSubview(view)
+        }
+
+        for view in [originBadgeLabel, headerLabel, closeButton, headerDivider, scrollView, fallbackView] as [NSView] {
             addSubview(view)
         }
         applyHeaderStyle("LYRICS")
@@ -117,8 +154,9 @@ final class LyricsPanelView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyHeaderStyle(displayed.header)
+        originBadgeLabel.textColor = PaletteRole.textMuted.color
         closeButton.contentTintColor = PaletteRole.textMuted.color
-        fallbackIcon.contentTintColor = PaletteRole.accent.color.withAlphaComponent(0.85)
+        fallbackIcon.contentTintColor = fallbackTint(for: displayed)
         fallbackMessageLabel.textColor = PaletteRole.text.color
         fallbackDetailLabel.textColor = PaletteRole.textMuted.color
         for row in syncedRowButtons { row.refreshAppearance() }
@@ -130,8 +168,11 @@ final class LyricsPanelView: NSView {
         super.layout()
         let headerHeight: CGFloat = usesMusicSurface ? 32 : 44
         let sideInset: CGFloat = usesMusicSurface ? 12 : 28
-        headerLabel.frame = NSRect(x: 34, y: usesMusicSurface ? 8 : 14,
-                                   width: max(0, bounds.width - 68), height: 18)
+        let badgeWidth: CGFloat = originBadgeLabel.isHidden ? 0 : 72
+        originBadgeLabel.frame = NSRect(x: 10, y: usesMusicSurface ? 9 : 15, width: badgeWidth, height: 15)
+        let headerLead: CGFloat = max(34, badgeWidth + 14)
+        headerLabel.frame = NSRect(x: headerLead, y: usesMusicSurface ? 8 : 14,
+                                   width: max(0, bounds.width - headerLead - 34), height: 18)
         closeButton.frame = NSRect(x: max(4, bounds.width - 30), y: usesMusicSurface ? 4 : 10, width: 24, height: 24)
         headerDivider.frame = NSRect(x: usesMusicSurface ? 1 : 0, y: headerHeight,
                                      width: max(0, bounds.width - (usesMusicSurface ? 2 : 0)), height: 1)
@@ -153,10 +194,13 @@ final class LyricsPanelView: NSView {
     /// Update the rendered lyrics from the session's snapshot. Rebuilds row views
     /// only when the sheet changes; moves highlight and auto-scrolls when only
     /// `activeIndex` changes.
-    func show(_ snapshot: LyricsSnapshot) {
-        let key = SheetKey(source: snapshot.source, generation: snapshot.generation,
-                           state: snapshot.state, header: snapshot.header,
-                           message: snapshot.message, lines: snapshot.lines)
+    func show(_ snapshot: LyricsLookupSnapshot) {
+        let key = SheetKey(
+            source: snapshot.source, generation: snapshot.generation,
+            state: snapshot.state, origin: snapshot.origin, header: snapshot.header,
+            message: snapshot.message, detail: snapshot.detail, lines: snapshot.lines,
+            lookupInFlight: snapshot.lookupInFlight, canLookupOnline: snapshot.canLookupOnline,
+            privateSession: snapshot.privateSession)
         let previousActive = displayed.activeIndex
         displayed = snapshot
         if key != lastSheetKey {
@@ -184,15 +228,20 @@ final class LyricsPanelView: NSView {
         return visible.intersects(syncedRowButtons[index].frame)
     }
 
-    private func rebuild(_ snapshot: LyricsSnapshot) {
+    private func rebuild(_ snapshot: LyricsLookupSnapshot) {
         for view in listView.subviews { view.removeFromSuperview() }
         syncedRowButtons.removeAll()
         plainRowLabels.removeAll()
         pendingScrollIndex = nil
         applyHeaderStyle(snapshot.header)
+        updateOriginBadge(for: snapshot)
 
         switch snapshot.state {
         case .synced:
+            loadingSpinner.stopAnimation(nil)
+            loadingSpinner.isHidden = true
+            lookupButton.isHidden = true
+            cancelButton.isHidden = true
             scrollView.isHidden = false
             fallbackView.isHidden = true
             for (index, line) in snapshot.lines.enumerated() {
@@ -208,6 +257,10 @@ final class LyricsPanelView: NSView {
             setAccessibilityValue("Synced lyrics, \(snapshot.lines.count) lines")
 
         case .plain:
+            loadingSpinner.stopAnimation(nil)
+            loadingSpinner.isHidden = true
+            lookupButton.isHidden = true
+            cancelButton.isHidden = true
             scrollView.isHidden = false
             fallbackView.isHidden = true
             for line in snapshot.lines {
@@ -223,34 +276,99 @@ final class LyricsPanelView: NSView {
             scrollView.reflectScrolledClipView(scrollView.contentView)
             setAccessibilityValue("Plain lyrics, \(snapshot.lines.count) lines")
 
-        case .missing, .invalid, .loading, .unavailable:
+        case .missing, .invalid, .loading, .unavailable, .instrumental, .notFound, .error:
             scrollView.isHidden = true
             fallbackView.isHidden = false
             let (symbol, message, detail) = fallbackContent(for: snapshot)
-            fallbackIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 24, weight: .regular))
-            fallbackIcon.contentTintColor = PaletteRole.accent.color.withAlphaComponent(0.85)
+            if snapshot.state == .loading {
+                fallbackIcon.isHidden = true
+                loadingSpinner.isHidden = false
+                loadingSpinner.startAnimation(nil)
+            } else {
+                loadingSpinner.stopAnimation(nil)
+                loadingSpinner.isHidden = true
+                fallbackIcon.isHidden = false
+                fallbackIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                    .withSymbolConfiguration(.init(pointSize: 24, weight: .regular))
+                fallbackIcon.contentTintColor = fallbackTint(for: snapshot)
+            }
             fallbackMessageLabel.stringValue = message
             fallbackDetailLabel.stringValue = detail
             fallbackDetailLabel.isHidden = detail.isEmpty
+
+            let showCancel = snapshot.state == .loading && snapshot.lookupInFlight
+            cancelButton.isHidden = !showCancel
+            let showLookup = !showCancel && snapshot.canLookupOnline
+            lookupButton.isHidden = !showLookup
+            if showLookup {
+                let title = (snapshot.state == .notFound || snapshot.state == .error) ? "Try again" : "Look up online"
+                lookupButton.title = title
+                lookupButton.setAccessibilityLabel(title)
+            }
             setAccessibilityValue(message)
         }
         needsLayout = true
         needsDisplay = true
     }
 
-    private func fallbackContent(for snapshot: LyricsSnapshot) -> (String, String, String) {
+    private func updateOriginBadge(for snapshot: LyricsLookupSnapshot) {
+        let label: String? = switch snapshot.origin {
+        case .cache: "Cached"
+        case .lrclibExact: "LRCLIB"
+        case .lrclibSearch: "LRCLIB"
+        case .sidecar, .none: nil
+        }
+        if let label, snapshot.state == .synced || snapshot.state == .plain || snapshot.state == .instrumental {
+            originBadgeLabel.stringValue = label
+            originBadgeLabel.isHidden = false
+        } else {
+            originBadgeLabel.stringValue = ""
+            originBadgeLabel.isHidden = true
+        }
+    }
+
+    private func fallbackTint(for snapshot: LyricsLookupSnapshot) -> NSColor {
+        switch snapshot.state {
+        case .error, .invalid:
+            return NSColor.systemOrange
+        case .notFound:
+            return PaletteRole.textMuted.color
+        case .missing where snapshot.privateSession:
+            return PaletteRole.textMuted.color
+        default:
+            return PaletteRole.accent.color.withAlphaComponent(0.85)
+        }
+    }
+
+    private func fallbackContent(for snapshot: LyricsLookupSnapshot) -> (String, String, String) {
         switch snapshot.state {
         case .missing:
-            return ("music.note", snapshot.message ?? "No lyrics found for this track",
-                    "Place a matching .lrc file next to the audio file.")
+            let symbol = snapshot.privateSession ? "lock" : "music.note"
+            let message = snapshot.message ?? "No lyrics found for this track"
+            let detail = snapshot.detail ?? "Place a matching .lrc file next to the audio file."
+            return (symbol, message, detail)
         case .invalid:
-            return ("exclamationmark.triangle", snapshot.message ?? "Local lyrics file could not be read",
-                    "Check that the sidecar .lrc file contains valid UTF-8 lyrics.")
+            return ("exclamationmark.triangle",
+                    snapshot.message ?? "Local lyrics file could not be read",
+                    snapshot.detail ?? "Check that the sidecar .lrc file contains valid UTF-8 lyrics.")
         case .loading:
-            return ("ellipsis.circle", "Loading local lyrics…", "")
+            return ("ellipsis.circle",
+                    snapshot.message ?? "Loading local lyrics…",
+                    snapshot.detail ?? "")
+        case .instrumental:
+            return ("waveform",
+                    snapshot.message ?? "Instrumental track",
+                    snapshot.detail ?? "LRCLIB marks this track as instrumental.")
+        case .notFound:
+            return ("magnifyingglass",
+                    snapshot.message ?? "No lyrics found on LRCLIB",
+                    snapshot.detail ?? "No matching lyrics were returned for this track's metadata.")
+        case .error:
+            return ("exclamationmark.triangle",
+                    snapshot.message ?? "Online lyrics lookup failed",
+                    snapshot.detail ?? "Try again later.")
         case .unavailable, .synced, .plain:
-            return ("music.note", "Lyrics unavailable", "")
+            return ("music.note", snapshot.message ?? "Lyrics unavailable", snapshot.detail ?? "")
         }
     }
 
@@ -318,15 +436,41 @@ final class LyricsPanelView: NSView {
             : (fallbackDetailLabel.cell?.cellSize(
                 forBounds: NSRect(x: 0, y: 0, width: contentWidth, height: .greatestFiniteMagnitude))
                 ?? CGSize(width: contentWidth, height: 18))
+        let activeButton: NSView? = !cancelButton.isHidden ? cancelButton : (!lookupButton.isHidden ? lookupButton : nil)
+        let buttonSize: CGSize = activeButton.map { view in
+            let intrinsic = view.intrinsicContentSize
+            return CGSize(width: min(contentWidth, max(108, ceil(intrinsic.width))),
+                          height: max(28, ceil(intrinsic.height)))
+        } ?? .zero
+
         let iconSide: CGFloat = 28
-        let totalHeight = iconSide + 10 + ceil(messageSize.height) + (detailSize.height > 0 ? 6 + ceil(detailSize.height) : 0)
-        let top = max(16, (bodyRect.height - totalHeight) / 2)
+        let totalHeight = iconSide + 10 + ceil(messageSize.height)
+            + (detailSize.height > 0 ? 6 + ceil(detailSize.height) : 0)
+            + (buttonSize.height > 0 ? 14 + buttonSize.height : 0)
+        let top = max(12, (bodyRect.height - totalHeight) / 2)
         let x = (bodyRect.width - contentWidth) / 2
-        fallbackIcon.frame = NSRect(x: (bodyRect.width - iconSide) / 2, y: top, width: iconSide, height: iconSide)
-        fallbackMessageLabel.frame = NSRect(x: x, y: fallbackIcon.frame.maxY + 10,
+
+        let iconFrame = NSRect(x: (bodyRect.width - iconSide) / 2, y: top, width: iconSide, height: iconSide)
+        fallbackIcon.frame = iconFrame
+        let spinnerSide: CGFloat = 18
+        loadingSpinner.frame = NSRect(x: (bodyRect.width - spinnerSide) / 2,
+                                      y: top + (iconSide - spinnerSide) / 2,
+                                      width: spinnerSide, height: spinnerSide)
+        fallbackMessageLabel.frame = NSRect(x: x, y: iconFrame.maxY + 10,
                                             width: contentWidth, height: ceil(messageSize.height))
-        fallbackDetailLabel.frame = NSRect(x: x, y: fallbackMessageLabel.frame.maxY + 6,
-                                           width: contentWidth, height: ceil(detailSize.height))
+        var cursorY = fallbackMessageLabel.frame.maxY
+        if detailSize.height > 0 {
+            fallbackDetailLabel.frame = NSRect(x: x, y: cursorY + 6,
+                                               width: contentWidth, height: ceil(detailSize.height))
+            cursorY = fallbackDetailLabel.frame.maxY
+        }
+        if let activeButton {
+            activeButton.frame = NSRect(
+                x: (bodyRect.width - buttonSize.width) / 2,
+                y: cursorY + 14,
+                width: buttonSize.width,
+                height: buttonSize.height)
+        }
     }
 
     private func updateRowTypography() {
@@ -348,6 +492,14 @@ final class LyricsPanelView: NSView {
     @objc private func lyricRowClicked(_ sender: LyricLineButton) {
         guard syncedRowButtons.indices.contains(sender.tag) else { return }
         onSeek?(sender.line.timeSeconds)
+    }
+
+    @objc private func lookupPressed() {
+        onLookupOnline?()
+    }
+
+    @objc private func cancelPressed() {
+        onCancelLookup?()
     }
 
     @objc private func closePressed() {

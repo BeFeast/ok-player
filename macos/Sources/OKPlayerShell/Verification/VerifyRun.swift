@@ -43,6 +43,7 @@ struct VerificationOptions {
         case "compact-mini-floor": "compact_clearance_disabled"
         case "compact-music": "music_auto_entry_disabled"
         case "lyrics-sidecar": "lyrics_active_highlight_disabled"
+        case "lyrics-lookup": "lyrics_lookup_cancel_disabled"
         default: "unsupported_control"
         }
     }
@@ -164,6 +165,10 @@ struct VerificationScenario: Decodable {
         case lyricsAdvance = "lyrics_advance", lyricsSeekBack = "lyrics_seek_back"
         case lyricsClickRow = "lyrics_click_row", lyricsSwitchPlain = "lyrics_switch_plain"
         case lyricsSwitchMalformed = "lyrics_switch_malformed", lyricsSwitchMissing = "lyrics_switch_missing"
+        case lyricsLookupLoading = "lyrics_lookup_loading", lyricsLookupCancelSwitch = "lyrics_lookup_cancel_switch"
+        case lyricsLookupSynced = "lyrics_lookup_synced", lyricsLookupFuzzyPlain = "lyrics_lookup_fuzzy_plain"
+        case lyricsLookupInstrumental = "lyrics_lookup_instrumental", lyricsLookupUnavailable = "lyrics_lookup_unavailable"
+        case lyricsLookupTimeout = "lyrics_lookup_timeout", lyricsLookupCacheSidecar = "lyrics_lookup_cache_sidecar"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -185,6 +190,8 @@ struct VerificationScenario: Decodable {
         case musicArtwork = "music_artwork", musicHidden = "music_hidden", musicQueue = "music_queue"
         case musicPlaceholder = "music_placeholder", musicVideo = "music_video"
         case lyricsSynced = "lyrics_synced", lyricsPlain = "lyrics_plain", lyricsMissing = "lyrics_missing"
+        case lyricsLoading = "lyrics_loading", lyricsInstrumental = "lyrics_instrumental"
+        case lyricsNotFound = "lyrics_not_found"
     }
     let schemaVersion: Int
     let id: String
@@ -286,6 +293,7 @@ final class VerifyRun {
                 }
                 else if scenario.id == "compact-music" { try await performMusicStep(step) }
                 else if scenario.id == "lyrics-sidecar" { try await performLyricsStep(step) }
+                else if scenario.id == "lyrics-lookup" { try await performLyricsLookupStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else { try await perform(step) }

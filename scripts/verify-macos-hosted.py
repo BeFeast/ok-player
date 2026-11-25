@@ -46,6 +46,7 @@ CONTROLS = {
     "history-page": "history_pagination_disabled",
     "compact-music": "music_auto_entry_disabled",
     "lyrics-sidecar": "lyrics_active_highlight_disabled",
+    "lyrics-lookup": "lyrics_lookup_cancel_disabled",
 }
 
 

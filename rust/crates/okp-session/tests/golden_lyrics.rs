@@ -1,4 +1,4 @@
-//! Golden protocol fixtures for local sidecar lyrics queries and events.
+//! Golden protocol fixtures for local sidecar and LRCLIB lyrics commands, queries, and events.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
-    Event, EventBatch, LyricsLineView, LyricsState, LyricsView, MediaSource, Query, QueryEnvelope,
+    Command, CommandEnvelope, Event, EventBatch, LyricsAction, LyricsLineView, LyricsLookupState,
+    LyricsLookupView, LyricsSourceKind, LyricsState, LyricsView, MediaSource, Query, QueryEnvelope,
     QueryReply, QueryResult, SourceKind,
 };
 use serde::Serialize;
@@ -15,14 +16,25 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 const CHECKED: &[&str] = &[
+    "command-cancel.json",
+    "command-configure.json",
+    "command-lookup.json",
     "enums.json",
     "events.json",
-    "query-lyrics.json",
+    "lookup-enums.json",
     "query-lyrics-at.json",
-    "query-reply-synced.json",
-    "query-reply-plain.json",
-    "query-reply-missing.json",
+    "query-lyrics-lookup-at.json",
+    "query-lyrics-lookup.json",
+    "query-lyrics.json",
     "query-reply-invalid.json",
+    "query-reply-lookup-error.json",
+    "query-reply-lookup-instrumental.json",
+    "query-reply-lookup-loading.json",
+    "query-reply-lookup-not-found.json",
+    "query-reply-lookup-synced.json",
+    "query-reply-missing.json",
+    "query-reply-plain.json",
+    "query-reply-synced.json",
 ];
 
 fn fixtures_dir() -> PathBuf {
@@ -60,6 +72,36 @@ fn local(location: &str) -> MediaSource {
 #[test]
 fn lyrics_queries_replies_and_events_match_fixtures() {
     golden(
+        "command-lookup.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::Lookup {},
+            },
+        },
+    );
+    golden(
+        "command-cancel.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::Cancel {},
+            },
+        },
+    );
+    golden(
+        "command-configure.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::Configure {
+                    base_url: Some("http://127.0.0.1:41234".to_owned()),
+                    timeout_ms: Some(1500),
+                },
+            },
+        },
+    );
+    golden(
         "query-lyrics.json",
         QueryEnvelope {
             schema_version: SCHEMA_VERSION,
@@ -71,6 +113,20 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
         QueryEnvelope {
             schema_version: SCHEMA_VERSION,
             query: Query::Lyrics { at: Some(17.5) },
+        },
+    );
+    golden(
+        "query-lyrics-lookup.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::LyricsLookup { at: None },
+        },
+    );
+    golden(
+        "query-lyrics-lookup-at.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::LyricsLookup { at: Some(13.5) },
         },
     );
     golden(
@@ -169,6 +225,129 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
         },
     );
     golden(
+        "query-reply-lookup-loading.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsLookup {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/Users/example/Music/Slow Signal.mp3")),
+                    generation: 6,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::Loading,
+                    origin: LyricsSourceKind::None,
+                    message: Some("Searching LRCLIB for lyrics…".to_owned()),
+                    detail: Some("Matching track metadata against LRCLIB.".to_owned()),
+                    lines: vec![],
+                    active_index: None,
+                    lookup_in_flight: true,
+                    can_lookup_online: false,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
+        "query-reply-lookup-synced.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsLookup {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/Users/example/Music/Midnight Echo.mp3")),
+                    generation: 7,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::Synced,
+                    origin: LyricsSourceKind::LrclibExact,
+                    message: None,
+                    detail: None,
+                    lines: vec![
+                        LyricsLineView {
+                            time_seconds: 0.5,
+                            text: "Echoes across the midnight sky".to_owned(),
+                            is_gap: false,
+                        },
+                        LyricsLineView {
+                            time_seconds: 4.0,
+                            text: "♪".to_owned(),
+                            is_gap: true,
+                        },
+                    ],
+                    active_index: Some(0),
+                    lookup_in_flight: false,
+                    can_lookup_online: false,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
+        "query-reply-lookup-instrumental.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsLookup {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/Users/example/Music/Glass Horizon.mp3")),
+                    generation: 8,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::Instrumental,
+                    origin: LyricsSourceKind::LrclibExact,
+                    message: Some("Instrumental track".to_owned()),
+                    detail: Some("LRCLIB marks this track as instrumental.".to_owned()),
+                    lines: vec![],
+                    active_index: None,
+                    lookup_in_flight: false,
+                    can_lookup_online: false,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
+        "query-reply-lookup-not-found.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsLookup {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/Users/example/Music/Lost Transmission.mp3")),
+                    generation: 9,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::NotFound,
+                    origin: LyricsSourceKind::None,
+                    message: Some("No lyrics found on LRCLIB".to_owned()),
+                    detail: Some(
+                        "No matching lyrics were returned for this track's metadata.".to_owned(),
+                    ),
+                    lines: vec![],
+                    active_index: None,
+                    lookup_in_flight: false,
+                    can_lookup_online: true,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
+        "query-reply-lookup-error.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsLookup {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/Users/example/Music/Stalled Relay.mp3")),
+                    generation: 10,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::Error,
+                    origin: LyricsSourceKind::None,
+                    message: Some("Lyrics lookup timed out".to_owned()),
+                    detail: Some("LRCLIB did not respond in time. Try again.".to_owned()),
+                    lines: vec![],
+                    active_index: None,
+                    lookup_in_flight: false,
+                    can_lookup_online: true,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
         "events.json",
         EventBatch {
             schema_version: SCHEMA_VERSION,
@@ -180,6 +359,12 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
 #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
 struct Enums {
     lyrics_state: Vec<LyricsState>,
+}
+
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+struct LookupEnums {
+    lyrics_lookup_state: Vec<LyricsLookupState>,
+    lyrics_source_kind: Vec<LyricsSourceKind>,
 }
 
 #[test]
@@ -206,6 +391,54 @@ fn every_lyrics_enum_value_matches_the_fixture() {
         "enums.json",
         Enums {
             lyrics_state: states,
+        },
+    );
+
+    let lookup_states = vec![
+        LyricsLookupState::Unavailable,
+        LyricsLookupState::Loading,
+        LyricsLookupState::Synced,
+        LyricsLookupState::Plain,
+        LyricsLookupState::Instrumental,
+        LyricsLookupState::Missing,
+        LyricsLookupState::Invalid,
+        LyricsLookupState::NotFound,
+        LyricsLookupState::Error,
+    ];
+    for state in &lookup_states {
+        match state {
+            LyricsLookupState::Unavailable
+            | LyricsLookupState::Loading
+            | LyricsLookupState::Synced
+            | LyricsLookupState::Plain
+            | LyricsLookupState::Instrumental
+            | LyricsLookupState::Missing
+            | LyricsLookupState::Invalid
+            | LyricsLookupState::NotFound
+            | LyricsLookupState::Error => {}
+        }
+    }
+    let sources = vec![
+        LyricsSourceKind::None,
+        LyricsSourceKind::Sidecar,
+        LyricsSourceKind::Cache,
+        LyricsSourceKind::LrclibExact,
+        LyricsSourceKind::LrclibSearch,
+    ];
+    for source in &sources {
+        match source {
+            LyricsSourceKind::None
+            | LyricsSourceKind::Sidecar
+            | LyricsSourceKind::Cache
+            | LyricsSourceKind::LrclibExact
+            | LyricsSourceKind::LrclibSearch => {}
+        }
+    }
+    golden(
+        "lookup-enums.json",
+        LookupEnums {
+            lyrics_lookup_state: lookup_states,
+            lyrics_source_kind: sources,
         },
     );
 }

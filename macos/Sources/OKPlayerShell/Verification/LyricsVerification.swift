@@ -171,7 +171,7 @@ extension VerifyRun {
             guard let name = step.name, let expected = step.expect else {
                 throw VerifyError("Missing Lyrics checkpoint")
             }
-            try await captureLyrics(name, expected: expected, window: window, video: video)
+            try await captureLyrics(name, expected: expected, window: window, video: video, prefix: "lyrics_sidecar")
 
         case .closeMedia:
             try await performWindowStep(step)
@@ -183,6 +183,249 @@ extension VerifyRun {
         default:
             throw VerifyError("Unsupported Lyrics step \(step.action.rawValue)")
         }
+    }
+
+    func performLyricsLookupStep(_ step: VerificationScenario.Step) async throws {
+        guard let window = app.window, let client = app.client, let video = app.video,
+              let baseURL = options.httpFixture else {
+            throw VerifyError("LRCLIB lookup verification needs the player window, session, and loopback fixture", blocked: true)
+        }
+        let music = app.music
+        let controls = music.view
+        let lyrics = app.lyrics
+        let panel = lyrics.panel
+        let extras = options.fixture.deletingLastPathComponent().appendingPathComponent("extras")
+        let synced = extras.appendingPathComponent("lyrics-lookup-synced.mp3")
+        let fuzzyPlain = extras.appendingPathComponent("lyrics-lookup-fuzzy-plain.mp3")
+        let instrumental = extras.appendingPathComponent("lyrics-lookup-instrumental.mp3")
+        let miss = extras.appendingPathComponent("lyrics-lookup-miss.mp3")
+        let timeout = extras.appendingPathComponent("lyrics-lookup-timeout.mp3")
+        let sidecar = extras.appendingPathComponent("lyrics-lookup-sidecar.mp3")
+
+        switch step.action {
+        case .open:
+            initialFrame = window.frame
+            guard case .applied = lyrics.configureLookup(baseUrl: baseURL.absoluteString, timeoutMs: 6000) else {
+                throw VerifyError("Failed to configure loopback LRCLIB fixture endpoint")
+            }
+            app.application(NSApp, open: [options.fixture])
+            try await wait("slow audio track is playing in Compact Music") {
+                self.snapshot.status == .playing && music.isActive &&
+                    music.audioMetadata?.title == "Slow Signal" && self.snapshot.duration != nil
+            }
+            controls.play.performClick(nil)
+            try await wait("slow track paused for deterministic lookup verification") {
+                self.snapshot.status == .paused
+            }
+            controls.lyrics.performClick(nil)
+            try await wait("on-demand missing state shown without automatic network lookup") {
+                lyrics.isShown && controls.lyricsShown && panel.displayedState == .missing &&
+                    panel.displayed.canLookupOnline && !panel.displayed.lookupInFlight &&
+                    !panel.lookupButton.isHidden && panel.cancelButton.isHidden
+            }
+
+        case .lyricsLookupLoading:
+            panel.lookupButton.performClick(nil)
+            try await wait("in-flight LRCLIB loading state with Cancel button") {
+                panel.displayedState == .loading && panel.displayed.lookupInFlight &&
+                    !panel.loadingSpinner.isHidden && !panel.cancelButton.isHidden &&
+                    panel.lookupButton.isHidden
+            }
+
+        case .lyricsLookupCancelSwitch:
+            panel.cancelButton.performClick(nil)
+            if lyrics.allowsCancel {
+                try await wait("in-flight lookup cancelled cleanly") {
+                    !panel.displayed.lookupInFlight && panel.displayedState == .missing &&
+                        panel.fallbackText == "Lyrics lookup cancelled" &&
+                        !panel.lookupButton.isHidden && panel.cancelButton.isHidden
+                }
+                // Re-start slow lookup so we also verify cancellation on track switch.
+                panel.lookupButton.performClick(nil)
+                try await wait("second slow lookup in flight before track switch") {
+                    panel.displayedState == .loading && panel.displayed.lookupInFlight
+                }
+            } else {
+                try await Task.sleep(nanoseconds: 200_000_000)
+                if panel.displayed.lookupInFlight || panel.displayedState == .loading {
+                    recordLyricsFailure("lyrics_lookup:cancel_in_flight")
+                }
+            }
+
+            // Switch to Track 2 while Track 1 lookup is in flight, then release Track 1 on the server.
+            app.application(NSApp, open: [synced])
+            try await triggerLoopbackControl(baseURL.appendingPathComponent("control/release-slow"))
+            try await wait("Track 2 loaded in on-demand missing state without stale Track 1 lyrics") {
+                self.snapshot.source?.location == synced.path &&
+                    panel.displayedSource?.location == synced.path &&
+                    panel.displayedState == .missing &&
+                    panel.displayed.canLookupOnline &&
+                    (self.snapshot.status == .playing || self.snapshot.status == .paused)
+            }
+            if snapshot.status == .playing {
+                controls.play.performClick(nil)
+                try await wait("Track 2 paused") { self.snapshot.status == .paused }
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+            if panel.displayedState != .missing || !panel.syncedRowButtons.isEmpty ||
+                panel.displayedSource?.location != synced.path {
+                recordLyricsFailure("lyrics_lookup:cancel_on_track_switch")
+            }
+
+        case .lyricsLookupSynced:
+            panel.lookupButton.performClick(nil)
+            try await wait("LRCLIB exact synced lyrics loaded") {
+                panel.displayedState == .synced && panel.displayedOrigin == .lrclibExact &&
+                    panel.syncedRowButtons.count == 16 && panel.displayedSource?.location == synced.path
+            }
+            client.dispatch(.seek(seconds: 13.8, mode: .absolute, precision: .exact))
+            try await wait("seek highlighted synced LRCLIB line and scrolled into viewport") {
+                abs((self.snapshot.timePos ?? -1) - 13.8) < 0.35 &&
+                    panel.displayedActiveIndex == 11 &&
+                    panel.syncedRowButtons[11].isActiveLine &&
+                    panel.scrollOffsetY > 0 &&
+                    panel.isRowVisibleInViewport(11)
+            }
+            if panel.originBadgeLabel.stringValue != "LRCLIB" || panel.originBadgeLabel.isHidden {
+                recordLyricsFailure("lyrics_lookup:synced_origin")
+            }
+
+        case .lyricsLookupFuzzyPlain:
+            app.application(NSApp, open: [fuzzyPlain])
+            try await wait("fuzzy plain track ready for on-demand lookup") {
+                self.snapshot.source?.location == fuzzyPlain.path &&
+                    panel.displayedSource?.location == fuzzyPlain.path &&
+                    panel.displayedState == .missing && panel.displayed.canLookupOnline
+            }
+            panel.lookupButton.performClick(nil)
+            try await wait("LRCLIB fuzzy search fallback returned plain lyrics") {
+                panel.displayedState == .plain && panel.displayedOrigin == .lrclibSearch &&
+                    panel.headerText == "LYRICS · NOT SYNCED" &&
+                    panel.plainRowLabels.count == 4 &&
+                    panel.plainRowLabels.first?.stringValue == "Fog lifts softly from the pier"
+            }
+
+        case .lyricsLookupInstrumental:
+            app.application(NSApp, open: [instrumental])
+            try await wait("instrumental track ready for on-demand lookup") {
+                self.snapshot.source?.location == instrumental.path &&
+                    panel.displayedSource?.location == instrumental.path &&
+                    panel.displayedState == .missing && panel.displayed.canLookupOnline &&
+                    (self.snapshot.status == .playing || self.snapshot.status == .paused)
+            }
+            if snapshot.status == .playing {
+                controls.play.performClick(nil)
+                try await wait("instrumental track paused") { self.snapshot.status == .paused }
+            }
+            panel.lookupButton.performClick(nil)
+            try await wait("honest instrumental state rendered") {
+                panel.displayedState == .instrumental &&
+                    panel.displayedOrigin == .lrclibExact &&
+                    panel.fallbackText == "Instrumental track" &&
+                    panel.lookupButton.isHidden && panel.cancelButton.isHidden &&
+                    panel.syncedRowButtons.isEmpty && panel.plainRowLabels.isEmpty
+            }
+
+        case .lyricsLookupUnavailable:
+            app.application(NSApp, open: [miss])
+            try await wait("miss track ready for on-demand lookup") {
+                self.snapshot.source?.location == miss.path &&
+                    panel.displayedSource?.location == miss.path &&
+                    panel.displayedState == .missing && panel.displayed.canLookupOnline &&
+                    (self.snapshot.status == .playing || self.snapshot.status == .paused)
+            }
+            if snapshot.status == .playing {
+                controls.play.performClick(nil)
+                try await wait("miss track paused") { self.snapshot.status == .paused }
+            }
+            panel.lookupButton.performClick(nil)
+            try await wait("honest unavailable/not-found state rendered") {
+                panel.displayedState == .notFound &&
+                    panel.fallbackText == "No lyrics found on LRCLIB" &&
+                    !panel.lookupButton.isHidden && panel.lookupButton.title == "Try again"
+            }
+
+        case .lyricsLookupTimeout:
+            guard case .applied = lyrics.configureLookup(baseUrl: baseURL.absoluteString, timeoutMs: 800) else {
+                throw VerifyError("Failed to shorten timeout for timeout step")
+            }
+            app.application(NSApp, open: [timeout])
+            try await wait("timeout track ready for on-demand lookup") {
+                self.snapshot.source?.location == timeout.path &&
+                    panel.displayedSource?.location == timeout.path &&
+                    panel.displayedState == .missing && panel.displayed.canLookupOnline
+            }
+            panel.lookupButton.performClick(nil)
+            try await wait("honest timeout error state rendered") {
+                panel.displayedState == .error &&
+                    panel.fallbackText == "Lyrics lookup timed out" &&
+                    !panel.lookupButton.isHidden && panel.lookupButton.title == "Try again"
+            }
+            _ = lyrics.configureLookup(baseUrl: baseURL.absoluteString, timeoutMs: 6000)
+
+        case .lyricsLookupCacheSidecar:
+            // 1) Reopen Midnight Echo -> instant local disk cache hit, zero extra HTTP calls.
+            app.application(NSApp, open: [synced])
+            try await wait("reopened track resolved directly from disk cache") {
+                self.snapshot.source?.location == synced.path &&
+                    panel.displayedSource?.location == synced.path &&
+                    panel.displayedState == .synced &&
+                    panel.displayedOrigin == .cache &&
+                    panel.originBadgeLabel.stringValue == "Cached" &&
+                    panel.syncedRowButtons.count == 16
+            }
+
+            // 2) Open same-metadata track WITH a local sidecar -> sidecar beats cache & LRCLIB.
+            app.application(NSApp, open: [sidecar])
+            try await wait("local sidecar won over cached LRCLIB lyrics") {
+                self.snapshot.source?.location == sidecar.path &&
+                    panel.displayedSource?.location == sidecar.path &&
+                    panel.displayedState == .synced &&
+                    panel.displayedOrigin == .sidecar &&
+                    panel.syncedRowButtons.first?.line.text == "Sidecar always wins over cache"
+            }
+
+            // 3) Private Session suppresses online lookup completely (zero network requests).
+            _ = client.dispatch(.history(action: .setPrivate(enabled: true)))
+            app.application(NSApp, open: [miss])
+            try await wait("private session hides online lookup control") {
+                self.snapshot.source?.location == miss.path &&
+                    panel.displayedSource?.location == miss.path &&
+                    panel.displayedState == .missing &&
+                    panel.displayed.privateSession &&
+                    !panel.displayed.canLookupOnline &&
+                    panel.lookupButton.isHidden
+            }
+            let rejected = lyrics.requestOnlineLookup()
+            if case .rejected(let reason, _) = rejected, reason == .unavailable {
+                // Expected privacy refusal.
+            } else {
+                recordLyricsFailure("lyrics_lookup:private_session_block")
+            }
+            _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
+
+        case .capture:
+            guard let name = step.name, let expected = step.expect else {
+                throw VerifyError("Missing Lyrics Lookup checkpoint")
+            }
+            try await captureLyrics(name, expected: expected, window: window, video: video, prefix: "lyrics_lookup")
+
+        case .closeMedia:
+            try await performWindowStep(step)
+            if lyrics.isShown || !panel.isHidden || panel.displayedState != .unavailable ||
+                !panel.syncedRowButtons.isEmpty || !panel.plainRowLabels.isEmpty {
+                recordLyricsFailure("lyrics_lookup:close_cleanup")
+            }
+
+        default:
+            throw VerifyError("Unsupported Lyrics Lookup step \(step.action.rawValue)")
+        }
+    }
+
+    private func triggerLoopbackControl(_ url: URL) async throws {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        _ = try await URLSession.shared.data(for: request)
     }
 
     private func recordLyricsFailure(_ code: String) {
@@ -200,19 +443,22 @@ extension VerifyRun {
     }
 
     private func captureLyrics(_ name: String, expected: VerificationScenario.Expectation,
-                               window: NSWindow, video: VideoView) async throws {
+                               window: NSWindow, video: VideoView, prefix: String) async throws {
         try await Task.sleep(nanoseconds: 330_000_000)
         guard let root = window.contentView else { throw VerifyError("Lyrics capture lost its window", blocked: true) }
         root.layoutSubtreeIfNeeded()
         let panel = app.lyrics.panel
-        let expectedState: LyricsState = switch expected {
+        let expectedState: LyricsLookupState = switch expected {
+        case .lyricsLoading: .loading
         case .lyricsSynced: .synced
         case .lyricsPlain: .plain
+        case .lyricsInstrumental: .instrumental
+        case .lyricsNotFound: .notFound
         case .lyricsMissing: .missing
         default: .unavailable
         }
         if !app.music.isActive || !app.lyrics.isShown || panel.isHidden || panel.displayedState != expectedState {
-            recordLyricsFailure("lyrics_sidecar:checkpoint_\(name)")
+            recordLyricsFailure("\(prefix):checkpoint_\(name)")
         }
 
         let width = Int((root.bounds.width * 2).rounded())
@@ -228,10 +474,13 @@ extension VerifyRun {
             "name": name, "png": file.lastPathComponent, "frame_points": dimensions(window.frame),
             "capture": compositor == nil ? "app_composite_2x" : "window_compositor_2x",
             "lyrics_state": panel.displayedState.rawValue,
+            "lyrics_origin": panel.displayedOrigin.rawValue,
             "lyrics_header": panel.headerText,
             "scroll_offset_y": Double(panel.scrollOffsetY),
             "synced_rows": panel.syncedRowButtons.count,
             "plain_rows": panel.plainRowLabels.count,
+            "lookup_in_flight": panel.displayed.lookupInFlight,
+            "can_lookup_online": panel.displayed.canLookupOnline,
         ]
         if let active = panel.displayedActiveIndex {
             observation["active_index"] = active

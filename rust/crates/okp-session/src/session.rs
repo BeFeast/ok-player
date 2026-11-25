@@ -158,10 +158,11 @@ impl Session {
         let commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
         let engine = MpvEngine::new(config)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
-        let mut session = Self::start(
+        let mut session = Self::start_with_cache(
             Box::new(engine),
             SessionHistory::open(&config.data_dir),
             Some(settings),
+            Some(config.cache_dir.clone()),
         );
         session.commands = commands;
         Ok(session)
@@ -184,10 +185,20 @@ impl Session {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn start(
         engine: Box<dyn Engine>,
         history: SessionHistory,
         settings: Option<SettingsStore>,
+    ) -> Self {
+        Self::start_with_cache(engine, history, settings, None)
+    }
+
+    fn start_with_cache(
+        engine: Box<dyn Engine>,
+        history: SessionHistory,
+        settings: Option<SettingsStore>,
+        cache_dir: Option<std::path::PathBuf>,
     ) -> Self {
         let signal = Arc::new(Signal::default());
         let listener_signal = Arc::clone(&signal);
@@ -195,6 +206,7 @@ impl Session {
         let playlist_signal = Arc::clone(&signal);
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
+        let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
             engine,
@@ -214,7 +226,11 @@ impl Session {
                 volume: VolumeTarget::default(),
                 status: StatusState::default(),
                 tracks: TrackState::default(),
-                lyrics: SessionLyrics::new(Arc::new(move || lyrics_signal.notify())),
+                lyrics: SessionLyrics::new(
+                    Arc::new(move || lyrics_signal.notify()),
+                    cache_dir,
+                    configured_lrclib,
+                ),
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -267,9 +283,21 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
             Route::Playlist(action) => state.dispatch_playlist(engine, action),
-            Route::History(action) => DispatchResult::History {
-                result: state.history_action(action),
-            },
+            Route::History(action) => {
+                let result = state.history_action(action);
+                let private = state.history.is_private();
+                if state.lyrics.set_private(private) {
+                    state.queue.push_once(Event::LyricsChanged {});
+                }
+                DispatchResult::History { result }
+            }
+            Route::Lyrics(action) => {
+                let (result, changed) = state.lyrics.dispatch(action);
+                if changed {
+                    state.queue.push_once(Event::LyricsChanged {});
+                }
+                result
+            }
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings => rejected(RejectReason::Malformed),
             Route::Player(_) => {
@@ -355,6 +383,13 @@ impl Session {
                 let position = at.or(state.queue.published().time_pos);
                 QueryResult::Lyrics {
                     lyrics: state.lyrics.view(position),
+                }
+            }
+            Query::LyricsLookup { at } => {
+                let state = lock(&self.shared.state);
+                let position = at.or(state.queue.published().time_pos);
+                QueryResult::LyricsLookup {
+                    lyrics: state.lyrics.lookup_view(position),
                 }
             }
             Query::WindowFit {
@@ -682,9 +717,12 @@ impl State {
                 album: audio.album.clone(),
             });
         let lyrics_polled = self.lyrics.poll();
-        let lyrics_observed = self
-            .lyrics
-            .observe(current.source.as_ref(), self.audio_metadata.is_some());
+        let lyrics_observed = self.lyrics.observe(
+            current.source.as_ref(),
+            self.audio_metadata.as_ref(),
+            current.duration,
+            self.history.is_private(),
+        );
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
         }

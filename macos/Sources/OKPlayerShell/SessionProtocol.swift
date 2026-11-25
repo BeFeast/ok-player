@@ -109,6 +109,8 @@ enum Command: Codable, Equatable {
     case nudgeSubtitleScale(delta: Double)
     /// Write the app theme through the shared settings profile.
     case setAppearanceTheme(theme: AppearanceSelection)
+    /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
+    case lyrics(action: LyricsAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -153,6 +155,9 @@ enum Query: Codable, Equatable {
     /// Local sidecar lyrics for the current audio track, projected at `at` or
     /// the current published playhead.
     case lyrics(at: Double? = nil)
+    /// Local sidecar, disk cache, and on-demand LRCLIB lyrics for the current
+    /// audio track, projected at `at` or the current published playhead.
+    case lyricsLookup(at: Double? = nil)
     /// See `SessionClient.windowFit` and `SessionClient.initialWindowFit`.
     case windowFit(video: WindowSize, backingScale: Double, visibleFrame: WindowRect, minSize: WindowSize?,
                    chrome: WindowSize?)
@@ -200,6 +205,7 @@ enum QueryResult: Codable, Equatable {
     case snapshot(snapshot: SessionSnapshot)
     case audioMetadata(source: MediaSource?, value: AudioMetadata?)
     case lyrics(lyrics: LyricsSnapshot)
+    case lyricsLookup(lyrics: LyricsLookupSnapshot)
     case windowFit(frame: WindowRect?)
     case compactWindowSize(size: WindowSize?)
     case videoClick(intent: VideoClickIntent)

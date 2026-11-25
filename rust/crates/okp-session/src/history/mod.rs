@@ -263,7 +263,8 @@ impl SessionHistory {
             | Command::AddSubtitle { .. }
             | Command::SetSubtitleScale { .. }
             | Command::NudgeSubtitleScale { .. }
-            | Command::SetAppearanceTheme { .. } => return,
+            | Command::SetAppearanceTheme { .. }
+            | Command::Lyrics { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
@@ -519,6 +520,12 @@ impl SessionHistory {
     #[cfg(test)]
     pub(crate) fn probe(&self) -> Option<writer::Probe> {
         self.writer.as_ref().map(Writer::probe)
+    }
+
+    /// Whether the private session is currently enabled.
+    #[must_use]
+    pub(crate) fn is_private(&self) -> bool {
+        self.private_session
     }
 
     /// Carry out a history action.

@@ -121,6 +121,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.install(in: root, above: osc.panel)
         lyrics.install(in: root, above: videoArea, below: osc)
         lyrics.syncsActiveLine = verification?.control != "lyrics_active_highlight_disabled"
+        lyrics.allowsCancel = verification?.control != "lyrics_lookup_cancel_disabled"
         lyrics.onVisibilityChange = { [weak self] visible in
             guard let self else { return }
             if self.music.isActive {

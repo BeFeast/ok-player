@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_lookup": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Slow Signal.mp3"
+        },
+        "generation": 6,
+        "header": "LYRICS",
+        "state": "loading",
+        "origin": "none",
+        "message": "Searching LRCLIB for lyrics…",
+        "detail": "Matching track metadata against LRCLIB.",
+        "lines": [],
+        "active_index": null,
+        "lookup_in_flight": true,
+        "can_lookup_online": false,
+        "private_session": false
+      }
+    }
+  }
+}

@@ -25,7 +25,10 @@ pub use crate::history::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistorySection, HistoryState,
 };
-pub use crate::lyrics::{LyricsLineView, LyricsState, LyricsView};
+pub use crate::lyrics::{
+    LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,
+    LyricsState, LyricsView,
+};
 pub use crate::open_paths::{OpenFormats, OpenPlan};
 pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMode, RepeatMode};
 pub use crate::settings::{
@@ -190,6 +193,10 @@ pub enum Command {
     SetAppearanceTheme {
         theme: AppearanceSelection,
     },
+    /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
+    Lyrics {
+        action: LyricsAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +295,12 @@ pub enum Query {
     /// Local sidecar lyrics for the current audio track, projected at `at` or
     /// the current published playhead.
     Lyrics {
+        #[serde(default)]
+        at: Option<f64>,
+    },
+    /// Local sidecar, disk cache, and on-demand LRCLIB lyrics state for the
+    /// current audio track, projected at `at` or the current published playhead.
+    LyricsLookup {
         #[serde(default)]
         at: Option<f64>,
     },
@@ -425,6 +438,9 @@ pub enum QueryResult {
     },
     Lyrics {
         lyrics: LyricsView,
+    },
+    LyricsLookup {
+        lyrics: LyricsLookupView,
     },
     /// The answer to `window_fit`, `initial_window_fit` and
     /// `compact_window_placement`; `null` when there
@@ -749,6 +765,7 @@ pub(crate) enum Route<'a> {
     /// A playlist command: the session's playlist decides it and plays an item
     /// with an `open`, so the command itself is never forwarded.
     Playlist(&'a PlaylistAction),
+    Lyrics(&'a LyricsAction),
     Settings,
 }
 
@@ -808,6 +825,7 @@ impl Command {
             Self::History { action } => return Route::History(action),
             Self::InvokeCommand { .. } => return Route::Registry,
             Self::Playlist { action } => return Route::Playlist(action),
+            Self::Lyrics { action } => return Route::Lyrics(action),
             Self::SetAppearanceTheme { .. } => return Route::Settings,
         })
     }
