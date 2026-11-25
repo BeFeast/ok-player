@@ -1,12 +1,12 @@
 # OK Player
 
-> The most elegant media player for Windows and Linux — macOS-utility-grade polish, native on each platform.
+> The most elegant media player — macOS-utility-grade polish, native on each platform.
 
-**Status:** 🟢 Implemented and shipping. **Windows** ships a native WinUI 3 line (latest pre-1.0 release `v0.10.14`). **Linux** ships a native GTK4 line, now entering **public beta** with `0.11.0-beta.1` as the first beta build.
+**Status:** 🟢 Implemented and shipping. **Windows** ships a native WinUI 3 line (latest pre-1.0 release `v0.10.14`). **Linux** ships a native GTK4 line, now entering **public beta** with `0.11.0-beta.1` as the first beta build. **macOS** ships a native AppKit line in beta, with signed in-app updates.
 
 OK Player is a **media player**: a refined GUI over the **mpv** engine (libmpv), the way [IINA](https://iina.io) is on macOS. It is a **pure player** — it opens a file or URL and plays it beautifully. Library management lives in a separate companion app, with clean integration between the two.
 
-Each platform gets a **native shell** — WinUI 3 on Windows, GTK4/Relm4 on Linux — over the same libmpv engine, sharing a growing pure-Rust core (`okp-core`) for schema, model, and playback logic. There is no cross-platform UI toolkit and no shared widget layer; the shells stay native while the portable behavior moves into the core.
+Each platform gets a **native shell** — WinUI 3 on Windows, GTK4/Relm4 on Linux, AppKit on macOS — over the same libmpv engine, sharing a growing pure-Rust core (`okp-core`) for schema, model, and playback logic. There is no cross-platform UI toolkit and no shared widget layer; the shells stay native while the portable behavior moves into the core.
 
 ## Builds at a glance
 
@@ -66,7 +66,7 @@ The AppImage uses the Debian 13 glibc baseline and runs on supported x86_64 GTK4
 - 📦 **[Linux release acceptance](docs/linux-release-acceptance.md)** — how Linux release evidence is graded and what each level may claim.
 - 📦 **[Linux AppImage delivery](docs/linux-appimage.md)** — install, verify, update, and roll back.
 - ✅ **[QA acceptance records](docs/qa-records/README.md)** — the required reviewable record for QA-only and acceptance-only pull requests.
-- 🔄 **[Update feeds](docs/update-feed.md)** — how installed Windows and Linux builds discover updates.
+- 🔄 **[Update feeds](docs/update-feed.md)** — how installed builds discover updates.
 - 📝 **[Release notes template — `0.11.0-beta.1`](docs/release-notes/0.11.0-beta.1.md)** — the presentation template for the first Linux public beta.
 - 🖥️ **[Windows development VM](docs/windows-dev-vm.md)** — reproducible VM bootstrap, environment report, and the VM-valid vs. real-hardware acceptance gates.
 - 🎨 **[Claude Design prompt](docs/claude-design-prompt.md)** — original orientation brief from the UI design phase.
