@@ -7,8 +7,8 @@ mod sidecar_subtitles;
 pub mod version;
 
 pub use player::{
-    AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, InfoRow,
-    InfoSection, InfoTrack, MediaInfo, Mpv, MpvError, MpvEvent, NativeWaylandDisplay,
+    AbLoopState, AudioDevice, AudioMetadata, AudioOutput, Chapter, EndFileReason, EntryEvent,
+    InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvError, MpvEvent, NativeWaylandDisplay,
     OpenGlRenderer, PlaybackDiagnostics, PlaybackState, RawScreenshot, RenderTargetSize,
     RenderUpdate, RenderUpdateHandle, Track, TrackKind, VideoDimensions, WaylandDmabufTarget,
     WaylandPresentationFeedback, current_render_target_size, error_description,

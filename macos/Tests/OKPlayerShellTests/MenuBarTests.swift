@@ -125,6 +125,7 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(entries(models, .audio), [
             command("volume-up", "Volume Up"), command("volume-down", "Volume Down"), command("mute", "Mute"),
             .separator, command("audio-track", "Audio track", submenu: true),
+            .separator, .standard(.audioSettings),
         ])
         XCTAssertEqual(entries(models, .subtitles), [
             command("subtitles", "Subtitles", submenu: true), .separator,

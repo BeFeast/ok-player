@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "settings-audio",
+  "fixture": "audio-settings.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "audio_settings_edit"},
+    {"action": "capture", "name": "settings-audio-surround", "expect": "settings_audio"},
+    {"action": "audio_settings_reopen"},
+    {"action": "capture", "name": "settings-audio-remembered", "expect": "settings_audio"}
+  ]
+}

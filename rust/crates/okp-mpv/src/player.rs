@@ -23,7 +23,7 @@ pub use poster::{
     decode_history_poster, history_poster_key,
 };
 
-const AUDIO_NORMALIZATION_FILTER_LABEL: &str = "@okpnorm";
+pub(crate) const AUDIO_NORMALIZATION_FILTER_LABEL: &str = "@okpnorm";
 const AUDIO_NORMALIZATION_FILTER: &str = "@okpnorm:dynaudnorm";
 const AUDIO_DEVICE_AUTO: &str = "auto";
 const LEGACY_TRANSPARENT_SUBTITLE_BACKGROUND: &str = "0.0/0.0";
@@ -270,6 +270,15 @@ pub struct AudioDevice {
     pub name: String,
     pub label: String,
     pub selected: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub devices: Vec<AudioDevice>,
+    pub device: Option<String>,
+    pub normalization: Option<bool>,
+    pub downmix: Option<bool>,
+    pub channels: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -979,7 +988,7 @@ impl RawReader {
         }
     }
 
-    fn get_i64(&self, name: &str) -> Result<Option<i64>, MpvError> {
+    pub(crate) fn get_i64(&self, name: &str) -> Result<Option<i64>, MpvError> {
         let name = CString::new(name)?;
         let mut value: i64 = 0;
         let code = unsafe {
@@ -1723,6 +1732,13 @@ impl Mpv {
             .unwrap_or_default()
     }
 
+    pub fn observed_audio_output(&self) -> AudioOutput {
+        self.pump
+            .as_ref()
+            .map(EventPump::audio_output)
+            .unwrap_or_default()
+    }
+
     pub fn observed_media_info(&self) -> Option<MediaInfo> {
         self.pump.as_ref().and_then(EventPump::media_info)
     }
@@ -2175,6 +2191,10 @@ impl Mpv {
 
     pub fn set_downmix_surround_to_stereo(&self, enabled: bool) -> Result<(), MpvError> {
         self.command(&["set", "audio-channels", downmix_audio_channels(enabled)])
+    }
+
+    pub fn set_preferred_audio_language(&self, language: &str) -> Result<(), MpvError> {
+        self.command(&["set", "alang", language])
     }
 
     pub fn select_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {

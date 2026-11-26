@@ -109,6 +109,7 @@ enum Command: Codable, Equatable {
     case nudgeSubtitleScale(delta: Double)
     /// Write the app theme through the shared settings profile.
     case setAppearanceTheme(theme: AppearanceSelection)
+    case audioSettings(action: AudioSettingsAction)
     /// Persist and apply scoped playback settings defaults.
     case setPlaybackSettings(resume: Bool? = nil, autoAdvance: Bool? = nil, `repeat`: RepeatMode? = nil,
                              shuffle: Bool? = nil, gapless: Bool? = nil, defaultVolume: Double? = nil)
@@ -242,6 +243,7 @@ enum Query: Codable, Equatable {
     case tracks
     case settings
     case playbackSettings
+    case audioSettings
     case settingsSearch(text: String)
     case engineDiagnostics
     /// Cheap pre-validation inspection of a candidate URI string.
@@ -295,6 +297,7 @@ enum QueryResult: Codable, Equatable {
     case tracks(tracks: TracksView)
     case settings(settings: SettingsState)
     case playbackSettings(playback: PlaybackSettingsState)
+    case audioSettings(audio: AudioSettingsView)
     case settingsSearch(hits: [SettingsSearchHit])
     case engineDiagnostics(diagnostics: EngineDiagnostics)
     case linkInspection(inspection: LinkInspection)
@@ -503,6 +506,7 @@ enum Event: Codable, Equatable {
     case lyricsChanged
     /// Replay-cache status, progress, or storage changed; query `replayCache` again.
     case replayCacheChanged
+    case audioSettingsChanged
     /// A–B loop, source generation, or seek details changed; query `seek_details` again.
     case seekDetailsChanged
     /// A requested seek-preview thumbnail decoded for `sourceGeneration` and is ready to copy.

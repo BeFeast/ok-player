@@ -54,6 +54,7 @@ impl Store {
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
                 | Event::ReplayCacheChanged {}
+                | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }
@@ -231,6 +232,7 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
                 | Event::ReplayCacheChanged {}
+                | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }

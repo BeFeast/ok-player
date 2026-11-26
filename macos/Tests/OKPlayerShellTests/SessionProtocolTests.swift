@@ -203,6 +203,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(WindowSessionQueryTests.fixtures)
             .union(OpenProtocolTests.covered.map { "open/\($0)" })
             .union(SettingsProtocolTests.fixtures)
+            .union(AudioSettingsTests.fixtures)
             .union(ShortcutKeyTests.fixtures)
             .union(LyricsTests.fixtures)
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })

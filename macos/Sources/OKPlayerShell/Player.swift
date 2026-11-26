@@ -666,6 +666,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.refreshSubtitles()
             tracks.refreshPanel()
         }
+        if settings.window?.isVisible == true && settings.window?.audioPane != nil,
+           batch.events.contains(where: { event in
+               if case .audioSettingsChanged = event { return true }
+               guard case .snapshotChanged(let changes) = event else { return false }
+               return changes.contains { change in
+                   switch change {
+                   case .status, .source, .volume, .tracks: return true
+                   default: return false
+                   }
+               }
+           }) {
+            settings.refreshAudio()
+        }
         commands.invalidate()
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {

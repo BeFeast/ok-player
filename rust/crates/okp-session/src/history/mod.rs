@@ -286,6 +286,12 @@ impl SessionHistory {
                 subtitle_scale: Some(*scale),
                 ..Preferences::default()
             },
+            Command::AudioSettings {
+                action: crate::protocol::AudioSettingsAction::SetDelay { seconds },
+            } => Preferences {
+                audio_delay: Some(*seconds),
+                ..Preferences::default()
+            },
             // An invoked registry command arrives here as the command it stands
             // for, a playlist item as the `open` that plays it, and a volume
             // nudge or mute toggle as the `set_volume` or `set_mute` it became.
@@ -301,6 +307,7 @@ impl SessionHistory {
             | Command::NudgeSubtitleScale { .. }
             | Command::SetAppearanceTheme { .. }
             | Command::SetPlaybackSettings { .. }
+            | Command::AudioSettings { .. }
             | Command::Lyrics { .. }
             | Command::ConfigureUrlResolver { .. }
             | Command::HandleLink { .. }
@@ -1162,6 +1169,15 @@ fn apply_file_choices(
     }
     if let Some(scale) = choices.subtitle_scale.filter(|scale| scale.is_finite()) {
         forward(engine, &Command::SetSubtitleScale { scale }, queue);
+    }
+    if let Some(seconds) = choices.audio_delay.filter(|delay| delay.is_finite()) {
+        forward(
+            engine,
+            &Command::AudioSettings {
+                action: crate::protocol::AudioSettingsAction::SetDelay { seconds },
+            },
+            queue,
+        );
     }
 }
 

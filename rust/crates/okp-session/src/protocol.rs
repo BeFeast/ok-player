@@ -18,6 +18,7 @@ use okp_core::playlist::PlaylistItem;
 use okp_core::shortcuts::ShortcutAction;
 use serde::{Deserialize, Serialize};
 
+pub use crate::audio_settings::{AudioDeviceRow, AudioSettingsAction, AudioSettingsView};
 pub use crate::chapters::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView,
 };
@@ -226,6 +227,9 @@ pub enum Command {
     /// Save a supported app theme before the shell applies it.
     SetAppearanceTheme {
         theme: AppearanceSelection,
+    },
+    AudioSettings {
+        action: AudioSettingsAction,
     },
     /// Persist and apply scoped playback settings defaults.
     SetPlaybackSettings {
@@ -462,7 +466,9 @@ pub enum Query {
     },
     /// What a primary-button release with `press_count` clicks on the video
     /// means ([`crate::window::video_click_intent`]). Reads no session state.
-    VideoClick { press_count: i32 },
+    VideoClick {
+        press_count: i32,
+    },
     /// Every registry command, resolved against the current state. The shell
     /// passes the window state only it knows.
     CommandRegistry {
@@ -479,14 +485,19 @@ pub enum Query {
         query: String,
     },
     /// The same command surface projected into a compact window.
-    CompactCommandSurface { page: CommandMenu, query: String },
+    CompactCommandSurface {
+        page: CommandMenu,
+        query: String,
+    },
     /// Every bindable action with its chords on this platform.
     ShortcutTable {},
     /// The actions whose key repeats while held; every other action runs once
     /// per physical press.
     RepeatingShortcuts {},
     /// A watch-history query; see [`HistoryQuery`].
-    History { query: HistoryQuery },
+    History {
+        query: HistoryQuery,
+    },
     /// The playlist as it is now.
     Playlist {},
     /// The Up Next panel, projected from the active playlist and media title.
@@ -496,7 +507,9 @@ pub enum Query {
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
     SeekDetails {},
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction` (`0..=1`).
-    SeekPreview { fraction: f64 },
+    SeekPreview {
+        fraction: f64,
+    },
     /// Scoped clip export eligibility, range validation, suggested filename, and active/recent job status.
     ClipExport {
         #[serde(default)]
@@ -537,7 +550,9 @@ pub enum Query {
     /// Current Open URL dialog state (`yt-dlp` availability and user-facing hint).
     OpenUrlState {},
     /// Validate and classify user-supplied URL text without altering active media.
-    PlanOpenUrl { text: String },
+    PlanOpenUrl {
+        text: String,
+    },
     /// What the audio and subtitle menus show: the tracks with their labels,
     /// and the subtitle delay and size.
     Tracks {},
@@ -545,16 +560,23 @@ pub enum Query {
     Settings {},
     /// The persisted playback settings and truthful gapless capability.
     PlaybackSettings {},
+    AudioSettings {},
     /// Match controls and section names in the Settings catalogue.
-    SettingsSearch { text: String },
+    SettingsSearch {
+        text: String,
+    },
     /// Versions and renderer of the engine serving this session.
     EngineDiagnostics {},
     /// Pre-validation inspection of a candidate URI so the shell can decide
     /// whether to raise its window without leaking target validity.
-    InspectLink { uri: String },
+    InspectLink {
+        uri: String,
+    },
     /// Evaluate platform integration probes plus live session state into
     /// Settings → Integration status rows and sanitized Copy Diagnostics text.
-    IntegrationStatus { probe: IntegrationProbe },
+    IntegrationStatus {
+        probe: IntegrationProbe,
+    },
     /// Current replay-cache status, active-source coverage, storage usage, and limits.
     ReplayCache {},
     /// Persisted screenshot format and save destination preferences.
@@ -671,6 +693,9 @@ pub enum QueryResult {
     PlaybackSettings {
         playback: PlaybackSettingsView,
     },
+    AudioSettings {
+        audio: AudioSettingsView,
+    },
     SettingsSearch {
         hits: Vec<SettingsSearchHit>,
     },
@@ -763,6 +788,8 @@ pub enum Event {
     LyricsChanged {},
     /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
     ReplayCacheChanged {},
+    /// Observed audio routing, processing, or file-local delay changed.
+    AudioSettingsChanged {},
     /// A–B loop, source generation, or seek details changed (query `seek_details` again).
     SeekDetailsChanged {},
     /// A requested seek-preview thumbnail decoded for `source_generation` and is ready to copy.
@@ -1059,6 +1086,7 @@ impl Command {
             Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
+            | Self::AudioSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {
                 return Route::Settings;
             }

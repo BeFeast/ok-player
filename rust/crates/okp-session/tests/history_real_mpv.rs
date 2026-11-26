@@ -39,6 +39,7 @@ impl Store {
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
                 | Event::ReplayCacheChanged {}
+                | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }

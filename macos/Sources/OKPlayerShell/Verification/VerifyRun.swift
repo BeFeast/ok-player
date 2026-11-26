@@ -258,6 +258,7 @@ struct VerificationScenario: Decodable {
         case saveVideoPrepareAndProgress = "save_video_prepare_and_progress"
         case saveVideoCancelFailAndComplete = "save_video_cancel_fail_and_complete"
         case saveVideoPrivateAndLocal = "save_video_private_and_local"
+        case audioSettingsEdit = "audio_settings_edit", audioSettingsReopen = "audio_settings_reopen"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -266,6 +267,7 @@ struct VerificationScenario: Decodable {
         case oscRow = "osc_row", oscHidden = "osc_hidden", oscPinned = "osc_pinned"
         case volume, speed, loading, buffering, failure, recovered
         case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
+        case settingsAudio = "settings_audio"
         case trackPanel = "track_panel", queuePanel = "queue_panel", chaptersPanel = "chapters_panel"
         case seekDetails = "seek_details"
         case openEvidence = "open_evidence"
@@ -364,6 +366,7 @@ final class VerifyRun {
             let appearance: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
                 || scenario.id == "settings-subtitles"
+                || scenario.id == "settings-audio"
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
@@ -396,6 +399,7 @@ final class VerifyRun {
                 else if scenario.id == "subtitle-extended" || scenario.id == "settings-subtitles" {
                     try await performSubtitlesStep(step)
                 }
+                else if scenario.id == "settings-audio" { try await performAudioSettingsStep(step) }
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }

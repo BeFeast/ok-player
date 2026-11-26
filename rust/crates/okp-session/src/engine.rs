@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use okp_core::playlist::PlaylistItem;
+use okp_core::settings_store::AudioSettingsEdit;
 use okp_core::url_resolver::ResolvedUrlStream;
 use okp_mpv::{
     AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track,
@@ -36,6 +37,8 @@ pub(crate) struct Observation {
     pub(crate) title: Option<String>,
     pub(crate) video: Option<VideoDimensions>,
     pub(crate) audio_metadata: Option<okp_mpv::AudioMetadata>,
+    pub(crate) audio_output: okp_mpv::AudioOutput,
+    pub(crate) audio_delay: f64,
     pub(crate) ab_loop: AbLoopState,
 }
 
@@ -145,6 +148,9 @@ pub(crate) trait Engine: Send + Sync {
     }
 
     fn observe(&self) -> Observation;
+    fn apply_audio_setting(&self, _edit: &AudioSettingsEdit) -> Result<(), String> {
+        Err("Audio settings are unavailable on this engine.".to_owned())
+    }
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
     fn set_listener(&self, listener: Option<ChangeListener>);
@@ -215,8 +221,11 @@ impl MpvEngine {
         .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
         let base_subtitle_position = mpv.subtitle_position().ok().flatten().unwrap_or(100.0);
-        // Audio-device discovery is not part of the session contract yet, and
-        // enumerating devices can stall on hosts without a desktop audio service.
+        // CoreAudio supplies the native device inventory to macOS. Skip desktop
+        // enumeration on headless sessions on other platforms.
+        #[cfg(target_os = "macos")]
+        mpv.start_event_pump();
+        #[cfg(not(target_os = "macos"))]
         mpv.start_event_pump_without_audio_devices();
         Ok(Self {
             renderer: Mutex::new(None),
@@ -300,7 +309,7 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
         // would carry into the next file (which may then have nothing to play).
         (
             "reset-on-next-file".to_owned(),
-            "aid,sid,secondary-sid,sub-delay,ab-loop-a,ab-loop-b".to_owned(),
+            "aid,sid,secondary-sid,sub-delay,audio-delay,ab-loop-a,ab-loop-b".to_owned(),
         ),
         // The pinned macOS runtime has no Lua, so it exposes no osc option.
         #[cfg(not(target_os = "macos"))]
@@ -358,6 +367,9 @@ impl Engine for MpvEngine {
                 TrackKind::Subtitle => engine.select_subtitle(*id),
             },
             Command::SetSubtitleDelay { seconds } => engine.set_subtitle_delay(*seconds),
+            Command::AudioSettings {
+                action: crate::protocol::AudioSettingsAction::SetDelay { seconds },
+            } => engine.set_audio_delay(*seconds),
             // `cached` selects an existing same-path external track instead of
             // duplicating an auto-loaded subtitle. New files are loaded and
             // selected; an unreadable file fails through the command's reply.
@@ -379,7 +391,7 @@ impl Engine for MpvEngine {
             Command::SetAppearanceTheme { .. } => {
                 return Err("an appearance setting is not an engine command".to_owned());
             }
-            Command::SetPlaybackSettings { .. } => {
+            Command::SetPlaybackSettings { .. } | Command::AudioSettings { .. } => {
                 return Err("a playback setting is not an engine command".to_owned());
             }
             Command::Lyrics { .. } => {
@@ -544,8 +556,24 @@ impl Engine for MpvEngine {
             title: engine.observed_media_info().map(|info| info.title),
             video: engine.observed_video_dimensions(),
             audio_metadata: engine.observed_audio_metadata(),
+            audio_output: engine.observed_audio_output(),
+            audio_delay: engine.observed_audio_delay(),
             ab_loop: engine.observed_ab_loop_state(),
         }
+    }
+
+    fn apply_audio_setting(&self, edit: &AudioSettingsEdit) -> Result<(), String> {
+        match edit {
+            AudioSettingsEdit::Device(device) => self.mpv.set_audio_device(device),
+            AudioSettingsEdit::Normalization(enabled) => self.mpv.set_audio_normalization(*enabled),
+            AudioSettingsEdit::Downmix(enabled) => {
+                self.mpv.set_downmix_surround_to_stereo(*enabled)
+            }
+            AudioSettingsEdit::Language(language) => {
+                self.mpv.set_preferred_audio_language(language)
+            }
+        }
+        .map_err(|error| error.to_string())
     }
 
     fn take_events(&self) -> Vec<EntryEvent> {

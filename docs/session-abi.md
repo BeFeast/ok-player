@@ -324,6 +324,22 @@ theme and resolves Auto against the system's effective appearance.
 
 Rust and Swift share fixtures in `rust/crates/okp-session/fixtures/settings/`.
 
+### Audio settings
+
+`audio_settings {}` projects output devices, the saved device preference, the
+selected mpv route, available processing flags, observed output channels and
+volume, and the active audio tracks. `auto` delegates routing to the system.
+A disconnected preferred route falls back to Auto and is tried again when it
+returns. Unsupported or unreported properties are null.
+
+`audio_settings {action}` supports `set_device`, `set_normalization`,
+`set_downmix`, `set_language`, and `set_delay`. A failed live or profile edit
+keeps the previous choice. The language applies to opens without an explicit
+track choice. Delay is expressed in seconds and remembered for the file in
+watch history. The shell uses `set_volume` for the current level and
+`set_playback_settings` for the starting volume. An `audio_settings_changed`
+event asks the shell to refresh the projection.
+
 ## Tracks and subtitles
 
 The `tracks` query answers what the audio and subtitle menus show, with the

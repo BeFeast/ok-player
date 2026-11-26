@@ -39,6 +39,7 @@ use okp_core::subtitle_tracks;
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
+use crate::audio_settings::{self, AudioSettingsAction, AudioState};
 use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
 use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
 use crate::coalesce::Coalescer;
@@ -120,6 +121,7 @@ struct State {
     /// on dispatch, so only a change in the engine's report may override it.
     observed_paused: Option<bool>,
     audio_metadata: Option<AudioMetadata>,
+    audio: AudioState,
     /// The engine's id for the current load, when it reports one. Events of an
     /// older load are about media the shell has already replaced.
     load: Option<i64>,
@@ -399,6 +401,7 @@ impl Session {
             }
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
+        let audio = AudioState::new(settings.as_ref(), &*engine);
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
             engine,
@@ -408,6 +411,7 @@ impl Session {
                 armed: true,
                 observed_paused: None,
                 audio_metadata: None,
+                audio,
                 load: None,
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
@@ -510,6 +514,9 @@ impl Session {
         }
         if let Command::SetAppearanceTheme { theme } = command {
             return settings::save_theme(lock(&self.settings).as_mut(), *theme);
+        }
+        if let Command::AudioSettings { action } = command {
+            return self.dispatch_audio_settings(action);
         }
         if let Command::SetUriSchemeHandling { enabled } = command {
             let saved_changed =
@@ -854,6 +861,16 @@ impl Session {
             Query::PlaybackSettings {} => QueryResult::PlaybackSettings {
                 playback: PlaybackSettingsView::new(lock(&self.settings).as_ref()),
             },
+            Query::AudioSettings {} => {
+                let settings = lock(&self.settings);
+                self.with_refreshed_state(|state, snapshot| QueryResult::AudioSettings {
+                    audio: state.audio.view(
+                        settings.as_ref(),
+                        snapshot,
+                        state.tracks.view(snapshot).audio,
+                    ),
+                })
+            }
             Query::SettingsSearch { text } => QueryResult::SettingsSearch {
                 hits: settings::search(text),
             },
@@ -1144,6 +1161,71 @@ impl Session {
                 query,
             ),
         })
+    }
+
+    fn dispatch_audio_settings(&self, action: &AudioSettingsAction) -> DispatchResult {
+        let mut settings = lock(&self.settings);
+        let engine = &*self.shared.engine;
+        let mut guard = lock(&self.shared.state);
+        let state = &mut *guard;
+        state.refresh(engine, Instant::now());
+        let result = match action {
+            AudioSettingsAction::SetDelay { seconds } => {
+                let snapshot = state.queue.published();
+                if !matches!(snapshot.status, Status::Playing | Status::Paused)
+                    || !state
+                        .tracks
+                        .view(snapshot)
+                        .audio
+                        .iter()
+                        .any(|track| track.selected)
+                {
+                    return audio_settings::rejected(
+                        RejectReason::NoActiveMedia,
+                        "Play an audio track before changing its delay.",
+                    );
+                }
+                if !seconds.is_finite() {
+                    return audio_settings::rejected(
+                        RejectReason::InvalidArgument,
+                        "Audio delay must be finite.",
+                    );
+                }
+                let limit = okp_core::subtitle_delay::MAX_ENTRY_SECONDS;
+                let seconds = seconds.clamp(-limit, limit);
+                let command = Command::AudioSettings {
+                    action: AudioSettingsAction::SetDelay { seconds },
+                };
+                match engine.forward(&command, 0) {
+                    Ok(_) => {
+                        state.history.dispatched(
+                            &command,
+                            true,
+                            HistoryOpenIntent::Explicit,
+                            state.machine.machine(),
+                            engine,
+                            &mut state.queue,
+                        );
+                        DispatchResult::Applied {}
+                    }
+                    Err(message) => audio_settings::rejected(RejectReason::Unavailable, message),
+                }
+            }
+            _ => match settings.as_mut() {
+                Some(store) => state.audio.edit(action, store, engine),
+                None => audio_settings::rejected(
+                    RejectReason::Unavailable,
+                    "Audio settings storage is unavailable.",
+                ),
+            },
+        };
+        if matches!(result, DispatchResult::Applied {}) {
+            state.queue.push_once(Event::AudioSettingsChanged {});
+        }
+        drop(guard);
+        drop(settings);
+        self.shared.signal.notify();
+        result
     }
 
     fn dispatch_screenshot(&self, action: &ScreenshotAction) -> DispatchResult {
@@ -1889,7 +1971,14 @@ impl State {
         // events, so an observation read after the events is never older than
         // them (a loaded file's tracks are already there).
         let events = engine.take_events();
-        let observation = engine.observe();
+        let mut observation = engine.observe();
+        if self.audio.observe(
+            std::mem::take(&mut observation.audio_output),
+            observation.audio_delay,
+            engine,
+        ) {
+            self.queue.push_once(Event::AudioSettingsChanged {});
+        }
         let mut loaded = false;
         for event in events {
             loaded |= self.reconcile_event(event, &observation);
@@ -3889,6 +3978,8 @@ mod tests {
         subtitle_languages: Mutex<Vec<String>>,
         subtitle_autoloads: Mutex<Vec<bool>>,
         subtitle_cue_steps: Mutex<Vec<i32>>,
+        audio_edits: Mutex<Vec<okp_core::settings_store::AudioSettingsEdit>>,
+        audio_refuse: Mutex<Option<String>>,
     }
 
     impl FakeState {
@@ -4055,6 +4146,17 @@ mod tests {
         fn observe(&self) -> Observation {
             self.0.observations.fetch_add(1, Ordering::SeqCst);
             lock(&self.0.observation).clone()
+        }
+
+        fn apply_audio_setting(
+            &self,
+            edit: &okp_core::settings_store::AudioSettingsEdit,
+        ) -> Result<(), String> {
+            lock(&self.0.audio_edits).push(edit.clone());
+            if let Some(message) = lock(&self.0.audio_refuse).take() {
+                return Err(message);
+            }
+            Ok(())
         }
 
         fn take_events(&self) -> Vec<EntryEvent> {
@@ -5135,6 +5237,7 @@ mod tests {
         }
     }
 
+    mod audio_settings;
     /// Chapters and persistent bookmarks through the session.
     mod chapters;
     /// Clip export eligibility, execution, cancellation, and duration verification.

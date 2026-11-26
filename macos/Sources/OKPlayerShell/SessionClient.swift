@@ -43,7 +43,7 @@ final class SessionStore {
             case .lyricsChanged:
                 // Handled by LyricsController; nothing to keep in the store.
                 break
-            case .replayCacheChanged:
+            case .replayCacheChanged, .audioSettingsChanged:
                 // Handled by PlayerSettings; nothing to keep in the store.
                 break
             case .seekDetailsChanged, .seekPreviewReady:

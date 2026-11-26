@@ -49,6 +49,34 @@ pub struct PlaybackSettingsPatch {
     pub volume: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSettingsEdit {
+    Device(String),
+    Normalization(bool),
+    Downmix(bool),
+    Language(String),
+}
+
+/// A blank value uses the file's default track. ISO language tags can include a region.
+pub fn audio_language(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    let mut parts = value.split('-');
+    let language = parts.next()?;
+    if !(2..=3).contains(&language.len())
+        || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || !parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        || value.len() > 35
+    {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
 /// Scoped edits to the Screenshots section of the shared settings document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScreenshotSettingsPatch {
@@ -143,6 +171,17 @@ impl SettingsStore {
 
     pub fn audio_device(&self) -> &str {
         normalized_audio_device(self.data.audio.device.as_deref())
+    }
+
+    pub fn preferred_audio_language(&self) -> String {
+        audio_language(
+            self.data
+                .audio
+                .preferred_language
+                .as_deref()
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default()
     }
 
     pub fn path(&self) -> &Path {
@@ -569,6 +608,77 @@ impl SettingsStore {
         Self::write_document(&self.path, &self.data)?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Apply one audio preference against the latest document, retaining unknown
+    /// keys and every other section. Failed writes leave the caller's store intact.
+    pub fn edit_audio_at(path: PathBuf, edit: AudioSettingsEdit) -> io::Result<Self> {
+        let (data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut store = Self {
+            path,
+            data,
+            dirty: false,
+        };
+        let (key, value) = match edit {
+            AudioSettingsEdit::Device(device) => {
+                store.set_audio_device(&device);
+                ("device", serde_json::json!(store.data.audio.device))
+            }
+            AudioSettingsEdit::Normalization(enabled) => {
+                store.set_audio_normalization_enabled(enabled);
+                ("normalization", enabled.into())
+            }
+            AudioSettingsEdit::Downmix(enabled) => {
+                store.set_downmix_surround_to_stereo_enabled(enabled);
+                ("downmix_surround_to_stereo", enabled.into())
+            }
+            AudioSettingsEdit::Language(language) => {
+                let language = audio_language(&language).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid audio language code")
+                })?;
+                if language != store.preferred_audio_language() {
+                    store.data.audio.preferred_language =
+                        (!language.is_empty()).then_some(language);
+                    store.dirty = true;
+                }
+                (
+                    "preferred_language",
+                    serde_json::json!(store.data.audio.preferred_language),
+                )
+            }
+        };
+        if store.dirty {
+            if raw.get("version").is_some() {
+                if !raw["audio"].is_object() {
+                    raw["audio"] = serde_json::json!({});
+                }
+                if value.is_null() {
+                    if let Some(audio) = raw["audio"].as_object_mut() {
+                        audio.remove(key);
+                    }
+                } else {
+                    raw["audio"][key] = value;
+                }
+                Self::write_document(&store.path, &raw)?;
+            } else {
+                Self::write_document(&store.path, &store.data)?;
+            }
+            store.dirty = false;
+        }
+        Ok(store)
     }
 
     /// Edit only the on-disk theme and return a new, clean view of the profile.

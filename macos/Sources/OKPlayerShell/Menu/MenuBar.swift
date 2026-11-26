@@ -105,7 +105,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         case .standard(let standard):
             let item = NSMenuItem(title: standard.title, action: standard.action,
                                   keyEquivalent: standard.keyEquivalent?.key ?? "")
-            if standard == .about { item.target = playerTarget }
+            if standard == .about || standard == .audioSettings { item.target = playerTarget }
             if let keyEquivalent = standard.keyEquivalent { item.keyEquivalentModifierMask = keyEquivalent.modifiers }
             return item
         case .command(let id, let title, let keyEquivalent, let filledByProvider):

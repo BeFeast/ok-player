@@ -26,6 +26,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var playbackPane: PlaybackSettingsPane?
     private(set) var subtitleSettings: SubtitleSettingsView = .default
     private(set) var subtitlesPane: SubtitlesSettingsPane?
+    private(set) var audioPane: AudioSettingsPane?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
@@ -54,6 +55,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onAddSubtitleFile: (() -> Void)?
     var onAttemptScribe: (() -> Void)?
     var onAttemptOnlineSearch: (() -> Void)?
+    var onShowAudio: (() -> Void)?
+    var onAudioCommand: ((Command) -> Void)?
     var onSelectScreenshotFormat: ((ScreenshotFormat) -> Void)?
     var onChooseScreenshotDirectory: (() -> Void)?
     var onResetScreenshotDirectory: (() -> Void)?
@@ -173,6 +176,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         aboutPane = nil
         playbackPane = nil
         subtitlesPane = nil
+        audioPane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -219,6 +223,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         aboutPane = nil
         playbackPane = nil
         subtitlesPane = nil
+        audioPane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -243,6 +248,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.onAttemptOnlineSearch = { [weak self] in self?.onAttemptOnlineSearch?() }
             subtitlesPane = pane
             content.setRows([pane])
+        } else if destination.available && selectedPage == .audio {
+            let pane = AudioSettingsPane(view: .empty)
+            pane.onCommand = { [weak self] command in self?.onAudioCommand?(command) }
+            audioPane = pane
+            content.setRows([pane])
+            onShowAudio?()
         } else if destination.available && selectedPage == .video {
             let pane = VideoSettingsPane(view: screenshotSettings)
             pane.show(screenshotSettings, problem: screenshotProblem)

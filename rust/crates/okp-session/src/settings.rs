@@ -123,6 +123,7 @@ impl From<SettingsPage> for SettingsDestination {
                 SettingsPage::Appearance
                     | SettingsPage::Playback
                     | SettingsPage::Subtitles
+                    | SettingsPage::Audio
                     | SettingsPage::Video
                     | SettingsPage::Integration
                     | SettingsPage::Updates
@@ -216,6 +217,30 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
         SettingsSearchResult {
             label: "Subtitle providers",
             page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Audio output device",
+            page: SettingsPage::Audio,
+        },
+        SettingsSearchResult {
+            label: "Loudness normalization",
+            page: SettingsPage::Audio,
+        },
+        SettingsSearchResult {
+            label: "Downmix surround to stereo",
+            page: SettingsPage::Audio,
+        },
+        SettingsSearchResult {
+            label: "Audio delay",
+            page: SettingsPage::Audio,
+        },
+        SettingsSearchResult {
+            label: "Preferred audio language",
+            page: SettingsPage::Audio,
+        },
+        SettingsSearchResult {
+            label: "Volume boost",
+            page: SettingsPage::Audio,
         },
         SettingsSearchResult {
             label: "Screenshots",

@@ -73,6 +73,9 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     ("chapter-list", ffi::MPV_FORMAT_NONE),
     ("audio-device-list", ffi::MPV_FORMAT_NODE),
     ("audio-device", ffi::MPV_FORMAT_STRING),
+    ("af", ffi::MPV_FORMAT_NODE),
+    ("audio-channels", ffi::MPV_FORMAT_STRING),
+    ("audio-out-params", ffi::MPV_FORMAT_NONE),
 ];
 
 /// Called on the pump thread after each pass has published fresh observations
@@ -98,7 +101,7 @@ pub(crate) struct Snapshot {
     pub(crate) video_dimensions: Option<VideoDimensions>,
     pub(crate) chapters: Vec<Chapter>,
     pub(crate) tracks: Vec<Track>,
-    pub(crate) audio_devices: Vec<AudioDevice>,
+    audio_output: crate::AudioOutput,
     pub(crate) media_info: Option<MediaInfo>,
     audio_metadata: Option<AudioMetadata>,
 }
@@ -120,7 +123,7 @@ impl Default for Snapshot {
             video_dimensions: None,
             chapters: Vec::new(),
             tracks: Vec::new(),
-            audio_devices: Vec::new(),
+            audio_output: crate::AudioOutput::default(),
             media_info: None,
             audio_metadata: None,
         }
@@ -164,7 +167,6 @@ struct PumpShared {
     /// report how long the ended source was even though mpv has already unloaded
     /// it by then (#768). Cleared on `FileLoaded`, taken by `EndFile`.
     last_duration: Mutex<Option<f64>>,
-    audio_device_current: Mutex<String>,
     listener: Mutex<Option<ObservationListener>>,
     wake: Mutex<bool>,
     condvar: Condvar,
@@ -211,7 +213,6 @@ impl EventPump {
             diagnostic_messages: Mutex::new(VecDeque::new()),
             media_source: Mutex::new(None),
             last_duration: Mutex::new(None),
-            audio_device_current: Mutex::new("auto".to_owned()),
             listener: Mutex::new(None),
             // Start "pending" so the pump populates the snapshot immediately.
             wake: Mutex::new(true),
@@ -316,7 +317,11 @@ impl EventPump {
     }
 
     pub(crate) fn audio_devices(&self) -> Vec<AudioDevice> {
-        lock(&self.shared.snapshot).audio_devices.clone()
+        lock(&self.shared.snapshot).audio_output.devices.clone()
+    }
+
+    pub(crate) fn audio_output(&self) -> crate::AudioOutput {
+        lock(&self.shared.snapshot).audio_output.clone()
     }
 
     pub(crate) fn media_info(&self) -> Option<MediaInfo> {
@@ -626,18 +631,39 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                         }
                         b"audio-device-list" => {
                             if let Some(entries) = unsafe { audio_device_entries(property) } {
-                                let current = lock(&shared.audio_device_current).clone();
-                                lock(&shared.snapshot).audio_devices =
-                                    audio_devices_from_entries(entries, &current);
+                                let mut snapshot = lock(&shared.snapshot);
+                                let output = &mut snapshot.audio_output;
+                                output.devices = audio_devices_from_entries(
+                                    entries,
+                                    output.device.as_deref().unwrap_or("auto"),
+                                );
                             }
                         }
                         b"audio-device" => {
-                            if let Some(current) = unsafe { property_string(property) } {
-                                *lock(&shared.audio_device_current) = current.clone();
-                                for device in &mut lock(&shared.snapshot).audio_devices {
-                                    device.selected = audio_device_selected(&device.name, &current);
-                                }
+                            let mut snapshot = lock(&shared.snapshot);
+                            let output = &mut snapshot.audio_output;
+                            output.device = unsafe { property_string(property) };
+                            for device in &mut output.devices {
+                                device.selected = output.device.as_deref().is_some_and(|current| {
+                                    audio_device_selected(&device.name, current)
+                                });
                             }
+                        }
+                        b"af" => {
+                            lock(&shared.snapshot).audio_output.normalization =
+                                unsafe { audio_normalization(property) };
+                        }
+                        b"audio-channels" => {
+                            lock(&shared.snapshot).audio_output.downmix =
+                                unsafe { property_string(property) }.map(|value| value == "stereo");
+                        }
+                        b"audio-out-params" => {
+                            let channels = shared
+                                .reader
+                                .get_i64("audio-out-params/channel-count")
+                                .ok()
+                                .flatten();
+                            lock(&shared.snapshot).audio_output.channels = channels;
                         }
                         _ => {}
                     }
@@ -811,6 +837,30 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags) {
 unsafe fn audio_device_entries(
     property: &ffi::mpv_event_property,
 ) -> Option<Vec<(String, Option<String>)>> {
+    let values = unsafe { property_node_array(property) }?;
+    Some(
+        values
+            .iter()
+            .filter_map(|entry| {
+                let name = unsafe { node_map_string(entry, b"name") }?;
+                let description = unsafe { node_map_string(entry, b"description") };
+                Some((name, description))
+            })
+            .collect(),
+    )
+}
+
+unsafe fn audio_normalization(property: &ffi::mpv_event_property) -> Option<bool> {
+    let values = unsafe { property_node_array(property) }?;
+    let label = crate::player::AUDIO_NORMALIZATION_FILTER_LABEL.trim_start_matches('@');
+    Some(
+        values
+            .iter()
+            .any(|entry| unsafe { node_map_string(entry, b"label") }.as_deref() == Some(label)),
+    )
+}
+
+unsafe fn property_node_array(property: &ffi::mpv_event_property) -> Option<&[ffi::mpv_node]> {
     if property.format != ffi::MPV_FORMAT_NODE || property.data.is_null() {
         return None;
     }
@@ -823,20 +873,10 @@ unsafe fn audio_device_entries(
         return None;
     }
     if list.num == 0 {
-        return Some(Vec::new());
+        return Some(&[]);
     }
 
-    let values = unsafe { std::slice::from_raw_parts(list.values, list.num as usize) };
-    Some(
-        values
-            .iter()
-            .filter_map(|entry| {
-                let name = unsafe { node_map_string(entry, b"name") }?;
-                let description = unsafe { node_map_string(entry, b"description") };
-                Some((name, description))
-            })
-            .collect(),
-    )
+    Some(unsafe { std::slice::from_raw_parts(list.values, list.num as usize) })
 }
 
 unsafe fn node_map_string(node: &ffi::mpv_node, wanted: &[u8]) -> Option<String> {

@@ -152,6 +152,9 @@ pub struct AudioSettings {
     /// mpv output device id; absent means the platform default (`auto`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Preferred track language for files without an explicit track choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_language: Option<String>,
 }
 
 /// Video preferences. `hwdec` holds the mpv option string (`no` / `auto-safe`); the
@@ -564,6 +567,7 @@ impl WindowsSettings {
                 // Windows uses "" for "device not remembered"; the canonical form uses
                 // absent, matching the Linux `auto` convention.
                 device: self.audio_device.filter(|device| !device.is_empty()),
+                preferred_language: None,
             },
             video: VideoSettings {
                 hwdec: self.hardware_decoding.map(|on| hwdec_option(on).to_owned()),

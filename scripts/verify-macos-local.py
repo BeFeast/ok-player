@@ -132,6 +132,7 @@ ACTION_CONTROLS = {
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
     "subtitle-extended": ("subtitle_secondary_guard_disabled", {"subtitle_extended:secondary_isolation"}),
     SUBTITLE_SETTINGS: ("subtitle_style_apply_disabled", {"settings_subtitles:rendered_style_pixels"}),
+    "settings-audio": ("audio_normalization_command_ignored", {"settings_audio:observed_normalization"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -227,7 +228,8 @@ def read_scenario(path):
                "subtitle_extended_no_subs", "subtitle_extended_dual_and_nav",
                "subtitle_extended_search_and_unsupported",
                "save_video_prepare_and_progress", "save_video_cancel_fail_and_complete",
-               "save_video_private_and_local"}
+               "save_video_private_and_local",
+               "audio_settings_edit", "audio_settings_reopen"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -270,6 +272,7 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
+                                           "settings_audio",
                                            "track_panel", "chapters_panel", "seek_details", "clip_export",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
@@ -296,7 +299,7 @@ def read_scenario(path):
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
                                "subtitle-extended.mkv", "settings-subtitles.mkv",
-                               OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
+                               "audio-settings.mkv", OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
 
@@ -338,6 +341,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = subtitle_extended_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "settings-subtitles.mkv":
         video = subtitle_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "audio-settings.mkv":
+        audio_settings_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "replay-cache.mp4":
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",
@@ -886,6 +891,22 @@ def seek_details_fixtures(ffmpeg, temporary, scenario_id, provenance):
     provenance["seek-ab/seek-ab.mkv"] = digest(chaptered)
     provenance["seek-ab/live.ts"] = digest(live_ts)
     return chaptered
+
+
+def audio_settings_fixtures(ffmpeg, video, provenance):
+    command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=18",
+            "-f", "lavfi", "-i", "aevalsrc=0.07*sin(2*PI*480*t)|0.07*sin(2*PI*520*t)|0|0|0|0:s=48000:d=18:c=5.1",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads", "1",
+            "-c:a", "aac", "-ac:a:0", "2", "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=Stereo",
+            "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Surround",
+            "-disposition:a:0", "default", "-disposition:a:1", "0", str(video), timeout=30)
+    second = video.with_name("audio-settings-second.mkv")
+    second.write_bytes(video.read_bytes())
+    for path in (video, second):
+        provenance[path.name] = digest(path)
 
 
 def track_fixtures(ffmpeg, video, provenance):
@@ -2368,7 +2389,7 @@ def main():
                 if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, "subtitle-extended",
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
-                                  "capture-clean-and-subtitled", "save-online-video"} and any(
+                                  "capture-clean-and-subtitled", "save-online-video", "settings-audio"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

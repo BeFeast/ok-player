@@ -12,6 +12,7 @@ final class PlayerSettings {
     private(set) var historyEntryCount: UInt64 = 0
     private(set) var playback: PlaybackSettingsState = .default
     private(set) var subtitleSettings: SubtitleSettingsView = .default
+    private var audioProblem: String?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
@@ -106,6 +107,8 @@ final class PlayerSettings {
             made.onAddSubtitleFile = { [weak self] in self?.onAddSubtitleFile?() }
             made.onAttemptScribe = { [weak self] in self?.attemptScribe() }
             made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
+            made.onShowAudio = { [weak self] in self?.refreshAudio() }
+            made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
             made.onSelectScreenshotFormat = { [weak self] format in self?.setScreenshotFormat(format) }
             made.onChooseScreenshotDirectory = { [weak self] in self?.pickScreenshotDirectory() }
             made.onResetScreenshotDirectory = { [weak self] in self?.resetScreenshotDirectory() }
@@ -143,7 +146,23 @@ final class PlayerSettings {
         refreshReplayCache()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
+        refreshAudio()
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func refreshAudio() {
+        guard let pane = window?.audioPane,
+              case .audioSettings(let view)? = client?.query(.audioSettings) else { return }
+        pane.show(view, problem: audioProblem)
+    }
+
+    func applyAudioCommand(_ command: Command) {
+        switch client?.dispatch(command) {
+        case .accepted?, .applied?, .noOp?: audioProblem = nil
+        case .rejected(_, let message)?, .failed(_, let message)?: audioProblem = message
+        default: audioProblem = "Could not update audio."
+        }
+        refreshAudio()
     }
 
     func close() {
@@ -498,6 +517,10 @@ extension PlayerApp {
 
     @objc func showAbout() {
         settings.show(page: .about, rememberFrame: verification == nil && !smoke)
+    }
+
+    @objc func showAudioSettings() {
+        settings.show(page: .audio, rememberFrame: verification == nil && !smoke)
     }
 
     func makeSettingsContextMenu(in menu: NSMenu = NSMenu()) -> NSMenu {

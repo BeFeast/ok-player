@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "result": {"audio_settings": {"audio": {
+    "devices": [{"id": "auto", "label": "Automatic"}, {"id": "coreaudio/test", "label": "Test output"}],
+    "preferred_device": "coreaudio/test",
+    "selected_device": "auto",
+    "device_problem": "Test output is unavailable.",
+    "normalization": true,
+    "downmix": true,
+    "output_channels": 2,
+    "preferred_language": "jpn",
+    "default_volume": 65.0,
+    "volume": 116.0,
+    "max_volume": 130.0,
+    "delay": -0.125,
+    "tracks": [{"id": 2, "label": "Surround", "selected": true, "audio_detail": "JPN · 5.1"}]
+  }}}
+}

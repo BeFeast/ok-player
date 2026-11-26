@@ -51,6 +51,7 @@ enum StandardMenuItem: Equatable {
     /// File > History…, which the history integration (#885) provides; the registry
     /// has no command for the History window.
     case history
+    case audioSettings
     case close
     case undo, redo, cut, copy, paste, delete, selectAll
     case minimize, zoom, bringAllToFront
@@ -65,6 +66,7 @@ enum StandardMenuItem: Equatable {
         case .quit: return "Quit \(MenuBarLayout.appName)"
         case .openRecent: return "Open Recent"
         case .history: return "History…"
+        case .audioSettings: return "Audio Settings…"
         case .close: return "Close"
         case .undo: return "Undo"
         case .redo: return "Redo"
@@ -83,6 +85,7 @@ enum StandardMenuItem: Equatable {
     var action: Selector? {
         switch self {
         case .about: return #selector(PlayerApp.showAbout)
+        case .audioSettings: return #selector(PlayerApp.showAudioSettings)
         case .services, .openRecent, .history: return nil
         case .hide: return #selector(NSApplication.hide(_:))
         case .hideOthers: return #selector(NSApplication.hideOtherApplications(_:))
@@ -115,7 +118,7 @@ enum StandardMenuItem: Equatable {
         case .paste: return MenuKeyEquivalent(key: "v", modifiers: .command)
         case .selectAll: return MenuKeyEquivalent(key: "a", modifiers: .command)
         case .minimize: return MenuKeyEquivalent(key: "m", modifiers: .command)
-        case .about, .services, .showAll, .openRecent, .history, .delete, .zoom, .bringAllToFront: return nil
+        case .about, .services, .showAll, .openRecent, .history, .audioSettings, .delete, .zoom, .bringAllToFront: return nil
         }
     }
 }
@@ -189,7 +192,7 @@ enum MenuBarLayout {
                     .others]
         case .audio:
             return [.command("volume-up"), .command("volume-down"), .command("mute"), .separator,
-                    .command("audio-track"), .command("lyrics"), .others]
+                    .command("audio-track"), .command("lyrics"), .others, .separator, .standard(.audioSettings)]
         case .subtitles:
             return [.command("subtitles"), .command("add-subtitle"), .separator,
                     .command("subtitle-delay-forward"), .command("subtitle-delay-back"), .separator,
