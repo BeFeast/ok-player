@@ -41,7 +41,7 @@ impl VideoAspect {
 
     pub const fn mpv_value(self) -> &'static str {
         match self {
-            Self::Auto => "no",
+            Self::Auto => "-1",
             Self::Wide => "16:9",
             Self::Standard => "4:3",
             Self::Cinema => "2.35:1",
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn aspect_presets_map_to_stable_labels_and_engine_values() {
         let expected = [
-            (VideoAspect::Auto, "Auto", "no"),
+            (VideoAspect::Auto, "Auto", "-1"),
             (VideoAspect::Wide, "16:9", "16:9"),
             (VideoAspect::Standard, "4:3", "4:3"),
             (VideoAspect::Cinema, "2.35:1", "2.35:1"),

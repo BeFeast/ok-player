@@ -451,3 +451,37 @@ fn video_registry_rotation_changes_real_output_display_geometry() {
         dimensions()
     );
 }
+
+#[test]
+fn reset_video_preserves_anamorphic_source_aspect() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-anamorphic-video");
+    let file = root.path().join("anamorphic.y4m");
+    let mut bytes = b"YUV4MPEG2 W96 H54 F10:1 Ip A4:3 C420jpeg\n".to_vec();
+    let frame = vec![100u8; 96 * 54 * 3 / 2];
+    for _ in 0..20 {
+        bytes.extend_from_slice(b"FRAME\n");
+        bytes.extend_from_slice(&frame);
+    }
+    std::fs::write(&file, bytes).unwrap();
+
+    let mut config = headless_config(root.path());
+    config.app = okp_core::app::AppIdentity::macos();
+    let session = Session::new(&config).unwrap();
+    accepted(session.dispatch(&open(&file, None, None)));
+    let aspect_is = |expected: f64| {
+        wait_for(|| {
+            session
+                .snapshot()
+                .video
+                .is_some_and(|video| (video.display_aspect - expected).abs() < 0.02)
+        })
+    };
+    let stream_aspect = (96.0 / 54.0) * (4.0 / 3.0);
+    assert!(aspect_is(stream_aspect));
+    let invoke = |id: &str| session.dispatch(&Command::InvokeCommand { id: id.to_owned() });
+    assert_eq!(invoke("aspect-standard"), DispatchResult::Applied {});
+    assert!(aspect_is(4.0 / 3.0));
+    assert_eq!(invoke("reset-video"), DispatchResult::Applied {});
+    assert!(aspect_is(stream_aspect), "{:?}", session.snapshot().video);
+}

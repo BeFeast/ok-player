@@ -2411,7 +2411,7 @@ def main():
                 if not all(expected_failures <= set(result["assertion_failures"])
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
-                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, "subtitle-extended",
+                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, "subtitle-extended", "settings-video",
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
                                   "capture-clean-and-subtitled", "save-online-video", "settings-audio"} and any(

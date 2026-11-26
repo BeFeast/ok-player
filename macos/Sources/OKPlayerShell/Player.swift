@@ -684,8 +684,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.refreshAudio()
         }
         commands.invalidate()
-        if batch.events.contains(.videoSettingsChanged), settings.window?.isVisible == true {
-            settings.refreshVideoSettings()
+        if batch.events.contains(.videoSettingsChanged) {
+            video?.redraw()
+            if settings.window?.isVisible == true { settings.refreshVideoSettings() }
         }
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {

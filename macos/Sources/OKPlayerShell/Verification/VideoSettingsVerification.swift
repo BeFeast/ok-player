@@ -165,21 +165,33 @@ extension VerifyRun {
 
         window.contentView?.layoutSubtreeIfNeeded()
         let before = window.frame
+        guard let area = window.screen?.visibleFrame, let controller = app.windowBehaviour else {
+            throw VerifyError("The player has no visible screen work area", blocked: true)
+        }
+        let portraitRatio: CGFloat = 9 / 16
+        let maxContent = window.contentRect(forFrameRect: area).size
+        let minContent = window.contentRect(forFrameRect: CGRect(origin: .zero, size: window.minSize)).size
+        let chrome = controller.videoChrome
+        let needsPillarbox = minContent.width - chrome.width > (maxContent.height - chrome.height) * portraitRatio
         let fit = NSMenuItem.playerCommand("fit-window-to-media", title: "Fit Window to Media", keyEquivalent: nil)
         app.performPlayerCommand(fit)
         let fitted = try await waitUntil {
             window.contentView?.layoutSubtreeIfNeeded()
             let bounds = video.bounds
-            return bounds.height > 0 && abs(bounds.width / bounds.height - 9 / 16) < 0.025
-                && window.frame.size != before.size
+            let sizeFits = needsPillarbox
+                ? abs(window.frame.width - window.minSize.width) < 2 && bounds.width > bounds.height * portraitRatio
+                : abs(bounds.width - bounds.height * portraitRatio) < 3
+            return sizeFits && window.frame.height > before.height + 20 && area.contains(window.frame)
         }
-        checkVideo(fitted && window.screen?.visibleFrame.contains(window.frame) == true, "actual_window_fit")
+        checkVideo(fitted, "actual_window_fit")
         if fitted {
             let width = Int((video.bounds.width * 2).rounded()), height = Int((video.bounds.height * 2).rounded())
             let fittedFrame = try await renderedPicture(width: width, height: height) {
-                $0.picture.width >= CGFloat(width - 4) && $0.picture.height >= CGFloat(height - 4)
+                abs($0.aspect - portraitRatio) < 0.01 && $0.picture.height >= CGFloat(height - 4)
+                    && abs($0.picture.midX - CGFloat(width) / 2) < 3
+                    && (needsPillarbox ? $0.picture.width < CGFloat(width - 4) : $0.picture.width >= CGFloat(width - 6))
             }
-            checkVideo(fittedFrame != nil, "fitted_frame_fills_video_area")
+            checkVideo(fittedFrame != nil, "fitted_frame_matches_video_area")
             if let fittedFrame { try savePicture(fittedFrame, name: "player-fitted-frame") }
         }
 

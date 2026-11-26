@@ -2202,7 +2202,7 @@ impl Mpv {
         self.set_video_pan(0.0, 0.0)?;
         self.set_video_fill_screen(false)?;
         self.set_video_deinterlace(false)?;
-        self.set_video_aspect_override("no")
+        self.set_video_aspect_override("-1")
     }
 
     pub fn set_audio_normalization(&self, enabled: bool) -> Result<(), MpvError> {
@@ -3024,7 +3024,7 @@ fn video_aspect_override(value: &str) -> &str {
         "16:9" => "16:9",
         "4:3" => "4:3",
         "2.35:1" => "2.35:1",
-        _ => "no",
+        _ => "-1",
     }
 }
 
@@ -4384,7 +4384,7 @@ mod tests {
         assert_eq!(video_pan(f64::INFINITY), 0.0);
         assert_eq!(video_aspect_override("16:9"), "16:9");
         assert_eq!(video_aspect_override("2.35:1"), "2.35:1");
-        assert_eq!(video_aspect_override("-1"), "no");
+        assert_eq!(video_aspect_override("-1"), "-1");
     }
 
     #[test]
