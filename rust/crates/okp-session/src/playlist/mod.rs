@@ -530,6 +530,7 @@ impl SessionPlaylist {
             | DispatchResult::Chapters { .. }
             | DispatchResult::SeekDetails { .. }
             | DispatchResult::Screenshot { .. }
+            | DispatchResult::Subtitles { .. }
             | DispatchResult::ClipExport { .. }
             | DispatchResult::SaveVideo { .. } => return,
         };

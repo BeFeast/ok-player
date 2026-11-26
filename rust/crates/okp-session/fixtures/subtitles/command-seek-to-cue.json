@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "subtitles": {
+      "action": {
+        "seek_to_cue": {
+          "start_seconds": 4.5,
+          "context": {"source_generation": 2, "track_id": 1}
+        }
+      }
+    }
+  }
+}

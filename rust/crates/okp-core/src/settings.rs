@@ -170,9 +170,9 @@ pub struct VideoSettings {
     pub gamma: Option<f64>,
 }
 
-/// Default-subtitle presentation shared by both desktop shells. Linux additionally stores
-/// per-file scale overrides in history; these values remain the defaults for new media and own
-/// global position/style.
+/// Default-subtitle presentation and selection policy shared by both desktop shells.
+/// Shells additionally store per-file overrides in history; these values remain the defaults
+/// for new media and own global position/style.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleSettings {
     /// Windows `SubtitleScale` — size multiplier.
@@ -184,11 +184,23 @@ pub struct SubtitleSettings {
     /// Windows `SubtitleStyle` — appearance preset key (see [`crate::subtitle_style`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
+    /// Preferred subtitle language(s) passed to mpv `slang` (comma-separated ISO codes);
+    /// absent means Auto (file default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    /// Whether same-stem and tagged external sidecar subtitles load automatically.
+    /// Absent means enabled (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_load_external: Option<bool>,
 }
 
 impl SubtitleSettings {
     fn is_empty(&self) -> bool {
-        self.scale.is_none() && self.position.is_none() && self.style.is_none()
+        self.scale.is_none()
+            && self.position.is_none()
+            && self.style.is_none()
+            && self.default_language.is_none()
+            && self.auto_load_external.is_none()
     }
 }
 
@@ -564,6 +576,8 @@ impl WindowsSettings {
                 scale: self.subtitle_scale,
                 position: self.subtitle_position,
                 style: self.subtitle_style,
+                default_language: None,
+                auto_load_external: None,
             },
             appearance: AppearanceSettings {
                 theme: self.theme,

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "query": {
+    "subtitle_search": {
+      "query": "bravo",
+      "limit": 8
+    }
+  }
+}

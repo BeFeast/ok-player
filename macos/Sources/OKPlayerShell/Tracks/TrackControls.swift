@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
 /// keeps track state of its own.
 final class TrackControls: NSObject {
     /// The registry commands this shell carries out for the track surfaces.
-    static let shellCommands = [TrackMenus.addSubtitle]
+    static let shellCommands = [TrackMenus.addSubtitle, TrackMenus.previousCue, TrackMenus.nextCue]
     /// The readout when an added subtitle file was refused or libmpv could not load it.
     static let addFailed = "Could not load the subtitle file"
     /// The readout when the session reports an error for a track choice or step.
@@ -24,6 +24,14 @@ final class TrackControls: NSObject {
     var dispatch: ((Command) -> DispatchResult)?
     /// The session's `tracks` view.
     var query: (() -> TracksView?)?
+    /// The session's extended `subtitle_settings` view.
+    var querySubtitles: (() -> SubtitleSettingsView?)?
+    /// Search cues in the active supported external text subtitle track.
+    var searchSubtitles: ((String) -> SubtitleSearchView?)?
+    /// Opens Settings → Subtitles.
+    var openSubtitleSettings: (() -> Void)?
+    /// Verification negative control that disables secondary primary-exclusion presentation.
+    var verifySecondaryGuardDisabled = false
     /// Holds the transport controls up (true) or lets them hide again (false)
     /// while a popover is open.
     var holdControls: ((Bool) -> Void)?
@@ -40,6 +48,7 @@ final class TrackControls: NSObject {
     let readout = TrackReadoutView()
 
     let panel = TrackPanel()
+    private(set) var searchPanel: SubtitleSearchPanel?
     private(set) var panelKind: TrackKind?
     private var panelAnchor: NSLayoutConstraint?
     private weak var osc: TransportOverlay?
@@ -113,6 +122,8 @@ final class TrackControls: NSObject {
     /// starts, so the session config lists them as this shell's commands.
     func register(with commands: PlayerCommands) {
         commands.register(TrackMenus.addSubtitle) { [weak self] in _ = self?.carryOut(TrackMenus.addSubtitle) }
+        commands.register(TrackMenus.previousCue) { [weak self] in _ = self?.carryOut(TrackMenus.previousCue) }
+        commands.register(TrackMenus.nextCue) { [weak self] in _ = self?.carryOut(TrackMenus.nextCue) }
         commands.register(TrackSubmenu(controls: self, kind: .audio))
         commands.register(TrackSubmenu(controls: self, kind: .subtitle))
     }
@@ -136,9 +147,19 @@ final class TrackControls: NSObject {
     /// Carry out a registry command the session answered with `perform`; false for
     /// one these surfaces do not own.
     func carryOut(_ id: String) -> Bool {
-        guard id == TrackMenus.addSubtitle else { return false }
-        chooseSubtitleFile()
-        return true
+        switch id {
+        case TrackMenus.addSubtitle:
+            chooseSubtitleFile()
+            return true
+        case TrackMenus.previousCue:
+            stepSubtitleCue(.previous)
+            return true
+        case TrackMenus.nextCue:
+            stepSubtitleCue(.next)
+            return true
+        default:
+            return false
+        }
     }
 
     /// The registry command `id` was invoked with `result`. For a delay or size
@@ -152,7 +173,11 @@ final class TrackControls: NSObject {
             return
         }
         present(text, following: id)
-        if let panelKind { panel.update(kind: panelKind, tracks: view) }
+        if let panelKind {
+            panel.update(kind: panelKind, tracks: view,
+                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         secondaryGuardDisabled: verifySecondaryGuardDisabled)
+        }
     }
 
     /// Do what a menu or popover item stands for.
@@ -164,7 +189,88 @@ final class TrackControls: NSObject {
             guard let command = TrackMenus.command(for: action) else { return }
             send(command, failure: Self.changeFailed)
             refresh()
-        case .select: if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
+        case .select:
+            if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
+        case .selectSecondary(let id):
+            let result = dispatch?(.subtitles(action: .selectSecondary(id: id)))
+            if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
+            refresh()
+        case .stepCue(let direction):
+            stepSubtitleCue(direction)
+        case .openSearch:
+            dismissPopover()
+            openSubtitleSearch()
+        case .cycleStyle:
+            let result = dispatch?(.subtitles(action: .cycleStyle))
+            if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
+            refresh()
+        case .attemptScribe:
+            let result = dispatch?(.subtitles(action: .attemptScribe))
+            if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
+        case .attemptOnlineSearch:
+            let result = dispatch?(.subtitles(action: .attemptOnlineSearch))
+            if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
+        case .openSubtitleSettings:
+            dismissPopover()
+            openSubtitleSettings?()
+        }
+    }
+
+    func stepSubtitleCue(_ direction: SubtitleCueStep) {
+        let result = dispatch?(.subtitles(action: .stepCue(direction: direction)))
+        if let message = Self.subtitleResultMessage(result) {
+            present(message, following: nil)
+        }
+        refresh()
+    }
+
+    func openSubtitleSearch() {
+        if let view = querySubtitles?(), !view.search.available {
+            present(view.search.message, following: nil)
+            return
+        }
+        MainActor.assumeIsolated {
+            let panel = searchPanel ?? SubtitleSearchPanel()
+            panel.performSearch = { [weak self] query in self?.searchSubtitles?(query) }
+            panel.onSelectMatch = { [weak self, weak panel] match in
+                guard let self else { return }
+                let result = self.dispatch?(.subtitles(action: .seekToCue(
+                    startSeconds: match.startSeconds, context: match.context
+                )))
+                if let message = Self.subtitleResultMessage(result) {
+                    self.present(message, following: nil)
+                }
+                panel?.closePanel()
+            }
+            panel.onClose = { [weak self, weak panel] in
+                if self?.searchPanel === panel { self?.searchPanel = nil }
+            }
+            searchPanel = panel
+            panel.showInitial()
+            if let window, window.attachedSheet == nil {
+                window.beginSheet(panel)
+            } else {
+                panel.center()
+                panel.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    func refreshPanel() {
+        refresh()
+    }
+
+    private static func subtitleResultMessage(_ result: DispatchResult?) -> String? {
+        switch result {
+        case .subtitles(result: .done(let message, _))?,
+             .subtitles(result: .unchanged(let message, _))?,
+             .subtitles(result: .unavailable(let message))?,
+             .subtitles(result: .failed(let message))?,
+             .rejected(_, let message)?,
+             .failed(_, let message)?:
+            return message.isEmpty ? nil : message
+        default:
+            return nil
         }
     }
 
@@ -259,7 +365,9 @@ final class TrackControls: NSObject {
         window.makeFirstResponder(osc.focusReturn)
         panelKind = kind
         updateButtonTint()
-        panel.update(kind: kind, tracks: query?())
+        panel.update(kind: kind, tracks: query?(),
+                     subtitles: kind == .subtitle ? querySubtitles?() : nil,
+                     secondaryGuardDisabled: verifySecondaryGuardDisabled)
         panelAnchor?.isActive = false
         let anchor = panel.centerXAnchor.constraint(equalTo: button.centerXAnchor)
         anchor.priority = .defaultHigh
@@ -270,9 +378,13 @@ final class TrackControls: NSObject {
     }
 
     private func refresh() {
-        guard let view = query?() else { return }
-        if let panelKind { panel.update(kind: panelKind, tracks: view) }
-        if let id = readoutCommand, let text = TrackMenus.readout(after: id, in: view) { readout.update(text) }
+        let view = query?()
+        if let panelKind {
+            panel.update(kind: panelKind, tracks: view,
+                         subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         secondaryGuardDisabled: verifySecondaryGuardDisabled)
+        }
+        if let view, let id = readoutCommand, let text = TrackMenus.readout(after: id, in: view) { readout.update(text) }
     }
 
     /// A click outside dismisses the panel and continues to its original target.
@@ -331,9 +443,21 @@ final class TrackControls: NSObject {
     /// They carry their own enabled state: the menu bar's provider submenus do not
     /// auto-enable their items.
     func menuItems(_ kind: TrackKind) -> [NSMenuItem] {
-        TrackMenus.items(kind, query?()).map { (item: TrackMenuItem) -> NSMenuItem in
+        let items: [TrackMenuItem]
+        if kind == .subtitle, let view = querySubtitles?() {
+            items = TrackMenus.extendedSubtitleItems(view, secondaryGuardDisabled: verifySecondaryGuardDisabled)
+        } else {
+            items = TrackMenus.items(kind, query?())
+        }
+        return items.map { (item: TrackMenuItem) -> NSMenuItem in
             guard item.kind != .separator else { return NSMenuItem.separator() }
-            let entry = NSMenuItem(title: item.title, action: item.action == nil ? nil : #selector(chooseMenuItem(_:)),
+            if item.kind == .sectionHeader {
+                let header = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+                header.isEnabled = false
+                return header
+            }
+            let title = item.detail.map { "\(item.title) — \($0)" } ?? item.title
+            let entry = NSMenuItem(title: title, action: item.action == nil ? nil : #selector(chooseMenuItem(_:)),
                                    keyEquivalent: "")
             entry.target = self
             entry.state = item.checked ? .on : .off

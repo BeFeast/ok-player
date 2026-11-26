@@ -4,9 +4,9 @@
 //! matching, delay-aware seek targets, and adjacent-cue selection stay in the
 //! shared core so they are deterministic and portable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::{lrc, srt};
+use crate::{lrc, srt, subtitle_tracks};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
@@ -148,6 +148,95 @@ pub fn is_supported_subtitle_path(path: &Path) -> bool {
             .as_deref(),
         Some("srt" | "lrc")
     )
+}
+
+/// Borrowed subtitle track fields needed to decide whether text search is supported.
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleSearchTrack<'a> {
+    pub id: i64,
+    pub selected: bool,
+    pub external: bool,
+    pub external_filename: Option<&'a str>,
+}
+
+/// Outcome of resolving whether the current primary subtitle track can be searched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleSearchSource {
+    Available(PathBuf),
+    NoActiveTrack,
+    NotExternal,
+    UnsupportedFormat,
+    MissingPath,
+}
+
+impl SubtitleSearchSource {
+    #[must_use]
+    pub const fn message(&self) -> &'static str {
+        match self {
+            Self::Available(_) => "Search the selected external SRT/LRC subtitle track",
+            Self::NoActiveTrack => "Select a subtitle track to search",
+            Self::NotExternal => "Search supports external SRT/LRC subtitle files",
+            Self::UnsupportedFormat => "Search supports SRT and LRC subtitle files",
+            Self::MissingPath => "Subtitle file path is unavailable",
+        }
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Available(_) => "available",
+            Self::NoActiveTrack => "no_active_track",
+            Self::NotExternal => "not_external",
+            Self::UnsupportedFormat => "unsupported_format",
+            Self::MissingPath => "missing_path",
+        }
+    }
+}
+
+/// Resolve whether the currently selected primary subtitle track exposes a searchable local
+/// SRT/LRC file. Secondary tracks are excluded via `subtitle_tracks::is_primary_subtitle`.
+#[must_use]
+pub fn select_subtitle_search_source<'a>(
+    tracks: impl IntoIterator<Item = SubtitleSearchTrack<'a>>,
+    secondary_subtitle_id: Option<i64>,
+    current_file: Option<&Path>,
+) -> SubtitleSearchSource {
+    let Some(track) = tracks.into_iter().find(|track| {
+        subtitle_tracks::is_primary_subtitle(track.id, track.selected, secondary_subtitle_id)
+    }) else {
+        return SubtitleSearchSource::NoActiveTrack;
+    };
+
+    if !track.external {
+        return SubtitleSearchSource::NotExternal;
+    }
+
+    let Some(path) = track
+        .external_filename
+        .filter(|path| !path.trim().is_empty())
+        .and_then(|path| resolve_external_subtitle_path(path, current_file))
+    else {
+        return SubtitleSearchSource::MissingPath;
+    };
+
+    if is_supported_subtitle_path(&path) {
+        SubtitleSearchSource::Available(path)
+    } else {
+        SubtitleSearchSource::UnsupportedFormat
+    }
+}
+
+fn resolve_external_subtitle_path(path: &str, current_file: Option<&Path>) -> Option<PathBuf> {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        return Some(path);
+    }
+
+    let media_dir = current_file?.parent()?;
+    if !media_dir.is_absolute() {
+        return None;
+    }
+    Some(media_dir.join(path))
 }
 
 /// The media position where a cue is rendered after mpv applies subtitle

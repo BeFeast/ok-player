@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "settings-subtitles",
+  "fixture": "settings-subtitles.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"phase": "edit", "action": "settings_shortcut"},
+    {"phase": "edit", "action": "subtitle_settings_open_and_live_style"},
+    {"phase": "edit", "action": "capture", "name": "settings-subtitles-edited", "expect": "settings_subtitles"},
+    {"phase": "edit", "action": "capture", "name": "settings-subtitles-services", "expect": "settings_subtitles"},
+    {"phase": "edit", "action": "capture", "name": "player-styled-caption", "expect": "subtitle_styled_frame"},
+    {"phase": "edit", "action": "subtitle_settings_autoload_and_scope"},
+    {"phase": "relaunch", "action": "settings_shortcut"},
+    {"phase": "relaunch", "action": "subtitle_settings_verify_relaunch"},
+    {"phase": "relaunch", "action": "capture", "name": "settings-subtitles-relaunch", "expect": "settings_subtitles"}
+  ]
+}

@@ -276,7 +276,7 @@ final class PlayerAppCommandsTests: XCTestCase {
                         "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
                         "save-frame", "save-frame-with-subtitles", "save-playlist", "save-video", "send-feedback", "show-commands",
-                        "shuffle", "subtitles"])
+                        "shuffle", "subtitle-next-cue", "subtitle-previous-cue", "subtitles"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-menu-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let client = try SessionClient(config: SessionConfig(

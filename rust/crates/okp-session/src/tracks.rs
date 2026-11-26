@@ -87,6 +87,10 @@ pub(crate) struct TrackState {
     asked_scale: Option<f64>,
     /// The size the engine reported last; `None` before its first report.
     observed_scale: Option<f64>,
+    /// The secondary subtitle track asked for and not yet reported.
+    asked_secondary_id: Option<Option<i64>>,
+    /// The secondary subtitle track id the engine reported last.
+    observed_secondary_id: Option<i64>,
 }
 
 impl TrackState {
@@ -95,6 +99,17 @@ impl TrackState {
     pub(crate) fn observe(&mut self, observation: &Observation, loaded: bool) {
         if loaded {
             self.details.clone_from(&observation.tracks);
+            self.observed_secondary_id = observation.secondary_subtitle_id.filter(|id| {
+                observation.tracks.iter().any(|track| {
+                    track.kind == okp_mpv::TrackKind::Subtitle && track.id == *id && track.selected
+                })
+            });
+            if self
+                .asked_secondary_id
+                .is_some_and(|asked| asked == self.observed_secondary_id)
+            {
+                self.asked_secondary_id = None;
+            }
             if self
                 .asked_delay
                 .is_some_and(|asked| (asked - observation.subtitle_delay).abs() < DELAY_EPSILON)
@@ -112,6 +127,44 @@ impl TrackState {
         {
             self.asked_scale = None;
         }
+    }
+
+    /// The active secondary subtitle id, filtered to tracks that actually exist in `snapshot`
+    /// so stale track IDs from a previous source never surface.
+    pub(crate) fn effective_secondary_subtitle_id(
+        &self,
+        snapshot: &SessionSnapshot,
+    ) -> Option<i64> {
+        let candidate = self
+            .asked_secondary_id
+            .unwrap_or(self.observed_secondary_id)?;
+        snapshot
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Subtitle && track.id == candidate)
+            .then_some(candidate)
+    }
+
+    pub(crate) fn set_asked_secondary(&mut self, id: Option<i64>) {
+        self.asked_secondary_id = Some(id);
+    }
+
+    pub(crate) fn set_asked_scale(&mut self, scale: f64) {
+        self.asked_scale = Some(normalized(scale));
+    }
+
+    pub(crate) fn external_filename(&self, track_id: i64) -> Option<&str> {
+        self.details
+            .iter()
+            .find(|detail| detail.kind == okp_mpv::TrackKind::Subtitle && detail.id == track_id)
+            .and_then(|detail| detail.external_filename.as_deref())
+    }
+
+    pub(crate) fn subtitle_codec(&self, track_id: i64) -> Option<&str> {
+        self.details
+            .iter()
+            .find(|detail| detail.kind == okp_mpv::TrackKind::Subtitle && detail.id == track_id)
+            .and_then(|detail| detail.codec.as_deref())
     }
 
     /// The delay the delay keys build on: the one asked for last, else
@@ -159,8 +212,12 @@ impl TrackState {
             Command::SetSubtitleDelay { seconds } => {
                 self.asked_delay = Some(seconds.clamp(-MAX_ENTRY_SECONDS, MAX_ENTRY_SECONDS));
             }
-            // The delay belongs to one file; the next starts from libmpv's.
-            Command::Open { .. } | Command::Close {} => self.asked_delay = None,
+            // The delay and secondary selection belong to one file; the next starts from libmpv's.
+            Command::Open { .. } | Command::Close {} => {
+                self.asked_delay = None;
+                self.asked_secondary_id = None;
+                self.observed_secondary_id = None;
+            }
             _ => {}
         }
     }
@@ -173,12 +230,13 @@ impl TrackState {
                 .iter()
                 .filter(move |track| track.kind == kind)
         };
+        let secondary_id = self.effective_secondary_subtitle_id(snapshot);
         let audio = of_kind(TrackKind::Audio)
-            .map(|track| self.choice(track))
+            .map(|track| self.choice(track, None))
             .collect();
         let has_primary = subtitle_tracks::has_primary_subtitle(
             of_kind(TrackKind::Subtitle).map(|track| (track.id, track.selected)),
-            None,
+            secondary_id,
         );
         let subtitles = std::iter::once(TrackChoice {
             id: None,
@@ -186,7 +244,7 @@ impl TrackState {
             selected: !has_primary,
             audio_detail: None,
         })
-        .chain(of_kind(TrackKind::Subtitle).map(|track| self.choice(track)))
+        .chain(of_kind(TrackKind::Subtitle).map(|track| self.choice(track, secondary_id)))
         .collect();
         let scale = self.scale();
         let delay = self.delay(snapshot.subtitle_delay);
@@ -207,7 +265,7 @@ impl TrackState {
         }
     }
 
-    fn choice(&self, track: &Track) -> TrackChoice {
+    fn choice(&self, track: &Track, secondary_id: Option<i64>) -> TrackChoice {
         let detail = self.details.iter().find(|detail| {
             detail.id == track.id
                 && matches!(
@@ -219,7 +277,7 @@ impl TrackState {
         let codec = detail.and_then(|detail| detail.codec.as_deref());
         let title = track.title.as_deref();
         let lang = track.lang.as_deref();
-        let (label, audio_detail) = match track.kind {
+        let (label, audio_detail, selected) = match track.kind {
             TrackKind::Audio => {
                 let (name, detail) = track_label::audio_track_parts(
                     track.id,
@@ -229,9 +287,9 @@ impl TrackState {
                     codec,
                 );
                 if detail.is_empty() {
-                    (name, None)
+                    (name, None, track.selected)
                 } else {
-                    (format!("{name} · {detail}"), Some(detail))
+                    (format!("{name} · {detail}"), Some(detail), track.selected)
                 }
             }
             TrackKind::Subtitle => (
@@ -245,12 +303,13 @@ impl TrackState {
                     track.default,
                 ),
                 None,
+                subtitle_tracks::is_primary_subtitle(track.id, track.selected, secondary_id),
             ),
         };
         TrackChoice {
             id: Some(track.id),
             label,
-            selected: track.selected,
+            selected,
             audio_detail,
         }
     }

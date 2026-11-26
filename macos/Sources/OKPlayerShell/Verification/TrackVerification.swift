@@ -53,7 +53,8 @@ extension VerifyRun {
 
     private func checkSelection(_ kind: TrackKind, id: Int64?, contains text: String) throws {
         let selectedRows = tracks.panel.choiceButtons.filter {
-            ($0.accessibilityValue() as? NSNumber)?.boolValue == true
+            guard case .select = $0.trackAction else { return false }
+            return ($0.accessibilityValue() as? NSNumber)?.boolValue == true
         }
         let action = TrackMenuAction.select(kind: kind, id: id)
         if selectedRows.map(\.trackAction) != [action] || selectedRows.first?.title.contains(text) != true {

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "subtitles": {
+      "action": {
+        "step_cue": {
+          "direction": "next"
+        }
+      }
+    }
+  }
+}

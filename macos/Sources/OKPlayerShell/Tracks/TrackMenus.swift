@@ -9,8 +9,22 @@ import Foundation
 enum TrackMenuAction: Equatable {
     /// `Command.selectTrack` with this kind and id; `nil` turns subtitles off.
     case select(kind: TrackKind, id: Int64?)
+    /// Select or turn off the secondary subtitle track.
+    case selectSecondary(id: Int64?)
     /// Open the subtitle file panel, which the shell carries out (`add-subtitle`).
     case addSubtitle
+    /// Step to the previous or next subtitle cue.
+    case stepCue(SubtitleCueStep)
+    /// Open the supported subtitle text search panel.
+    case openSearch
+    /// Cycle the subtitle style preset.
+    case cycleStyle
+    /// Attempt reserved Scribe generation (returns truthful unavailable message).
+    case attemptScribe
+    /// Attempt reserved online subtitle search (returns truthful unavailable message).
+    case attemptOnlineSearch
+    /// Open Settings → Subtitles.
+    case openSubtitleSettings
     /// Run a registry command the session carries out: the delay and size steps.
     case invoke(id: String)
     case resetDelay, resetSize
@@ -23,6 +37,8 @@ struct TrackMenuItem: Equatable {
         case choice
         /// An action such as Add Subtitle File….
         case command
+        /// A section heading inside a track menu (for example, Secondary).
+        case sectionHeader
         /// Text in place of an empty list.
         case placeholder
         case separator
@@ -54,6 +70,8 @@ struct SubtitleAdjustment: Equatable {
 enum TrackMenus {
     /// The registry command that opens the subtitle file panel; the shell carries it out.
     static let addSubtitle = "add-subtitle"
+    static let previousCue = "subtitle-previous-cue"
+    static let nextCue = "subtitle-next-cue"
     static let delayForward = "subtitle-delay-forward"
     static let delayBack = "subtitle-delay-back"
     static let sizeUp = "subtitle-size-up"
@@ -83,6 +101,80 @@ enum TrackMenus {
         ]
     }
 
+    /// The extended Subtitles popover and menu: primary tracks, optional secondary tracks,
+    /// cue stepping, supported text search, quick style cycling, reserved services, and Settings link.
+    static func extendedSubtitleItems(_ view: SubtitleSettingsView, secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
+        var items = view.primaryTracks.map { choice(.subtitle, $0, enabled: view.hasMedia) }
+        if view.canOfferSecondary {
+            items.append(.separator)
+            items.append(TrackMenuItem(kind: .sectionHeader, title: "Secondary"))
+            for row in view.secondaryTracks {
+                let allowSelection = secondaryGuardDisabled ? view.hasMedia : (view.hasMedia && !row.isPrimary)
+                let checked = secondaryGuardDisabled ? (row.selected || row.isPrimary) : row.selected
+                items.append(TrackMenuItem(
+                    kind: .choice,
+                    title: row.label,
+                    checked: checked,
+                    enabled: allowSelection,
+                    action: .selectSecondary(id: row.id),
+                    detail: row.isPrimary && !secondaryGuardDisabled ? "Primary" : nil
+                ))
+            }
+        }
+        items.append(.separator)
+        items.append(TrackMenuItem(kind: .command, title: "Add Subtitle File…", enabled: view.hasMedia, action: .addSubtitle))
+        items.append(TrackMenuItem(kind: .command, title: "Previous Subtitle Cue", enabled: view.canStepCue, action: .stepCue(.previous)))
+        items.append(TrackMenuItem(kind: .command, title: "Next Subtitle Cue", enabled: view.canStepCue, action: .stepCue(.next)))
+        items.append(TrackMenuItem(
+            kind: .command,
+            title: "Search Current Subtitle…",
+            enabled: view.search.available,
+            action: .openSearch,
+            detail: view.search.available ? nil : view.search.message
+        ))
+        items.append(TrackMenuItem(
+            kind: .command,
+            title: "Style: \(view.styleLabel)",
+            enabled: view.hasMedia && view.presetApplies,
+            action: .cycleStyle,
+            detail: view.presetStatus
+        ))
+        items.append(.separator)
+        items.append(TrackMenuItem(
+            kind: .command,
+            title: view.scribe.label,
+            enabled: view.scribe.available,
+            action: .attemptScribe,
+            detail: "\(view.scribe.badge) · \(view.scribe.message)"
+        ))
+        items.append(TrackMenuItem(
+            kind: .command,
+            title: view.onlineSearch.label,
+            enabled: view.onlineSearch.available,
+            action: .attemptOnlineSearch,
+            detail: "\(view.onlineSearch.badge) · \(view.onlineSearch.message)"
+        ))
+        items.append(.separator)
+        items.append(TrackMenuItem(
+            kind: .command,
+            title: "More in Settings → Subtitles",
+            enabled: true,
+            action: .openSubtitleSettings
+        ))
+        return items
+    }
+
+    static func extendedAdjustments(_ view: SubtitleSettingsView) -> [SubtitleAdjustment] {
+        [
+            SubtitleAdjustment(title: "Delay", value: view.delay.label, enabled: view.hasMedia,
+                               decrease: .invoke(id: delayBack), increase: .invoke(id: delayForward), reset: .resetDelay,
+                               decreaseHelp: "Show subtitles earlier", increaseHelp: "Show subtitles later"),
+            SubtitleAdjustment(title: "Size", value: view.liveScale.label, enabled: view.hasMedia,
+                               decrease: .invoke(id: sizeDown), increase: .invoke(id: sizeUp), reset: .resetSize,
+                               decreaseHelp: "Make subtitles smaller", increaseHelp: "Make subtitles larger"),
+        ]
+    }
+
     /// The items for `kind`.
     static func items(_ kind: TrackKind, _ view: TracksView?) -> [TrackMenuItem] {
         kind == .audio ? audioItems(view) : subtitleItems(view)
@@ -101,14 +193,19 @@ enum TrackMenus {
         ]
     }
 
-    /// The session command `action` sends; `nil` for the file panel, which the shell opens.
+    /// The session command `action` sends; `nil` for shell-owned panels/navigation.
     static func command(for action: TrackMenuAction) -> Command? {
         switch action {
         case .select(let kind, let id): return .selectTrack(kind: kind, id: id)
+        case .selectSecondary(let id): return .subtitles(action: .selectSecondary(id: id))
+        case .stepCue(let direction): return .subtitles(action: .stepCue(direction: direction))
+        case .cycleStyle: return .subtitles(action: .cycleStyle)
+        case .attemptScribe: return .subtitles(action: .attemptScribe)
+        case .attemptOnlineSearch: return .subtitles(action: .attemptOnlineSearch)
         case .invoke(let id): return .invokeCommand(id: id)
         case .resetDelay: return .setSubtitleDelay(seconds: 0)
         case .resetSize: return .setSubtitleScale(scale: 1)
-        case .addSubtitle: return nil
+        case .addSubtitle, .openSearch, .openSubtitleSettings: return nil
         }
     }
 

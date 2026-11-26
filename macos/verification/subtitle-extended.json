@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "subtitle-extended",
+  "fixture": "subtitle-extended.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "subtitle_extended_no_subs"},
+    {"action": "subtitle_extended_dual_and_nav"},
+    {"action": "capture", "name": "switcher-dual", "expect": "subtitle_extended"},
+    {"action": "subtitle_extended_search_and_unsupported"},
+    {"action": "capture", "name": "search-results", "expect": "subtitle_search"}
+  ]
+}

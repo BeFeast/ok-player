@@ -352,3 +352,151 @@ fn a_subtitle_file_libmpv_cannot_read_is_reported_against_its_command() {
     drop(session);
     root.close().expect("fixture directory is removed");
 }
+
+#[test]
+fn subtitle_settings_language_autoload_secondary_and_style_apply_on_real_libmpv() {
+    use okp_session::protocol::{SubtitleAction, SubtitleActionResult};
+
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-m15-subtitles");
+    let media_dir = root.path().join("media");
+    std::fs::create_dir_all(&media_dir).expect("create media dir");
+    let media = write_media_fixture(&media_dir);
+    let stem = media.file_stem().unwrap().to_string_lossy().into_owned();
+    let en_srt = media_dir.join(format!("{stem}.en.srt"));
+    let ru_srt = media_dir.join(format!("{stem}.ru.srt"));
+    std::fs::write(
+        &en_srt,
+        "1\n00:00:00,500 --> 00:00:02,000\nEnglish line\n\n\
+         2\n00:00:03,000 --> 00:00:05,000\nSecond English cue\n",
+    )
+    .expect("write en srt");
+    std::fs::write(
+        &ru_srt,
+        "1\n00:00:00,500 --> 00:00:02,000\nRussian line\n\n\
+         2\n00:00:03,000 --> 00:00:05,000\nSecond Russian cue\n",
+    )
+    .expect("write ru srt");
+
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+
+    // 1. Disable external sidecar auto-load -> opening media must not load the sidecars.
+    let disabled = session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::UpdateSettings {
+            scale: None,
+            position: None,
+            style: None,
+            default_language: None,
+            clear_default_language: false,
+            auto_load_external: Some(false),
+        },
+    });
+    assert!(matches!(
+        disabled,
+        DispatchResult::Subtitles {
+            result: SubtitleActionResult::Done { .. }
+        }
+    ));
+    open(&session, &media);
+    assert_eq!(
+        subtitle_count(&session),
+        0,
+        "auto_load_external=false must prevent sidecar loading"
+    );
+
+    // 2. Re-enable auto-load, prefer Russian (`ru,rus`), set Classic style & Raised position (90).
+    let configured = session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::UpdateSettings {
+            scale: Some(1.4),
+            position: Some(90),
+            style: Some("Classic".to_owned()),
+            default_language: Some("ru,rus".to_owned()),
+            clear_default_language: false,
+            auto_load_external: Some(true),
+        },
+    });
+    assert!(matches!(
+        configured,
+        DispatchResult::Subtitles {
+            result: SubtitleActionResult::Done { .. }
+        }
+    ));
+    open(&session, &media);
+    assert!(
+        wait_for(|| subtitle_count(&session) == 2),
+        "re-enabling auto_load_external must load both sidecar tracks"
+    );
+
+    let QueryResult::SubtitleSettings { settings: view } =
+        session.query(&Query::SubtitleSettings {})
+    else {
+        panic!("expected subtitle settings view");
+    };
+    assert_eq!(view.style, "Classic");
+    assert_eq!(view.position, 90);
+    assert_eq!(view.scale, 1.4);
+    assert_eq!(view.default_language.as_deref(), Some("ru,rus"));
+    assert!(view.auto_load_external);
+    assert!(view.can_offer_secondary);
+
+    let primary = view
+        .primary_tracks
+        .iter()
+        .find(|row| row.selected)
+        .expect("a primary track is selected");
+    assert!(
+        primary.label.contains("Russian"),
+        "slang=ru,rus must pick Russian sidecar, got {:?}",
+        view.primary_tracks
+    );
+    let english = view
+        .primary_tracks
+        .iter()
+        .find(|row| row.label.contains("English"))
+        .and_then(|row| row.id)
+        .expect("English sidecar present");
+
+    // 3. Select English as secondary subtitle and confirm no primary/secondary impersonation.
+    let secondary_ok = session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::SelectSecondary { id: Some(english) },
+    });
+    assert!(matches!(
+        secondary_ok,
+        DispatchResult::Subtitles {
+            result: SubtitleActionResult::Done { .. }
+        }
+    ));
+    assert!(wait_for(|| {
+        let QueryResult::SubtitleSettings { settings } = session.query(&Query::SubtitleSettings {})
+        else {
+            return false;
+        };
+        let checked_primary: Vec<_> = settings
+            .primary_tracks
+            .iter()
+            .filter(|row| row.selected)
+            .map(|row| row.id)
+            .collect();
+        let checked_secondary: Vec<_> = settings
+            .secondary_tracks
+            .iter()
+            .filter(|row| row.selected)
+            .map(|row| row.id)
+            .collect();
+        checked_primary == vec![primary.id] && checked_secondary == vec![Some(english)]
+    }));
+
+    // 4. Supported text search finds the Russian cue and seeks cleanly.
+    let QueryResult::SubtitleSearch { search } = session.query(&Query::SubtitleSearch {
+        query: "Second Russian".to_owned(),
+        limit: Some(8),
+    }) else {
+        panic!("expected subtitle search reply");
+    };
+    assert!(search.available);
+    assert_eq!(search.matches.len(), 1);
+    assert_eq!(search.matches[0].start_seconds, 3.0);
+
+    drop(session);
+    root.close().expect("fixture directory is removed");
+}

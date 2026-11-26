@@ -122,6 +122,7 @@ impl From<SettingsPage> for SettingsDestination {
                 page,
                 SettingsPage::Appearance
                     | SettingsPage::Playback
+                    | SettingsPage::Subtitles
                     | SettingsPage::Video
                     | SettingsPage::Integration
                     | SettingsPage::Updates
@@ -183,6 +184,38 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
         SettingsSearchResult {
             label: "Default volume",
             page: SettingsPage::Playback,
+        },
+        SettingsSearchResult {
+            label: "Subtitle style",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Subtitle size",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Subtitle position",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Default subtitle language",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Auto-load external subtitles",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Subtitle delay",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Secondary subtitles",
+            page: SettingsPage::Subtitles,
+        },
+        SettingsSearchResult {
+            label: "Subtitle providers",
+            page: SettingsPage::Subtitles,
         },
         SettingsSearchResult {
             label: "Screenshots",

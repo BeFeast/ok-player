@@ -11,6 +11,7 @@ final class PlayerSettings {
     private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
     private(set) var historyEntryCount: UInt64 = 0
     private(set) var playback: PlaybackSettingsState = .default
+    private(set) var subtitleSettings: SubtitleSettingsView = .default
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
@@ -18,10 +19,12 @@ final class PlayerSettings {
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
     var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
+    var writeSubtitleSettings: ((SubtitleSettingsPatch) -> Result<SubtitleSettingsView, SessionClientError>)?
     var writeReplayCacheLimit: ((UInt64) -> Result<ReplayCacheView, SessionClientError>)?
     var chooseScreenshotFolder: ((String) -> String?)?
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
+    var onAddSubtitleFile: (() -> Void)?
     let updates = PlayerUpdates()
 
     func connect(_ client: SessionClient) {
@@ -31,10 +34,18 @@ final class PlayerSettings {
         applyAppearance()
         window?.showTheme(theme, problem: nil)
         window?.showPlayback(playback, problem: nil)
+        refreshSubtitles()
         refreshScreenshots()
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
+    }
+
+    func refreshSubtitles(problem: String? = nil) {
+        if case .subtitleSettings(let view)? = client?.query(.subtitleSettings) {
+            subtitleSettings = view
+        }
+        window?.showSubtitles(subtitleSettings, problem: problem)
     }
 
     func refreshScreenshots(problem: String? = nil) {
@@ -87,6 +98,14 @@ final class PlayerSettings {
             made.onSelectRetention = { [weak self] choice in self?.selectRetention(choice) }
             made.onClearHistory = { [weak self] in self?.onClearHistory?() }
             made.onUpdatePlayback = { [weak self] patch in self?.updatePlayback(patch) }
+            made.onUpdateSubtitles = { [weak self] patch in self?.updateSubtitles(patch) }
+            made.onSelectPrimarySubtitle = { [weak self] id in self?.selectPrimarySubtitle(id) }
+            made.onSelectSecondarySubtitle = { [weak self] id in self?.selectSecondarySubtitle(id) }
+            made.onStepSubtitleDelay = { [weak self] later in self?.stepSubtitleDelay(later: later) }
+            made.onResetSubtitleDelay = { [weak self] in self?.resetSubtitleDelay() }
+            made.onAddSubtitleFile = { [weak self] in self?.onAddSubtitleFile?() }
+            made.onAttemptScribe = { [weak self] in self?.attemptScribe() }
+            made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
             made.onSelectScreenshotFormat = { [weak self] format in self?.setScreenshotFormat(format) }
             made.onChooseScreenshotDirectory = { [weak self] in self?.pickScreenshotDirectory() }
             made.onResetScreenshotDirectory = { [weak self] in self?.resetScreenshotDirectory() }
@@ -117,6 +136,7 @@ final class PlayerSettings {
             window?.showTheme(state.theme, problem: nil)
             window?.showPlayback(playback, problem: nil)
         }
+        refreshSubtitles()
         refreshScreenshots()
         refreshPrivacy()
         refreshIntegration()
@@ -218,6 +238,100 @@ final class PlayerSettings {
         default: break
         }
         return .failure(SessionClientError(description: "Could not read playback settings."))
+    }
+
+    func updateSubtitles(_ patch: SubtitleSettingsPatch) {
+        let result = writeSubtitleSettings?(patch) ?? saveSubtitleSettings(patch)
+        switch result {
+        case .success(let confirmed):
+            subtitleSettings = confirmed
+            window?.showSubtitles(confirmed, problem: nil)
+            window?.showSubtitlesFeedback("Subtitle settings updated")
+        case .failure(let error):
+            window?.showSubtitles(subtitleSettings, problem: error.description)
+        }
+    }
+
+    func saveSubtitleSettings(_ patch: SubtitleSettingsPatch) -> Result<SubtitleSettingsView, SessionClientError> {
+        let command = Command.subtitles(action: .updateSettings(
+            scale: patch.scale,
+            position: patch.position,
+            style: patch.style,
+            defaultLanguage: patch.defaultLanguage,
+            clearDefaultLanguage: patch.clearDefaultLanguage,
+            autoLoadExternal: patch.autoLoadExternal
+        ))
+        switch client?.dispatch(command) {
+        case .subtitles(result: .done(_, let updated))?, .subtitles(result: .unchanged(_, let updated))?:
+            return .success(updated)
+        case .subtitles(result: .unavailable(let message))?, .subtitles(result: .failed(let message))?,
+             .rejected(_, let message)?, .failed(_, let message)?:
+            return .failure(SessionClientError(description: message))
+        default:
+            return .failure(SessionClientError(description: "Could not update subtitle settings."))
+        }
+    }
+
+    private func selectPrimarySubtitle(_ id: Int64?) {
+        switch client?.dispatch(.selectTrack(kind: .subtitle, id: id)) {
+        case .accepted?, .noOp?, .applied?:
+            refreshSubtitles()
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshSubtitles(problem: message)
+        default:
+            refreshSubtitles(problem: "Could not select subtitle track.")
+        }
+    }
+
+    private func selectSecondarySubtitle(_ id: Int64?) {
+        switch client?.dispatch(.subtitles(action: .selectSecondary(id: id))) {
+        case .subtitles(result: .done(let message, let updated))?, .subtitles(result: .unchanged(let message, let updated))?:
+            subtitleSettings = updated
+            window?.showSubtitles(updated, problem: nil)
+            window?.showSubtitlesFeedback(message)
+        case .subtitles(result: .unavailable(let message))?, .subtitles(result: .failed(let message))?,
+             .rejected(_, let message)?, .failed(_, let message)?:
+            refreshSubtitles(problem: message)
+        default:
+            refreshSubtitles(problem: "Could not update secondary subtitle.")
+        }
+    }
+
+    private func stepSubtitleDelay(later: Bool) {
+        let id = later ? TrackMenus.delayForward : TrackMenus.delayBack
+        switch client?.dispatch(.invokeCommand(id: id)) {
+        case .accepted?, .noOp?, .applied?:
+            refreshSubtitles()
+            window?.showSubtitlesFeedback("Subtitle delay: \(subtitleSettings.delay.label)")
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshSubtitles(problem: message)
+        default:
+            refreshSubtitles(problem: "Could not adjust subtitle delay.")
+        }
+    }
+
+    private func resetSubtitleDelay() {
+        switch client?.dispatch(.setSubtitleDelay(seconds: 0)) {
+        case .accepted?, .noOp?, .applied?:
+            refreshSubtitles()
+            window?.showSubtitlesFeedback("Subtitle delay reset to 0 ms")
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshSubtitles(problem: message)
+        default:
+            refreshSubtitles(problem: "Could not reset subtitle delay.")
+        }
+    }
+
+    private func attemptScribe() {
+        if case .subtitles(result: .unavailable(let message))? = client?.dispatch(.subtitles(action: .attemptScribe)) {
+            window?.showSubtitlesFeedback(message)
+        }
+    }
+
+    private func attemptOnlineSearch() {
+        if case .subtitles(result: .unavailable(let message))? = client?.dispatch(.subtitles(action: .attemptOnlineSearch)) {
+            window?.showSubtitlesFeedback(message)
+        }
     }
 
     private func setUriSchemeHandling(_ enabled: Bool) {

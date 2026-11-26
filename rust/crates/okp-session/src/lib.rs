@@ -33,6 +33,7 @@ pub mod seek_details;
 mod session;
 mod settings;
 pub mod status;
+pub mod subtitles;
 mod tracks;
 mod transport;
 pub mod url_resolve;

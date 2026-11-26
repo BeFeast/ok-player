@@ -47,6 +47,7 @@ QUEUE_CONTROLS = {
 }
 SETTINGS = "settings-shell-appearance"
 PLAYBACK_SETTINGS = "settings-playback"
+SUBTITLE_SETTINGS = "settings-subtitles"
 UPDATES = "updates-status"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
@@ -54,6 +55,7 @@ ABOUT_CONTROLS = {
 }
 SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
 PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
+SUBTITLE_SETTINGS_PHASES = ("edit", "relaunch")
 LEGACY_SETTINGS = {
     "version": 1,
     "appearance": {"theme": " Dark ", "accent_source": "System"},
@@ -128,6 +130,8 @@ ACTION_CONTROLS = {
         {"save_online_video:prepared_not_completed"},
     ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
+    "subtitle-extended": ("subtitle_secondary_guard_disabled", {"subtitle_extended:secondary_isolation"}),
+    SUBTITLE_SETTINGS: ("subtitle_style_apply_disabled", {"settings_subtitles:rendered_style_pixels"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -220,6 +224,8 @@ def read_scenario(path):
                "screenshot_settings_and_errors",
                "clip_export_open_eligible", "clip_export_run_and_verify",
                "clip_export_cancel_and_fail", "clip_export_ineligible_stream",
+               "subtitle_extended_no_subs", "subtitle_extended_dual_and_nav",
+               "subtitle_extended_search_and_unsupported",
                "save_video_prepare_and_progress", "save_video_cancel_fail_and_complete",
                "save_video_private_and_local"}
     if path.stem == SETTINGS:
@@ -229,6 +235,9 @@ def read_scenario(path):
     if path.stem == PLAYBACK_SETTINGS:
         actions.update({"settings_shortcut", "playback_open_page", "playback_check_initial_resume",
                         "playback_edit_controls", "playback_verify_relaunch"})
+    if path.stem == SUBTITLE_SETTINGS:
+        actions.update({"settings_shortcut", "subtitle_settings_open_and_live_style",
+                        "subtitle_settings_autoload_and_scope", "subtitle_settings_verify_relaunch"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem in ABOUT_CONTROLS:
@@ -244,6 +253,8 @@ def read_scenario(path):
             raise ValueError("History retention steps require a relaunch phase")
         if spec["id"] == PLAYBACK_SETTINGS and step.get("phase") not in PLAYBACK_SETTINGS_PHASES:
             raise ValueError("Playback Settings steps require a relaunch phase")
+        if spec["id"] == SUBTITLE_SETTINGS and step.get("phase") not in SUBTITLE_SETTINGS_PHASES:
+            raise ValueError("Subtitle Settings steps require a relaunch phase")
         if spec["id"] == BOOKMARKS and step.get("phase") not in BOOKMARKS_PHASES:
             raise ValueError("Bookmarks steps require a relaunch phase")
         if step["action"] not in actions:
@@ -268,6 +279,8 @@ def read_scenario(path):
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
+                                           "subtitle_extended", "subtitle_search",
+                                           "settings_subtitles", "subtitle_styled_frame",
                                            "save_video_progress", "save_video_completed"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
@@ -282,6 +295,7 @@ def read_scenario(path):
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
+                               "subtitle-extended.mkv", "settings-subtitles.mkv",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -320,6 +334,10 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = queue_modes_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "playback-eligible.mp4":
         video = playback_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "subtitle-extended.mkv":
+        video = subtitle_extended_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "settings-subtitles.mkv":
+        video = subtitle_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "replay-cache.mp4":
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",
@@ -647,6 +665,102 @@ def playback_settings_fixtures(ffmpeg, temporary, provenance):
     provenance["playback/playback-eligible.mp4"] = digest(eligible)
     provenance["playback/playback-ineligible.mp4"] = digest(ineligible)
     return eligible
+
+
+def subtitle_extended_fixtures(ffmpeg, temporary, provenance):
+    folder = temporary / "subtitles-extended"
+    folder.mkdir()
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    codec = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+             "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+             "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact"]
+    no_subs = folder / "no-subtitles.mp4"
+    command(*prefix, "-f", "lavfi", "-i", "color=c=0x383838:s=640x360:r=24:d=24",
+            *codec, "-movflags", "+faststart", str(no_subs), timeout=120)
+    provenance["subtitles-extended/no-subtitles.mp4"] = digest(no_subs)
+
+    en_srt = temporary / "ext-en.srt"
+    en_srt.write_text(
+        "1\n00:00:01,000 --> 00:00:06,000\nALPHA OPENING CAPTION\n\n"
+        "2\n00:00:08,000 --> 00:00:14,000\nBETA SECOND LINE\n\n"
+        "3\n00:00:16,000 --> 00:00:22,000\nGAMMA FINAL LINE\n\n",
+        encoding="utf-8",
+    )
+    ru_srt = temporary / "ext-ru.srt"
+    ru_srt.write_text(
+        "1\n00:00:01,000 --> 00:00:12,000\nRUSSIAN FIRST LINE\n\n"
+        "2\n00:00:13,000 --> 00:00:22,000\nRUSSIAN SECOND LINE\n\n",
+        encoding="utf-8",
+    )
+    dual = folder / "subtitle-extended.mkv"
+    command(*prefix, "-i", str(no_subs), "-i", str(en_srt), "-i", str(ru_srt),
+            "-map", "0:v", "-map", "1:s", "-map", "2:s",
+            "-c:v", "copy", "-c:s", "srt", "-fflags", "+bitexact",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=rus",
+            "-disposition:s:0", "default", str(dual), timeout=120)
+    provenance["subtitles-extended/subtitle-extended.mkv"] = digest(dual)
+
+    searchable = folder / "searchable-external.srt"
+    searchable.write_text(
+        "1\n00:00:01,000 --> 00:00:05,000\nDawn over the harbor\n\n"
+        "2\n00:00:07,000 --> 00:00:12,000\nLighthouse beacon flashes\n\n"
+        "3\n00:00:15,000 --> 00:00:21,000\nHarbor ferry arrives\n\n",
+        encoding="utf-8",
+    )
+    provenance["subtitles-extended/searchable-external.srt"] = digest(searchable)
+
+    native_ass = folder / "authored-native.ass"
+    native_ass.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:22.00,Default,,0,0,0,,NATIVE ASS LINE\n",
+        encoding="utf-8",
+    )
+    provenance["subtitles-extended/authored-native.ass"] = digest(native_ass)
+    return dual
+
+
+def subtitle_settings_fixtures(ffmpeg, temporary, provenance):
+    folder = temporary / "subtitles-settings"
+    folder.mkdir()
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    codec = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+             "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+             "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact"]
+    base_mp4 = temporary / "sub-settings-base.mp4"
+    command(*prefix, "-f", "lavfi", "-i", "color=c=0x383838:s=640x360:r=24:d=30",
+            *codec, "-movflags", "+faststart", str(base_mp4), timeout=120)
+
+    en_srt = temporary / "settings-en.srt"
+    en_srt.write_text("1\n00:00:01,000 --> 00:00:28,000\nSETTINGS SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
+    ru_srt = temporary / "settings-ru.srt"
+    ru_srt.write_text("1\n00:00:01,000 --> 00:00:28,000\nRUSSIAN SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
+
+    primary = folder / "settings-subtitles.mkv"
+    command(*prefix, "-i", str(base_mp4), "-i", str(en_srt), "-i", str(ru_srt),
+            "-map", "0:v", "-map", "1:s", "-map", "2:s",
+            "-c:v", "copy", "-c:s", "srt", "-fflags", "+bitexact",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=rus",
+            "-disposition:s:0", "default", str(primary), timeout=120)
+    provenance["subtitles-settings/settings-subtitles.mkv"] = digest(primary)
+
+    relaunch_fresh = folder / "relaunch-fresh.mkv"
+    os.link(primary, relaunch_fresh)
+    provenance["subtitles-settings/relaunch-fresh.mkv"] = digest(relaunch_fresh)
+
+    sidecar_clip = folder / "sidecar-clip.mp4"
+    os.link(base_mp4, sidecar_clip)
+    sidecar_srt = folder / "sidecar-clip.srt"
+    sidecar_srt.write_text("1\n00:00:01,000 --> 00:00:25,000\nEXTERNAL SIDECAR LINE\n\n", encoding="utf-8")
+    provenance["subtitles-settings/sidecar-clip.mp4"] = digest(sidecar_clip)
+    provenance["subtitles-settings/sidecar-clip.srt"] = digest(sidecar_srt)
+    return primary
 
 
 def chapters_fixtures(ffmpeg, temporary, scenario_id, provenance):
@@ -1977,6 +2091,56 @@ def run_playback_settings_appearance(executable, scenario, video, profile, outpu
     }
 
 
+def run_subtitle_settings_appearance(executable, scenario, video, profile, output, folder, appearance,
+                                     negative_control):
+    initial_settings = {
+        "version": 2,
+        "appearance": {"theme": "Auto"},
+        "profile_extension": {"keep_subtitles_sibling": True},
+    }
+    path = profile / "config/settings.json"
+    path.write_text(json.dumps(initial_settings), encoding="utf-8")
+
+    phases = []
+    for phase in SUBTITLE_SETTINGS_PHASES:
+        phase_dir = folder / phase
+        phase_dir.mkdir()
+        result = run_process(executable, scenario, video, profile, output, phase_dir,
+                             appearance, negative_control, phase)
+        if result["status"] not in {"passed", "failed"}:
+            return result
+        phases.append(result)
+
+    last = phases[-1]
+    if not all(case.get("source_sha") == last.get("source_sha") and case.get("control") == last.get("control")
+               for case in phases):
+        return {**last, "status": "error", "error": "Subtitle Settings relaunches used different builds or controls"}
+
+    with path.open(encoding="utf-8") as settings:
+        profile_after = json.load(settings)
+    failures = [failure for case in phases for failure in case["assertion_failures"]]
+    preserved = (profile_after.get("appearance") == initial_settings["appearance"]
+                 and profile_after.get("profile_extension") == initial_settings["profile_extension"])
+    if not negative_control:
+        subs = profile_after.get("subtitles", {})
+        subs_ok = (abs(float(subs.get("scale", -1)) - 1.4) < 0.01
+                   and int(subs.get("position", -1)) == 90
+                   and subs.get("style") == "Contrast"
+                   and subs.get("default_language") == "ru,rus"
+                   and subs.get("auto_load_external") is False)
+        if not preserved or not subs_ok:
+            failures.append("settings_subtitles:profile_file")
+    return {
+        **last, "status": "failed" if failures else "passed",
+        "exit_code": int(bool(failures)),
+        "processes": [{"pid": case["pid"], "phase": case["phase"], "status": case["status"],
+                       "exit_code": case["exit_code"]} for case in phases],
+        "profile_preserved": preserved,
+        "assertion_failures": failures,
+        "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
+    }
+
+
 def run_bookmarks_appearance(executable, scenario, video, profile, output, folder, appearance, negative_control):
     phases = []
     for phase in BOOKMARKS_PHASES:
@@ -2052,6 +2216,10 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
         }
     if scenario.stem == PLAYBACK_SETTINGS:
         return run_playback_settings_appearance(
+            executable, scenario, video, profile, output, folder, appearance, negative_control
+        )
+    if scenario.stem == SUBTITLE_SETTINGS:
+        return run_subtitle_settings_appearance(
             executable, scenario, video, profile, output, folder, appearance, negative_control
         )
     if scenario.stem == BOOKMARKS:
@@ -2197,7 +2365,8 @@ def main():
                 if not all(expected_failures <= set(result["assertion_failures"])
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
-                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
+                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, "subtitle-extended",
+                                  *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
                                   "capture-clean-and-subtitled", "save-online-video"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]

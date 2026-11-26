@@ -132,6 +132,132 @@ pub fn normalized_position(position: Option<i64>) -> i64 {
         .clamp(MIN_POSITION, MAX_POSITION)
 }
 
+use crate::subtitle_format::{SubtitlePresetApplicability, SubtitlePresetFormat};
+
+/// Curated subtitle default language option for Settings → Subtitles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitleLanguageOption {
+    /// Value written to mpv `slang` (`None` = Auto / file default).
+    pub value: Option<&'static str>,
+    pub label: &'static str,
+}
+
+/// Curated subtitle language choices in display order. Multi-code values list both ISO 639-1
+/// and ISO 639-2 codes so embedded MKV tracks (`rus`) and tagged sidecars (`.ru.srt`) both match.
+pub const LANGUAGE_OPTIONS: &[SubtitleLanguageOption] = &[
+    SubtitleLanguageOption {
+        value: None,
+        label: "Auto (file default)",
+    },
+    SubtitleLanguageOption {
+        value: Some("en,eng"),
+        label: "English",
+    },
+    SubtitleLanguageOption {
+        value: Some("ru,rus"),
+        label: "Russian",
+    },
+    SubtitleLanguageOption {
+        value: Some("he,heb"),
+        label: "Hebrew",
+    },
+    SubtitleLanguageOption {
+        value: Some("es,spa"),
+        label: "Spanish",
+    },
+    SubtitleLanguageOption {
+        value: Some("fr,fre,fra"),
+        label: "French",
+    },
+    SubtitleLanguageOption {
+        value: Some("de,ger,deu"),
+        label: "German",
+    },
+    SubtitleLanguageOption {
+        value: Some("ja,jpn"),
+        label: "Japanese",
+    },
+    SubtitleLanguageOption {
+        value: Some("uk,ukr"),
+        label: "Ukrainian",
+    },
+];
+
+/// Display label for a curated preset key.
+#[must_use]
+pub fn display_label(style: &SubtitleStyle) -> &'static str {
+    match style.key {
+        "Contrast" => "High contrast",
+        other => other,
+    }
+}
+
+/// Normalize a persisted or user-entered preferred subtitle language list (`slang`).
+/// Returns `None` when empty (Auto / file default).
+#[must_use]
+pub fn normalize_language_preference(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut codes = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty()
+            || part.chars().any(char::is_control)
+            || token.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if !codes.contains(&lower) {
+            codes.push(lower);
+        }
+    }
+    (!codes.is_empty()).then(|| codes.join(","))
+}
+
+/// Shared explanation of whether the curated text appearance preset applies to the active
+/// primary subtitle track.
+#[must_use]
+pub fn preset_hint(applicability: SubtitlePresetApplicability) -> String {
+    match applicability {
+        SubtitlePresetApplicability::Applies(format) => format!(
+            "The current {} track uses the selected OK Player preset.",
+            format.display_name()
+        ),
+        SubtitlePresetApplicability::NativeStyle(format) => format!(
+            "The current {} track keeps its authored native styling. Preset changes are saved for text tracks; size and position still apply.",
+            format.display_name()
+        ),
+        SubtitlePresetApplicability::Unsupported(SubtitlePresetFormat::Image) => {
+            "The current image subtitle cannot use appearance presets. Preset changes are saved for supported text tracks.".to_owned()
+        }
+        SubtitlePresetApplicability::Unsupported(_) => {
+            "Preset support is unavailable for the current subtitle format. Changes are saved for supported text tracks.".to_owned()
+        }
+        SubtitlePresetApplicability::NoActiveTrack => {
+            "Presets apply to supported text subtitles. ASS/SSA keeps authored native styling, and image subtitles keep their bitmap appearance; size and position still apply.".to_owned()
+        }
+    }
+}
+
+/// Concise status line for compact track popovers when presets do not restyle the active track.
+#[must_use]
+pub fn preset_compact_status(applicability: SubtitlePresetApplicability) -> Option<String> {
+    match applicability {
+        SubtitlePresetApplicability::Applies(_) | SubtitlePresetApplicability::NoActiveTrack => {
+            None
+        }
+        SubtitlePresetApplicability::NativeStyle(format) => {
+            Some(format!("{} keeps native styling", format.display_name()))
+        }
+        SubtitlePresetApplicability::Unsupported(SubtitlePresetFormat::Image) => {
+            Some("Image subtitles keep bitmap styling".to_owned())
+        }
+        SubtitlePresetApplicability::Unsupported(_) => {
+            Some("Presets unavailable for this format".to_owned())
+        }
+    }
+}
+
 /// Whether an mpv option is owned by the curated subtitle presentation surface. Raw `mpv.conf`
 /// remains available for advanced options, but it must not silently override a Settings choice.
 pub fn is_managed_option(name: &str) -> bool {
@@ -304,5 +430,21 @@ mod tests {
         }
         assert!(!is_managed_option("sub-font"));
         assert!(!is_managed_option("profile"));
+    }
+
+    #[test]
+    fn language_normalization_deduplicates_and_strips_blank_or_control_tokens() {
+        assert_eq!(normalize_language_preference(None), None);
+        assert_eq!(normalize_language_preference(Some("  , , ")), None);
+        assert_eq!(
+            normalize_language_preference(Some(" RU , rus, ru, en ")),
+            Some("ru,rus,en".to_owned())
+        );
+        assert_eq!(
+            normalize_language_preference(Some("en, bad code, fr\n, de")),
+            Some("en,de".to_owned())
+        );
+        assert_eq!(display_label(&CONTRAST), "High contrast");
+        assert_eq!(display_label(&CLASSIC), "Classic");
     }
 }

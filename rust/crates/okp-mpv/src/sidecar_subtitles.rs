@@ -20,9 +20,9 @@ pub(crate) fn register(handle: NonNull<ffi::mpv_handle>) -> bool {
     result >= 0
 }
 
-pub(crate) fn handle_hook(reader: &RawReader, event: &ffi::mpv_event) {
+pub(crate) fn handle_hook(reader: &RawReader, event: &ffi::mpv_event, auto_load_external: bool) {
     if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
-        if event.reply_userdata == PRELOADED {
+        if event.reply_userdata == PRELOADED && auto_load_external {
             load(reader);
         }
         // mpv waits for every hook to continue, including when a sidecar fails.

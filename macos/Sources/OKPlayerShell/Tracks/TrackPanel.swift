@@ -37,7 +37,7 @@ final class TrackPanel: PalettePanel {
         preferredHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             preferredHeight,
-            widthAnchor.constraint(equalToConstant: 256),
+            widthAnchor.constraint(equalToConstant: 288),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             scroll.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -47,13 +47,21 @@ final class TrackPanel: PalettePanel {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func update(kind: TrackKind, tracks: TracksView?) {
+    func update(kind: TrackKind, tracks: TracksView?, subtitles: SubtitleSettingsView? = nil,
+                secondaryGuardDisabled: Bool = false) {
         let heading = kind == .audio ? "Audio" : "Subtitles"
         let kindChanged = title.stringValue != heading
         title.stringValue = heading
         setAccessibilityLabel(heading)
-        let items = TrackMenus.items(kind, tracks)
-        let adjustments = kind == .subtitle ? TrackMenus.adjustments(tracks) : []
+        let items: [TrackMenuItem]
+        let adjustments: [SubtitleAdjustment]
+        if kind == .subtitle, let subtitles {
+            items = TrackMenus.extendedSubtitleItems(subtitles, secondaryGuardDisabled: secondaryGuardDisabled)
+            adjustments = TrackMenus.extendedAdjustments(subtitles)
+        } else {
+            items = TrackMenus.items(kind, tracks)
+            adjustments = kind == .subtitle ? TrackMenus.adjustments(tracks) : []
+        }
         if projectedItems != items || adjustmentRows.count != adjustments.count || kindChanged {
             projectedItems = items
             choiceRows = items.map(makeRow)
@@ -63,16 +71,17 @@ final class TrackPanel: PalettePanel {
             let rowHeights: [CGFloat] = items.map { item in
                 switch item.kind {
                 case .separator: return 1
+                case .sectionHeader: return 22
                 case .placeholder: return 36
-                case .command: return 38
-                case .choice: return kind == .audio ? 54 : 44
+                case .command: return item.detail == nil ? 36 : 46
+                case .choice: return kind == .audio ? 54 : (item.detail == nil ? 40 : 48)
                 }
             }
             var rows: [(NSView, CGFloat)] = [(titleRow, 24)] + Array(zip(choiceRows, rowHeights))
             if !adjustmentRows.isEmpty { rows.append((adjustmentDivider, 1)) }
             rows += adjustmentRows.map { ($0, 38) }
             contents.replaceRows(rows)
-            preferredHeight.constant = contents.frame.height + 16
+            preferredHeight.constant = min(contents.frame.height + 16, 460)
         }
         for (row, adjustment) in zip(adjustmentRows, adjustments) { row.update(adjustment) }
         if kindChanged || isHidden {
@@ -85,6 +94,11 @@ final class TrackPanel: PalettePanel {
         switch item.kind {
         case .separator:
             return PaletteSurface(fill: .borderSubtle)
+        case .sectionHeader:
+            let label = NSTextField(labelWithString: item.title.uppercased())
+            label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+            label.textColor = PaletteRole.textMuted.color
+            return TrackLabelRow(label)
         case .placeholder:
             let label = NSTextField(labelWithString: item.title)
             label.font = .systemFont(ofSize: 12)
@@ -199,10 +213,17 @@ final class TrackRowButton: NSButton {
         let y = bounds.midY
         let path = NSBezierPath()
         if item.kind == .command {
-            path.move(to: NSPoint(x: 10, y: y))
-            path.line(to: NSPoint(x: 20, y: y))
-            path.move(to: NSPoint(x: 15, y: y - 5))
-            path.line(to: NSPoint(x: 15, y: y + 5))
+            if case .addSubtitle = item.action {
+                path.move(to: NSPoint(x: 10, y: y))
+                path.line(to: NSPoint(x: 20, y: y))
+                path.move(to: NSPoint(x: 15, y: y - 5))
+                path.line(to: NSPoint(x: 15, y: y + 5))
+            } else {
+                let up: CGFloat = isFlipped ? -1 : 1
+                path.move(to: NSPoint(x: 13, y: y - 3.5 * up))
+                path.line(to: NSPoint(x: 17, y: y))
+                path.line(to: NSPoint(x: 13, y: y + 3.5 * up))
+            }
         } else if selected {
             let up: CGFloat = isFlipped ? -1 : 1
             path.move(to: NSPoint(x: 10, y: y))

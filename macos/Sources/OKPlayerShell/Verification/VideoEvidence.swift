@@ -10,22 +10,36 @@ struct VideoEvidence {
     let hasPicture: Bool
     let glyphBounds: CGRect?
     let glyphPixels: Int
+    let upperGlyphPixels: Int
+    let yellowGlyphBounds: CGRect?
+    let yellowGlyphPixels: Int
+    let captionBounds: CGRect?
+    let captionPixels: Int
+    let darkBoxPixels: Int
 
     init?(width: Int, height: Int, rgba: [UInt8]) {
         // The render target is sized in pixels. glReadPixels reports rows bottom-up.
         var topDown = Data()
         topDown.reserveCapacity(rgba.count)
         var minX = width, minY = height, maxX = -1, maxY = -1, count = 0
+        var upperCount = 0
+        var yMinX = width, yMinY = height, yMaxX = -1, yMaxY = -1, yCount = 0
         let stride = width * 4
         for y in (0..<height).reversed() {
             let start = y * stride
             topDown.append(contentsOf: rgba[start..<(start + stride)])
             for x in 0..<width {
                 let i = start + x * 4
-                if rgba[i] > 180 && rgba[i + 1] > 180 && rgba[i + 2] > 180 {
+                let r = rgba[i], g = rgba[i + 1], b = rgba[i + 2]
+                if r > 180 && g > 180 && b > 180 {
                     minX = min(minX, x); maxX = max(maxX, x)
                     minY = min(minY, y); maxY = max(maxY, y)
                     count += 1
+                    if y >= height / 2 { upperCount += 1 }
+                } else if r > 180 && g > 180 && b < 110 {
+                    yMinX = min(yMinX, x); yMaxX = max(yMaxX, x)
+                    yMinY = min(yMinY, y); yMaxY = max(yMaxY, y)
+                    yCount += 1
                 }
             }
         }
@@ -44,8 +58,42 @@ struct VideoEvidence {
                 return rgba[offset..<(offset + 3)].contains { $0 > 15 }
             }
         }
-        glyphBounds = count > 0 ? CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1) : nil
+        let whiteBounds = count > 0 ? CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1) : nil
+        let yellowBounds = yCount > 0 ? CGRect(x: yMinX, y: yMinY, width: yMaxX - yMinX + 1, height: yMaxY - yMinY + 1) : nil
+        glyphBounds = whiteBounds
         glyphPixels = count
+        upperGlyphPixels = upperCount
+        yellowGlyphBounds = yellowBounds
+        yellowGlyphPixels = yCount
+        let combined: CGRect?
+        switch (whiteBounds, yellowBounds) {
+        case (let a?, let b?): combined = a.union(b)
+        case (let a?, nil): combined = a
+        case (nil, let b?): combined = b
+        case (nil, nil): combined = nil
+        }
+        captionBounds = combined
+        captionPixels = count + yCount
+
+        var darkCount = 0
+        if let box = combined {
+            let x0 = max(0, Int(box.minX) - 24)
+            let x1 = min(width - 1, Int(box.maxX) + 24)
+            let y0 = max(0, Int(box.minY) - 18)
+            let y1 = min(height - 1, Int(box.maxY) + 18)
+            if x0 <= x1 && y0 <= y1 {
+                for y in y0...y1 {
+                    let rowStart = y * stride
+                    for x in x0...x1 {
+                        let i = rowStart + x * 4
+                        if rgba[i] < 32 && rgba[i + 1] < 32 && rgba[i + 2] < 32 {
+                            darkCount += 1
+                        }
+                    }
+                }
+            }
+        }
+        darkBoxPixels = darkCount
     }
 }
 

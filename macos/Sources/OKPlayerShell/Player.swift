@@ -297,6 +297,25 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settings.onClearHistory = { [weak self] in
             self?.history.requestClearHistory(from: self?.settings.window)
         }
+        settings.onAddSubtitleFile = { [weak self] in
+            _ = self?.tracks.carryOut(TrackMenus.addSubtitle)
+        }
+        if verification?.control == "subtitle_style_apply_disabled" {
+            settings.writeSubtitleSettings = { [weak self] patch in
+                guard let self else { return .failure(SessionClientError(description: "No settings")) }
+                if patch.style != nil || patch.scale != nil || patch.position != nil {
+                    var fake = self.settings.subtitleSettings
+                    if let scale = patch.scale { fake.scale = scale }
+                    if let position = patch.position { fake.position = position }
+                    if let style = patch.style {
+                        fake.style = style
+                        fake.styleLabel = style == "Contrast" ? "High contrast" : style
+                    }
+                    return .success(fake)
+                }
+                return self.settings.saveSubtitleSettings(patch)
+            }
+        }
         settings.probeIntegration = { [weak self] in
             guard let self else { return IntegrationProbe() }
             var probe = self.integrationProbe.collect(
@@ -354,6 +373,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .tracks(let view)? = client?.query(.tracks) else { return nil }
             return view
         }
+        tracks.querySubtitles = { [weak client] in
+            guard case .subtitleSettings(let view)? = client?.query(.subtitleSettings) else { return nil }
+            return view
+        }
+        tracks.searchSubtitles = { [weak client] query in
+            guard case .subtitleSearch(let view)? = client?.query(.subtitleSearch(query: query)) else { return nil }
+            return view
+        }
+        tracks.openSubtitleSettings = { [weak self] in
+            guard let self else { return }
+            self.settings.show(page: .subtitles, rememberFrame: self.verification == nil && !self.smoke)
+        }
+        tracks.verifySecondaryGuardDisabled = verification?.control == "subtitle_secondary_guard_disabled"
         tracks.holdControls = { [weak self] hold in
             guard let self, self.verification?.control != "track_pin_disabled" else { return }
             self.osc.setPinned(hold, by: .tracks)
@@ -619,6 +651,20 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if batch.events.contains(.replayCacheChanged) {
             settings.refreshReplayCache()
+        }
+        let subtitleSnapshotChanged = batch.events.contains { event in
+            if case .subtitlesChanged = event { return true }
+            guard case .snapshotChanged(let changes) = event else { return false }
+            return changes.contains { change in
+                switch change {
+                case .tracks, .subtitleDelay, .source, .status: return true
+                default: return false
+                }
+            }
+        }
+        if subtitleSnapshotChanged {
+            settings.refreshSubtitles()
+            tracks.refreshPanel()
         }
         commands.invalidate()
         playlist.state = client.store.playlist

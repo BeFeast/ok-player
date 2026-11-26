@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "subtitles": {
+      "result": {
+        "unavailable": {
+          "message": "Scribe subtitle generation is coming later. No network request will be made."
+        }
+      }
+    }
+  }
+}

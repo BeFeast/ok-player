@@ -58,6 +58,18 @@ pub struct ScreenshotSettingsPatch {
     pub directory: Option<Option<PathBuf>>,
 }
 
+/// Scoped edits to the Subtitles section of the shared settings document.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubtitleSettingsPatch {
+    pub scale: Option<f64>,
+    pub position: Option<i64>,
+    pub style: Option<String>,
+    /// `None` leaves the default language unchanged; `Some(None)` clears to Auto;
+    /// `Some(Some(value))` stores normalized preferred language codes.
+    pub default_language: Option<Option<String>>,
+    pub auto_load_external: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct SettingsStore {
     path: PathBuf,
@@ -218,6 +230,16 @@ impl SettingsStore {
 
     pub fn subtitle_style(&self) -> &'static SubtitleStyle {
         subtitle_style::from_key(self.data.subtitles.style.as_deref())
+    }
+
+    pub fn subtitle_default_language(&self) -> Option<String> {
+        subtitle_style::normalize_language_preference(
+            self.data.subtitles.default_language.as_deref(),
+        )
+    }
+
+    pub fn subtitle_auto_load_external(&self) -> bool {
+        self.data.subtitles.auto_load_external.unwrap_or(true)
     }
 
     pub fn brightness(&self) -> f64 {
@@ -955,6 +977,131 @@ impl SettingsStore {
                             }
                         }
                     }
+                }
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
+    /// Edit only the on-disk subtitle defaults and return a new, clean view of
+    /// the profile. Unrelated sections and fields of a canonical document are
+    /// preserved. Rejects non-finite scale before writing.
+    pub fn edit_subtitles_at(
+        path: PathBuf,
+        patch: SubtitleSettingsPatch,
+    ) -> io::Result<(Self, bool)> {
+        let normalized_scale = match patch.scale {
+            Some(scale) if scale.is_finite() => Some(subtitle_style::normalized_scale(Some(scale))),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "subtitle scale must be finite",
+                ));
+            }
+            None => None,
+        };
+        let normalized_position = patch
+            .position
+            .map(|pos| subtitle_style::normalized_position(Some(pos)));
+        let normalized_style = patch
+            .style
+            .as_deref()
+            .map(|key| subtitle_style::from_key(Some(key)).key.to_owned());
+        let normalized_language = patch
+            .default_language
+            .as_ref()
+            .map(|choice| subtitle_style::normalize_language_preference(choice.as_deref()));
+
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+
+        let current = Self {
+            path: path.clone(),
+            data: data.clone(),
+            dirty: false,
+        };
+        let mut changed = false;
+        if let Some(scale) = normalized_scale
+            && current.subtitle_scale() != scale
+        {
+            data.subtitles.scale = Some(scale);
+            changed = true;
+        }
+        if let Some(position) = normalized_position
+            && current.subtitle_position() != position
+        {
+            data.subtitles.position = Some(position);
+            changed = true;
+        }
+        if let Some(ref style) = normalized_style
+            && current.subtitle_style().key != style
+        {
+            data.subtitles.style = Some(style.clone());
+            changed = true;
+        }
+        if let Some(ref language) = normalized_language
+            && current.subtitle_default_language() != *language
+        {
+            data.subtitles.default_language = language.clone();
+            changed = true;
+        }
+        if let Some(auto_load) = patch.auto_load_external
+            && current.subtitle_auto_load_external() != auto_load
+        {
+            data.subtitles.auto_load_external = Some(auto_load);
+            changed = true;
+        }
+
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["subtitles"].is_object() {
+                    raw["subtitles"] = serde_json::json!({});
+                }
+                if let Some(scale) = normalized_scale {
+                    raw["subtitles"]["scale"] = scale.into();
+                }
+                if let Some(position) = normalized_position {
+                    raw["subtitles"]["position"] = position.into();
+                }
+                if let Some(style) = normalized_style {
+                    raw["subtitles"]["style"] = style.into();
+                }
+                if let Some(language) = normalized_language {
+                    match language {
+                        Some(code) => raw["subtitles"]["default_language"] = code.into(),
+                        None => {
+                            if let Some(object) = raw["subtitles"].as_object_mut() {
+                                object.remove("default_language");
+                            }
+                        }
+                    }
+                }
+                if let Some(auto_load) = patch.auto_load_external {
+                    raw["subtitles"]["auto_load_external"] = auto_load.into();
                 }
                 Self::write_document(&path, &raw)?;
             } else {
@@ -2026,5 +2173,75 @@ mod tests {
         assert!(changed);
         assert!(store.gapless_enabled(GaplessPlaybackCapability::Available));
         assert!(!store.gapless_enabled(GaplessPlaybackCapability::Deferred));
+    }
+
+    #[test]
+    fn edit_subtitles_at_persists_scoped_defaults_and_preserves_other_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "version": 2,
+                "appearance": { "theme": "Light" },
+                "custom": { "keep": true }
+            }"#,
+        )
+        .unwrap();
+
+        let (store, changed) = SettingsStore::edit_subtitles_at(
+            path.clone(),
+            SubtitleSettingsPatch {
+                scale: Some(1.4),
+                position: Some(90),
+                style: Some("Classic".to_owned()),
+                default_language: Some(Some(" ru, RUS , ru ".to_owned())),
+                auto_load_external: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(store.subtitle_scale(), 1.4);
+        assert_eq!(store.subtitle_position(), 90);
+        assert_eq!(store.subtitle_style().key, "Classic");
+        assert_eq!(store.subtitle_default_language().as_deref(), Some("ru,rus"));
+        assert!(!store.subtitle_auto_load_external());
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["appearance"]["theme"], "Light");
+        assert_eq!(saved["custom"]["keep"], true);
+        assert_eq!(saved["subtitles"]["scale"], 1.4);
+        assert_eq!(saved["subtitles"]["position"], 90);
+        assert_eq!(saved["subtitles"]["style"], "Classic");
+        assert_eq!(saved["subtitles"]["default_language"], "ru,rus");
+        assert_eq!(saved["subtitles"]["auto_load_external"], false);
+
+        // Clearing default_language removes the key and returns Auto (None).
+        let (cleared, cleared_changed) = SettingsStore::edit_subtitles_at(
+            path.clone(),
+            SubtitleSettingsPatch {
+                default_language: Some(None),
+                ..SubtitleSettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(cleared_changed);
+        assert_eq!(cleared.subtitle_default_language(), None);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["subtitles"].get("default_language").is_none());
+
+        // Non-finite scale is rejected without touching the file.
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            SettingsStore::edit_subtitles_at(
+                path.clone(),
+                SubtitleSettingsPatch {
+                    scale: Some(f64::NAN),
+                    ..SubtitleSettingsPatch::default()
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 }

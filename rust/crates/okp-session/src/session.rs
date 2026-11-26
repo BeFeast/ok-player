@@ -30,7 +30,12 @@ use okp_core::screenshot::{
 };
 use okp_core::seek_readout::{self, PendingNav};
 use okp_core::settings::ScreenshotFormat;
-use okp_core::settings_store::{PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore};
+use okp_core::settings_store::{
+    PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore, SubtitleSettingsPatch,
+};
+use okp_core::subtitle_search::SubtitleSearchSource;
+use okp_core::subtitle_style;
+use okp_core::subtitle_tracks;
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
@@ -67,6 +72,7 @@ use crate::seek_details::{
 };
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState};
+use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
 use crate::url_resolve::SessionUrlResolver;
@@ -185,6 +191,8 @@ struct State {
     screenshots: SessionScreenshots,
     /// Portable interval clip/GIF export worker and job state.
     clip_export: SessionClipExport,
+    /// Global default subtitle scale from settings.json, restored when opening a fresh file.
+    default_subtitle_scale: Option<f64>,
     /// Asynchronous Save Video coordinator (download, staging, copy, privacy-aware store).
     save_video: SessionSaveVideo,
 }
@@ -355,6 +363,8 @@ impl Session {
             SettingsStore::replay_cache_max_bytes,
         );
         let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
+        let mut initial_tracks = TrackState::default();
+        let mut default_subtitle_scale = None;
         if let Some(store) = settings.as_ref() {
             history.set_resume_enabled(store.resume_enabled());
             playlist.apply_defaults(
@@ -370,6 +380,24 @@ impl Session {
                     0,
                 );
             }
+            let sub_scale = store.subtitle_scale();
+            default_subtitle_scale = Some(sub_scale);
+            if (sub_scale - subtitle_style::DEFAULT_SCALE).abs() >= 0.005 {
+                let _ = engine.forward(&Command::SetSubtitleScale { scale: sub_scale }, 0);
+                initial_tracks.set_asked_scale(sub_scale);
+            }
+            let sub_position = store.subtitle_position();
+            if sub_position != subtitle_style::DEFAULT_POSITION {
+                let _ = engine.set_subtitle_position(sub_position as f64);
+            }
+            let _ = engine.set_subtitle_style(store.subtitle_style().options);
+            let explicit_slang = mpv_options
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("slang"));
+            if !explicit_slang && let Some(languages) = store.subtitle_default_language() {
+                let _ = engine.set_subtitle_language_preference(&languages);
+            }
+            let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
@@ -389,7 +417,7 @@ impl Session {
                 history,
                 volume: VolumeTarget::default(),
                 status: StatusState::default(),
-                tracks: TrackState::default(),
+                tracks: initial_tracks,
                 lyrics: SessionLyrics::new(
                     Arc::new(move || lyrics_signal.notify()),
                     cache_dir.clone(),
@@ -430,6 +458,7 @@ impl Session {
                     cache_dir,
                 ),
                 clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
+                default_subtitle_scale,
                 save_video: SessionSaveVideo::new(
                     data_dir,
                     Arc::new(move || save_video_signal.notify()),
@@ -787,6 +816,12 @@ impl Session {
                 return result;
             }
             Route::ClipExport(action) => state.dispatch_clip_export(engine, action),
+            Route::Subtitles(action) => {
+                drop(state);
+                let result = self.dispatch_subtitles(action);
+                self.shared.signal.notify();
+                return result;
+            }
             Route::SaveVideo(action) => {
                 let result = state.dispatch_save_video(action);
                 drop(state);
@@ -866,6 +901,28 @@ impl Session {
             Query::Tracks {} => self.with_refreshed_state(|state, snapshot| QueryResult::Tracks {
                 tracks: state.tracks.view(snapshot),
             }),
+            Query::SubtitleSettings {} => self.with_refreshed_state(|state, snapshot| {
+                let settings_guard = lock(&self.settings);
+                QueryResult::SubtitleSettings {
+                    settings: subtitles::project_settings_view(
+                        settings_guard.as_ref(),
+                        &state.tracks,
+                        snapshot,
+                        state.history.is_private(),
+                    ),
+                }
+            }),
+            Query::SubtitleSearch { query, limit } => {
+                self.with_refreshed_state(|state, snapshot| QueryResult::SubtitleSearch {
+                    search: subtitles::search_cues(
+                        &state.tracks,
+                        snapshot,
+                        state.source_generation,
+                        query,
+                        *limit,
+                    ),
+                })
+            }
             Query::Playlist {} => QueryResult::Playlist {
                 playlist: lock(&self.shared.state).playlist.state(),
             },
@@ -1202,6 +1259,438 @@ impl Session {
                 let request_id = state.screenshots.start_clipboard(context);
                 DispatchResult::Screenshot {
                     result: ScreenshotActionResult::Started { request_id },
+                }
+            }
+        }
+    }
+
+    fn dispatch_subtitles(&self, action: &SubtitleAction) -> DispatchResult {
+        let engine = &*self.shared.engine;
+        match action {
+            SubtitleAction::SelectSecondary { id } => {
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let snapshot = state.queue.published().clone();
+                if !matches!(snapshot.status, Status::Playing | Status::Paused) {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unavailable {
+                            message: "Open media before choosing a secondary subtitle.".to_owned(),
+                        },
+                    };
+                }
+                let current_secondary = state.tracks.effective_secondary_subtitle_id(&snapshot);
+                if let Some(track_id) = *id {
+                    let Some(track) = snapshot
+                        .tracks
+                        .iter()
+                        .find(|track| track.kind == TrackKind::Subtitle && track.id == track_id)
+                    else {
+                        return DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Unavailable {
+                                message: "That subtitle track is no longer available.".to_owned(),
+                            },
+                        };
+                    };
+                    if subtitle_tracks::is_primary_subtitle(
+                        track.id,
+                        track.selected,
+                        current_secondary,
+                    ) {
+                        return DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Unavailable {
+                                message: "That track is already selected as the primary subtitle."
+                                    .to_owned(),
+                            },
+                        };
+                    }
+                }
+                if current_secondary == *id {
+                    let view = subtitles::project_settings_view(
+                        lock(&self.settings).as_ref(),
+                        &state.tracks,
+                        &snapshot,
+                        state.history.is_private(),
+                    );
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unchanged {
+                            message: "Secondary subtitle unchanged.".to_owned(),
+                            settings: Box::new(view),
+                        },
+                    };
+                }
+                if let Err(message) = engine.select_secondary_subtitle(*id) {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed { message },
+                    };
+                }
+                state.tracks.set_asked_secondary(*id);
+                state.history.record_secondary_subtitle(*id, Instant::now());
+                state.queue.push_once(Event::SubtitlesChanged {});
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    &snapshot,
+                    state.history.is_private(),
+                );
+                let message = if id.is_some() {
+                    format!("Secondary subtitle: {}", view.secondary_label)
+                } else {
+                    "Secondary subtitle off".to_owned()
+                };
+                DispatchResult::Subtitles {
+                    result: SubtitleActionResult::Done {
+                        message,
+                        settings: Box::new(view),
+                    },
+                }
+            }
+            SubtitleAction::UpdateSettings {
+                scale,
+                position,
+                style,
+                default_language,
+                clear_default_language,
+                auto_load_external,
+            } => {
+                if scale.is_some_and(|value| !value.is_finite()) {
+                    return DispatchResult::Rejected {
+                        reason: RejectReason::NotFinite,
+                        message: RejectReason::NotFinite.describe().to_owned(),
+                    };
+                }
+                let language_patch = if *clear_default_language {
+                    Some(None)
+                } else {
+                    default_language.clone().map(Some)
+                };
+                let patch = SubtitleSettingsPatch {
+                    scale: *scale,
+                    position: *position,
+                    style: style.clone(),
+                    default_language: language_patch,
+                    auto_load_external: *auto_load_external,
+                };
+                // Keep the persisted defaults and their live application ordered with opens
+                // and other subtitle edits.
+                let mut state = lock(&self.shared.state);
+                let (changed, saved_scale, saved_pos, saved_style, saved_lang, saved_autoload) = {
+                    let mut guard = lock(&self.settings);
+                    match subtitles::save_subtitle_settings(guard.as_mut(), patch) {
+                        Ok(changed) => {
+                            let store = guard.as_ref().expect("settings store present on Ok");
+                            (
+                                changed,
+                                store.subtitle_scale(),
+                                store.subtitle_position(),
+                                store.subtitle_style(),
+                                store.subtitle_default_language(),
+                                store.subtitle_auto_load_external(),
+                            )
+                        }
+                        Err(message) => {
+                            return DispatchResult::Subtitles {
+                                result: SubtitleActionResult::Failed { message },
+                            };
+                        }
+                    }
+                };
+
+                let mut apply_error: Option<String> = None;
+                if style.is_some()
+                    && let Err(error) = engine.set_subtitle_style(saved_style.options)
+                {
+                    apply_error = Some(error);
+                }
+                if position.is_some()
+                    && let Err(error) = engine.set_subtitle_position(saved_pos as f64)
+                {
+                    apply_error = apply_error.or(Some(error));
+                }
+                if scale.is_some() {
+                    state.default_subtitle_scale = Some(saved_scale);
+                    match engine.forward(&Command::SetSubtitleScale { scale: saved_scale }, 0) {
+                        Ok(_) => state.tracks.set_asked_scale(saved_scale),
+                        Err(error) => apply_error = apply_error.or(Some(error)),
+                    }
+                }
+                if (default_language.is_some() || *clear_default_language)
+                    && let Err(error) =
+                        engine.set_subtitle_language_preference(saved_lang.as_deref().unwrap_or(""))
+                {
+                    apply_error = apply_error.or(Some(error));
+                }
+                if auto_load_external.is_some()
+                    && let Err(error) = engine.set_external_subtitle_autoload(saved_autoload)
+                {
+                    apply_error = apply_error.or(Some(error));
+                }
+
+                state.refresh(engine, Instant::now());
+                let snapshot = state.queue.published().clone();
+                if changed || scale.is_some() || position.is_some() || style.is_some() {
+                    state.queue.push_once(Event::SubtitlesChanged {});
+                }
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    &snapshot,
+                    state.history.is_private(),
+                );
+                if let Some(message) = apply_error {
+                    let message = if changed {
+                        format!(
+                            "Subtitle defaults were saved. Some changes could not be applied live. {message}"
+                        )
+                    } else {
+                        message
+                    };
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed { message },
+                    };
+                }
+                let result = if changed {
+                    SubtitleActionResult::Done {
+                        message: "Subtitle settings updated".to_owned(),
+                        settings: Box::new(view),
+                    }
+                } else {
+                    SubtitleActionResult::Unchanged {
+                        message: "Subtitle settings unchanged".to_owned(),
+                        settings: Box::new(view),
+                    }
+                };
+                DispatchResult::Subtitles { result }
+            }
+            SubtitleAction::CycleStyle {} => {
+                let next_key = {
+                    let guard = lock(&self.settings);
+                    let current = guard
+                        .as_ref()
+                        .map_or(&subtitle_style::DEFAULT, SettingsStore::subtitle_style);
+                    subtitle_style::next(current).key.to_owned()
+                };
+                self.dispatch_subtitles(&SubtitleAction::UpdateSettings {
+                    scale: None,
+                    position: None,
+                    style: Some(next_key),
+                    default_language: None,
+                    clear_default_language: false,
+                    auto_load_external: None,
+                })
+            }
+            SubtitleAction::StepCue { direction } => {
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let snapshot = state.queue.published().clone();
+                if !matches!(snapshot.status, Status::Playing | Status::Paused) {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unavailable {
+                            message: "Open media before stepping between subtitle cues.".to_owned(),
+                        },
+                    };
+                }
+                let secondary_id = state.tracks.effective_secondary_subtitle_id(&snapshot);
+                let has_primary = subtitle_tracks::has_primary_subtitle(
+                    snapshot
+                        .tracks
+                        .iter()
+                        .filter(|track| track.kind == TrackKind::Subtitle)
+                        .map(|track| (track.id, track.selected)),
+                    secondary_id,
+                );
+                if !has_primary {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unavailable {
+                            message: "Select a subtitle track to jump between cues.".to_owned(),
+                        },
+                    };
+                }
+                let delay = state.tracks.delay(snapshot.subtitle_delay);
+                let position = snapshot.time_pos.unwrap_or(0.0);
+                let search_source =
+                    subtitles::resolve_search_source(&state.tracks, &snapshot, secondary_id);
+                if let SubtitleSearchSource::Available(path) = search_source
+                    && let Ok(maybe_target) =
+                        subtitles::resolve_external_cue_step(&path, position, delay, *direction)
+                {
+                    let Some(target) = maybe_target else {
+                        return DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Unavailable {
+                                message: match direction {
+                                    SubtitleCueStep::Previous => "No previous subtitle cue",
+                                    SubtitleCueStep::Next => "No next subtitle cue",
+                                }
+                                .to_owned(),
+                            },
+                        };
+                    };
+                    let seek = Command::Seek {
+                        seconds: target,
+                        mode: SeekMode::Absolute,
+                        precision: SeekPrecision::Exact,
+                    };
+                    let seek_result = state.forward(engine, &seek);
+                    let view = subtitles::project_settings_view(
+                        lock(&self.settings).as_ref(),
+                        &state.tracks,
+                        state.queue.published(),
+                        state.history.is_private(),
+                    );
+                    return match seek_result {
+                        DispatchResult::Accepted { .. }
+                        | DispatchResult::Applied {}
+                        | DispatchResult::NoOp {} => DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Done {
+                                message: format!(
+                                    "Jumped to {}",
+                                    okp_core::time_code::format(target)
+                                ),
+                                settings: Box::new(view),
+                            },
+                        },
+                        DispatchResult::Rejected { message, .. }
+                        | DispatchResult::Failed { message, .. } => DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Failed { message },
+                        },
+                        _ => DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Done {
+                                message: format!(
+                                    "Jumped to {}",
+                                    okp_core::time_code::format(target)
+                                ),
+                                settings: Box::new(view),
+                            },
+                        },
+                    };
+                }
+                let step = match direction {
+                    SubtitleCueStep::Previous => -1,
+                    SubtitleCueStep::Next => 1,
+                };
+                if let Err(message) = engine.seek_subtitle_cue(step, 0) {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed { message },
+                    };
+                }
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    &snapshot,
+                    state.history.is_private(),
+                );
+                let message = match direction {
+                    SubtitleCueStep::Previous => "Previous subtitle cue",
+                    SubtitleCueStep::Next => "Next subtitle cue",
+                };
+                DispatchResult::Subtitles {
+                    result: SubtitleActionResult::Done {
+                        message: message.to_owned(),
+                        settings: Box::new(view),
+                    },
+                }
+            }
+            SubtitleAction::SeekToCue {
+                start_seconds,
+                context,
+            } => {
+                if !start_seconds.is_finite() {
+                    return DispatchResult::Rejected {
+                        reason: RejectReason::NotFinite,
+                        message: RejectReason::NotFinite.describe().to_owned(),
+                    };
+                }
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let snapshot = state.queue.published().clone();
+                if !matches!(snapshot.status, Status::Playing | Status::Paused) {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unavailable {
+                            message: "Open media before jumping to a subtitle cue.".to_owned(),
+                        },
+                    };
+                }
+                if state.source_generation != context.source_generation
+                    || subtitles::primary_track_id(&state.tracks, &snapshot)
+                        != Some(context.track_id)
+                {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Unavailable {
+                            message: "The subtitle track changed. Search the current track again."
+                                .to_owned(),
+                        },
+                    };
+                }
+                let delay = state.tracks.delay(snapshot.subtitle_delay);
+                let Some(target) =
+                    okp_core::subtitle_search::delayed_cue_seek_target(*start_seconds, delay)
+                else {
+                    return DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed {
+                            message: "Could not seek to subtitle cue.".to_owned(),
+                        },
+                    };
+                };
+                let seek = Command::Seek {
+                    seconds: target,
+                    mode: SeekMode::Absolute,
+                    precision: SeekPrecision::Exact,
+                };
+                let seek_result = state.forward(engine, &seek);
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    state.queue.published(),
+                    state.history.is_private(),
+                );
+                match seek_result {
+                    DispatchResult::Accepted { .. }
+                    | DispatchResult::Applied {}
+                    | DispatchResult::NoOp {} => DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Done {
+                            message: format!("Jumped to {}", okp_core::time_code::format(target)),
+                            settings: Box::new(view),
+                        },
+                    },
+                    DispatchResult::Rejected { message, .. }
+                    | DispatchResult::Failed { message, .. } => DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed { message },
+                    },
+                    _ => DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Done {
+                            message: format!("Jumped to {}", okp_core::time_code::format(target)),
+                            settings: Box::new(view),
+                        },
+                    },
+                }
+            }
+            SubtitleAction::AttemptScribe {} => {
+                let state = lock(&self.shared.state);
+                let snapshot = state.queue.published();
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    snapshot,
+                    state.history.is_private(),
+                );
+                DispatchResult::Subtitles {
+                    result: SubtitleActionResult::Unavailable {
+                        message: view.scribe.message,
+                    },
+                }
+            }
+            SubtitleAction::AttemptOnlineSearch {} => {
+                let state = lock(&self.shared.state);
+                let snapshot = state.queue.published();
+                let view = subtitles::project_settings_view(
+                    lock(&self.settings).as_ref(),
+                    &state.tracks,
+                    snapshot,
+                    state.history.is_private(),
+                );
+                DispatchResult::Subtitles {
+                    result: SubtitleActionResult::Unavailable {
+                        message: view.online_search.message,
+                    },
                 }
             }
         }
@@ -2584,6 +3073,10 @@ impl State {
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
         let mut replay_format_selector: Option<String> = None;
         let is_private = self.history.is_private();
+        let current_secondary_id = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        let mut cleared_secondary = false;
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
@@ -2653,6 +3146,19 @@ impl State {
                         .forward(&command, request_id)
                         .map(|entry| load = entry)
                 }
+                Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id: Some(track_id),
+                } if current_secondary_id == Some(*track_id) => {
+                    engine.select_secondary_subtitle(None)?;
+                    let result = engine.forward(&command, request_id);
+                    if result.is_ok() {
+                        cleared_secondary = true;
+                    } else {
+                        let _ = engine.select_secondary_subtitle(current_secondary_id);
+                    }
+                    result.map(|entry| load = entry)
+                }
                 _ => engine
                     .forward(&command, request_id)
                     .map(|entry| load = entry),
@@ -2662,6 +3168,29 @@ impl State {
             self.track_load(&command, outcome, load);
             if matches!(outcome, CommandOutcome::Accepted { .. }) {
                 self.tracks.forwarded(&command);
+                if matches!(*command, Command::Open { .. })
+                    && let Some(scale) = self.default_subtitle_scale
+                    && engine
+                        .forward(&Command::SetSubtitleScale { scale }, 0)
+                        .is_ok()
+                {
+                    self.tracks.set_asked_scale(scale);
+                }
+                if cleared_secondary {
+                    self.tracks.set_asked_secondary(None);
+                    self.history.record_secondary_subtitle(None, Instant::now());
+                }
+                if matches!(
+                    *command,
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        ..
+                    } | Command::SetSubtitleDelay { .. }
+                        | Command::SetSubtitleScale { .. }
+                        | Command::AddSubtitle { .. }
+                ) {
+                    self.queue.push_once(Event::SubtitlesChanged {});
+                }
             }
         } else if matches!(*command, Command::SetVolume { .. }) {
             self.volume.forget();
@@ -3354,6 +3883,12 @@ mod tests {
         frame_steps: Mutex<Vec<bool>>,
         screenshots: Mutex<Vec<(bool, u64)>>,
         screenshot_refuse: Mutex<Option<String>>,
+        secondary_subtitles: Mutex<Vec<Option<i64>>>,
+        subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
+        subtitle_positions: Mutex<Vec<f64>>,
+        subtitle_languages: Mutex<Vec<String>>,
+        subtitle_autoloads: Mutex<Vec<bool>>,
+        subtitle_cue_steps: Mutex<Vec<i32>>,
     }
 
     impl FakeState {
@@ -3460,6 +3995,60 @@ mod tests {
                 return Err(message);
             }
             lock(&self.0.screenshots).push((include_subtitles, request_id));
+            Ok(())
+        }
+
+        fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.secondary_subtitles).push(id);
+            lock(&self.0.observation).secondary_subtitle_id = id;
+            Ok(())
+        }
+
+        fn set_subtitle_style(&self, options: &[(&str, &str)]) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.subtitle_styles).push(
+                options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            );
+            Ok(())
+        }
+
+        fn set_subtitle_position(&self, position: f64) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.subtitle_positions).push(position);
+            Ok(())
+        }
+
+        fn set_subtitle_language_preference(&self, languages: &str) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.subtitle_languages).push(languages.to_owned());
+            Ok(())
+        }
+
+        fn set_external_subtitle_autoload(&self, enabled: bool) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.subtitle_autoloads).push(enabled);
+            Ok(())
+        }
+
+        fn seek_subtitle_cue(&self, step: i32, _request_id: u64) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.subtitle_cue_steps).push(step);
             Ok(())
         }
 
@@ -4562,6 +5151,8 @@ mod tests {
     mod seek_details;
     /// The status surface and notices through the session.
     mod status;
+    /// Subtitle settings, secondary tracks, cue navigation, search, and providers.
+    mod subtitles;
     /// The track menus, the subtitle delay and size through the session.
     mod tracks;
 

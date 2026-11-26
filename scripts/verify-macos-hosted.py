@@ -29,6 +29,8 @@ CONTROLS = {
     "osc-status": "copy_details_disabled",
     "settings-shell-appearance": "appearance_persistence_disabled",
     "settings-playback": "playback_persistence_disabled",
+    "settings-subtitles": "subtitle_style_apply_disabled",
+    "subtitle-extended": "subtitle_secondary_guard_disabled",
     "updates-status": "bad_manifest_signature",
     "audio-switcher": "track_pin_disabled",
     "queue-show": "queue_pin_disabled",

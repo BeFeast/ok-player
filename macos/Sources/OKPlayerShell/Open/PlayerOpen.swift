@@ -184,7 +184,7 @@ extension PlayerApp {
             // session's failure card, as for any open (Status/).
             statusLayer.opened(result)
             switch result {
-            case .rejected, .failed, .noOp:
+            case .rejected, .failed, .noOp, .subtitles:
                 return false
             case .accepted, .applied, .perform, .history, .chapters, .seekDetails, .screenshot, .clipExport, .saveVideo:
                 showOpening(title)

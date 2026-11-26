@@ -42,6 +42,7 @@ impl Store {
                 | Event::SeekDetailsChanged {}
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }
+                | Event::SubtitlesChanged {}
                 | Event::ClipExportChanged {}
                 | Event::SaveVideo { .. } => {}
             }

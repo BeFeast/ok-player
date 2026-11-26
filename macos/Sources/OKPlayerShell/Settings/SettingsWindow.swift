@@ -24,6 +24,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var shownHistoryEntryCount: UInt64 = 0
     private(set) var playbackState: PlaybackSettingsState
     private(set) var playbackPane: PlaybackSettingsPane?
+    private(set) var subtitleSettings: SubtitleSettingsView = .default
+    private(set) var subtitlesPane: SubtitlesSettingsPane?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
@@ -34,6 +36,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private var saveProblem: String?
     private var privacyProblem: String?
     private var playbackProblem: String?
+    private var subtitleProblem: String?
     private var screenshotProblem: String?
     private var integrationProblem: String?
     private var replayCacheProblem: String?
@@ -43,6 +46,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onSelectRetention: ((HistoryRetention) -> Void)?
     var onClearHistory: (() -> Void)?
     var onUpdatePlayback: ((PlaybackSettingsPatch) -> Void)?
+    var onUpdateSubtitles: ((SubtitleSettingsPatch) -> Void)?
+    var onSelectPrimarySubtitle: ((Int64?) -> Void)?
+    var onSelectSecondarySubtitle: ((Int64?) -> Void)?
+    var onStepSubtitleDelay: ((Bool) -> Void)?
+    var onResetSubtitleDelay: (() -> Void)?
+    var onAddSubtitleFile: (() -> Void)?
+    var onAttemptScribe: (() -> Void)?
+    var onAttemptOnlineSearch: (() -> Void)?
     var onSelectScreenshotFormat: ((ScreenshotFormat) -> Void)?
     var onChooseScreenshotDirectory: (() -> Void)?
     var onResetScreenshotDirectory: (() -> Void)?
@@ -161,6 +172,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let hits = search(text)
         aboutPane = nil
         playbackPane = nil
+        subtitlesPane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -206,6 +218,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
         aboutPane = nil
         playbackPane = nil
+        subtitlesPane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -216,6 +229,19 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.show(playbackState, problem: playbackProblem)
             pane.onUpdate = { [weak self] patch in self?.onUpdatePlayback?(patch) }
             playbackPane = pane
+            content.setRows([pane])
+        } else if destination.available && selectedPage == .subtitles {
+            let pane = SubtitlesSettingsPane(view: subtitleSettings)
+            pane.show(subtitleSettings, problem: subtitleProblem)
+            pane.onUpdate = { [weak self] patch in self?.onUpdateSubtitles?(patch) }
+            pane.onSelectPrimary = { [weak self] id in self?.onSelectPrimarySubtitle?(id) }
+            pane.onSelectSecondary = { [weak self] id in self?.onSelectSecondarySubtitle?(id) }
+            pane.onStepDelay = { [weak self] later in self?.onStepSubtitleDelay?(later) }
+            pane.onResetDelay = { [weak self] in self?.onResetSubtitleDelay?() }
+            pane.onAddSubtitle = { [weak self] in self?.onAddSubtitleFile?() }
+            pane.onAttemptScribe = { [weak self] in self?.onAttemptScribe?() }
+            pane.onAttemptOnlineSearch = { [weak self] in self?.onAttemptOnlineSearch?() }
+            subtitlesPane = pane
             content.setRows([pane])
         } else if destination.available && selectedPage == .video {
             let pane = VideoSettingsPane(view: screenshotSettings)
@@ -332,6 +358,16 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackState = state
         playbackProblem = problem
         playbackPane?.show(state, problem: problem)
+    }
+
+    func showSubtitles(_ view: SubtitleSettingsView, problem: String?) {
+        subtitleSettings = view
+        subtitleProblem = problem
+        subtitlesPane?.show(view, problem: problem)
+    }
+
+    func showSubtitlesFeedback(_ message: String?) {
+        subtitlesPane?.showFeedback(message)
     }
 
     func showScreenshots(_ view: ScreenshotSettingsView, problem: String?) {

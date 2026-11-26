@@ -5,7 +5,7 @@
     "sections": [
       {"id":"appearance","title":"Appearance","available":true},
       {"id":"playback","title":"Playback","available":true},
-      {"id":"subtitles","title":"Subtitles","available":false},
+      {"id":"subtitles","title":"Subtitles","available":true},
       {"id":"video","title":"Video","available":true},
       {"id":"audio","title":"Audio","available":false},
       {"id":"shortcuts","title":"Shortcuts","available":false},

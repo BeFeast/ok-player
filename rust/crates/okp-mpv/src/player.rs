@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -1375,6 +1375,8 @@ pub struct Mpv {
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
     discover_sidecars: bool,
+    native_subtitle_autoload: String,
+    auto_load_external_subtitles: Arc<AtomicBool>,
     #[cfg(debug_assertions)]
     blocking_read_guard: crate::guard::BlockingReadGuard,
 }
@@ -1470,6 +1472,8 @@ impl Mpv {
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
             discover_sidecars: true,
+            native_subtitle_autoload: "exact".to_owned(),
+            auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             #[cfg(debug_assertions)]
             blocking_read_guard: Default::default(),
         };
@@ -1494,6 +1498,9 @@ impl Mpv {
         self.discover_sidecars = !options
             .iter()
             .any(|(name, _)| name == "sub-auto" || name.starts_with("sub-file-paths"));
+        if let Some((_, value)) = options.iter().rev().find(|(name, _)| name == "sub-auto") {
+            self.native_subtitle_autoload.clone_from(value);
+        }
         // Preserve authored ASS/SSA styling. `scale` is deliberate: mpv keeps
         // script fonts, colors, inline layout, and signs, but still honors OK
         // Player's explicit sub-scale/sub-pos controls. Older supported libmpv
@@ -1565,7 +1572,10 @@ impl Mpv {
     pub fn start_event_pump(&mut self) {
         if self.pump.is_none() {
             self.enable_sidecar_discovery();
-            self.pump = Some(EventPump::start(self.handle));
+            self.pump = Some(EventPump::start(
+                self.handle,
+                Arc::clone(&self.auto_load_external_subtitles),
+            ));
         }
     }
 
@@ -1578,13 +1588,17 @@ impl Mpv {
     pub fn start_event_pump_without_audio_devices(&mut self) {
         if self.pump.is_none() {
             self.enable_sidecar_discovery();
-            self.pump = Some(EventPump::start_without_audio_devices(self.handle));
+            self.pump = Some(EventPump::start_without_audio_devices(
+                self.handle,
+                Arc::clone(&self.auto_load_external_subtitles),
+            ));
         }
     }
 
-    fn enable_sidecar_discovery(&self) {
+    fn enable_sidecar_discovery(&mut self) {
+        self.discover_sidecars =
+            self.discover_sidecars && crate::sidecar_subtitles::register(self.handle);
         if self.discover_sidecars
-            && crate::sidecar_subtitles::register(self.handle)
             && let Err(error) = self.set_string_property("options/sub-auto", "no")
         {
             eprintln!("[okp-mpv] could not switch subtitle discovery: {error}");
@@ -1689,6 +1703,13 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::tracks)
+            .unwrap_or_default()
+    }
+
+    pub fn observed_tracks_and_secondary_subtitle(&self) -> (Vec<Track>, Option<i64>) {
+        self.pump
+            .as_ref()
+            .map(EventPump::tracks_and_secondary_subtitle)
             .unwrap_or_default()
     }
 
@@ -1981,6 +2002,15 @@ impl Mpv {
         self.command_async(&["sub-seek", "1"])
     }
 
+    pub fn seek_subtitle_cue_async_with_userdata(
+        &self,
+        step: i32,
+        userdata: u64,
+    ) -> Result<(), MpvError> {
+        let direction = if step < 0 { "-1" } else { "1" };
+        self.command_async_with_userdata(&["sub-seek", direction], userdata)
+    }
+
     pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
         RawReader::new(self.handle).ab_loop_state()
     }
@@ -2152,6 +2182,26 @@ impl Mpv {
     pub fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {
         let value = track_id_or_off(id);
         self.command(&["set", "secondary-sid", &value])
+    }
+
+    /// Set the preferred subtitle language list (`slang`) used by mpv on subsequent opens.
+    /// An empty string clears the preference back to file default.
+    pub fn set_subtitle_language_preference(&self, languages: &str) -> Result<(), MpvError> {
+        self.set_string_property("options/slang", languages.trim())
+    }
+
+    /// Enable or disable automatic loading of external same-stem and tagged sidecar subtitles
+    /// on subsequent opens.
+    pub fn set_external_subtitle_autoload(&self, enabled: bool) -> Result<(), MpvError> {
+        let native = if enabled && (!self.discover_sidecars || self.pump.is_none()) {
+            self.native_subtitle_autoload.as_str()
+        } else {
+            "no"
+        };
+        self.set_string_property("options/sub-auto", native)?;
+        self.auto_load_external_subtitles
+            .store(enabled, Ordering::Release);
+        Ok(())
     }
 
     pub fn select_audio(&self, id: Option<i64>) -> Result<(), MpvError> {

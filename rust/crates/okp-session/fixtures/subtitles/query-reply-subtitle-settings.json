@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "result": {
+    "subtitle_settings": {
+      "settings": {
+        "scale": 1.0,
+        "position": 100,
+        "style": "Default",
+        "style_label": "Default",
+        "default_language": null,
+        "auto_load_external": true,
+        "language_options": [
+          { "value": null, "label": "Auto (file default)" },
+          { "value": "en,eng", "label": "English" }
+        ],
+        "style_options": [
+          { "key": "Default", "label": "Default" },
+          { "key": "Bold", "label": "Bold" },
+          { "key": "Classic", "label": "Classic" },
+          { "key": "Contrast", "label": "High contrast" }
+        ],
+        "has_media": true,
+        "primary_label": "en · SRT · External",
+        "secondary_label": "rus · SRT",
+        "primary_tracks": [
+          { "id": null, "label": "Off", "selected": false },
+          { "id": 1, "label": "en · SRT · External", "selected": true },
+          { "id": 2, "label": "rus · SRT", "selected": false }
+        ],
+        "can_offer_secondary": true,
+        "secondary_tracks": [
+          { "id": null, "label": "Off", "selected": false, "is_primary": false },
+          { "id": 1, "label": "en · SRT · External", "selected": false, "is_primary": true },
+          { "id": 2, "label": "rus · SRT", "selected": true, "is_primary": false }
+        ],
+        "delay": { "value": 0.25, "label": "+250 ms", "reported": 0.25 },
+        "live_scale": { "value": 1.0, "label": "100%", "reported": 1.0 },
+        "preset_applies": true,
+        "preset_hint": "The current SRT track uses the selected OK Player preset.",
+        "can_step_cue": true,
+        "search": {
+          "available": true,
+          "reason": "available",
+          "message": "Search the selected external SRT/LRC subtitle track"
+        },
+        "scribe": {
+          "label": "Generate subtitles…",
+          "badge": "SOON",
+          "message": "Scribe subtitle generation is coming later. No network request will be made.",
+          "available": false
+        },
+        "online_search": {
+          "label": "Search subtitles online…",
+          "badge": "SOON",
+          "message": "Online subtitle search is coming later. No network request will be made.",
+          "available": false
+        }
+      }
+    }
+  }
+}

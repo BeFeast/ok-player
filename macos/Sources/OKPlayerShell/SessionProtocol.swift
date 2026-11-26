@@ -132,6 +132,8 @@ enum Command: Codable, Equatable {
     case screenshot(action: ScreenshotAction)
     /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
     case clipExport(action: ClipExportAction)
+    /// Scoped subtitle settings, secondary track, cue stepping, style cycling, and reserved services.
+    case subtitles(action: SubtitleAction)
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     case saveVideo(action: SaveVideoAction)
 }
@@ -169,6 +171,8 @@ enum DispatchResult: Codable, Equatable {
     case screenshot(result: ScreenshotActionResult)
     /// The answer to a `clip_export` command.
     case clipExport(result: ClipExportActionResult)
+    /// The answer to a `subtitles` command.
+    case subtitles(result: SubtitleActionResult)
     /// The answer to a `save_video` command.
     case saveVideo(result: SaveVideoActionResult)
     /// Carried out by the session itself (a playlist edit, or an open whose
@@ -248,6 +252,10 @@ enum Query: Codable, Equatable {
     case replayCache
     /// Current screenshot format and save folder settings.
     case screenshotSettings
+    /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
+    case subtitleSettings
+    /// Search cues in the active supported external text subtitle track.
+    case subtitleSearch(query: String, limit: UInt32? = nil)
     /// Current Save Video phase, progress, and remembered saved path.
     case saveVideo
 }
@@ -293,6 +301,8 @@ enum QueryResult: Codable, Equatable {
     case integrationStatus(status: IntegrationStatusView)
     case replayCache(replayCache: ReplayCacheView)
     case screenshotSettings(settings: ScreenshotSettingsView)
+    case subtitleSettings(settings: SubtitleSettingsView)
+    case subtitleSearch(search: SubtitleSearchView)
     case saveVideo(state: SaveVideoView)
     case rejected(reason: RejectReason, message: String)
 }
@@ -501,6 +511,8 @@ enum Event: Codable, Equatable {
     case screenshot(event: ScreenshotEvent)
     /// Clip export job state or progress changed; query `clip_export` again.
     case clipExportChanged
+    /// Subtitle defaults, secondary track, or style applicability changed; query `subtitle_settings` again.
+    case subtitlesChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)
 }

@@ -58,6 +58,11 @@ pub use crate::settings::{
 pub use crate::status::{
     FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface,
 };
+pub use crate::subtitles::{
+    SecondaryTrackChoice, SubtitleAction, SubtitleActionResult, SubtitleCueContext,
+    SubtitleCueMatchView, SubtitleCueStep, SubtitleLanguageChoice, SubtitleSearchCapabilityView,
+    SubtitleSearchView, SubtitleServiceStatusView, SubtitleSettingsView, SubtitleStyleChoice,
+};
 pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
@@ -284,6 +289,10 @@ pub enum Command {
     ClipExport {
         action: ClipExportAction,
     },
+    /// Secondary subtitle selection, scoped subtitle settings, cue navigation, and reserved providers.
+    Subtitles {
+        action: SubtitleAction,
+    },
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     SaveVideo {
         action: SaveVideoAction,
@@ -350,6 +359,8 @@ pub enum DispatchResult {
     Screenshot { result: ScreenshotActionResult },
     /// The answer to a `clip_export` command.
     ClipExport { result: ClipExportActionResult },
+    /// The answer to a `subtitles` command.
+    Subtitles { result: SubtitleActionResult },
     /// The answer to a `save_video` command.
     SaveVideo { result: SaveVideoActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
@@ -548,6 +559,14 @@ pub enum Query {
     ReplayCache {},
     /// Persisted screenshot format and save destination preferences.
     ScreenshotSettings {},
+    /// Scoped subtitle settings, secondary track choices, search/cue capability, and provider status.
+    SubtitleSettings {},
+    /// Search the active external SRT/LRC subtitle track for matching cue text.
+    SubtitleSearch {
+        query: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Current Save Video phase, progress, and remembered saved path for the active online URL.
     SaveVideo {},
 }
@@ -670,6 +689,12 @@ pub enum QueryResult {
     ScreenshotSettings {
         settings: ScreenshotSettingsView,
     },
+    SubtitleSettings {
+        settings: SubtitleSettingsView,
+    },
+    SubtitleSearch {
+        search: SubtitleSearchView,
+    },
     SaveVideo {
         state: SaveVideoView,
     },
@@ -751,6 +776,8 @@ pub enum Event {
     },
     /// Clip export job state or progress changed (query `clip_export` again).
     ClipExportChanged {},
+    /// Subtitle settings, secondary track, or style changed (query `subtitle_settings` again).
+    SubtitlesChanged {},
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     SaveVideo {
         event: SaveVideoEvent,
@@ -959,6 +986,7 @@ pub(crate) enum Route<'a> {
     SeekDetails(&'a SeekDetailsAction),
     Screenshot(&'a ScreenshotAction),
     ClipExport(&'a ClipExportAction),
+    Subtitles(&'a SubtitleAction),
     SaveVideo(&'a SaveVideoAction),
     Settings,
     UrlResolver,
@@ -1027,6 +1055,7 @@ impl Command {
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),
+            Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }

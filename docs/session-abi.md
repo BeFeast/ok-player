@@ -334,7 +334,7 @@ and after it changed the delay or the size.
 | Field | Meaning (core rule) |
 |---|---|
 | `audio` | the audio tracks in libmpv's order, each `{id, label, selected}`; empty without loaded media |
-| `subtitles` | `Off` (`id: null`, selected while no subtitle track is) first, then the subtitle tracks the same way |
+| `subtitles` | `Off` (`id: null`, selected while no primary subtitle is active) first, then the subtitle tracks with the primary selection |
 | `label` | the one-line descriptor: name (title, else language, else `Track N`), language, channels and codec for audio; format, `Image`, `Native style` and `External` or `Default` for subtitles (`track_label`) |
 | `audio_detail` | optional suffix of an audio row’s `label`, covering the language, channels and codec displayed on a separate line in the switcher |
 | `subtitle_delay` | `{value, label, reported}`: seconds and `+250 ms` / `0 ms` (`subtitle_delay::format_label`) |
@@ -355,9 +355,10 @@ off.
   0.25-4 (`subtitle_style::normalized_scale`). `{"nudge_subtitle_scale":{"delta":0.1}}`
   changes it from the size asked for last, or the reported one, to the nearest
   hundredth, and is forwarded as a `set_subtitle_scale`. Both need loaded media
-  and a finite value. The size holds across files and is not part of the
-  snapshot: `tracks` reports it.
-- Same-stem subtitles beside the media load as external tracks. For example,
+  and a finite value. `tracks` reports the live size. With a settings profile,
+  each file starts with the profile default and restores any size saved for it.
+- With external auto-load enabled, same-stem subtitles beside the media load
+  as external tracks. For example,
   `movie.en.hi.srt` next to `movie.mkv` appears as
   `English (SDH) · SRT · External`. Language and flags can appear in either
   order, and libmpv gets the language before it selects a track.
@@ -370,6 +371,27 @@ a test can tell when a change has reached libmpv. The snapshot's
 `subtitle_delay` follows when libmpv reports it.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/tracks/`.
+
+`subtitle_settings {}` returns the profile defaults and the current media's
+primary and secondary track choices, delay, size and available actions. Query
+it again after `subtitles_changed`. Send advanced actions through
+`subtitles {action}` and read `subtitles {result}`.
+
+- `update_settings` edits the supplied defaults only. `scale`, `position`
+  and `style` apply live. `default_language` and `auto_load_external` affect
+  future opens. Use `clear_default_language: true` to restore automatic
+  language selection. Track choices and `set_subtitle_delay` are per-file.
+- `select_secondary {id}` selects an additional track. A null ID turns it
+  off. The primary and secondary selections cannot share a track.
+- `step_cue {direction}` steps backward or forward in the primary track.
+  `subtitle_search {query, limit?}` searches supported external SRT and LRC
+  files. Supply a match's `start_seconds` and `context` to `seek_to_cue`.
+  The session verifies the source and track and applies the live subtitle delay.
+- `cycle_style` steps through the curated text presets. ASS/SSA keeps its
+  authored style and image subtitles retain their bitmap appearance.
+  The settings view projects availability and messages for Scribe and online search.
+
+The advanced documents are pinned by `rust/crates/okp-session/fixtures/subtitles/`.
 
 ## Audio presentation
 

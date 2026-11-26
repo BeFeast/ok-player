@@ -29,6 +29,8 @@ struct VerificationOptions {
         case "osc-status": "copy_details_disabled"
         case "settings-shell-appearance": "appearance_persistence_disabled"
         case "settings-playback": "playback_persistence_disabled"
+        case "settings-subtitles": "subtitle_style_apply_disabled"
+        case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"
         case "audio-switcher", "subtitle-switcher": "track_pin_disabled"
         case "welcome-first-run": "welcome_focus_disabled"
@@ -247,6 +249,12 @@ struct VerificationScenario: Decodable {
         case clipExportRunAndVerify = "clip_export_run_and_verify"
         case clipExportCancelAndFail = "clip_export_cancel_and_fail"
         case clipExportIneligibleStream = "clip_export_ineligible_stream"
+        case subtitleExtendedNoSubs = "subtitle_extended_no_subs"
+        case subtitleExtendedDualAndNav = "subtitle_extended_dual_and_nav"
+        case subtitleExtendedSearchAndUnsupported = "subtitle_extended_search_and_unsupported"
+        case subtitleSettingsOpenAndLiveStyle = "subtitle_settings_open_and_live_style"
+        case subtitleSettingsAutoloadAndScope = "subtitle_settings_autoload_and_scope"
+        case subtitleSettingsVerifyRelaunch = "subtitle_settings_verify_relaunch"
         case saveVideoPrepareAndProgress = "save_video_prepare_and_progress"
         case saveVideoCancelFailAndComplete = "save_video_cancel_fail_and_complete"
         case saveVideoPrivateAndLocal = "save_video_private_and_local"
@@ -280,6 +288,10 @@ struct VerificationScenario: Decodable {
         case screenshotEvidence = "screenshot_evidence"
         case screenshotSettings = "screenshot_settings"
         case clipExport = "clip_export"
+        case subtitleExtended = "subtitle_extended"
+        case subtitleSearch = "subtitle_search"
+        case settingsSubtitles = "settings_subtitles"
+        case subtitleStyledFrame = "subtitle_styled_frame"
         case saveVideoProgress = "save_video_progress"
         case saveVideoCompleted = "save_video_completed"
     }
@@ -351,6 +363,7 @@ final class VerifyRun {
             guard let window = app.window else { throw VerifyError("The mapped player window disappeared", blocked: true) }
             let appearance: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
+                || scenario.id == "settings-subtitles"
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
@@ -380,6 +393,9 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("osc-") { try await performTransportStep(step) }
                 else if scenario.id == "settings-shell-appearance" { try await performSettingsStep(step) }
                 else if scenario.id == "settings-playback" { try await performPlaybackSettingsStep(step) }
+                else if scenario.id == "subtitle-extended" || scenario.id == "settings-subtitles" {
+                    try await performSubtitlesStep(step)
+                }
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }

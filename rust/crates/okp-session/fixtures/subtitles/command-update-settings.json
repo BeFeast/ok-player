@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "command": {
+    "subtitles": {
+      "action": {
+        "update_settings": {
+          "scale": 1.4,
+          "position": 90,
+          "style": "Classic",
+          "default_language": "ru,rus",
+          "clear_default_language": false,
+          "auto_load_external": false
+        }
+      }
+    }
+  }
+}

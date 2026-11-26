@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "subtitles": {
+      "action": {
+        "select_secondary": {
+          "id": 2
+        }
+      }
+    }
+  }
+}

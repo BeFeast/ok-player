@@ -170,6 +170,7 @@ struct PumpShared {
     condvar: Condvar,
     running: AtomicBool,
     decoder_warning_reported: AtomicBool,
+    auto_load_external_subtitles: Arc<AtomicBool>,
 }
 
 pub(crate) struct EventPump {
@@ -182,17 +183,24 @@ impl EventPump {
     /// Register the observed properties and the wakeup callback, then spawn the
     /// background pump. Must be called on the thread that owns `handle` (the UI
     /// thread) after `mpv_initialize`.
-    pub(crate) fn start(handle: NonNull<ffi::mpv_handle>) -> Self {
-        Self::start_with_audio_devices(handle, true)
+    pub(crate) fn start(
+        handle: NonNull<ffi::mpv_handle>,
+        auto_load_external_subtitles: Arc<AtomicBool>,
+    ) -> Self {
+        Self::start_with_audio_devices(handle, true, auto_load_external_subtitles)
     }
 
-    pub(crate) fn start_without_audio_devices(handle: NonNull<ffi::mpv_handle>) -> Self {
-        Self::start_with_audio_devices(handle, false)
+    pub(crate) fn start_without_audio_devices(
+        handle: NonNull<ffi::mpv_handle>,
+        auto_load_external_subtitles: Arc<AtomicBool>,
+    ) -> Self {
+        Self::start_with_audio_devices(handle, false, auto_load_external_subtitles)
     }
 
     fn start_with_audio_devices(
         handle: NonNull<ffi::mpv_handle>,
         observe_audio_devices: bool,
+        auto_load_external_subtitles: Arc<AtomicBool>,
     ) -> Self {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
@@ -210,6 +218,7 @@ impl EventPump {
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
             decoder_warning_reported: AtomicBool::new(false),
+            auto_load_external_subtitles,
         });
 
         for (name, format) in OBSERVED_PROPERTIES {
@@ -299,6 +308,11 @@ impl EventPump {
 
     pub(crate) fn tracks(&self) -> Vec<Track> {
         lock(&self.shared.snapshot).tracks.clone()
+    }
+
+    pub(crate) fn tracks_and_secondary_subtitle(&self) -> (Vec<Track>, Option<i64>) {
+        let snapshot = lock(&self.shared.snapshot);
+        (snapshot.tracks.clone(), snapshot.secondary_subtitle_id)
     }
 
     pub(crate) fn audio_devices(&self) -> Vec<AudioDevice> {
@@ -475,7 +489,11 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
 
         match event.event_id {
             ffi::MPV_EVENT_NONE => break,
-            ffi::MPV_EVENT_HOOK => crate::sidecar_subtitles::handle_hook(&shared.reader, event),
+            ffi::MPV_EVENT_HOOK => crate::sidecar_subtitles::handle_hook(
+                &shared.reader,
+                event,
+                shared.auto_load_external_subtitles.load(Ordering::Acquire),
+            ),
             ffi::MPV_EVENT_SHUTDOWN => {
                 lifecycle.push(MpvEvent::Shutdown);
                 shared.running.store(false, Ordering::Release);
@@ -598,7 +616,7 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                     && !property.name.is_null()
                 {
                     match unsafe { CStr::from_ptr(property.name) }.to_bytes() {
-                        b"track-list" => {
+                        b"track-list" | b"secondary-sid" => {
                             flags.tracks = true;
                             flags.media_info = true;
                         }

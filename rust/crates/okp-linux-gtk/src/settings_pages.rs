@@ -242,27 +242,7 @@ pub(crate) fn settings_subtitle_presentation_section(
 pub(crate) fn settings_subtitle_preset_hint(
     applicability: okp_core::subtitle_tracks::SubtitlePresetApplicability,
 ) -> String {
-    use okp_core::subtitle_tracks::{SubtitlePresetApplicability, SubtitlePresetFormat};
-
-    match applicability {
-        SubtitlePresetApplicability::Applies(format) => format!(
-            "The current {} track uses the selected OK Player preset.",
-            format.display_name()
-        ),
-        SubtitlePresetApplicability::NativeStyle(format) => format!(
-            "The current {} track keeps its authored native styling. Preset changes are saved for text tracks; size and position still apply.",
-            format.display_name()
-        ),
-        SubtitlePresetApplicability::Unsupported(SubtitlePresetFormat::Image) => {
-            "The current image subtitle cannot use appearance presets. Preset changes are saved for supported text tracks.".to_owned()
-        }
-        SubtitlePresetApplicability::Unsupported(_) => {
-            "Preset support is unavailable for the current subtitle format. Changes are saved for supported text tracks.".to_owned()
-        }
-        SubtitlePresetApplicability::NoActiveTrack => {
-            "Presets apply to supported text subtitles. ASS/SSA keeps authored native styling, and image subtitles keep their bitmap appearance; size and position still apply.".to_owned()
-        }
-    }
+    okp_core::subtitle_style::preset_hint(applicability)
 }
 
 pub(crate) fn settings_segmented_choice_row(

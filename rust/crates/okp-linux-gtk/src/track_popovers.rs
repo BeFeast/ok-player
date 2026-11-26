@@ -1835,74 +1835,26 @@ pub(crate) fn read_tracks(state: &Rc<RefCell<PlayerState>>) -> Vec<Track> {
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SubtitleSearchSource {
-    Available(PathBuf),
-    NoActiveTrack,
-    NotExternal,
-    UnsupportedFormat,
-    MissingPath,
-}
-
-impl SubtitleSearchSource {
-    fn message(&self) -> &'static str {
-        match self {
-            Self::Available(_) => "Search the selected external SRT/LRC subtitle track",
-            Self::NoActiveTrack => "Select a subtitle track to search",
-            Self::NotExternal => "Search supports external SRT/LRC subtitle files",
-            Self::UnsupportedFormat => "Search supports SRT and LRC subtitle files",
-            Self::MissingPath => "Subtitle file path is unavailable",
-        }
-    }
-}
+pub(crate) use okp_core::subtitle_search::SubtitleSearchSource;
 
 pub(crate) fn selected_subtitle_search_source(
     tracks: &[Track],
     secondary_subtitle_id: Option<i64>,
     current_file: Option<&Path>,
 ) -> SubtitleSearchSource {
-    let Some(track) = tracks.iter().find(|track| {
-        track.kind == TrackKind::Subtitle
-            && okp_core::subtitle_tracks::is_primary_subtitle(
-                track.id,
-                track.selected,
-                secondary_subtitle_id,
-            )
-    }) else {
-        return SubtitleSearchSource::NoActiveTrack;
-    };
-
-    if !track.external {
-        return SubtitleSearchSource::NotExternal;
-    }
-
-    let Some(path) = track
-        .external_filename
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .and_then(|path| resolve_external_subtitle_path(path, current_file))
-    else {
-        return SubtitleSearchSource::MissingPath;
-    };
-
-    if subtitle_search::is_supported_subtitle_path(&path) {
-        SubtitleSearchSource::Available(path)
-    } else {
-        SubtitleSearchSource::UnsupportedFormat
-    }
-}
-
-fn resolve_external_subtitle_path(path: &str, current_file: Option<&Path>) -> Option<PathBuf> {
-    let path = PathBuf::from(path);
-    if path.is_absolute() {
-        return Some(path);
-    }
-
-    let media_dir = current_file?.parent()?;
-    if !media_dir.is_absolute() {
-        return None;
-    }
-    Some(media_dir.join(path))
+    okp_core::subtitle_search::select_subtitle_search_source(
+        tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Subtitle)
+            .map(|track| okp_core::subtitle_search::SubtitleSearchTrack {
+                id: track.id,
+                selected: track.selected,
+                external: track.external,
+                external_filename: track.external_filename.as_deref(),
+            }),
+        secondary_subtitle_id,
+        current_file,
+    )
 }
 
 pub(crate) fn open_subtitle_search_dialog(

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "result": {
+    "subtitle_search": {
+      "search": {
+        "available": true,
+        "status": "1 matching cue",
+        "matches": [
+          {
+            "cue_index": 1,
+            "context": {"source_generation": 2, "track_id": 1},
+            "start_seconds": 4.5,
+            "timestamp_label": "0:04",
+            "text": "Bravo target cue"
+          }
+        ]
+      }
+    }
+  }
+}

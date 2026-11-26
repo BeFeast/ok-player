@@ -25,6 +25,8 @@ pub(crate) struct Observation {
     pub(crate) subtitle_delay: f64,
     /// `sub-scale`, which holds across files; `None` before the engine reports it.
     pub(crate) subtitle_scale: Option<f64>,
+    /// Active secondary subtitle track id (`secondary-sid`), if any.
+    pub(crate) secondary_subtitle_id: Option<i64>,
     pub(crate) buffering: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
     /// engine reports it.
@@ -111,6 +113,37 @@ pub(crate) trait Engine: Send + Sync {
         Err("screenshots are unavailable on this engine".to_owned())
     }
 
+    /// Select or turn off the secondary subtitle track (`secondary-sid`).
+    fn select_secondary_subtitle(&self, _id: Option<i64>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Apply curated subtitle appearance preset options live.
+    fn set_subtitle_style(&self, _options: &[(&str, &str)]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Update the configured subtitle baseline vertical position (`sub-pos`, 0..=100)
+    /// and re-apply any active OSC lift on top of it.
+    fn set_subtitle_position(&self, _position: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Update the preferred subtitle language list (`slang`) used on subsequent opens.
+    fn set_subtitle_language_preference(&self, _languages: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Enable or disable automatic loading of external sidecar subtitle files on subsequent opens.
+    fn set_external_subtitle_autoload(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Step to the previous (`step < 0`) or next (`step > 0`) subtitle cue via libmpv `sub-seek`.
+    fn seek_subtitle_cue(&self, _step: i32, _request_id: u64) -> Result<(), String> {
+        Ok(())
+    }
+
     fn observe(&self) -> Observation;
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
@@ -158,7 +191,8 @@ pub(crate) struct MpvEngine {
     mpv: Mpv,
     mpv_version: Option<String>,
     ffmpeg_version: Option<String>,
-    base_subtitle_position: f64,
+    base_subtitle_position: Mutex<f64>,
+    last_clearance: Mutex<Option<(f64, f64)>>,
 }
 
 // SAFETY: the libmpv client API is thread-safe, and `Mpv` serialises its own
@@ -189,8 +223,37 @@ impl MpvEngine {
             mpv,
             mpv_version,
             ffmpeg_version,
-            base_subtitle_position,
+            base_subtitle_position: Mutex::new(base_subtitle_position),
+            last_clearance: Mutex::new(None),
         })
+    }
+
+    fn apply_effective_subtitle_position(&self) -> Result<(), String> {
+        use okp_core::subtitle_lift;
+
+        let base = *self
+            .base_subtitle_position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let clearance = *self
+            .last_clearance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let position = match clearance {
+            Some((surface_height, obscured_bottom)) => {
+                let lift = subtitle_lift::for_surface(surface_height, obscured_bottom, 0.0);
+                if lift == 0.0 {
+                    base
+                } else {
+                    // mpv 0.36 accepts only integer sub-pos values. Round towards more clearance.
+                    subtitle_lift::apply_to_position(base, lift).floor()
+                }
+            }
+            None => base,
+        };
+        self.mpv
+            .set_subtitle_position_async(position)
+            .map_err(|error| error.to_string())
     }
 
     fn open(&self, source: &MediaSource, resume_from: Option<f64>) -> Result<Option<i64>, String> {
@@ -237,7 +300,7 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
         // would carry into the next file (which may then have nothing to play).
         (
             "reset-on-next-file".to_owned(),
-            "aid,sid,sub-delay,ab-loop-a,ab-loop-b".to_owned(),
+            "aid,sid,secondary-sid,sub-delay,ab-loop-a,ab-loop-b".to_owned(),
         ),
         // The pinned macOS runtime has no Lua, so it exposes no osc option.
         #[cfg(not(target_os = "macos"))]
@@ -343,6 +406,9 @@ impl Engine for MpvEngine {
             Command::ClipExport { .. } => {
                 return Err("a clip export action is not an engine command".to_owned());
             }
+            Command::Subtitles { .. } => {
+                return Err("a subtitles action is not an engine command".to_owned());
+            }
             Command::SaveVideo { .. } => {
                 return Err("a save video action is not an engine command".to_owned());
             }
@@ -423,16 +489,57 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+        self.mpv
+            .select_secondary_subtitle(id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_subtitle_style(&self, options: &[(&str, &str)]) -> Result<(), String> {
+        self.mpv
+            .set_subtitle_style(options)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_subtitle_position(&self, position: f64) -> Result<(), String> {
+        let clamped = position.clamp(0.0, 100.0);
+        *self
+            .base_subtitle_position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = clamped;
+        self.apply_effective_subtitle_position()
+    }
+
+    fn set_subtitle_language_preference(&self, languages: &str) -> Result<(), String> {
+        self.mpv
+            .set_subtitle_language_preference(languages)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_external_subtitle_autoload(&self, enabled: bool) -> Result<(), String> {
+        self.mpv
+            .set_external_subtitle_autoload(enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    fn seek_subtitle_cue(&self, step: i32, request_id: u64) -> Result<(), String> {
+        self.mpv
+            .seek_subtitle_cue_async_with_userdata(step, request_id)
+            .map_err(|error| error.to_string())
+    }
+
     fn observe(&self) -> Observation {
         let engine = &self.mpv;
         let diagnostics = engine.observed_playback_diagnostics();
+        let (tracks, secondary_subtitle_id) = engine.observed_tracks_and_secondary_subtitle();
         Observation {
             playback: engine.observed_playback_state(),
             subtitle_delay: engine.observed_subtitle_delay(),
             subtitle_scale: Some(engine.observed_subtitle_scale()),
+            secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
             buffering_percent: diagnostics.cache_buffering_state,
-            tracks: engine.observed_tracks(),
+            tracks,
             chapters: engine.observed_chapters(),
             title: engine.observed_media_info().map(|info| info.title),
             video: engine.observed_video_dimensions(),
@@ -459,19 +566,14 @@ impl Engine for MpvEngine {
     }
 
     fn set_subtitle_clearance(&self, surface_height: f64, obscured_bottom: f64) -> bool {
-        use okp_core::subtitle_lift;
-
         if !surface_height.is_finite() || surface_height <= 0.0 || !obscured_bottom.is_finite() {
             return false;
         }
-        let lift = subtitle_lift::for_surface(surface_height, obscured_bottom, 0.0);
-        let position = if lift == 0.0 {
-            self.base_subtitle_position
-        } else {
-            // mpv 0.36 accepts only integer sub-pos values. Round towards more clearance.
-            subtitle_lift::apply_to_position(self.base_subtitle_position, lift).floor()
-        };
-        self.mpv.set_subtitle_position_async(position).is_ok()
+        *self
+            .last_clearance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((surface_height, obscured_bottom));
+        self.apply_effective_subtitle_position().is_ok()
     }
 
     fn render_create(&self, on_update: RenderUpdate) -> Result<(), String> {

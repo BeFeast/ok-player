@@ -282,6 +282,10 @@ impl SessionHistory {
                 subtitle_delay: Some(*seconds),
                 ..Preferences::default()
             },
+            Command::SetSubtitleScale { scale } => Preferences {
+                subtitle_scale: Some(*scale),
+                ..Preferences::default()
+            },
             // An invoked registry command arrives here as the command it stands
             // for, a playlist item as the `open` that plays it, and a volume
             // nudge or mute toggle as the `set_volume` or `set_mute` it became.
@@ -292,10 +296,8 @@ impl SessionHistory {
             | Command::Playlist { .. }
             | Command::NudgeVolume { .. }
             | Command::ToggleMute {}
-            // The subtitle size holds across files and an added file is not
-            // remembered for the media yet.
+            // An added subtitle file is not remembered by path yet.
             | Command::AddSubtitle { .. }
-            | Command::SetSubtitleScale { .. }
             | Command::NudgeSubtitleScale { .. }
             | Command::SetAppearanceTheme { .. }
             | Command::SetPlaybackSettings { .. }
@@ -309,6 +311,7 @@ impl SessionHistory {
             | Command::SeekDetails { .. }
             | Command::Screenshot { .. }
             | Command::ClipExport { .. }
+            | Command::Subtitles { .. }
             | Command::SaveVideo { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
@@ -320,6 +323,23 @@ impl SessionHistory {
             if self.store.is_dirty() {
                 self.unsaved_since.get_or_insert(now);
             }
+        }
+    }
+
+    /// Record a per-file secondary subtitle selection for the currently loaded media.
+    pub(crate) fn record_secondary_subtitle(&mut self, id: Option<i64>, now: Instant) {
+        let Some(current) = &self.current else {
+            return;
+        };
+        let choice = Preferences {
+            secondary_subtitle_enabled: Some(id.is_some()),
+            secondary_subtitle_track_id: id,
+            ..Preferences::default()
+        };
+        self.store
+            .record_source_preferences(&current.source, choice, self.private_session);
+        if self.store.is_dirty() {
+            self.unsaved_since.get_or_insert(now);
         }
     }
 
@@ -1114,8 +1134,34 @@ fn apply_file_choices(
         };
         forward(engine, &Command::SelectTrack { kind, id: select }, queue);
     }
+    if let Some(enabled) = choices.secondary_subtitle_enabled {
+        let secondary = if !enabled {
+            Some(None)
+        } else if let Some(id) = choices.secondary_subtitle_track_id
+            && tracks
+                .iter()
+                .any(|track| track.kind == CoreTrackKind::Subtitle && track.id == id)
+            && choices.subtitle_track_id != Some(id)
+        {
+            Some(Some(id))
+        } else {
+            None
+        };
+        if let Some(target) = secondary
+            && let Err(message) = engine.select_secondary_subtitle(target)
+        {
+            queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message,
+                request_id: None,
+            });
+        }
+    }
     if let Some(seconds) = choices.subtitle_delay.filter(|delay| delay.is_finite()) {
         forward(engine, &Command::SetSubtitleDelay { seconds }, queue);
+    }
+    if let Some(scale) = choices.subtitle_scale.filter(|scale| scale.is_finite()) {
+        forward(engine, &Command::SetSubtitleScale { scale }, queue);
     }
 }
 
