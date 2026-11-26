@@ -172,7 +172,11 @@ extension VerifyRun {
     }
 
     func captureSettingsImage(_ window: SettingsWindow, name: String) async throws -> String {
-        guard let root = window.contentView else { throw VerifyError("Settings has no content view") }
+        try await captureUtilityImage(window, name: name)
+    }
+
+    func captureUtilityImage(_ window: NSWindow, name: String) async throws -> String {
+        guard let root = window.contentView else { throw VerifyError("Utility window has no content view") }
         let png: Data?
         let mode: String
         if let screen = await captureCompositor(width: Int((window.frame.width * 2).rounded()),
@@ -185,7 +189,7 @@ extension VerifyRun {
                                                pixelsHigh: Int((bounds.height * 2).rounded()), bitsPerSample: 8,
                                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
-                throw VerifyError("Could not allocate a Settings bitmap")
+                throw VerifyError("Could not allocate a utility window bitmap")
             }
             bitmap.size = bounds.size
             root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: bounds, to: bitmap) }
@@ -193,7 +197,7 @@ extension VerifyRun {
             mode = "app_content_2x"
         }
         guard SmokeSnapshots.write(png, in: options.output.path, as: name) else {
-            throw VerifyError("Could not write the Settings PNG")
+            throw VerifyError("Could not write the utility window PNG")
         }
         return mode
     }

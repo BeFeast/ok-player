@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "result": {
+    "media_information": {
+      "source_generation": 4,
+      "status": "paused",
+      "information": {
+        "title": "example.mkv",
+        "summary": [
+          { "title": "File", "rows": [{ "label": "Container", "value": "Matroska / WebM" }] }
+        ],
+        "streams": [
+          { "title": "Video", "rows": [{ "label": "Resolution", "value": "640 x 360" }] }
+        ],
+        "tracks": [
+          { "id": 1, "kind": "audio", "selected": true, "external": false, "default": true,
+            "title": "English", "detail": "Selected · eng · PCM · Default" }
+        ],
+        "statistics": [
+          { "title": "Performance", "rows": [{ "label": "Position", "value": "1.0 s" }] }
+        ],
+        "clipboard_text": "OK Player Media Information\n\nFile\nContainer: Matroska / WebM\n\nVideo\nResolution: 640 x 360\n\nPerformance\nPosition: 1.0 s\n\nTracks\nAudio #1 · Selected · Default"
+      }
+    }
+  }
+}

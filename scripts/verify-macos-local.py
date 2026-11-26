@@ -137,6 +137,7 @@ ACTION_CONTROLS = {
     "settings-audio": ("audio_normalization_command_ignored", {"settings_audio:observed_normalization"}),
     "settings-video": ("video_rotation_disabled", {"settings_video:rendered_rotation"}),
     ADVANCED_SETTINGS: ("mpv_config_live_apply_disabled", {"settings_advanced:live_deband"}),
+    "media-information": ("media_information_source_refresh_disabled", {"media_information:source_refresh"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -233,7 +234,9 @@ def read_scenario(path):
                "subtitle_extended_search_and_unsupported",
                "save_video_prepare_and_progress", "save_video_cancel_fail_and_complete",
                "save_video_private_and_local",
-               "audio_settings_edit", "audio_settings_reopen"}
+               "audio_settings_edit", "audio_settings_reopen",
+               "media_information_open", "media_information_tab", "media_information_resize",
+               "media_information_copy", "media_information_switch"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -283,7 +286,8 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
-                                           "settings_audio",
+                                           "settings_audio", "media_information_summary",
+                                           "media_information_streams", "media_information_statistics",
                                            "track_panel", "chapters_panel", "seek_details", "clip_export",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
@@ -311,7 +315,8 @@ def read_scenario(path):
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
                                "subtitle-extended.mkv", "settings-subtitles.mkv",
-                               "audio-settings.mkv", "video-settings.mp4", OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
+                               "audio-settings.mkv", "video-settings.mp4", "media-information.mkv",
+                               OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
 
@@ -357,6 +362,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = subtitle_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "audio-settings.mkv":
         audio_settings_fixtures(ffmpeg, video, receipt["fixture"])
+    elif video.name == "media-information.mkv":
+        media_information_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "replay-cache.mp4":
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",
@@ -944,6 +951,48 @@ def audio_settings_fixtures(ffmpeg, video, provenance):
     second.write_bytes(video.read_bytes())
     for path in (video, second):
         provenance[path.name] = digest(path)
+
+
+def media_information_fixtures(ffmpeg, video, provenance):
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    second = video.with_name("media-information-next.mp4")
+    meta = video.with_suffix(".ffmetadata")
+    meta.write_text(
+        ";FFMETADATA1\n"
+        "title=Media Information Fixture\n"
+        "comment=https://media-info-private.invalid/watch?token=fixture-token\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=20000\ntitle=Opening\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=20000\nEND=45000\ntitle=Closing\n",
+        encoding="utf-8",
+    )
+    english = video.with_name("information-en.srt")
+    french = video.with_name("information-fr.srt")
+    for subtitle, cue in [(english, "English fixture"), (french, "French fixture")]:
+        subtitle.write_text(f"1\n00:00:01,000 --> 00:00:38,000\n{cue}\n\n", encoding="utf-8")
+    command(*prefix,
+            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=45",
+            "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000:duration=45",
+            "-f", "lavfi", "-i", "sine=frequency=900:sample_rate=48000:duration=45",
+            "-i", str(english), "-i", str(french), "-i", str(meta),
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-map", "4:s",
+            "-map_metadata", "5", "-map_chapters", "5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-threads:v", "1",
+            "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "smpte2084",
+            "-c:a", "pcm_s16le", "-c:s", "srt",
+            "-metadata:s:a:0", "title=Main Audio", "-metadata:s:a:0", "language=eng",
+            "-metadata:s:a:1", "title=Commentary", "-metadata:s:a:1", "language=fra",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=fra",
+            "-disposition:a:0", "default", "-disposition:s:0", "default",
+            "-fflags", "+bitexact", str(video), timeout=120)
+    command(*prefix, "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=15",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads:v", "1",
+            "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-color_primaries", "bt709", "-colorspace", "bt709", "-color_trc", "bt709",
+            "-map_metadata", "-1", "-fflags", "+bitexact", str(second), timeout=120)
+    for item in (meta, english, french, video, second):
+        provenance[item.name] = digest(item)
 
 
 def track_fixtures(ffmpeg, video, provenance):
@@ -2475,7 +2524,8 @@ def main():
                                   "subtitle-extended", "settings-video",
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
-                                  "capture-clean-and-subtitled", "save-online-video", "settings-audio"} and any(
+                                  "capture-clean-and-subtitled", "save-online-video", "settings-audio",
+                                  "media-information"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

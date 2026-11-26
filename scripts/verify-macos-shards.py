@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # total wall-clock vs ~53 min serial) with minimal runner-minute overhead.
 DEFAULT_SHARD_COUNT = 3
 DEFAULT_TASK_SECONDS = 25.0
+ESTIMATED_TASK_SECONDS = {"media-information": 32.0, "media-information-negative": 40.0}
 SINGLE_REF_PREFIX = "mac-ci/verify/"
 
 # Measured wall-clock durations (seconds) from GitHub-hosted macos-26 runs 45588777327
@@ -160,7 +161,7 @@ def load_local_verifier(root=ROOT):
 def discover_tasks(root=ROOT, durations=None):
     """Discover every positive scenario and every negative control from the repository."""
     root = Path(root)
-    weights = MEASURED_TASK_SECONDS if durations is None else durations
+    weights = {**ESTIMATED_TASK_SECONDS, **MEASURED_TASK_SECONDS} if durations is None else durations
     scenarios = sorted(path.stem for path in (root / "macos" / "verification").glob("*.json"))
     if not scenarios:
         raise ValueError(f"No verification scenarios found under {root / 'macos' / 'verification'}")
@@ -205,7 +206,7 @@ def parse_single_ref(ref_name, durations=None):
         raise ValueError(f"Malformed single-scenario verify ref: {ref_name!r}")
     negative = suffix.startswith("negative-")
     task_id = f"{scenario}-negative" if negative else scenario
-    weights = MEASURED_TASK_SECONDS if durations is None else durations
+    weights = {**ESTIMATED_TASK_SECONDS, **MEASURED_TASK_SECONDS} if durations is None else durations
     return VerifyTask(
         task_id=task_id,
         scenario=scenario,

@@ -79,6 +79,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var openURLPanel: OpenURLPanel?
     var goToTimePanel: GoToTimePanel?
     var clipExportPanel: ClipExportPanel?
+    var mediaInformationPanel: MediaInformationPanel?
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
@@ -672,6 +673,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if subtitleSnapshotChanged {
             settings.refreshSubtitles()
             tracks.refreshPanel()
+            MainActor.assumeIsolated {
+                if mediaInformationPanel?.isVisible == true { mediaInformationPanel?.refresh() }
+            }
         }
         if settings.window?.isVisible == true && settings.window?.audioPane != nil,
            batch.events.contains(where: { event in
@@ -780,6 +784,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
         saveVideo.shutdown()
+        MainActor.assumeIsolated { mediaInformationPanel?.close() }
         if verification?.control != "about_owner_cleanup_disabled" { settings.close() }
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }

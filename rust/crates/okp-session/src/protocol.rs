@@ -573,6 +573,7 @@ pub enum Query {
     /// The persisted playback settings and truthful gapless capability.
     PlaybackSettings {},
     AudioSettings {},
+    MediaInformation {},
     /// Match controls and section names in the Settings catalogue.
     SettingsSearch {
         text: String,
@@ -713,6 +714,11 @@ pub enum QueryResult {
     },
     AudioSettings {
         audio: AudioSettingsView,
+    },
+    MediaInformation {
+        source_generation: u64,
+        status: Status,
+        information: Option<okp_core::media_info::MediaInformation>,
     },
     SettingsSearch {
         hits: Vec<SettingsSearchHit>,

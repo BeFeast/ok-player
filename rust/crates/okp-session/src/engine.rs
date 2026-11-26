@@ -175,6 +175,11 @@ pub(crate) trait Engine: Send + Sync {
     }
 
     fn observe(&self) -> Observation;
+
+    fn inspect_media_info(&self) -> Option<(i64, okp_mpv::MediaInfo)> {
+        None
+    }
+
     fn apply_audio_setting(&self, _edit: &AudioSettingsEdit) -> Result<(), String> {
         Err("Audio settings are unavailable on this engine.".to_owned())
     }
@@ -645,6 +650,10 @@ impl Engine for MpvEngine {
             audio_delay: engine.observed_audio_delay(),
             ab_loop: engine.observed_ab_loop_state(),
         }
+    }
+
+    fn inspect_media_info(&self) -> Option<(i64, okp_mpv::MediaInfo)> {
+        self.mpv.inspect_media_info()
     }
 
     fn apply_audio_setting(&self, edit: &AudioSettingsEdit) -> Result<(), String> {

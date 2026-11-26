@@ -57,7 +57,8 @@ impl PlaybackStatus {
 
 /// Whether a track is an audio or a subtitle stream. Discriminants are stable for the
 /// C ABI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(i32)]
 pub enum TrackKind {
     Audio = 0,

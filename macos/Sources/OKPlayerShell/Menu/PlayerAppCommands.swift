@@ -41,6 +41,9 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
             self?.tracks.commandRan(invocation)
         }
         commands.register("open-file") { [weak self] in self?.openFile() }
+        commands.register("media-info") { [weak self] in
+            MainActor.assumeIsolated { self?.showMediaInformation() }
+        }
         commands.register("open-file-location") { [weak self] in self?.revealCurrentFileInFinder() }
         commands.register("open-folder") { [weak self] in self?.openFolder() }
         commands.register("open-url") { [weak self] in

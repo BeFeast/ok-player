@@ -348,6 +348,22 @@ watch history. The shell uses `set_volume` for the current level and
 `set_playback_settings` for the starting volume. An `audio_settings_changed`
 event asks the shell to refresh the projection.
 
+## Media Information
+
+The `media_information {}` query returns `source_generation`, playback `status`
+and an optional `information` in `result.media_information`. The information
+contains Summary sections, Stream sections and tracks, Statistics sections,
+a display title and `clipboard_text`. Rows carry values reported by libmpv.
+An unavailable diagnostic is omitted. The information is null while the
+active load is unready or its diagnostic sample is unavailable.
+
+The engine samples the current entry on its observation thread. A visible
+utility can repeat the query to request another statistics sample. When the
+source generation changes, the utility can reset its scroll position and
+wait for the replacement's information. Use `clipboard_text` for Copy All.
+It contains the shareable diagnostics and omits source locators, titles
+and free-form tags.
+
 ## Tracks and subtitles
 
 The `tracks` query answers what the audio and subtitle menus show, with the

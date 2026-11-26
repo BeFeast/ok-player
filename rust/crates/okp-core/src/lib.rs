@@ -34,6 +34,7 @@ pub mod m3u;
 pub mod macos_document_types;
 pub mod media_download;
 pub mod media_formats;
+pub mod media_info;
 pub mod mpv_conf_text;
 pub mod natural_compare;
 pub mod network_media;

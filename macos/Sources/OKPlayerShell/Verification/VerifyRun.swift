@@ -32,6 +32,7 @@ struct VerificationOptions {
         case "settings-audio": "audio_normalization_command_ignored"
         case "settings-video": "video_rotation_disabled"
         case "settings-advanced": "mpv_config_live_apply_disabled"
+        case "media-information": "media_information_source_refresh_disabled"
         case "settings-subtitles": "subtitle_style_apply_disabled"
         case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"
@@ -266,6 +267,9 @@ struct VerificationScenario: Decodable {
         case saveVideoCancelFailAndComplete = "save_video_cancel_fail_and_complete"
         case saveVideoPrivateAndLocal = "save_video_private_and_local"
         case audioSettingsEdit = "audio_settings_edit", audioSettingsReopen = "audio_settings_reopen"
+        case mediaInformationOpen = "media_information_open", mediaInformationTab = "media_information_tab"
+        case mediaInformationResize = "media_information_resize", mediaInformationCopy = "media_information_copy"
+        case mediaInformationSwitch = "media_information_switch"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -275,6 +279,9 @@ struct VerificationScenario: Decodable {
         case volume, speed, loading, buffering, failure, recovered
         case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
         case settingsAudio = "settings_audio"
+        case mediaInformationSummary = "media_information_summary"
+        case mediaInformationStreams = "media_information_streams"
+        case mediaInformationStatistics = "media_information_statistics"
         case trackPanel = "track_panel", queuePanel = "queue_panel", chaptersPanel = "chapters_panel"
         case seekDetails = "seek_details"
         case openEvidence = "open_evidence"
@@ -413,6 +420,7 @@ final class VerifyRun {
                     try await performSubtitlesStep(step)
                 }
                 else if scenario.id == "settings-audio" { try await performAudioSettingsStep(step) }
+                else if scenario.id == "media-information" { try await performMediaInformationStep(step) }
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }

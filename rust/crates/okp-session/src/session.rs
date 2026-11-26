@@ -928,6 +928,28 @@ impl Session {
                     ),
                 })
             }
+            Query::MediaInformation {} => self.with_refreshed_state(|state, snapshot| {
+                let information = snapshot.source.as_ref().and_then(|source| {
+                    if !matches!(
+                        snapshot.status,
+                        Status::Playing | Status::Paused | Status::Ended
+                    ) || state.end_failed
+                    {
+                        return None;
+                    }
+                    let (entry, info) = self.shared.engine.inspect_media_info()?;
+                    state.is_current_load(Some(entry)).then(|| {
+                        let local = (source.kind == SourceKind::Local)
+                            .then(|| std::path::Path::new(&source.location));
+                        okp_core::media_info::MediaInformation::project(&info, local)
+                    })
+                });
+                QueryResult::MediaInformation {
+                    source_generation: state.source_generation,
+                    status: snapshot.status,
+                    information,
+                }
+            }),
             Query::SettingsSearch { text } => QueryResult::SettingsSearch {
                 hits: settings::search(text),
             },
@@ -4215,6 +4237,7 @@ mod tests {
         video_transforms: Mutex<Vec<VideoTransform>>,
         picture_adjustments: Mutex<Vec<(PictureAdjustment, f64)>>,
         decoder_requests: Mutex<Vec<String>>,
+        media_info: Mutex<Option<(i64, okp_mpv::MediaInfo)>>,
     }
 
     impl FakeState {
@@ -4421,6 +4444,10 @@ mod tests {
 
         fn take_events(&self) -> Vec<EntryEvent> {
             std::mem::take(&mut *lock(&self.0.events))
+        }
+
+        fn inspect_media_info(&self) -> Option<(i64, okp_mpv::MediaInfo)> {
+            lock(&self.0.media_info).clone()
         }
 
         fn set_listener(&self, listener: Option<ChangeListener>) {
@@ -5033,6 +5060,58 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn media_information_hides_a_late_snapshot_even_after_the_new_file_loaded() {
+        let (session, engine) = fake_session();
+        engine.report_loads.store(true, Ordering::SeqCst);
+        let store_info = |entry, container| {
+            let mut file = okp_mpv::InfoSection::new("File");
+            file.add("Container", container);
+            *lock(&engine.media_info) = Some((
+                entry,
+                okp_mpv::MediaInfo {
+                    title: String::new(),
+                    path: None,
+                    sections: vec![file],
+                    tracks: vec![],
+                },
+            ));
+        };
+        let query = || match session.query(&Query::MediaInformation {}) {
+            QueryResult::MediaInformation {
+                source_generation,
+                information,
+                ..
+            } => (source_generation, information),
+            other => panic!("expected media information: {other:?}"),
+        };
+
+        assert!(query().1.is_none());
+        let _ = session.dispatch(&open("/media/a.mkv"));
+        store_info(1, "Matroska (MKV)");
+        engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(1))]);
+        let (first_generation, first) = query();
+        assert_eq!(first.unwrap().title, "a.mkv");
+
+        let _ = session.dispatch(&open("/media/b.wav"));
+        assert!(query().1.is_none());
+        engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(2))]);
+        let (second_generation, late) = query();
+        assert_ne!(second_generation, first_generation);
+        assert!(
+            late.is_none(),
+            "new media inherited the previous entry: {late:?}"
+        );
+
+        store_info(2, "WAV");
+        let second = query().1.unwrap();
+        assert_eq!(second.title, "b.wav");
+        assert_eq!(second.summary[0].rows[0].value, "WAV");
+
+        let _ = session.dispatch(&Command::Close {});
+        assert!(query().1.is_none());
     }
 
     #[test]

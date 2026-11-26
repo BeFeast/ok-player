@@ -296,67 +296,8 @@ pub struct AudioMetadata {
     pub album: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MediaInfo {
-    pub title: String,
-    pub path: Option<String>,
-    pub sections: Vec<InfoSection>,
-    pub tracks: Vec<InfoTrack>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InfoSection {
-    pub title: String,
-    pub rows: Vec<InfoRow>,
-}
-
-impl InfoSection {
-    fn new(title: &str) -> Self {
-        Self {
-            title: title.to_owned(),
-            rows: Vec::new(),
-        }
-    }
-
-    fn add(&mut self, label: &str, value: impl Into<String>) {
-        let value = value.into();
-        if !value.trim().is_empty() {
-            self.rows.push(InfoRow {
-                label: label.to_owned(),
-                value,
-            });
-        }
-    }
-
-    fn add_option(&mut self, label: &str, value: Option<String>) {
-        if let Some(value) = value {
-            self.add(label, value);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InfoRow {
-    pub label: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InfoTrack {
-    pub id: i64,
-    pub kind: TrackKind,
-    pub selected: bool,
-    pub external: bool,
-    pub default: bool,
-    pub title: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackKind {
-    Audio,
-    Subtitle,
-}
+pub use okp_core::media_info::{InfoRow, InfoSection, InfoTrack, MediaInfo};
+pub use okp_core::player::TrackKind;
 
 /// Lifecycle events the engine fires, drained oldest-first via
 /// [`Mpv::take_lifecycle_events`](crate::Mpv::take_lifecycle_events). Load and
@@ -725,18 +666,18 @@ impl RawReader {
             self.get_string("file-format")?
                 .map(|container| friendly_container(&container)),
         );
-        file.add_option(
-            "Size",
-            self.get_i64("file-size")?
-                .filter(|size| *size >= 0)
-                .map(format_bytes),
-        );
-        file.add_option(
-            "Duration",
-            self.get_double("duration")?
-                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .map(format_duration),
-        );
+        let bytes = self.get_i64("file-size")?.filter(|size| *size > 0);
+        let duration = self
+            .get_double("duration")?
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        file.add_option("Size", bytes.map(format_bytes));
+        file.add_option("Duration", duration.map(format_duration));
+        if let Some((bytes, seconds)) = bytes.zip(duration) {
+            file.add(
+                "Average Bitrate",
+                format_bitrate((bytes as f64 * 8.0 / seconds) as i64),
+            );
+        }
         file.add_option("Path", path_text.clone());
         push_section(&mut sections, file);
 
@@ -918,6 +859,37 @@ impl RawReader {
         }
         push_section(&mut sections, chapter_section);
 
+        let mut tags = InfoSection::new("Tags");
+        for (key, label) in [
+            ("title", "Title"),
+            ("artist", "Artist"),
+            ("album", "Album"),
+            ("genre", "Genre"),
+            ("date", "Date"),
+            ("comment", "Comment"),
+            ("encoder", "Encoder"),
+        ] {
+            tags.add_option(label, self.get_string(&format!("metadata/by-key/{key}"))?);
+        }
+        push_section(&mut sections, tags);
+        push_section(&mut sections, self.playback_info()?);
+
+        Ok(MediaInfo {
+            title,
+            path: path_text,
+            sections,
+            tracks: self.info_tracks()?,
+        })
+    }
+
+    pub(crate) fn playing_entry_id(&self) -> Option<i64> {
+        let index = self.get_i64("playlist-playing-pos").ok().flatten()?;
+        (index >= 0)
+            .then(|| self.get_i64(&format!("playlist/{index}/id")).ok().flatten())
+            .flatten()
+    }
+
+    pub(crate) fn playback_info(&self) -> Result<InfoSection, MpvError> {
         let mut stats = InfoSection::new("Playback");
         stats.add_option("Hardware Decode", self.get_string("hwdec-current")?);
         stats.add_option("Video Output", self.get_string("current-vo")?);
@@ -948,14 +920,19 @@ impl RawReader {
                 .filter(|fps| fps.is_finite() && *fps > 0.0)
                 .map(format_fps),
         );
-        push_section(&mut sections, stats);
-
-        Ok(MediaInfo {
-            title,
-            path: path_text,
-            sections,
-            tracks: self.info_tracks()?,
-        })
+        stats.add_option(
+            "Decoder Dropped Frames",
+            self.get_i64("decoder-frame-drop-count")?
+                .filter(|value| *value >= 0)
+                .map(|value| value.to_string()),
+        );
+        stats.add_option(
+            "Position",
+            self.get_double("time-pos")?
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| format!("{value:.1} s")),
+        );
+        Ok(stats)
     }
 
     fn get_double(&self, name: &str) -> Result<Option<f64>, MpvError> {
@@ -1787,6 +1764,12 @@ impl Mpv {
 
     pub fn observed_media_info(&self) -> Option<MediaInfo> {
         self.pump.as_ref().and_then(EventPump::media_info)
+    }
+
+    /// Cached inspection data bound to the libmpv load that produced it.
+    /// Ask the pump for another statistics sample without blocking this caller.
+    pub fn inspect_media_info(&self) -> Option<(i64, MediaInfo)> {
+        self.pump.as_ref().and_then(EventPump::inspect_media_info)
     }
 
     /// Drain the lifecycle events (`FileLoaded`/`EndFile`/`Shutdown`) the pump
@@ -2833,8 +2816,8 @@ fn selected_track_title(reader: &RawReader, prefix: &str) -> Result<Option<Strin
 
 fn friendly_container(container: &str) -> String {
     match container.to_ascii_lowercase().as_str() {
-        "matroska,webm" | "matroska" => "Matroska / WebM".to_owned(),
-        "mov,mp4,m4a,3gp,3g2,mj2" => "MP4 / QuickTime".to_owned(),
+        "matroska,webm" | "matroska" | "mkv" => "Matroska / WebM".to_owned(),
+        "mov,mp4,m4a,3gp,3g2,mj2" | "mov" | "mp4" => "MP4 / QuickTime".to_owned(),
         "avi" => "AVI".to_owned(),
         "mpegts" => "MPEG-TS".to_owned(),
         value => value.to_owned(),
@@ -4755,6 +4738,16 @@ mod tests {
             Some("SDR".to_owned())
         );
         assert_eq!(dynamic_range_summary(None, None, None, None), None);
+    }
+
+    #[test]
+    fn formats_container_aliases_reported_by_libmpv() {
+        for container in ["matroska,webm", "matroska", "mkv"] {
+            assert_eq!(friendly_container(container), "Matroska / WebM");
+        }
+        for container in ["mov,mp4,m4a,3gp,3g2,mj2", "mov", "mp4"] {
+            assert_eq!(friendly_container(container), "MP4 / QuickTime");
+        }
     }
 
     #[test]

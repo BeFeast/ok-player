@@ -104,6 +104,7 @@ pub(crate) struct Snapshot {
     pub(crate) tracks: Vec<Track>,
     audio_output: crate::AudioOutput,
     pub(crate) media_info: Option<MediaInfo>,
+    media_info_entry: Option<i64>,
     audio_metadata: Option<AudioMetadata>,
 }
 
@@ -126,6 +127,7 @@ impl Default for Snapshot {
             tracks: Vec::new(),
             audio_output: crate::AudioOutput::default(),
             media_info: None,
+            media_info_entry: None,
             audio_metadata: None,
         }
     }
@@ -164,6 +166,7 @@ struct PumpShared {
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
     media_source: Mutex<Option<PathBuf>>,
+    inspect_statistics: AtomicBool,
     /// The last finite duration observed for the current entry, so `EndFile` can
     /// report how long the ended source was even though mpv has already unloaded
     /// it by then (#768). Cleared on `FileLoaded`, taken by `EndFile`.
@@ -213,6 +216,7 @@ impl EventPump {
             wayland_presentation_feedback: Mutex::new(Vec::new()),
             diagnostic_messages: Mutex::new(VecDeque::new()),
             media_source: Mutex::new(None),
+            inspect_statistics: AtomicBool::new(false),
             last_duration: Mutex::new(None),
             listener: Mutex::new(None),
             // Start "pending" so the pump populates the snapshot immediately.
@@ -329,10 +333,20 @@ impl EventPump {
         lock(&self.shared.snapshot).media_info.clone()
     }
 
+    pub(crate) fn inspect_media_info(&self) -> Option<(i64, MediaInfo)> {
+        if !self.shared.inspect_statistics.swap(true, Ordering::Relaxed) {
+            *lock(&self.shared.wake) = true;
+            self.shared.condvar.notify_one();
+        }
+        let snapshot = lock(&self.shared.snapshot);
+        snapshot.media_info_entry.zip(snapshot.media_info.clone())
+    }
+
     pub(crate) fn begin_media_load(&self) {
         let mut snapshot = lock(&self.shared.snapshot);
         snapshot.video_dimensions = None;
         snapshot.media_info = None;
+        snapshot.media_info_entry = None;
         drop(snapshot);
         lock(&self.shared.diagnostic_messages).clear();
         self.shared
@@ -417,11 +431,12 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 
 fn pump_loop(shared: &Arc<PumpShared>) {
     // Populate the snapshot once so observed reads return real data promptly.
-    recompute(shared, RecomputeFlags::all());
+    recompute(shared, RecomputeFlags::all(), None);
 
     // The playlist entry libmpv started most recently. Its `FileLoaded` can
     // arrive in a later pass than its `StartFile`.
     let mut started = None;
+    let mut loaded = None;
     while shared.running.load(Ordering::Acquire) {
         {
             let mut pending = lock(&shared.wake);
@@ -437,11 +452,12 @@ fn pump_loop(shared: &Arc<PumpShared>) {
             break;
         }
 
-        let (lifecycle, flags) = drain_events(shared, started);
+        let (lifecycle, flags) = drain_events(shared, started, loaded);
         started = lifecycle.started;
+        loaded = lifecycle.loaded;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
-        recompute(shared, flags);
+        recompute(shared, flags, loaded);
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
         }
@@ -458,6 +474,7 @@ fn pump_loop(shared: &Arc<PumpShared>) {
 struct Lifecycle {
     events: Vec<EntryEvent>,
     started: Option<i64>,
+    loaded: Option<i64>,
 }
 
 impl Lifecycle {
@@ -479,10 +496,15 @@ fn entry_id(id: i64) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
-fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, RecomputeFlags) {
+fn drain_events(
+    shared: &Arc<PumpShared>,
+    started: Option<i64>,
+    loaded: Option<i64>,
+) -> (Lifecycle, RecomputeFlags) {
     let mut lifecycle = Lifecycle {
         events: Vec::new(),
         started,
+        loaded,
     };
     let mut flags = RecomputeFlags::default();
     let handle = shared.reader.handle().as_ptr();
@@ -537,6 +559,8 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                 }
             }
             ffi::MPV_EVENT_START_FILE => {
+                lifecycle.loaded = None;
+                lock(&shared.snapshot).media_info_entry = None;
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
                 {
@@ -544,6 +568,7 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                 }
             }
             ffi::MPV_EVENT_FILE_LOADED => {
+                lifecycle.loaded = lifecycle.started;
                 let video_dimensions = shared.reader.video_dimensions().ok().flatten();
                 lock(&shared.snapshot).video_dimensions = video_dimensions;
                 // A successful load finalizes the previous source; discard any
@@ -588,6 +613,10 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                 });
                 let ended_entry =
                     end_file.and_then(|end_file| entry_id(end_file.playlist_entry_id));
+                if lifecycle.loaded == ended_entry {
+                    lifecycle.loaded = None;
+                    lock(&shared.snapshot).media_info_entry = None;
+                }
                 // Snapshot the ended source's path/URL while the pump is on the reader
                 // thread (a blocking mpv read here is allowed). The shell compares it to
                 // the current source when draining, so a stale `EndFile::Error` whose
@@ -780,7 +809,7 @@ fn c_string(pointer: *const libc::c_char) -> String {
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
-fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags) {
+fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64>) {
     let reader = shared.reader;
 
     let playback = reader.playback_state().unwrap_or_default();
@@ -829,13 +858,37 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags) {
         let chapters = reader.chapters().unwrap_or_default();
         lock(&shared.snapshot).chapters = chapters;
     }
-    if flags.media_info {
+    let inspect = shared.inspect_statistics.swap(false, Ordering::Relaxed);
+    let entry = if flags.media_info || inspect {
+        loaded.filter(|id| reader.playing_entry_id() == Some(*id))
+    } else {
+        None
+    };
+    let missing_snapshot = entry.is_some() && lock(&shared.snapshot).media_info_entry != entry;
+    if flags.media_info || missing_snapshot {
         let media_info = reader.media_info(None).ok();
+        let entry = entry.filter(|id| reader.playing_entry_id() == Some(*id));
         let source = lock(&shared.media_source);
-        lock(&shared.snapshot).media_info = match source.as_deref() {
+        let mut snapshot = lock(&shared.snapshot);
+        snapshot.media_info_entry = entry;
+        snapshot.media_info = match source.as_deref() {
             Some(source) => Some(media_info_with_source(media_info, source)),
             None => media_info,
         };
+    } else if inspect
+        && let Some(entry) = entry
+        && let Ok(statistics) = reader.playback_info()
+        && reader.playing_entry_id() == Some(entry)
+    {
+        let mut snapshot = lock(&shared.snapshot);
+        if snapshot.media_info_entry == Some(entry)
+            && let Some(info) = &mut snapshot.media_info
+        {
+            info.sections.retain(|section| section.title != "Playback");
+            if !statistics.rows.is_empty() {
+                info.sections.push(statistics);
+            }
+        }
     }
 }
 

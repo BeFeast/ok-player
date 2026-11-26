@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "media-information",
+  "fixture": "media-information.mkv",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "media_information_open"},
+    {"action": "capture", "name": "media-information-summary", "expect": "media_information_summary"},
+    {"action": "media_information_tab", "expect": "media_information_streams"},
+    {"action": "capture", "name": "media-information-streams", "expect": "media_information_streams"},
+    {"action": "media_information_tab", "expect": "media_information_statistics"},
+    {"action": "capture", "name": "media-information-statistics", "expect": "media_information_statistics"},
+    {"action": "media_information_copy"},
+    {"action": "media_information_resize"},
+    {"action": "media_information_switch"},
+    {"action": "media_information_tab", "expect": "media_information_summary"},
+    {"action": "capture", "name": "media-information-next", "expect": "media_information_summary"}
+  ]
+}
