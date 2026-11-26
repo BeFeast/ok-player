@@ -140,7 +140,7 @@ final class PictureAdjustmentRow: NSStackView {
         alignment = .leading
         spacing = 2
         slider.target = self
-        slider.action = #selector(setValue)
+        slider.action = #selector(pictureSliderChanged)
         slider.isContinuous = false
         slider.setAccessibilityLabel(adjustment.label)
         reset.target = self
@@ -172,7 +172,7 @@ final class PictureAdjustmentRow: NSStackView {
         reset.isEnabled = value.map { $0 != 0 } == true
     }
 
-    @objc private func setValue() { onEdit?(slider.doubleValue.rounded()) }
+    @objc private func pictureSliderChanged() { onEdit?(slider.doubleValue.rounded()) }
     @objc private func resetValue() { onEdit?(0) }
 }
 

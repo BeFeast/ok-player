@@ -58,6 +58,9 @@ final class SessionStore {
             case .subtitlesChanged:
                 // Handled by TrackControls and PlayerSettings; nothing to keep in the store.
                 break
+            case .videoSettingsChanged:
+                // PlayerSettings re-queries the view and the player redraws.
+                break
             case .saveVideo:
                 // Handled by SaveVideoController; nothing to keep in the store.
                 break
