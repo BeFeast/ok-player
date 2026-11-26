@@ -1,4 +1,4 @@
-//! Fake-engine, loopback HTTP, and fake `yt-dlp` behavioral tests for M31 Save Video.
+//! Fake-engine and fake `yt-dlp` behavioral tests for M31 Save Video.
 
 use super::*;
 use crate::protocol::{
@@ -12,12 +12,9 @@ use okp_core::save_export::SavedVideoIndex;
 use okp_core::settings_store::SettingsStore;
 use okp_test_fixtures::unique_temp_dir;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -114,6 +111,9 @@ if "-J" in args:
     }}))
     raise SystemExit(0)
 
+for option in ("--merge-output-format", "--remux-video"):
+    if option not in args or args[args.index(option) + 1] != "mkv":
+        raise SystemExit("Save Video must request Matroska")
 staging = args[args.index("--paths") + 1]
 if "v=fail1" in url:
     with open(os.path.join(staging, "media.mkv.part"), "wb") as f:
@@ -157,41 +157,6 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     );
     write_executable(&script, &body);
     script
-}
-
-fn spawn_http_media_server(payload: Vec<u8>) -> (String, Arc<AtomicBool>, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let addr = listener.local_addr().expect("local addr");
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = Arc::clone(&stop);
-    let handle = thread::spawn(move || {
-        while !worker_stop.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut req = [0u8; 2048];
-                    let _ = stream.read(&mut req);
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&payload);
-                    let _ = stream.flush();
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    (
-        format!("http://127.0.0.1:{}/clip.mp4", addr.port()),
-        stop,
-        handle,
-    )
 }
 
 #[test]
@@ -699,25 +664,44 @@ fn ready_replay_cache_exports_without_re_downloading_and_preserves_extension() {
 }
 
 #[test]
-fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_after_download() {
-    let temp = unique_temp_dir("okp-save-video-direct-and-ext");
+fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
+    let temp = unique_temp_dir("okp-save-video-direct");
     let root = temp.path();
-    let payload = vec![0x7au8; 24 * 1024];
-    let (direct_url, stop, server) = spawn_http_media_server(payload.clone());
-
     let (session, _engine) = session_with_profile(root);
+    let direct_url = "http://127.0.0.1:9/clip.mp4";
+    let prepare = Command::SaveVideo {
+        action: SaveVideoAction::Prepare {
+            source_url: Some(direct_url.to_owned()),
+            title: Some("Direct Stream".to_owned()),
+        },
+    };
+
     let _ = session.dispatch(&Command::ConfigureUrlResolver {
         mode: UrlResolverMode::Missing,
         executable: None,
         timeout_ms: None,
     });
+    let result = session.dispatch(&prepare);
+    assert!(
+        matches!(
+            &result,
+            DispatchResult::SaveVideo {
+                result: SaveVideoActionResult::Unavailable { message }
+            } if message.contains("yt-dlp")
+        ),
+        "uncached Save Video must request the Matroska downloader: {result:?}"
+    );
 
-    let job_id = match session.dispatch(&Command::SaveVideo {
-        action: SaveVideoAction::Prepare {
-            source_url: Some(direct_url.clone()),
-            title: Some("Direct Stream".to_owned()),
-        },
-    }) {
+    let payload = b"finalized-matroska-fixture";
+    let payload_path = root.join("source.mkv");
+    fs::write(&payload_path, payload).unwrap();
+    let fake_yt_dlp = write_fake_yt_dlp(root, &payload_path, &root.join("gate"));
+    let _ = session.dispatch(&Command::ConfigureUrlResolver {
+        mode: UrlResolverMode::Executable,
+        executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+        timeout_ms: Some(5_000),
+    });
+    let job_id = match session.dispatch(&prepare) {
         DispatchResult::SaveVideo {
             result:
                 SaveVideoActionResult::Prepared {
@@ -728,17 +712,15 @@ fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_aft
                     ..
                 },
         } => {
-            assert_eq!(suggested_filename, "Direct Stream.mp4");
-            assert_eq!(required_extension, "mp4");
+            assert_eq!(suggested_filename, "Direct Stream.mkv");
+            assert_eq!(required_extension, "mkv");
             assert!(!from_cache);
             job_id
         }
         other => panic!("expected direct Prepared, got {other:?}"),
     };
 
-    let dest_dir = root.join("dest");
-    fs::create_dir_all(&dest_dir).unwrap();
-    let target = dest_dir.join("Direct Stream.mp4");
+    let target = root.join("Direct Stream.mkv");
     assert!(matches!(
         session.dispatch(&Command::SaveVideo {
             action: SaveVideoAction::ConfirmDestination {
@@ -753,16 +735,20 @@ fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_aft
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
-            matches!(ev, SaveVideoEvent::Saved { extension, .. } if extension == "mp4")
+        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |event| {
+            matches!(event, SaveVideoEvent::Saved { original_url, extension, .. }
+                if original_url == direct_url && extension == "mkv")
         }),
-        "expected Saved(.mp4), got {events:?}"
+        "expected Saved(.mkv) for the original direct URL, got {events:?}"
     );
-    stop.store(true, Ordering::Release);
-    let _ = server.join();
     assert_eq!(fs::read(&target).unwrap(), payload);
+}
 
-    // Now test extractor producing .webm when .mkv was chosen -> ChooseAgain preserves staged file!
+#[test]
+fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
+    let temp = unique_temp_dir("okp-save-video-finalized-ext");
+    let root = temp.path();
+    let (session, _engine) = session_with_profile(root);
     let payload_path = root.join("source.webm");
     fs::write(&payload_path, b"completed-webm-bytes").unwrap();
     let gate_file = root.join("gate");
@@ -784,8 +770,8 @@ fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_aft
         } => job_id,
         other => panic!("expected Prepared, got {other:?}"),
     };
-    let mkv_target = dest_dir.join("Mismatch.mkv");
-    let webm_target = dest_dir.join("Mismatch.webm");
+    let mkv_target = root.join("Mismatch.mkv");
+    let webm_target = root.join("Mismatch.webm");
     assert!(matches!(
         session.dispatch(&Command::SaveVideo {
             action: SaveVideoAction::ConfirmDestination {
@@ -797,7 +783,7 @@ fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_aft
             result: SaveVideoActionResult::Started { .. }
         }
     ));
-    events.clear();
+    let mut events = Vec::new();
     assert!(
         wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
             matches!(ev, SaveVideoEvent::ChooseAgain { required_extension, .. } if required_extension == "webm")
@@ -806,7 +792,8 @@ fn direct_http_download_works_without_yt_dlp_and_extension_mismatch_recovers_aft
     );
     assert!(!mkv_target.exists());
 
-    // Confirm matching .webm destination copies from staged output without re-downloading.
+    fs::remove_file(fake_yt_dlp).unwrap();
+    // The matching destination can still be published from staged output.
     assert!(matches!(
         session.dispatch(&Command::SaveVideo {
             action: SaveVideoAction::ConfirmDestination {
@@ -846,6 +833,9 @@ args = sys.argv[1:]
 if "--dump-single-json" in args and "--skip-download" in args:
     print(json.dumps({{"_type": "video", "is_live": False, "title": "Gated"}}))
     raise SystemExit(0)
+for option in ("--merge-output-format", "--remux-video"):
+    if option not in args or args[args.index(option) + 1] != "mkv":
+        raise SystemExit("Save Video must request Matroska")
 staging = args[args.index("--paths") + 1]
 print("OKP-PROGRESS\t5000\t10000\t10000", flush=True)
 deadline = time.monotonic() + 10.0

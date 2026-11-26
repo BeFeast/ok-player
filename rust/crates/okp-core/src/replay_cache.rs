@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::media_download::{
-    DownloadJobId, DownloadPurpose, DownloadRejection, DownloadTarget, DownloadedMedia,
-    MediaDownloadOutcome, MediaDownloadProgress, MediaDownloadRequest, validate_public_http_url,
+    DownloadJobId, DownloadRejection, DownloadTarget, DownloadedMedia, MediaDownloadOutcome,
+    MediaDownloadProgress, MediaDownloadRequest, validate_public_http_url,
 };
 use crate::url_resolver;
 
@@ -793,15 +793,9 @@ pub fn download_direct_http_media(
         config = config.proxy(None);
     }
     let agent = ureq::Agent::new_with_config(config.build());
-    let is_user_save = request.purpose == DownloadPurpose::UserSave;
-    let user_agent = if is_user_save {
-        "OK-Player-SaveVideo/1.0"
-    } else {
-        "OK-Player-ReplayCache/1.0"
-    };
     let response = match agent
         .get(&request.source_url)
-        .header("User-Agent", user_agent)
+        .header("User-Agent", "OK-Player-ReplayCache/1.0")
         .call()
     {
         Ok(response) => response,
@@ -810,11 +804,7 @@ pub fn download_direct_http_media(
                 MediaDownloadOutcome::Cancelled
             } else {
                 MediaDownloadOutcome::Failed {
-                    message: if is_user_save {
-                        format!("Direct video download failed: {error}")
-                    } else {
-                        format!("Direct replay download failed: {error}")
-                    },
+                    message: format!("Direct replay download failed: {error}"),
                 }
             };
         }
@@ -826,11 +816,7 @@ pub fn download_direct_http_media(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return MediaDownloadOutcome::Failed {
-            message: if is_user_save {
-                format!("Video source returned HTTP {status}")
-            } else {
-                format!("Replay source returned HTTP {status}")
-            },
+            message: format!("Replay source returned HTTP {status}"),
         };
     }
 

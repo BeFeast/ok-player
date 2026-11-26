@@ -19,9 +19,7 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
     MediaDownloadOutcome, MediaDownloadRequest,
 };
-use okp_core::replay_cache::{
-    self, AcquiredReplay, ReplayCachePin, infer_direct_media_extension, is_direct_replay_eligible,
-};
+use okp_core::replay_cache::{AcquiredReplay, ReplayCachePin, is_direct_replay_eligible};
 use okp_core::save_export::{
     SaveExportCancellation, SaveExportError, SaveExportProgress, SaveExportRequest, SaveMediaPlan,
     SavePickerDecision, SavePickerOutcome, SaveProgressStage, SaveVideoSnapshot, SavedVideo,
@@ -191,7 +189,6 @@ struct ActiveDownloadJob {
     snapshot: Box<SaveVideoSnapshot>,
     source_guard: Option<Arc<SaveSourceGuard>>,
     target: PathBuf,
-    is_direct: bool,
     control: Arc<DownloadControl>,
     events: Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     worker: Option<JoinHandle<()>>,
@@ -310,7 +307,14 @@ impl SessionSaveVideo {
                 })),
                 true,
             )
-        } else if url_resolver::needs_yt_dlp(&input.original_url) {
+        } else {
+            if !url_resolver::needs_yt_dlp(&input.original_url)
+                && !is_direct_replay_eligible(&input.original_url)
+            {
+                return SaveVideoActionResult::Unavailable {
+                    message: "This video cannot be saved: playlists are not downloaded".to_owned(),
+                };
+            }
             if !input.yt_dlp_available {
                 return SaveVideoActionResult::Unavailable {
                     message: "yt-dlp is required to save this video. Install yt-dlp and try again."
@@ -318,20 +322,6 @@ impl SessionSaveVideo {
                 };
             }
             (SaveMediaPlan::DownloadMatroska, None, false)
-        } else if is_direct_replay_eligible(&input.original_url) {
-            if let Some(extension) = infer_direct_media_extension(&input.original_url, None) {
-                (SaveMediaPlan::DownloadDirect { extension }, None, false)
-            } else if input.yt_dlp_available {
-                (SaveMediaPlan::DownloadMatroska, None, false)
-            } else {
-                return SaveVideoActionResult::Unavailable {
-                    message: "This video cannot be saved: unsupported media format".to_owned(),
-                };
-            }
-        } else {
-            return SaveVideoActionResult::Unavailable {
-                message: "This video cannot be saved: playlists are not downloaded".to_owned(),
-            };
         };
 
         let snapshot = Box::new(SaveVideoSnapshot {
@@ -628,7 +618,7 @@ impl SessionSaveVideo {
                             }
                             if !active.cancel_requested {
                                 let percent = progress.percent();
-                                let finalizing = percent == Some(100) && !active.is_direct;
+                                let finalizing = percent == Some(100);
                                 let stage = if finalizing {
                                     SaveProgressStage::Finalizing
                                 } else {
@@ -1078,20 +1068,10 @@ impl SessionSaveVideo {
         parent_directory: PathBuf,
         yt_dlp_executable: Option<PathBuf>,
     ) -> Result<SaveVideoEvent, String> {
-        let is_direct = matches!(
-            prepared.snapshot.media,
-            SaveMediaPlan::DownloadDirect { .. }
-        );
-        let extractor_bin = if is_direct {
-            None
-        } else {
-            let Some(executable) = yt_dlp_executable else {
-                return Err(
-                    "yt-dlp is required to save this video. Install yt-dlp and try again."
-                        .to_owned(),
-                );
-            };
-            Some(executable)
+        let Some(executable) = yt_dlp_executable else {
+            return Err(
+                "yt-dlp is required to save this video. Install yt-dlp and try again.".to_owned(),
+            );
         };
 
         let staging = tempfile::Builder::new()
@@ -1100,16 +1080,11 @@ impl SessionSaveVideo {
             .map_err(|error| format!("Could not prepare the destination folder: {error}"))?;
         let download_target = DownloadTarget::new(staging.path(), "media")
             .map_err(|error| format!("Could not prepare the video download: {error}"))?;
-        let container = if is_direct {
-            DownloadContainer::Preserve
-        } else {
-            DownloadContainer::Matroska
-        };
         let mut request = MediaDownloadRequest::public_vod(
             prepared.snapshot.original_url.clone(),
             download_target,
             DownloadPurpose::UserSave,
-            container,
+            DownloadContainer::Matroska,
             EXPLICIT_SAVE_MAX_BYTES,
         )
         .map_err(|error| format!("This video cannot be saved: {error}"))?;
@@ -1126,29 +1101,14 @@ impl SessionSaveVideo {
         let worker = thread::Builder::new()
             .name(format!("okp-save-video-dl-{job_id}"))
             .spawn(move || {
-                let outcome = if let Some(executable) = extractor_bin {
-                    run_yt_dlp_download(
-                        dl_job_id,
-                        &request,
-                        &executable,
-                        &worker_control,
-                        &worker_events,
-                        &notify,
-                    )
-                } else {
-                    replay_cache::download_direct_http_media(
-                        &request,
-                        dl_job_id,
-                        &worker_control.cancelled,
-                        &mut |progress| {
-                            push_event(
-                                &worker_events,
-                                &notify,
-                                MediaDownloadEvent::Progress(progress),
-                            );
-                        },
-                    )
-                };
+                let outcome = run_yt_dlp_download(
+                    dl_job_id,
+                    &request,
+                    &executable,
+                    &worker_control,
+                    &worker_events,
+                    &notify,
+                );
                 push_event(
                     &worker_events,
                     &notify,
@@ -1168,7 +1128,6 @@ impl SessionSaveVideo {
                 _directory: staging,
             })),
             target,
-            is_direct,
             control,
             events,
             worker: Some(worker),

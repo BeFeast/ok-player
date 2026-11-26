@@ -58,7 +58,7 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
                 progressBar.stopAnimation(nil)
                 progressBar.isIndeterminate = false
             }
-            progressBar.doubleValue = min(max(fraction, 0.0), 1.0)
+            progressBar.doubleValue = min(max(fraction, 0.0), 1.0) * 100.0
         } else {
             if !progressBar.isIndeterminate {
                 progressBar.isIndeterminate = true
@@ -160,7 +160,7 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
 
         progressBar.style = .bar
         progressBar.minValue = 0.0
-        progressBar.maxValue = 1.0
+        progressBar.maxValue = 100.0
         progressBar.isIndeterminate = true
         progressBar.controlSize = .regular
 

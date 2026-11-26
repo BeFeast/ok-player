@@ -20,20 +20,17 @@ pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Media available when the native destination chooser opens. A cache hit
-/// carries its real completed suffix; a direct HTTP(S) download preserves its
-/// direct container suffix; an extractor-backed explicit Save uses the shared
-/// downloader's guaranteed Matroska finalization contract.
+/// carries its real completed suffix; a new download requests Matroska output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SaveMediaPlan {
     ReadyCache { source: PathBuf, extension: String },
-    DownloadDirect { extension: String },
     DownloadMatroska,
 }
 
 impl SaveMediaPlan {
     pub fn required_extension(&self) -> &str {
         match self {
-            Self::ReadyCache { extension, .. } | Self::DownloadDirect { extension } => extension,
+            Self::ReadyCache { extension, .. } => extension,
             Self::DownloadMatroska => "mkv",
         }
     }
@@ -115,14 +112,12 @@ pub fn decide_after_picker(
             request: SaveExportRequest::new(snapshot.original_url, source, target),
             private_at_start: snapshot.private_at_start,
         },
-        SaveMediaPlan::DownloadDirect { .. } | SaveMediaPlan::DownloadMatroska => {
-            SavePickerDecision::DownloadReady {
-                original_url: snapshot.original_url,
-                target,
-                format_selector: snapshot.format_selector,
-                private_at_start: snapshot.private_at_start,
-            }
-        }
+        SaveMediaPlan::DownloadMatroska => SavePickerDecision::DownloadReady {
+            original_url: snapshot.original_url,
+            target,
+            format_selector: snapshot.format_selector,
+            private_at_start: snapshot.private_at_start,
+        },
     }
 }
 
@@ -972,42 +967,6 @@ mod tests {
         assert!(!should_persist_saved_mapping(true, false));
         assert!(!should_persist_saved_mapping(false, true));
         assert!(!should_persist_saved_mapping(true, true));
-    }
-
-    #[test]
-    fn direct_download_plan_preserves_direct_extension_and_rejects_mismatch() {
-        let snapshot = SaveVideoSnapshot {
-            original_url: "https://example.test/clip.mp4".to_owned(),
-            title: "Direct clip".to_owned(),
-            format_selector: None,
-            private_at_start: false,
-            media: SaveMediaPlan::DownloadDirect {
-                extension: "mp4".to_owned(),
-            },
-        };
-        assert_eq!(snapshot.suggested_filename(), "Direct clip.mp4");
-        assert_eq!(
-            decide_after_picker(
-                snapshot.clone(),
-                SavePickerOutcome::Selected(PathBuf::from("/videos/clip.mkv"))
-            ),
-            SavePickerDecision::ExtensionMismatch {
-                target: PathBuf::from("/videos/clip.mkv"),
-                required_extension: "mp4".to_owned(),
-            }
-        );
-        assert_eq!(
-            decide_after_picker(
-                snapshot,
-                SavePickerOutcome::Selected(PathBuf::from("/videos/clip.mp4"))
-            ),
-            SavePickerDecision::DownloadReady {
-                original_url: "https://example.test/clip.mp4".to_owned(),
-                target: PathBuf::from("/videos/clip.mp4"),
-                format_selector: None,
-                private_at_start: false,
-            }
-        );
     }
 
     #[test]

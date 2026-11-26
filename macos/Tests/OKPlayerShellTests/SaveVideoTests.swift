@@ -214,7 +214,7 @@ final class SaveVideoTests: XCTestCase {
         XCTAssertEqual(controller.progressPanel?.stageLabel.stringValue, "Downloading video… 45%")
         XCTAssertEqual(controller.progressPanel?.destinationLabel.stringValue, "Public Sample.mkv")
         XCTAssertEqual(controller.progressPanel?.progressBar.isIndeterminate, false)
-        XCTAssertEqual(controller.progressPanel?.progressBar.doubleValue ?? -1, 0.45, accuracy: 0.001)
+        XCTAssertEqual(controller.progressPanel?.progressBar.doubleValue ?? -1, 45.0, accuracy: 0.001)
         XCTAssertEqual(controller.progressPanel?.cancelButton.isEnabled, true)
 
         // Clicking Cancel dispatches Cancel with active job id.

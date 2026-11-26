@@ -137,6 +137,7 @@ extension VerifyRun {
             return panel.stageLabel.stringValue.contains("45%")
                 && panel.destinationLabel.stringValue == "Loopback Cancel Fixture.mkv"
                 && !panel.progressBar.isIndeterminate
+                && abs(panel.progressBar.doubleValue - 45.0) < 0.001
                 && panel.cancelButton.isEnabled
         }
         if !reachedProgress {
