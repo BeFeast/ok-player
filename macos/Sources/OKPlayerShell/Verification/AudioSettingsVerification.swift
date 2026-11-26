@@ -93,13 +93,14 @@ extension VerifyRun {
             failures.append("settings_audio:observed_stereo_output")
         }
 
-        if options.control == "audio_normalization_command_ignored" {
-            pane.onCommand = nil
-        }
+        let onCommand = pane.onCommand
+        if options.control == "audio_normalization_command_ignored" { pane.onCommand = nil }
         pane.normalizationSwitch.state = .on
         sendAudioControl(pane.normalizationSwitch)
+        pane.onCommand = onCommand
         if try await !waitUntil(condition: { pane.view.normalization == true }) {
             failures.append("settings_audio:observed_normalization")
+            app.settings.refreshAudio()
         }
         // The next step selects a different file and checks stored state.
     }

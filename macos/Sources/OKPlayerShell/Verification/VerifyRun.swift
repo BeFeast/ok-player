@@ -29,6 +29,7 @@ struct VerificationOptions {
         case "osc-status": "copy_details_disabled"
         case "settings-shell-appearance": "appearance_persistence_disabled"
         case "settings-playback": "playback_persistence_disabled"
+        case "settings-audio": "audio_normalization_command_ignored"
         case "settings-subtitles": "subtitle_style_apply_disabled"
         case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"

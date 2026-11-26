@@ -8,6 +8,17 @@ final class AudioSettingsTests: XCTestCase {
         "audio_settings/reply.json", "audio_settings/event.json",
     ]
 
+    func testHostedAudioVerificationRecognizesTheNegativeControl() throws {
+        let arguments = [
+            "--verify-scenario=settings-audio.json", "--verify-fixture=audio-settings.mkv",
+            "--verify-output=evidence", "--verify-profile=profile", "--verify-appearance=dark",
+        ]
+        XCTAssertEqual(try XCTUnwrap(VerificationOptions(arguments: arguments)).control, "none")
+        XCTAssertEqual(try XCTUnwrap(VerificationOptions(
+            arguments: arguments + ["--verify-negative-control"]
+        )).control, "audio_normalization_command_ignored")
+    }
+
     func testSharedAudioSettingsDocuments() throws {
         let query = QueryEnvelope(query: .audioSettings)
         XCTAssertEqual(try GoldenFixtures.decode(QueryEnvelope.self, "audio_settings/query.json"), query)
