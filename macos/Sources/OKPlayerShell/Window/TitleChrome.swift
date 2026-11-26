@@ -6,6 +6,7 @@ final class TitleChrome: NSView {
     var verificationOffset: CGFloat = 0
     weak var pinButton: NSButton?
     var trafficLights: (() -> [NSButton])?
+    var onLayout: (() -> Void)?
 
     var title: String {
         get { label.stringValue }
@@ -64,6 +65,7 @@ final class TitleChrome: NSView {
         let width = min(max(size.width, textWidth), max(0, trailing - leading - 8))
         label.frame = CGRect(x: leading, y: center - size.height / 2 + verificationOffset,
                              width: width, height: size.height)
+        onLayout?()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

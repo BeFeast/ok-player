@@ -135,11 +135,17 @@ ACTION_CONTROLS = {
         {"save_online_video:prepared_not_completed"},
     ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
-    "subtitle-extended": ("subtitle_secondary_guard_disabled", {"subtitle_extended:secondary_isolation"}),
+    "subtitle-extended": (
+        "subtitle_secondary_guard_and_clearance_disabled",
+        {"subtitle_extended:secondary_isolation", "subtitle_extended:title_clearance"},
+    ),
     SUBTITLE_SETTINGS: ("subtitle_style_apply_disabled", {"settings_subtitles:rendered_style_pixels"}),
     "settings-audio": ("audio_normalization_command_ignored", {"settings_audio:observed_normalization"}),
     "settings-video": ("video_rotation_disabled", {"settings_video:rendered_rotation"}),
-    ADVANCED_SETTINGS: ("mpv_config_live_apply_disabled", {"settings_advanced:live_deband"}),
+    ADVANCED_SETTINGS: (
+        "mpv_config_live_apply_and_presentation_disabled",
+        {"settings_advanced:live_deband", "settings_advanced:rejected_status", "settings_advanced:editor_surface"},
+    ),
     "media-information": ("media_information_source_refresh_disabled", {"media_information:source_refresh"}),
     UPDATES_ROUTE: ("updates_search_route_disabled", {"settings_updates_route:search_route"}),
     SHORTCUT_SETTINGS: ("shortcut_menu_refresh_disabled", {"settings_shortcuts:live_menu_equivalent"}),
@@ -311,6 +317,7 @@ def read_scenario(path):
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
+                                           "subtitle_title_clear", "subtitle_title_hidden",
                                            "settings_subtitles", "subtitle_styled_frame",
                                            "save_video_progress", "save_video_completed", "video_settings",
                                            "video_rotated_frame", "video_fitted_frame", "settings_advanced",
@@ -721,7 +728,7 @@ def subtitle_extended_fixtures(ffmpeg, temporary, provenance):
 
     en_srt = temporary / "ext-en.srt"
     en_srt.write_text(
-        "1\n00:00:01,000 --> 00:00:06,000\nALPHA OPENING CAPTION\n\n"
+        "1\n00:00:01,000 --> 00:00:07,500\nALPHA OPENING CAPTION\n\n"
         "2\n00:00:08,000 --> 00:00:14,000\nBETA SECOND LINE\n\n"
         "3\n00:00:16,000 --> 00:00:22,000\nGAMMA FINAL LINE\n\n",
         encoding="utf-8",

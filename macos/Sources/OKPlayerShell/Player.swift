@@ -333,14 +333,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.commands.registry.filter { $0.menu == .video } ?? []
         }
         settings.onVideoGeometryCommand = { [weak self] id in _ = self?.commands.run(id) }
-        if verification?.control == "mpv_config_live_apply_disabled" {
+        if verification?.control == "mpv_config_live_apply_and_presentation_disabled" {
             settings.skipMpvConfigApply = { $0 == "deband=yes" }
+            settings.useLegacyAdvancedPresentationForVerification = true
         }
         settings.onShortcutsChanged = { [weak self] rows in
             self?.refreshPlayerShortcuts(rows)
         }
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }
+        if verification?.control != "subtitle_secondary_guard_and_clearance_disabled" {
+            behaviour.subtitleSession = client
+        }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {
@@ -395,7 +399,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.settings.show(page: .subtitles, rememberFrame: self.verification == nil && !self.smoke)
         }
-        tracks.verifySecondaryGuardDisabled = verification?.control == "subtitle_secondary_guard_disabled"
+        tracks.verifySecondaryGuardDisabled = verification?.control == "subtitle_secondary_guard_and_clearance_disabled"
         tracks.holdControls = { [weak self] hold in
             guard let self, self.verification?.control != "track_pin_disabled" else { return }
             self.osc.setPinned(hold, by: .tracks)

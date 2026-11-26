@@ -143,6 +143,12 @@ final class SessionClient {
         return okp_session_set_subtitle_clearance(handle, Double(surfaceHeight), Double(obscuredBottom))
     }
 
+    /// Update the top band a secondary subtitle must clear, measured in view points.
+    func setSecondarySubtitleClearance(referenceHeight: CGFloat, obscuredTop: CGFloat) {
+        guard let handle else { return }
+        _ = okp_session_set_secondary_subtitle_clearance(handle, Double(referenceHeight), Double(obscuredTop))
+    }
+
     /// Take the waiting batch. Runs on the main queue after a wakeup.
     func drainEvents() {
         guard let handle else { return }

@@ -37,6 +37,8 @@ extension VerifyRun {
                               && pane.editor.string == draft && pane.settings?.text == appliedMpvSnippet
                               && pane.settings?.activeDeband == "yes", "reject_preserves_\(diagnostic)")
             }
+            checkAdvanced(pane.inlineProblem.stringValue.hasSuffix("Kept the previous configuration.")
+                          && pane.lifecycle.isHidden && pane.lifecycle.stringValue.isEmpty, "rejected_status")
             pane.logToggle.performClick(nil)
             checkAdvanced(!pane.logLabel.isHidden && pane.logLabel.stringValue.contains("libmpv rejected cache"),
                           "configuration_log")
@@ -57,16 +59,45 @@ extension VerifyRun {
             let mode = try await captureSettingsImage(window, name: name)
             let appearance = window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
             checkAdvanced(appearance == (options.appearance == "light" ? .aqua : .darkAqua), "appearance")
+            let editorBackground = surfaceRGB(pane.editor.backgroundColor, in: pane.editor.effectiveAppearance)
+            if name == "advanced-invalid-config" {
+                // The native light background also happens to be white. Check
+                // both resolved values to verify the live editor uses the dynamic token.
+                let usesPalette = [NSAppearance.Name.aqua, .darkAqua].allSatisfy { name in
+                    guard let theme = NSAppearance(named: name), let scroll = pane.editor.enclosingScrollView else {
+                        return false
+                    }
+                    let expected = surfaceRGB(PaletteRole.surface.color, in: theme)
+                    return expected != nil && scroll.drawsBackground
+                        && surfaceRGB(scroll.backgroundColor, in: theme) == expected
+                        && surfaceRGB(pane.editor.backgroundColor, in: theme) == expected
+                }
+                checkAdvanced(usesPalette, "editor_surface")
+            }
             observations.append([
                 "name": name, "png": "\(name).png", "capture": mode,
+                "render_scale": 2,
                 "effective_appearance": appearance?.rawValue ?? "unknown",
                 "effective_deband": pane.settings?.activeDeband ?? "unknown",
                 "restart_required": pane.settings?.restartRequired ?? false,
                 "inline_problem": pane.inlineProblem.stringValue,
+                "lifecycle": pane.lifecycle.isHidden ? "" : pane.lifecycle.stringValue,
+                "editor_background_srgb": editorBackground ?? [],
             ])
         default:
             throw VerifyError("Unsupported Advanced Settings action \(step.action.rawValue)")
         }
+    }
+
+    private func surfaceRGB(_ color: NSColor, in appearance: NSAppearance) -> [Int]? {
+        var components: [Int]?
+        appearance.performAsCurrentDrawingAppearance {
+            if let color = color.usingColorSpace(.sRGB) {
+                components = [color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent]
+                    .map { Int(($0 * 255).rounded()) }
+            }
+        }
+        return components
     }
 
     private func openAdvancedPage() async throws {

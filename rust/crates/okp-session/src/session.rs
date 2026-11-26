@@ -2060,6 +2060,17 @@ impl Session {
             .set_subtitle_clearance(surface_height, obscured_bottom)
     }
 
+    /// Reserve the top band of the render surface for shell controls.
+    pub fn set_secondary_subtitle_clearance(
+        &self,
+        reference_height: f64,
+        obscured_top: f64,
+    ) -> bool {
+        self.shared
+            .engine
+            .set_secondary_subtitle_clearance(reference_height, obscured_top)
+    }
+
     /// Copy one cached 160×90 native-order BGRx seek-preview frame into `output`.
     pub fn copy_preview_frame(&self, key: &str, output: &mut [u8]) -> bool {
         lock(&self.shared.state)

@@ -7,6 +7,8 @@
     {"action": "subtitle_extended_no_subs"},
     {"action": "subtitle_extended_dual_and_nav"},
     {"action": "capture", "name": "switcher-dual", "expect": "subtitle_extended"},
+    {"action": "capture", "name": "dual-title-visible", "expect": "subtitle_title_clear"},
+    {"action": "capture", "name": "dual-title-hidden", "expect": "subtitle_title_hidden"},
     {"action": "subtitle_extended_search_and_unsupported"},
     {"action": "capture", "name": "search-results", "expect": "subtitle_search"}
   ]

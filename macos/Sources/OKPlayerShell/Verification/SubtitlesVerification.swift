@@ -25,6 +25,8 @@ extension VerifyRun {
             switch expect {
             case .subtitleExtended:
                 try await captureExtendedTrackPanel(name)
+            case .subtitleTitleClear, .subtitleTitleHidden:
+                try await captureSecondaryTitleClearance(name, titleVisible: expect == .subtitleTitleClear)
             case .subtitleSearch:
                 try await captureSubtitleSearchPanel(name)
             case .settingsSubtitles:
@@ -291,6 +293,69 @@ extension VerifyRun {
             if panel.matches.count != 2 {
                 failures.append("subtitle_extended:multi_match_search")
             }
+        }
+    }
+
+    private func captureSecondaryTitleClearance(_ name: String, titleVisible: Bool) async throws {
+        guard let controller = app.windowBehaviour, let video = app.video,
+              let root = controller.window.contentView else {
+            throw VerifyError("Player title or video unavailable at \(name)")
+        }
+        app.tracks.dismissPopover()
+        if titleVisible {
+            app.osc.noteActivity()
+        } else {
+            app.osc.setPinned(false, by: .pointer)
+            _ = app.client?.dispatch(.setPaused(paused: false))
+        }
+        let title = controller.titleChrome
+        try await wait("title chrome \(titleVisible ? "visible" : "auto-hidden")", timeout: 6) {
+            if titleVisible {
+                return !title.isHidden && title.alphaValue > 0.99
+                    && controller.trafficLights.count == 3
+                    && controller.trafficLights.allSatisfy { !$0.isHidden }
+            }
+            return self.snapshot.status == .playing && !self.app.osc.isRevealed
+                && title.isHidden && controller.trafficLights.allSatisfy(\.isHidden)
+        }
+        root.layoutSubtreeIfNeeded()
+        let band = controller.titleBand(in: video)
+        let bandPixels = band.applying(CGAffineTransform(scaleX: 2, y: 2))
+        guard band.height > 0, band.height < video.bounds.height / 2 else {
+            throw VerifyError("Invalid title band geometry at \(name)")
+        }
+        let frame = try await waitForSubtitleFrame(label: name, timeout: 1.5) { frame in
+            guard let secondary = frame.upperGlyphBounds,
+                  frame.upperGlyphPixels > 80, frame.glyphPixels - frame.upperGlyphPixels > 80 else {
+                return false
+            }
+            return titleVisible ? secondary.maxY <= bandPixels.minY : secondary.intersects(bandPixels)
+        }
+        guard let secondary = frame.upperGlyphBounds,
+              frame.upperGlyphPixels > 80, frame.glyphPixels - frame.upperGlyphPixels > 80 else {
+            throw VerifyError("Both subtitle glyphs must be painted in the 2× frame at \(name)")
+        }
+        if titleVisible && secondary.maxY > bandPixels.minY {
+            failures.append("subtitle_extended:title_clearance")
+        } else if !titleVisible && !secondary.intersects(bandPixels) {
+            failures.append("subtitle_extended:title_margin_restored")
+        }
+        let appearance = controller.window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        if appearance != (options.appearance == "light" ? .aqua : .darkAqua) {
+            failures.append("subtitle_extended:player_appearance")
+        }
+        let mode = try await captureSubtitlePlayerImage(name, frame: frame, root: root, video: video)
+        observations.append([
+            "name": name, "png": "\(name).png", "capture": mode, "render_scale": 2,
+            "effective_appearance": appearance?.rawValue ?? "unknown", "title_visible": titleVisible,
+            "title_band_pixels_bottom_origin": dimensions(bandPixels),
+            "secondary_glyph_bounds_pixels_bottom_origin": dimensions(secondary),
+            "primary_glyph_pixels": frame.glyphPixels - frame.upperGlyphPixels,
+            "secondary_glyph_pixels": frame.upperGlyphPixels,
+        ])
+        if !titleVisible {
+            _ = app.client?.dispatch(.setPaused(paused: true))
+            try await wait("paused after the title auto-hide capture") { self.snapshot.status == .paused }
         }
     }
 
@@ -623,6 +688,18 @@ extension VerifyRun {
         root.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         let frame = try await waitForSubtitleFrame(label: name) { $0.captionPixels > 80 }
+        let mode = try await captureSubtitlePlayerImage(name, frame: frame, root: root, video: video)
+        observations.append([
+            "name": name, "png": "\(name).png", "capture": mode, "render_scale": 2,
+            "glyph_pixels": frame.glyphPixels, "yellow_glyph_pixels": frame.yellowGlyphPixels,
+            "dark_box_pixels": frame.darkBoxPixels,
+            "caption_min_y": frame.captionBounds?.minY ?? 0,
+            "caption_height": frame.captionBounds?.height ?? 0,
+        ])
+    }
+
+    private func captureSubtitlePlayerImage(_ name: String, frame: VideoEvidence, root: NSView,
+                                            video: VideoView) async throws -> String {
         let width = Int((root.bounds.width * 2).rounded())
         let height = Int((root.bounds.height * 2).rounded())
         let capture: (image: CGImage, mode: String)
@@ -638,12 +715,6 @@ extension VerifyRun {
         }
         let file = options.output.appendingPathComponent(name + ".png")
         try bytes.write(to: file)
-        observations.append([
-            "name": name, "png": file.lastPathComponent, "capture": capture.mode, "render_scale": 2,
-            "glyph_pixels": frame.glyphPixels, "yellow_glyph_pixels": frame.yellowGlyphPixels,
-            "dark_box_pixels": frame.darkBoxPixels,
-            "caption_min_y": frame.captionBounds?.minY ?? 0,
-            "caption_height": frame.captionBounds?.height ?? 0,
-        ])
+        return capture.mode
     }
 }

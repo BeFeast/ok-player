@@ -66,6 +66,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onAudioCommand: ((Command) -> Void)?
     var onEditShortcuts: ((ShortcutEdit) -> Void)?
     var onApplyMpvConfig: ((String) -> Void)?
+    var useLegacyAdvancedPresentationForVerification = false
     var onEditVideo: ((VideoSettingsEdit) -> Void)?
     var videoGeometryCommands: () -> [RegistryCommand] = { [] }
     var onVideoGeometryCommand: ((String) -> Void)?
@@ -298,7 +299,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             content.setRows([pane])
         } else if destination.available && selectedPage == .advanced {
             // A newly opened editor starts at the last saved text.
-            let pane = AdvancedSettingsPane(settings: advancedSettings, problem: nil)
+            let pane = AdvancedSettingsPane(settings: advancedSettings, problem: nil,
+                                            useLegacyPresentationForVerification: useLegacyAdvancedPresentationForVerification)
             pane.onApply = { [weak self] text in self?.onApplyMpvConfig?(text) }
             advancedPane = pane
             content.setRows([pane])

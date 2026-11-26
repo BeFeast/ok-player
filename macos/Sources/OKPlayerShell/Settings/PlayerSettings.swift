@@ -16,6 +16,7 @@ final class PlayerSettings {
     private(set) var videoSettings: VideoSettingsView?
     private var videoProblem: String?
     var skipMpvConfigApply: (String) -> Bool = { _ in false }
+    var useLegacyAdvancedPresentationForVerification = false
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
@@ -177,6 +178,7 @@ final class PlayerSettings {
             made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
             made.onEditShortcuts = { [weak self] edit in self?.editShortcuts(edit) }
             made.onApplyMpvConfig = { [weak self] text in self?.applyMpvConfig(text) }
+            made.useLegacyAdvancedPresentationForVerification = useLegacyAdvancedPresentationForVerification
             made.onEditVideo = { [weak self] edit in self?.editVideo(edit) }
             made.videoGeometryCommands = { [weak self] in self?.videoGeometryCommands() ?? [] }
             made.onVideoGeometryCommand = { [weak self] id in self?.onVideoGeometryCommand?(id) }

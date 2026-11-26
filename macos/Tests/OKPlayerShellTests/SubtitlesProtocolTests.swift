@@ -3,6 +3,16 @@ import XCTest
 @testable import OKPlayerShell
 
 final class SubtitlesProtocolTests: XCTestCase {
+    func testHostedDualSubtitleVerificationRecognizesTheNegativeControl() throws {
+        let arguments = [
+            "--verify-scenario=subtitle-extended.json", "--verify-fixture=movie.mkv",
+            "--verify-output=evidence", "--verify-profile=profile", "--verify-appearance=light",
+        ]
+        XCTAssertEqual(try XCTUnwrap(VerificationOptions(arguments: arguments)).control, "none")
+        let control = try XCTUnwrap(VerificationOptions(arguments: arguments + ["--verify-negative-control"]))
+        XCTAssertEqual(control.control, "subtitle_secondary_guard_and_clearance_disabled")
+    }
+
     static let fixtures: Set<String> = [
         "subtitles/command-select-secondary.json",
         "subtitles/command-update-settings.json",

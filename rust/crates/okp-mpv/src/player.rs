@@ -2354,6 +2354,15 @@ impl Mpv {
         RawReader::new(self.handle).get_double("sub-pos")
     }
 
+    /// Read the legacy shared margin before the session applies transient clearance.
+    pub fn subtitle_margin_y(&self) -> Result<Option<i64>, MpvError> {
+        RawReader::new(self.handle).get_i64("sub-margin-y")
+    }
+
+    pub fn set_subtitle_margin_y_async(&self, margin: i64) -> Result<(), MpvError> {
+        self.command_async(&["no-osd", "set", "sub-margin-y", &margin.to_string()])
+    }
+
     /// Read the loaded libraries' versions during startup, before the render context exists.
     pub fn runtime_versions(&self) -> (Option<String>, Option<String>) {
         let reader = self.reader();

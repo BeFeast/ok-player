@@ -38,6 +38,24 @@ pub fn apply_to_position(base_position: f64, lift: f64) -> f64 {
     (base_position - lift).clamp(0.0, 100.0)
 }
 
+/// Minimum `sub-margin-y` for older mpv renderers that draw the secondary text
+/// track at the top using the shared margin. mpv scales this option against 720
+/// units; the caller supplies the height it scales against in the same units
+/// as the obscured area. Zero clearance restores the configured margin.
+pub fn legacy_secondary_margin(base: i64, reference_height: f64, obscured_top: f64) -> i64 {
+    if !reference_height.is_finite()
+        || reference_height <= 0.0
+        || !obscured_top.is_finite()
+        || obscured_top <= 0.0
+    {
+        return base;
+    }
+    let needed = (720.0 * obscured_top / reference_height).ceil() as i64;
+    // mpv accepts 0..=600. The secondary ASS shadow track rounds the margin
+    // down in 288 units, so leave one additional step of that quantization.
+    needed.saturating_add(3).clamp(base, 600)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +134,23 @@ mod tests {
         assert_eq!(74.0, apply_to_position(90.0, 16.0));
         assert_eq!(0.0, apply_to_position(20.0, 36.7));
         assert_eq!(100.0, apply_to_position(120.0, 0.0));
+    }
+
+    #[test]
+    fn secondary_caption_clears_title_and_restores_its_baseline() {
+        let baseline = 22;
+        let title = 30.0;
+        for height in [240.0, 360.0, 720.0, 1080.0] {
+            let margin = legacy_secondary_margin(baseline, height, title);
+            let ass_margin = (margin as f64 * 288.0 / 720.0).floor();
+            assert!(ass_margin * height / 288.0 >= title);
+            assert_eq!(
+                margin,
+                legacy_secondary_margin(baseline, height * 2.0, title * 2.0)
+            );
+            assert_eq!(baseline, legacy_secondary_margin(baseline, height, 0.0));
+        }
+        assert_eq!(110, legacy_secondary_margin(110, 360.0, title));
+        assert_eq!(600, legacy_secondary_margin(baseline, 20.0, title));
     }
 }

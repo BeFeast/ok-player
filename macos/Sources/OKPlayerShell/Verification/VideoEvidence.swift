@@ -11,6 +11,7 @@ struct VideoEvidence {
     let glyphBounds: CGRect?
     let glyphPixels: Int
     let upperGlyphPixels: Int
+    let upperGlyphBounds: CGRect?
     let yellowGlyphBounds: CGRect?
     let yellowGlyphPixels: Int
     let captionBounds: CGRect?
@@ -23,6 +24,7 @@ struct VideoEvidence {
         topDown.reserveCapacity(rgba.count)
         var minX = width, minY = height, maxX = -1, maxY = -1, count = 0
         var upperCount = 0
+        var upperMinX = width, upperMinY = height, upperMaxX = -1, upperMaxY = -1
         var yMinX = width, yMinY = height, yMaxX = -1, yMaxY = -1, yCount = 0
         let stride = width * 4
         for y in (0..<height).reversed() {
@@ -35,7 +37,11 @@ struct VideoEvidence {
                     minX = min(minX, x); maxX = max(maxX, x)
                     minY = min(minY, y); maxY = max(maxY, y)
                     count += 1
-                    if y >= height / 2 { upperCount += 1 }
+                    if y >= height / 2 {
+                        upperCount += 1
+                        upperMinX = min(upperMinX, x); upperMaxX = max(upperMaxX, x)
+                        upperMinY = min(upperMinY, y); upperMaxY = max(upperMaxY, y)
+                    }
                 } else if r > 180 && g > 180 && b < 110 {
                     yMinX = min(yMinX, x); yMaxX = max(yMaxX, x)
                     yMinY = min(yMinY, y); yMaxY = max(yMaxY, y)
@@ -63,6 +69,9 @@ struct VideoEvidence {
         glyphBounds = whiteBounds
         glyphPixels = count
         upperGlyphPixels = upperCount
+        upperGlyphBounds = upperCount > 0 ? CGRect(x: upperMinX, y: upperMinY,
+                                                  width: upperMaxX - upperMinX + 1,
+                                                  height: upperMaxY - upperMinY + 1) : nil
         yellowGlyphBounds = yellowBounds
         yellowGlyphPixels = yCount
         let combined: CGRect?

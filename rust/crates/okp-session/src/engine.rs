@@ -199,6 +199,11 @@ pub(crate) trait Engine: Send + Sync {
         false
     }
 
+    /// Reserve space for title chrome above a secondary text subtitle.
+    fn set_secondary_subtitle_clearance(&self, _reference_height: f64, _obscured_top: f64) -> bool {
+        false
+    }
+
     /// Create the OpenGL render context with advanced control and `on_update`
     /// installed; the caller's OpenGL context is current.
     fn render_create(&self, _on_update: RenderUpdate) -> Result<(), String> {
@@ -235,6 +240,8 @@ pub(crate) struct MpvEngine {
     normalization_requires_tags: bool,
     base_subtitle_position: Mutex<f64>,
     last_clearance: Mutex<Option<(f64, f64)>>,
+    base_subtitle_margin: i64,
+    subtitle_margin: Mutex<i64>,
 }
 
 // SAFETY: the libmpv client API is thread-safe, and `Mpv` serialises its own
@@ -264,6 +271,7 @@ impl MpvEngine {
         #[cfg(not(target_os = "macos"))]
         let normalization_requires_tags = false;
         let base_subtitle_position = mpv.subtitle_position().ok().flatten().unwrap_or(100.0);
+        let base_subtitle_margin = mpv.subtitle_margin_y().ok().flatten().unwrap_or(22);
         // CoreAudio supplies the inventory to the macOS shell. Headless
         // sessions skip desktop device discovery.
         if cfg!(target_os = "macos") && config.app.platform == okp_core::app::Platform::MacOs {
@@ -279,6 +287,8 @@ impl MpvEngine {
             normalization_requires_tags,
             base_subtitle_position: Mutex::new(base_subtitle_position),
             last_clearance: Mutex::new(None),
+            base_subtitle_margin,
+            subtitle_margin: Mutex::new(base_subtitle_margin),
         })
     }
 
@@ -706,6 +716,25 @@ impl Engine for MpvEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((surface_height, obscured_bottom));
         self.apply_effective_subtitle_position().is_ok()
+    }
+
+    fn set_secondary_subtitle_clearance(&self, reference_height: f64, obscured_top: f64) -> bool {
+        let next = okp_core::subtitle_lift::legacy_secondary_margin(
+            self.base_subtitle_margin,
+            reference_height,
+            obscured_top,
+        );
+        let mut margin = self
+            .subtitle_margin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if next != *margin {
+            if self.mpv.set_subtitle_margin_y_async(next).is_err() {
+                return false;
+            }
+            *margin = next;
+        }
+        true
     }
 
     fn render_create(&self, on_update: RenderUpdate) -> Result<(), String> {

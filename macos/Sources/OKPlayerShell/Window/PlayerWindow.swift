@@ -158,6 +158,9 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     private weak var rules: WindowRules?
     private weak var videoArea: NSView?
+    weak var subtitleSession: SessionClient?
+    private var dualSubtitleAspect: Double?
+    private var subtitleTitleVisible = false
     private var clicks: VideoClickArbiter?
     private var chrome = WindowChromeState()
     /// Counts chrome changes, so a fade that finishes after a newer change
@@ -211,6 +214,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// Put the title over the full-window content and connect playback clicks.
     func install(in root: NSView, videoArea: NSView) {
         self.videoArea = videoArea
+        titleChrome.onLayout = { [weak self] in self?.updateSecondarySubtitleClearance() }
         titleChrome.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleChrome)
         NSLayoutConstraint.activate([
@@ -259,6 +263,12 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     /// The session reported a batch; `snapshot` is the state after it.
     func sessionChanged(_ snapshot: SessionSnapshot, standardFrame: CGRect? = nil) {
+        let dualAspect = snapshot.tracks.filter { $0.kind == .subtitle && $0.selected }.count > 1
+            ? snapshot.video?.displayAspect : nil
+        if dualSubtitleAspect != dualAspect {
+            dualSubtitleAspect = dualAspect
+            updateSecondarySubtitleClearance()
+        }
         if playingSource != snapshot.source || snapshot.video == nil { pendingFullscreenFit = nil }
         playingSource = snapshot.source
         if let source = snapshot.source {
@@ -444,6 +454,32 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             .compactMap { window.standardWindowButton($0) }
     }
 
+    /// The full-width band occupied by the floating title row, in video coordinates.
+    func titleBand(in video: NSView) -> CGRect {
+        let controls = trafficLights.map { $0 as NSView } + [pinButton, titleChrome.label]
+        let bottom = controls.filter { !$0.bounds.isEmpty }
+            .map { $0.convert($0.bounds, to: video).minY }.min() ?? video.bounds.maxY
+        let nativeBottom = video.convert(window.contentLayoutRect, from: nil).maxY
+        let edge = max(video.bounds.minY, min(bottom, nativeBottom, video.bounds.maxY))
+        return CGRect(x: video.bounds.minX, y: edge, width: video.bounds.width, height: video.bounds.maxY - edge)
+    }
+
+    private func updateSecondarySubtitleClearance() {
+        guard let subtitleSession, let video = videoArea else { return }
+        guard subtitleTitleVisible, let aspect = dualSubtitleAspect, aspect.isFinite, aspect > 0 else {
+            subtitleSession.setSecondarySubtitleClearance(referenceHeight: 0, obscuredTop: 0)
+            return
+        }
+        let height = min(video.bounds.height, video.bounds.width / CGFloat(aspect))
+        let obscured = titleBand(in: video).height
+        subtitleSession.setSecondarySubtitleClearance(referenceHeight: height, obscuredTop: obscured + 4)
+    }
+
+    private func setSubtitleTitleVisible(_ visible: Bool) {
+        subtitleTitleVisible = visible
+        updateSecondarySubtitleClearance()
+    }
+
     /// Show or hide the traffic lights, title and pin. Hidden ones are
     /// `isHidden`, not only transparent: a transparent button still takes clicks.
     private func applyChrome(animated: Bool) {
@@ -466,14 +502,17 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                 view.alphaValue = show ? 1 : 0
                 view.isHidden = !show
             }
+            setSubtitleTitleVisible(showTitle)
             return
         }
+        if showTitle { setSubtitleTitleVisible(true) }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.18
             for (view, show) in views { view.animator().alphaValue = show ? 1 : 0 }
         }, completionHandler: { [weak self] in
             guard let self, self.chromeChanges == change else { return }
             for (view, show) in views where !show { view.isHidden = true }
+            if !showTitle { self.setSubtitleTitleVisible(false) }
         })
     }
 

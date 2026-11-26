@@ -19,11 +19,13 @@ final class AdvancedSettingsPane: NSView {
     let inlineProblem = NSTextField(wrappingLabelWithString: "")
     let logLabel = NSTextField(wrappingLabelWithString: "")
     private let supportedLabel = NSTextField(wrappingLabelWithString: "")
+    private let useLegacyPresentationForVerification: Bool
     private(set) var resetAlert: NSAlert?
     private(set) var settings: AdvancedSettingsView?
     var onApply: ((String) -> Void)?
 
-    init(settings: AdvancedSettingsView?, problem: String?) {
+    init(settings: AdvancedSettingsView?, problem: String?, useLegacyPresentationForVerification: Bool = false) {
+        self.useLegacyPresentationForVerification = useLegacyPresentationForVerification
         super.init(frame: .zero)
         let panel = PalettePanel(radius: 8)
         panel.translatesAutoresizingMaskIntoConstraints = false
@@ -44,6 +46,10 @@ final class AdvancedSettingsPane: NSView {
         scroll.borderType = .bezelBorder
         scroll.hasVerticalScroller = true
         scroll.documentView = editor
+        if !useLegacyPresentationForVerification {
+            editor.backgroundColor = PaletteRole.surface.color
+            scroll.backgroundColor = PaletteRole.surface.color
+        }
         scroll.heightAnchor.constraint(equalToConstant: 168).isActive = true
 
         applyButton.target = self
@@ -103,9 +109,15 @@ final class AdvancedSettingsPane: NSView {
             editor.string = settings?.text ?? ""
         }
         let displayedProblem = problem ?? settings?.startupProblem
-        inlineProblem.stringValue = displayedProblem ?? ""
+        let rejectedEdit = problem != nil && !useLegacyPresentationForVerification
+        inlineProblem.stringValue = rejectedEdit
+            ? "\(displayedProblem ?? "")\nKept the previous configuration."
+            : displayedProblem ?? ""
         inlineProblem.isHidden = displayedProblem == nil
-        if !editable {
+        lifecycle.isHidden = rejectedEdit
+        if rejectedEdit {
+            lifecycle.stringValue = ""
+        } else if !editable {
             lifecycle.stringValue = "The settings profile is unavailable."
         } else if settings?.startupProblem != nil {
             lifecycle.stringValue = "Correct the saved configuration and apply it again."

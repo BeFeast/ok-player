@@ -261,6 +261,23 @@ pub unsafe extern "C" fn okp_session_set_subtitle_clearance(
     })
 }
 
+/// Queue secondary subtitle clearance. Both measurements use the same unit.
+/// Pass zero clearance to restore the configured margin.
+/// # Safety
+/// `session` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_session_set_secondary_subtitle_clearance(
+    session: *const OkpSession,
+    reference_height: f64,
+    obscured_top: f64,
+) -> bool {
+    unsafe { session.as_ref() }.is_some_and(|session| {
+        session
+            .inner
+            .set_secondary_subtitle_clearance(reference_height, obscured_top)
+    })
+}
+
 /// Copy one cached 160×90 native-order BGRx seek-preview frame for `key` into
 /// `output` (`160 * 90 * 4` bytes). Returns false when the session is null,
 /// `key` is invalid, the buffer size is wrong, or the frame is not cached for

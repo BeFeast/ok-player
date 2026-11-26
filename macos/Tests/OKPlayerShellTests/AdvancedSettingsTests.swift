@@ -11,7 +11,7 @@ final class AdvancedSettingsTests: XCTestCase {
         ]
         XCTAssertEqual(try XCTUnwrap(VerificationOptions(arguments: arguments)).control, "none")
         let control = try XCTUnwrap(VerificationOptions(arguments: arguments + ["--verify-negative-control"]))
-        XCTAssertEqual(control.control, "mpv_config_live_apply_disabled")
+        XCTAssertEqual(control.control, "mpv_config_live_apply_and_presentation_disabled")
         XCTAssertEqual(control.phase, "edit")
     }
 
@@ -41,6 +41,9 @@ final class AdvancedSettingsTests: XCTestCase {
         pane.applyButton.performClick(nil)
         XCTAssertFalse(pane.inlineProblem.isHidden)
         XCTAssertTrue(pane.inlineProblem.stringValue.hasPrefix("Line 2:"))
+        XCTAssertTrue(pane.inlineProblem.stringValue.hasSuffix("Kept the previous configuration."))
+        XCTAssertTrue(pane.lifecycle.isHidden)
+        XCTAssertEqual(pane.lifecycle.stringValue, "")
         XCTAssertEqual(pane.editor.string, "deband=no\nscript=unsafe.lua")
         XCTAssertEqual(pane.settings?.text, "deband=yes")
         XCTAssertEqual(pane.settings?.activeDeband, "yes")
