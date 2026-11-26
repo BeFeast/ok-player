@@ -107,6 +107,8 @@ final class AdvancedSettingsPane: NSView {
         inlineProblem.isHidden = displayedProblem == nil
         if !editable {
             lifecycle.stringValue = "The settings profile is unavailable."
+        } else if settings?.startupProblem != nil {
+            lifecycle.stringValue = "Correct the saved configuration and apply it again."
         } else if settings?.restartRequired == true {
             lifecycle.stringValue = "Saved. Quit and reopen OK Player to apply the startup options."
         } else if settings?.text.isEmpty == true {
