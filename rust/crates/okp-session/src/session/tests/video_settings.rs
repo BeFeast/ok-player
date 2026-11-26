@@ -12,7 +12,7 @@ fn profile(root: &Path) -> (Session, Arc<FakeState>) {
         SessionHistory::open(&root.join("data")),
         Some(SettingsStore::open_at(root.join("settings.json"))),
     );
-    session.commands = CommandRegistry::new(Platform::MacOs, &[]).unwrap();
+    session.commands = CommandRegistry::new(Platform::MacOs, &[]).unwrap().into();
     session.decoder_policy = DecoderPolicy::new(Platform::MacOs, None, &[]);
     (session, handle)
 }

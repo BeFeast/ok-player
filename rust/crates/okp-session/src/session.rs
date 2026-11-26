@@ -105,7 +105,7 @@ pub type RenderUpdate = Box<dyn Fn() + Send + Sync>;
 pub struct Session {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    commands: CommandRegistry,
+    commands: Mutex<CommandRegistry>,
     settings: Mutex<Option<SettingsStore>>,
     decoder_policy: DecoderPolicy,
     advanced_config: Mutex<AdvancedConfig>,
@@ -258,8 +258,9 @@ impl Session {
     /// Start libmpv with `config` and the session's event thread.
     pub fn new(config: &SessionConfig) -> Result<Self, String> {
         validate_config(config)?;
-        let commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
+        let mut commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
+        commands.load_shortcuts(settings.raw_keybindings_config());
         let retention = settings.history_retention();
         let mpv_options: Vec<_> = config
             .mpv_options
@@ -303,7 +304,7 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
-        session.commands = commands;
+        session.commands = Mutex::new(commands);
         session.decoder_policy = decoder_policy;
         session.advanced_config = Mutex::new(advanced);
         Ok(session)
@@ -531,7 +532,7 @@ impl Session {
         Self {
             shared,
             thread: Some(thread),
-            commands: CommandRegistry::default(),
+            commands: Mutex::new(CommandRegistry::default()),
             settings: Mutex::new(settings),
             decoder_policy: DecoderPolicy::default(),
             advanced_config: Mutex::new(AdvancedConfig::default()),
@@ -565,6 +566,11 @@ impl Session {
         if let Command::SetMpvConfig { text } = command {
             let mut settings = lock(&self.settings);
             return lock(&self.advanced_config).edit(&*self.shared.engine, settings.as_mut(), text);
+        }
+        if let Command::EditShortcuts { edit } = command {
+            let mut settings = lock(&self.settings);
+            let mut commands = lock(&self.commands);
+            return settings::edit_shortcuts(settings.as_mut(), &mut commands, edit);
         }
         if let Command::VideoSettings { edit } = command {
             return self.edit_video_settings(*edit);
@@ -1139,7 +1145,7 @@ impl Session {
                 fullscreen,
                 mini_player,
             } => self.with_refreshed_state(|state, snapshot| QueryResult::CommandRegistry {
-                commands: self.commands.resolve_with_context(
+                commands: lock(&self.commands).resolve_with_context(
                     snapshot,
                     WindowState {
                         fullscreen: *fullscreen,
@@ -1149,7 +1155,7 @@ impl Session {
                 ),
             }),
             Query::ShortcutTable {} => QueryResult::ShortcutTable {
-                shortcuts: self.commands.shortcut_table(),
+                shortcuts: lock(&self.commands).shortcut_table(),
             },
             Query::CommandSurface {
                 fullscreen,
@@ -1184,7 +1190,7 @@ impl Session {
                 plan: lock(&self.shared.state).url_resolver.plan_open_url(text),
             },
             Query::RepeatingShortcuts {} => QueryResult::RepeatingShortcuts {
-                actions: self.commands.repeating_shortcuts(),
+                actions: lock(&self.commands).repeating_shortcuts(),
             },
             Query::InspectLink { uri } => {
                 self.with_refreshed_state(|state, _| QueryResult::LinkInspection {
@@ -1241,7 +1247,7 @@ impl Session {
 
     fn command_surface(&self, window: WindowState, page: CommandMenu, query: &str) -> QueryResult {
         self.with_refreshed_state(|state, snapshot| QueryResult::CommandSurface {
-            surface: self.commands.surface_with_context(
+            surface: lock(&self.commands).surface_with_context(
                 snapshot,
                 window,
                 state.command_context(),
@@ -1953,7 +1959,8 @@ impl Session {
             snapshot.subtitle_delay = state.tracks.delay(snapshot.subtitle_delay);
             snapshot
         });
-        match self.commands.invocation(id, &snapshot) {
+        let invocation = lock(&self.commands).invocation(id, &snapshot);
+        match invocation {
             Invocation::Run(command) => self.dispatch(&command),
             Invocation::Geometry(action) => {
                 let engine = &*self.shared.engine;
@@ -5388,9 +5395,10 @@ mod tests {
     #[test]
     fn invoked_registry_commands_run_through_the_session_or_go_back_to_the_shell() {
         let (mut session, engine) = fake_session();
-        session.commands =
+        session.commands = Mutex::new(
             CommandRegistry::new(okp_core::app::Platform::MacOs, &["open-file".to_owned()])
-                .expect("open-file is a registry command");
+                .expect("open-file is a registry command"),
+        );
 
         // Refused invocations reach nothing.
         for (id, expected) in [

@@ -33,6 +33,7 @@ struct VerificationOptions {
         case "settings-video": "video_rotation_disabled"
         case "settings-advanced": "mpv_config_live_apply_disabled"
         case "media-information": "media_information_source_refresh_disabled"
+        case "settings-shortcuts": "shortcut_menu_refresh_disabled"
         case "settings-subtitles": "subtitle_style_apply_disabled"
         case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"
@@ -164,6 +165,7 @@ struct VerificationScenario: Decodable {
         case videoSettingsFileScope = "video_settings_file_scope"
         case advancedEdit = "advanced_edit", advancedReject = "advanced_reject"
         case advancedReset = "advanced_reset", advancedDefaults = "advanced_defaults"
+        case shortcutsEdit = "shortcuts_edit", shortcutsRoute = "shortcuts_route", shortcutsReset = "shortcuts_reset"
         case settingsShortcut = "settings_shortcut", settingsContext = "settings_context"
         case settingsLegacy = "settings_legacy", settingsSearch = "settings_search", settingsResize = "settings_resize"
         case settingsSystem = "settings_system", settingsLight = "settings_light", settingsAuto = "settings_auto"
@@ -314,6 +316,7 @@ struct VerificationScenario: Decodable {
         case subtitleSearch = "subtitle_search"
         case videoSettings = "video_settings"
         case settingsAdvanced = "settings_advanced"
+        case settingsShortcuts = "settings_shortcuts"
         case videoRotatedFrame = "video_rotated_frame", videoFittedFrame = "video_fitted_frame"
         case settingsSubtitles = "settings_subtitles"
         case subtitleStyledFrame = "subtitle_styled_frame"
@@ -391,7 +394,7 @@ final class VerifyRun {
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
                 || scenario.id == "settings-subtitles" || scenario.id == "settings-audio"
                 || scenario.id == "settings-video" || scenario.id == "settings-advanced"
-                || scenario.id == "media-information"
+                || scenario.id == "media-information" || scenario.id == "settings-shortcuts"
                 || scenario.id == "updates-status" || scenario.id == "settings-updates-route" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
@@ -422,6 +425,7 @@ final class VerifyRun {
                 else if scenario.id == "settings-shell-appearance" { try await performSettingsStep(step) }
                 else if scenario.id == "settings-video" { try await performVideoSettingsStep(step) }
                 else if scenario.id == "settings-advanced" { try await performAdvancedSettingsStep(step) }
+                else if scenario.id == "settings-shortcuts" { try await performShortcutsStep(step) }
                 else if scenario.id == "settings-playback" { try await performPlaybackSettingsStep(step) }
                 else if scenario.id == "subtitle-extended" || scenario.id == "settings-subtitles" {
                     try await performSubtitlesStep(step)

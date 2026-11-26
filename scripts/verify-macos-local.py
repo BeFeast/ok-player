@@ -59,6 +59,8 @@ SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
 PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
 SUBTITLE_SETTINGS_PHASES = ("edit", "relaunch")
 ADVANCED_SETTINGS_PHASES = ("edit", "reset", "defaults")
+SHORTCUT_SETTINGS = "settings-shortcuts"
+SHORTCUT_SETTINGS_PHASES = ("edit", "relaunch")
 LEGACY_SETTINGS = {
     "version": 1,
     "appearance": {"theme": " Dark ", "accent_source": "System"},
@@ -140,6 +142,7 @@ ACTION_CONTROLS = {
     ADVANCED_SETTINGS: ("mpv_config_live_apply_disabled", {"settings_advanced:live_deband"}),
     "media-information": ("media_information_source_refresh_disabled", {"media_information:source_refresh"}),
     UPDATES_ROUTE: ("updates_search_route_disabled", {"settings_updates_route:search_route"}),
+    SHORTCUT_SETTINGS: ("shortcut_menu_refresh_disabled", {"settings_shortcuts:live_menu_equivalent"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -254,6 +257,8 @@ def read_scenario(path):
                         "video_settings_file_scope"})
     if path.stem == ADVANCED_SETTINGS:
         actions.update({"settings_shortcut", "advanced_edit", "advanced_reject", "advanced_reset", "advanced_defaults"})
+    if path.stem == SHORTCUT_SETTINGS:
+        actions.update({"settings_shortcut", "shortcuts_edit", "shortcuts_route", "shortcuts_reset"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem == UPDATES_ROUTE:
@@ -276,6 +281,8 @@ def read_scenario(path):
             raise ValueError("Subtitle Settings steps require a relaunch phase")
         if spec["id"] == ADVANCED_SETTINGS and step.get("phase") not in ADVANCED_SETTINGS_PHASES:
             raise ValueError("Advanced Settings steps require a relaunch phase")
+        if spec["id"] == SHORTCUT_SETTINGS and step.get("phase") not in SHORTCUT_SETTINGS_PHASES:
+            raise ValueError("Shortcut Settings steps require a relaunch phase")
         if spec["id"] == BOOKMARKS and step.get("phase") not in BOOKMARKS_PHASES:
             raise ValueError("Bookmarks steps require a relaunch phase")
         if step["action"] not in actions:
@@ -306,7 +313,8 @@ def read_scenario(path):
                                            "subtitle_extended", "subtitle_search",
                                            "settings_subtitles", "subtitle_styled_frame",
                                            "save_video_progress", "save_video_completed", "video_settings",
-                                           "video_rotated_frame", "video_fitted_frame", "settings_advanced"}
+                                           "video_rotated_frame", "video_fitted_frame", "settings_advanced",
+                                           "settings_shortcuts"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -2308,9 +2316,10 @@ def run_subtitle_settings_appearance(executable, scenario, video, profile, outpu
     }
 
 
-def run_bookmarks_appearance(executable, scenario, video, profile, output, folder, appearance, negative_control):
+def run_edit_and_relaunch(executable, scenario, video, profile, output, folder, appearance,
+                          negative_control, phase_names):
     phases = []
-    for phase in BOOKMARKS_PHASES:
+    for phase in phase_names:
         phase_dir = folder / phase
         phase_dir.mkdir()
         result = run_process(executable, scenario, video, profile, output, phase_dir,
@@ -2319,9 +2328,10 @@ def run_bookmarks_appearance(executable, scenario, video, profile, output, folde
             return result
         phases.append(result)
     last = phases[-1]
-    if not all(case.get("source_sha") == last.get("source_sha") and case.get("control") == last.get("control")
-               for case in phases):
-        return {**last, "status": "error", "error": "Bookmarks relaunches used different builds or controls"}
+    if (len({case["pid"] for case in phases}) != len(phases)
+            or not all(case.get("source_sha") == last.get("source_sha")
+                       and case.get("control") == last.get("control") for case in phases)):
+        return {**last, "status": "error", "error": "Relaunch phases did not use separate processes of the same build and control"}
     failures = [failure for case in phases for failure in case["assertion_failures"]]
     return {
         **last, "status": "failed" if failures else "passed",
@@ -2439,8 +2449,12 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
             executable, scenario, video, profile, output, folder, appearance, negative_control
         )
     if scenario.stem == BOOKMARKS:
-        return run_bookmarks_appearance(
-            executable, scenario, video, profile, output, folder, appearance, negative_control
+        return run_edit_and_relaunch(
+            executable, scenario, video, profile, output, folder, appearance, negative_control, BOOKMARKS_PHASES
+        )
+    if scenario.stem == SHORTCUT_SETTINGS:
+        return run_edit_and_relaunch(
+            executable, scenario, video, profile, output, folder, appearance, negative_control, SHORTCUT_SETTINGS_PHASES
         )
     if scenario.stem != SETTINGS:
         return run_process(executable, scenario, video, profile, output, folder, appearance, negative_control,
@@ -2581,7 +2595,7 @@ def main():
                 if not all(expected_failures <= set(result["assertion_failures"])
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
-                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, ADVANCED_SETTINGS,
+                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, ADVANCED_SETTINGS, SHORTCUT_SETTINGS,
                                   "subtitle-extended", "settings-video",
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",

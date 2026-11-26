@@ -164,6 +164,10 @@ struct ShortcutKeyMap: Equatable {
         return [command.shortcut].compactMap { $0 }
     }
 
+    func menuChord(for command: RegistryCommand) -> ShortcutChord? {
+        hints(for: command).first { MenuKeyEquivalent(chord: $0) != nil }
+    }
+
     private static func binds(_ chord: ShortcutChord, _ press: KeyPress) -> Bool {
         // The table folds letters to lowercase already; fold again for a hand-written table.
         let key = chord.key.count == 1 ? chord.key.lowercased() : chord.key
@@ -176,7 +180,9 @@ extension ShortcutChord {
         let prefix = (modifiers.ctrl ? "⌃" : "") + (modifiers.alt ? "⌥" : "")
             + (modifiers.shift ? "⇧" : "") + (modifiers.cmd ? "⌘" : "")
         let keys = ["Left": "←", "Right": "→", "Up": "↑", "Down": "↓",
-                    "Page_Up": "⇞", "Page_Down": "⇟", "Escape": "⎋"]
+                    "Page_Up": "⇞", "Page_Down": "⇟", "Escape": "⎋", "Tab": "⇥",
+                    "Return": "↩", "KP_Enter": "⌤", "BackSpace": "⌫",
+                    "Delete": "⌦", "Home": "↖", "End": "↘"]
         if key == "space" { return prefix + "Space" }
         let display = keys[key] ?? KeyNames.keyEquivalent(forKey: key).map {
             key.hasPrefix("F") ? key : $0.uppercased()

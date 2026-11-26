@@ -364,7 +364,7 @@ extension VerifyRun {
         }
     }
 
-    private func captureCommands(_ name: String, expected: VerificationScenario.Expectation) async throws {
+    func captureCommands(_ name: String, expected: VerificationScenario.Expectation) async throws {
         try await Task.sleep(nanoseconds: 250_000_000)
         guard let window = app.window, let root = window.contentView, let video = app.video else {
             throw VerifyError("The command capture window disappeared")

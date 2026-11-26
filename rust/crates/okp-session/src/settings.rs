@@ -5,8 +5,11 @@ use okp_core::settings_navigation::{
     SETTINGS_RAIL_ORDER, SettingsPage, SettingsSearchResult, search_settings_with,
 };
 use okp_core::settings_store::{PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore};
+use okp_core::shortcuts::{ShortcutEdit, edit_mac_shortcuts};
 use serde::{Deserialize, Serialize};
+use std::io;
 
+use crate::commands::CommandRegistry;
 use crate::protocol::{DispatchResult, RejectReason, RepeatMode};
 
 /// The shared session opens the next item after libmpv reports end-of-file, so
@@ -125,6 +128,7 @@ impl From<SettingsPage> for SettingsDestination {
                     | SettingsPage::Subtitles
                     | SettingsPage::Audio
                     | SettingsPage::Video
+                    | SettingsPage::Shortcuts
                     | SettingsPage::Integration
                     | SettingsPage::Advanced
                     | SettingsPage::Updates
@@ -143,6 +147,10 @@ pub struct SettingsSearchHit {
 
 pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
     let controls = [
+        SettingsSearchResult {
+            label: "Keyboard shortcuts",
+            page: SettingsPage::Shortcuts,
+        },
         SettingsSearchResult {
             label: "Custom mpv.conf",
             page: SettingsPage::Advanced,
@@ -335,6 +343,41 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             destination: hit.page.into(),
         })
         .collect()
+}
+
+pub(crate) fn edit_shortcuts(
+    store: Option<&mut SettingsStore>,
+    commands: &mut CommandRegistry,
+    edit: &ShortcutEdit,
+) -> DispatchResult {
+    let Some(store) = store.filter(|_| commands.supports_shortcut_edits()) else {
+        return DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: "Shortcut editing is unavailable.".to_owned(),
+        };
+    };
+    match SettingsStore::edit_keybindings_at(store.path().to_owned(), |text| {
+        edit_mac_shortcuts(text, edit)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))
+    }) {
+        Ok((updated, changed)) => {
+            commands.load_shortcuts(updated.raw_keybindings_config());
+            *store = updated;
+            if changed {
+                DispatchResult::Applied {}
+            } else {
+                DispatchResult::NoOp {}
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => DispatchResult::Rejected {
+            reason: RejectReason::InvalidArgument,
+            message: error.to_string(),
+        },
+        Err(error) => DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: format!("Could not save shortcuts: {error}"),
+        },
+    }
 }
 
 pub(crate) fn save_theme(

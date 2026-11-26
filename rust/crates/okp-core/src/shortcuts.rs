@@ -178,7 +178,8 @@ impl ShortcutAction {
     /// The macOS table differs from the Linux one in two ways. Every Linux Ctrl chord moves to
     /// Cmd (`Cmd+,` for Settings, `Cmd+Left`/`Cmd+Right` for subtitle cues; Ctrl+arrows switch
     /// Spaces on macOS). Menu commands that macOS users reach with a Command chord take one:
-    /// `Cmd+O` Open File, `Shift+Cmd+O` Open URL, `Cmd+I` Media Info (the inspector chord).
+    /// `Cmd+O` Open File, `Shift+Cmd+O` Open URL, `Cmd+I` Media Info (the inspector chord),
+    /// and `Shift+Cmd+C` Copy Frame (the previous in-window shortcut is a secondary).
     /// Every in-window key (Space, arrows, F, M, `,`/`.`, Z/Shift+Z, `[`/`]`, and the rest)
     /// stays as it is on Linux.
     pub fn default_shortcut_on(self, platform: Platform) -> &'static str {
@@ -188,6 +189,7 @@ impl ShortcutAction {
                 Self::OpenFile => "Cmd+O",
                 Self::OpenUrl => "Shift+Cmd+O",
                 Self::MediaInfo => "Cmd+I",
+                Self::CopyFrame => "Shift+Cmd+C",
                 Self::SubtitlePreviousCue => "Cmd+Left",
                 Self::SubtitleNextCue => "Cmd+Right",
                 Self::OpenSettings => "Cmd+,",
@@ -537,10 +539,7 @@ pub fn resolved_bindings_from_text_on(
                 .map(|chord| ShortcutBinding { action, chord }),
         );
     }
-    // These defaults were added after keybinding persistence shipped. An older
-    // config may already use Ctrl+Left/Right for another action; keep that
-    // user's binding instead of rejecting the entire config and falling back
-    // to every default.
+    // New defaults yield to an older profile's explicit assignment of a key.
     bindings.retain(|binding| {
         overrides
             .iter()
@@ -557,8 +556,12 @@ fn is_upgrade_shadowable_default(platform: Platform, binding: &ShortcutBinding) 
         binding.action,
         ShortcutAction::SubtitlePreviousCue | ShortcutAction::SubtitleNextCue
     ) || (platform == Platform::MacOs
-        && binding.action == ShortcutAction::PlayPause
-        && binding.chord.key == "k")
+        && matches!(
+            (binding.action, binding.chord.key.as_str()),
+            (ShortcutAction::PlayPause, "k")
+                | (ShortcutAction::CopyFrame, "c")
+                | (ShortcutAction::CloseMedia, "w")
+        ))
 }
 
 /// Serialise bindings back to config text: only actions whose chords differ from the default
@@ -639,6 +642,8 @@ pub fn default_bindings_on(platform: Platform) -> Vec<ShortcutBinding> {
         .flat_map(|action| {
             let secondary = match (platform, action) {
                 (Platform::MacOs, ShortcutAction::PlayPause) => Some("K"),
+                (Platform::MacOs, ShortcutAction::CopyFrame) => Some("Shift+C"),
+                (Platform::MacOs, ShortcutAction::CloseMedia) => Some("Shift+Cmd+W"),
                 _ => None,
             };
             let primary = default_chord_for_action_on(platform, action);
@@ -704,10 +709,208 @@ pub fn chord_from_captured_key(
 }
 
 /// The chord slot being edited in the Settings shortcut editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShortcutSlot {
     Primary,
     Secondary,
+}
+
+/// An editor operation. The wire carries the captured chord and a stable
+/// action id so every shell can use the same validation and reset rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShortcutEdit {
+    Assign {
+        action: ShortcutAction,
+        slot: ShortcutSlot,
+        chord: ShortcutChord,
+    },
+    ClearSecondary {
+        action: ShortcutAction,
+    },
+    Reset {
+        action: ShortcutAction,
+    },
+    ResetAll {},
+}
+
+/// The additional canonical key names AppKit can capture and replay.
+pub struct MacShortcutKeyNames;
+
+impl KeyNames for MacShortcutKeyNames {
+    fn canonicalize_extra(&self, token: &str) -> Option<String> {
+        const EXTRA: &[&str] = &[
+            "Return",
+            "KP_Enter",
+            "Tab",
+            "BackSpace",
+            "Delete",
+            "Home",
+            "End",
+            "F1",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "minus",
+            "equal",
+            "slash",
+            "backslash",
+            "semicolon",
+            "apostrophe",
+            "grave",
+            "less",
+            "greater",
+            "braceleft",
+            "braceright",
+            "underscore",
+            "plus",
+            "question",
+            "bar",
+            "colon",
+            "quotedbl",
+            "asciitilde",
+            "exclam",
+            "at",
+            "numbersign",
+            "dollar",
+            "percent",
+            "asciicircum",
+            "ampersand",
+            "asterisk",
+            "parenleft",
+            "parenright",
+        ];
+        EXTRA
+            .iter()
+            .find(|key| key.eq_ignore_ascii_case(token))
+            .map(|key| (*key).to_owned())
+    }
+}
+
+fn mac_shortcut_is_reserved(chord: &ShortcutChord) -> bool {
+    let ShortcutModifiers {
+        ctrl,
+        alt,
+        shift,
+        cmd,
+    } = chord.modifiers;
+    matches!(
+        (cmd, ctrl, alt, shift, chord.key()),
+        // AppKit app, window, Edit menu and alternate fullscreen commands.
+        (true, false, false, false, "q" | "h" | "m" | "w" | "z" | "x" | "c" | "v" | "a" | "period")
+        | (true, false, true, false, "h" | "m" | "w")
+        | (true, false, false, true, "z")
+        | (true, true, false, false, "f" | "q")
+        // Application switching, Spotlight, Mission Control, system dialogs and screenshots.
+        | (true, false, _, _, "Tab" | "space" | "grave")
+        | (false, true, false, _, "space")
+        | (false, true, false, false, "Left" | "Right" | "Up" | "Down" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8")
+        | (true, false, true, false, "Escape")
+        | (true, _, false, true, "3" | "4" | "5" | "6")
+        // Leave keyboard traversal to the focused control.
+        | (false, false, false, _, "Tab")
+    )
+}
+
+/// Read the macOS profile using the same namespace and restrictions as the editor.
+pub fn mac_shortcut_bindings(text: &str) -> Result<Vec<ShortcutBinding>, ShortcutConfigError> {
+    let bindings = resolved_bindings_from_text_on(Platform::MacOs, text, &MacShortcutKeyNames)?;
+    if let Some(binding) = bindings
+        .iter()
+        .find(|binding| mac_shortcut_is_reserved(&binding.chord))
+    {
+        return Err(config_error(
+            0,
+            &format!("{} is reserved by macOS.", binding.chord.label()),
+        ));
+    }
+    Ok(bindings)
+}
+
+/// Apply one edit to a profile, leaving the input untouched on conflict. Reset
+/// can also recover a profile whose saved text cannot be read.
+pub fn edit_mac_shortcuts(text: &str, edit: &ShortcutEdit) -> Result<String, ShortcutConfigError> {
+    let action = match *edit {
+        ShortcutEdit::ResetAll {} => return Ok(String::new()),
+        ShortcutEdit::Assign { action, .. }
+        | ShortcutEdit::ClearSecondary { action }
+        | ShortcutEdit::Reset { action } => action,
+    };
+    let platform = Platform::MacOs;
+    let mut bindings = mac_shortcut_bindings(text).map_err(|error| {
+        config_error(
+            error.line,
+            &format!(
+                "Saved shortcuts could not be loaded. {} Use Reset All to restore defaults.",
+                error.message
+            ),
+        )
+    })?;
+    let previous = config_text_from_bindings_on(platform, &bindings);
+    let mut chords: Vec<_> = bindings
+        .iter()
+        .filter(|binding| binding.action == action)
+        .map(|binding| binding.chord.clone())
+        .collect();
+    match edit {
+        ShortcutEdit::Assign { slot, chord, .. } => {
+            if parse_chord(&chord.label(), 0, &MacShortcutKeyNames).as_ref() != Ok(chord) {
+                return Err(config_error(0, "This key cannot be recorded on macOS."));
+            }
+            if mac_shortcut_is_reserved(chord) {
+                return Err(config_error(
+                    0,
+                    &format!("{} is reserved by macOS.", chord.label()),
+                ));
+            }
+            let index = match slot {
+                ShortcutSlot::Primary => 0,
+                ShortcutSlot::Secondary if chords.is_empty() => {
+                    return Err(config_error(0, "Record a primary shortcut first."));
+                }
+                ShortcutSlot::Secondary => 1,
+            };
+            if index == chords.len() {
+                chords.push(chord.clone());
+            } else {
+                chords[index] = chord.clone();
+            }
+        }
+        ShortcutEdit::ClearSecondary { .. } => chords.truncate(1),
+        ShortcutEdit::Reset { .. } => {
+            chords = chords_for_action_on(platform, &default_bindings_on(platform), action);
+        }
+        ShortcutEdit::ResetAll {} => unreachable!(),
+    }
+    bindings.retain(|binding| binding.action != action);
+    for chord in chords {
+        if let Some(owner) = bindings.iter().find(|binding| binding.chord == chord) {
+            return Err(config_error(
+                0,
+                &format!(
+                    "{} already uses {}. Choose another shortcut.",
+                    owner.action.label(),
+                    chord.label()
+                ),
+            ));
+        }
+        bindings.push(ShortcutBinding { action, chord });
+    }
+    let updated = config_text_from_bindings_on(platform, &bindings);
+    Ok(if updated == previous {
+        text.to_owned()
+    } else {
+        updated
+    })
 }
 
 /// One shortcut editor row's chord state: the action with its primary and optional secondary
@@ -1525,7 +1728,9 @@ play-pause=Ctrl+P
             ("add-subtitle", "S"),
             ("open-url", "Shift+Cmd+O"),
             ("close-media", "X"),
+            ("close-media", "Shift+Cmd+W"),
             ("save-screenshot", "C"),
+            ("copy-frame", "Shift+Cmd+C"),
             ("copy-frame", "Shift+C"),
             ("media-info", "Cmd+I"),
             ("go-to-time", "J"),
@@ -1637,10 +1842,41 @@ play-pause=Ctrl+P
             let chord =
                 parse_chord(reserved, 0, &SerializedKeyNames).expect("reserved chord parses");
             assert!(
+                mac_shortcut_is_reserved(&chord),
+                "{reserved} is a system chord"
+            );
+            assert!(
                 !defaults.iter().any(|binding| binding.chord == chord),
                 "a macOS default takes the system chord {reserved}"
             );
         }
+    }
+
+    #[test]
+    fn macos_editor_keeps_older_bindings_that_shadow_new_defaults() {
+        let text = "mute=Cmd+Left\nopen-file=K";
+        let slot = ShortcutSlot::Primary;
+        let action = ShortcutAction::PlayPause;
+        let edited = edit_mac_shortcuts(
+            text,
+            &ShortcutEdit::Assign {
+                action,
+                slot,
+                chord: portable_chord("P"),
+            },
+        )
+        .unwrap();
+        let bindings = mac_shortcut_bindings(&edited).unwrap();
+        assert_eq!(
+            action_for_key(&bindings, "Left", cmd()),
+            Some(ShortcutAction::Mute)
+        );
+        assert_eq!(
+            action_for_key(&bindings, "k", no_mods()),
+            Some(ShortcutAction::OpenFile)
+        );
+        assert_eq!(action_for_key(&bindings, "p", no_mods()), Some(action));
+        assert_eq!(action_for_key(&bindings, "space", no_mods()), None);
     }
 
     #[test]
@@ -1747,7 +1983,7 @@ play-pause=Ctrl+P
         // The Linux table differs from the macOS one exactly where the platforms differ.
         assert_eq!(
             config_text_from_bindings_on(Platform::MacOs, &default_bindings()),
-            "play-pause=Space\nopen-file=O\nopen-url=U\nmedia-info=I\nsubtitle-previous-cue=Ctrl+Left\n\
+            "play-pause=Space\nopen-file=O\nopen-url=U\nclose-media=X\ncopy-frame=Shift+C\nmedia-info=I\nsubtitle-previous-cue=Ctrl+Left\n\
              subtitle-next-cue=Ctrl+Right\nopen-settings=Ctrl+,"
         );
     }

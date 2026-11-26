@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "settings-shortcuts",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"phase": "edit", "action": "settings_shortcut"},
+    {"phase": "edit", "action": "shortcuts_edit"},
+    {"phase": "edit", "action": "capture", "name": "shortcut-conflict", "expect": "settings_shortcuts"},
+    {"phase": "relaunch", "action": "settings_shortcut"},
+    {"phase": "relaunch", "action": "shortcuts_route"},
+    {"phase": "relaunch", "action": "capture", "name": "shortcut-context-hints", "expect": "context_video"},
+    {"phase": "relaunch", "action": "settings_shortcut"},
+    {"phase": "relaunch", "action": "shortcuts_reset"},
+    {"phase": "relaunch", "action": "capture", "name": "shortcut-defaults", "expect": "settings_shortcuts"}
+  ]
+}

@@ -83,10 +83,18 @@ class PlayerWindow: NSWindow {
         return false
     }
 
-    /// Escape (and Command-period) reach the window as `cancelOperation:` when
-    /// no view takes them. In fullscreen that leaves fullscreen.
+    /// Command-period still cancels the active surface or fullscreen. The router
+    /// handles the customizable Escape binding before AppKit gets the event.
     override func cancelOperation(_ sender: Any?) {
-        if inputRouter?.cancel(in: self) == true { return }
+        if let inputRouter {
+            if inputRouter.cancel(in: self) { return }
+            guard let event = NSApp.currentEvent, let press = KeyPress(event: event),
+                  press.key == "period", press.modifiers == ShortcutModifiers(cmd: true) else {
+                super.cancelOperation(sender)
+                return
+            }
+            if press.isRepeat { return }
+        }
         _ = onCommand?(.exitFullscreen)
     }
 

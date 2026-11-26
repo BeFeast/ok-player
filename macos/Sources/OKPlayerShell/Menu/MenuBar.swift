@@ -15,7 +15,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let commands: PlayerCommands
     private let openRecent: NSMenuItem?
     private let history: NSMenuItem?
-    private let closeMedia: NSMenuItem?
     private let pinPlayer: NSMenuItem?
     private weak var playerTarget: PlayerApp?
     /// The registry command each provider-filled submenu stands for.
@@ -24,11 +23,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// `openRecent` and `history` are the items other parts of the app provide for
     /// File > Open Recent and File > History…; nil leaves them out.
     init(commands: PlayerCommands, openRecent: NSMenuItem?, history: NSMenuItem? = nil,
-         closeMedia: NSMenuItem? = nil, pinPlayer: NSMenuItem? = nil, playerTarget: PlayerApp? = nil) {
+         pinPlayer: NSMenuItem? = nil, playerTarget: PlayerApp? = nil) {
         self.commands = commands
         self.openRecent = openRecent
         self.history = history
-        self.closeMedia = closeMedia
         self.pinPlayer = pinPlayer
         self.playerTarget = playerTarget
         super.init()
@@ -55,14 +53,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         dynamic = [:]
         servicesMenu = nil
         // The Open Recent item moves to the new File menu.
-        for item in [openRecent, history, closeMedia, pinPlayer].compactMap({ $0 }) { item.menu?.removeItem(item) }
+        for item in [openRecent, history, pinPlayer].compactMap({ $0 }) { item.menu?.removeItem(item) }
         for model in MenuBarLayout.build(registry: commands.registry, submenus: commands.submenuCommands) {
             let menu = NSMenu(title: model.menu.title)
             menu.delegate = self
             for entry in model.entries {
                 if let item = makeItem(entry) { menu.addItem(item) }
             }
-            if model.menu == .file, let closeMedia { menu.addItem(closeMedia) }
             if model.menu == .window, let pinPlayer {
                 menu.addItem(.separator())
                 menu.addItem(pinPlayer)
@@ -71,6 +68,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
             item.submenu = menu
             mainMenu.addItem(item)
             menus[model.menu] = menu
+        }
+        refreshShortcuts()
+    }
+
+    func refreshShortcuts() {
+        for item in menus.values.flatMap(\.items) {
+            guard let id = item.playerCommandID, let row = commands.row(id) else { continue }
+            item.applyPlayerKeyEquivalent(MenuKeyEquivalent(chord: commands.keys.menuChord(for: row)))
         }
     }
 

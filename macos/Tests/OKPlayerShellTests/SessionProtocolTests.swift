@@ -284,7 +284,7 @@ final class SessionProtocolTests: XCTestCase {
         }
         XCTAssertEqual(shortcuts.count, 30)
         XCTAssertEqual(shortcuts.first { $0.action == "save-screenshot" }, ShortcutRow(
-            action: "save-screenshot", command: "save-frame",
+            action: "save-screenshot", label: "Save Screenshot", command: "save-frame",
             primary: ShortcutChord(key: "c", modifiers: ShortcutModifiers(), label: "C"), secondary: nil))
         XCTAssertEqual(shortcuts.first { $0.action == "open-settings" }?.primary,
                        ShortcutChord(key: "comma", modifiers: ShortcutModifiers(cmd: true), label: "Cmd+,"))

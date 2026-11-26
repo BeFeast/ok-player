@@ -320,6 +320,7 @@ impl SessionHistory {
             | Command::ClipExport { .. }
             | Command::VideoSettings { .. }
             | Command::SetMpvConfig { .. }
+            | Command::EditShortcuts { .. }
             | Command::Subtitles { .. }
             | Command::SaveVideo { .. } => return,
         };

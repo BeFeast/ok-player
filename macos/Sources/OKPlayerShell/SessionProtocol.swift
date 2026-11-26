@@ -132,6 +132,7 @@ enum Command: Codable, Equatable {
     /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
     case videoSettings(edit: VideoSettingsEdit)
     case setMpvConfig(text: String)
+    case editShortcuts(edit: ShortcutEdit)
     case screenshot(action: ScreenshotAction)
     /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
     case clipExport(action: ClipExportAction)
@@ -387,10 +388,22 @@ enum CommandSurfaceEntry: Codable, Equatable {
 /// One bindable action of the shortcut table.
 struct ShortcutRow: Codable, Equatable {
     var action: String
+    var label: String
     /// The registry id to invoke.
     var command: String
-    var primary: ShortcutChord
+    var primary: ShortcutChord?
     var secondary: ShortcutChord?
+}
+
+enum ShortcutSlot: String, Codable, Equatable {
+    case primary, secondary
+}
+
+enum ShortcutEdit: Codable, Equatable {
+    case assign(action: String, slot: ShortcutSlot, chord: ShortcutChord)
+    case clearSecondary(action: String)
+    case reset(action: String)
+    case resetAll
 }
 
 enum Status: String, Codable, CaseIterable {

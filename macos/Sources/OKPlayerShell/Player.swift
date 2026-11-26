@@ -83,7 +83,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
-    lazy var closeMediaItem = windowMenuItem("Close Media", action: #selector(closeMedia), key: "W")
     lazy var pinItem = windowMenuItem("Always on Top", action: #selector(togglePlayerPin), key: "")
     /// Key presses the window received; each one counts as activity for the transport controls.
     private(set) var keyPresses = 0
@@ -127,7 +126,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // One player window: no window tabs, so no tab items in View and Window.
         NSWindow.allowsAutomaticWindowTabbing = false
         let menuBar = MenuBar(commands: commands, openRecent: system.makeOpenRecentItem(),
-                              history: history.makeMenuItem(), closeMedia: closeMediaItem, pinPlayer: pinItem,
+                              history: history.makeMenuItem(), pinPlayer: pinItem,
                               playerTarget: self)
         self.menuBar = menuBar
         menuBar.install()
@@ -336,6 +335,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settings.onVideoGeometryCommand = { [weak self] id in _ = self?.commands.run(id) }
         if verification?.control == "mpv_config_live_apply_disabled" {
             settings.skipMpvConfigApply = { $0 == "deband=yes" }
+        }
+        settings.onShortcutsChanged = { [weak self] rows in
+            self?.refreshPlayerShortcuts(rows)
         }
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }

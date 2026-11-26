@@ -35,7 +35,7 @@ final class SettingsProtocolTests: XCTestCase {
         guard case .settings(let state) = settings.result else { return XCTFail("Missing Settings state") }
         XCTAssertEqual(state.theme, .auto)
         XCTAssertEqual(state.sections.filter(\.available).map(\.id),
-                       [.appearance, .playback, .subtitles, .video, .audio, .integration, .updates, .advanced])
+                       [.appearance, .playback, .subtitles, .video, .audio, .shortcuts, .integration, .updates, .advanced])
         XCTAssertEqual(state.about.id, .about)
         XCTAssertEqual(try GoldenFixtures.encodedObject(settings), try GoldenFixtures.object(settingsPath))
 

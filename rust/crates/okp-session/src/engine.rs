@@ -462,6 +462,9 @@ impl Engine for MpvEngine {
             Command::VideoSettings { .. } | Command::SetMpvConfig { .. } => {
                 return Err("a video settings edit is not an engine command".to_owned());
             }
+            Command::EditShortcuts { .. } => {
+                return Err("a shortcut edit is not an engine command".to_owned());
+            }
             Command::Subtitles { .. } => {
                 return Err("a subtitles action is not an engine command".to_owned());
             }

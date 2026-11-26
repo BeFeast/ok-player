@@ -8,7 +8,7 @@
       {"id":"subtitles","title":"Subtitles","available":true},
       {"id":"video","title":"Video","available":true},
       {"id":"audio","title":"Audio","available":true},
-      {"id":"shortcuts","title":"Shortcuts","available":false},
+      {"id":"shortcuts","title":"Shortcuts","available":true},
       {"id":"integration","title":"Integration","available":true},
       {"id":"updates","title":"Updates","available":true},
       {"id":"advanced","title":"Advanced","available":true}

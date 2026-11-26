@@ -27,6 +27,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var subtitleSettings: SubtitleSettingsView = .default
     private(set) var subtitlesPane: SubtitlesSettingsPane?
     private(set) var audioPane: AudioSettingsPane?
+    private(set) var shortcutsPane: ShortcutsSettingsPane?
+    private var shortcutRows: [ShortcutRow] = []
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private var pictureSettings: VideoSettingsView?
     private var advancedSettings: AdvancedSettingsView?
@@ -62,6 +64,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onAttemptOnlineSearch: (() -> Void)?
     var onShowAudio: (() -> Void)?
     var onAudioCommand: ((Command) -> Void)?
+    var onEditShortcuts: ((ShortcutEdit) -> Void)?
     var onApplyMpvConfig: ((String) -> Void)?
     var onEditVideo: ((VideoSettingsEdit) -> Void)?
     var videoGeometryCommands: () -> [RegistryCommand] = { [] }
@@ -96,6 +99,25 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(state:)") }
+
+    override func close() {
+        shortcutsPane?.cancelRecording()
+        super.close()
+    }
+
+    override func resignKey() {
+        shortcutsPane?.cancelRecording()
+        super.resignKey()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if shortcutsPane?.capture(event) == true { return }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        shortcutsPane?.capture(event) == true || super.performKeyEquivalent(with: event)
+    }
 
     private func build(sections: [SettingsDestination], about: SettingsDestination) {
         let root = SettingsBackdrop(.canvas)
@@ -187,6 +209,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
+        shortcutsPane = nil
         advancedPane = nil
         picturePane = nil
         videoPane = nil
@@ -236,6 +259,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
+        shortcutsPane = nil
         picturePane = nil
         videoPane = nil
         integrationPane = nil
@@ -267,6 +291,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             audioPane = pane
             content.setRows([pane])
             onShowAudio?()
+        } else if destination.available && selectedPage == .shortcuts {
+            let pane = ShortcutsSettingsPane(rows: shortcutRows)
+            pane.onEdit = { [weak self] edit in self?.onEditShortcuts?(edit) }
+            shortcutsPane = pane
+            content.setRows([pane])
         } else if destination.available && selectedPage == .advanced {
             // A newly opened editor starts at the last saved text.
             let pane = AdvancedSettingsPane(settings: advancedSettings, problem: nil)
@@ -320,6 +349,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     func refreshUpdates() {
         if selectedPage == .updates && searchField.stringValue.isEmpty { showPage() }
+    }
+
+    func showShortcuts(_ rows: [ShortcutRow]) {
+        shortcutRows = rows
+        shortcutsPane?.show(rows)
     }
 
     private func updatesCard(_ updates: ZipUpdateView) -> NSView {

@@ -85,11 +85,12 @@ extension VerifyRun {
         case .pointerReveal, .pause:
             try await perform(step)
         case .closeMedia:
-            guard let menu = app.menuBar?.menus[.file], let index = menu.items.firstIndex(of: app.closeMediaItem) else {
+            guard let menu = app.menuBar?.menus[.file],
+                  let index = menu.items.firstIndex(where: { $0.playerCommandID == "close-media" }) else {
                 throw VerifyError("File > Close Media is unavailable")
             }
             menu.update()
-            guard app.closeMediaItem.isEnabled else { throw VerifyError("File > Close Media is disabled") }
+            guard menu.items[index].isEnabled else { throw VerifyError("File > Close Media is disabled") }
             menu.performActionForItem(at: index)
             try await wait("restored idle screen via Close Media") { self.snapshot.source == nil && self.app.history.showsWelcome }
         case .resizeEdges:

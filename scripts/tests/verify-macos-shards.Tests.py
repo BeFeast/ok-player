@@ -185,6 +185,52 @@ class DiscoveryAndShardingTests(unittest.TestCase):
 
 
 class LocalCheckpointTests(unittest.TestCase):
+    def test_shortcuts_keeps_all_checkpoints_across_a_real_relaunch_boundary(self):
+        verifier = shards_mod.load_local_verifier(ROOT)
+        scenario = ROOT / "macos" / "verification" / "settings-shortcuts.json"
+        names_by_phase = {
+            "edit": ["shortcut-conflict"],
+            "relaunch": ["shortcut-context-hints", "shortcut-defaults"],
+        }
+        control, expected = verifier.ACTION_CONTROLS[scenario.stem]
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch)
+            for appearance in ("light", "dark"):
+                for negative in (False, True):
+                    with self.subTest(appearance=appearance, negative=negative):
+                        folder = output / f"{appearance}-{int(negative)}"
+                        folder.mkdir()
+
+                        def app(argv, **_):
+                            flags = dict(arg.split("=", 1) for arg in argv[1:] if "=" in arg)
+                            phase = flags["--verify-phase"]
+                            self.assertEqual(Path(flags["--verify-profile"]), folder / "profile")
+                            phase_output = Path(flags["--verify-output"])
+                            checkpoints = []
+                            for name in names_by_phase[phase]:
+                                png = f"{name}.png"
+                                (phase_output / png).write_bytes(name.encode())
+                                checkpoints.append({"name": name, "png": png})
+                            failed = negative and phase == "edit"
+                            (phase_output / "app-result.json").write_text(json.dumps({
+                                "status": "failed" if failed else "passed",
+                                "phase": phase, "pid": 101 if phase == "edit" else 102,
+                                "source_sha": "candidate", "control": control if negative else "none",
+                                "checkpoints": checkpoints, "assertion_failures": sorted(expected) if failed else [],
+                            }), encoding="utf-8")
+                            return subprocess.CompletedProcess(argv, int(failed))
+
+                        with patch.object(verifier.subprocess, "run", side_effect=app):
+                            result = verifier.run_edit_and_relaunch(
+                                Path("test-app"), scenario, Path("test-fixture"), folder / "profile",
+                                output, folder, appearance, negative, verifier.SHORTCUT_SETTINGS_PHASES,
+                            )
+                        self.assertEqual(result["status"], "failed" if negative else "passed", result.get("error"))
+                        self.assertEqual(set(result["assertion_failures"]), expected if negative else set())
+                        self.assertEqual([case["pid"] for case in result["processes"]], [101, 102])
+                        self.assertEqual([point["name"] for point in result["checkpoints"]],
+                                         ["shortcut-conflict", "shortcut-context-hints", "shortcut-defaults"])
+
     def test_video_settings_accepts_the_five_ordered_checkpoints_in_both_modes(self):
         verifier = shards_mod.load_local_verifier(ROOT)
         scenario = ROOT / "macos" / "verification" / "settings-video.json"

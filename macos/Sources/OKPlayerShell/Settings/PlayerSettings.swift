@@ -27,6 +27,7 @@ final class PlayerSettings {
     var writeReplayCacheLimit: ((UInt64) -> Result<ReplayCacheView, SessionClientError>)?
     var videoGeometryCommands: () -> [RegistryCommand] = { [] }
     var onVideoGeometryCommand: ((String) -> Void)?
+    var onShortcutsChanged: (([ShortcutRow]) -> Void)?
     var chooseScreenshotFolder: ((String) -> String?)?
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
@@ -83,6 +84,22 @@ final class PlayerSettings {
             refreshAdvancedSettings(problem: message)
         default:
             refreshAdvancedSettings(problem: "Could not apply mpv.conf.")
+        }
+    }
+
+    private func editShortcuts(_ edit: ShortcutEdit) {
+        switch client?.dispatch(.editShortcuts(edit: edit)) {
+        case .applied?, .noOp?:
+            guard case .shortcutTable(let rows)? = client?.query(.shortcutTable) else {
+                window?.shortcutsPane?.showProblem("Could not reload shortcuts.")
+                return
+            }
+            window?.showShortcuts(rows)
+            onShortcutsChanged?(rows)
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            window?.shortcutsPane?.showProblem(message)
+        default:
+            window?.shortcutsPane?.showProblem("Could not save shortcuts.")
         }
     }
 
@@ -158,6 +175,7 @@ final class PlayerSettings {
             made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
             made.onShowAudio = { [weak self] in self?.refreshAudio() }
             made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
+            made.onEditShortcuts = { [weak self] edit in self?.editShortcuts(edit) }
             made.onApplyMpvConfig = { [weak self] text in self?.applyMpvConfig(text) }
             made.onEditVideo = { [weak self] edit in self?.editVideo(edit) }
             made.videoGeometryCommands = { [weak self] in self?.videoGeometryCommands() ?? [] }
@@ -192,6 +210,9 @@ final class PlayerSettings {
         } else {
             window?.showTheme(state.theme, problem: nil)
             window?.showPlayback(playback, problem: nil)
+        }
+        if case .shortcutTable(let rows)? = client.query(.shortcutTable) {
+            window?.showShortcuts(rows)
         }
         refreshSubtitles()
         refreshScreenshots()

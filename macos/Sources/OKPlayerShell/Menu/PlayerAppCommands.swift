@@ -19,11 +19,10 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         if menuItem.action == #selector(closeKeyWindow(_:)) {
             return NSApp.keyWindow.map { $0 !== window || $0.attachedSheet == nil } ?? false
         }
-        if menuItem === closeMediaItem { return client?.store.snapshot.source != nil }
         if menuItem === pinItem { return windowBehaviour?.canTogglePin == true }
         if menuItem.playerCommandID != nil, window?.attachedSheet != nil { return false }
-        if let id = menuItem.playerCommandID, let chord = commands.row(id)?.shortcut,
-           chord.modifiers.cmd, PlayerInputRouter.reservesForEditing(chord.key),
+        if let id = menuItem.playerCommandID, let row = commands.row(id),
+           let chord = commands.keys.menuChord(for: row), PlayerInputRouter.reservesForEditing(chord.key),
            PlayerInputRouter.isTextInput(NSApp.keyWindow?.firstResponder) { return false }
         return commands.validate(menuItem)
     }
@@ -127,6 +126,14 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
             keys: ShortcutKeyMap(table: table, repeating: repeating))
         menuBar?.install()
         windowBehaviour?.window.inputRouter = inputRouter
+    }
+
+    func refreshPlayerShortcuts(_ rows: [ShortcutRow]) {
+        commands.replaceShortcuts(rows)
+        if verification?.control != "shortcut_menu_refresh_disabled" || verification?.phase != "edit" {
+            menuBar?.refreshShortcuts()
+        }
+        commandPopover.refresh(shortcutsChanged: true)
     }
 }
 

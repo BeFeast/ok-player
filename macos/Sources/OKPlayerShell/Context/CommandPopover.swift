@@ -28,6 +28,10 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
     var currentPage: CommandMenu { page }
     var entries: [CommandSurfaceEntry] { model?.entries ?? [] }
     var searchText: String { search.stringValue }
+
+    func commandButton(for id: String) -> NSButton? {
+        rows.compactMap { $0 as? CommandPopoverRow }.first { $0.identifier?.rawValue == id }
+    }
     var isSearching: Bool {
         guard let editor = search.currentEditor() else { return false }
         return editor === window?.firstResponder
@@ -177,9 +181,9 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
         }
     }
 
-    func refresh(resetScroll: Bool = false, rebuildSubmenu: Bool = false) {
+    func refresh(resetScroll: Bool = false, rebuildSubmenu: Bool = false, shortcutsChanged: Bool = false) {
         guard isShown, let updated = query?(page, search.stringValue),
-              model != updated || resetScroll || (rebuildSubmenu && submenuID != nil) else { return }
+              model != updated || resetScroll || shortcutsChanged || (rebuildSubmenu && submenuID != nil) else { return }
         model = updated
         rebuildRows(updated.entries)
         reposition()
@@ -268,7 +272,8 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
                 switch entry {
                 case .command(let row):
                     let hints = commands.keys.hints(for: row)
-                    appendRow(row.label, hints: hints, checked: row.checked, enabled: row.available && row.enabled,
+                    appendRow(row.label, commandID: row.id, hints: hints, checked: row.checked,
+                              enabled: row.available && row.enabled,
                               hasPage: commands.submenuProvider(for: row.id) != nil) { [weak self] in
                         self?.run(row)
                     }
@@ -299,11 +304,13 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
         appendRow("‹  " + title, accessibilityLabel: "Back from " + title) { [weak self] in self?.goBack() }
     }
 
-    private func appendRow(_ title: String, hints: [ShortcutChord] = [], checked: Bool = false,
+    private func appendRow(_ title: String, commandID: String? = nil, hints: [ShortcutChord] = [], checked: Bool = false,
                            enabled: Bool = true, hasPage: Bool = false, accessibilityLabel: String? = nil,
                            action: @escaping () -> Void) {
-        rows.append(CommandPopoverRow(title: title, hints: hints, checked: checked, enabled: enabled, hasPage: hasPage,
-                                      accessibilityLabel: accessibilityLabel, onClick: action))
+        let button = CommandPopoverRow(title: title, hints: hints, checked: checked, enabled: enabled, hasPage: hasPage,
+                                       accessibilityLabel: accessibilityLabel, onClick: action)
+        button.identifier = commandID.map { NSUserInterfaceItemIdentifier($0) }
+        rows.append(button)
     }
 
     private var selectableRows: [CommandPopoverRow] {

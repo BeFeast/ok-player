@@ -1,0 +1,93 @@
+import AppKit
+import XCTest
+@testable import OKPlayerShell
+
+final class ShortcutsSettingsTests: XCTestCase {
+    func testHostedShortcutsVerificationRecognizesTheNegativeControl() throws {
+        let arguments = [
+            "--verify-scenario=settings-shortcuts.json", "--verify-fixture=movie.mp4",
+            "--verify-output=evidence", "--verify-profile=profile", "--verify-appearance=dark",
+            "--verify-phase=edit",
+        ]
+        XCTAssertEqual(try XCTUnwrap(VerificationOptions(arguments: arguments)).control, "none")
+        let control = try XCTUnwrap(VerificationOptions(arguments: arguments + ["--verify-negative-control"]))
+        XCTAssertEqual(control.control, "shortcut_menu_refresh_disabled")
+        XCTAssertEqual(control.phase, "edit")
+    }
+
+    @MainActor
+    func testRecorderRetainsRejectedBindingAndUpdatesExistingMenuItemOnRetry() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-shortcuts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = try SessionClient(config: SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path,
+            configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path,
+            mpvOptions: [MpvOption(name: "vo", value: "null"), MpvOption(name: "ao", value: "null")],
+            shellCommands: ["open-file", "media-info"]))
+        defer { client.close() }
+
+        let commands = PlayerCommands()
+        guard case .shortcutTable(let rows)? = client.query(.shortcutTable) else {
+            return XCTFail("Missing default shortcut table")
+        }
+        commands.connect(session: { client.dispatch($0) }, registry: { fullscreen in
+            guard case .commandRegistry(let rows)? = client.query(.commandRegistry(fullscreen: fullscreen)) else {
+                return []
+            }
+            return rows
+        }, keys: ShortcutKeyMap(table: rows))
+        let menuBar = MenuBar(commands: commands, openRecent: nil)
+        menuBar.rebuild()
+        let menu = try XCTUnwrap(menuBar.menus[.file])
+        let openFile = try XCTUnwrap(menu.items.first { $0.playerCommandID == "open-file" })
+        let mediaInfo = try XCTUnwrap(menu.items.first { $0.playerCommandID == "media-info" })
+        XCTAssertEqual(openFile.keyEquivalent, "o")
+        XCTAssertEqual(mediaInfo.keyEquivalent, "i")
+        XCTAssertEqual(mediaInfo.keyEquivalentModifierMask, .command)
+
+        let settings = PlayerSettings()
+        settings.onShortcutsChanged = { rows in
+            commands.replaceShortcuts(rows)
+            menuBar.refreshShortcuts()
+        }
+        settings.connect(client)
+        settings.show(page: .shortcuts, rememberFrame: false)
+        defer { settings.close() }
+        let window = try XCTUnwrap(settings.window)
+        let pane = try XCTUnwrap(window.shortcutsPane)
+        let primary = try XCTUnwrap(pane.recordButton(for: "open-file", slot: .primary))
+        let mediaInfoPrimary = try XCTUnwrap(pane.recordButton(for: "media-info", slot: .primary))
+        XCTAssertEqual(mediaInfoPrimary.title, "⌘I")
+        func record(_ character: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+        }
+
+        primary.performClick(nil)
+        XCTAssertTrue(window.firstResponder === primary)
+        try record("m", code: 46)
+        XCTAssertEqual(primary.title, "Press keys")
+        XCTAssertTrue(pane.rowProblem(for: "open-file")?.contains("Mute already uses M") == true)
+        XCTAssertEqual(openFile.keyEquivalent, "o")
+        try record("r", code: 15, modifiers: .command)
+        XCTAssertNil(pane.rowProblem(for: "open-file"))
+        XCTAssertEqual(primary.title, "⌘R")
+        XCTAssertEqual(openFile.keyEquivalent, "r")
+        XCTAssertEqual(openFile.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(mediaInfoPrimary.title, "⌘I")
+        XCTAssertEqual(mediaInfo.keyEquivalent, "i")
+
+        primary.performClick(nil)
+        try record("\u{1b}", code: 53)
+        XCTAssertEqual(primary.title, "⌘R")
+        try XCTUnwrap(pane.resetButton(for: "open-file")).performClick(nil)
+        XCTAssertEqual(openFile.keyEquivalent, "o")
+        XCTAssertEqual(primary.title, "⌘O")
+    }
+}

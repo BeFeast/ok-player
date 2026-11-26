@@ -26,10 +26,15 @@ extension NSMenuItem {
     /// and enabled state from the registry.
     static func playerCommand(_ id: String, title: String, keyEquivalent: MenuKeyEquivalent?) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(PlayerCommandResponder.performPlayerCommand(_:)),
-                              keyEquivalent: keyEquivalent?.key ?? "")
-        if let keyEquivalent { item.keyEquivalentModifierMask = keyEquivalent.modifiers }
+                              keyEquivalent: "")
+        item.applyPlayerKeyEquivalent(keyEquivalent)
         item.representedObject = id
         return item
+    }
+
+    func applyPlayerKeyEquivalent(_ equivalent: MenuKeyEquivalent?) {
+        keyEquivalent = equivalent?.key ?? ""
+        keyEquivalentModifierMask = equivalent?.modifiers ?? []
     }
 
     /// The registry command this item runs, or nil for any other item.
@@ -113,6 +118,11 @@ final class PlayerCommands {
 
     /// Ask the session again next time. Call it whenever the session reports a batch.
     func invalidate() { cached = nil }
+
+    func replaceShortcuts(_ rows: [ShortcutRow]) {
+        keys = ShortcutKeyMap(table: rows, repeating: Array(keys.repeating))
+        invalidate()
+    }
 
     /// Every registry command as the session resolves it now.
     var registry: [RegistryCommand] {

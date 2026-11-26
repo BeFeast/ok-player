@@ -15,7 +15,7 @@ use okp_core::app::AppIdentity;
 use okp_core::osc_overflow::{OscLayout, OscSlot};
 use okp_core::player as core;
 use okp_core::playlist::PlaylistItem;
-use okp_core::shortcuts::ShortcutAction;
+use okp_core::shortcuts::{ShortcutAction, ShortcutEdit};
 use serde::{Deserialize, Serialize};
 
 pub use crate::advanced_settings::AdvancedSettingsView;
@@ -154,6 +154,9 @@ pub enum Command {
     },
     SetMpvConfig {
         text: String,
+    },
+    EditShortcuts {
+        edit: ShortcutEdit,
     },
     /// Load a source, replacing the current one.
     Open {
@@ -1107,7 +1110,9 @@ impl Command {
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),
-            Self::VideoSettings { .. } | Self::SetMpvConfig { .. } => return Route::Settings,
+            Self::VideoSettings { .. } | Self::SetMpvConfig { .. } | Self::EditShortcuts { .. } => {
+                return Route::Settings;
+            }
             Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }

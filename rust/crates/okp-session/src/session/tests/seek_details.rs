@@ -192,8 +192,9 @@ fn frame_step_relative_seek_go_to_time_and_copy_use_real_fps_and_accumulate() {
 fn ab_loop_cycles_sets_markers_region_registry_checked_and_clears_on_source_change() {
     let fake = Arc::new(FakeState::default());
     let mut session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&fake))));
-    session.commands =
-        CommandRegistry::new(okp_core::Platform::MacOs, &["ab-loop".to_owned()]).unwrap();
+    session.commands = CommandRegistry::new(okp_core::Platform::MacOs, &["ab-loop".to_owned()])
+        .unwrap()
+        .into();
     open_loaded(
         &session,
         &fake,

@@ -822,6 +822,29 @@ impl SettingsStore {
     /// Write only the validated snippet, preserving sibling Advanced settings
     /// and fields from newer versions of the app.
     pub fn edit_raw_mpv_config_at(path: PathBuf, text: &str) -> io::Result<(Self, bool)> {
+        Self::edit_advanced_text_at(path, "mpv_conf", |store| {
+            store.set_raw_mpv_config(text);
+            Ok(store.data.advanced.mpv_conf.as_deref())
+        })
+    }
+
+    /// Edit only the keyboard bindings, using the latest saved text as input.
+    pub fn edit_keybindings_at(
+        path: PathBuf,
+        edit: impl FnOnce(&str) -> io::Result<String>,
+    ) -> io::Result<(Self, bool)> {
+        Self::edit_advanced_text_at(path, "keybindings", |store| {
+            let text = edit(store.raw_keybindings_config())?;
+            store.set_raw_keybindings_config(&text);
+            Ok(store.data.advanced.keybindings.as_deref())
+        })
+    }
+
+    fn edit_advanced_text_at(
+        path: PathBuf,
+        key: &str,
+        edit: impl FnOnce(&mut Self) -> io::Result<Option<&str>>,
+    ) -> io::Result<(Self, bool)> {
         let (data, mut raw) = match fs::read_to_string(&path) {
             Ok(json) => {
                 let data = Settings::load(&json).ok_or_else(|| {
@@ -839,7 +862,7 @@ impl SettingsStore {
             data,
             dirty: false,
         };
-        store.set_raw_mpv_config(text);
+        let text = edit(&mut store)?.map(str::to_owned);
         let changed = store.dirty;
         if changed {
             if raw.get("version").is_some() {
@@ -848,10 +871,10 @@ impl SettingsStore {
                     raw["advanced"] = serde_json::json!({});
                 }
                 let advanced = raw["advanced"].as_object_mut().expect("advanced object");
-                if let Some(text) = store.data.advanced.mpv_conf.as_deref() {
-                    advanced.insert("mpv_conf".to_owned(), text.into());
+                if let Some(text) = text {
+                    advanced.insert(key.to_owned(), text.into());
                 } else {
-                    advanced.remove("mpv_conf");
+                    advanced.remove(key);
                 }
                 Self::write_document(&store.path, &raw)?;
             } else {

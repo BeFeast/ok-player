@@ -195,6 +195,19 @@
     }
   },
   {
+    "action": "close-media",
+    "chord": {
+      "key": "w",
+      "modifiers": {
+        "ctrl": false,
+        "alt": false,
+        "shift": true,
+        "cmd": true
+      },
+      "label": "Shift+Cmd+W"
+    }
+  },
+  {
     "action": "save-screenshot",
     "chord": {
       "key": "c",
@@ -205,6 +218,19 @@
         "cmd": false
       },
       "label": "C"
+    }
+  },
+  {
+    "action": "copy-frame",
+    "chord": {
+      "key": "c",
+      "modifiers": {
+        "ctrl": false,
+        "alt": false,
+        "shift": true,
+        "cmd": true
+      },
+      "label": "Shift+Cmd+C"
     }
   },
   {

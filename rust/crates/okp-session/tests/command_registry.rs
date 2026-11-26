@@ -71,6 +71,21 @@ impl Shell {
             .unwrap_or_else(|| panic!("{id} is in the registry"))
     }
 
+    fn shortcut(&self, id: &str) -> ShortcutRow {
+        let QueryResult::ShortcutTable { shortcuts } = self.query(json!({"shortcut_table": {}}))
+        else {
+            panic!("the shortcut table query was refused");
+        };
+        shortcuts
+            .into_iter()
+            .find(|row| row.action.id() == id)
+            .unwrap()
+    }
+
+    fn edit_shortcuts(&self, edit: Value) -> DispatchResult {
+        self.dispatch(json!({"edit_shortcuts": {"edit": edit}}))
+    }
+
     fn snapshot(&self) -> SessionSnapshot {
         match self.query(json!({"snapshot": {}})) {
             QueryResult::Snapshot { snapshot } => snapshot,
@@ -110,6 +125,98 @@ fn refusal(result: &DispatchResult) -> Option<RejectReason> {
 }
 
 #[test]
+fn shortcut_edits_refresh_the_registry_and_survive_reopening_the_profile() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-shortcut-edits");
+    let config = macos_config(root.path(), &["open-file", "media-info"]);
+    let path = root.path().join("config/settings.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        json!({"version": 2, "advanced": {
+            "keybindings": "open-file=Cmd+F2",
+            "mpv_conf": "# existing config",
+            "future_setting": true
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let shell = Shell::new(&config).unwrap();
+    let assign = |action, slot, key, cmd| json!({"assign": {"action": action, "slot": slot, "chord": {"key": key, "modifiers": {"cmd": cmd}}}});
+    let hint = |shell: &Shell| shell.command("open-file").shortcut.unwrap().label();
+    assert_eq!(hint(&shell), "Cmd+F2");
+    let media_info = shell.shortcut("media-info");
+    assert!(shell.command("media-info").available);
+    assert_eq!(media_info.primary.as_ref().unwrap().label(), "Cmd+I");
+    assert_eq!(
+        shell.edit_shortcuts(assign("open-file", "primary", "r", true)),
+        DispatchResult::Applied {}
+    );
+    assert_eq!(hint(&shell), "Cmd+R");
+    assert_eq!(
+        shell.edit_shortcuts(assign("open-file", "secondary", "F3", false)),
+        DispatchResult::Applied {}
+    );
+    assert_eq!(shell.shortcut("open-file").secondary.unwrap().label(), "F3");
+    let surface =
+        shell.query(json!({"command_surface": {"page": "tools_advanced", "query": "F3"}}));
+    assert!(matches!(
+        surface,
+        QueryResult::CommandSurface { surface } if surface.entries.iter().any(|entry| matches!(
+            entry, okp_session::protocol::CommandSurfaceEntry::Command { row } if row.id == "open-file"
+        ))
+    ));
+    let saved = std::fs::read(&path).unwrap();
+    for edit in [
+        assign("open-file", "primary", "space", false),
+        assign("open-file", "primary", "q", true),
+        assign("open-file", "primary", "i", true),
+        assign("open-file", "primary", "F3", false),
+    ] {
+        assert_eq!(
+            refusal(&shell.edit_shortcuts(edit)),
+            Some(RejectReason::InvalidArgument)
+        );
+        assert_eq!(hint(&shell), "Cmd+R");
+        assert_eq!(shell.shortcut("media-info"), media_info);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    drop(shell);
+
+    let shell = Shell::new(&config).unwrap();
+    assert_eq!(hint(&shell), "Cmd+R");
+    assert_eq!(shell.shortcut("open-file").secondary.unwrap().label(), "F3");
+    let reopen = assign("mute", "primary", "o", true);
+    assert_eq!(shell.edit_shortcuts(reopen), DispatchResult::Applied {});
+    let reset = json!({"reset": {"action": "open-file"}});
+    assert_eq!(
+        refusal(&shell.edit_shortcuts(reset.clone())),
+        Some(RejectReason::InvalidArgument)
+    );
+    assert_eq!(hint(&shell), "Cmd+R");
+    assert_eq!(
+        shell.edit_shortcuts(json!({"reset": {"action": "mute"}})),
+        DispatchResult::Applied {}
+    );
+    assert_eq!(shell.edit_shortcuts(reset), DispatchResult::Applied {});
+    assert_eq!(hint(&shell), "Cmd+O");
+    assert!(shell.shortcut("open-file").secondary.is_none());
+    assert_eq!(
+        shell.edit_shortcuts(assign("mute", "secondary", "n", false)),
+        DispatchResult::Applied {}
+    );
+    assert_eq!(
+        shell.edit_shortcuts(json!({"reset_all": {}})),
+        DispatchResult::Applied {}
+    );
+    assert!(shell.shortcut("mute").secondary.is_none());
+    let profile: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(profile["advanced"]["future_setting"], true);
+    assert_eq!(profile["advanced"]["mpv_conf"], "# existing config");
+    assert!(profile["advanced"].get("keybindings").is_none());
+}
+
+#[test]
 fn a_macos_shell_reads_the_registry_and_runs_commands_through_the_session() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-registry");
@@ -128,9 +235,9 @@ fn a_macos_shell_reads_the_registry_and_runs_commands_through_the_session() {
             .cloned()
             .unwrap_or_else(|| panic!("{action} is in the table"))
     };
-    assert_eq!(row("open-file").primary.label(), "Cmd+O");
-    assert_eq!(row("open-settings").primary.label(), "Cmd+,");
-    assert_eq!(row("mute").primary.label(), "M");
+    assert_eq!(row("open-file").primary.unwrap().label(), "Cmd+O");
+    assert_eq!(row("open-settings").primary.unwrap().label(), "Cmd+,");
+    assert_eq!(row("mute").primary.unwrap().label(), "M");
     assert_eq!(row("save-screenshot").command, "save-frame");
     assert_eq!(
         shell

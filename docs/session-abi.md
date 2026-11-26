@@ -250,13 +250,20 @@ answered like one (`accepted`, `no_op`, `rejected`, `failed`). A command the
 shell carries out is answered `perform {}`: the shell runs it, gating it on
 the `enabled` state it queried.
 
-`shortcut_table` rows carry `action`, `command` (the registry id to invoke),
-`primary` and `secondary`. The session currently returns platform defaults,
-including K as a secondary Play/Pause shortcut on macOS. A chord is
+`shortcut_table` rows carry `action`, its display `label`, `command` (the registry
+id to invoke), `primary` and `secondary`. A slot can be null, for example when
+an older profile's explicit assignment shadows a newer platform default. A chord is
 `{"key", "modifiers": {"ctrl", "alt", "shift", "cmd"}, "label"}`: `key` is
 the canonical key name (`space`, `comma`, `Left`, `o`) and `label` the display
-text (`Shift+Cmd+O`). On macOS menu commands use Cmd chords and in-window keys
-stay single keys.
+text (`Shift+Cmd+O`). On macOS, the table and the command registry reflect the
+saved assignments. The menu bar displays the first Cmd chord for a command.
+
+`edit_shortcuts {edit}` accepts `assign {action, slot, chord}`,
+`clear_secondary {action}`, `reset {action}`, or `reset_all {}` on macOS. The
+slots are `primary` and `secondary`. The session rejects duplicates and
+reserved combinations with `invalid_argument`. A row reset can also report a
+conflict if another action now uses a default for that row. A successful edit
+persists the bindings and immediately updates the table and command registry.
 
 `repeating_shortcuts` lists the actions whose key repeats while held (the
 seek, frame, volume and subtitle delay, size and cue steps): each auto-repeat

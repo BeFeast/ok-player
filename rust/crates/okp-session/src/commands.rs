@@ -24,8 +24,8 @@ use okp_core::player_commands::{
     player_command_registry, resolve_player_commands,
 };
 use okp_core::shortcuts::{
-    PortableKeyNames, ShortcutAction, ShortcutBinding, ShortcutChord, chords_for_action_on,
-    default_bindings_on, default_chord_for_action_on, parse_chord, shortcut_actions_on,
+    KeyNames, MacShortcutKeyNames, PortableKeyNames, ShortcutAction, ShortcutBinding,
+    ShortcutChord, default_bindings_on, mac_shortcut_bindings, parse_chord, shortcut_actions_on,
 };
 use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use serde::{Deserialize, Serialize};
@@ -135,9 +135,10 @@ impl From<PlayerCommandMenuPage> for CommandMenu {
 #[serde(deny_unknown_fields)]
 pub struct ShortcutRow {
     pub action: ShortcutAction,
+    pub label: String,
     /// The registry command the action runs (pass it to `invoke_command`).
     pub command: String,
-    pub primary: ShortcutChord,
+    pub primary: Option<ShortcutChord>,
     pub secondary: Option<ShortcutChord>,
 }
 
@@ -243,10 +244,22 @@ pub(crate) enum Invocation {
 
 /// The registry as one shell sees it: the platform's shortcut table and the
 /// commands the shell carries out itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRegistry {
     platform: Platform,
     shell_commands: Vec<String>,
+    bindings: Vec<ShortcutBinding>,
+}
+
+impl Default for CommandRegistry {
+    fn default() -> Self {
+        let platform = Platform::default();
+        Self {
+            platform,
+            shell_commands: Vec::new(),
+            bindings: default_bindings_on(platform),
+        }
+    }
 }
 
 impl CommandRegistry {
@@ -264,7 +277,26 @@ impl CommandRegistry {
         Ok(Self {
             platform,
             shell_commands: shell_commands.to_vec(),
+            bindings: default_bindings_on(platform),
         })
+    }
+
+    pub(crate) fn supports_shortcut_edits(&self) -> bool {
+        self.platform == Platform::MacOs
+    }
+
+    pub(crate) fn load_shortcuts(&mut self, text: &str) {
+        if self.supports_shortcut_edits() {
+            self.bindings =
+                mac_shortcut_bindings(text).unwrap_or_else(|_| default_bindings_on(self.platform));
+        }
+    }
+
+    fn chords(&self, action: ShortcutAction) -> impl Iterator<Item = ShortcutChord> + '_ {
+        self.bindings
+            .iter()
+            .filter(move |binding| binding.action == action)
+            .map(|binding| binding.chord.clone())
     }
 
     /// Every command, core registry order first, resolved against `snapshot`
@@ -298,7 +330,6 @@ impl CommandRegistry {
         context: CommandContext,
     ) -> Vec<RegistryCommand> {
         let context = player_context(snapshot, window, context);
-        let bindings = default_bindings_on(self.platform);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
             .map(|command| {
@@ -329,8 +360,7 @@ impl CommandRegistry {
                         session_command_enabled(id, snapshot.status).unwrap_or(command.enabled)
                     },
                     checked: command.checked,
-                    shortcut: shortcut
-                        .map(|action| primary_chord(self.platform, &bindings, action)),
+                    shortcut: shortcut.and_then(|action| self.chords(action).next()),
                 }
             });
         let keyboard = KEYBOARD_COMMANDS
@@ -348,7 +378,7 @@ impl CommandRegistry {
                     available: self.is_available(action.id()),
                     enabled,
                     checked,
-                    shortcut: Some(primary_chord(self.platform, &bindings, action)),
+                    shortcut: self.chords(action).next(),
                 }
             });
         let music =
@@ -425,6 +455,10 @@ impl CommandRegistry {
         };
         let query = query.trim().to_lowercase();
         let mut entries: Vec<_> = if !query.is_empty() {
+            let key_names: &dyn KeyNames = match self.platform {
+                Platform::MacOs => &MacShortcutKeyNames,
+                Platform::Linux => &PortableKeyNames,
+            };
             let chord = parse_chord(
                 &query
                     .replace('⌃', "Ctrl+")
@@ -439,12 +473,12 @@ impl CommandRegistry {
                     .replace('⇟', "PageDown")
                     .replace('⎋', "Escape"),
                 0,
-                &PortableKeyNames,
+                key_names,
             )
             .ok();
             let bound_id = chord.and_then(|chord| {
-                default_bindings_on(self.platform)
-                    .into_iter()
+                self.bindings
+                    .iter()
                     .find(|binding| binding.chord == chord)
                     .map(|binding| command_for_action(self.platform, binding.action))
             });
@@ -528,21 +562,17 @@ impl CommandRegistry {
     }
 
     /// Every bindable action with its chords on this platform and the command it
-    /// runs. The session has no user bindings yet, so these are the platform
-    /// defaults, with a secondary chord when the platform supplies one.
+    /// runs. A default shadowed by an older custom binding can have no chord.
     #[must_use]
     pub fn shortcut_table(&self) -> Vec<ShortcutRow> {
-        let bindings = default_bindings_on(self.platform);
         shortcut_actions_on(self.platform)
             .map(|action| {
-                let mut chords = chords_for_action_on(self.platform, &bindings, action).into_iter();
-                let primary = chords
-                    .next()
-                    .unwrap_or_else(|| default_chord_for_action_on(self.platform, action));
+                let mut chords = self.chords(action);
                 ShortcutRow {
                     action,
+                    label: action.label().to_owned(),
                     command: command_for_action(self.platform, action).to_owned(),
-                    primary,
+                    primary: chords.next(),
                     secondary: chords.next(),
                 }
             })
@@ -729,17 +759,6 @@ fn is_registry_id(platform: Platform, id: &str) -> bool {
                     .iter()
                     .any(|(candidate, _)| *candidate == action)
         })
-}
-
-fn primary_chord(
-    platform: Platform,
-    bindings: &[ShortcutBinding],
-    action: ShortcutAction,
-) -> ShortcutChord {
-    chords_for_action_on(platform, bindings, action)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| default_chord_for_action_on(platform, action))
 }
 
 fn menu_of(id: PlayerCommandId) -> Option<CommandMenu> {
@@ -1028,13 +1047,13 @@ mod tests {
             .iter()
             .find(|row| row.action == ShortcutAction::OpenFile)
             .unwrap();
-        assert_eq!(open_file.primary.label(), "Cmd+O");
+        assert_eq!(open_file.primary.as_ref().unwrap().label(), "Cmd+O");
         assert_eq!(open_file.secondary, None);
         let play_pause = table
             .iter()
             .find(|row| row.action == ShortcutAction::PlayPause)
             .unwrap();
-        assert_eq!(play_pause.primary.label(), "Space");
+        assert_eq!(play_pause.primary.as_ref().unwrap().label(), "Space");
         assert_eq!(
             play_pause
                 .secondary
@@ -1044,7 +1063,10 @@ mod tests {
             Some("K")
         );
         assert!(
-            !table.iter().any(|row| row.primary.modifiers().ctrl),
+            !table.iter().any(|row| row
+                .primary
+                .as_ref()
+                .is_some_and(|chord| chord.modifiers().ctrl)),
             "no Ctrl chord survives on macOS"
         );
 
