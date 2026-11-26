@@ -385,6 +385,7 @@ final class VerifyRun {
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
                 || scenario.id == "settings-subtitles" || scenario.id == "settings-audio"
                 || scenario.id == "settings-video" || scenario.id == "settings-advanced"
+                || scenario.id == "media-information"
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"

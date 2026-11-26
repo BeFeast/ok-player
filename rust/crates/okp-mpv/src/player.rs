@@ -682,9 +682,11 @@ impl RawReader {
         push_section(&mut sections, file);
 
         let mut video = InfoSection::new("Video");
+        // video-codec describes the active decoder and may include backend
+        // placeholders. video-format is the selected stream's codec ID.
         video.add_option(
             "Codec",
-            self.get_string("video-codec")?
+            self.get_string("video-format")?
                 .map(|codec| friendly_codec(&codec)),
         );
         let width = self

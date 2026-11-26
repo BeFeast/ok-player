@@ -65,6 +65,8 @@ extension VerifyRun {
                 "tab": panel.selectedTab.title, "effective_appearance": appearance?.rawValue ?? "unknown",
                 "content_width": root.bounds.width, "content_height": root.bounds.height,
                 "source_generation": panel.presentation?.generation ?? 0,
+                "video_codec": mediaInformationRow(panel.presentation?.information?.streams, "Codec",
+                                                   section: "Video") ?? "",
             ])
         default:
             throw VerifyError("Unsupported Media Information action \(step.action.rawValue)")
@@ -94,7 +96,7 @@ extension VerifyRun {
                 && self.mediaInformationRow(view?.summary, "Title") == "Media Information Fixture"
                 && self.mediaInformationRow(view?.summary, "Average Bitrate") != nil
                 && self.mediaInformationRow(view?.streams, "Dynamic Range")?.contains("HDR") == true
-                && self.mediaInformationRow(view?.streams, "Codec")?.contains("H.264") == true
+                && self.mediaInformationRow(view?.streams, "Codec", section: "Video") == "H.264 / AVC"
                 && view?.tracks.filter { $0.kind == .audio }.count == 2
                 && view?.tracks.filter { $0.kind == .subtitle }.count == 2
         }
@@ -134,8 +136,10 @@ extension VerifyRun {
         }
     }
 
-    private func mediaInformationRow(_ sections: [MediaInformation.Section]?, _ label: String) -> String? {
-        sections?.flatMap(\.rows).first { $0.label == label }?.value
+    private func mediaInformationRow(_ sections: [MediaInformation.Section]?, _ label: String,
+                                     section: String? = nil) -> String? {
+        sections?.filter { section == nil || $0.title == section }
+            .flatMap(\.rows).first { $0.label == label }?.value
     }
 
     private func mediaInformationTab(_ expectation: VerificationScenario.Expectation?) -> MediaInformationTab? {

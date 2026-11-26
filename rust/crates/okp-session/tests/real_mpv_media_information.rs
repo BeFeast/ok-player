@@ -1,5 +1,6 @@
 mod common;
 
+use std::fs;
 use std::path::Path;
 
 use common::{engine_lock, headless_config, wait_for, write_media_fixture};
@@ -39,6 +40,32 @@ fn has_row(view: &MediaInformation, section: &str, label: &str) -> bool {
         .chain(&view.streams)
         .chain(&view.statistics)
         .any(|group| group.title == section && group.rows.iter().any(|row| row.label == label))
+}
+
+#[test]
+fn media_information_reports_the_stream_codec_independently_of_the_decoder_label() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-media-codec");
+    let video = root.path().join("raw-stream.y4m");
+    let mut y4m = b"YUV4MPEG2 W32 H32 F24:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+    y4m.resize(y4m.len() + 32 * 32 * 3 / 2, 128);
+    fs::write(&video, y4m).unwrap();
+
+    let session = Session::new(&headless_config(root.path())).unwrap();
+    open(&session, &video);
+    let mut codec = None;
+    assert!(wait_for(|| {
+        codec = information(&session)
+            .and_then(|view| {
+                view.streams
+                    .into_iter()
+                    .find(|section| section.title == "Video")
+            })
+            .and_then(|section| section.rows.into_iter().find(|row| row.label == "Codec"))
+            .map(|row| row.value);
+        codec.is_some()
+    }));
+    assert_eq!(codec.as_deref(), Some("RAWVIDEO"));
 }
 
 #[test]
