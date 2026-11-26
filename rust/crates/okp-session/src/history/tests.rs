@@ -1396,6 +1396,9 @@ fn a_history_file_written_by_the_linux_build_loads_and_keeps_its_fields() {
             },
             Command::SetSubtitleDelay { seconds: -0.35 },
             Command::SetSubtitleScale { scale: 1.1 },
+            Command::AudioSettings {
+                action: crate::protocol::AudioSettingsAction::SetDelay { seconds: 0.12 },
+            },
         ]
     );
 

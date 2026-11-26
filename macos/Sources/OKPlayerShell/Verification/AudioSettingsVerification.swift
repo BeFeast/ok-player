@@ -33,7 +33,8 @@ extension VerifyRun {
         let pane = try audioSettingsPane()
         try await wait("engine reports Audio Settings controls") {
             pane.view.tracks.count == 2 && pane.normalizationSwitch.isEnabled
-                && pane.downmixSwitch.isEnabled && pane.delayField.isEnabled && pane.devicePicker.isEnabled
+                && pane.downmixSwitch.isEnabled && pane.delayField.isEnabled
+                && pane.devicePicker.isEnabled && pane.view.selectedDevice != nil
         }
         if pane.view.preferredDevice != "auto" || pane.view.selectedDevice != "auto"
             || pane.view.defaultVolume != 100 || pane.view.delay != 0
@@ -76,7 +77,7 @@ extension VerifyRun {
         }
 
         pane.delayField.stringValue = "-125"
-        sendAudioControl(pane.delayField)
+        sendAudioControl(pane.applyDelay)
         if try await !waitUntil(condition: { pane.view.delay == -0.125 }) {
             failures.append("settings_audio:live_delay")
         }

@@ -9,6 +9,7 @@ final class AudioSettingsPane: NSView {
     let defaultVolumeSlider = NSSlider(value: 100, minValue: 0, maxValue: 130, target: nil, action: nil)
     let languageField = NSTextField(string: "")
     let delayField = NSTextField(string: "")
+    let applyDelay = NSButton(title: "Apply", target: nil, action: nil)
     let resetDelay = NSButton(title: "Reset", target: nil, action: nil)
     let problemLabel = NSTextField(wrappingLabelWithString: "")
     let outputLabel = NSTextField(wrappingLabelWithString: "")
@@ -53,8 +54,7 @@ final class AudioSettingsPane: NSView {
             } else {
                 for track in view.tracks {
                     // Menu items can share a label when a file has identical tracks.
-                    trackPicker.menu?.addItem(NSMenuItem(title: [track.label, track.audioDetail]
-                        .compactMap { $0 }.joined(separator: " · "), action: nil, keyEquivalent: ""))
+                    trackPicker.menu?.addItem(NSMenuItem(title: track.label, action: nil, keyEquivalent: ""))
                 }
             }
         }
@@ -82,6 +82,7 @@ final class AudioSettingsPane: NSView {
             delayField.stringValue = view.delay.map { String(format: "%.0f", $0 * 1000) } ?? ""
         }
         delayField.isEnabled = view.delay != nil
+        applyDelay.isEnabled = view.delay != nil
         resetDelay.isEnabled = view.delay.map { $0 != 0 } ?? false
         deviceNote.stringValue = view.deviceProblem ?? ""
         deviceNote.isHidden = view.deviceProblem == nil
@@ -121,7 +122,8 @@ final class AudioSettingsPane: NSView {
     }
 
     @objc private func changeDelay() {
-        guard let milliseconds = Double(delayField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let text = delayField.currentEditor()?.string ?? delayField.stringValue
+        guard let milliseconds = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
               milliseconds.isFinite else {
             problemLabel.stringValue = "Enter the audio delay in milliseconds."
             problemLabel.isHidden = false
@@ -147,6 +149,7 @@ final class AudioSettingsPane: NSView {
         bind(defaultVolumeSlider, #selector(changeDefaultVolume), label: "Starting volume")
         bind(languageField, #selector(changeLanguage), label: "Preferred audio language")
         bind(delayField, #selector(changeDelay), label: "Audio delay in milliseconds")
+        bind(applyDelay, #selector(changeDelay), label: "Apply audio delay")
         bind(resetDelay, #selector(resetDelayValue), label: "Reset audio delay")
 
         for field in [languageField, delayField] {
@@ -159,7 +162,7 @@ final class AudioSettingsPane: NSView {
             picker.widthAnchor.constraint(lessThanOrEqualToConstant: 290).isActive = true
             picker.cell?.lineBreakMode = .byTruncatingTail
         }
-        resetDelay.bezelStyle = .rounded
+        for button in [applyDelay, resetDelay] { button.bezelStyle = .rounded }
         outputLabel.textColor = PaletteRole.textMuted.color
         deviceNote.textColor = PaletteRole.textMuted.color
         problemLabel.textColor = PaletteRole.danger.color
@@ -168,7 +171,7 @@ final class AudioSettingsPane: NSView {
             $0.font = .systemFont(ofSize: 12)
         }
 
-        let delayControls = NSStackView(views: [delayField, label("ms", muted: true), resetDelay])
+        let delayControls = NSStackView(views: [delayField, label("ms", muted: true), applyDelay, resetDelay])
         delayControls.alignment = .centerY
         let current = card("Audio", [
             volumeRow("Current volume", volumeSlider, volumeLabel),

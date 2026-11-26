@@ -13,6 +13,6 @@
     "volume": 116.0,
     "max_volume": 130.0,
     "delay": -0.125,
-    "tracks": [{"id": 2, "label": "Surround", "selected": true, "audio_detail": "JPN · 5.1"}]
+    "tracks": [{"id": 2, "label": "Surround · JPN · 5.1", "selected": true, "audio_detail": "JPN · 5.1"}]
   }}}
 }
