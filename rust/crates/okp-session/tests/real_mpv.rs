@@ -59,6 +59,7 @@ impl Store {
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }
                 | Event::SubtitlesChanged {}
+                | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
                 | Event::SaveVideo { .. } => {}
             }
@@ -237,6 +238,7 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::SeekPreviewReady { .. }
                 | Event::Screenshot { .. }
                 | Event::SubtitlesChanged {}
+                | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
                 | Event::SaveVideo { .. } => {}
             }
@@ -412,4 +414,40 @@ fn close_followed_immediately_by_reopen_loads_cleanly() {
 
     drop(session);
     root.close().expect("fixture directory is removed");
+}
+
+#[test]
+fn video_registry_rotation_changes_real_output_display_geometry() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-real-video-geometry");
+    let image = root.path().join("landscape.ppm");
+    let mut pixels = b"P6\n96 54\n255\n".to_vec();
+    pixels.extend(std::iter::repeat_n(160, 96 * 54 * 3));
+    std::fs::write(&image, pixels).unwrap();
+
+    let mut config = headless_config(root.path());
+    config.app = okp_core::app::AppIdentity::macos();
+    let session = Session::new(&config).unwrap();
+    accepted(session.dispatch(&open(&image, None, None)));
+    let dimensions = || {
+        session
+            .snapshot()
+            .video
+            .map(|video| (video.width, video.height))
+    };
+    assert!(wait_for(|| dimensions() == Some((96, 54))));
+
+    let invoke = |id: &str| session.dispatch(&Command::InvokeCommand { id: id.to_owned() });
+    assert_eq!(invoke("rotate-clockwise"), DispatchResult::Applied {});
+    assert!(
+        wait_for(|| dimensions() == Some((54, 96))),
+        "{:?}",
+        dimensions()
+    );
+    assert_eq!(invoke("reset-video"), DispatchResult::Applied {});
+    assert!(
+        wait_for(|| dimensions() == Some((96, 54))),
+        "{:?}",
+        dimensions()
+    );
 }

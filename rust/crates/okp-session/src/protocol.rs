@@ -66,6 +66,7 @@ pub use crate::subtitles::{
 };
 pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
+pub use crate::video::VideoSettingsView;
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
 pub use okp_core::clip_export::{ClipExportFormat, ClipExporterMode};
 pub use okp_core::integration::{
@@ -74,6 +75,7 @@ pub use okp_core::integration::{
     IntegrationStatusView, MediaControlsProbe, UriSchemeProbe,
 };
 pub use okp_core::replay_cache::ReplayCacheLimitOption;
+pub use okp_core::settings_store::{PictureAdjustment, VideoSettingsEdit};
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
 
 /// Version of every envelope below. Bump on any change a shell built against
@@ -145,6 +147,10 @@ pub struct CommandEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Persist and apply one Video preference.
+    VideoSettings {
+        edit: VideoSettingsEdit,
+    },
     /// Load a source, replacing the current one.
     Open {
         source: MediaSource,
@@ -404,6 +410,7 @@ pub struct QueryEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Query {
+    VideoSettings {},
     /// The full session state, as the event stream has reported it so far.
     Snapshot {},
     /// Tag metadata when the current loaded source is audio-only.
@@ -604,6 +611,9 @@ pub struct QueryReply {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryResult {
+    VideoSettings {
+        settings: VideoSettingsView,
+    },
     Snapshot {
         snapshot: SessionSnapshot,
     },
@@ -760,6 +770,7 @@ pub struct EventBatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
+    VideoSettingsChanged {},
     SnapshotChanged {
         changes: Vec<SnapshotChange>,
     },
@@ -1082,6 +1093,7 @@ impl Command {
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),
+            Self::VideoSettings { .. } => return Route::Settings,
             Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }

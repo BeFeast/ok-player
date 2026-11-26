@@ -58,6 +58,13 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         commands.register("open-settings") { [weak self] in self?.showSettings() }
         commands.register("fullscreen") { [weak self] in _ = self?.windowBehaviour?.perform(.toggleFullscreen) }
         commands.register("escape-fullscreen") { [weak self] in _ = self?.windowBehaviour?.perform(.exitFullscreen) }
+        commands.register("fit-window-to-media") { [weak self] in
+            guard let self, case .snapshot(let snapshot)? = client?.query(.snapshot), let video = snapshot.video else {
+                return
+            }
+            if miniPlayer.isActive { miniPlayer.restore() }
+            windowBehaviour?.fitWindow(to: video)
+        }
         commands.register("mini-player") { [weak self] in self?.miniPlayer.toggle() }
         commands.register(CompactMusic.commandID) { [weak self] in self?.music.toggle() }
         commands.register("previous-item") { [weak self] in _ = self?.playlist.step(.previous) }
@@ -102,8 +109,10 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         var repeating: [String] = []
         if case .repeatingShortcuts(let actions)? = client.query(.repeatingShortcuts) { repeating = actions }
         commands.connect(
-            session: { [weak client] command in
-                client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+            session: { [weak self, weak client] command in
+                if self?.verification?.control == "video_rotation_disabled",
+                   command == .invokeCommand(id: "rotate-clockwise") { return .applied }
+                return client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
             },
             registry: { [weak self, weak client] fullscreen in
                 guard case .commandRegistry(let rows)? = client?.query(.commandRegistry(

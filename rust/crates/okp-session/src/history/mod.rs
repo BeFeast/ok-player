@@ -318,6 +318,7 @@ impl SessionHistory {
             | Command::SeekDetails { .. }
             | Command::Screenshot { .. }
             | Command::ClipExport { .. }
+            | Command::VideoSettings { .. }
             | Command::Subtitles { .. }
             | Command::SaveVideo { .. } => return,
         };
@@ -345,6 +346,34 @@ impl SessionHistory {
         };
         self.store
             .record_source_preferences(&current.source, choice, self.private_session);
+        if self.store.is_dirty() {
+            self.unsaved_since.get_or_insert(now);
+        }
+    }
+
+    pub(crate) fn remembered_video_geometry(
+        &self,
+    ) -> Option<okp_core::video_geometry::VideoGeometry> {
+        if self.private_session {
+            return None;
+        }
+        self.current.as_ref()?.file_choices.as_ref()?.video_geometry
+    }
+
+    pub(crate) fn record_video_geometry(
+        &mut self,
+        geometry: okp_core::video_geometry::VideoGeometry,
+        now: Instant,
+    ) {
+        let Some(current) = &self.current else { return };
+        self.store.record_source_preferences(
+            &current.source,
+            Preferences {
+                video_geometry: Some(geometry),
+                ..Preferences::default()
+            },
+            self.private_session,
+        );
         if self.store.is_dirty() {
             self.unsaved_since.get_or_insert(now);
         }

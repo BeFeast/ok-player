@@ -130,6 +130,7 @@ enum Command: Codable, Equatable {
     /// Frame stepping, Go to Time, Copy current time, A–B loop, and seek preview hover cleanup.
     case seekDetails(action: SeekDetailsAction)
     /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
+    case videoSettings(edit: VideoSettingsEdit)
     case screenshot(action: ScreenshotAction)
     /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
     case clipExport(action: ClipExportAction)
@@ -253,6 +254,7 @@ enum Query: Codable, Equatable {
     /// Current replay-cache status, active-source coverage, storage usage, and limits.
     case replayCache
     /// Current screenshot format and save folder settings.
+    case videoSettings
     case screenshotSettings
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
@@ -303,6 +305,7 @@ enum QueryResult: Codable, Equatable {
     case linkInspection(inspection: LinkInspection)
     case integrationStatus(status: IntegrationStatusView)
     case replayCache(replayCache: ReplayCacheView)
+    case videoSettings(settings: VideoSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
     case subtitleSearch(search: SubtitleSearchView)
@@ -517,6 +520,7 @@ enum Event: Codable, Equatable {
     case clipExportChanged
     /// Subtitle defaults, secondary track, or style applicability changed; query `subtitle_settings` again.
     case subtitlesChanged
+    case videoSettingsChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)
 }

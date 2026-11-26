@@ -1,0 +1,4 @@
+{
+  "schema_version": 1,
+  "command": { "video_settings": { "edit": { "set_picture_adjustment": { "adjustment": "gamma", "value": 24.0 } } } }
+}

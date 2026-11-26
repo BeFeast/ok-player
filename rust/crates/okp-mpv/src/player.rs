@@ -563,26 +563,29 @@ impl RawReader {
     }
 
     pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
-        let width =
-            self.first_positive_i64(&["video-params/dw", "dwidth", "video-params/w", "width"])?;
-        let height =
-            self.first_positive_i64(&["video-params/dh", "dheight", "video-params/h", "height"])?;
-
-        Ok(match (width, height) {
-            (Some(width), Some(height)) => match (i32::try_from(width), i32::try_from(height)) {
-                (Ok(width), Ok(height)) => Some(VideoDimensions { width, height }),
-                _ => None,
-            },
-            _ => None,
-        })
-    }
-
-    fn first_positive_i64(&self, names: &[&str]) -> Result<Option<i64>, MpvError> {
-        for name in names {
-            if let Some(value) = self.get_i64(name)?
-                && value > 0
+        // The window matches the image delivered to the renderer. Decoder
+        // dimensions come first during startup, but may lack filter changes.
+        for (width, height, rotation) in [
+            ("dwidth", "dheight", "video-out-params/rotate"),
+            ("video-params/dw", "video-params/dh", "video-params/rotate"),
+            ("width", "height", "video-dec-params/rotate"),
+        ] {
+            if let (Some(width), Some(height)) = (self.get_i64(width)?, self.get_i64(height)?)
+                && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
+                && width > 0
+                && height > 0
             {
-                return Ok(Some(value));
+                let rotated = self
+                    .get_i64(rotation)?
+                    .is_some_and(|degrees| degrees.rem_euclid(180) == 90);
+                return Ok(Some(if rotated {
+                    VideoDimensions {
+                        width: height,
+                        height: width,
+                    }
+                } else {
+                    VideoDimensions { width, height }
+                }));
             }
         }
         Ok(None)
@@ -2170,6 +2173,27 @@ impl Mpv {
 
     pub fn set_video_deinterlace(&self, enabled: bool) -> Result<(), MpvError> {
         self.command(&["set", "deinterlace", if enabled { "yes" } else { "no" }])
+    }
+
+    pub fn apply_video_geometry(
+        &self,
+        geometry: okp_core::video_geometry::VideoGeometry,
+    ) -> Result<(), MpvError> {
+        let geometry = geometry.normalized();
+        self.set_video_aspect_override(geometry.aspect.mpv_value())?;
+        self.set_video_zoom(geometry.mpv_zoom())?;
+        self.set_video_pan(geometry.pan_x, geometry.pan_y)?;
+        self.set_video_rotation(geometry.rotation_degrees)?;
+        self.set_video_fill_screen(geometry.fill_screen)?;
+        self.set_video_deinterlace(geometry.deinterlace)
+    }
+
+    pub fn set_picture_adjustment(
+        &self,
+        adjustment: okp_core::settings_store::PictureAdjustment,
+        value: f64,
+    ) -> Result<(), MpvError> {
+        self.set_double(adjustment.key(), video_adjustment(value))
     }
 
     pub fn reset_video_transform(&self) -> Result<(), MpvError> {

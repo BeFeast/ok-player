@@ -1251,13 +1251,7 @@ pub(crate) fn apply_video_geometry_to_mpv(
     mpv: &Mpv,
     geometry: VideoGeometry,
 ) -> Result<(), okp_mpv::MpvError> {
-    let geometry = geometry.normalized();
-    mpv.set_video_aspect_override(geometry.aspect.mpv_value())?;
-    mpv.set_video_zoom(geometry.mpv_zoom())?;
-    mpv.set_video_pan(geometry.pan_x, geometry.pan_y)?;
-    mpv.set_video_rotation(geometry.rotation_degrees)?;
-    mpv.set_video_fill_screen(geometry.fill_screen)?;
-    mpv.set_video_deinterlace(geometry.deinterlace)
+    mpv.apply_video_geometry(geometry)
 }
 
 pub(crate) fn save_current_preferences(state: &Rc<RefCell<PlayerState>>) {

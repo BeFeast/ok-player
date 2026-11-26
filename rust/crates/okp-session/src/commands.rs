@@ -20,13 +20,14 @@ use okp_core::player_commands::{
     PLAYER_COMMAND_MENU_TOP_LEVEL, PLAYER_COMMAND_SURFACE_MAX_HEIGHT,
     PLAYER_COMMAND_SURFACE_PREFERRED_WIDTH, PlayerCommandContext, PlayerCommandGroup,
     PlayerCommandId, PlayerCommandMenuEntry, PlayerCommandMenuPage, PlayerCommandSurface,
-    player_command_matches, player_command_menu_top_level_label, player_command_registry,
-    resolve_player_commands,
+    geometry_action, player_command_matches, player_command_menu_top_level_label,
+    player_command_registry, resolve_player_commands,
 };
 use okp_core::shortcuts::{
     PortableKeyNames, ShortcutAction, ShortcutBinding, ShortcutChord, chords_for_action_on,
     default_bindings_on, default_chord_for_action_on, parse_chord, shortcut_actions_on,
 };
+use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
@@ -156,6 +157,14 @@ pub struct PlaylistContext {
     pub auto_advance: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CommandContext {
+    pub playlist: PlaylistContext,
+    pub private_session: bool,
+    pub ab_loop_active: bool,
+    pub geometry: VideoGeometry,
+}
+
 /// The keyboard actions no core registry command covers, with the group each
 /// is listed under.
 const KEYBOARD_COMMANDS: &[(ShortcutAction, CommandGroup)] = &[
@@ -226,6 +235,7 @@ pub(crate) const SESSION_COMMANDS: &[&str] = &[
 pub(crate) enum Invocation {
     /// Dispatch this session command.
     Run(Command),
+    Geometry(VideoGeometryAction),
     /// The shell carries the command out.
     Perform,
     Refuse(RejectReason, String),
@@ -269,26 +279,25 @@ impl CommandRegistry {
         self.resolve_with_context(
             snapshot,
             window,
-            PlaylistContext {
-                count: playlist_items,
-                ..PlaylistContext::default()
+            CommandContext {
+                playlist: PlaylistContext {
+                    count: playlist_items,
+                    ..PlaylistContext::default()
+                },
+                ..CommandContext::default()
             },
-            false,
-            false,
         )
     }
 
     /// Resolve every command against `snapshot`, `window`, live playlist modes, privacy, and A–B loop state.
     #[must_use]
-    pub fn resolve_with_context(
+    pub(crate) fn resolve_with_context(
         &self,
         snapshot: &SessionSnapshot,
         window: WindowState,
-        playlist: PlaylistContext,
-        private_session: bool,
-        ab_loop_active: bool,
+        context: CommandContext,
     ) -> Vec<RegistryCommand> {
-        let context = player_context(snapshot, window, playlist, private_session, ab_loop_active);
+        let context = player_context(snapshot, window, context);
         let bindings = default_bindings_on(self.platform);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
@@ -384,12 +393,13 @@ impl CommandRegistry {
         self.surface_with_context(
             snapshot,
             window,
-            PlaylistContext {
-                count: playlist_items,
-                ..PlaylistContext::default()
+            CommandContext {
+                playlist: PlaylistContext {
+                    count: playlist_items,
+                    ..PlaylistContext::default()
+                },
+                ..CommandContext::default()
             },
-            false,
-            false,
             page,
             query,
         )
@@ -397,18 +407,15 @@ impl CommandRegistry {
 
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn surface_with_context(
+    pub(crate) fn surface_with_context(
         &self,
         snapshot: &SessionSnapshot,
         window: WindowState,
-        playlist: PlaylistContext,
-        private_session: bool,
-        ab_loop_active: bool,
+        context: CommandContext,
         page: CommandMenu,
         query: &str,
     ) -> CommandSurface {
-        let rows =
-            self.resolve_with_context(snapshot, window, playlist, private_session, ab_loop_active);
+        let rows = self.resolve_with_context(snapshot, window, context);
         let entry = |id: PlayerCommandId, top: bool| {
             let mut row = rows.iter().find(|row| row.id == id.id())?.clone();
             if top && let Some(label) = player_command_menu_top_level_label(id) {
@@ -569,6 +576,11 @@ impl CommandRegistry {
                 format!("`{id}` is not available in this shell"),
             );
         }
+        if self.platform == Platform::MacOs
+            && let Some(action) = geometry_command(id)
+        {
+            return Invocation::Geometry(action);
+        }
         match session_command(id, snapshot) {
             Some(command) => Invocation::Run(command),
             None => Invocation::Perform,
@@ -576,8 +588,17 @@ impl CommandRegistry {
     }
 
     fn is_available(&self, id: &str) -> bool {
-        SESSION_COMMANDS.contains(&id) || self.shell_commands.iter().any(|shell| shell == id)
+        SESSION_COMMANDS.contains(&id)
+            || (self.platform == Platform::MacOs && geometry_command(id).is_some())
+            || self.shell_commands.iter().any(|shell| shell == id)
     }
+}
+
+fn geometry_command(id: &str) -> Option<VideoGeometryAction> {
+    player_command_registry()
+        .iter()
+        .find(|spec| spec.id.id() == id)
+        .and_then(|spec| geometry_action(spec.id))
 }
 
 /// The session command a session-run registry command stands for, given the
@@ -644,16 +665,22 @@ fn session_command_enabled(id: &str, status: Status) -> Option<bool> {
 fn player_context(
     snapshot: &SessionSnapshot,
     window: WindowState,
-    playlist: PlaylistContext,
-    private_session: bool,
-    ab_loop_active: bool,
+    context: CommandContext,
 ) -> PlayerCommandContext {
+    let CommandContext {
+        playlist,
+        private_session,
+        ab_loop_active,
+        geometry,
+    } = context;
     let source = snapshot.source.as_ref();
     PlayerCommandContext {
         has_media: source.is_some(),
         has_local_media: source.is_some_and(|source| source.kind == SourceKind::Local),
         has_online_media: source.is_some_and(|source| source.kind == SourceKind::Url),
-        has_video_geometry: snapshot.video.is_some(),
+        has_video_geometry: snapshot.video.is_some()
+            && matches!(snapshot.status, Status::Playing | Status::Paused),
+        video_geometry: geometry,
         playlist_count: playlist.count.max(usize::from(source.is_some())),
         ab_loop_active,
         repeat_mode: playlist.repeat,
@@ -662,7 +689,6 @@ fn player_context(
         private_session,
         compact_mode: window.mini_player,
         fullscreen: window.fullscreen,
-        ..PlayerCommandContext::default()
     }
 }
 

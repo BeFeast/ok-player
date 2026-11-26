@@ -119,6 +119,12 @@ them only together with the protocol. The watch history's are in its
 `history/` subdirectory; a shell test that checks it covers every fixture in
 the directory and below notices a new document.
 
+### Video settings and geometry
+
+- `video_settings {edit}` applies and saves one edit. Use `set_hardware_decode {enabled}` for automatic platform decode or software, and `set_picture_adjustment {adjustment, value}` for brightness, contrast, saturation or gamma. An explicit engine decoder override makes the toggle read-only. Picture values are clamped to the shared adjustment limits.
+- `video_settings {}` returns `result.video_settings.settings`, including requested and effective decoder, source dynamic range, engine-managed HDR handling and picture adjustment values. A missing decoder or source transfer means the engine has yet to report it. Refresh on `video_settings_changed {}`.
+- Invoke the shared Video registry commands for aspect, zoom, pan, fill, rotation, deinterlace and reset. A transform applies to active video and is remembered per source outside Private Session. The snapshot's video size is the display size used for window fitting. Zoom, pan and fill affect the picture within that window.
+
 ## Compatibility within a version
 
 Within one `schema_version` the protocol only grows. A new command, query or

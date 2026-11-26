@@ -155,6 +155,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// Counts chrome changes, so a fade that finishes after a newer change
     /// leaves the newer one alone.
     private var chromeChanges = 0
+    private var pendingFullscreenFit: VideoGeometry?
+    private var playingSource: MediaSource?
     private var smokeRoundTrip: ((String?) -> Void)?
     private var smokeVideoAreas: [CGSize] = []
 
@@ -249,6 +251,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     /// The session reported a batch; `snapshot` is the state after it.
     func sessionChanged(_ snapshot: SessionSnapshot, standardFrame: CGRect? = nil) {
+        if playingSource != snapshot.source || snapshot.video == nil { pendingFullscreenFit = nil }
+        playingSource = snapshot.source
         if let source = snapshot.source {
             if !chrome.hasMedia && !chrome.fullscreen { idleFrame = standardFrame ?? window.frame }
             titleChrome.title = snapshot.title ?? OpenNotice.displayName(for: source)
@@ -385,6 +389,25 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
                                                    minSize: contentSize(forFrameSize: window.minSize),
                                                    chrome: videoChrome),
               !window.isInFullscreen, !window.isMiniPlayer, applyInitialFit else { return }
+        applyFit(content, in: area)
+    }
+
+    func fitWindow(to video: VideoGeometry) {
+        guard !fullscreenTransition, !window.isMiniPlayer, !window.isCompactMusic else { return }
+        if window.isInFullscreen {
+            pendingFullscreenFit = video
+            perform(.exitFullscreen)
+            return
+        }
+        guard let rules, let area = workArea, let screen = window.screen ?? NSScreen.main,
+              let content = rules.windowFit(video: video, backingScale: screen.backingScaleFactor, visibleFrame: area,
+                                            minSize: contentSize(forFrameSize: window.minSize),
+                                            chrome: videoChrome) else { return }
+        aspect = VideoAreaAspect.lock(for: video)
+        applyFit(content, in: area)
+    }
+
+    private func applyFit(_ content: CGRect, in area: CGRect) {
         var target = aspectFittedFrame(content: content, in: area)
         window.setFrame(target, display: true)
         if target.size != window.frame.size {
@@ -474,6 +497,10 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         if let frame = normalFrame { restore(frame) }
         normalFrame = nil
         restoreIdleFrame()
+        if let fit = pendingFullscreenFit {
+            pendingFullscreenFit = nil
+            fitWindow(to: fit)
+        }
         onFullscreenChanged?(false)
         finishSmokeRoundTrip(nil)
     }

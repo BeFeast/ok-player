@@ -31,19 +31,21 @@ use okp_core::screenshot::{
 use okp_core::seek_readout::{self, PendingNav};
 use okp_core::settings::ScreenshotFormat;
 use okp_core::settings_store::{
-    PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore, SubtitleSettingsPatch,
+    PictureAdjustment, PlaybackSettingsPatch, ScreenshotSettingsPatch, SettingsStore,
+    SubtitleSettingsPatch, VideoSettingsEdit,
 };
 use okp_core::subtitle_search::SubtitleSearchSource;
 use okp_core::subtitle_style;
 use okp_core::subtitle_tracks;
 use okp_core::url_resolver::{self, UrlResolveError};
+use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::audio_settings::{self, AudioSettingsAction, AudioState};
 use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
 use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
 use crate::coalesce::Coalescer;
-use crate::commands::{CommandMenu, CommandRegistry, Invocation, WindowState};
+use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
 use crate::history::{HistoryAction, HistoryActionResult, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
@@ -77,6 +79,7 @@ use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueSt
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
 use crate::url_resolve::SessionUrlResolver;
+use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 
 /// Called from the session's event thread when a new batch of events is ready.
@@ -102,6 +105,7 @@ pub struct Session {
     thread: Option<JoinHandle<()>>,
     commands: CommandRegistry,
     settings: Mutex<Option<SettingsStore>>,
+    decoder_policy: DecoderPolicy,
 }
 
 struct Shared {
@@ -133,6 +137,8 @@ struct State {
     playlist: SessionPlaylist,
     /// The initial window fit the current source is owed.
     fit: window::SourceFit,
+    video_transform: VideoTransform,
+    video_signal: VideoSignal,
     /// The end of file that ended the current media carried an error.
     end_failed: bool,
     /// Resume, progress, per-file memory and the private session.
@@ -250,14 +256,17 @@ impl Session {
     pub fn new(config: &SessionConfig) -> Result<Self, String> {
         validate_config(config)?;
         let commands = CommandRegistry::new(config.app.platform, &config.shell_commands)?;
-        let engine = MpvEngine::new(config)?;
         let settings = SettingsStore::open_at(config.config_dir.join("settings.json"));
         let retention = settings.history_retention();
-        let mpv_options = config
+        let mpv_options: Vec<_> = config
             .mpv_options
             .iter()
             .map(|option| (option.name.clone(), option.value.clone()))
             .collect();
+        let decoder_policy =
+            DecoderPolicy::new(config.app.platform, config.hwdec.as_deref(), &mpv_options);
+        let plan = decoder_policy.plan(settings.hardware_decode_enabled());
+        let engine = MpvEngine::new(config, &plan.value)?;
         let mut session = Self::start_with_options(
             Box::new(engine),
             SessionHistory::open_with_retention(&config.data_dir, retention),
@@ -267,6 +276,7 @@ impl Session {
             mpv_options,
         );
         session.commands = commands;
+        session.decoder_policy = decoder_policy;
         Ok(session)
     }
 
@@ -382,6 +392,13 @@ impl Session {
                     0,
                 );
             }
+            let adjustments = store.video_adjustments();
+            for adjustment in PictureAdjustment::ALL {
+                let value = adjustment.value(adjustments);
+                if value != 0.0 {
+                    let _ = engine.set_picture_adjustment(adjustment, value);
+                }
+            }
             let sub_scale = store.subtitle_scale();
             default_subtitle_scale = Some(sub_scale);
             if (sub_scale - subtitle_style::DEFAULT_SCALE).abs() >= 0.005 {
@@ -417,6 +434,8 @@ impl Session {
                 pending_subtitles: None,
                 playlist,
                 fit: window::SourceFit::default(),
+                video_transform: VideoTransform::default(),
+                video_signal: VideoSignal::default(),
                 end_failed: false,
                 history,
                 volume: VolumeTarget::default(),
@@ -485,6 +504,7 @@ impl Session {
             thread: Some(thread),
             commands: CommandRegistry::default(),
             settings: Mutex::new(settings),
+            decoder_policy: DecoderPolicy::default(),
         }
     }
 
@@ -511,6 +531,9 @@ impl Session {
     pub fn dispatch(&self, command: &Command) -> DispatchResult {
         if let Command::InvokeCommand { id } = command {
             return self.invoke_command(id);
+        }
+        if let Command::VideoSettings { edit } = command {
+            return self.edit_video_settings(*edit);
         }
         if let Command::SetAppearanceTheme { theme } = command {
             return settings::save_theme(lock(&self.settings).as_mut(), *theme);
@@ -1066,9 +1089,7 @@ impl Session {
                         fullscreen: *fullscreen,
                         mini_player: *mini_player,
                     },
-                    state.playlist.command_context(),
-                    state.history.is_private(),
-                    state.ab_loop.is_active(),
+                    state.command_context(),
                 ),
             }),
             Query::ShortcutTable {} => QueryResult::ShortcutTable {
@@ -1140,6 +1161,13 @@ impl Session {
                     replay_cache: state.replay_cache_view(),
                 })
             }
+            Query::VideoSettings {} => {
+                self.with_refreshed_state(|state, _| QueryResult::VideoSettings {
+                    settings: self
+                        .decoder_policy
+                        .view(lock(&self.settings).as_ref(), &state.video_signal),
+                })
+            }
             Query::ScreenshotSettings {} => QueryResult::ScreenshotSettings {
                 settings: ScreenshotSettingsView::from_store(lock(&self.settings).as_ref()),
             },
@@ -1154,9 +1182,7 @@ impl Session {
             surface: self.commands.surface_with_context(
                 snapshot,
                 window,
-                state.playlist.command_context(),
-                state.history.is_private(),
-                state.ab_loop.is_active(),
+                state.command_context(),
                 page,
                 query,
             ),
@@ -1778,6 +1804,77 @@ impl Session {
         }
     }
 
+    fn edit_video_settings(&self, edit: VideoSettingsEdit) -> DispatchResult {
+        let engine = &*self.shared.engine;
+        let mut state = lock(&self.shared.state);
+        let mut settings = lock(&self.settings);
+        let Some(store) = settings.as_ref() else {
+            return rejected(RejectReason::Unavailable);
+        };
+        let path = store.path().to_owned();
+        let (result, previous_edit) = match edit {
+            VideoSettingsEdit::SetHardwareDecode { enabled } => {
+                if !self.decoder_policy.editable() {
+                    return DispatchResult::Rejected {
+                        reason: RejectReason::Unavailable,
+                        message: "The hardware decoder is overridden by the engine configuration."
+                            .to_owned(),
+                    };
+                }
+                let previous = store.hardware_decode_enabled();
+                (
+                    engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value),
+                    VideoSettingsEdit::SetHardwareDecode { enabled: previous },
+                )
+            }
+            VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
+                let Some(normalized) = adjustment.normalize(value) else {
+                    return rejected(RejectReason::NotFinite);
+                };
+                (
+                    engine.set_picture_adjustment(adjustment, normalized),
+                    VideoSettingsEdit::SetPictureAdjustment {
+                        adjustment,
+                        value: adjustment.value(store.video_adjustments()),
+                    },
+                )
+            }
+        };
+        if let Err(message) = result {
+            return DispatchResult::Rejected {
+                reason: RejectReason::Unavailable,
+                message,
+            };
+        }
+        match SettingsStore::edit_video_at(path, edit) {
+            Ok((saved, _)) => {
+                *settings = Some(saved);
+                state.queue.push_once(Event::VideoSettingsChanged {});
+                drop(state);
+                self.shared.signal.notify();
+                DispatchResult::Applied {}
+            }
+            Err(error) => {
+                let rollback = match previous_edit {
+                    VideoSettingsEdit::SetHardwareDecode { enabled } => {
+                        engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value)
+                    }
+                    VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
+                        engine.set_picture_adjustment(adjustment, value)
+                    }
+                };
+                let mut message = format!("Could not save video settings: {error}");
+                if let Err(error) = rollback {
+                    message.push_str(&format!(". Could not restore previous value: {error}"));
+                }
+                DispatchResult::Rejected {
+                    reason: RejectReason::Unavailable,
+                    message,
+                }
+            }
+        }
+    }
+
     /// Run a registry command: forward the session command it stands for, or
     /// tell the shell to carry it out. An unknown or unavailable command is
     /// refused.
@@ -1793,6 +1890,15 @@ impl Session {
         });
         match self.commands.invocation(id, &snapshot) {
             Invocation::Run(command) => self.dispatch(&command),
+            Invocation::Geometry(action) => {
+                let engine = &*self.shared.engine;
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let result = state.apply_geometry(engine, action);
+                drop(state);
+                self.shared.signal.notify();
+                result
+            }
             Invocation::Perform => DispatchResult::Perform {},
             Invocation::Refuse(reason, message) => DispatchResult::Rejected { reason, message },
         }
@@ -2003,6 +2109,21 @@ impl State {
                 .as_deref()
                 .or(self.resolved_title.as_deref())
         };
+        if loaded {
+            let restored = self
+                .history
+                .remembered_video_geometry()
+                .unwrap_or_default()
+                .normalized();
+            if restored != self.video_transform {
+                match engine.set_video_geometry(restored) {
+                    Ok(()) => self.video_transform = restored,
+                    Err(_) => self.queue.push(Event::Notice {
+                        text: "Could not restore video geometry".to_owned(),
+                    }),
+                }
+            }
+        }
         self.history.refresh(
             Report {
                 loaded,
@@ -2020,6 +2141,21 @@ impl State {
         }
         self.advance_playlist(engine);
         let current = self.project(&observation);
+        let video_signal = if current.video.is_some()
+            && matches!(current.status, Status::Playing | Status::Paused)
+        {
+            VideoSignal {
+                has_video: true,
+                decoder: observation.video_decoder.clone(),
+                transfer: observation.video_transfer.clone(),
+            }
+        } else {
+            VideoSignal::default()
+        };
+        if video_signal != self.video_signal || loaded {
+            self.video_signal = video_signal;
+            self.queue.push_once(Event::VideoSettingsChanged {});
+        }
         self.audio_metadata = observation
             .audio_metadata
             .as_ref()
@@ -2101,6 +2237,50 @@ impl State {
             (Some(held), Some(save)) => Some(held.min(save)),
             (held, save) => held.or(save),
         }
+    }
+
+    fn command_context(&self) -> CommandContext {
+        CommandContext {
+            playlist: self.playlist.command_context(),
+            private_session: self.history.is_private(),
+            ab_loop_active: self.ab_loop.is_active(),
+            geometry: self.video_transform,
+        }
+    }
+
+    fn apply_geometry(
+        &mut self,
+        engine: &dyn Engine,
+        action: VideoGeometryAction,
+    ) -> DispatchResult {
+        let mut target = self.video_transform;
+        if !target.action_enabled(self.video_signal.has_video, action) {
+            return if self.video_signal.has_video {
+                DispatchResult::NoOp {}
+            } else {
+                rejected(RejectReason::NoActiveMedia)
+            };
+        }
+        if !target.apply(action) {
+            return DispatchResult::NoOp {};
+        }
+        if let Err(message) = engine.set_video_geometry(target) {
+            let _ = engine.set_video_geometry(self.video_transform);
+            self.queue.push(Event::Notice {
+                text: "Could not update video geometry".to_owned(),
+            });
+            return DispatchResult::Rejected {
+                reason: RejectReason::Unavailable,
+                message,
+            };
+        }
+        self.video_transform = target;
+        self.history.record_video_geometry(target, Instant::now());
+        self.queue.push(Event::Notice {
+            text: video::geometry_notice(action, target),
+        });
+        self.queue.push_once(Event::VideoSettingsChanged {});
+        DispatchResult::Applied {}
     }
 
     /// The command to dispatch for `command`, with the history's say in it.
@@ -3980,6 +4160,9 @@ mod tests {
         subtitle_cue_steps: Mutex<Vec<i32>>,
         audio_edits: Mutex<Vec<okp_core::settings_store::AudioSettingsEdit>>,
         audio_refuse: Mutex<Option<String>>,
+        video_transforms: Mutex<Vec<VideoTransform>>,
+        picture_adjustments: Mutex<Vec<(PictureAdjustment, f64)>>,
+        decoder_requests: Mutex<Vec<String>>,
     }
 
     impl FakeState {
@@ -4140,6 +4323,31 @@ mod tests {
                 return Err(message);
             }
             lock(&self.0.subtitle_cue_steps).push(step);
+            Ok(())
+        }
+
+        fn set_video_geometry(&self, geometry: VideoTransform) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.video_transforms).push(geometry);
+            Ok(())
+        }
+
+        fn set_picture_adjustment(
+            &self,
+            adjustment: PictureAdjustment,
+            value: f64,
+        ) -> Result<(), String> {
+            if let Some(message) = lock(&self.0.refuse_with).take() {
+                return Err(message);
+            }
+            lock(&self.0.picture_adjustments).push((adjustment, value));
+            Ok(())
+        }
+
+        fn set_hardware_decoder(&self, value: &str) -> Result<(), String> {
+            lock(&self.0.decoder_requests).push(value.to_owned());
             Ok(())
         }
 
@@ -5258,6 +5466,7 @@ mod tests {
     mod subtitles;
     /// The track menus, the subtitle delay and size through the session.
     mod tracks;
+    mod video_settings;
 
     #[cfg(unix)]
     mod url_resolver_session_tests {

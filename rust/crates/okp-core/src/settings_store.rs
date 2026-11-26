@@ -27,15 +27,67 @@ const DEFAULT_AUDIO_DEVICE: &str = "auto";
 const HWDEC_OFF: &str = "no";
 const HWDEC_AUTO_SAFE: &str = "auto-safe";
 const DEFAULT_VIDEO_ADJUSTMENT: f64 = 0.0;
-const MIN_VIDEO_ADJUSTMENT: f64 = -100.0;
-const MAX_VIDEO_ADJUSTMENT: f64 = 100.0;
+pub const MIN_VIDEO_ADJUSTMENT: f64 = -100.0;
+pub const MAX_VIDEO_ADJUSTMENT: f64 = 100.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VideoAdjustments {
     pub brightness: f64,
     pub contrast: f64,
     pub saturation: f64,
     pub gamma: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureAdjustment {
+    Brightness,
+    Contrast,
+    Saturation,
+    Gamma,
+}
+
+impl PictureAdjustment {
+    pub const ALL: [Self; 4] = [
+        Self::Brightness,
+        Self::Contrast,
+        Self::Saturation,
+        Self::Gamma,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Brightness => "brightness",
+            Self::Contrast => "contrast",
+            Self::Saturation => "saturation",
+            Self::Gamma => "gamma",
+        }
+    }
+
+    pub fn normalize(self, value: f64) -> Option<f64> {
+        normalized_video_adjustment(Some(value))
+    }
+
+    pub fn value(self, adjustments: VideoAdjustments) -> f64 {
+        match self {
+            Self::Brightness => adjustments.brightness,
+            Self::Contrast => adjustments.contrast,
+            Self::Saturation => adjustments.saturation,
+            Self::Gamma => adjustments.gamma,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum VideoSettingsEdit {
+    SetHardwareDecode {
+        enabled: bool,
+    },
+    SetPictureAdjustment {
+        adjustment: PictureAdjustment,
+        value: f64,
+    },
 }
 
 /// Scoped edits to the Playback section of the shared settings document.
@@ -765,6 +817,70 @@ impl SettingsStore {
             },
             changed,
         ))
+    }
+
+    /// Edit one video preference against the latest document. Keep the screenshot
+    /// group, other video settings, and any fields from newer shells intact.
+    pub fn edit_video_at(path: PathBuf, edit: VideoSettingsEdit) -> io::Result<(Self, bool)> {
+        let (data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                (data, serde_json::from_str(&json).map_err(io::Error::other)?)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut store = Self {
+            path,
+            data,
+            dirty: false,
+        };
+        let key = match edit {
+            VideoSettingsEdit::SetHardwareDecode { enabled } => {
+                store.set_hardware_decode_enabled(enabled);
+                "hwdec"
+            }
+            VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
+                if !value.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "picture adjustment must be finite",
+                    ));
+                }
+                match adjustment {
+                    PictureAdjustment::Brightness => store.set_brightness(value),
+                    PictureAdjustment::Contrast => store.set_contrast(value),
+                    PictureAdjustment::Saturation => store.set_saturation(value),
+                    PictureAdjustment::Gamma => store.set_gamma(value),
+                }
+                adjustment.key()
+            }
+        };
+        let changed = store.dirty;
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = store.data.version.into();
+                if !raw["video"].is_object() {
+                    raw["video"] = serde_json::json!({});
+                }
+                let updated = serde_json::to_value(&store.data.video).map_err(io::Error::other)?;
+                let video = raw["video"].as_object_mut().expect("video object");
+                if let Some(value) = updated.get(key) {
+                    video.insert(key.to_owned(), value.clone());
+                } else {
+                    video.remove(key);
+                }
+                Self::write_document(&store.path, &raw)?;
+            } else {
+                Self::write_document(&store.path, &store.data)?;
+            }
+            store.dirty = false;
+        }
+        Ok((store, changed))
     }
 
     /// Edit only the on-disk playback preferences and return a new, clean view

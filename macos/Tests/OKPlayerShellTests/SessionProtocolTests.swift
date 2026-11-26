@@ -217,6 +217,7 @@ final class SessionProtocolTests: XCTestCase {
                 "clip_export/events-clip-export.json",
             ])
             .union(ScreenshotTests.fixtures)
+            .union(VideoSettingsTests.fixtures)
             .union(SubtitlesProtocolTests.fixtures)
             .union(SaveVideoTests.fixtures)
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")

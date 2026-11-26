@@ -329,6 +329,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         handoffRouter.onPresentWindow = { [weak self] in self?.presentPlayerWindowForHandoff() }
         handoffRouter.bypassValidationForVerification = verification?.control == "ok_player_link_validation_disabled"
+        settings.videoGeometryCommands = { [weak self] in
+            self?.commands.registry.filter { $0.menu == .video } ?? []
+        }
+        settings.onVideoGeometryCommand = { [weak self] id in _ = self?.commands.run(id) }
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
@@ -680,6 +684,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.refreshAudio()
         }
         commands.invalidate()
+        if batch.events.contains(.videoSettingsChanged), settings.window?.isVisible == true {
+            settings.refreshVideoSettings()
+        }
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {
             system.privateSession = client.store.privateSession

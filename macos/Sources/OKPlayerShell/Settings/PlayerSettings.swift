@@ -13,6 +13,8 @@ final class PlayerSettings {
     private(set) var playback: PlaybackSettingsState = .default
     private(set) var subtitleSettings: SubtitleSettingsView = .default
     private var audioProblem: String?
+    private(set) var videoSettings: VideoSettingsView?
+    private var videoProblem: String?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
@@ -22,6 +24,8 @@ final class PlayerSettings {
     var writePlayback: ((PlaybackSettingsPatch) -> Result<PlaybackSettingsState, SessionClientError>)?
     var writeSubtitleSettings: ((SubtitleSettingsPatch) -> Result<SubtitleSettingsView, SessionClientError>)?
     var writeReplayCacheLimit: ((UInt64) -> Result<ReplayCacheView, SessionClientError>)?
+    var videoGeometryCommands: () -> [RegistryCommand] = { [] }
+    var onVideoGeometryCommand: ((String) -> Void)?
     var chooseScreenshotFolder: ((String) -> String?)?
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
@@ -37,6 +41,7 @@ final class PlayerSettings {
         window?.showPlayback(playback, problem: nil)
         refreshSubtitles()
         refreshScreenshots()
+        refreshVideoSettings()
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
@@ -47,6 +52,25 @@ final class PlayerSettings {
             subtitleSettings = view
         }
         window?.showSubtitles(subtitleSettings, problem: problem)
+    }
+
+    func refreshVideoSettings() {
+        if case .videoSettings(let view)? = client?.query(.videoSettings) {
+            videoSettings = view
+        }
+        window?.showVideoSettings(videoSettings, problem: videoProblem)
+    }
+
+    private func editVideo(_ edit: VideoSettingsEdit) {
+        switch client?.dispatch(.videoSettings(edit: edit)) {
+        case .applied?, .noOp?:
+            videoProblem = nil
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            videoProblem = message
+        default:
+            videoProblem = "Video settings are unavailable."
+        }
+        refreshVideoSettings()
     }
 
     func refreshScreenshots(problem: String? = nil) {
@@ -109,6 +133,9 @@ final class PlayerSettings {
             made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
             made.onShowAudio = { [weak self] in self?.refreshAudio() }
             made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
+            made.onEditVideo = { [weak self] edit in self?.editVideo(edit) }
+            made.videoGeometryCommands = { [weak self] in self?.videoGeometryCommands() ?? [] }
+            made.onVideoGeometryCommand = { [weak self] id in self?.onVideoGeometryCommand?(id) }
             made.onSelectScreenshotFormat = { [weak self] format in self?.setScreenshotFormat(format) }
             made.onChooseScreenshotDirectory = { [weak self] in self?.pickScreenshotDirectory() }
             made.onResetScreenshotDirectory = { [weak self] in self?.resetScreenshotDirectory() }
@@ -141,6 +168,7 @@ final class PlayerSettings {
         }
         refreshSubtitles()
         refreshScreenshots()
+        refreshVideoSettings()
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()

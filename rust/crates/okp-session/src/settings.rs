@@ -243,6 +243,34 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             page: SettingsPage::Audio,
         },
         SettingsSearchResult {
+            label: "Hardware decode",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "HDR handling",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Brightness",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Contrast",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Saturation",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Gamma",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
+            label: "Video geometry",
+            page: SettingsPage::Video,
+        },
+        SettingsSearchResult {
             label: "Screenshots",
             page: SettingsPage::Video,
         },

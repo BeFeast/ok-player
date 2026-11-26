@@ -58,6 +58,8 @@ protocol WindowRules: AnyObject {
     /// known, after it was taken, or when the session cannot answer. Asking
     /// takes the fit. `chrome` is the room the window's own controls take
     /// outside the video area.
+    func windowFit(video: VideoGeometry, backingScale: CGFloat, visibleFrame: CGRect,
+                   minSize: CGSize, chrome: CGSize) -> CGRect?
     func initialWindowFit(backingScale: CGFloat, visibleFrame: CGRect, minSize: CGSize, chrome: CGSize) -> CGRect?
     /// What a release with `clickCount` clicks on the video means.
     func videoClickIntent(clickCount: Int) -> VideoClickIntent

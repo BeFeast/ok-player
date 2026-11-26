@@ -18,7 +18,11 @@ private final class StandInRules: WindowRules {
     }
 
     var fits: [CGRect] = []
+    var manualFit: CGRect?
     private(set) var fitRequests: [FitRequest] = []
+
+    func windowFit(video: VideoGeometry, backingScale: CGFloat, visibleFrame: CGRect,
+                   minSize: CGSize, chrome: CGSize) -> CGRect? { manualFit }
 
     func initialWindowFit(backingScale: CGFloat, visibleFrame: CGRect, minSize: CGSize, chrome: CGSize) -> CGRect? {
         fitRequests.append(FitRequest(minSize: minSize, chrome: chrome))
@@ -115,6 +119,20 @@ final class PlayerWindowControllerTests: XCTestCase {
     }
 
     private var contentFrame: CGRect { window.contentRect(forFrameRect: window.frame) }
+
+    func testExplicitFitSizesActualVideoAreaFromRotatedDimensions() {
+        let workArea = CGRect(x: 0, y: 0, width: 1200, height: 950)
+        controller.verificationWorkArea = workArea
+        controller.sessionChanged(playing(wide))
+        let original = window.frame
+        let rotated = VideoGeometry(width: 360, height: 640, displayAspect: 9 / 16)
+        rules.manualFit = CGRect(x: 352, y: 60, width: 440, height: 830)
+        controller.fitWindow(to: rotated)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertNotEqual(window.frame.size, original.size)
+        XCTAssertTrue(workArea.contains(window.frame))
+        XCTAssertEqual(video.bounds.width / video.bounds.height, 9 / 16, accuracy: 0.025)
+    }
 
     // MARK: Fullscreen command routing
 

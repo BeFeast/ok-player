@@ -3,8 +3,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use okp_core::playlist::PlaylistItem;
-use okp_core::settings_store::AudioSettingsEdit;
+use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
 use okp_core::url_resolver::ResolvedUrlStream;
+use okp_core::video_geometry::VideoGeometry;
 use okp_mpv::{
     AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track,
     VideoDimensions,
@@ -36,6 +37,8 @@ pub(crate) struct Observation {
     pub(crate) chapters: Vec<Chapter>,
     pub(crate) title: Option<String>,
     pub(crate) video: Option<VideoDimensions>,
+    pub(crate) video_decoder: Option<String>,
+    pub(crate) video_transfer: Option<String>,
     pub(crate) audio_metadata: Option<okp_mpv::AudioMetadata>,
     pub(crate) audio_output: okp_mpv::AudioOutput,
     pub(crate) audio_delay: f64,
@@ -147,6 +150,22 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    fn set_hardware_decoder(&self, _value: &str) -> Result<(), String> {
+        Err("hardware decode settings are unavailable on this engine".to_owned())
+    }
+
+    fn set_picture_adjustment(
+        &self,
+        _adjustment: PictureAdjustment,
+        _value: f64,
+    ) -> Result<(), String> {
+        Err("picture adjustments are unavailable on this engine".to_owned())
+    }
+
+    fn set_video_geometry(&self, _geometry: VideoGeometry) -> Result<(), String> {
+        Err("video geometry is unavailable on this engine".to_owned())
+    }
+
     fn observe(&self) -> Observation;
     fn apply_audio_setting(&self, _edit: &AudioSettingsEdit) -> Result<(), String> {
         Err("Audio settings are unavailable on this engine.".to_owned())
@@ -217,12 +236,9 @@ unsafe impl Send for MpvEngine {}
 unsafe impl Sync for MpvEngine {}
 
 impl MpvEngine {
-    pub(crate) fn new(config: &SessionConfig) -> Result<Self, String> {
-        let mut mpv = Mpv::new_with_options(
-            config.hwdec.as_deref().unwrap_or(DEFAULT_HWDEC),
-            &engine_options(config),
-        )
-        .map_err(|error| format!("libmpv could not start: {error}"))?;
+    pub(crate) fn new(config: &SessionConfig, hwdec: &str) -> Result<Self, String> {
+        let mut mpv = Mpv::new_with_options(hwdec, &engine_options(config))
+            .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
         #[cfg(target_os = "macos")]
         let normalization_requires_tags = !mpv.supports_dynamic_audio_normalization();
@@ -301,10 +317,6 @@ impl MpvEngine {
         self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
-
-/// The decoder choice of the first macOS preview, kept until #875 supplies a
-/// per-platform default through the config.
-const DEFAULT_HWDEC: &str = "auto-safe";
 
 /// Session defaults followed by the shell's options, which win on conflict.
 fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
@@ -428,6 +440,9 @@ impl Engine for MpvEngine {
             Command::ClipExport { .. } => {
                 return Err("a clip export action is not an engine command".to_owned());
             }
+            Command::VideoSettings { .. } => {
+                return Err("a video settings edit is not an engine command".to_owned());
+            }
             Command::Subtitles { .. } => {
                 return Err("a subtitles action is not an engine command".to_owned());
             }
@@ -550,6 +565,26 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn set_hardware_decoder(&self, value: &str) -> Result<(), String> {
+        self.mpv.set_hwdec(value).map_err(|error| error.to_string())
+    }
+
+    fn set_picture_adjustment(
+        &self,
+        adjustment: PictureAdjustment,
+        value: f64,
+    ) -> Result<(), String> {
+        self.mpv
+            .set_picture_adjustment(adjustment, value)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_video_geometry(&self, geometry: VideoGeometry) -> Result<(), String> {
+        self.mpv
+            .apply_video_geometry(geometry)
+            .map_err(|error| error.to_string())
+    }
+
     fn observe(&self) -> Observation {
         let engine = &self.mpv;
         let diagnostics = engine.observed_playback_diagnostics();
@@ -558,6 +593,16 @@ impl Engine for MpvEngine {
         if self.normalization_requires_tags {
             audio_output.normalization = audio_output.replaygain;
         }
+        let media = engine.observed_media_info();
+        let video_transfer = media
+            .as_ref()
+            .and_then(|info| {
+                info.sections
+                    .iter()
+                    .find(|section| section.title == "Video")
+            })
+            .and_then(|section| section.rows.iter().find(|row| row.label == "Transfer"))
+            .map(|row| row.value.clone());
         Observation {
             playback: engine.observed_playback_state(),
             subtitle_delay: engine.observed_subtitle_delay(),
@@ -567,7 +612,9 @@ impl Engine for MpvEngine {
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,
             chapters: engine.observed_chapters(),
-            title: engine.observed_media_info().map(|info| info.title),
+            title: media.map(|info| info.title),
+            video_decoder: diagnostics.hwdec_current,
+            video_transfer,
             video: engine.observed_video_dimensions(),
             audio_metadata: engine.observed_audio_metadata(),
             audio_output,

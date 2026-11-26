@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "settings-video",
+  "fixture": "video-settings.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "settings_shortcut"},
+    {"action": "video_settings_picture"},
+    {"action": "capture", "name": "settings-video-picture", "expect": "video_settings"},
+    {"action": "capture", "name": "settings-video-screenshots", "expect": "video_settings"},
+    {"action": "video_settings_geometry"}
+  ]
+}

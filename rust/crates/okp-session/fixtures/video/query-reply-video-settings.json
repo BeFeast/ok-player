@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "result": { "video_settings": { "settings": {
+    "hardware_decode_enabled": true,
+    "hardware_decode_editable": true,
+    "requested_decoder": "videotoolbox,no",
+    "effective_decoder": "no",
+    "source_dynamic_range": "SDR (BT.709)",
+    "hdr_handling": "Automatic",
+    "hdr_detail": "mpv manages HDR output automatically. Tone-mapping and passthrough controls are unavailable.",
+    "adjustments": { "brightness": 0.0, "contrast": 0.0, "saturation": 0.0, "gamma": 24.0 },
+    "adjustment_minimum": -100.0,
+    "adjustment_maximum": 100.0,
+    "has_video": true
+  } } }
+}

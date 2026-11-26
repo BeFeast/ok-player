@@ -28,6 +28,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var subtitlesPane: SubtitlesSettingsPane?
     private(set) var audioPane: AudioSettingsPane?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
+    private var pictureSettings: VideoSettingsView?
+    private(set) var picturePane: PictureSettingsPane?
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
@@ -38,6 +40,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private var privacyProblem: String?
     private var playbackProblem: String?
     private var subtitleProblem: String?
+    private var pictureProblem: String?
     private var screenshotProblem: String?
     private var integrationProblem: String?
     private var replayCacheProblem: String?
@@ -57,6 +60,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onAttemptOnlineSearch: (() -> Void)?
     var onShowAudio: (() -> Void)?
     var onAudioCommand: ((Command) -> Void)?
+    var onEditVideo: ((VideoSettingsEdit) -> Void)?
+    var videoGeometryCommands: () -> [RegistryCommand] = { [] }
+    var onVideoGeometryCommand: ((String) -> Void)?
     var onSelectScreenshotFormat: ((ScreenshotFormat) -> Void)?
     var onChooseScreenshotDirectory: (() -> Void)?
     var onResetScreenshotDirectory: (() -> Void)?
@@ -177,6 +183,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
+        picturePane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -224,6 +231,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
+        picturePane = nil
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
@@ -260,8 +268,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             pane.onSelectFormat = { [weak self] format in self?.onSelectScreenshotFormat?(format) }
             pane.onChooseDirectory = { [weak self] in self?.onChooseScreenshotDirectory?() }
             pane.onResetDirectory = { [weak self] in self?.onResetScreenshotDirectory?() }
+            let picture = PictureSettingsPane()
+            picture.show(pictureSettings, problem: pictureProblem)
+            picture.onEdit = { [weak self] edit in self?.onEditVideo?(edit) }
+            picture.geometryCommands = { [weak self] in self?.videoGeometryCommands() ?? [] }
+            picture.onGeometryCommand = { [weak self] id in self?.onVideoGeometryCommand?(id) }
+            picturePane = picture
             videoPane = pane
-            content.setRows([pane])
+            content.setRows([picture, pane])
         } else if destination.available && selectedPage == .integration {
             let pane = IntegrationSettingsPane(status: integrationStatus)
             pane.show(integrationStatus, problem: integrationProblem)
@@ -379,6 +393,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     func showSubtitlesFeedback(_ message: String?) {
         subtitlesPane?.showFeedback(message)
+    }
+
+    func showVideoSettings(_ view: VideoSettingsView?, problem: String?) {
+        pictureSettings = view
+        pictureProblem = problem
+        picturePane?.show(view, problem: problem)
     }
 
     func showScreenshots(_ view: ScreenshotSettingsView, problem: String?) {

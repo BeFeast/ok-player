@@ -401,6 +401,7 @@ extension VerifyRun {
         }
         _ = window.makeFirstResponder(nil)
         root.layoutSubtreeIfNeeded()
+        if let pane = window.videoPane { pane.scrollToVisible(pane.bounds) }
         window.displayIfNeeded()
         let mode = try await captureSettingsImage(window, name: name)
         observations.append([

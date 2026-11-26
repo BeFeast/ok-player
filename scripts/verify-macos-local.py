@@ -133,6 +133,7 @@ ACTION_CONTROLS = {
     "subtitle-extended": ("subtitle_secondary_guard_disabled", {"subtitle_extended:secondary_isolation"}),
     SUBTITLE_SETTINGS: ("subtitle_style_apply_disabled", {"settings_subtitles:rendered_style_pixels"}),
     "settings-audio": ("audio_normalization_command_ignored", {"settings_audio:observed_normalization"}),
+    "settings-video": ("video_rotation_disabled", {"settings_video:rendered_rotation"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -240,6 +241,8 @@ def read_scenario(path):
     if path.stem == SUBTITLE_SETTINGS:
         actions.update({"settings_shortcut", "subtitle_settings_open_and_live_style",
                         "subtitle_settings_autoload_and_scope", "subtitle_settings_verify_relaunch"})
+    if path.stem == "settings-video":
+        actions.update({"settings_shortcut", "video_settings_picture", "video_settings_geometry"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem in ABOUT_CONTROLS:
@@ -284,7 +287,7 @@ def read_scenario(path):
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
                                            "settings_subtitles", "subtitle_styled_frame",
-                                           "save_video_progress", "save_video_completed"}
+                                           "save_video_progress", "save_video_completed", "video_settings"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -299,7 +302,7 @@ def read_scenario(path):
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
                                "subtitle-extended.mkv", "settings-subtitles.mkv",
-                               "audio-settings.mkv", OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
+                               "audio-settings.mkv", "video-settings.mp4", OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
 
@@ -339,6 +342,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         video = playback_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "subtitle-extended.mkv":
         video = subtitle_extended_fixtures(ffmpeg, temporary, receipt["fixture"])
+    elif video.name == "video-settings.mp4":
+        video_settings_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "settings-subtitles.mkv":
         video = subtitle_settings_fixtures(ffmpeg, temporary, receipt["fixture"])
     elif video.name == "audio-settings.mkv":
@@ -729,6 +734,25 @@ def subtitle_extended_fixtures(ffmpeg, temporary, provenance):
     )
     provenance["subtitles-extended/authored-native.ass"] = digest(native_ass)
     return dual
+
+
+def video_settings_fixtures(ffmpeg, video, provenance):
+    source = ("color=c=0xb04035:s=960x540:r=24:d=24,"
+              "drawbox=x=398:y=130:w=120:h=100:color=0x18d9cc:t=fill,"
+              "drawbox=x=680:y=200:w=110:h=140:color=0x606060:t=fill")
+    hdr = video.with_name("video-settings-hdr.mp4")
+    for path, primaries, transfer, matrix in [
+        (video, "bt709", "bt709", "bt709"), (hdr, "bt2020", "smpte2084", "bt2020nc"),
+    ]:
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-threads", "1", "-map_metadata", "-1",
+                "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix,
+                "-fflags", "+bitexact", "-flags", "+bitexact", str(path), timeout=45)
+        provenance[path.name] = digest(path)
+    second = video.with_name("video-settings-second.mp4")
+    os.link(video, second)
+    provenance[second.name] = digest(second)
 
 
 def subtitle_settings_fixtures(ffmpeg, temporary, provenance):

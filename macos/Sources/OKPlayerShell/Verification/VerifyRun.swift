@@ -30,6 +30,7 @@ struct VerificationOptions {
         case "settings-shell-appearance": "appearance_persistence_disabled"
         case "settings-playback": "playback_persistence_disabled"
         case "settings-audio": "audio_normalization_command_ignored"
+        case "settings-video": "video_rotation_disabled"
         case "settings-subtitles": "subtitle_style_apply_disabled"
         case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"
@@ -156,6 +157,7 @@ struct VerificationScenario: Decodable {
         case openStall = "open_stall", releaseStall = "release_stall", openFailure = "open_failure"
         case openBuffer = "open_buffer", releaseBuffer = "release_buffer"
         case checkFailureActions = "check_failure_actions", checkStale = "check_stale"
+        case videoSettingsPicture = "video_settings_picture", videoSettingsGeometry = "video_settings_geometry"
         case settingsShortcut = "settings_shortcut", settingsContext = "settings_context"
         case settingsLegacy = "settings_legacy", settingsSearch = "settings_search", settingsResize = "settings_resize"
         case settingsSystem = "settings_system", settingsLight = "settings_light", settingsAuto = "settings_auto"
@@ -293,6 +295,7 @@ struct VerificationScenario: Decodable {
         case clipExport = "clip_export"
         case subtitleExtended = "subtitle_extended"
         case subtitleSearch = "subtitle_search"
+        case videoSettings = "video_settings"
         case settingsSubtitles = "settings_subtitles"
         case subtitleStyledFrame = "subtitle_styled_frame"
         case saveVideoProgress = "save_video_progress"
@@ -366,8 +369,8 @@ final class VerifyRun {
             guard let window = app.window else { throw VerifyError("The mapped player window disappeared", blocked: true) }
             let appearance: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
             if scenario.id == "settings-shell-appearance" || scenario.id == "settings-playback"
-                || scenario.id == "settings-subtitles"
-                || scenario.id == "settings-audio"
+                || scenario.id == "settings-subtitles" || scenario.id == "settings-audio"
+                || scenario.id == "settings-video"
                 || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
@@ -396,6 +399,7 @@ final class VerifyRun {
                 }
                 else if scenario.id.hasPrefix("osc-") { try await performTransportStep(step) }
                 else if scenario.id == "settings-shell-appearance" { try await performSettingsStep(step) }
+                else if scenario.id == "settings-video" { try await performVideoSettingsStep(step) }
                 else if scenario.id == "settings-playback" { try await performPlaybackSettingsStep(step) }
                 else if scenario.id == "subtitle-extended" || scenario.id == "settings-subtitles" {
                     try await performSubtitlesStep(step)
