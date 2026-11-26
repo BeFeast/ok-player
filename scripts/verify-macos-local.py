@@ -741,14 +741,17 @@ def video_settings_fixtures(ffmpeg, video, provenance):
               "drawbox=x=398:y=130:w=120:h=100:color=0x18d9cc:t=fill,"
               "drawbox=x=680:y=200:w=110:h=140:color=0x606060:t=fill")
     hdr = video.with_name("video-settings-hdr.mp4")
-    for path, primaries, transfer, matrix in [
-        (video, "bt709", "bt709", "bt709"), (hdr, "bt2020", "smpte2084", "bt2020nc"),
+    for path, (primaries, transfer, matrix) in [
+        (video, (1, 1, 1)), (hdr, (9, 16, 9)),
     ]:
+        # Encode the transfer in the stream's VUI. Some FFmpeg/libx264
+        # builds omit these fields when passed only container flags.
+        vui = (f"h264_metadata=colour_primaries={primaries}:transfer_characteristics={transfer}"
+               f":matrix_coefficients={matrix}")
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", source, "-c:v", "libx264", "-preset", "ultrafast",
                 "-pix_fmt", "yuv420p", "-threads", "1", "-map_metadata", "-1",
-                "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix,
-                "-fflags", "+bitexact", "-flags", "+bitexact", str(path), timeout=45)
+                "-fflags", "+bitexact", "-flags", "+bitexact", "-bsf:v", vui, str(path), timeout=45)
         provenance[path.name] = digest(path)
     second = video.with_name("video-settings-second.mp4")
     os.link(video, second)

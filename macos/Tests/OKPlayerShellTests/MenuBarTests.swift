@@ -92,6 +92,21 @@ final class MenuBarTests: XCTestCase {
         }
     }
 
+    private var videoViewEntries: [MenuBarEntry] {
+        [
+            command("fullscreen", "Exit fullscreen"), .separator,
+            command("aspect-auto", "Aspect ratio: Auto"), command("aspect-wide", "Aspect ratio: 16:9"),
+            command("aspect-standard", "Aspect ratio: 4:3"), command("aspect-cinema", "Aspect ratio: 2.35:1"),
+            .separator,
+            command("zoom-in", "Zoom in"), command("zoom-out", "Zoom out"),
+            command("pan-left", "Pan left"), command("pan-right", "Pan right"),
+            command("pan-up", "Pan up"), command("pan-down", "Pan down"),
+            command("center-image", "Center image"), .separator,
+            command("rotate-clockwise", "Rotate 90°"), command("fill-screen", "Fill screen (crop bars)"),
+            command("deinterlace", "Deinterlace"), command("reset-video", "Reset video geometry"),
+        ]
+    }
+
     // MARK: The menu tree
 
     func testTheMenuTreeFromTheFixtureRegistry() throws {
@@ -115,8 +130,7 @@ final class MenuBarTests: XCTestCase {
             .standard(.undo), .standard(.redo), .separator,
             .standard(.cut), .standard(.copy), .standard(.paste), .standard(.delete), .standard(.selectAll),
         ])
-        XCTAssertEqual(entries(models, .view), [command("fullscreen", "Exit fullscreen")],
-                       "the label is the registry's, resolved for the fullscreen window")
+        XCTAssertEqual(entries(models, .view), videoViewEntries)
         XCTAssertEqual(entries(models, .playback), [
             command("play-pause", "Play / Pause"), .separator,
             command("seek-back", "Seek Back"), command("seek-forward", "Seek Forward"), .separator,
@@ -166,8 +180,8 @@ final class MenuBarTests: XCTestCase {
         rows.append(RegistryCommand(id: "loudness", group: .tracksSubtitles, menu: nil, label: "Loudness",
                                     available: false, enabled: true, checked: false, shortcut: nil))
         let models = MenuBarLayout.build(registry: rows, submenus: [])
-        XCTAssertEqual(entries(models, .view), [
-            command("fullscreen", "Exit fullscreen"), .separator, command("rotate-counterclockwise", "Rotate 90° left"),
+        XCTAssertEqual(entries(models, .view), videoViewEntries + [
+            .separator, command("rotate-counterclockwise", "Rotate 90° left"),
         ])
         XCTAssertFalse(models.flatMap { ids($0.entries) }.contains("loudness"), "unavailable")
     }

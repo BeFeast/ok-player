@@ -1387,6 +1387,7 @@ pub struct Mpv {
     pump: Option<EventPump>,
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
+    default_video_aspect: String,
     discover_sidecars: bool,
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
@@ -1484,6 +1485,7 @@ impl Mpv {
             pump: None,
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
+            default_video_aspect: "no".to_owned(),
             discover_sidecars: true,
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
@@ -1533,11 +1535,14 @@ impl Mpv {
     fn initialize(mut self) -> Result<Self, MpvError> {
         check(unsafe { ffi::mpv_initialize(self.handle.as_ptr()) })?;
         // Read once before the UI/event pump starts; URL loads never query properties.
-        self.loadfile_has_index = loadfile_has_index_argument(
-            RawReader::new(self.handle)
-                .get_string("mpv-version")?
-                .as_deref(),
-        );
+        let reader = RawReader::new(self.handle);
+        self.loadfile_has_index =
+            loadfile_has_index_argument(reader.get_string("mpv-version")?.as_deref());
+        // Older mpv releases interpret "no" as square pixels. Restore the
+        // runtime's default value when the app selects Auto.
+        if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
+            self.default_video_aspect = value;
+        }
         let warning_level = CString::new("warn").expect("static log level has no nul");
         check(unsafe {
             ffi::mpv_request_log_messages(self.handle.as_ptr(), warning_level.as_ptr())
@@ -2150,7 +2155,11 @@ impl Mpv {
     }
 
     pub fn set_video_aspect_override(&self, value: &str) -> Result<(), MpvError> {
-        self.command(&["set", "video-aspect-override", video_aspect_override(value)])
+        let value = match value {
+            "16:9" | "4:3" | "2.35:1" => value,
+            _ => &self.default_video_aspect,
+        };
+        self.command(&["set", "video-aspect-override", value])
     }
 
     pub fn set_video_rotation(&self, degrees: i64) -> Result<(), MpvError> {
@@ -2202,7 +2211,7 @@ impl Mpv {
         self.set_video_pan(0.0, 0.0)?;
         self.set_video_fill_screen(false)?;
         self.set_video_deinterlace(false)?;
-        self.set_video_aspect_override("-1")
+        self.set_video_aspect_override("no")
     }
 
     pub fn set_audio_normalization(&self, enabled: bool) -> Result<(), MpvError> {
@@ -3016,15 +3025,6 @@ fn video_pan(value: f64) -> f64 {
         value.clamp(-3.0, 3.0)
     } else {
         0.0
-    }
-}
-
-fn video_aspect_override(value: &str) -> &str {
-    match value {
-        "16:9" => "16:9",
-        "4:3" => "4:3",
-        "2.35:1" => "2.35:1",
-        _ => "-1",
     }
 }
 
@@ -4382,9 +4382,6 @@ mod tests {
         assert_eq!(video_zoom(f64::NAN), 0.0);
         assert_eq!(video_pan(-4.0), -3.0);
         assert_eq!(video_pan(f64::INFINITY), 0.0);
-        assert_eq!(video_aspect_override("16:9"), "16:9");
-        assert_eq!(video_aspect_override("2.35:1"), "2.35:1");
-        assert_eq!(video_aspect_override("-1"), "-1");
     }
 
     #[test]
