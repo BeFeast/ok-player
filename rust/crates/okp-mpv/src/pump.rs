@@ -74,6 +74,7 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     ("audio-device-list", ffi::MPV_FORMAT_NODE),
     ("audio-device", ffi::MPV_FORMAT_STRING),
     ("af", ffi::MPV_FORMAT_NODE),
+    ("replaygain", ffi::MPV_FORMAT_STRING),
     ("audio-channels", ffi::MPV_FORMAT_STRING),
     ("audio-out-params", ffi::MPV_FORMAT_NONE),
 ];
@@ -652,6 +653,10 @@ fn drain_events(shared: &Arc<PumpShared>, started: Option<i64>) -> (Lifecycle, R
                         b"af" => {
                             lock(&shared.snapshot).audio_output.normalization =
                                 unsafe { audio_normalization(property) };
+                        }
+                        b"replaygain" => {
+                            lock(&shared.snapshot).audio_output.replaygain =
+                                unsafe { property_string(property) }.map(|value| value != "no");
                         }
                         b"audio-channels" => {
                             lock(&shared.snapshot).audio_output.downmix =

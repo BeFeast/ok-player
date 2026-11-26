@@ -158,6 +158,7 @@ extension VerifyRun {
             "effective_appearance": actual?.rawValue ?? "unknown", "page": "audio",
             "selected_system_default": pane.view.selectedDevice == "auto",
             "normalization": pane.view.normalization ?? false, "downmix": pane.view.downmix ?? false,
+            "normalization_requires_tags": pane.view.normalizationRequiresTags,
             "output_channels": pane.view.outputChannels ?? 0, "preferred_language": pane.view.preferredLanguage,
             "delay": pane.view.delay ?? 0, "current_volume": pane.view.volume ?? 0,
             "default_volume": pane.view.defaultVolume, "content_width": root.bounds.width,

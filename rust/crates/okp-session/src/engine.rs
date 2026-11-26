@@ -151,6 +151,9 @@ pub(crate) trait Engine: Send + Sync {
     fn apply_audio_setting(&self, _edit: &AudioSettingsEdit) -> Result<(), String> {
         Err("Audio settings are unavailable on this engine.".to_owned())
     }
+    fn normalization_requires_tags(&self) -> bool {
+        false
+    }
     /// Lifecycle events since the previous call, oldest first.
     fn take_events(&self) -> Vec<EntryEvent>;
     fn set_listener(&self, listener: Option<ChangeListener>);
@@ -197,6 +200,7 @@ pub(crate) struct MpvEngine {
     mpv: Mpv,
     mpv_version: Option<String>,
     ffmpeg_version: Option<String>,
+    normalization_requires_tags: bool,
     base_subtitle_position: Mutex<f64>,
     last_clearance: Mutex<Option<(f64, f64)>>,
 }
@@ -220,6 +224,10 @@ impl MpvEngine {
         )
         .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
+        #[cfg(target_os = "macos")]
+        let normalization_requires_tags = !mpv.supports_dynamic_audio_normalization();
+        #[cfg(not(target_os = "macos"))]
+        let normalization_requires_tags = false;
         let base_subtitle_position = mpv.subtitle_position().ok().flatten().unwrap_or(100.0);
         // CoreAudio supplies the inventory to the macOS shell. Headless
         // sessions skip desktop device discovery.
@@ -233,6 +241,7 @@ impl MpvEngine {
             mpv,
             mpv_version,
             ffmpeg_version,
+            normalization_requires_tags,
             base_subtitle_position: Mutex::new(base_subtitle_position),
             last_clearance: Mutex::new(None),
         })
@@ -545,6 +554,10 @@ impl Engine for MpvEngine {
         let engine = &self.mpv;
         let diagnostics = engine.observed_playback_diagnostics();
         let (tracks, secondary_subtitle_id) = engine.observed_tracks_and_secondary_subtitle();
+        let mut audio_output = engine.observed_audio_output();
+        if self.normalization_requires_tags {
+            audio_output.normalization = audio_output.replaygain;
+        }
         Observation {
             playback: engine.observed_playback_state(),
             subtitle_delay: engine.observed_subtitle_delay(),
@@ -557,7 +570,7 @@ impl Engine for MpvEngine {
             title: engine.observed_media_info().map(|info| info.title),
             video: engine.observed_video_dimensions(),
             audio_metadata: engine.observed_audio_metadata(),
-            audio_output: engine.observed_audio_output(),
+            audio_output,
             audio_delay: engine.observed_audio_delay(),
             ab_loop: engine.observed_ab_loop_state(),
         }
@@ -566,6 +579,9 @@ impl Engine for MpvEngine {
     fn apply_audio_setting(&self, edit: &AudioSettingsEdit) -> Result<(), String> {
         match edit {
             AudioSettingsEdit::Device(device) => self.mpv.set_audio_device(device),
+            AudioSettingsEdit::Normalization(enabled) if self.normalization_requires_tags => {
+                self.mpv.set_replaygain_normalization(*enabled)
+            }
             AudioSettingsEdit::Normalization(enabled) => self.mpv.set_audio_normalization(*enabled),
             AudioSettingsEdit::Downmix(enabled) => {
                 self.mpv.set_downmix_surround_to_stereo(*enabled)
@@ -575,6 +591,10 @@ impl Engine for MpvEngine {
             }
         }
         .map_err(|error| error.to_string())
+    }
+
+    fn normalization_requires_tags(&self) -> bool {
+        self.normalization_requires_tags
     }
 
     fn take_events(&self) -> Vec<EntryEvent> {

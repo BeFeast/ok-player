@@ -4,6 +4,7 @@ final class AudioSettingsPane: NSView {
     let devicePicker = NSPopUpButton(frame: .zero, pullsDown: false)
     let trackPicker = NSPopUpButton(frame: .zero, pullsDown: false)
     let normalizationSwitch = NSSwitch()
+    let normalizationDetail = NSTextField(wrappingLabelWithString: "")
     let downmixSwitch = NSSwitch()
     let volumeSlider = NSSlider(value: 0, minValue: 0, maxValue: 130, target: nil, action: nil)
     let defaultVolumeSlider = NSSlider(value: 100, minValue: 0, maxValue: 130, target: nil, action: nil)
@@ -66,6 +67,9 @@ final class AudioSettingsPane: NSView {
         trackPicker.isEnabled = !view.tracks.isEmpty
         normalizationSwitch.state = view.normalization == true ? .on : .off
         normalizationSwitch.isEnabled = view.normalization != nil
+        normalizationDetail.stringValue = view.normalizationRequiresTags
+            ? "Levels tracks with ReplayGain tags."
+            : "Evens out quiet dialogue and loud effects."
         downmixSwitch.state = view.downmix == true ? .on : .off
         downmixSwitch.isEnabled = view.downmix != nil
         outputLabel.stringValue = view.outputChannels.map { $0 == 1 ? "1 output channel" : "\($0) output channels" } ?? ""
@@ -164,6 +168,8 @@ final class AudioSettingsPane: NSView {
         }
         for button in [applyDelay, resetDelay] { button.bezelStyle = .rounded }
         outputLabel.textColor = PaletteRole.textMuted.color
+        normalizationDetail.textColor = PaletteRole.textMuted.color
+        normalizationDetail.font = .systemFont(ofSize: 12)
         deviceNote.textColor = PaletteRole.textMuted.color
         problemLabel.textColor = PaletteRole.danger.color
         problemLabel.isHidden = true
@@ -176,7 +182,7 @@ final class AudioSettingsPane: NSView {
         let current = card("Audio", [
             volumeRow("Current volume", volumeSlider, volumeLabel),
             controlRow("Audio delay", "Remembered for the current file.", delayControls),
-            controlRow("Loudness normalization", "Evens out quiet dialogue and loud effects.", normalizationSwitch),
+            controlRow("Loudness normalization", detailView: normalizationDetail, normalizationSwitch),
             controlRow("Downmix surround to stereo", "Mixes multichannel audio to stereo.", downmixSwitch),
         ])
         let output = card("Output Device", [controlRow("Output", nil, devicePicker), outputLabel, deviceNote])
@@ -202,8 +208,12 @@ final class AudioSettingsPane: NSView {
     }
 
     private func controlRow(_ title: String, _ detail: String?, _ control: NSView) -> NSView {
+        controlRow(title, detailView: detail.map { label($0, muted: true) }, control)
+    }
+
+    private func controlRow(_ title: String, detailView: NSView?, _ control: NSView) -> NSView {
         var labels: [NSView] = [label(title)]
-        if let detail { labels.append(label(detail, muted: true)) }
+        if let detailView { labels.append(detailView) }
         let notes = NSStackView(views: labels)
         notes.orientation = .vertical
         notes.alignment = .leading

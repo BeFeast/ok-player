@@ -19,6 +19,7 @@ struct AudioSettingsView: Codable, Equatable {
     let selectedDevice: String?
     let deviceProblem: String?
     let normalization: Bool?
+    let normalizationRequiresTags: Bool
     let downmix: Bool?
     let outputChannels: Int?
     let preferredLanguage: String
@@ -29,7 +30,8 @@ struct AudioSettingsView: Codable, Equatable {
     let tracks: [TrackChoice]
 
     static let empty = AudioSettingsView(devices: [], preferredDevice: "auto", selectedDevice: nil,
-                                        deviceProblem: nil, normalization: nil, downmix: nil,
+                                        deviceProblem: nil, normalization: nil,
+                                        normalizationRequiresTags: false, downmix: nil,
                                         outputChannels: nil, preferredLanguage: "", defaultVolume: 100,
                                         volume: nil, maxVolume: 130, delay: nil, tracks: [])
 }

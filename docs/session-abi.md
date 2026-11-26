@@ -331,6 +331,8 @@ selected mpv route, available processing flags, observed output channels and
 volume, and the active audio tracks. `auto` delegates routing to the system.
 A disconnected preferred route falls back to Auto and is tried again when it
 returns. Unsupported or unreported properties are null.
+The normalization readback includes whether the runtime uses ReplayGain tags
+when dynamic normalization is unavailable.
 
 `audio_settings {action}` supports `set_device`, `set_normalization`,
 `set_downmix`, `set_language`, and `set_delay`. A failed live or profile edit

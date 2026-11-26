@@ -33,6 +33,7 @@ pub struct AudioSettingsView {
     pub selected_device: Option<String>,
     pub device_problem: Option<String>,
     pub normalization: Option<bool>,
+    pub normalization_requires_tags: bool,
     pub downmix: Option<bool>,
     pub output_channels: Option<i64>,
     pub preferred_language: String,
@@ -50,12 +51,16 @@ pub(crate) struct AudioState {
     preferred_device: String,
     attempted_device: Option<String>,
     device_problem: Option<String>,
+    normalization_requires_tags: bool,
 }
 
 impl AudioState {
     pub(crate) fn new(store: Option<&SettingsStore>, engine: &dyn Engine) -> Self {
         let Some(store) = store else {
-            return Self::default();
+            return Self {
+                normalization_requires_tags: engine.normalization_requires_tags(),
+                ..Self::default()
+            };
         };
         // Unset defaults leave explicit mpv startup options available to callers.
         if store.audio_normalization_enabled() {
@@ -70,6 +75,7 @@ impl AudioState {
         }
         Self {
             preferred_device: store.audio_device().to_owned(),
+            normalization_requires_tags: engine.normalization_requires_tags(),
             ..Self::default()
         }
     }
@@ -229,6 +235,7 @@ impl AudioState {
             selected_device: self.output.device.clone(),
             device_problem,
             normalization: self.output.normalization,
+            normalization_requires_tags: self.normalization_requires_tags,
             downmix: self.output.downmix,
             output_channels: self.output.channels,
             preferred_language: store

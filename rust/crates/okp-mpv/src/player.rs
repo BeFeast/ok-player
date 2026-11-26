@@ -277,6 +277,7 @@ pub struct AudioOutput {
     pub devices: Vec<AudioDevice>,
     pub device: Option<String>,
     pub normalization: Option<bool>,
+    pub replaygain: Option<bool>,
     pub downmix: Option<bool>,
     pub channels: Option<i64>,
 }
@@ -2187,6 +2188,26 @@ impl Mpv {
         } else {
             Ok(())
         }
+    }
+
+    /// The macOS runtime may ship libavfilter with a reduced filter set.
+    #[cfg(target_os = "macos")]
+    pub fn supports_dynamic_audio_normalization(&self) -> bool {
+        type GetFilter = unsafe extern "C" fn(*const c_char) -> *const c_void;
+        // libmpv has already loaded libavfilter. Probe its public lookup
+        // without changing the playback graph.
+        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"avfilter_get_by_name".as_ptr()) };
+        if address.is_null() {
+            return false;
+        }
+        // avfilter_get_by_name takes a C string and returns an opaque
+        // AVFilter pointer, or null when the filter is absent.
+        let lookup = unsafe { std::mem::transmute::<*mut c_void, GetFilter>(address) };
+        !unsafe { lookup(c"dynaudnorm".as_ptr()) }.is_null()
+    }
+
+    pub fn set_replaygain_normalization(&self, enabled: bool) -> Result<(), MpvError> {
+        self.command(&["set", "replaygain", if enabled { "track" } else { "no" }])
     }
 
     pub fn set_downmix_surround_to_stereo(&self, enabled: bool) -> Result<(), MpvError> {

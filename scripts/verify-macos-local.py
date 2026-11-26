@@ -902,6 +902,7 @@ def audio_settings_fixtures(ffmpeg, video, provenance):
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-threads", "1",
             "-c:a", "aac", "-ac:a:0", "2", "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=Stereo",
             "-metadata:s:a:1", "language=jpn", "-metadata:s:a:1", "title=Surround",
+            "-metadata", "REPLAYGAIN_TRACK_GAIN=-6.00 dB", "-metadata", "REPLAYGAIN_TRACK_PEAK=0.5",
             "-disposition:a:0", "default", "-disposition:a:1", "0", str(video), timeout=30)
     second = video.with_name("audio-settings-second.mkv")
     second.write_bytes(video.read_bytes())

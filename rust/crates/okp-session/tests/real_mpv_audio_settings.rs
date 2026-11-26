@@ -20,8 +20,11 @@ fn audio(session: &Session) -> AudioSettingsView {
 
 fn edit(session: &Session, action: AudioSettingsAction) {
     assert_eq!(
-        session.dispatch(&Command::AudioSettings { action }),
-        DispatchResult::Applied {}
+        session.dispatch(&Command::AudioSettings {
+            action: action.clone()
+        }),
+        DispatchResult::Applied {},
+        "{action:?}"
     );
 }
 

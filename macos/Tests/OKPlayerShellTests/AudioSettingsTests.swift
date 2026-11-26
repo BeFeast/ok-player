@@ -39,6 +39,7 @@ final class AudioSettingsTests: XCTestCase {
         XCTAssertEqual(pane.volumeSlider.maxValue, 130)
         XCTAssertEqual(pane.delayField.stringValue, "-125")
         XCTAssertEqual(pane.outputLabel.stringValue, "2 output channels")
+        XCTAssertEqual(pane.normalizationDetail.stringValue, "Levels tracks with ReplayGain tags.")
 
         var commands: [Command] = []
         pane.onCommand = { commands.append($0) }

@@ -6,6 +6,7 @@
     "selected_device": "auto",
     "device_problem": "Test output is unavailable.",
     "normalization": true,
+    "normalization_requires_tags": true,
     "downmix": true,
     "output_channels": 2,
     "preferred_language": "jpn",
