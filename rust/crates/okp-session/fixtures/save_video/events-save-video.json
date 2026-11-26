@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "events": [
+    {
+      "save_video": {
+        "event": {
+          "progress": {
+            "job_id": 1,
+            "phase": "downloading",
+            "title": "Public Sample",
+            "target_path": "/Users/example/Movies/Public Sample.mkv",
+            "stage_label": "Downloading video… 45%",
+            "progress_fraction": 0.45,
+            "percent": 45,
+            "downloaded_bytes": 45000,
+            "total_bytes": 100000,
+            "can_cancel": true
+          }
+        }
+      }
+    },
+    {
+      "save_video": {
+        "event": {
+          "choose_again": {
+            "job_id": 1,
+            "message": "A file appeared there; choose another name",
+            "suggested_filename": "Public Sample.mkv",
+            "required_extension": "mkv"
+          }
+        }
+      }
+    },
+    {
+      "save_video": {
+        "event": {
+          "saved": {
+            "job_id": 1,
+            "original_url": "https://www.youtube.com/watch?v=oksave1",
+            "path": "/Users/example/Movies/Public Sample.mkv",
+            "display_path": "/Users/example/Movies/Public Sample.mkv",
+            "extension": "mkv",
+            "bytes": 100000,
+            "recorded_mapping": true,
+            "notice": "Video saved to Public Sample.mkv"
+          }
+        }
+      }
+    },
+    {
+      "save_video": {
+        "event": {
+          "canceled": {
+            "job_id": 2,
+            "message": "Save canceled"
+          }
+        }
+      }
+    },
+    {
+      "save_video": {
+        "event": {
+          "dismissed": {
+            "job_id": 3
+          }
+        }
+      }
+    },
+    {
+      "save_video": {
+        "event": {
+          "failed": {
+            "job_id": 4,
+            "message": "yt-dlp download failed with exit status: 1"
+          }
+        }
+      }
+    }
+  ]
+}

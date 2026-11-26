@@ -66,6 +66,7 @@ struct VerificationOptions {
         case "integration-replay-cache": "replay_cache_hit_disabled"
         case "capture-clean-and-subtitled": "screenshot_subtitles_omitted"
         case "capture-export-clip": "clip_export_stream_guard_disabled"
+        case "save-online-video": "save_video_prepared_exposed_as_completed"
         default: "unsupported_control"
         }
     }
@@ -246,6 +247,9 @@ struct VerificationScenario: Decodable {
         case clipExportRunAndVerify = "clip_export_run_and_verify"
         case clipExportCancelAndFail = "clip_export_cancel_and_fail"
         case clipExportIneligibleStream = "clip_export_ineligible_stream"
+        case saveVideoPrepareAndProgress = "save_video_prepare_and_progress"
+        case saveVideoCancelFailAndComplete = "save_video_cancel_fail_and_complete"
+        case saveVideoPrivateAndLocal = "save_video_private_and_local"
     }
     enum Expectation: String, Decodable {
         case noCue = "no_cue", clearance, baseMargin = "base_margin"
@@ -276,6 +280,8 @@ struct VerificationScenario: Decodable {
         case screenshotEvidence = "screenshot_evidence"
         case screenshotSettings = "screenshot_settings"
         case clipExport = "clip_export"
+        case saveVideoProgress = "save_video_progress"
+        case saveVideoCompleted = "save_video_completed"
     }
     let schemaVersion: Int
     let id: String
@@ -350,7 +356,8 @@ final class VerifyRun {
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
                 || scenario.id == "integration-browser-and-companion"
                 || scenario.id == "settings-integration" || scenario.id == "integration-replay-cache"
-                || scenario.id == "capture-clean-and-subtitled" {
+                || scenario.id == "capture-clean-and-subtitled"
+                || scenario.id == "save-online-video" {
                 app.settings.autoAppearance = NSAppearance(named: appearance)
             } else {
                 window.appearance = NSAppearance(named: appearance)
@@ -407,6 +414,9 @@ final class VerifyRun {
                 }
                 else if scenario.id == "capture-export-clip" {
                     try await performClipExportStep(step)
+                }
+                else if scenario.id == "save-online-video" {
+                    try await performSaveVideoStep(step)
                 }
                 else { try await perform(step) }
             }

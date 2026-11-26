@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "save_video": {
+      "result": {
+        "started": {
+          "job_id": 1
+        }
+      }
+    }
+  }
+}

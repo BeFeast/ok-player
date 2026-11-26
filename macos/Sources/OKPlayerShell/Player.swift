@@ -42,6 +42,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let tracks = TrackControls()
     /// Clean/subtitled screenshots and clipboard frame copy (Screenshots/).
     let screenshots = ScreenshotController()
+    /// Asynchronous Save Video presenter (SaveVideo/).
+    let saveVideo = SaveVideoController()
     var client: SessionClient?
     /// Where opened, dropped and Finder-opened files go (Open/).
     let openRouter = OpenRouter()
@@ -369,6 +371,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.statusLayer.show(toast: text, thumbnail: thumbnail)
         }
         screenshots.forceCleanModeForVerification = verification?.control == "screenshot_subtitles_omitted"
+        saveVideo.dispatch = { [weak client] command in
+            client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        }
+        saveVideo.hostWindow = { [weak self] in self?.window }
+        saveVideo.showToast = { [weak self] message in self?.statusLayer.show(toast: message) }
+        saveVideo.showSavedToast = { [weak self] path, displayPath in
+            self?.statusLayer.showSavedVideoToast(path: path, displayPath: displayPath)
+        }
+        saveVideo.exposePreparedAsCompletedForVerification =
+            verification?.control == "save_video_prepared_exposed_as_completed"
+        history.page.onSaveVideo = { [weak self] entry in
+            self?.saveVideo.saveVideo(url: entry.source.location, title: entry.title)
+        }
         osc.onPrevious = { [weak self] in self?.upNext.stepChapter(.previous) }
         osc.onNext = { [weak self] in self?.upNext.stepChapter(.next) }
         osc.focusReturn = video
@@ -494,11 +509,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func revealSavedScreenshotInFinder(_ path: String) {
+        let isSavedVideo = statusLayer.toast.content?.prefix == "Video saved to"
         switch fileReveal.reveal(path: path) {
         case .success:
             statusLayer.show(toast: "Opened file location")
         case .failure(.missingOnDisk):
-            statusLayer.show(toast: "Screenshot no longer exists")
+            statusLayer.show(toast: isSavedVideo ? "Saved video no longer exists" : "Screenshot no longer exists")
         case .failure(let error):
             statusLayer.show(toast: error.userMessage)
         }
@@ -658,6 +674,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 screenshots.handle(screenshotEvent)
             case .clipExportChanged:
                 MainActor.assumeIsolated { clipExportPanel?.refreshFromSession() }
+            case .saveVideo(let saveVideoEvent):
+                saveVideo.handle(saveVideoEvent)
             default:
                 break
             }
@@ -691,6 +709,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
+        saveVideo.shutdown()
         if verification?.control != "about_owner_cleanup_disabled" { settings.close() }
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }

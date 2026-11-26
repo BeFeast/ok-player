@@ -122,6 +122,11 @@ final class StatusLayer {
         toast.showSavedScreenshot(path: path, displayPath: displayPath, thumbnail: thumbnail)
     }
 
+    /// Show an interactive saved-video toast with a clickable Finder reveal path.
+    func showSavedVideoToast(path: String, displayPath: String) {
+        toast.showSavedVideo(path: path, displayPath: displayPath)
+    }
+
     private func perform(_ action: FailureAction, _ card: FailureCard) {
         switch action {
         case .retry: onRetry?(card.source)

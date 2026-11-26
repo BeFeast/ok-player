@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "save_video": {
+      "action": {
+        "cancel": {
+          "job_id": 1
+        }
+      }
+    }
+  }
+}

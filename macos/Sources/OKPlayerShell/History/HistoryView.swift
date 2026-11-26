@@ -264,6 +264,9 @@ struct HistoryRow: View {
             .disabled(!entry.isAvailable)
         Divider()
         Button("Remove from History") { model.remove(entry) }
+        if model.canSaveVideo(entry) {
+            Button("Save Video…") { model.saveVideo(entry) }
+        }
         Button("Reveal in Finder") { model.reveal(entry) }
             .disabled(!model.canReveal(entry))
         if model.canMoveToTrash(entry) {

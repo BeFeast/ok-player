@@ -51,12 +51,21 @@ final class Toast {
     }
 
     func showSavedScreenshot(path: String, displayPath: String, thumbnail: NSImage?) {
+        showSavedFile(prefix: "Saved to", path: path, displayPath: displayPath, thumbnail: thumbnail)
+    }
+
+    func showSavedVideo(path: String, displayPath: String) {
+        showSavedFile(prefix: "Video saved to", path: path, displayPath: displayPath, thumbnail: nil)
+    }
+
+    func showSavedFile(prefix: String, path: String, displayPath: String, thumbnail: NSImage?) {
+        let cleanPrefix = Toast.oneLine(prefix)
         let cleanDisplay = Toast.oneLine(displayPath)
-        guard !path.isEmpty, !cleanDisplay.isEmpty else { return }
-        let line = Toast.oneLine("Saved to \(cleanDisplay)")
+        guard !path.isEmpty, !cleanDisplay.isEmpty, !cleanPrefix.isEmpty else { return }
+        let line = Toast.oneLine("\(cleanPrefix) \(cleanDisplay)")
         let next = Content(
             text: line,
-            prefix: "Saved to",
+            prefix: cleanPrefix,
             actionLabel: cleanDisplay,
             revealPath: path,
             thumbnail: thumbnail
@@ -195,7 +204,8 @@ final class ToastView: NSView {
             ]
             actionButton.attributedTitle = NSAttributedString(string: actionLabel, attributes: attrs)
             actionButton.toolTip = "Reveal in Finder: \(actionLabel)"
-            actionButton.setAccessibilityLabel("Reveal screenshot in Finder: \(actionLabel)")
+            let revealKind = content.prefix == "Video saved to" ? "saved video" : "screenshot"
+            actionButton.setAccessibilityLabel("Reveal \(revealKind) in Finder: \(actionLabel)")
             actionButton.isHidden = false
             setAccessibilityElement(false)
         } else {

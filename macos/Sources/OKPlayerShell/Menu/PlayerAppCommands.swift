@@ -71,6 +71,7 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         commands.register("save-frame") { [weak self] in self?.screenshots.saveClean() }
         commands.register("save-frame-with-subtitles") { [weak self] in self?.screenshots.saveWithSubtitles() }
         commands.register("copy-frame") { [weak self] in self?.screenshots.copyFrame() }
+        commands.register("save-video") { [weak self] in self?.saveVideo.saveCurrentVideo() }
         commands.register("ab-loop") { [weak self] in self?.toggleAbLoop() }
         commands.register("export-clip") { [weak self] in
             MainActor.assumeIsolated { self?.openClipExportSheet() }

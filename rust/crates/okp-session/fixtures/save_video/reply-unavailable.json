@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "result": {
+    "save_video": {
+      "result": {
+        "unavailable": {
+          "message": "Save video is only available for online videos"
+        }
+      }
+    }
+  }
+}

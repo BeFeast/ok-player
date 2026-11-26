@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "save_video": {
+      "action": {
+        "confirm_destination": {
+          "job_id": 1,
+          "path": "/Users/example/Movies/Public Sample.mkv"
+        }
+      }
+    }
+  }
+}

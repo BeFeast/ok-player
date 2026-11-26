@@ -55,6 +55,9 @@ final class SessionStore {
             case .clipExportChanged:
                 // Handled by ClipExportPanel; nothing to keep in the store.
                 break
+            case .saveVideo:
+                // Handled by SaveVideoController; nothing to keep in the store.
+                break
             case .error(_, let message, _):
                 lastError = message
             case .shutdown:

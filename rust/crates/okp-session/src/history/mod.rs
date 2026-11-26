@@ -308,7 +308,8 @@ impl SessionHistory {
             | Command::ReplayCache { .. }
             | Command::SeekDetails { .. }
             | Command::Screenshot { .. }
-            | Command::ClipExport { .. } => return,
+            | Command::ClipExport { .. }
+            | Command::SaveVideo { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
@@ -576,6 +577,16 @@ impl SessionHistory {
     #[must_use]
     pub(crate) fn has_persistent_store(&self) -> bool {
         self.writer.is_some()
+    }
+
+    /// Remembered title for an online URL in watch history, if present.
+    #[must_use]
+    pub(crate) fn title_for_url(&self, url: &str) -> Option<String> {
+        self.store
+            .search("")
+            .into_iter()
+            .find(|item| item.path == url)
+            .map(|item| item.title)
     }
 
     /// Sorted `(time, custom_title)` bookmarks persisted for `source`.

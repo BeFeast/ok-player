@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "save_video": {
+      "action": {
+        "prepare": {
+          "source_url": "https://www.youtube.com/watch?v=oksave1",
+          "title": "Public Sample"
+        }
+      }
+    }
+  }
+}

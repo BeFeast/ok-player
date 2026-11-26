@@ -275,7 +275,7 @@ final class PlayerAppCommandsTests: XCTestCase {
                         "escape-fullscreen", "export-clip", "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
                         "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
                         "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
-                        "save-frame", "save-frame-with-subtitles", "save-playlist", "send-feedback", "show-commands",
+                        "save-frame", "save-frame-with-subtitles", "save-playlist", "save-video", "send-feedback", "show-commands",
                         "shuffle", "subtitles"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-menu-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

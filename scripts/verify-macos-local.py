@@ -123,6 +123,10 @@ ACTION_CONTROLS = {
         "clip_export_stream_guard_disabled",
         {"capture_export_clip:ineligible_stream"},
     ),
+    "save-online-video": (
+        "save_video_prepared_exposed_as_completed",
+        {"save_online_video:prepared_not_completed"},
+    ),
     PLAYBACK_SETTINGS: ("playback_persistence_disabled", {"settings_playback:relaunch_persistence"}),
 }
 CONTROLS = {
@@ -215,7 +219,9 @@ def read_scenario(path):
                "screenshot_clean_and_subtitled", "screenshot_clipboard_copy",
                "screenshot_settings_and_errors",
                "clip_export_open_eligible", "clip_export_run_and_verify",
-               "clip_export_cancel_and_fail", "clip_export_ineligible_stream"}
+               "clip_export_cancel_and_fail", "clip_export_ineligible_stream",
+               "save_video_prepare_and_progress", "save_video_cancel_fail_and_complete",
+               "save_video_private_and_local"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -261,7 +267,8 @@ def read_scenario(path):
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
                                            "integration_evidence", "integration_settings",
-                                           "screenshot_evidence", "screenshot_settings"}
+                                           "screenshot_evidence", "screenshot_settings",
+                                           "save_video_progress", "save_video_completed"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -274,7 +281,7 @@ def read_scenario(path):
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
-                               "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv",
+                               "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
                                OPEN_FIXTURE, "S01E01.mp4", HISTORY_FIXTURE}:
         raise ValueError("Unknown scenario fixture")
     return spec
@@ -320,6 +327,20 @@ def fixture(ffmpeg, temporary, spec, receipt):
                 "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact",
                 "-flags", "+bitexact", "-movflags", "+faststart", str(video))
         receipt["fixture"][video.name] = digest(video)
+    elif video.name == "save-video-fixture.mp4":
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=18",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=18",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-ac", "1", "-threads", "1",
+                "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact",
+                "-movflags", "+faststart", str(video))
+        mkv = temporary / "save-video-fixture.mkv"
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", str(video), "-c", "copy", "-map_metadata", "-1",
+                "-fflags", "+bitexact", "-flags", "+bitexact", str(mkv))
+        receipt["fixture"][video.name] = digest(video)
+        receipt["fixture"][mkv.name] = digest(mkv)
     elif video.name == "04-mkv-2audio-2subs.mkv":
         track_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "welcome-return.mp4":
@@ -1442,6 +1463,141 @@ def replay_cache_fixture(video, folder):
                 )
 
 
+@contextmanager
+def save_video_fixture(video, folder):
+    body = video.read_bytes()
+    mkv_path = video.with_name("save-video-fixture.mkv")
+    release_cancel = Event()
+    requests_log = []
+    requests_lock = Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def serve_bytes(self, payload, content_type):
+            start = 0
+            end = len(payload) - 1
+            range_header = self.headers.get("Range")
+            if range_header:
+                first, _, last = range_header.removeprefix("bytes=").partition("-")
+                start = int(first) if first else 0
+                end = min(int(last), end) if last else end
+                if start > end or start < 0:
+                    self.send_error(416)
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            try:
+                self.wfile.write(payload[start:end + 1])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            path = urlsplit(self.path).path.removeprefix("/")
+            with requests_lock:
+                requests_log.append(path)
+            if path == "control/wait-cancel":
+                release_cancel.wait(20)
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path in {"play-cancel.mp4", "play-fail.mp4", "play-ok.mp4", "play-private.mp4"}:
+                self.serve_bytes(body, "video/mp4")
+                return
+            self.send_error(404)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}/"
+        yt_dlp_path = folder / "fake-yt-dlp-save"
+        yt_dlp_path.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, shutil, signal, sys, time, urllib.request
+
+BASE = {base!r}
+MKV_PATH = {str(mkv_path)!r}
+args = sys.argv[1:]
+url = args[-1]
+
+def title_for(target):
+    if "v=oksavecancel" in target:
+        return "Loopback Cancel Fixture"
+    if "v=oksavefail" in target:
+        return "Loopback Fail Fixture"
+    if "v=oksaveprivate" in target:
+        return "Loopback Private Save Fixture"
+    return "Loopback Save Fixture"
+
+if ("--dump-single-json" in args and "--skip-download" in args) or "-J" in args:
+    if "v=oksavecancel" in url:
+        stream = BASE + "play-cancel.mp4"
+    elif "v=oksavefail" in url:
+        stream = BASE + "play-fail.mp4"
+    elif "v=oksaveprivate" in url:
+        stream = BASE + "play-private.mp4"
+    else:
+        stream = BASE + "play-ok.mp4"
+    print(json.dumps({{
+        "_type": "video",
+        "title": title_for(url),
+        "duration": 18,
+        "is_live": False,
+        "url": stream,
+    }}))
+    raise SystemExit(0)
+
+staging = args[args.index("--paths") + 1]
+if "v=oksavecancel" in url:
+    with open(os.path.join(staging, "media.mkv.part"), "wb") as handle:
+        handle.write(b"owned-cancel-partial")
+    print("OKP-PROGRESS\\t45000\\t100000\\t100000", flush=True)
+    def on_term(_sig, _frame):
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        urllib.request.urlopen(BASE + "control/wait-cancel", timeout=22).read()
+    except Exception:
+        pass
+    raise SystemExit(143)
+
+if "v=oksavefail" in url:
+    with open(os.path.join(staging, "media.mkv.part"), "wb") as handle:
+        handle.write(b"owned-fail-partial")
+    print("OKP-PROGRESS\\t20000\\t100000\\t100000", flush=True)
+    sys.stderr.write("ERROR: deterministic save download failure\\n")
+    raise SystemExit(1)
+
+print("OKP-PROGRESS\\t35000\\t100000\\t100000", flush=True)
+time.sleep(0.05)
+print("OKP-PROGRESS\\t75000\\t100000\\t100000", flush=True)
+out = os.path.join(staging, "media.mkv")
+with open(os.path.join(staging, "media.f140.m4a"), "wb") as handle:
+    handle.write(b"temp-intermediate")
+shutil.copyfile(MKV_PATH, out)
+print("OKP-PROGRESS\\t100000\\t100000\\t100000", flush=True)
+print("OKP-OUTPUT\\t" + json.dumps(out), flush=True)
+""",
+            encoding="utf-8",
+        )
+        yt_dlp_path.chmod(0o755)
+        try:
+            yield (base, yt_dlp_path)
+        finally:
+            release_cancel.set()
+            server.shutdown()
+            thread.join()
+            with requests_lock:
+                (folder / "save-video-loopback.json").write_text(json.dumps(requests_log, indent=2) + "\n")
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None, ffmpeg=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -1491,15 +1647,17 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
         argv.append(f"--verify-fail-ffmpeg={fail_script}")
     is_open_url = scenario.stem in {"open-direct-url", "open-youtube"}
     is_replay_cache = scenario.stem in {"settings-integration", "integration-replay-cache"}
+    is_save_video = scenario.stem == "save-online-video"
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
+                      else save_video_fixture(video, folder) if is_save_video
                       else replay_cache_fixture(video, folder) if is_replay_cache
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u",
                                                                  "chapter-thumbnails", "osc-seek-and-ab",
                                                                  "capture-export-clip"}))
     with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
-        if is_open_url:
+        if is_open_url or is_save_video:
             url, yt_dlp_path = fixture_info
             argv.append(f"--verify-http-fixture={url}")
             if yt_dlp_path:
@@ -2041,7 +2199,7 @@ def main():
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
                 if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
-                                  "capture-clean-and-subtitled"} and any(
+                                  "capture-clean-and-subtitled", "save-online-video"} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

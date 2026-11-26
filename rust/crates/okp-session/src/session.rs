@@ -54,6 +54,9 @@ use crate::protocol::{
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
+use crate::save_video::{
+    PrepareInput, SaveVideoAction, SaveVideoActionResult, SaveVideoView, SessionSaveVideo,
+};
 use crate::screenshots::{
     ScreenshotAction, ScreenshotActionResult, ScreenshotEvent, ScreenshotSettingsView,
     SessionScreenshots,
@@ -182,6 +185,8 @@ struct State {
     screenshots: SessionScreenshots,
     /// Portable interval clip/GIF export worker and job state.
     clip_export: SessionClipExport,
+    /// Asynchronous Save Video coordinator (download, staging, copy, privacy-aware store).
+    save_video: SessionSaveVideo,
 }
 
 struct PendingSubtitles {
@@ -247,6 +252,7 @@ impl Session {
             Box::new(engine),
             SessionHistory::open_with_retention(&config.data_dir, retention),
             Some(settings),
+            Some(config.data_dir.clone()),
             Some(config.cache_dir.clone()),
             mpv_options,
         );
@@ -302,13 +308,25 @@ impl Session {
         settings: Option<SettingsStore>,
         cache_dir: Option<std::path::PathBuf>,
     ) -> Self {
-        Self::start_with_options(engine, history, settings, cache_dir, Vec::new())
+        Self::start_with_options(engine, history, settings, None, cache_dir, Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_dirs(
+        engine: Box<dyn Engine>,
+        history: SessionHistory,
+        settings: Option<SettingsStore>,
+        data_dir: Option<std::path::PathBuf>,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::start_with_options(engine, history, settings, data_dir, cache_dir, Vec::new())
     }
 
     fn start_with_options(
         engine: Box<dyn Engine>,
         mut history: SessionHistory,
         settings: Option<SettingsStore>,
+        data_dir: Option<std::path::PathBuf>,
         cache_dir: Option<std::path::PathBuf>,
         mpv_options: Vec<(String, String)>,
     ) -> Self {
@@ -324,6 +342,7 @@ impl Session {
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
         let clip_export_signal = Arc::clone(&signal);
+        let save_video_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
         let uri_scheme_handling_enabled = settings
             .as_ref()
@@ -411,6 +430,10 @@ impl Session {
                     cache_dir,
                 ),
                 clip_export: SessionClipExport::new(Arc::new(move || clip_export_signal.notify())),
+                save_video: SessionSaveVideo::new(
+                    data_dir,
+                    Arc::new(move || save_video_signal.notify()),
+                ),
             }),
             signal,
             wakeup: Mutex::new(None),
@@ -764,6 +787,12 @@ impl Session {
                 return result;
             }
             Route::ClipExport(action) => state.dispatch_clip_export(engine, action),
+            Route::SaveVideo(action) => {
+                let result = state.dispatch_save_video(action);
+                drop(state);
+                self.shared.signal.notify();
+                return result;
+            }
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
@@ -1040,6 +1069,9 @@ impl Session {
             Query::ScreenshotSettings {} => QueryResult::ScreenshotSettings {
                 settings: ScreenshotSettingsView::from_store(lock(&self.settings).as_ref()),
             },
+            Query::SaveVideo {} => self.with_refreshed_state(|state, _| QueryResult::SaveVideo {
+                state: state.save_video_view(),
+            }),
         }
     }
 
@@ -1382,6 +1414,7 @@ impl State {
         self.poll_replay_cache();
         self.poll_screenshots(engine);
         self.poll_clip_export();
+        self.poll_save_video();
         self.status.observe(observation.buffering_percent);
         // Remembered per-file choices go first, so the open's own tracks win.
         let history_title = if self.replay_engine_path.is_some() {
@@ -2017,6 +2050,7 @@ impl State {
         self.clip_export.shutdown();
         self.preview_worker.shutdown();
         self.screenshots.shutdown();
+        self.save_video.shutdown();
         self.refresh(engine, Instant::now());
         self.history.quit(&mut self.queue);
     }
@@ -2055,6 +2089,106 @@ impl State {
         for event in self.screenshots.poll(engine, current_context) {
             self.queue.push(Event::Screenshot { event });
         }
+    }
+
+    fn dispatch_save_video(&mut self, action: &SaveVideoAction) -> DispatchResult {
+        match action {
+            SaveVideoAction::Prepare { source_url, title } => {
+                let current_url = match self.machine.machine().snapshot().source.as_ref() {
+                    Some(PlaylistItem::Url(url)) => Some(url.clone()),
+                    _ => None,
+                };
+                let original_url = match source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(url) => url.to_owned(),
+                    None => match current_url.clone() {
+                        Some(url) => url,
+                        None => {
+                            return DispatchResult::SaveVideo {
+                                result: SaveVideoActionResult::Unavailable {
+                                    message: "Save video is only available for online videos"
+                                        .to_owned(),
+                                },
+                            };
+                        }
+                    },
+                };
+                let is_current = current_url.as_deref() == Some(original_url.as_str());
+                let is_live = is_current && self.resolved_is_live;
+                let current_title = is_current
+                    .then(|| {
+                        self.resolved_title
+                            .clone()
+                            .or_else(|| self.queue.published().title.clone())
+                    })
+                    .flatten();
+                let history_title = self.history.title_for_url(&original_url);
+                let format_selector = url_resolver::needs_yt_dlp(&original_url)
+                    .then(|| self.url_resolver.select_format_for(&original_url));
+                let private_at_start = self.history.is_private();
+                let acquired_replay = if private_at_start {
+                    None
+                } else {
+                    self.replay_cache
+                        .acquire(&original_url, format_selector.as_deref())
+                };
+                let yt_dlp_available = self.url_resolver.discover().is_some();
+                let result = self.save_video.prepare(PrepareInput {
+                    original_url,
+                    requested_title: title.clone(),
+                    current_title,
+                    history_title,
+                    format_selector,
+                    private_at_start,
+                    is_live,
+                    yt_dlp_available,
+                    acquired_replay,
+                });
+                DispatchResult::SaveVideo { result }
+            }
+            SaveVideoAction::ConfirmDestination { job_id, path } => {
+                let yt_dlp = self.url_resolver.discover();
+                let (result, events) =
+                    self.save_video
+                        .confirm_destination(*job_id, path.clone(), yt_dlp);
+                for event in events {
+                    self.queue.push(Event::SaveVideo { event });
+                }
+                DispatchResult::SaveVideo { result }
+            }
+            SaveVideoAction::DismissPicker { job_id, error } => {
+                let (result, events) = self.save_video.dismiss_picker(*job_id, error.clone());
+                for event in events {
+                    self.queue.push(Event::SaveVideo { event });
+                }
+                DispatchResult::SaveVideo { result }
+            }
+            SaveVideoAction::Cancel { job_id } => {
+                let (result, events) = self.save_video.cancel(*job_id);
+                for event in events {
+                    self.queue.push(Event::SaveVideo { event });
+                }
+                DispatchResult::SaveVideo { result }
+            }
+        }
+    }
+
+    fn poll_save_video(&mut self) {
+        let is_private = self.history.is_private();
+        for event in self.save_video.poll(is_private) {
+            self.queue.push(Event::SaveVideo { event });
+        }
+    }
+
+    fn save_video_view(&self) -> SaveVideoView {
+        let current_url = match self.machine.machine().snapshot().source.as_ref() {
+            Some(PlaylistItem::Url(url)) => Some(url.as_str()),
+            _ => None,
+        };
+        self.save_video.view(current_url, self.history.is_private())
     }
 
     fn replay_cache_view(&self) -> ReplayCacheView {
@@ -4420,6 +4554,8 @@ mod tests {
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.
     mod playlist;
+    /// Asynchronous Save Video download, staging, cancellation, and privacy.
+    mod save_video;
     /// Clean/subtitled screenshots, clipboard capture, and screenshot settings.
     mod screenshots;
     /// Seek details, hover preview scheduling, and A-B loop through the session.

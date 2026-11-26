@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "result": {
+    "save_video": {
+      "result": {
+        "choose_again": {
+          "job_id": 1,
+          "message": "Choose a .mkv name for this video",
+          "suggested_filename": "Public Sample.mkv",
+          "required_extension": "mkv"
+        }
+      }
+    }
+  }
+}

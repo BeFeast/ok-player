@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "result": {
+    "save_video": {
+      "result": {
+        "prepared": {
+          "job_id": 1,
+          "original_url": "https://www.youtube.com/watch?v=oksave1",
+          "title": "Public Sample",
+          "suggested_filename": "Public Sample.mkv",
+          "required_extension": "mkv",
+          "from_cache": false
+        }
+      }
+    }
+  }
+}

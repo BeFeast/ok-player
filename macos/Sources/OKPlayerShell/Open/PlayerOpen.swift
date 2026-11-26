@@ -186,7 +186,7 @@ extension PlayerApp {
             switch result {
             case .rejected, .failed, .noOp:
                 return false
-            case .accepted, .applied, .perform, .history, .chapters, .seekDetails, .screenshot, .clipExport:
+            case .accepted, .applied, .perform, .history, .chapters, .seekDetails, .screenshot, .clipExport, .saveVideo:
                 showOpening(title)
                 return true
             }

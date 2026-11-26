@@ -20,18 +20,20 @@ pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Media available when the native destination chooser opens. A cache hit
-/// carries its real completed suffix; an uncached explicit Save uses the shared
+/// carries its real completed suffix; a direct HTTP(S) download preserves its
+/// direct container suffix; an extractor-backed explicit Save uses the shared
 /// downloader's guaranteed Matroska finalization contract.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SaveMediaPlan {
     ReadyCache { source: PathBuf, extension: String },
+    DownloadDirect { extension: String },
     DownloadMatroska,
 }
 
 impl SaveMediaPlan {
     pub fn required_extension(&self) -> &str {
         match self {
-            Self::ReadyCache { extension, .. } => extension,
+            Self::ReadyCache { extension, .. } | Self::DownloadDirect { extension } => extension,
             Self::DownloadMatroska => "mkv",
         }
     }
@@ -113,12 +115,69 @@ pub fn decide_after_picker(
             request: SaveExportRequest::new(snapshot.original_url, source, target),
             private_at_start: snapshot.private_at_start,
         },
-        SaveMediaPlan::DownloadMatroska => SavePickerDecision::DownloadReady {
-            original_url: snapshot.original_url,
-            target,
-            format_selector: snapshot.format_selector,
-            private_at_start: snapshot.private_at_start,
-        },
+        SaveMediaPlan::DownloadDirect { .. } | SaveMediaPlan::DownloadMatroska => {
+            SavePickerDecision::DownloadReady {
+                original_url: snapshot.original_url,
+                target,
+                format_selector: snapshot.format_selector,
+                private_at_start: snapshot.private_at_start,
+            }
+        }
+    }
+}
+
+/// Choose the display title for a Save Video operation in priority order:
+/// explicit request title, current active media title, stored history title,
+/// then `"Online video"`.
+pub fn save_video_title(
+    requested: Option<String>,
+    current: Option<String>,
+    history: Option<String>,
+) -> String {
+    [requested, current, history]
+        .into_iter()
+        .flatten()
+        .find(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Online video".to_owned())
+}
+
+/// Portable progress stage and honest label/fraction formatting shared across shells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveProgressStage {
+    Downloading { percent: Option<u8> },
+    Finalizing,
+    Copying { fraction: f64 },
+    Canceling,
+}
+
+impl SaveProgressStage {
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Downloading {
+                percent: Some(percent),
+            } => format!("Downloading video… {percent}%"),
+            Self::Downloading { percent: None } => "Downloading video…".to_owned(),
+            Self::Finalizing => "Finalizing video and audio…".to_owned(),
+            Self::Copying { fraction } => {
+                format!(
+                    "Copying to destination… {:.0}%",
+                    fraction.clamp(0.0, 1.0) * 100.0
+                )
+            }
+            Self::Canceling => "Canceling save…".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn fraction(self) -> Option<f64> {
+        match self {
+            Self::Downloading {
+                percent: Some(percent),
+            } => Some((f64::from(percent) / 100.0).clamp(0.0, 1.0)),
+            Self::Copying { fraction } => Some(fraction.clamp(0.0, 1.0)),
+            Self::Downloading { percent: None } | Self::Finalizing | Self::Canceling => None,
+        }
     }
 }
 
@@ -527,6 +586,78 @@ impl SavedVideoIndex {
     }
 }
 
+/// File-backed [`SavedVideoIndex`] store with atomic persistence, rollback on
+/// write failure, and strict Private Session suppression (never creates parent
+/// directories or files while private).
+#[derive(Debug)]
+pub struct SavedVideoStore {
+    path: PathBuf,
+    index: SavedVideoIndex,
+}
+
+impl SavedVideoStore {
+    /// Open an existing index if present without creating any directories or files.
+    #[must_use]
+    pub fn open_path(path: PathBuf) -> Self {
+        let index = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| SavedVideoIndex::load(&raw))
+            .unwrap_or_default();
+        Self { path, index }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn saved_path(&self, original_url: &str) -> Option<&Path> {
+        self.index.saved_path(original_url)
+    }
+
+    /// Persist a completed URL-to-path mapping when neither edge of the job was
+    /// private. Returns `Ok(true)` when persisted, `Ok(false)` when suppressed
+    /// by Private Session, and rolls back the in-memory index on write failure.
+    pub fn record_completed(
+        &mut self,
+        saved: &SavedVideo,
+        saved_at_unix: i64,
+        private_at_start: bool,
+        private_at_completion: bool,
+    ) -> io::Result<bool> {
+        if !should_persist_saved_mapping(private_at_start, private_at_completion) {
+            return Ok(false);
+        }
+        let previous = self.index.clone();
+        self.index.record(saved, saved_at_unix);
+        if let Err(error) = self.save() {
+            self.index = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(&self.index).map_err(io::Error::other)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".saved-videos-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        temp.as_file_mut().write_all(&json)?;
+        temp.as_file_mut().flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.path).map_err(|err| err.error)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +972,116 @@ mod tests {
         assert!(!should_persist_saved_mapping(true, false));
         assert!(!should_persist_saved_mapping(false, true));
         assert!(!should_persist_saved_mapping(true, true));
+    }
+
+    #[test]
+    fn direct_download_plan_preserves_direct_extension_and_rejects_mismatch() {
+        let snapshot = SaveVideoSnapshot {
+            original_url: "https://example.test/clip.mp4".to_owned(),
+            title: "Direct clip".to_owned(),
+            format_selector: None,
+            private_at_start: false,
+            media: SaveMediaPlan::DownloadDirect {
+                extension: "mp4".to_owned(),
+            },
+        };
+        assert_eq!(snapshot.suggested_filename(), "Direct clip.mp4");
+        assert_eq!(
+            decide_after_picker(
+                snapshot.clone(),
+                SavePickerOutcome::Selected(PathBuf::from("/videos/clip.mkv"))
+            ),
+            SavePickerDecision::ExtensionMismatch {
+                target: PathBuf::from("/videos/clip.mkv"),
+                required_extension: "mp4".to_owned(),
+            }
+        );
+        assert_eq!(
+            decide_after_picker(
+                snapshot,
+                SavePickerOutcome::Selected(PathBuf::from("/videos/clip.mp4"))
+            ),
+            SavePickerDecision::DownloadReady {
+                original_url: "https://example.test/clip.mp4".to_owned(),
+                target: PathBuf::from("/videos/clip.mp4"),
+                format_selector: None,
+                private_at_start: false,
+            }
+        );
+    }
+
+    #[test]
+    fn progress_stages_and_title_precedence_are_honest() {
+        assert_eq!(
+            save_video_title(None, Some("Current title".into()), Some("Old title".into())),
+            "Current title"
+        );
+        assert_eq!(
+            save_video_title(
+                Some("Selected row".into()),
+                Some("Current".into()),
+                Some("Stored".into())
+            ),
+            "Selected row"
+        );
+        assert_eq!(
+            save_video_title(None, Some("   ".into()), None),
+            "Online video"
+        );
+        assert_eq!(
+            SaveProgressStage::Downloading { percent: Some(37) }.label(),
+            "Downloading video… 37%"
+        );
+        assert_eq!(
+            SaveProgressStage::Finalizing.label(),
+            "Finalizing video and audio…"
+        );
+        assert_eq!(
+            SaveProgressStage::Copying { fraction: 0.625 }.label(),
+            "Copying to destination… 62%"
+        );
+        assert_eq!(SaveProgressStage::Canceling.fraction(), None);
+    }
+
+    #[test]
+    fn saved_video_store_persists_atomically_rolls_back_and_honors_privacy() {
+        let root = tempfile::tempdir().unwrap();
+        let state_path = root.path().join("state/saved-videos.json");
+        let url = "https://example.test/watch/946";
+        let saved = SavedVideo {
+            original_url: url.to_owned(),
+            path: root.path().join("chosen/video.mkv"),
+            bytes: 128,
+        };
+
+        let mut store = SavedVideoStore::open_path(state_path.clone());
+        assert!(!state_path.exists());
+        assert!(
+            !store
+                .record_completed(&saved, 1_700_000_001, true, false)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_completed(&saved, 1_700_000_002, false, true)
+                .unwrap()
+        );
+        assert!(!state_path.exists());
+        assert_eq!(store.saved_path(url), None);
+
+        assert!(
+            store
+                .record_completed(&saved, 1_700_000_003, false, false)
+                .unwrap()
+        );
+        let reopened = SavedVideoStore::open_path(state_path);
+        assert_eq!(reopened.saved_path(url), Some(saved.path.as_path()));
+        assert_eq!(reopened.saved_path(saved.path.to_str().unwrap()), None);
+
+        let blocked = root.path().join("not-a-dir");
+        fs::write(&blocked, b"blocker").unwrap();
+        let mut failing = SavedVideoStore::open_path(blocked.join("saved-videos.json"));
+        assert!(failing.record_completed(&saved, 1, false, false).is_err());
+        assert_eq!(failing.saved_path(url), None);
     }
 }

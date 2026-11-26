@@ -68,6 +68,8 @@ MEASURED_TASK_SECONDS = {
     "welcome-return-negative": 26.8,
     "compact-music-negative": 25.6,
     "capture-clean-and-subtitled": 25.0,
+    "save-online-video": 35.0,
+    "save-online-video-negative": 35.0,
     "compact-music": 24.7,
     "command-keyboard": 23.8,
     "queue-show": 21.6,

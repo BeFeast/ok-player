@@ -41,6 +41,9 @@ pub use crate::playlist::{PlaylistAction, PlaylistEntry, PlaylistState, QueueMod
 pub use crate::replay_cache::{
     ReplayCacheAction, ReplayCacheSourceState, ReplayCacheStatusKind, ReplayCacheView,
 };
+pub use crate::save_video::{
+    SaveVideoAction, SaveVideoActionResult, SaveVideoEvent, SaveVideoPhase, SaveVideoView,
+};
 pub use crate::screenshots::{
     ScreenshotAction, ScreenshotActionResult, ScreenshotEvent, ScreenshotFormatOption,
     ScreenshotSettingsView,
@@ -281,6 +284,10 @@ pub enum Command {
     ClipExport {
         action: ClipExportAction,
     },
+    /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
+    SaveVideo {
+        action: SaveVideoAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +350,8 @@ pub enum DispatchResult {
     Screenshot { result: ScreenshotActionResult },
     /// The answer to a `clip_export` command.
     ClipExport { result: ClipExportActionResult },
+    /// The answer to a `save_video` command.
+    SaveVideo { result: SaveVideoActionResult },
     /// Carried out by the session itself (a playlist edit, or an open whose
     /// folders are being read); nothing reached the engine yet. Events report
     /// the effect.
@@ -539,6 +548,8 @@ pub enum Query {
     ReplayCache {},
     /// Persisted screenshot format and save destination preferences.
     ScreenshotSettings {},
+    /// Current Save Video phase, progress, and remembered saved path for the active online URL.
+    SaveVideo {},
 }
 
 /// `{"schema_version":1,"result":{...}}`, the answer to a query.
@@ -659,6 +670,9 @@ pub enum QueryResult {
     ScreenshotSettings {
         settings: ScreenshotSettingsView,
     },
+    SaveVideo {
+        state: SaveVideoView,
+    },
     Rejected {
         reason: RejectReason,
         message: String,
@@ -737,6 +751,10 @@ pub enum Event {
     },
     /// Clip export job state or progress changed (query `clip_export` again).
     ClipExportChanged {},
+    /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
+    SaveVideo {
+        event: SaveVideoEvent,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +959,7 @@ pub(crate) enum Route<'a> {
     SeekDetails(&'a SeekDetailsAction),
     Screenshot(&'a ScreenshotAction),
     ClipExport(&'a ClipExportAction),
+    SaveVideo(&'a SaveVideoAction),
     Settings,
     UrlResolver,
     Integration,
@@ -1008,6 +1027,7 @@ impl Command {
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),
+            Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::SetUriSchemeHandling { .. } => {

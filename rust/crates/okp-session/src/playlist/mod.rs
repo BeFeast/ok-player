@@ -530,7 +530,8 @@ impl SessionPlaylist {
             | DispatchResult::Chapters { .. }
             | DispatchResult::SeekDetails { .. }
             | DispatchResult::Screenshot { .. }
-            | DispatchResult::ClipExport { .. } => return,
+            | DispatchResult::ClipExport { .. }
+            | DispatchResult::SaveVideo { .. } => return,
         };
         self.advance_due = false;
         match open.effect {

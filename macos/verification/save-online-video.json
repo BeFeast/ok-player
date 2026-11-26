@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "save-online-video",
+  "fixture": "save-video-fixture.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "save_video_prepare_and_progress" },
+    { "action": "capture", "name": "save-video-progress", "expect": "save_video_progress" },
+    { "action": "save_video_cancel_fail_and_complete" },
+    { "action": "capture", "name": "save-video-completed", "expect": "save_video_completed" },
+    { "action": "save_video_private_and_local" }
+  ]
+}

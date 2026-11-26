@@ -77,11 +77,12 @@ enum RemoteCommandMapping {
              .seekDetails(.abLoopUpdated), .seekDetails(.cleared),
              .screenshot(.started), .screenshot(.done),
              .clipExport(.configured), .clipExport(.started), .clipExport(.cancelling),
-             .clipExport(.dismissed): return .success
+             .clipExport(.dismissed),
+             .saveVideo(.prepared), .saveVideo(.started), .saveVideo(.chooseAgain), .saveVideo(.done): return .success
         case .rejected(.noActiveMedia, _): return .noActionableNowPlayingItem
         case .rejected, .failed, .history(.failed), .chapters(.suppressed), .chapters(.failed),
              .seekDetails(.invalidTimecode), .seekDetails(.unavailable),
-             .screenshot(.unavailable), .clipExport(.rejected): return .commandFailed
+             .screenshot(.unavailable), .clipExport(.rejected), .saveVideo(.unavailable): return .commandFailed
         }
     }
 }

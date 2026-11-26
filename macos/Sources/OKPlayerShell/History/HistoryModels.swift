@@ -175,6 +175,7 @@ final class HistoryPageModel {
     @ObservationIgnored var onPosterEvict: (String) -> Void = { _ in }
     @ObservationIgnored var onHistoryCleared: () -> Void = {}
     @ObservationIgnored var onToast: (String) -> Void = { _ in }
+    @ObservationIgnored var onSaveVideo: (HistoryEntry) -> Void = { _ in }
     @ObservationIgnored var confirmTrash: ((HistoryEntry, @escaping () -> Void) -> Void)?
     @ObservationIgnored var confirmClear: ((@escaping () -> Void) -> Void)?
 
@@ -280,6 +281,17 @@ final class HistoryPageModel {
         entry.source.kind == .local
     }
 
+    /// Only online URLs offer Save Video….
+    func canSaveVideo(_ entry: HistoryEntry) -> Bool {
+        entry.source.kind == .url
+    }
+
+    /// Trigger explicit Save Video for an online History entry.
+    func saveVideo(_ entry: HistoryEntry) {
+        guard canSaveVideo(entry) else { return }
+        onSaveVideo(entry)
+    }
+
     /// Ask for native confirmation before moving a local file to Trash.
     func requestMoveToTrash(_ entry: HistoryEntry) {
         guard canMoveToTrash(entry) else { return }
@@ -376,7 +388,7 @@ final class HistoryPageModel {
         switch reply {
         case .history(.done), .history(.unchanged): return nil
         case .history(.failed(let message)), .rejected(_, let message), .failed(_, let message): return message
-        case .accepted, .noOp, .perform, .applied, .chapters, .seekDetails, .screenshot, .clipExport: return "the session answered \(reply)"
+        case .accepted, .noOp, .perform, .applied, .chapters, .seekDetails, .screenshot, .clipExport, .saveVideo: return "the session answered \(reply)"
         }
     }
 

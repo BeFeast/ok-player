@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "save_video": {
+      "state": {
+        "phase": "downloading",
+        "job_id": 1,
+        "original_url": "https://www.youtube.com/watch?v=oksave1",
+        "title": "Public Sample",
+        "suggested_filename": "Public Sample.mkv",
+        "required_extension": "mkv",
+        "target_path": "/Users/example/Movies/Public Sample.mkv",
+        "stage_label": "Downloading video… 45%",
+        "progress_fraction": 0.45,
+        "percent": 45,
+        "downloaded_bytes": 45000,
+        "total_bytes": 100000,
+        "can_cancel": true,
+        "from_cache": false,
+        "current_saved_path": null
+      }
+    }
+  }
+}
