@@ -221,12 +221,13 @@ impl MpvEngine {
         .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
         let base_subtitle_position = mpv.subtitle_position().ok().flatten().unwrap_or(100.0);
-        // CoreAudio supplies the native device inventory to macOS. Skip desktop
-        // enumeration on headless sessions on other platforms.
-        #[cfg(target_os = "macos")]
-        mpv.start_event_pump();
-        #[cfg(not(target_os = "macos"))]
-        mpv.start_event_pump_without_audio_devices();
+        // CoreAudio supplies the inventory to the macOS shell. Headless
+        // sessions skip desktop device discovery.
+        if cfg!(target_os = "macos") && config.app.platform == okp_core::app::Platform::MacOs {
+            mpv.start_event_pump();
+        } else {
+            mpv.start_event_pump_without_audio_devices();
+        }
         Ok(Self {
             renderer: Mutex::new(None),
             mpv,
@@ -304,7 +305,7 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
         // The shell owns every key and mouse binding.
         ("input-default-bindings".to_owned(), "no".to_owned()),
         ("input-vo-keyboard".to_owned(), "no".to_owned()),
-        // Track and subtitle-delay choices belong to one file. libmpv keeps them
+        // Track and sync choices belong to one file. libmpv keeps them
         // as engine options, so without this a track turned off, or a delay set,
         // would carry into the next file (which may then have nothing to play).
         (
