@@ -456,7 +456,9 @@ final class TrackControls: NSObject {
                 header.isEnabled = false
                 return header
             }
-            let title = item.detail.map { "\(item.title) — \($0)" } ?? item.title
+            let title = kind == .subtitle
+                ? item.detail.map { "\(item.title) — \($0)" } ?? item.title
+                : item.title
             let entry = NSMenuItem(title: title, action: item.action == nil ? nil : #selector(chooseMenuItem(_:)),
                                    keyEquivalent: "")
             entry.target = self
