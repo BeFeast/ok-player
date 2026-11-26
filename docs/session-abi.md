@@ -261,7 +261,8 @@ saved assignments. The menu bar displays the first Cmd chord for a command.
 `edit_shortcuts {edit}` accepts `assign {action, slot, chord}`,
 `clear_secondary {action}`, `reset {action}`, or `reset_all {}` on macOS. The
 slots are `primary` and `secondary`. The session rejects duplicates and
-reserved combinations with `invalid_argument`. A row reset can also report a
+reserved combinations, including File → History's Cmd+Y, with
+`invalid_argument`. A row reset can also report a
 conflict if another action now uses a default for that row. A successful edit
 persists the bindings and immediately updates the table and command registry.
 

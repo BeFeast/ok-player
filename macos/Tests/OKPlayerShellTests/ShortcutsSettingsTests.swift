@@ -39,7 +39,11 @@ final class ShortcutsSettingsTests: XCTestCase {
             }
             return rows
         }, keys: ShortcutKeyMap(table: rows))
-        let menuBar = MenuBar(commands: commands, openRecent: nil)
+        let history = HistoryIntegration(
+            session: HistorySessionLink(query: { client.query($0) }, dispatch: { client.dispatch($0) }),
+            open: { _, _ in }, openFile: {})
+        let historyItem = history.makeMenuItem()
+        let menuBar = MenuBar(commands: commands, openRecent: nil, history: historyItem)
         menuBar.rebuild()
         let menu = try XCTUnwrap(menuBar.menus[.file])
         let openFile = try XCTUnwrap(menu.items.first { $0.playerCommandID == "open-file" })
@@ -71,6 +75,11 @@ final class ShortcutsSettingsTests: XCTestCase {
 
         primary.performClick(nil)
         XCTAssertTrue(window.firstResponder === primary)
+        try record("y", code: 16, modifiers: .command)
+        XCTAssertEqual(pane.rowProblem(for: "open-file"), "Cmd+Y is reserved by the History command.")
+        XCTAssertEqual(openFile.keyEquivalent, "o")
+        XCTAssertEqual(historyItem.keyEquivalent, "y")
+        XCTAssertEqual(historyItem.keyEquivalentModifierMask, .command)
         try record("m", code: 46)
         XCTAssertEqual(primary.title, "Press keys")
         XCTAssertTrue(pane.rowProblem(for: "open-file")?.contains("Mute already uses M") == true)
@@ -89,5 +98,12 @@ final class ShortcutsSettingsTests: XCTestCase {
         try XCTUnwrap(pane.resetButton(for: "open-file")).performClick(nil)
         XCTAssertEqual(openFile.keyEquivalent, "o")
         XCTAssertEqual(primary.title, "⌘O")
+
+        let playback = try XCTUnwrap(menuBar.menus[.playback])
+        let playPause = try XCTUnwrap(playback.items.first { $0.playerCommandID == "play-pause" })
+        try XCTUnwrap(pane.recordButton(for: "play-pause", slot: .primary)).performClick(nil)
+        try record("r", code: 15, modifiers: .command)
+        XCTAssertEqual(playPause.keyEquivalent, "r")
+        XCTAssertEqual(playPause.keyEquivalentModifierMask, .command)
     }
 }

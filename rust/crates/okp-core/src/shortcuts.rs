@@ -796,15 +796,16 @@ impl KeyNames for MacShortcutKeyNames {
     }
 }
 
-fn mac_shortcut_is_reserved(chord: &ShortcutChord) -> bool {
+fn mac_shortcut_reservation(chord: &ShortcutChord) -> Option<&'static str> {
     let ShortcutModifiers {
         ctrl,
         alt,
         shift,
         cmd,
     } = chord.modifiers;
-    matches!(
-        (cmd, ctrl, alt, shift, chord.key()),
+    match (cmd, ctrl, alt, shift, chord.key()) {
+        // The native File > History item is outside the player command registry.
+        (true, false, false, false, "y") => Some("the History command"),
         // AppKit app, window, Edit menu and alternate fullscreen commands.
         (true, false, false, false, "q" | "h" | "m" | "w" | "z" | "x" | "c" | "v" | "a" | "period")
         | (true, false, true, false, "h" | "m" | "w")
@@ -817,21 +818,26 @@ fn mac_shortcut_is_reserved(chord: &ShortcutChord) -> bool {
         | (true, false, true, false, "Escape")
         | (true, _, false, true, "3" | "4" | "5" | "6")
         // Leave keyboard traversal to the focused control.
-        | (false, false, false, _, "Tab")
-    )
+        | (false, false, false, _, "Tab") => Some("macOS"),
+        _ => None,
+    }
+}
+
+fn validate_mac_shortcut_reservation(chord: &ShortcutChord) -> Result<(), ShortcutConfigError> {
+    if let Some(owner) = mac_shortcut_reservation(chord) {
+        return Err(config_error(
+            0,
+            &format!("{} is reserved by {owner}.", chord.label()),
+        ));
+    }
+    Ok(())
 }
 
 /// Read the macOS profile using the same namespace and restrictions as the editor.
 pub fn mac_shortcut_bindings(text: &str) -> Result<Vec<ShortcutBinding>, ShortcutConfigError> {
     let bindings = resolved_bindings_from_text_on(Platform::MacOs, text, &MacShortcutKeyNames)?;
-    if let Some(binding) = bindings
-        .iter()
-        .find(|binding| mac_shortcut_is_reserved(&binding.chord))
-    {
-        return Err(config_error(
-            0,
-            &format!("{} is reserved by macOS.", binding.chord.label()),
-        ));
+    for binding in &bindings {
+        validate_mac_shortcut_reservation(&binding.chord)?;
     }
     Ok(bindings)
 }
@@ -866,12 +872,7 @@ pub fn edit_mac_shortcuts(text: &str, edit: &ShortcutEdit) -> Result<String, Sho
             if parse_chord(&chord.label(), 0, &MacShortcutKeyNames).as_ref() != Ok(chord) {
                 return Err(config_error(0, "This key cannot be recorded on macOS."));
             }
-            if mac_shortcut_is_reserved(chord) {
-                return Err(config_error(
-                    0,
-                    &format!("{} is reserved by macOS.", chord.label()),
-                ));
-            }
+            validate_mac_shortcut_reservation(chord)?;
             let index = match slot {
                 ShortcutSlot::Primary => 0,
                 ShortcutSlot::Secondary if chords.is_empty() => {
@@ -1842,7 +1843,7 @@ play-pause=Ctrl+P
             let chord =
                 parse_chord(reserved, 0, &SerializedKeyNames).expect("reserved chord parses");
             assert!(
-                mac_shortcut_is_reserved(&chord),
+                mac_shortcut_reservation(&chord) == Some("macOS"),
                 "{reserved} is a system chord"
             );
             assert!(
@@ -1850,6 +1851,23 @@ play-pause=Ctrl+P
                 "a macOS default takes the system chord {reserved}"
             );
         }
+    }
+
+    #[test]
+    fn macos_history_keeps_its_native_menu_shortcut() {
+        let saved = "play-pause=Cmd+R\nplay-pause=U";
+        let chord = portable_chord("Cmd+Y");
+        for slot in [ShortcutSlot::Primary, ShortcutSlot::Secondary] {
+            let edit = ShortcutEdit::Assign {
+                action: ShortcutAction::PlayPause,
+                slot,
+                chord: chord.clone(),
+            };
+            let error = edit_mac_shortcuts(saved, &edit).unwrap_err();
+            assert_eq!(error.message, "Cmd+Y is reserved by the History command.");
+        }
+        assert!(mac_shortcut_bindings("play-pause=Cmd+Y").is_err());
+        assert!(mac_shortcut_bindings(saved).is_ok());
     }
 
     #[test]

@@ -61,11 +61,10 @@ extension VerifyRun {
         }
         editor.insertText("play-pause", replacementRange: editor.selectedRange())
         checkShortcut(pane.visibleActions == [playPauseID], "search_by_action")
-        try recordShortcut(.primary, "y", code: 16, modifiers: .command, window: window, pane: pane)
+        try recordShortcut(.primary, "r", code: 15, modifiers: .command, window: window, pane: pane)
         try recordShortcut(.secondary, "u", code: 32, window: window, pane: pane)
         let (_, menuItem) = try playPauseMenu()
-        checkShortcut(menuItem.keyEquivalent == "y" && menuItem.keyEquivalentModifierMask == .command,
-                      "live_menu_equivalent")
+        checkPlayPauseMenuKey(menuItem, "live_menu_equivalent")
         checkShortcut(app.commands.keys.match(KeyPress(key: "u")) == .run(playPauseID), "live_secondary")
 
         guard let button = pane.recordButton(for: playPauseID, slot: .primary) else {
@@ -74,16 +73,21 @@ extension VerifyRun {
         button.performClick(nil)
         window.sendEvent(try shortcutEvent("q", code: 12, modifiers: .command, window: window))
         checkShortcut(pane.rowProblem(for: playPauseID)?.contains("reserved by macOS") == true, "reserved")
+        window.sendEvent(try shortcutEvent("y", code: 16, modifiers: .command, window: window))
+        let history = app.menuBar?.menus[.file]?.items.first { $0.title == "History…" }
+        checkShortcut(pane.rowProblem(for: playPauseID)?.contains("History command") == true
+                      && history?.keyEquivalent == "y" && history?.keyEquivalentModifierMask == .command,
+                      "history_shortcut_reserved")
         window.sendEvent(try shortcutEvent("m", code: 46, window: window))
         checkShortcut(pane.rowProblem(for: playPauseID)?.contains("Mute already uses M") == true
-                      && app.commands.keys.match(KeyPress(key: "y", modifiers: ShortcutModifiers(cmd: true)),
+                      && app.commands.keys.match(KeyPress(key: "r", modifiers: ShortcutModifiers(cmd: true)),
                                                  includeCommand: true) == .run(playPauseID),
                       "conflict_preserves_binding")
     }
 
     private func verifyShortcutRoutes() async throws {
         let (window, pane) = try shortcutsPage()
-        checkShortcut(pane.recordButton(for: playPauseID, slot: .primary)?.title == "⌘Y"
+        checkShortcut(pane.recordButton(for: playPauseID, slot: .primary)?.title == "⌘R"
                       && pane.recordButton(for: playPauseID, slot: .secondary)?.title == "U", "persisted_slots")
         window.close()
         app.window.makeKeyAndOrderFront(nil)
@@ -92,7 +96,7 @@ extension VerifyRun {
             self.snapshot.status == .playing && self.swaps > 0
         }
         try verifyShortcutInvocation("primary") {
-            try pressKey("y", code: 16, modifiers: .command)
+            try pressKey("r", code: 15, modifiers: .command)
         }
         try await wait("primary shortcut pauses playback", timeout: 3) { self.snapshot.status == .paused }
         try verifyShortcutInvocation("secondary") { try pressKey("u", code: 32) }
@@ -100,10 +104,10 @@ extension VerifyRun {
 
         let (menu, item) = try playPauseMenu()
         menu.update()
-        checkShortcut(item.keyEquivalent == "y" && item.keyEquivalentModifierMask == .command, "relaunch_menu_equivalent")
+        checkPlayPauseMenuKey(item, "relaunch_menu_equivalent")
         try verifyShortcutInvocation("menu_equivalent") {
-            let event = try shortcutEvent("y", code: 16, modifiers: .command, window: app.window)
-            checkShortcut(menu.performKeyEquivalent(with: event), "menu_takes_key")
+            let event = try shortcutEvent("r", code: 15, modifiers: .command, window: app.window)
+            checkShortcut(NSApp.mainMenu?.performKeyEquivalent(with: event) == true, "menu_takes_key")
         }
         try await wait("AppKit menu pauses playback", timeout: 3) { self.snapshot.status == .paused }
 
@@ -115,7 +119,7 @@ extension VerifyRun {
         guard context.show(), let button = context.commandButton(for: playPauseID) else {
             throw VerifyError("The context menu is missing Play/Pause")
         }
-        checkShortcut(button.accessibilityHelp() == "Cmd+Y or U", "context_hints")
+        checkShortcut(button.accessibilityHelp() == "Cmd+R or U", "context_hints")
         try verifyShortcutInvocation("context") { button.performClick(nil) }
         try await wait("context command resumes playback", timeout: 3) { self.snapshot.status == .playing }
         guard context.show() else { throw VerifyError("Could not reopen the context menu for capture") }
@@ -128,10 +132,10 @@ extension VerifyRun {
         let (_, item) = try playPauseMenu()
         checkShortcut(item.keyEquivalent.isEmpty && app.commands.keys.match(KeyPress(key: "space")) == .run(playPauseID)
                       && app.commands.keys.match(KeyPress(key: "k")) == .run(playPauseID), "reset_row")
-        try recordShortcut(.primary, "y", code: 16, modifiers: .command, window: window, pane: pane)
+        try recordShortcut(.primary, "r", code: 15, modifiers: .command, window: window, pane: pane)
         pane.resetAllButton.performClick(nil)
         checkShortcut(item.keyEquivalent.isEmpty && app.commands.keys.match(KeyPress(key: "space")) == .run(playPauseID)
-                      && app.commands.keys.match(KeyPress(key: "y", modifiers: ShortcutModifiers(cmd: true)),
+                      && app.commands.keys.match(KeyPress(key: "r", modifiers: ShortcutModifiers(cmd: true)),
                                                  includeCommand: true) == nil, "reset_all")
     }
 
@@ -175,6 +179,14 @@ extension VerifyRun {
             throw VerifyError("The Playback menu is missing Play/Pause")
         }
         return (menu, item)
+    }
+
+    private func checkPlayPauseMenuKey(_ item: NSMenuItem, _ requirement: String) {
+        let correct = item.keyEquivalent == "r" && item.keyEquivalentModifierMask == .command
+        if !correct {
+            print("OKP_VERIFY Play/Pause key equivalent is \(item.keyEquivalent.debugDescription), mask \(item.keyEquivalentModifierMask.rawValue)")
+        }
+        checkShortcut(correct, requirement)
     }
 
     private func shortcutsPage() throws -> (SettingsWindow, ShortcutsSettingsPane) {
