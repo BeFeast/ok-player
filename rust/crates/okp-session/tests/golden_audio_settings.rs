@@ -7,7 +7,7 @@ use serde_json::Value;
 
 fn round_trip<T: Serialize + DeserializeOwned>(raw: &str) -> T {
     let value: Value = serde_json::from_str(raw).unwrap();
-    let decoded = serde_json::from_value(&value).unwrap();
+    let decoded = serde_json::from_str(raw).unwrap();
     assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
     decoded
 }
