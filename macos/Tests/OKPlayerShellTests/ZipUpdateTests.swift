@@ -13,21 +13,24 @@ final class ZipUpdateTests: XCTestCase {
 
     func testOfflineRefreshProjectsFailureAndKeepsTheSameRunningBuildInAbout() throws {
         let lifecycle = try bridge(path: "/Users/test/Downloads/OK Player.app")
-        let checking = try XCTUnwrap(lifecycle.dispatch("check", ["now": 100.0, "automatic": false]))
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        let checking = try XCTUnwrap(lifecycle.view())
         XCTAssertEqual(checking.phase, .checking)
         XCTAssertFalse(checking.canCheck)
         let offer: [String: Any] = [
             "version": "0.11.0", "build": "42.8", "sha256": String(repeating: "a", count: 64),
             "key": "ok-player/macos/builds/42.8/ok-player-macos-arm64.zip",
         ]
-        let available = try XCTUnwrap(lifecycle.dispatch("checked", ["now": 101.0, "offer": offer]))
+        XCTAssertTrue(lifecycle.apply("checked", ["now": 101.0, "offer": offer]))
+        let available = try XCTUnwrap(lifecycle.view())
         XCTAssertEqual(available.downloadUrl?.host, "127.0.0.1")
         XCTAssertEqual(available.downloadUrl?.path, "/ok-player/macos/builds/42.8/ok-player-macos-arm64.zip")
         XCTAssertFalse(available.canInstall)
-        XCTAssertNil(lifecycle.dispatch("install"))
+        XCTAssertFalse(lifecycle.apply("install", [:]))
 
-        XCTAssertNotNil(lifecycle.dispatch("check", ["now": 102.0, "automatic": false]))
-        let failed = try XCTUnwrap(lifecycle.dispatch("check_failed", ["now": 103.0, "detail": "Offline"]))
+        XCTAssertTrue(lifecycle.apply("check", ["now": 102.0, "automatic": false]))
+        XCTAssertTrue(lifecycle.apply("check_failed", ["now": 103.0, "detail": "Offline"]))
+        let failed = try XCTUnwrap(lifecycle.view())
         XCTAssertEqual(failed.phase, .checkFailed)
         XCTAssertEqual(failed.problem, "Could not check for updates. Offline")
         XCTAssertEqual(failed.lastCheck, Date(timeIntervalSince1970: 103))
@@ -45,13 +48,77 @@ final class ZipUpdateTests: XCTestCase {
         let lifecycle = try bridge(path: "/Users/test/Applications/OK Player.app", preferences: .init(
             channel: .stable, automatic: false, skippedStable: "42.8"))
         let initial = try XCTUnwrap(lifecycle.view())
-        XCTAssertEqual(initial.feedUrl.path, "/ok-player/macos/stable/latest.json")
+        XCTAssertEqual(initial.feedUrl?.path, "/ok-player/macos/stable/latest.json")
         XCTAssertEqual(initial.preferences.skippedStable, "42.8")
-        XCTAssertNil(lifecycle.dispatch("check", ["now": 100.0, "automatic": true]))
-        XCTAssertNotNil(lifecycle.dispatch("check", ["now": 100.0, "automatic": false]))
-        let current = try XCTUnwrap(lifecycle.dispatch("checked", ["now": 101.0, "offer": NSNull()]))
+        XCTAssertFalse(lifecycle.apply("check", ["now": 100.0, "automatic": true]))
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        XCTAssertTrue(lifecycle.apply("checked", ["now": 101.0, "offer": NSNull()]))
+        let current = try XCTUnwrap(lifecycle.view())
         XCTAssertEqual(current.phase, .current)
         XCTAssertNil(current.offer)
+    }
+
+    func testMissingViewAfterCheckCompletionIsReadAgain() throws {
+        let lifecycle = try bridge(path: "/Users/test/Downloads/OK Player.app")
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        let state = DropUpdateViews(lifecycle)
+        let updates = PlayerUpdates(defaults: nil, makeState: { _ in state })
+        XCTAssertEqual(updates.view.phase, .checking)
+
+        state.remaining = 1
+        updates.finishCheck(.success(Data("null".utf8)))
+        XCTAssertEqual(updates.view.phase, .current)
+        XCTAssertTrue(updates.view.canCheck)
+        XCTAssertNotNil(updates.view.lastCheck)
+    }
+
+    func testMissingLifecycleOrRepeatedMissingViewDisablesUpdates() throws {
+        let unavailable = PlayerUpdates(defaults: nil, makeState: { _ in nil })
+        XCTAssertEqual(unavailable.view.phase, .unavailable)
+        XCTAssertFalse(unavailable.view.canConfigure)
+        XCTAssertFalse(unavailable.view.canCheck)
+        XCTAssertNil(unavailable.view.downloadUrl)
+
+        let lifecycle = try bridge(path: "/Users/test/Downloads/OK Player.app")
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        let state = DropUpdateViews(lifecycle)
+        let updates = PlayerUpdates(defaults: nil, makeState: { _ in state })
+        state.remaining = 2
+        updates.finishCheck(.success(Data("null".utf8)))
+        XCTAssertEqual(updates.view.phase, .unavailable)
+        XCTAssertFalse(updates.view.canCheck)
+        XCTAssertFalse(updates.view.canInstall)
+    }
+
+    func testZipDeliveryMarkerAndBuildChannelAreIndependentOfSelectedChannel() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func bundle(_ name: String, packaged: Bool) throws -> Bundle {
+            let bundleURL = root.appendingPathComponent("\(name).app")
+            let contents = bundleURL.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            var plist = [
+                "CFBundleIdentifier": "invalid.example.\(name)", "CFBundlePackageType": "APPL",
+                "CFBundleVersion": "42.7", "CFBundleShortVersionString": "0.11.0",
+                "OKPReleaseChannel": "Preview",
+            ]
+            if packaged { plist["OKPPackageKind"] = "ZIP preview" }
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            return try XCTUnwrap(Bundle(url: bundleURL))
+        }
+
+        let development = try bundle("Development", packaged: false)
+        let packaged = try bundle("Packaged", packaged: true)
+        for (app, installKind) in [(development, "Development build"), (packaged, "Relocated ZIP preview")] {
+            let updates = PlayerUpdates(bundle: app, defaults: nil)
+            let about = AboutDiagnostics(bundle: app, runtime: nil, updates: updates.view)
+            XCTAssertEqual(updates.view.installKind, installKind)
+            XCTAssertEqual(about.host.first { $0.name == "Install" }?.value, installKind)
+            XCTAssertEqual(about.app.first { $0.name == "Channel" }?.value, "Preview")
+            XCTAssertEqual(about.app.first { $0.name == "Update channel" }?.value, "Beta")
+        }
     }
 
     func testUpdatesVerificationControlsParseFromCLI() throws {
@@ -67,5 +134,22 @@ final class ZipUpdateTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(VerificationOptions(
                 arguments: arguments + ["--verify-negative-control"])).control, control)
         }
+    }
+}
+
+private final class DropUpdateViews: ZipUpdateState {
+    let bridge: ZipUpdatesBridge
+    var remaining = 0
+
+    init(_ bridge: ZipUpdatesBridge) { self.bridge = bridge }
+
+    func apply(_ action: String, _ fields: [String: Any]) -> Bool { bridge.apply(action, fields) }
+
+    func view() -> ZipUpdateView? {
+        if remaining > 0 {
+            remaining -= 1
+            return nil
+        }
+        return bridge.view()
     }
 }

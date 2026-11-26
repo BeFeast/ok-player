@@ -21,29 +21,39 @@ pub unsafe extern "C" fn okp_zip_updates_new(config: *const c_char) -> *mut OkpZ
     Box::into_raw(Box::new(OkpZipUpdates(ZipUpdateLifecycle::new(config))))
 }
 
-/// Read the view, or dispatch one action and return the resulting view. Invalid
-/// or unavailable actions return null. Free the result with `okp_string_free`.
+/// Dispatch an action. Returns false for malformed or unavailable actions.
 ///
 /// # Safety
 /// `updates` must be null or a live handle used exclusively by this call.
-/// `action` must be null for a read or valid nul-terminated UTF-8.
+/// `action` must be null or valid nul-terminated UTF-8.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn okp_zip_updates_view(
+pub unsafe extern "C" fn okp_zip_updates_apply(
     updates: *mut OkpZipUpdates,
     action: *const c_char,
-) -> *mut c_char {
+) -> bool {
     let Some(updates) = (unsafe { updates.as_mut() }) else {
+        return false;
+    };
+    if action.is_null() {
+        return false;
+    }
+    let bytes = unsafe { CStr::from_ptr(action) }.to_bytes();
+    let Ok(action) = serde_json::from_slice::<Action>(bytes) else {
+        return false;
+    };
+    updates.0.dispatch(action)
+}
+
+/// Read the current view. Returns null if the view could not be encoded.
+/// Free a non-null result with `okp_string_free`.
+///
+/// # Safety
+/// `updates` must be null or a live handle that is not being mutated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_zip_updates_view(updates: *const OkpZipUpdates) -> *mut c_char {
+    let Some(updates) = (unsafe { updates.as_ref() }) else {
         return ptr::null_mut();
     };
-    if !action.is_null() {
-        let bytes = unsafe { CStr::from_ptr(action) }.to_bytes();
-        let Ok(action) = serde_json::from_slice::<Action>(bytes) else {
-            return ptr::null_mut();
-        };
-        if !updates.0.dispatch(action) {
-            return ptr::null_mut();
-        }
-    }
     serde_json::to_vec(&updates.0.view())
         .ok()
         .and_then(|bytes| CString::new(bytes).ok())

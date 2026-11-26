@@ -108,7 +108,7 @@ extension VerifyRun {
             try requireUpdateText("An update is available.", in: window)
             let opened = try openUpdateLink("Open Download", in: window)
             guard let offer = updates.view.offer, offer.build != updates.view.build,
-                  opened.host == "127.0.0.1", opened.port == updates.view.feedUrl.port,
+                  opened.host == "127.0.0.1", opened.port == updates.view.feedUrl?.port,
                   opened.path == "/ok-player/macos/builds/\(offer.build)/ok-player-macos-arm64.zip",
                   updateControl(NSButton.self, in: window.contentView, where: { $0.title == "Install & Relaunch" }) == nil
             else { throw VerifyError("The relocated ZIP advertised the wrong delivery action.") }
@@ -136,6 +136,8 @@ extension VerifyRun {
                   about.version == updates.view.version,
                   about.app.first(where: { $0.name == "Build" })?.value == running,
                   updates.view.build == running,
+                  let releaseChannel = Bundle.main.object(forInfoDictionaryKey: "OKPReleaseChannel") as? String,
+                  about.app.first(where: { $0.name == "Channel" })?.value == releaseChannel,
                   about.app.first(where: { $0.name == "Update channel" })?.value == "Beta",
                   about.host.first(where: { $0.name == "Install" })?.value == updates.view.installKind,
                   updates.view.installKind == "Relocated ZIP preview" else {
@@ -169,8 +171,8 @@ extension VerifyRun {
     }
 
     private func signalUpdateFixture(_ signal: String) async throws {
-        let feed = app.settings.updates.view.feedUrl
-        guard var parts = URLComponents(url: feed, resolvingAgainstBaseURL: false),
+        guard let feed = app.settings.updates.view.feedUrl,
+              var parts = URLComponents(url: feed, resolvingAgainstBaseURL: false),
               parts.host == "127.0.0.1" else { throw VerifyError("Updates fixture is not on loopback.") }
         parts.path = "/fixture/\(signal)"
         guard let url = parts.url else { throw VerifyError("Invalid Updates fixture signal URL.") }
@@ -183,9 +185,10 @@ extension VerifyRun {
     private func requireUpdatePage(_ window: SettingsWindow) throws {
         let updates = app.settings.updates.view
         guard window.selectedPage == .updates else { throw VerifyError("Settings did not select Updates.") }
+        guard let feed = updates.feedUrl else { throw VerifyError("The update feed is unavailable.") }
         try requireUpdateText(updates.installKind, in: window)
         try requireUpdateText("\(updates.version) · Build \(updates.build)", in: window)
-        try requireUpdateText(updates.feedUrl.absoluteString, in: window)
+        try requireUpdateText(feed.absoluteString, in: window)
     }
 
     private func requireUpdateText(_ text: String, in window: SettingsWindow) throws {

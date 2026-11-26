@@ -339,7 +339,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             updateRow("Current version", label("\(updates.version) · Build \(updates.build)")),
             updateRow("Install", label(updates.installKind)),
             updateRow("Update channel", NSStackView(views: [channel, NSView()])),
-            updateRow("Update feed", label(updates.feedUrl.absoluteString, muted: true)),
+            updateRow("Update feed", label(updates.feedUrl?.absoluteString ?? "Unavailable", muted: true)),
             updateRow("Last checked", label(
                 updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "Never")),
         ])
@@ -362,6 +362,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         }
 
         let releases = NSButton(title: "Open Releases", target: self, action: #selector(openUpdateReleases))
+        releases.isEnabled = updates.releasesUrl != nil
         let checkActions = NSStackView(views: [check, releases, NSView()])
         checkActions.spacing = 8
         views.append(checkActions)

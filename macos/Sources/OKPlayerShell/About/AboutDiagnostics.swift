@@ -38,6 +38,7 @@ struct AboutDiagnostics {
         version = updates?.version ?? info("CFBundleShortVersionString")
         app = [
             Row("Version", version),
+            Row("Channel", info("OKPReleaseChannel")),
             Row("Update channel", updates?.preferences.channel.title),
             Row("Build", updates?.build ?? info("CFBundleVersion")),
             Row("Revision", info("OKPSourceRevision")),

@@ -5,8 +5,27 @@ use std::time::Duration;
 
 pub const ORIGIN: &str = "https://updates.befeast.com";
 pub const MAC_FEED_PATH: &str = "ok-player/macos";
+pub(crate) const MAC_ZIP_NAME: &str = "ok-player-macos-arm64.zip";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(28 * 60);
 pub const FOCUS_THROTTLE: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) fn canonical_decimal(value: &str) -> Option<u64> {
+    let number: u64 = value.parse().ok()?;
+    (number.to_string() == value).then_some(number)
+}
+
+pub(crate) fn mac_build(value: &str) -> Option<(u64, u64)> {
+    let (first, second) = value.split_once('.')?;
+    let first = canonical_decimal(first)?;
+    (first != 0).then_some((first, canonical_decimal(second)?))
+}
+
+pub(crate) fn is_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +167,14 @@ pub struct Offer {
     pub key: String,
 }
 
+impl Offer {
+    fn valid(&self) -> bool {
+        mac_build(&self.build).is_some()
+            && self.key == format!("{MAC_FEED_PATH}/builds/{}/{MAC_ZIP_NAME}", self.build)
+            && is_hex(&self.sha256, 64)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -250,12 +277,13 @@ impl ZipUpdateLifecycle {
     }
 
     fn can_install(&self) -> bool {
-        self.config.install.updater_present
-            && (self.install_kind == InstallKind::Managed
-                || (self.config.install.fixture_port.is_some()
-                    && self.config.install.fixture_install))
-            && self.offer.is_some()
-            && !self.phase.busy()
+        let install = &self.config.install;
+        let install_enabled = if install.fixture_port.is_some() {
+            install.fixture_install
+        } else {
+            self.install_kind == InstallKind::Managed
+        };
+        install.updater_present && install_enabled && self.offer.is_some() && !self.phase.busy()
     }
 
     pub fn dispatch(&mut self, action: Action) -> bool {
@@ -291,6 +319,10 @@ impl ZipUpdateLifecycle {
                 self.config.preferences.automatic = Some(enabled);
             }
             Action::Checked { now, offer } if self.phase == Phase::Checking => {
+                if offer.as_ref().is_some_and(|offer| !offer.valid()) {
+                    self.fail_check(now, "The updater returned an invalid ZIP offer.");
+                    return true;
+                }
                 self.last_check = Some(now);
                 self.phase = if let Some(offer) = &offer {
                     if self.config.preferences.skipped().as_ref() == Some(&offer.build) {
@@ -308,9 +340,7 @@ impl ZipUpdateLifecycle {
                 self.offer = offer;
             }
             Action::CheckFailed { now, detail } if self.phase == Phase::Checking => {
-                self.last_check = Some(now);
-                self.phase = Phase::CheckFailed;
-                self.problem = Some(failure("Could not check for updates", &detail));
+                self.fail_check(now, &detail);
             }
             Action::Skip if self.skippable() => {
                 *self.config.preferences.skipped() =
@@ -337,6 +367,12 @@ impl ZipUpdateLifecycle {
             _ => return false,
         }
         true
+    }
+
+    fn fail_check(&mut self, now: f64, detail: &str) {
+        self.last_check = Some(now);
+        self.phase = Phase::CheckFailed;
+        self.problem = Some(failure("Could not check for updates", detail));
     }
 
     fn skipped(&self) -> bool {
@@ -538,6 +574,103 @@ mod tests {
         let view = model.view();
         assert_eq!((view.phase, view.build), (Phase::RestartPending, "42.7"));
         assert!(!view.can_install && !view.can_check && !view.can_skip);
+    }
+
+    #[test]
+    fn rejects_malformed_zip_offer_before_exposing_a_download() {
+        let mut model = ZipUpdateLifecycle::new(config("/Users/test/Applications/OK Player.app"));
+        let hostile_keys = [
+            Offer {
+                key: "https://untrusted.invalid/other.zip".into(),
+                ..offer("42.8")
+            },
+            Offer {
+                key: offer("42.9").key,
+                ..offer("42.8")
+            },
+            offer("42.8/%2e%2e"),
+        ];
+        let bad_digests = [
+            Offer {
+                sha256: "f".repeat(63),
+                ..offer("42.8")
+            },
+            Offer {
+                sha256: "g".repeat(64),
+                ..offer("42.8")
+            },
+        ];
+        for malformed in hostile_keys.into_iter().chain(bad_digests) {
+            assert!(check(&mut model, 1.0, false));
+            checked(&mut model, 2.0, Some(malformed));
+            let view = model.view();
+            assert_eq!(view.phase, Phase::CheckFailed);
+            assert_eq!(view.last_check, Some(2.0));
+            assert!(view.offer.is_none() && view.download_url.is_none());
+            assert!(view.can_check && !view.can_install && !view.can_skip);
+        }
+        assert!(check(&mut model, 3.0, false));
+        checked(&mut model, 4.0, Some(offer("42.8")));
+        assert_eq!(model.view().phase, Phase::Available);
+    }
+
+    #[test]
+    fn relaunch_failure_reports_rollback_and_pauses_automatic_checks_for_five_minutes() {
+        let mut model = ZipUpdateLifecycle::new(config("/Users/test/Applications/OK Player.app"));
+        assert!(model.dispatch(Action::RelaunchFailed {
+            now: 100.0,
+            detail: "The updated app exited before confirming startup.".into(),
+        }));
+        let view = model.view();
+        assert_eq!((view.phase, view.build), (Phase::InstallFailed, "42.7"));
+        assert_eq!(
+            view.problem,
+            Some(
+                "Could not relaunch into the update. The updated app exited before confirming startup."
+            )
+        );
+        assert!(view.can_check && !view.can_install);
+        assert!(!check(&mut model, 399.0, true));
+        assert_eq!(model.view().phase, Phase::InstallFailed);
+        assert!(check(&mut model, 400.0, true));
+        assert_eq!(model.view().phase, Phase::Checking);
+    }
+
+    #[test]
+    fn manual_delivery_is_available_for_every_non_managed_zip() {
+        let installed = "/Users/test/Applications/OK Player.app";
+        let mut manual = config(installed);
+        manual.install.persistent_identity = false;
+        let mut read_only = config(installed);
+        read_only.install.read_only = true;
+        let translocated =
+            config("/private/var/folders/sandbox/AppTranslocation/instance/d/OK Player.app");
+        for (settings, kind) in [
+            (manual, InstallKind::Manual),
+            (read_only, InstallKind::ReadOnly),
+            (translocated, InstallKind::Translocated),
+        ] {
+            let mut model = ZipUpdateLifecycle::new(settings);
+            assert_eq!(model.install_kind, kind);
+            assert!(check(&mut model, 1.0, false));
+            checked(&mut model, 2.0, Some(offer("42.8")));
+            assert!(model.view().download_url.is_some());
+            assert!(!model.view().can_install);
+            assert!(!model.dispatch(Action::Install));
+        }
+    }
+
+    #[test]
+    fn loopback_fixture_can_disable_install_even_for_a_managed_bundle() {
+        let mut settings = config("/Users/test/Applications/OK Player.app");
+        settings.install.fixture_port = Some(54321);
+        let mut model = ZipUpdateLifecycle::new(settings);
+        assert_eq!(model.install_kind, InstallKind::Managed);
+        assert!(check(&mut model, 1.0, false));
+        checked(&mut model, 2.0, Some(offer("42.8")));
+        assert!(model.view().download_url.is_some());
+        assert!(!model.view().can_install);
+        assert!(!model.dispatch(Action::Install));
     }
 
     #[test]

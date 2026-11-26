@@ -13,7 +13,7 @@ final class PlayerUpdates {
     private let helper: URL
     private let defaults: UserDefaults?
     private var configuration: ZipUpdateConfiguration
-    private var bridge: ZipUpdatesBridge
+    private var bridge: ZipUpdateState?
     private var fixture: Fixture?
     private var timer: Timer?
     private var started = false
@@ -22,7 +22,8 @@ final class PlayerUpdates {
     var available: ((ZipUpdateOffer) -> Void)?
     var willRelaunch: (() -> Void)?
 
-    init(bundle: Bundle = .main, defaults: UserDefaults? = .standard) {
+    init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
+         makeState: (ZipUpdateConfiguration) -> ZipUpdateState? = ZipUpdatesBridge.init(configuration:)) {
         let info = bundle.infoDictionary ?? [:]
         self.defaults = defaults
         let bundleURL = bundle.bundleURL.resolvingSymlinksInPath()
@@ -50,27 +51,26 @@ final class PlayerUpdates {
                 skippedBeta: defaults?.string(forKey: "signedUpdateSkipped.beta"),
                 skippedStable: defaults?.string(forKey: "signedUpdateSkipped.stable")))
         self.configuration = configuration
-        let state = Self.makeLifecycle(configuration)
-        bridge = state.0
-        view = state.1
-    }
-
-    private static func makeLifecycle(_ configuration: ZipUpdateConfiguration) -> (ZipUpdatesBridge, ZipUpdateView) {
-        guard let bridge = ZipUpdatesBridge(configuration: configuration), let view = bridge.view() else {
-            preconditionFailure("The signed ZIP lifecycle rejected the application configuration")
+        let state = makeState(configuration)
+        if let initial = state?.view() {
+            bridge = state
+            view = initial
+        } else {
+            NSLog("OK Player: could not initialize ZIP update status.")
+            view = .unavailable(configuration)
         }
-        return (bridge, view)
     }
 
     deinit { timer?.invalidate() }
 
     func configureFixture(_ fixture: Fixture) {
-        precondition(!started && view.phase == .idle)
+        guard !started, view.phase == .idle || view.phase == .unavailable else { return }
         self.fixture = fixture
         configuration.install.fixturePort = fixture.port
         configuration.install.fixtureInstall = fixture.allowsInstall
         configuration.preferences = ZipUpdatePreferences()
-        (bridge, view) = Self.makeLifecycle(configuration)
+        bridge = ZipUpdatesBridge(configuration: configuration)
+        refreshView()
     }
 
     func start() {
@@ -81,6 +81,7 @@ final class PlayerUpdates {
     }
 
     private func schedule() {
+        guard view.canConfigure else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Double.random(in: 28 * 60...30 * 60), repeats: false) {
             [weak self] _ in
             self?.automaticallyCheck()
@@ -94,11 +95,25 @@ final class PlayerUpdates {
 
     @discardableResult
     private func dispatch(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
-        guard let next = bridge.dispatch(action, fields) else { return false }
-        view = next
-        changed?()
-        if next.notify, let offer = next.offer { available?(offer) }
+        guard bridge?.apply(action, fields) == true, refreshView() else { return false }
+        if view.notify, let offer = view.offer { available?(offer) }
         return true
+    }
+
+    @discardableResult
+    private func refreshView() -> Bool {
+        if let next = bridge?.view() ?? bridge?.view() {
+            configuration.preferences = next.preferences
+            view = next
+            changed?()
+            return true
+        }
+        NSLog("OK Player: could not read ZIP update status. Update checks are disabled for this session.")
+        bridge = nil
+        timer?.invalidate()
+        view = .unavailable(configuration)
+        changed?()
+        return false
     }
 
     func setAutomatic(_ enabled: Bool) {
@@ -121,17 +136,18 @@ final class PlayerUpdates {
 
     func check(automatic: Bool = false) {
         guard dispatch("check", ["now": Date().timeIntervalSince1970, "automatic": automatic]) else { return }
-        run("check") { [weak self] result in
-            guard let self else { return }
-            let now = Date().timeIntervalSince1970
-            do {
-                let offer = try JSONSerialization.jsonObject(with: result.get(), options: .fragmentsAllowed)
-                if !self.dispatch("checked", ["now": now, "offer": offer]) {
-                    self.dispatch("check_failed", ["now": now, "detail": "The updater returned an invalid offer."])
-                }
-            } catch {
-                self.dispatch("check_failed", ["now": now, "detail": error.localizedDescription])
+        run("check") { [weak self] result in self?.finishCheck(result) }
+    }
+
+    func finishCheck(_ result: Result<Data, Error>) {
+        let now = Date().timeIntervalSince1970
+        do {
+            let offer = try JSONSerialization.jsonObject(with: result.get(), options: .fragmentsAllowed)
+            if !dispatch("checked", ["now": now, "offer": offer]) && view.phase == .checking {
+                dispatch("check_failed", ["now": now, "detail": "The updater returned an invalid offer."])
             }
+        } catch {
+            dispatch("check_failed", ["now": now, "detail": error.localizedDescription])
         }
     }
 

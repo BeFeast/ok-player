@@ -1060,6 +1060,8 @@ def prepare_app(args, temporary, receipt):
         plist = plistlib.load(stream)
     if plist["CFBundleIdentifier"] != "uk.oklabs.ok-player":
         raise ValueError("Unexpected bundle identifier")
+    if plist.get("OKPPackageKind") != "ZIP preview":
+        raise ValueError("The packaged app is missing the ZIP delivery marker")
     receipt["bundle_revision"] = plist["OKPSourceRevision"]
     receipt["bundle_source_sha"] = plist["OKPSourceSHA"]
     receipt["bundle_version"] = plist["CFBundleShortVersionString"]
@@ -1122,7 +1124,8 @@ print(json.dumps(versions))
     return {
         "name": plist["CFBundleName"],
         "App": {
-            "Version": receipt["bundle_version"], "Update channel": "Beta",
+            "Version": receipt["bundle_version"], "Channel": plist["OKPReleaseChannel"],
+            "Update channel": "Beta",
             "Build": receipt["bundle_build"], "Revision": receipt["bundle_revision"],
             "License": plist["OKPLicense"],
         },

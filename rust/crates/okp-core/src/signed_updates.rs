@@ -9,8 +9,10 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const AUTHORITY: &str = "77D0FCDEB0D594E13E50F43A9337815EB0F78C63";
-use crate::signed_update_state::MAC_FEED_PATH;
 pub use crate::signed_update_state::{CHECK_INTERVAL, Channel, FOCUS_THROTTLE, ORIGIN};
+use crate::signed_update_state::{
+    MAC_FEED_PATH, MAC_ZIP_NAME, canonical_decimal, is_hex, mac_build,
+};
 const CERT: &[u8] = include_bytes!("../../../packaging/linux/ok-player-archive-keyring.asc");
 const MAX_METADATA: u64 = 64 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
@@ -39,15 +41,9 @@ impl Platform {
     }
 
     pub fn build(self, value: &str) -> Result<(u64, u64)> {
-        fn decimal(value: &str) -> Option<u64> {
-            let number: u64 = value.parse().ok()?;
-            (number.to_string() == value).then_some(number)
-        }
         let build = match self {
-            Self::Linux => decimal(value).map(|n| (n, 0)),
-            Self::Mac => value
-                .split_once('.')
-                .and_then(|(a, b)| Some((decimal(a)?, decimal(b)?))),
+            Self::Linux => canonical_decimal(value).map(|n| (n, 0)),
+            Self::Mac => mac_build(value),
         };
         build
             .filter(|(first, _)| *first != 0)
@@ -110,7 +106,7 @@ impl Release {
                 self.version == format!("0.11.0-beta.0.{build}"),
             ),
             (Build::Mac(_), Platform::Mac) => (
-                "ok-player-macos-arm64.zip".into(),
+                MAC_ZIP_NAME.into(),
                 self.version.split('.').count() == 3
                     && self
                         .version
@@ -146,13 +142,6 @@ impl Release {
             size: self.size,
         }
     }
-}
-
-fn is_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 struct Verify(pgp::Cert);
