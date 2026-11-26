@@ -56,6 +56,25 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(try GoldenFixtures.encodedObject(search), try GoldenFixtures.object(searchPath))
     }
 
+    func testUpdatesSearchResultOpensTheAvailableSettingsPage() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { return XCTFail("Missing Settings state") }
+        let updates = try XCTUnwrap(state.sections.first { $0.id == .updates && $0.available })
+        let window = SettingsWindow(state: state)
+        window.updates = PlayerUpdates(defaults: nil)
+        window.search = { text in
+            text == "Open Download" ? [SettingsSearchHit(label: text, destination: updates)] : []
+        }
+        window.searchField.stringValue = "Open Download"
+        window.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: window.searchField))
+        let result = try XCTUnwrap(window.resultButtons.first)
+        XCTAssertEqual(result.page, .updates)
+        result.performClick(nil)
+        XCTAssertEqual(window.selectedPage, .updates)
+        XCTAssertTrue(window.searchField.stringValue.isEmpty)
+    }
+
     func testPlaybackSettingsPanePresentsStateAndEmitsScopedPatches() {
         _ = NSApplication.shared
         let pane = PlaybackSettingsPane(state: .default)

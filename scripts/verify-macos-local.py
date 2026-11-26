@@ -50,6 +50,7 @@ PLAYBACK_SETTINGS = "settings-playback"
 SUBTITLE_SETTINGS = "settings-subtitles"
 ADVANCED_SETTINGS = "settings-advanced"
 UPDATES = "updates-status"
+UPDATES_ROUTE = "settings-updates-route"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
     "about-geometry": ("about_owner_cleanup_disabled", {"about-geometry:owner_close"}),
@@ -138,6 +139,7 @@ ACTION_CONTROLS = {
     "settings-video": ("video_rotation_disabled", {"settings_video:rendered_rotation"}),
     ADVANCED_SETTINGS: ("mpv_config_live_apply_disabled", {"settings_advanced:live_deband"}),
     "media-information": ("media_information_source_refresh_disabled", {"media_information:source_refresh"}),
+    UPDATES_ROUTE: ("updates_search_route_disabled", {"settings_updates_route:search_route"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -254,6 +256,9 @@ def read_scenario(path):
         actions.update({"settings_shortcut", "advanced_edit", "advanced_reject", "advanced_reset", "advanced_defaults"})
     if path.stem == UPDATES:
         actions.add("check_update")
+    if path.stem == UPDATES_ROUTE:
+        actions.update({"updates_route", "updates_start_check", "updates_finish_check", "updates_offer",
+                        "updates_skip", "updates_offline", "updates_about"})
     if path.stem in ABOUT_CONTROLS:
         actions.update({"about_playback", "about_menu", "about_rail", "about_copy",
                         "about_resize", "about_footer", "about_close"})
@@ -286,7 +291,8 @@ def read_scenario(path):
                                            "volume", "speed", "loading", "buffering", "failure", "recovered",
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
-                                           "settings_audio", "media_information_summary",
+                                           "settings_audio", "updates_checking", "updates_current",
+                                           "updates_available", "updates_offline", "media_information_summary",
                                            "media_information_streams", "media_information_statistics",
                                            "track_panel", "chapters_panel", "seek_details", "clip_export",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
@@ -1116,7 +1122,7 @@ print(json.dumps(versions))
     return {
         "name": plist["CFBundleName"],
         "App": {
-            "Version": receipt["bundle_version"], "Channel": plist["OKPReleaseChannel"],
+            "Version": receipt["bundle_version"], "Update channel": "Beta",
             "Build": receipt["bundle_build"], "Revision": receipt["bundle_revision"],
             "License": plist["OKPLicense"],
         },
@@ -1127,7 +1133,7 @@ print(json.dumps(versions))
         "Host": {
             "macOS": ".".join(product_parts + ["0"] * (3 - len(product_parts))),
             "AppKit": str(versions["AppKit"]), "CPU": command("uname", "-m", capture_output=True, text=True).stdout.strip(),
-            "Install": plist["OKPPackageKind"],
+            "Install": "Relocated ZIP preview",
         },
     }
 
@@ -1991,17 +1997,12 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
     work = profile / "update"
     work.mkdir(mode=0o700)
     app = work / "OK Player.app"
-    candidate = work / "next" / app.name
-    candidate.parent.mkdir(mode=0o700)
-    for copy in (app, candidate):
-        command("ditto", executable.parents[2], copy)
-    info = candidate / "Contents/Info.plist"
-    metadata = plistlib.loads(info.read_bytes())
+    manual = control == "manual"
+    command("ditto", executable.parents[2], app)
+    metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     prior = metadata["CFBundleVersion"]
     first, second = map(int, prior.split("."))
     build = f"{first}.{second + 1}"
-    metadata["CFBundleVersion"] = build
-    info.write_bytes(plistlib.dumps(metadata))
     source = metadata["OKPSourceSHA"]
 
     def sign_bundle(copy, env):
@@ -2009,15 +2010,21 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
         command("bash", ROOT / "scripts/macos-signing-identity.sh", "sign", *binaries, copy, env=env, timeout=120)
         command("codesign", "--verify", "--deep", "--strict", copy)
 
-    with update_signing_identity(work) as env:
-        sign_bundle(app, env)
-        if control == "wrong-certificate":
-            other = work / "identity"
-            other.mkdir(mode=0o700)
-            with update_signing_identity(other, use_hosted=False) as other_env:
-                sign_bundle(candidate, other_env)
-        else:
-            sign_bundle(candidate, env)
+    if not manual:
+        candidate = work / "next" / app.name
+        candidate.parent.mkdir(mode=0o700)
+        command("ditto", executable.parents[2], candidate)
+        info = candidate / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps({**metadata, "CFBundleVersion": build}))
+        with update_signing_identity(work) as env:
+            sign_bundle(app, env)
+            if control == "wrong-certificate":
+                other = work / "identity"
+                other.mkdir(mode=0o700)
+                with update_signing_identity(other, use_hosted=False) as other_env:
+                    sign_bundle(candidate, other_env)
+            else:
+                sign_bundle(candidate, env)
     quarantine = "0081;00000000;OKPlayerVerification;"
     if not negative_control and control == "update":
         command("xattr", "-w", "com.apple.quarantine", quarantine, app)
@@ -2028,7 +2035,12 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
     key = f"ok-player/macos/builds/{build}/{ARCHIVE}"
     package = feed / key
     package.parent.mkdir(parents=True)
-    command("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", candidate, package, timeout=120)
+    if manual:
+        # This scenario intercepts the URL at the AppKit handoff and must never
+        # fetch a payload. The install scenario exercises a real signed ZIP.
+        package.write_bytes(bytes(1024))
+    else:
+        command("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", candidate, package, timeout=120)
     content = {"source": source, "build": build, "version": metadata["CFBundleShortVersionString"],
                "filename": ARCHIVE, "sha256": digest(package), "size": package.stat().st_size}
     provenance = package.with_name("provenance.json")
@@ -2043,22 +2055,42 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
             fingerprints = command(*gpg, "--with-colons", "--fingerprint", capture_output=True, text=True).stdout
             fingerprint = next(line.split(":")[9] for line in fingerprints.splitlines() if line.startswith("fpr:"))
             command(*gpg, "--armor", "--output", pubkey, "--export", fingerprint)
-            release = {**content, "schema": 1, "platform": "macos-arm64", "channel": "beta", "key": key,
-                       "fingerprint": fingerprint, "provenance_sha256": digest(provenance)}
-            latest.write_text(json.dumps(release, sort_keys=True, separators=(",", ":")) + "\n")
-            manifest_sig = latest.parent / "manifests" / (digest(latest) + ".sig")
-            manifest_sig.parent.mkdir()
-            command(*gpg, "--output", manifest_sig, "--detach-sign", latest)
-            command(*gpg, "--output", package.with_suffix(".zip.sig"), "--detach-sign", package, timeout=120)
+
+            def sign_manifest(path, channel, fields, asset_key, asset_provenance):
+                release = {**fields, "schema": 1, "platform": "macos-arm64", "channel": channel,
+                           "key": asset_key, "fingerprint": fingerprint,
+                           "provenance_sha256": digest(asset_provenance)}
+                path.write_text(json.dumps(release, sort_keys=True, separators=(",", ":")) + "\n")
+                signature = path.parent / "manifests" / (digest(path) + ".sig")
+                signature.parent.mkdir(parents=True)
+                command(*gpg, "--output", signature, "--detach-sign", path)
+                return signature
+
+            manifest_sig = sign_manifest(latest, "beta", content, key, provenance)
+            if manual:
+                stable = feed / "ok-player/macos/stable/latest.json"
+                stable.parent.mkdir()
+                current_key = f"ok-player/macos/builds/{prior}/{ARCHIVE}"
+                current_package = feed / current_key
+                current_package.parent.mkdir()
+                current_package.write_bytes(package.read_bytes())
+                current_content = {**content, "build": prior}
+                current_provenance = current_package.with_name("provenance.json")
+                current_provenance.write_text(json.dumps(current_content, sort_keys=True, separators=(",", ":")) + "\n")
+                sign_manifest(stable, "stable", current_content, current_key, current_provenance)
+            else:
+                command(*gpg, "--output", package.with_suffix(".zip.sig"), "--detach-sign", package, timeout=120)
         finally:
             subprocess.run(["gpgconf", "--homedir", gnupg, "--kill", "all"], check=False)
 
-    if negative_control:
+    if negative_control and not manual:
         corrupt = bytearray(manifest_sig.read_bytes())
         corrupt[-1] ^= 1
         manifest_sig.write_bytes(corrupt)
 
     requests = []
+    current_released, offline = Event(), Event()
+
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=feed, **kwargs)
@@ -2068,6 +2100,19 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
 
         def do_GET(self):
             requests.append(self.path)
+            if manual:
+                if self.path in {"/fixture/release-current", "/fixture/offline"}:
+                    (current_released if self.path.endswith("release-current") else offline).set()
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/ok-player/macos/stable/latest.json" and not current_released.wait(timeout=20):
+                    self.send_error(503)
+                    return
+                if offline.is_set():
+                    self.close_connection = True
+                    return
             super().do_GET()
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -2082,6 +2127,18 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                                      "OKP_VERIFY_UPDATE_FAIL_STARTUP": str(int(control == "rollback")),
                                      "OKP_VERIFY_UPDATE_WRONG_CERTIFICATE": str(int(control == "wrong-certificate")),
                                  })
+            (folder / "requests.json").write_text(json.dumps(requests, indent=2) + "\n")
+            if manual and result["status"] in {"passed", "failed"}:
+                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                if (observed["CFBundleVersion"] != prior
+                        or not current_released.is_set() or not offline.is_set()
+                        or "/ok-player/macos/stable/latest.json" not in requests
+                        or requests.count("/ok-player/macos/beta/latest.json") < 3
+                        or any(path.startswith("/ok-player/macos/builds/") for path in requests)):
+                    raise ValueError("The manual ZIP scenario did not exercise both feeds without fetching a payload")
+                result.update(old_build=prior, offered_build=build, manifest_sha256=digest(latest),
+                              manifest_signature_sha256=digest(manifest_sig))
+                return result
             if result["status"] != "passed":
                 return result
             result.update(old_build=prior, offered_build=build, offered_zip_sha256=content["sha256"],
@@ -2126,9 +2183,9 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                     if observed_quarantine != quarantine:
                         raise ValueError("The installed app's quarantine attribute was lost")
                     result.update(restarted=running, quarantine_preserved=True)
-            (folder / "requests.json").write_text(json.dumps(requests, indent=2) + "\n")
             return result
         finally:
+            current_released.set()
             server.shutdown()
             thread.join()
 
@@ -2332,8 +2389,9 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
                 },
             },
         }), encoding="utf-8")
-    if scenario.stem == UPDATES:
-        return run_update_appearance(executable, scenario, video, profile, output, folder, appearance, negative_control)
+    if scenario.stem in {UPDATES, UPDATES_ROUTE}:
+        return run_update_appearance(executable, scenario, video, profile, output, folder, appearance,
+                                     negative_control, control="manual" if scenario.stem == UPDATES_ROUTE else "update")
     if scenario.stem == HISTORY_RETENTION:
         phases = []
         for phase in HISTORY_RETENTION_PHASES:
@@ -2525,7 +2583,7 @@ def main():
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
                                   "capture-clean-and-subtitled", "save-online-video", "settings-audio",
-                                  "media-information"} and any(
+                                  "media-information", UPDATES_ROUTE} and any(
                     set(result["assertion_failures"]) != expected_failures for result in receipt["appearances"]
                 ):
                     receipt.update(status="error", error="Negative control failed unrelated assertions")

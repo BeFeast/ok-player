@@ -20,6 +20,11 @@ pub use history_poster::*;
 #[cfg(feature = "live-mpv")]
 pub use session::*;
 
+#[cfg(feature = "live-mpv")]
+mod signed_updates;
+#[cfg(feature = "live-mpv")]
+pub use signed_updates::*;
+
 mod feedback;
 pub use feedback::*;
 

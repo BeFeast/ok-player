@@ -9,42 +9,13 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const AUTHORITY: &str = "77D0FCDEB0D594E13E50F43A9337815EB0F78C63";
-pub const ORIGIN: &str = "https://updates.befeast.com";
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(28 * 60);
-pub const FOCUS_THROTTLE: Duration = Duration::from_secs(5 * 60);
+use crate::signed_update_state::MAC_FEED_PATH;
+pub use crate::signed_update_state::{CHECK_INTERVAL, Channel, FOCUS_THROTTLE, ORIGIN};
 const CERT: &[u8] = include_bytes!("../../../packaging/linux/ok-player-archive-keyring.asc");
 const MAX_METADATA: u64 = 64 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, String>;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    Beta,
-    Stable,
-}
-
-impl Channel {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Beta => "beta",
-            Self::Stable => "stable",
-        }
-    }
-}
-
-impl std::str::FromStr for Channel {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "beta" => Ok(Self::Beta),
-            "stable" => Ok(Self::Stable),
-            _ => Err("Unknown release channel.".into()),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -56,7 +27,7 @@ impl Platform {
     fn prefix(self) -> &'static str {
         match self {
             Self::Linux => "ok-player/linux",
-            Self::Mac => "ok-player/macos",
+            Self::Mac => MAC_FEED_PATH,
         }
     }
 

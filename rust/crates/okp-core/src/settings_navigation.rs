@@ -169,6 +169,14 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchResult] = &[
         page: SettingsPage::Updates,
     },
     SettingsSearchResult {
+        label: "Open Download",
+        page: SettingsPage::Updates,
+    },
+    SettingsSearchResult {
+        label: "Skip This Build",
+        page: SettingsPage::Updates,
+    },
+    SettingsSearchResult {
         label: "Advanced",
         page: SettingsPage::Advanced,
     },
@@ -248,6 +256,8 @@ mod tests {
             "automatic checks",
             "check updates",
             "open releases",
+            "open download",
+            "skip this build",
         ] {
             assert!(
                 search_settings(query)

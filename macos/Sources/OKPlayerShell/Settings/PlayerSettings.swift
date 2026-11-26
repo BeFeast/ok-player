@@ -31,7 +31,11 @@ final class PlayerSettings {
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
-    let updates = PlayerUpdates()
+    let updates: PlayerUpdates
+
+    init(updateDefaults: UserDefaults? = .standard) {
+        updates = PlayerUpdates(defaults: updateDefaults)
+    }
 
     func connect(_ client: SessionClient) {
         self.client = client
@@ -179,7 +183,7 @@ final class PlayerSettings {
                 } else {
                     runtime = nil
                 }
-                return AboutDiagnostics(runtime: runtime)
+                return AboutDiagnostics(runtime: runtime, updates: self?.updates.view)
             }
             made.center()
             if rememberFrame { _ = made.setFrameAutosaveName("OKPlayerSettings") }

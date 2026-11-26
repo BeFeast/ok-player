@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "settings-updates-route",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "updates_route"},
+    {"action": "updates_start_check"},
+    {"action": "capture", "name": "updates-checking", "expect": "updates_checking"},
+    {"action": "updates_finish_check"},
+    {"action": "capture", "name": "updates-current", "expect": "updates_current"},
+    {"action": "updates_offer"},
+    {"action": "capture", "name": "updates-available", "expect": "updates_available"},
+    {"action": "updates_skip"},
+    {"action": "updates_offline"},
+    {"action": "capture", "name": "updates-offline", "expect": "updates_offline"},
+    {"action": "updates_about"},
+    {"action": "capture", "name": "updates-about", "expect": "about_identity"}
+  ]
+}

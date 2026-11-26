@@ -1,75 +1,80 @@
 import AppKit
 
-final class PlayerUpdates: NSObject {
-    enum Channel: String {
-        case beta, stable
-        var title: String { rawValue.capitalized }
-    }
-
-    struct Offer: Decodable, Equatable {
-        let build: String
-        let version: String
-        let sha256: String
-        let key: String
-    }
-
+/// Runs the bundled updater and renders the Rust lifecycle's decisions.
+final class PlayerUpdates {
     struct Fixture {
-        let port: String
+        let port: UInt16
         let key: String
+        let allowsInstall: Bool
     }
 
-    let build: String
-    let version: String
     private let source: String
     private let bundle: URL
     private let helper: URL
-    private let defaults: UserDefaults
-    private let persistentIdentity: Bool
-    var fixture: Fixture? { didSet { if fixture != nil { channel = .beta } } }
-    var changed: (() -> Void)?
-    var available: ((Offer) -> Void)?
-    var willRelaunch: (() -> Void)?
+    private let defaults: UserDefaults?
+    private var configuration: ZipUpdateConfiguration
+    private var bridge: ZipUpdatesBridge
+    private var fixture: Fixture?
     private var timer: Timer?
     private var started = false
-    private var lastAutomatic: Date?
-    private var operation: Process?
-    private(set) var lastCheck: Date?
-    private(set) var offer: Offer?
-    private(set) var problem: String?
-    private(set) var checking = false
-    private(set) var installing = false
-    private(set) var skipped = false
-    private(set) var channel: Channel
-    private(set) var automatic: Bool
+    private(set) var view: ZipUpdateView
+    var changed: (() -> Void)?
+    var available: ((ZipUpdateOffer) -> Void)?
+    var willRelaunch: (() -> Void)?
 
-    init(bundle: Bundle = .main, defaults: UserDefaults = .standard) {
+    init(bundle: Bundle = .main, defaults: UserDefaults? = .standard) {
         let info = bundle.infoDictionary ?? [:]
         self.defaults = defaults
-        self.bundle = bundle.bundleURL
-        helper = bundle.bundleURL.appendingPathComponent("Contents/MacOS/okp-updater")
-        version = info["CFBundleShortVersionString"] as? String ?? "Unavailable"
-        build = info["CFBundleVersion"] as? String ?? "Unavailable"
+        let bundleURL = bundle.bundleURL.resolvingSymlinksInPath()
+        self.bundle = bundleURL
+        let helperURL = bundleURL.appendingPathComponent("Contents/MacOS/okp-updater")
+        helper = helperURL
         source = info["OKPSourceSHA"] as? String ?? ""
-        persistentIdentity = info["OKPUpdateSigningMode"] as? String == "self-signed"
-        channel = defaults.string(forKey: "signedUpdateChannel").flatMap(Channel.init(rawValue:)) ?? .beta
-        automatic = defaults.object(forKey: "signedUpdateAutoCheck") as? Bool ?? true
-        super.init()
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        let parent = bundleURL.deletingLastPathComponent()
+        let readOnly = (try? parent.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+            || !FileManager.default.isWritableFile(atPath: parent.path)
+            || !FileManager.default.isWritableFile(atPath: bundleURL.path)
+        let configuration = ZipUpdateConfiguration(
+            version: info["CFBundleShortVersionString"] as? String ?? "Unavailable",
+            build: info["CFBundleVersion"] as? String ?? "Unavailable",
+            install: .init(bundle: bundleURL.path, home: home.path,
+                           packaged: info["OKPPackageKind"] as? String == "ZIP preview",
+                           persistentIdentity: info["OKPUpdateSigningMode"] as? String == "self-signed",
+                           readOnly: readOnly,
+                           updaterPresent: FileManager.default.isExecutableFile(atPath: helperURL.path)),
+            preferences: .init(
+                channel: defaults?.string(forKey: "signedUpdateChannel")
+                    .flatMap(ZipUpdateChannel.init(rawValue:)) ?? .beta,
+                automatic: defaults?.object(forKey: "signedUpdateAutoCheck") as? Bool,
+                skippedBeta: defaults?.string(forKey: "signedUpdateSkipped.beta"),
+                skippedStable: defaults?.string(forKey: "signedUpdateSkipped.stable")))
+        self.configuration = configuration
+        let state = Self.makeLifecycle(configuration)
+        bridge = state.0
+        view = state.1
     }
 
-    var canCheck: Bool { FileManager.default.isExecutableFile(atPath: helper.path) }
-    var canInstall: Bool {
-        fixture != nil || (persistentIdentity && bundle.resolvingSymlinksInPath().path ==
-            FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
-                .appendingPathComponent("Applications/OK Player.app").path)
+    private static func makeLifecycle(_ configuration: ZipUpdateConfiguration) -> (ZipUpdatesBridge, ZipUpdateView) {
+        guard let bridge = ZipUpdatesBridge(configuration: configuration), let view = bridge.view() else {
+            preconditionFailure("The signed ZIP lifecycle rejected the application configuration")
+        }
+        return (bridge, view)
     }
 
-    var installExplanation: String {
-        persistentIdentity ? "Move OK Player.app to ~/Applications to install in-app updates."
-            : "This build needs a signed OK Player ZIP before it can update in the app."
+    deinit { timer?.invalidate() }
+
+    func configureFixture(_ fixture: Fixture) {
+        precondition(!started && view.phase == .idle)
+        self.fixture = fixture
+        configuration.install.fixturePort = fixture.port
+        configuration.install.fixtureInstall = fixture.allowsInstall
+        configuration.preferences = ZipUpdatePreferences()
+        (bridge, view) = Self.makeLifecycle(configuration)
     }
 
     func start() {
-        guard canCheck else { return }
+        guard view.canConfigure, !started else { return }
         started = true
         automaticallyCheck()
         schedule()
@@ -84,78 +89,69 @@ final class PlayerUpdates: NSObject {
     }
 
     func automaticallyCheck() {
-        guard started, automatic, !checking, !installing,
-              lastAutomatic.map({ Date().timeIntervalSince($0) >= 5 * 60 }) ?? true else { return }
-        lastAutomatic = Date()
-        check(automatic: true)
+        if started { check(automatic: true) }
+    }
+
+    @discardableResult
+    private func dispatch(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
+        guard let next = bridge.dispatch(action, fields) else { return false }
+        view = next
+        changed?()
+        if next.notify, let offer = next.offer { available?(offer) }
+        return true
     }
 
     func setAutomatic(_ enabled: Bool) {
-        automatic = enabled
-        if fixture == nil { defaults.set(enabled, forKey: "signedUpdateAutoCheck") }
-        if automatic { automaticallyCheck() }
-        changed?()
+        guard dispatch("automatic", ["enabled": enabled]) else { return }
+        if fixture == nil { defaults?.set(view.preferences.automatic, forKey: "signedUpdateAutoCheck") }
+        automaticallyCheck()
     }
 
-    func choose(_ selected: Channel) {
-        guard selected != channel, !checking, !installing else { return }
-        channel = selected
-        if fixture == nil { defaults.set(channel.rawValue, forKey: "signedUpdateChannel") }
-        lastCheck = nil
-        offer = nil
-        skipped = false
+    func choose(_ selected: ZipUpdateChannel) {
+        guard dispatch("choose", ["channel": selected.rawValue]) else { return }
+        if fixture == nil { defaults?.set(view.preferences.channel.rawValue, forKey: "signedUpdateChannel") }
         check()
     }
 
     func skip() {
-        guard let offer, !checking, !installing else { return }
-        if fixture == nil { defaults.set(offer.build, forKey: skipKey) }
-        skipped = true
-        changed?()
+        guard dispatch("skip"), fixture == nil else { return }
+        defaults?.set(view.preferences.skippedBeta, forKey: "signedUpdateSkipped.beta")
+        defaults?.set(view.preferences.skippedStable, forKey: "signedUpdateSkipped.stable")
     }
 
-    private var skipKey: String { "signedUpdateSkipped.\(channel.rawValue)" }
-
     func check(automatic: Bool = false) {
-        guard canCheck, !checking, !installing else { return }
-        checking = true
-        problem = nil
-        changed?()
+        guard dispatch("check", ["now": Date().timeIntervalSince1970, "automatic": automatic]) else { return }
         run("check") { [weak self] result in
             guard let self else { return }
-            self.checking = false
-            self.lastCheck = Date()
+            let now = Date().timeIntervalSince1970
             do {
-                let previous = self.offer
-                let bytes = try result.get()
-                self.offer = try JSONDecoder().decode(Offer?.self, from: bytes)
-                self.skipped = self.fixture == nil
-                    && (self.offer.map { $0.build == self.defaults.string(forKey: self.skipKey) } ?? false)
-                if automatic, !self.skipped, let offer = self.offer, offer != previous {
-                    self.available?(offer)
+                let offer = try JSONSerialization.jsonObject(with: result.get(), options: .fragmentsAllowed)
+                if !self.dispatch("checked", ["now": now, "offer": offer]) {
+                    self.dispatch("check_failed", ["now": now, "detail": "The updater returned an invalid offer."])
                 }
-            } catch { self.problem = error.localizedDescription }
-            self.changed?()
+            } catch {
+                self.dispatch("check_failed", ["now": now, "detail": error.localizedDescription])
+            }
         }
     }
 
     func install() {
-        guard let offer, canInstall, !checking, !installing else { return }
-        installing = true
-        problem = nil
-        changed?()
+        guard let offer = view.offer, dispatch("install") else { return }
         run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
+                self.dispatch("ready_to_relaunch")
                 self.willRelaunch?()
                 NSApp.terminate(nil)
             case .failure(let error):
-                self.installing = false
-                self.problem = error.localizedDescription
-                self.changed?()
+                self.dispatch("install_failed", ["detail": error.localizedDescription])
             }
         }
+    }
+
+    func relaunchFailed(_ error: String) {
+        dispatch("relaunch_failed", ["detail": error, "now": Date().timeIntervalSince1970])
     }
 
     private func run(_ action: String, extra: [String] = [],
@@ -164,10 +160,10 @@ final class PlayerUpdates: NSObject {
         let output = Pipe()
         let input = Pipe()
         process.executableURL = helper
-        var args = [action, channel.rawValue, build, source, bundle.path]
+        var args = [action, view.preferences.channel.rawValue, view.build, source, bundle.path]
         if let fixture {
             args[0] = "fixture-" + action
-            args += [fixture.port, fixture.key]
+            args += [String(fixture.port), fixture.key]
         }
         process.arguments = args + extra
         process.standardOutput = output
@@ -175,9 +171,8 @@ final class PlayerUpdates: NSObject {
         process.standardInput = input
         do {
             try process.run()
-            operation = process
         } catch { finish(.failure(error)); return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async {
             let result = Result<Data, Error> {
                 let reader = output.fileHandleForReading
                 if action == "install" {
@@ -200,7 +195,6 @@ final class PlayerUpdates: NSObject {
                 return bytes
             }
             DispatchQueue.main.async {
-                self?.operation = nil
                 finish(result)
             }
         }

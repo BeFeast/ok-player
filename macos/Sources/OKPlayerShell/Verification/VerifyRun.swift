@@ -36,6 +36,7 @@ struct VerificationOptions {
         case "settings-subtitles": "subtitle_style_apply_disabled"
         case "subtitle-extended": "subtitle_secondary_guard_disabled"
         case "updates-status": "bad_manifest_signature"
+        case "settings-updates-route": "updates_search_route_disabled"
         case "audio-switcher", "subtitle-switcher": "track_pin_disabled"
         case "welcome-first-run": "welcome_focus_disabled"
         case "welcome-return": "inactive_video_visible"
@@ -168,6 +169,9 @@ struct VerificationScenario: Decodable {
         case settingsSystem = "settings_system", settingsLight = "settings_light", settingsAuto = "settings_auto"
         case settingsPlayerInput = "settings_player_input"
         case checkUpdate = "check_update"
+        case updatesRoute = "updates_route", updatesStartCheck = "updates_start_check"
+        case updatesFinishCheck = "updates_finish_check", updatesOffer = "updates_offer"
+        case updatesSkip = "updates_skip", updatesOffline = "updates_offline", updatesAbout = "updates_about"
         case checkAudioSwitcher = "check_audio_switcher", checkSubtitleSwitcher = "check_subtitle_switcher"
         case checkTrackPin = "check_track_pin"
         case tabWelcome = "tab_welcome", cancelWelcomeOpen = "cancel_welcome_open"
@@ -279,6 +283,8 @@ struct VerificationScenario: Decodable {
         case volume, speed, loading, buffering, failure, recovered
         case settingsLight = "settings_light", settingsAuto = "settings_auto", settingsPlayback = "settings_playback"
         case settingsAudio = "settings_audio"
+        case updatesChecking = "updates_checking", updatesCurrent = "updates_current"
+        case updatesAvailable = "updates_available", updatesOffline = "updates_offline"
         case mediaInformationSummary = "media_information_summary"
         case mediaInformationStreams = "media_information_streams"
         case mediaInformationStatistics = "media_information_statistics"
@@ -386,7 +392,7 @@ final class VerifyRun {
                 || scenario.id == "settings-subtitles" || scenario.id == "settings-audio"
                 || scenario.id == "settings-video" || scenario.id == "settings-advanced"
                 || scenario.id == "media-information"
-                || scenario.id == "updates-status" || scenario.id.hasPrefix("about-")
+                || scenario.id == "updates-status" || scenario.id == "settings-updates-route" || scenario.id.hasPrefix("about-")
                 || scenario.id == "welcome-private-and-drop"
                 || scenario.id == "history-privacy-retention" || scenario.id == "history-remove-trash-clear"
                 || scenario.id == "integration-browser-and-companion"
@@ -423,6 +429,7 @@ final class VerifyRun {
                 else if scenario.id == "settings-audio" { try await performAudioSettingsStep(step) }
                 else if scenario.id == "media-information" { try await performMediaInformationStep(step) }
                 else if scenario.id == "updates-status" { try await performUpdateStep(step) }
+                else if scenario.id == "settings-updates-route" { try await performUpdatesRouteStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }
                 else if scenario.id == "chapters-panel" || scenario.id == "bookmarks" { try await performChaptersStep(step) }

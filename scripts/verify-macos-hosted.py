@@ -32,6 +32,7 @@ CONTROLS = {
     "settings-subtitles": "subtitle_style_apply_disabled",
     "subtitle-extended": "subtitle_secondary_guard_disabled",
     "updates-status": "bad_manifest_signature",
+    "settings-updates-route": "updates_search_route_disabled",
     "audio-switcher": "track_pin_disabled",
     "queue-show": "queue_pin_disabled",
     "queue-edit": "queue_move_disabled",

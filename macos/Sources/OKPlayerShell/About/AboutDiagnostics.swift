@@ -32,14 +32,14 @@ struct AboutDiagnostics {
     static let projectURL = URL(string: "https://github.com/BeFeast/ok-player")!
     static let licenseURL = projectURL.appendingPathComponent("blob/main/LICENSE")
 
-    init(bundle: Bundle = .main, runtime: EngineDiagnostics?) {
+    init(bundle: Bundle = .main, runtime: EngineDiagnostics?, updates: ZipUpdateView? = nil) {
         func info(_ key: String) -> String? { bundle.object(forInfoDictionaryKey: key) as? String }
         name = info("CFBundleName") ?? "OK Player"
-        version = info("CFBundleShortVersionString")
+        version = updates?.version ?? info("CFBundleShortVersionString")
         app = [
             Row("Version", version),
-            Row("Channel", info("OKPReleaseChannel")),
-            Row("Build", info("CFBundleVersion")),
+            Row("Update channel", updates?.preferences.channel.title),
+            Row("Build", updates?.build ?? info("CFBundleVersion")),
             Row("Revision", info("OKPSourceRevision")),
             Row("License", info("OKPLicense")),
         ]
@@ -55,7 +55,7 @@ struct AboutDiagnostics {
             Row("macOS", "\(system.majorVersion).\(system.minorVersion).\(system.patchVersion)"),
             Row("AppKit", String(NSAppKitVersion.current.rawValue)),
             Row("CPU", Self.machineArchitecture()),
-            Row("Install", info("OKPPackageKind")),
+            Row("Install", updates?.installKind),
         ]
     }
 

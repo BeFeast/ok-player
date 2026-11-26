@@ -68,6 +68,7 @@ pub mod settings_navigation;
 pub mod settings_store;
 pub mod sha256sums;
 pub mod shortcuts;
+pub mod signed_update_state;
 #[cfg(feature = "signed-updates")]
 pub mod signed_updates;
 pub mod srt;

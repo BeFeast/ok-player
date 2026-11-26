@@ -74,7 +74,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var history: HistoryIntegration = HistoryIntegration(app: self)
     /// The registry commands of the menu bar and the window keys (Menu/).
     let commands = PlayerCommands()
-    let settings = PlayerSettings()
+    lazy var settings = PlayerSettings(updateDefaults: verification == nil && !smoke ? .standard : nil)
     var feedback: FeedbackPanel?
     var openURLPanel: OpenURLPanel?
     var goToTimePanel: GoToTimePanel?
@@ -455,6 +455,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateWelcome(client.store.snapshot)
         PlayerUpdates.confirmStartup()
         if let error = ProcessInfo.processInfo.environment["OKP_UPDATE_RESTART_ERROR"] {
+            settings.updates.relaunchFailed(error)
             statusLayer.show(toast: error)
         }
         if verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
