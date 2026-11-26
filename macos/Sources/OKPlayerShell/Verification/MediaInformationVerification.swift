@@ -67,6 +67,10 @@ extension VerifyRun {
                 "source_generation": panel.presentation?.generation ?? 0,
                 "video_codec": mediaInformationRow(panel.presentation?.information?.streams, "Codec",
                                                    section: "Video") ?? "",
+                "pixel_format": mediaInformationRow(panel.presentation?.information?.streams,
+                                                    "Pixel Format", section: "Video") ?? "",
+                "decoder_surface": mediaInformationRow(panel.presentation?.information?.streams,
+                                                       "Decoder Surface", section: "Video") ?? "",
             ])
         default:
             throw VerifyError("Unsupported Media Information action \(step.action.rawValue)")

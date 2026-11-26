@@ -741,16 +741,11 @@ impl RawReader {
                 .map(format_fps),
         );
         let pixel_format = self.get_string("video-params/pixelformat")?;
-        video.add_option("Pixel Format", pixel_format.clone());
-        if let Some(bit_depth) = pixel_format
-            .as_deref()
-            .and_then(bit_depth_from_pixel_format)
-        {
-            video.add("Bit Depth", format!("{bit_depth}-bit"));
-        }
-        video.add_option(
-            "Hardware Format",
-            self.get_string("video-params/hw-pixelformat")?,
+        let hardware_format = self.get_string("video-params/hw-pixelformat")?;
+        add_video_pixel_format(
+            &mut video,
+            pixel_format.as_deref(),
+            hardware_format.as_deref(),
         );
         video.add_option(
             "Color Space",
@@ -2855,6 +2850,39 @@ fn friendly_codec(codec: &str) -> String {
     }
 }
 
+fn add_video_pixel_format(
+    video: &mut InfoSection,
+    format: Option<&str>,
+    hardware_format: Option<&str>,
+) {
+    // On hardware frames, mpv reports the wrapper in pixelformat and the
+    // underlying pixel layout in hw-pixelformat, when the backend exposes it.
+    let decoder_surface = match format {
+        Some("videotoolbox" | "videotoolbox_vld") => Some("VideoToolbox"),
+        Some(
+            "vaapi" | "vdpau" | "cuda" | "drm_prime" | "dxva2_vld" | "d3d11" | "d3d11va_vld"
+            | "d3d12" | "vulkan" | "qsv",
+        ) => format,
+        _ if hardware_format.is_some() => format,
+        _ => None,
+    };
+    let pixel_format = if decoder_surface.is_some() {
+        hardware_format
+    } else {
+        hardware_format.or(format)
+    };
+
+    if let Some(pixel_format) = pixel_format {
+        video.add("Pixel Format", pixel_format);
+        if let Some(bit_depth) = bit_depth_from_pixel_format(pixel_format) {
+            video.add("Bit Depth", format!("{bit_depth}-bit"));
+        }
+    }
+    if let Some(surface) = decoder_surface {
+        video.add("Decoder Surface", surface);
+    }
+}
+
 fn bit_depth_from_pixel_format(pixel_format: &str) -> Option<u8> {
     let value = pixel_format.to_ascii_lowercase();
     if value.contains("nv12")
@@ -4711,6 +4739,41 @@ mod tests {
         // Image subtitle codecs get the curated name, not the raw ffmpeg id.
         assert_eq!(friendly_codec("hdmv_pgs_subtitle"), "PGS");
         assert_eq!(friendly_codec("dvd_subtitle"), "VobSub");
+    }
+
+    #[test]
+    fn reports_pixel_layout_and_decoder_surface_separately() {
+        let assert_rows = |format, hardware_format, expected: &[(&str, &str)]| {
+            let mut video = InfoSection::new("Video");
+            add_video_pixel_format(&mut video, format, hardware_format);
+            let rows: Vec<_> = video
+                .rows
+                .iter()
+                .map(|row| (row.label.as_str(), row.value.as_str()))
+                .collect();
+            assert_eq!(rows, expected);
+        };
+
+        assert_rows(
+            Some("videotoolbox"),
+            Some("p010"),
+            &[
+                ("Pixel Format", "p010"),
+                ("Bit Depth", "10-bit"),
+                ("Decoder Surface", "VideoToolbox"),
+            ],
+        );
+        assert_rows(
+            Some("yuv420p10le"),
+            None,
+            &[("Pixel Format", "yuv420p10le"), ("Bit Depth", "10-bit")],
+        );
+        assert_rows(
+            Some("videotoolbox"),
+            None,
+            &[("Decoder Surface", "VideoToolbox")],
+        );
+        assert_rows(None, None, &[]);
     }
 
     #[test]

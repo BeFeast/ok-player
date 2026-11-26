@@ -10,7 +10,12 @@
           { "title": "File", "rows": [{ "label": "Container", "value": "Matroska / WebM" }] }
         ],
         "streams": [
-          { "title": "Video", "rows": [{ "label": "Resolution", "value": "640 x 360" }] }
+          { "title": "Video", "rows": [
+            { "label": "Resolution", "value": "640 x 360" },
+            { "label": "Pixel Format", "value": "p010" },
+            { "label": "Bit Depth", "value": "10-bit" },
+            { "label": "Decoder Surface", "value": "VideoToolbox" }
+          ] }
         ],
         "tracks": [
           { "id": 1, "kind": "audio", "selected": true, "external": false, "default": true,
@@ -19,7 +24,7 @@
         "statistics": [
           { "title": "Performance", "rows": [{ "label": "Position", "value": "1.0 s" }] }
         ],
-        "clipboard_text": "OK Player Media Information\n\nFile\nContainer: Matroska / WebM\n\nVideo\nResolution: 640 x 360\n\nPerformance\nPosition: 1.0 s\n\nTracks\nAudio #1 · Selected · Default"
+        "clipboard_text": "OK Player Media Information\n\nFile\nContainer: Matroska / WebM\n\nVideo\nResolution: 640 x 360\nPixel Format: p010\nBit Depth: 10-bit\nDecoder Surface: VideoToolbox\n\nPerformance\nPosition: 1.0 s\n\nTracks\nAudio #1 · Selected · Default"
       }
     }
   }

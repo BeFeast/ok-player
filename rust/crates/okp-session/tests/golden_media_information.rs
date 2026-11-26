@@ -17,6 +17,9 @@ fn media_information_wire_uses_the_same_typed_projection_as_swift() {
     container.add("Container", "Matroska / WebM");
     let mut video = InfoSection::new("Video");
     video.add("Resolution", "640 x 360");
+    video.add("Pixel Format", "p010");
+    video.add("Bit Depth", "10-bit");
+    video.add("Decoder Surface", "VideoToolbox");
     let mut playback = InfoSection::new("Playback");
     playback.add("Position", "1.0 s");
     let snapshot = MediaInfo {
