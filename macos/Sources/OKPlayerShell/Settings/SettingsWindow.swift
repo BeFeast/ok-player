@@ -29,6 +29,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var audioPane: AudioSettingsPane?
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private var pictureSettings: VideoSettingsView?
+    private var advancedSettings: AdvancedSettingsView?
+    private(set) var advancedPane: AdvancedSettingsPane?
     private(set) var picturePane: PictureSettingsPane?
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
@@ -60,6 +62,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onAttemptOnlineSearch: (() -> Void)?
     var onShowAudio: (() -> Void)?
     var onAudioCommand: ((Command) -> Void)?
+    var onApplyMpvConfig: ((String) -> Void)?
     var onEditVideo: ((VideoSettingsEdit) -> Void)?
     var videoGeometryCommands: () -> [RegistryCommand] = { [] }
     var onVideoGeometryCommand: ((String) -> Void)?
@@ -183,6 +186,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
+        advancedPane = nil
         picturePane = nil
         videoPane = nil
         integrationPane = nil
@@ -262,6 +266,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             audioPane = pane
             content.setRows([pane])
             onShowAudio?()
+        } else if destination.available && selectedPage == .advanced {
+            // A newly opened editor starts at the last saved text.
+            let pane = AdvancedSettingsPane(settings: advancedSettings, problem: nil)
+            pane.onApply = { [weak self] text in self?.onApplyMpvConfig?(text) }
+            advancedPane = pane
+            content.setRows([pane])
         } else if destination.available && selectedPage == .video {
             let pane = VideoSettingsPane(view: screenshotSettings)
             pane.show(screenshotSettings, problem: screenshotProblem)
@@ -393,6 +403,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     func showSubtitlesFeedback(_ message: String?) {
         subtitlesPane?.showFeedback(message)
+    }
+
+    func showAdvancedSettings(_ view: AdvancedSettingsView?, problem: String?) {
+        advancedSettings = view
+        advancedPane?.show(view, problem: problem)
     }
 
     func showVideoSettings(_ view: VideoSettingsView?, problem: String?) {

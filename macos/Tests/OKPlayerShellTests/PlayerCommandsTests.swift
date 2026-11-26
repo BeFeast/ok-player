@@ -311,6 +311,11 @@ final class PlayerAppCommandsTests: XCTestCase {
         let help = try XCTUnwrap(models.first { $0.menu == .help })
         XCTAssertEqual(help.entries, [.command(id: "send-feedback", title: "Send Feedback…",
                                                 keyEquivalent: nil, submenu: false)])
+        guard case .advancedSettings(let advanced)? = client.query(.advancedSettings) else {
+            return XCTFail("the Advanced Settings query was not answered")
+        }
+        XCTAssertTrue(advanced.editable)
+        XCTAssertTrue(advanced.text.isEmpty)
         let next = try XCTUnwrap(rows.first { $0.id == "next-item" })
         XCTAssertTrue(next.available)
         XCTAssertFalse(next.enabled, "nothing to step to without a playlist")

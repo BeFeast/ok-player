@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "settings-advanced",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"phase": "edit", "action": "settings_shortcut"},
+    {"phase": "edit", "action": "advanced_edit"},
+    {"phase": "edit", "action": "capture", "name": "advanced-startup-pending", "expect": "settings_advanced"},
+    {"phase": "edit", "action": "advanced_reject"},
+    {"phase": "edit", "action": "capture", "name": "advanced-invalid-config", "expect": "settings_advanced"},
+    {"phase": "reset", "action": "settings_shortcut"},
+    {"phase": "reset", "action": "advanced_reset"},
+    {"phase": "reset", "action": "capture", "name": "advanced-reset-pending", "expect": "settings_advanced"},
+    {"phase": "defaults", "action": "settings_shortcut"},
+    {"phase": "defaults", "action": "advanced_defaults"},
+    {"phase": "defaults", "action": "capture", "name": "advanced-defaults", "expect": "settings_advanced"}
+  ]
+}

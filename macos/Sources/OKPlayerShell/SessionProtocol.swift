@@ -131,6 +131,7 @@ enum Command: Codable, Equatable {
     case seekDetails(action: SeekDetailsAction)
     /// Clean/subtitled screenshots, clipboard frame copy, and screenshot settings.
     case videoSettings(edit: VideoSettingsEdit)
+    case setMpvConfig(text: String)
     case screenshot(action: ScreenshotAction)
     /// Shared interval clip/GIF export configuration, execution, cancellation, and dismissal.
     case clipExport(action: ClipExportAction)
@@ -255,6 +256,7 @@ enum Query: Codable, Equatable {
     case replayCache
     /// Current screenshot format and save folder settings.
     case videoSettings
+    case advancedSettings
     case screenshotSettings
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
@@ -306,6 +308,7 @@ enum QueryResult: Codable, Equatable {
     case integrationStatus(status: IntegrationStatusView)
     case replayCache(replayCache: ReplayCacheView)
     case videoSettings(settings: VideoSettingsView)
+    case advancedSettings(settings: AdvancedSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
     case subtitleSearch(search: SubtitleSearchView)

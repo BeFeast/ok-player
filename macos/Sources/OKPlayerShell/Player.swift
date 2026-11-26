@@ -333,6 +333,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.commands.registry.filter { $0.menu == .video } ?? []
         }
         settings.onVideoGeometryCommand = { [weak self] id in _ = self?.commands.run(id) }
+        if verification?.control == "mpv_config_live_apply_disabled" {
+            settings.skipMpvConfigApply = { $0 == "deband=yes" }
+        }
         settings.connect(client)
         behaviour.connect(client) { [weak self] in self?.togglePause() }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }

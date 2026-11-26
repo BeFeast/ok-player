@@ -15,6 +15,7 @@ final class PlayerSettings {
     private var audioProblem: String?
     private(set) var videoSettings: VideoSettingsView?
     private var videoProblem: String?
+    var skipMpvConfigApply: (String) -> Bool = { _ in false }
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
@@ -59,6 +60,26 @@ final class PlayerSettings {
             videoSettings = view
         }
         window?.showVideoSettings(videoSettings, problem: videoProblem)
+    }
+
+    private func refreshAdvancedSettings(problem: String? = nil) {
+        var settings: AdvancedSettingsView?
+        if case .advancedSettings(let view)? = client?.query(.advancedSettings) {
+            settings = view
+        }
+        window?.showAdvancedSettings(settings, problem: problem)
+    }
+
+    private func applyMpvConfig(_ text: String) {
+        guard !skipMpvConfigApply(text) else { return }
+        switch client?.dispatch(.setMpvConfig(text: text)) {
+        case .applied?, .noOp?:
+            refreshAdvancedSettings()
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshAdvancedSettings(problem: message)
+        default:
+            refreshAdvancedSettings(problem: "Could not apply mpv.conf.")
+        }
     }
 
     private func editVideo(_ edit: VideoSettingsEdit) {
@@ -133,6 +154,7 @@ final class PlayerSettings {
             made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
             made.onShowAudio = { [weak self] in self?.refreshAudio() }
             made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
+            made.onApplyMpvConfig = { [weak self] text in self?.applyMpvConfig(text) }
             made.onEditVideo = { [weak self] edit in self?.editVideo(edit) }
             made.videoGeometryCommands = { [weak self] in self?.videoGeometryCommands() ?? [] }
             made.onVideoGeometryCommand = { [weak self] id in self?.onVideoGeometryCommand?(id) }
@@ -162,6 +184,7 @@ final class PlayerSettings {
             made.center()
             if rememberFrame { _ = made.setFrameAutosaveName("OKPlayerSettings") }
             window = made
+            refreshAdvancedSettings()
         } else {
             window?.showTheme(state.theme, problem: nil)
             window?.showPlayback(playback, problem: nil)

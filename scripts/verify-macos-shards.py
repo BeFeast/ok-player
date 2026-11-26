@@ -44,6 +44,8 @@ MEASURED_TASK_SECONDS = {
     "settings-subtitles-negative": 40.0,
     "settings-video": 33.0,
     "settings-video-negative": 26.0,
+    "settings-advanced": 38.0,
+    "settings-advanced-negative": 38.0,
     "history-page-negative": 48.3,
     "open-youtube": 48.0,
     "osc-seek-and-ab-negative": 47.6,

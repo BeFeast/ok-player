@@ -42,7 +42,7 @@ const PROTECTED_MPV_OPTIONS: &[&str] = &[
 // Session settings accept only specific tuning options. Profiles, file paths,
 // filters, list mutation aliases, scripts, input bindings and external tools
 // must never reach libmpv from a settings snippet.
-const SUPPORTED_ADVANCED_OPTIONS: &[&str] = &[
+pub const SUPPORTED_ADVANCED_OPTIONS: &[&str] = &[
     "audio-pitch-correction",
     "cache",
     "cache-pause",

@@ -1,6 +1,10 @@
 //! The saved snippet and its application to the current playback engine.
 
-use okp_core::raw_mpv_config::{RawMpvOption, parse_advanced_mpv_config, startup_options};
+use std::collections::VecDeque;
+
+use okp_core::raw_mpv_config::{
+    RawMpvOption, SUPPORTED_ADVANCED_OPTIONS, parse_advanced_mpv_config, startup_options,
+};
 use okp_core::settings_store::SettingsStore;
 use okp_mpv::Mpv;
 use serde::{Deserialize, Serialize};
@@ -16,6 +20,8 @@ pub struct AdvancedSettingsView {
     pub restart_required: bool,
     pub active_deband: Option<String>,
     pub startup_problem: Option<String>,
+    pub supported_options: Vec<String>,
+    pub log: Vec<String>,
 }
 
 #[derive(Default)]
@@ -24,6 +30,7 @@ pub(crate) struct AdvancedConfig {
     baseline_deband: Option<String>,
     active_deband: Option<String>,
     startup_problem: Option<String>,
+    log: VecDeque<String>,
 }
 
 pub(crate) fn validate(text: &str) -> Result<Vec<RawMpvOption>, String> {
@@ -59,6 +66,13 @@ impl AdvancedConfig {
             config.startup_problem = Some(format!("Could not apply saved debanding: {error}"));
         }
         config.active_deband = engine.deband_option();
+        if let Some(problem) = &config.startup_problem {
+            config
+                .log
+                .push_back(format!("Saved mpv.conf could not be applied. {problem}"));
+        } else if !options.is_empty() {
+            config.log.push_back("Loaded saved mpv.conf.".to_owned());
+        }
         config
     }
 
@@ -72,10 +86,35 @@ impl AdvancedConfig {
             restart_required,
             active_deband: self.active_deband.clone(),
             startup_problem: self.startup_problem.clone(),
+            supported_options: SUPPORTED_ADVANCED_OPTIONS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            log: self.log.iter().cloned().collect(),
         }
     }
 
     pub(crate) fn edit(
+        &mut self,
+        engine: &dyn Engine,
+        store: Option<&mut SettingsStore>,
+        text: &str,
+    ) -> DispatchResult {
+        let result = self.apply(engine, store, text);
+        let entry = match &result {
+            DispatchResult::Applied {} if text.trim().is_empty() => "Reset mpv.conf.".to_owned(),
+            DispatchResult::Applied {} => "Saved mpv.conf.".to_owned(),
+            DispatchResult::Rejected { message, .. } => message.clone(),
+            _ => return result,
+        };
+        if self.log.len() == 8 {
+            self.log.pop_front();
+        }
+        self.log.push_back(entry);
+        result
+    }
+
+    fn apply(
         &mut self,
         engine: &dyn Engine,
         store: Option<&mut SettingsStore>,
@@ -111,11 +150,12 @@ impl AdvancedConfig {
         match SettingsStore::edit_raw_mpv_config_at(store.path().to_owned(), text) {
             Ok((updated, changed)) => {
                 *store = updated;
-                if live_change.is_some() {
+                let applied_live = live_change.is_some();
+                if applied_live {
                     self.active_deband = engine.deband_option();
                 }
                 self.startup_problem = None;
-                if changed || live_change.is_some() {
+                if changed || applied_live {
                     DispatchResult::Applied {}
                 } else {
                     DispatchResult::NoOp {}
@@ -207,7 +247,11 @@ mod tests {
                 ),
                 "{bad}"
             );
-            assert_eq!(view(&session), valid);
+            let after = view(&session);
+            assert_eq!(after.text, valid.text);
+            assert_eq!(after.active_deband, valid.active_deband);
+            assert_eq!(after.restart_required, valid.restart_required);
+            assert!(after.log.last().unwrap().starts_with("Line 2:"));
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         drop(session);

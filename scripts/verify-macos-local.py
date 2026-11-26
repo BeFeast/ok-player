@@ -48,6 +48,7 @@ QUEUE_CONTROLS = {
 SETTINGS = "settings-shell-appearance"
 PLAYBACK_SETTINGS = "settings-playback"
 SUBTITLE_SETTINGS = "settings-subtitles"
+ADVANCED_SETTINGS = "settings-advanced"
 UPDATES = "updates-status"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
@@ -56,6 +57,7 @@ ABOUT_CONTROLS = {
 SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
 PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
 SUBTITLE_SETTINGS_PHASES = ("edit", "relaunch")
+ADVANCED_SETTINGS_PHASES = ("edit", "reset", "defaults")
 LEGACY_SETTINGS = {
     "version": 1,
     "appearance": {"theme": " Dark ", "accent_source": "System"},
@@ -134,6 +136,7 @@ ACTION_CONTROLS = {
     SUBTITLE_SETTINGS: ("subtitle_style_apply_disabled", {"settings_subtitles:rendered_style_pixels"}),
     "settings-audio": ("audio_normalization_command_ignored", {"settings_audio:observed_normalization"}),
     "settings-video": ("video_rotation_disabled", {"settings_video:rendered_rotation"}),
+    ADVANCED_SETTINGS: ("mpv_config_live_apply_disabled", {"settings_advanced:live_deband"}),
 }
 CONTROLS = {
     **TRACK_CONTROLS,
@@ -244,6 +247,8 @@ def read_scenario(path):
     if path.stem == "settings-video":
         actions.update({"settings_shortcut", "video_settings_picture", "video_settings_geometry",
                         "video_settings_file_scope"})
+    if path.stem == ADVANCED_SETTINGS:
+        actions.update({"settings_shortcut", "advanced_edit", "advanced_reject", "advanced_reset", "advanced_defaults"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem in ABOUT_CONTROLS:
@@ -261,6 +266,8 @@ def read_scenario(path):
             raise ValueError("Playback Settings steps require a relaunch phase")
         if spec["id"] == SUBTITLE_SETTINGS and step.get("phase") not in SUBTITLE_SETTINGS_PHASES:
             raise ValueError("Subtitle Settings steps require a relaunch phase")
+        if spec["id"] == ADVANCED_SETTINGS and step.get("phase") not in ADVANCED_SETTINGS_PHASES:
+            raise ValueError("Advanced Settings steps require a relaunch phase")
         if spec["id"] == BOOKMARKS and step.get("phase") not in BOOKMARKS_PHASES:
             raise ValueError("Bookmarks steps require a relaunch phase")
         if step["action"] not in actions:
@@ -289,7 +296,7 @@ def read_scenario(path):
                                            "subtitle_extended", "subtitle_search",
                                            "settings_subtitles", "subtitle_styled_frame",
                                            "save_video_progress", "save_video_completed", "video_settings",
-                                           "video_rotated_frame", "video_fitted_frame"}
+                                           "video_rotated_frame", "video_fitted_frame", "settings_advanced"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
@@ -2217,6 +2224,50 @@ def run_bookmarks_appearance(executable, scenario, video, profile, output, folde
     }
 
 
+def run_advanced_settings_appearance(executable, scenario, video, profile, output, folder, appearance,
+                                     negative_control):
+    path = profile / "config/settings.json"
+    initial = {
+        "version": 2,
+        "appearance": {"theme": "Auto"},
+        "video": {"hwdec": True},
+        "advanced": {"mpv_conf": "# Earlier setting\ndeband=no\n", "keybindings": "play-pause=P"},
+        "profile_extension": {"keep": True},
+    }
+    path.write_text(json.dumps(initial), encoding="utf-8")
+    phases = []
+    for phase in ADVANCED_SETTINGS_PHASES:
+        phase_dir = folder / phase
+        phase_dir.mkdir()
+        result = run_process(executable, scenario, video, profile, output, phase_dir,
+                             appearance, negative_control, phase)
+        if result["status"] not in {"passed", "failed"}:
+            return result
+        phases.append(result)
+
+    final = phases[-1]
+    if (len({case["pid"] for case in phases}) != len(phases)
+            or any(case.get("source_sha") != final.get("source_sha")
+                   or case.get("control") != final.get("control") for case in phases)):
+        return {**final, "status": "error", "error": "Advanced Settings phases did not relaunch the same build"}
+
+    after = json.loads(path.read_text(encoding="utf-8"))
+    preserved = (all(after.get(key) == initial[key] for key in ("appearance", "video", "profile_extension"))
+                 and after.get("advanced") == {"keybindings": initial["advanced"]["keybindings"]})
+    failures = [failure for case in phases for failure in case["assertion_failures"]]
+    if not preserved:
+        failures.append("settings_advanced:reset_scope")
+    return {
+        **final, "status": "failed" if failures else "passed",
+        "exit_code": int(bool(failures)),
+        "processes": [{"pid": case["pid"], "phase": case["phase"], "status": case["status"],
+                       "exit_code": case["exit_code"]} for case in phases],
+        "profile_preserved": preserved,
+        "assertion_failures": failures,
+        "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
+    }
+
+
 def run_appearance(executable, scenario, video, temporary, output, appearance, negative_control, ffmpeg=None):
     folder = output / appearance
     folder.mkdir()
@@ -2265,6 +2316,10 @@ def run_appearance(executable, scenario, video, temporary, output, appearance, n
             "assertion_failures": failures,
             "checkpoints": [checkpoint for case in phases for checkpoint in case["checkpoints"]],
         }
+    if scenario.stem == ADVANCED_SETTINGS:
+        return run_advanced_settings_appearance(
+            executable, scenario, video, profile, output, folder, appearance, negative_control
+        )
     if scenario.stem == PLAYBACK_SETTINGS:
         return run_playback_settings_appearance(
             executable, scenario, video, profile, output, folder, appearance, negative_control
@@ -2416,7 +2471,8 @@ def main():
                 if not all(expected_failures <= set(result["assertion_failures"])
                            for result in receipt["appearances"]):
                     receipt.update(status="error", error="Negative control did not expose all expected failures in both themes")
-                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, "subtitle-extended", "settings-video",
+                if spec["id"] in {SETTINGS, PLAYBACK_SETTINGS, SUBTITLE_SETTINGS, ADVANCED_SETTINGS,
+                                  "subtitle-extended", "settings-video",
                                   *ABOUT_CONTROLS, *QUEUE_CONTROLS, *HISTORY_CONTROLS,
                                   *CHAPTERS_CONTROLS, "compact-music", "lyrics-sidecar", "lyrics-lookup",
                                   "capture-clean-and-subtitled", "save-online-video", "settings-audio"} and any(
