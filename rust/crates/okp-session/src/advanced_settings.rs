@@ -202,7 +202,7 @@ mod tests {
     fn invalid_or_conflicting_edit_keeps_last_valid_options_across_restart_and_reset() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");
-        std::fs::write(&path, r#"{"version":2,"advanced":{"keybindings":"play-pause=P"},"video":{"hwdec":true},"extension":{"keep":true}}"#).unwrap();
+        std::fs::write(&path, r#"{"version":2,"advanced":{"keybindings":"play-pause=P"},"video":{"hwdec":"auto-safe"},"extension":{"keep":true}}"#).unwrap();
         let config = SessionConfig {
             schema_version: SCHEMA_VERSION,
             app: AppIdentity::macos(),
@@ -254,6 +254,18 @@ mod tests {
             assert!(after.log.last().unwrap().starts_with("Line 2:"));
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
+        std::fs::write(&path, "{ incomplete profile").unwrap();
+        assert!(matches!(
+            apply(&session, "deband=no"),
+            DispatchResult::Rejected { message, .. } if message.starts_with("Could not save mpv.conf")
+        ));
+        assert_eq!(view(&session).active_deband.as_deref(), Some("yes"));
+        assert_eq!(view(&session).text, config_text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ incomplete profile"
+        );
+        std::fs::write(&path, before).unwrap();
         drop(session);
 
         let session = Session::new(&config).unwrap();
@@ -271,7 +283,7 @@ mod tests {
         let document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(document["advanced"]["keybindings"], "play-pause=P");
-        assert_eq!(document["video"]["hwdec"], true);
+        assert_eq!(document["video"]["hwdec"], "auto-safe");
         assert_eq!(document["extension"]["keep"], true);
         assert!(document["advanced"].get("mpv_conf").is_none());
         drop(session);

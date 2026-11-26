@@ -2230,7 +2230,7 @@ def run_advanced_settings_appearance(executable, scenario, video, profile, outpu
     initial = {
         "version": 2,
         "appearance": {"theme": "Auto"},
-        "video": {"hwdec": True},
+        "video": {"hwdec": "auto-safe"},
         "advanced": {"mpv_conf": "# Earlier setting\ndeband=no\n", "keybindings": "play-pause=P"},
         "profile_extension": {"keep": True},
     }
