@@ -59,9 +59,16 @@ extension VerifyRun {
             try await verifyPictureControls()
         case .videoSettingsGeometry:
             try await verifyRenderedGeometry()
+        case .videoSettingsFileScope:
+            try await verifyFileScopeAndShowHDR()
         case .capture:
             guard let name = step.name else { throw VerifyError("Missing Video Settings checkpoint name") }
-            try await captureVideoSettings(name)
+            switch step.expect {
+            case .videoSettings: try await captureVideoSettings(name)
+            case .videoRotatedFrame: try await captureRotatedFrame(name)
+            case .videoFittedFrame: try await captureFittedFrame(name)
+            default: throw VerifyError("Unsupported Video Settings checkpoint")
+            }
         default:
             throw VerifyError("Unsupported Video Settings step")
         }
@@ -115,7 +122,7 @@ extension VerifyRun {
 
     private func verifyRenderedGeometry() async throws {
         guard let settings = app.settings.window, let pane = settings.picturePane,
-              let window = app.window, let video = app.video else {
+              let window = app.window else {
             throw VerifyError("Player or Video Settings missing")
         }
         settings.close()
@@ -154,15 +161,34 @@ extension VerifyRun {
         try runGeometry("reset-video", in: pane)
 
         try runGeometry("rotate-clockwise", in: pane)
-        guard let rotated = try await renderedPicture(matching: { !$0.marker.isEmpty && abs($0.aspect - 9 / 16) < 0.04 }) else {
-            checkVideo(false, "rendered_rotation")
-            return
-        }
-        try savePicture(rotated, name: "player-rotated-frame")
-        try await wait("the session reports rotated display dimensions") {
-            self.snapshot.video.map { abs($0.displayAspect - 9 / 16) < 0.04 } == true
-        }
+    }
 
+    private func captureRotatedFrame(_ name: String) async throws {
+        let rotated = try await renderedPicture { !$0.marker.isEmpty && abs($0.aspect - 9 / 16) < 0.04 }
+        videoRotationVerified = rotated != nil
+        checkVideo(videoRotationVerified, "rendered_rotation")
+        try await saveGeometryCheckpoint(name, evidence: rotated)
+    }
+
+    private func captureFittedFrame(_ name: String) async throws {
+        guard let window = app.window, let video = app.video else {
+            throw VerifyError("Player or video renderer missing", blocked: true)
+        }
+        var fittedFrame: PictureEvidence?
+        if videoRotationVerified {
+            let dimensionsReported = try await waitUntil(timeout: 10) {
+                self.snapshot.video.map { abs($0.displayAspect - 9 / 16) < 0.04 } == true
+            }
+            checkVideo(dimensionsReported, "rotated_display_dimensions")
+            if dimensionsReported {
+                fittedFrame = try await verifyWindowFit(window, video: video)
+            }
+        }
+        let width = Int((video.bounds.width * 2).rounded()), height = Int((video.bounds.height * 2).rounded())
+        try await saveGeometryCheckpoint(name, evidence: fittedFrame, width: width, height: height)
+    }
+
+    private func verifyWindowFit(_ window: NSWindow, video: VideoView) async throws -> PictureEvidence? {
         window.contentView?.layoutSubtreeIfNeeded()
         let before = window.frame
         guard let area = window.screen?.visibleFrame, let controller = app.windowBehaviour else {
@@ -184,27 +210,31 @@ extension VerifyRun {
             return sizeFits && window.frame.height > before.height + 20 && area.contains(window.frame)
         }
         checkVideo(fitted, "actual_window_fit")
-        if fitted {
-            let width = Int((video.bounds.width * 2).rounded()), height = Int((video.bounds.height * 2).rounded())
-            let fittedFrame = try await renderedPicture(width: width, height: height) {
-                abs($0.aspect - portraitRatio) < 0.01 && $0.picture.height >= CGFloat(height - 4)
-                    && abs($0.picture.midX - CGFloat(width) / 2) < 3
-                    && (needsPillarbox ? $0.picture.width < CGFloat(width - 4) : $0.picture.width >= CGFloat(width - 6))
-            }
-            checkVideo(fittedFrame != nil, "fitted_frame_matches_video_area")
-            if let fittedFrame { try savePicture(fittedFrame, name: "player-fitted-frame") }
+        guard fitted else { return nil }
+        let width = Int((video.bounds.width * 2).rounded()), height = Int((video.bounds.height * 2).rounded())
+        let fittedFrame = try await renderedPicture(width: width, height: height) {
+            abs($0.aspect - portraitRatio) < 0.01 && $0.picture.height >= CGFloat(height - 4)
+                && abs($0.picture.midX - CGFloat(width) / 2) < 3
+                && (needsPillarbox ? $0.picture.width < CGFloat(width - 4) : $0.picture.width >= CGFloat(width - 6))
         }
+        checkVideo(fittedFrame != nil, "fitted_frame_matches_video_area")
+        return fittedFrame
+    }
 
+    private func verifyFileScopeAndShowHDR() async throws {
         let directory = options.fixture.deletingLastPathComponent()
-        try await loadGeometryFixture(directory.appendingPathComponent("video-settings-second.mp4"))
-        let fresh = try await renderedPicture { abs($0.aspect - landscape.aspect) < 0.05 }
-        checkVideo(fresh != nil && geometryItem("reset-video", pane)?.isEnabled == false, "fresh_file_geometry")
-        try await loadGeometryFixture(options.fixture)
-        let restored = try await renderedPicture { abs($0.aspect - rotated.aspect) < 0.05 }
-        checkVideo(restored != nil && geometryItem("reset-video", pane)?.isEnabled == true, "restored_file_geometry")
-        try runGeometry("reset-video", in: pane)
-        let reset = try await renderedPicture { abs($0.aspect - landscape.aspect) < 0.05 }
-        checkVideo(reset != nil, "rendered_reset")
+        if videoRotationVerified {
+            guard let pane = app.settings.window?.picturePane else { throw VerifyError("Video Settings missing") }
+            try await loadGeometryFixture(directory.appendingPathComponent("video-settings-second.mp4"))
+            let fresh = try await renderedPicture { abs($0.aspect - 16 / 9) < 0.05 }
+            checkVideo(fresh != nil && geometryItem("reset-video", pane)?.isEnabled == false, "fresh_file_geometry")
+            try await loadGeometryFixture(options.fixture)
+            let restored = try await renderedPicture { abs($0.aspect - 9 / 16) < 0.05 }
+            checkVideo(restored != nil && geometryItem("reset-video", pane)?.isEnabled == true, "restored_file_geometry")
+            try runGeometry("reset-video", in: pane)
+            let reset = try await renderedPicture { abs($0.aspect - 16 / 9) < 0.05 }
+            checkVideo(reset != nil, "rendered_reset")
+        }
 
         try await loadGeometryFixture(directory.appendingPathComponent("video-settings-hdr.mp4"))
         try await wait("HDR source readback from libmpv") {
@@ -212,7 +242,6 @@ extension VerifyRun {
             return view.sourceDynamicRange?.hasPrefix("HDR (PQ") == true
         }
         app.settings.show(page: .video, rememberFrame: false)
-        try await captureVideoSettings("settings-video-hdr")
     }
 
     private func loadGeometryFixture(_ url: URL) async throws {
@@ -273,14 +302,25 @@ extension VerifyRun {
         ])
     }
 
-    private func savePicture(_ evidence: PictureEvidence, name: String) throws {
-        let png = NSBitmapImageRep(cgImage: evidence.image).representation(using: .png, properties: [:])
+    private func saveGeometryCheckpoint(_ name: String, evidence: PictureEvidence?,
+                                        width: Int = 768, height: Int = 432) async throws {
+        // A failed geometry assertion still needs a checkpoint of the frame that was drawn.
+        let frame: PictureEvidence
+        if let evidence {
+            frame = evidence
+        } else {
+            guard let drawn = try await renderedPicture(width: width, height: height, matching: { _ in true }) else {
+                throw VerifyError("The geometry checkpoint has no rendered picture", blocked: true)
+            }
+            frame = drawn
+        }
+        let png = NSBitmapImageRep(cgImage: frame.image).representation(using: .png, properties: [:])
         guard SmokeSnapshots.write(png, in: options.output.path, as: name) else {
             throw VerifyError("Could not write the rendered geometry evidence")
         }
         observations.append([
             "name": name, "png": "\(name).png", "capture": "libmpv_fbo_2x",
-            "image_bounds": dimensions(evidence.picture), "marker_bounds": dimensions(evidence.marker),
+            "image_bounds": dimensions(frame.picture), "marker_bounds": dimensions(frame.marker),
             "window_frame": dimensions(app.window.frame),
         ])
     }

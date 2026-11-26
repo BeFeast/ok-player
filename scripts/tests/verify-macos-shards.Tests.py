@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "verify-macos-shards.py"
@@ -181,6 +182,44 @@ class DiscoveryAndShardingTests(unittest.TestCase):
             shards = shards_mod.plan_shards(tasks, 2)
             self.assertEqual({t.task_id for b in shards for t in b},
                              {"brand-new-slice", "brand-new-slice-negative", "another-new-slice"})
+
+
+class LocalCheckpointTests(unittest.TestCase):
+    def test_video_settings_accepts_the_five_ordered_checkpoints_in_both_modes(self):
+        verifier = shards_mod.load_local_verifier(ROOT)
+        scenario = ROOT / "macos" / "verification" / "settings-video.json"
+        names = [
+            "settings-video-picture", "settings-video-screenshots",
+            "player-rotated-frame", "player-fitted-frame", "settings-video-hdr",
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch)
+            for appearance in ("light", "dark"):
+                for negative in (False, True):
+                    with self.subTest(appearance=appearance, negative=negative):
+                        folder = output / f"{appearance}-{int(negative)}"
+                        folder.mkdir()
+                        status = "failed" if negative else "passed"
+                        checkpoints = []
+                        for name in names:
+                            png = f"{name}.png"
+                            (folder / png).write_bytes(name.encode())
+                            checkpoints.append({"name": name, "png": png})
+                        (folder / "app-result.json").write_text(json.dumps({
+                            "status": status,
+                            "checkpoints": checkpoints,
+                            "assertion_failures": ["settings_video:rendered_rotation"] if negative else [],
+                        }), encoding="utf-8")
+                        with patch.object(verifier.subprocess, "run", return_value=subprocess.CompletedProcess([], int(negative))):
+                            result = verifier.run_process(
+                                Path("test-app"), scenario, Path("test-fixture"), folder / "profile",
+                                output, folder, appearance, negative,
+                            )
+
+                        self.assertEqual(result["status"], status, result.get("error"))
+                        self.assertEqual([point["name"] for point in result["checkpoints"]], names)
+                        for point in result["checkpoints"]:
+                            self.assertEqual(point["png_sha256"], verifier.digest(output / point["png"]))
 
 
 class PlanCliTests(unittest.TestCase):

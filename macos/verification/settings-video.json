@@ -8,6 +8,10 @@
     {"action": "video_settings_picture"},
     {"action": "capture", "name": "settings-video-picture", "expect": "video_settings"},
     {"action": "capture", "name": "settings-video-screenshots", "expect": "video_settings"},
-    {"action": "video_settings_geometry"}
+    {"action": "video_settings_geometry"},
+    {"action": "capture", "name": "player-rotated-frame", "expect": "video_rotated_frame"},
+    {"action": "capture", "name": "player-fitted-frame", "expect": "video_fitted_frame"},
+    {"action": "video_settings_file_scope"},
+    {"action": "capture", "name": "settings-video-hdr", "expect": "video_settings"}
   ]
 }

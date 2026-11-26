@@ -158,6 +158,7 @@ struct VerificationScenario: Decodable {
         case openBuffer = "open_buffer", releaseBuffer = "release_buffer"
         case checkFailureActions = "check_failure_actions", checkStale = "check_stale"
         case videoSettingsPicture = "video_settings_picture", videoSettingsGeometry = "video_settings_geometry"
+        case videoSettingsFileScope = "video_settings_file_scope"
         case settingsShortcut = "settings_shortcut", settingsContext = "settings_context"
         case settingsLegacy = "settings_legacy", settingsSearch = "settings_search", settingsResize = "settings_resize"
         case settingsSystem = "settings_system", settingsLight = "settings_light", settingsAuto = "settings_auto"
@@ -296,6 +297,7 @@ struct VerificationScenario: Decodable {
         case subtitleExtended = "subtitle_extended"
         case subtitleSearch = "subtitle_search"
         case videoSettings = "video_settings"
+        case videoRotatedFrame = "video_rotated_frame", videoFittedFrame = "video_fitted_frame"
         case settingsSubtitles = "settings_subtitles"
         case subtitleStyledFrame = "subtitle_styled_frame"
         case saveVideoProgress = "save_video_progress"
@@ -334,6 +336,7 @@ final class VerifyRun {
     var miniOriginal: (frame: CGRect, level: NSWindow.Level, id: Int, media: MediaSource?, client: SessionClient)?
     var miniChecks: [[String: Any]] = []
     var lyricsDeepScrollOffset: CGFloat = 0
+    var videoRotationVerified = false
     private var visibleCueBottom: CGFloat?
     private var hiddenCueBottom: CGFloat?
     private var compositorStatus = "not_probed"

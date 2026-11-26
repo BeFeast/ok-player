@@ -242,7 +242,8 @@ def read_scenario(path):
         actions.update({"settings_shortcut", "subtitle_settings_open_and_live_style",
                         "subtitle_settings_autoload_and_scope", "subtitle_settings_verify_relaunch"})
     if path.stem == "settings-video":
-        actions.update({"settings_shortcut", "video_settings_picture", "video_settings_geometry"})
+        actions.update({"settings_shortcut", "video_settings_picture", "video_settings_geometry",
+                        "video_settings_file_scope"})
     if path.stem == UPDATES:
         actions.add("check_update")
     if path.stem in ABOUT_CONTROLS:
@@ -287,7 +288,8 @@ def read_scenario(path):
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
                                            "settings_subtitles", "subtitle_styled_frame",
-                                           "save_video_progress", "save_video_completed", "video_settings"}
+                                           "save_video_progress", "save_video_completed", "video_settings",
+                                           "video_rotated_frame", "video_fitted_frame"}
                     or not step.get("name", "").replace("-", "").isalnum()):
                 raise ValueError("Invalid capture checkpoint")
         if step["action"] == "check_subtitle_menu":
