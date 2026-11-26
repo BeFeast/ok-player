@@ -2,9 +2,8 @@ import AppKit
 import XCTest
 @testable import OKPlayerShell
 
-@MainActor
 final class AudioSettingsTests: XCTestCase {
-    nonisolated static let fixtures = [
+    static let fixtures = [
         "audio_settings/command-delay.json", "audio_settings/query.json",
         "audio_settings/reply.json", "audio_settings/event.json",
     ]
@@ -28,6 +27,7 @@ final class AudioSettingsTests: XCTestCase {
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object("audio_settings/reply.json"))
     }
 
+    @MainActor
     func testPaneRendersObservedControlsAndSendsFileLocalAndGlobalEdits() throws {
         _ = NSApplication.shared
         let reply = try GoldenFixtures.decode(QueryReply.self, "audio_settings/reply.json")
@@ -80,6 +80,7 @@ final class AudioSettingsTests: XCTestCase {
         XCTAssertTrue(pane.problemLabel.isHidden)
     }
 
+    @MainActor
     private func send(_ control: NSControl) {
         guard let action = control.action else { return XCTFail("Audio control has no action") }
         XCTAssertTrue(NSApp.sendAction(action, to: control.target, from: control))

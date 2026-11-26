@@ -142,7 +142,7 @@ extension VerifyRun {
 
     private func captureAudioSettings(_ name: String) async throws {
         let pane = try audioSettingsPane()
-        guard let window = pane.window, let root = window.contentView else {
+        guard let window = app.settings.window, let root = window.contentView else {
             throw VerifyError("Audio Settings has no content view")
         }
         window.makeKeyAndOrderFront(nil)
