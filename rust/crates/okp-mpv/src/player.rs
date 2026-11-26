@@ -1495,6 +1495,9 @@ impl Mpv {
         self.set_option("hwdec", hwdec)?;
         // Clients that do not run an event pump keep native mpv discovery.
         self.set_option("sub-auto", "exact")?;
+        // Auto honors an embedded track marked as default. libmpv 0.36, used
+        // by the macOS bundle, defaults to disabling this fallback.
+        self.set_option_if_supported("subs-fallback", "default")?;
         self.discover_sidecars = !options
             .iter()
             .any(|(name, _)| name == "sub-auto" || name.starts_with("sub-file-paths"));

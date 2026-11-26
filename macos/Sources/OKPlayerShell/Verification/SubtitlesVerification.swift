@@ -90,23 +90,25 @@ extension VerifyRun {
         let dual = options.fixture
         let before = swaps
         app.application(NSApp, open: [dual])
-        try await wait("dual-track subtitle fixture playing with 2 subtitle tracks") {
+        try await wait("dual-track fixture playing with an active embedded subtitle") {
             self.snapshot.source?.location == dual.path &&
                 self.snapshot.status == .playing &&
                 self.swaps > before &&
-                self.snapshot.tracks.filter { $0.kind == .subtitle }.count >= 2
+                self.snapshot.tracks.filter { $0.kind == .subtitle && !$0.external }.count == 2 &&
+                self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected && $0.lang == "eng" }
         }
-        try await wait("OSC auto-hidden so baseline style is unobscured") {
-            !self.app.osc.isRevealed
+        try await wait("played through the opening embedded subtitle packet") {
+            (self.snapshot.timePos ?? -1) >= 2.5
         }
         _ = app.client?.dispatch(.setPaused(paused: true))
         try await wait("dual-track fixture paused") { self.snapshot.status == .paused }
-        _ = app.client?.dispatch(.seek(seconds: 2.5, mode: .absolute, precision: .exact))
-        try await wait("positioned inside cue 1") { abs((self.snapshot.timePos ?? -1) - 2.5) < 0.4 }
 
         // Wait for opening English cue to render in Default white style.
         let defaultFrame = try await waitForSubtitleFrame(label: "Default white caption") {
             $0.glyphPixels > 80 && $0.yellowGlyphPixels < 25
+        }
+        if defaultFrame.glyphPixels <= 80 || defaultFrame.yellowGlyphPixels >= 25 {
+            failures.append("subtitle_extended:default_white_pixels")
         }
         let defaultDarkBox = defaultFrame.darkBoxPixels
 
@@ -123,7 +125,7 @@ extension VerifyRun {
         let contrastFrame = try await waitForSubtitleFrame(label: "Contrast dark box caption") {
             $0.glyphPixels > 80 && $0.darkBoxPixels > defaultDarkBox + 120
         }
-        if contrastFrame.darkBoxPixels <= defaultDarkBox + 120 {
+        if contrastFrame.glyphPixels <= 80 || contrastFrame.darkBoxPixels <= defaultDarkBox + 120 {
             failures.append("subtitle_extended:contrast_box_pixels")
         }
 
@@ -175,6 +177,19 @@ extension VerifyRun {
             let selectedSecondary = updated.secondaryTracks.first(where: \.selected)?.id
             return selectedPrimary == primaryID && selectedSecondary == secondaryTargetID
         }
+        // Replay both subtitle packets. The secondary track was selected while
+        // paused inside the cue and its packet may not have been decoded yet.
+        let beforeReplay = swaps
+        _ = app.client?.dispatch(.seek(seconds: 0.25, mode: .absolute, precision: .exact))
+        try await wait("rewound before the primary and secondary subtitle packets") {
+            abs((self.snapshot.timePos ?? -1) - 0.25) < 0.1 && self.swaps > beforeReplay
+        }
+        _ = app.client?.dispatch(.setPaused(paused: false))
+        try await wait("played through both embedded subtitle packets") {
+            self.snapshot.status == .playing && (self.snapshot.timePos ?? -1) >= 2.5
+        }
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused inside the overlapping subtitle cues") { self.snapshot.status == .paused }
         app.tracks.refreshPanel()
         let dualFrame = try await waitForSubtitleFrame(label: "primary and secondary cues both rendered") {
             $0.upperGlyphPixels > 80 && $0.glyphPixels - $0.upperGlyphPixels > 80
@@ -348,7 +363,7 @@ extension VerifyRun {
         let contrast = try await waitForSubtitleFrame(label: "Contrast dark box caption", timeout: 3.5) {
             $0.glyphPixels > 80 && $0.darkBoxPixels > baseline.darkBoxPixels + 120
         }
-        let contrastOk = contrast.darkBoxPixels > baseline.darkBoxPixels + 120
+        let contrastOk = contrast.glyphPixels > 80 && contrast.darkBoxPixels > baseline.darkBoxPixels + 120
 
         // 3. Position -> Raised (90 vs 100 shifts minY upward in bottom-origin framebuffer)
         pane.positionControl.selectedSegment = 1

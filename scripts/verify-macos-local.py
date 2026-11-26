@@ -734,13 +734,13 @@ def subtitle_settings_fixtures(ffmpeg, temporary, provenance):
              "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
              "-map_metadata", "-1", "-fflags", "+bitexact", "-flags", "+bitexact"]
     base_mp4 = temporary / "sub-settings-base.mp4"
-    command(*prefix, "-f", "lavfi", "-i", "color=c=0x383838:s=640x360:r=24:d=30",
+    command(*prefix, "-f", "lavfi", "-i", "color=c=0x383838:s=640x360:r=24:d=60",
             *codec, "-movflags", "+faststart", str(base_mp4), timeout=120)
 
     en_srt = temporary / "settings-en.srt"
-    en_srt.write_text("1\n00:00:01,000 --> 00:00:28,000\nSETTINGS SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
+    en_srt.write_text("1\n00:00:01,000 --> 00:00:58,000\nSETTINGS SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
     ru_srt = temporary / "settings-ru.srt"
-    ru_srt.write_text("1\n00:00:01,000 --> 00:00:28,000\nRUSSIAN SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
+    ru_srt.write_text("1\n00:00:01,000 --> 00:00:58,000\nRUSSIAN SUBTITLE SAMPLE LINE\n\n", encoding="utf-8")
 
     primary = folder / "settings-subtitles.mkv"
     command(*prefix, "-i", str(base_mp4), "-i", str(en_srt), "-i", str(ru_srt),
