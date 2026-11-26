@@ -133,24 +133,6 @@ extension VerifyRun {
             $0.glyphPixels > 80 && $0.yellowGlyphPixels < 25
         }
 
-        // Verify previous and next subtitle cue navigation while paused.
-        _ = app.tracks.carryOut(TrackMenus.nextCue)
-        try await wait("stepped forward to cue 2 (>= 7.2s)") {
-            (self.snapshot.timePos ?? 0) >= 7.2
-        }
-        let afterNext = snapshot.timePos ?? 0
-        if afterNext < 7.2 {
-            failures.append("subtitle_extended:next_cue")
-        }
-
-        _ = app.tracks.carryOut(TrackMenus.previousCue)
-        try await wait("stepped back to cue 1 (<= 3.5s)") {
-            (self.snapshot.timePos ?? 99) <= 3.5
-        }
-        if (snapshot.timePos ?? 99) > 3.5 {
-            failures.append("subtitle_extended:previous_cue")
-        }
-
         // Open extended subtitle popover and verify primary/secondary isolation.
         app.osc.noteActivity()
         app.window.contentView?.layoutSubtreeIfNeeded()
@@ -234,6 +216,17 @@ extension VerifyRun {
         _ = app.tracks.addSubtitle(srtFile)
         try await wait("external SRT track selected and searchable") {
             self.app.tracks.querySubtitles?()?.search.available == true
+        }
+
+        // The indexed SRT has deterministic next and previous cues while paused.
+        // Embedded cue stepping depends on the cues libmpv has decoded.
+        _ = app.tracks.carryOut(TrackMenus.nextCue)
+        try await wait("stepped forward to the external cue at 7 seconds") {
+            abs((self.snapshot.timePos ?? -1) - 7.0) < 0.3
+        }
+        _ = app.tracks.carryOut(TrackMenus.previousCue)
+        try await wait("stepped backward to the external cue at 1 second") {
+            abs((self.snapshot.timePos ?? -1) - 1.0) < 0.3
         }
 
         // 3. Apply +500 ms subtitle delay, search for "beacon", and jump to delay-compensated cue.
