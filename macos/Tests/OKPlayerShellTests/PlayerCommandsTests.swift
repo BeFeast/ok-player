@@ -68,7 +68,8 @@ final class PlayerCommandsTests: XCTestCase {
     }
 
     func testUnavailableAndDisabledCommandsReachNothing() {
-        XCTAssertEqual(commands.run("zoom-out"), .unavailable)
+        XCTAssertEqual(commands.run("media-info"), .unavailable)
+        XCTAssertEqual(commands.run("zoom-out"), .disabled, "the fixture is already at the minimum zoom")
         XCTAssertEqual(commands.run("no-such-command"), .unavailable)
         XCTAssertEqual(commands.run("escape-fullscreen"), .disabled, "not in fullscreen")
         XCTAssertEqual(session.dispatched, [])
@@ -272,9 +273,9 @@ final class PlayerAppCommandsTests: XCTestCase {
         XCTAssertEqual(app.commands.shellCommands,
                        ["ab-loop", "add-bookmark", "add-subtitle", "add-to-queue", "audio-track", "auto-advance",
                         "chapters-up-next", "clear-history", "compact-music", "copy-current-time", "copy-frame",
-                        "escape-fullscreen", "export-clip", "frame-back", "frame-forward", "fullscreen", "go-to-time", "lyrics",
-                        "mini-player", "next-item", "open-file", "open-file-location", "open-folder", "open-settings", "open-url",
-                        "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
+                        "escape-fullscreen", "export-clip", "fit-window-to-media", "frame-back", "frame-forward", "fullscreen",
+                        "go-to-time", "lyrics", "mini-player", "next-item", "open-file", "open-file-location", "open-folder",
+                        "open-settings", "open-url", "play-next", "playback-speed", "previous-item", "private-session", "repeat-mode",
                         "save-frame", "save-frame-with-subtitles", "save-playlist", "save-video", "send-feedback", "show-commands",
                         "shuffle", "subtitle-next-cue", "subtitle-previous-cue", "subtitles"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-menu-\(UUID().uuidString)")
