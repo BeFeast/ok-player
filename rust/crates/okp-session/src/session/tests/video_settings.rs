@@ -22,6 +22,11 @@ fn load(session: &Session, handle: &FakeState, path: &str, video: bool) {
         session.dispatch(&open(path)),
         DispatchResult::Accepted { .. }
     ));
+    publish_loaded(handle, video);
+    assert_eq!(session.snapshot().status, Status::Playing);
+}
+
+fn publish_loaded(handle: &FakeState, video: bool) {
     let video_dimensions = video.then_some(VideoDimensions {
         width: 960,
         height: 540,
@@ -34,7 +39,6 @@ fn load(session: &Session, handle: &FakeState, path: &str, video: bool) {
         },
         vec![MpvEvent::FileLoaded { video_dimensions }],
     );
-    assert_eq!(session.snapshot().status, Status::Playing);
 }
 
 fn view(session: &Session) -> VideoSettingsView {
@@ -121,6 +125,30 @@ fn video_geometry_restores_only_for_its_own_file_and_remembers_a_reset() {
     assert!(lock(&engine.video_transforms).is_empty());
     assert!(row(&session, "aspect-auto").checked);
     assert!(!row(&session, "reset-video").enabled);
+}
+
+#[test]
+fn video_geometry_recovery_drops_the_previous_files_transform_on_failed_restore() {
+    let root = unique_temp_dir("okp-video-geometry-recovery");
+    let (session, engine) = profile(root.path());
+    load(&session, &engine, "/media/rotated.mkv", true);
+    assert_eq!(
+        session.dispatch(&invoke("rotate-clockwise")),
+        DispatchResult::Applied {}
+    );
+
+    assert!(matches!(
+        session.dispatch(&open("/media/fresh.mkv")),
+        DispatchResult::Accepted { .. }
+    ));
+    *lock(&engine.refuse_with) = Some("geometry reconfiguration failed".to_owned());
+    publish_loaded(&engine, true);
+
+    assert!(!row(&session, "reset-video").enabled);
+    assert_eq!(
+        lock(&engine.video_transforms).last(),
+        Some(&VideoTransform::default())
+    );
 }
 
 #[test]

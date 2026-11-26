@@ -1866,6 +1866,9 @@ impl Session {
                 let mut message = format!("Could not save video settings: {error}");
                 if let Err(error) = rollback {
                     message.push_str(&format!(". Could not restore previous value: {error}"));
+                    state.queue.push_once(Event::VideoSettingsChanged {});
+                    drop(state);
+                    self.shared.signal.notify();
                 }
                 DispatchResult::Rejected {
                     reason: RejectReason::Unavailable,
@@ -2118,9 +2121,18 @@ impl State {
             if restored != self.video_transform {
                 match engine.set_video_geometry(restored) {
                     Ok(()) => self.video_transform = restored,
-                    Err(_) => self.queue.push(Event::Notice {
-                        text: "Could not restore video geometry".to_owned(),
-                    }),
+                    Err(_) => {
+                        let fallback = VideoTransform::default();
+                        let notice = if engine.set_video_geometry(fallback).is_ok() {
+                            self.video_transform = fallback;
+                            "Could not restore video geometry. Using defaults."
+                        } else {
+                            "Could not restore video geometry or reset to defaults."
+                        };
+                        self.queue.push(Event::Notice {
+                            text: notice.to_owned(),
+                        });
+                    }
                 }
             }
         }

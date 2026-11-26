@@ -212,6 +212,7 @@ extension VerifyRun {
             return view.sourceDynamicRange?.hasPrefix("HDR (PQ") == true
         }
         app.settings.show(page: .video, rememberFrame: false)
+        try await captureVideoSettings("settings-video-hdr")
     }
 
     private func loadGeometryFixture(_ url: URL) async throws {

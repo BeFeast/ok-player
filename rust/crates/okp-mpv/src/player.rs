@@ -2155,9 +2155,10 @@ impl Mpv {
     }
 
     pub fn set_video_aspect_override(&self, value: &str) -> Result<(), MpvError> {
-        let value = match value {
-            "16:9" | "4:3" | "2.35:1" => value,
-            _ => &self.default_video_aspect,
+        let value = if value == "no" {
+            &self.default_video_aspect
+        } else {
+            value
         };
         self.command(&["set", "video-aspect-override", value])
     }
