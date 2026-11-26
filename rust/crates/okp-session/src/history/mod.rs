@@ -319,6 +319,7 @@ impl SessionHistory {
             | Command::Screenshot { .. }
             | Command::ClipExport { .. }
             | Command::VideoSettings { .. }
+            | Command::SetMpvConfig { .. }
             | Command::Subtitles { .. }
             | Command::SaveVideo { .. } => return,
         };

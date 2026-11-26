@@ -21,6 +21,7 @@ use okp_core::player::{
     TrackInfo, TrackKind as CoreTrackKind,
 };
 use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
+use okp_core::raw_mpv_config::startup_options;
 use okp_core::replay_cache::{
     DEFAULT_REPLAY_CACHE_CAPACITY_BYTES, MAX_REPLAY_CACHE_CAPACITY_BYTES,
     MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCachePin,
@@ -41,6 +42,7 @@ use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
+use crate::advanced_settings::{self, AdvancedConfig};
 use crate::audio_settings::{self, AudioSettingsAction, AudioState};
 use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
 use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
@@ -106,6 +108,7 @@ pub struct Session {
     commands: CommandRegistry,
     settings: Mutex<Option<SettingsStore>>,
     decoder_policy: DecoderPolicy,
+    advanced_config: Mutex<AdvancedConfig>,
 }
 
 struct Shared {
@@ -263,10 +266,35 @@ impl Session {
             .iter()
             .map(|option| (option.name.clone(), option.value.clone()))
             .collect();
-        let decoder_policy =
-            DecoderPolicy::new(config.app.platform, config.hwdec.as_deref(), &mpv_options);
-        let plan = decoder_policy.plan(settings.hardware_decode_enabled());
-        let engine = MpvEngine::new(config, &plan.value)?;
+        let (mut options, mut startup_problem) =
+            match advanced_settings::validate(settings.raw_mpv_config()) {
+                Ok(options) => (options, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+        let mut startup = startup_options(&options);
+        let engine_with_options = |startup: &[(String, String)]| {
+            let mut decoder_options = mpv_options.clone();
+            decoder_options.extend_from_slice(startup);
+            let policy = DecoderPolicy::new(
+                config.app.platform,
+                config.hwdec.as_deref(),
+                &decoder_options,
+            );
+            let plan = policy.plan(settings.hardware_decode_enabled());
+            MpvEngine::new(config, &plan.value, startup).map(|engine| (engine, policy))
+        };
+        let (engine, decoder_policy) = match engine_with_options(&startup) {
+            Ok(result) => result,
+            Err(error) if !startup.is_empty() => {
+                let fallback = engine_with_options(&[])?;
+                startup.clear();
+                options.clear();
+                startup_problem = Some(error);
+                fallback
+            }
+            Err(error) => return Err(error),
+        };
+        let advanced = AdvancedConfig::start(&engine, &options, startup, startup_problem);
         let mut session = Self::start_with_options(
             Box::new(engine),
             SessionHistory::open_with_retention(&config.data_dir, retention),
@@ -277,6 +305,7 @@ impl Session {
         );
         session.commands = commands;
         session.decoder_policy = decoder_policy;
+        session.advanced_config = Mutex::new(advanced);
         Ok(session)
     }
 
@@ -505,6 +534,7 @@ impl Session {
             commands: CommandRegistry::default(),
             settings: Mutex::new(settings),
             decoder_policy: DecoderPolicy::default(),
+            advanced_config: Mutex::new(AdvancedConfig::default()),
         }
     }
 
@@ -531,6 +561,10 @@ impl Session {
     pub fn dispatch(&self, command: &Command) -> DispatchResult {
         if let Command::InvokeCommand { id } = command {
             return self.invoke_command(id);
+        }
+        if let Command::SetMpvConfig { text } = command {
+            let mut settings = lock(&self.settings);
+            return lock(&self.advanced_config).edit(&*self.shared.engine, settings.as_mut(), text);
         }
         if let Command::VideoSettings { edit } = command {
             return self.edit_video_settings(*edit);
@@ -1160,6 +1194,12 @@ impl Session {
                 self.with_refreshed_state(|state, _| QueryResult::ReplayCache {
                     replay_cache: state.replay_cache_view(),
                 })
+            }
+            Query::AdvancedSettings {} => {
+                let settings = lock(&self.settings);
+                QueryResult::AdvancedSettings {
+                    settings: lock(&self.advanced_config).view(settings.as_ref()),
+                }
             }
             Query::VideoSettings {} => {
                 self.with_refreshed_state(|state, _| QueryResult::VideoSettings {

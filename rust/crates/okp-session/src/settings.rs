@@ -126,6 +126,7 @@ impl From<SettingsPage> for SettingsDestination {
                     | SettingsPage::Audio
                     | SettingsPage::Video
                     | SettingsPage::Integration
+                    | SettingsPage::Advanced
                     | SettingsPage::Updates
                     | SettingsPage::About
             ),
@@ -142,6 +143,10 @@ pub struct SettingsSearchHit {
 
 pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
     let controls = [
+        SettingsSearchResult {
+            label: "Custom mpv.conf",
+            page: SettingsPage::Advanced,
+        },
         SettingsSearchResult {
             label: "App theme",
             page: SettingsPage::Appearance,

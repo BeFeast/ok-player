@@ -1,0 +1,242 @@
+//! The saved snippet and its application to the current playback engine.
+
+use okp_core::raw_mpv_config::{RawMpvOption, parse_advanced_mpv_config, startup_options};
+use okp_core::settings_store::SettingsStore;
+use okp_mpv::Mpv;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Engine;
+use crate::protocol::{DispatchResult, RejectReason};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvancedSettingsView {
+    pub text: String,
+    pub editable: bool,
+    pub restart_required: bool,
+    pub active_deband: Option<String>,
+    pub startup_problem: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct AdvancedConfig {
+    running_startup: Vec<(String, String)>,
+    baseline_deband: Option<String>,
+    active_deband: Option<String>,
+    startup_problem: Option<String>,
+}
+
+pub(crate) fn validate(text: &str) -> Result<Vec<RawMpvOption>, String> {
+    let options = parse_advanced_mpv_config(text).map_err(|error| error.to_string())?;
+    Mpv::validate_advanced_options(&options)?;
+    Ok(options)
+}
+
+fn deband(options: &[RawMpvOption]) -> Option<&str> {
+    options
+        .iter()
+        .rev()
+        .find(|option| option.name == "deband")
+        .map(|option| option.value.as_str())
+}
+
+impl AdvancedConfig {
+    pub(crate) fn start(
+        engine: &dyn Engine,
+        options: &[RawMpvOption],
+        running_startup: Vec<(String, String)>,
+        startup_problem: Option<String>,
+    ) -> Self {
+        let mut config = Self {
+            running_startup,
+            baseline_deband: engine.deband_option(),
+            startup_problem,
+            ..Self::default()
+        };
+        if let Some(value) = deband(options)
+            && let Err(error) = engine.set_deband_option(value)
+        {
+            config.startup_problem = Some(format!("Could not apply saved debanding: {error}"));
+        }
+        config.active_deband = engine.deband_option();
+        config
+    }
+
+    pub(crate) fn view(&self, store: Option<&SettingsStore>) -> AdvancedSettingsView {
+        let text = store.map_or("", SettingsStore::raw_mpv_config);
+        let restart_required = parse_advanced_mpv_config(text)
+            .is_ok_and(|options| startup_options(&options) != self.running_startup);
+        AdvancedSettingsView {
+            text: text.to_owned(),
+            editable: store.is_some(),
+            restart_required,
+            active_deband: self.active_deband.clone(),
+            startup_problem: self.startup_problem.clone(),
+        }
+    }
+
+    pub(crate) fn edit(
+        &mut self,
+        engine: &dyn Engine,
+        store: Option<&mut SettingsStore>,
+        text: &str,
+    ) -> DispatchResult {
+        let Some(store) = store else {
+            return unavailable("No settings profile is available.".to_owned());
+        };
+        let options = match validate(text) {
+            Ok(options) => options,
+            Err(message) => {
+                return DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    message,
+                };
+            }
+        };
+        let previous = self.active_deband.as_deref();
+        let wanted = deband(&options).or(self.baseline_deband.as_deref());
+        // Readback is required to roll back a failed save, even if the engine
+        // accepted the value. A profile must never claim an unconfirmed live edit.
+        let live_change = wanted
+            .zip(previous)
+            .filter(|(wanted, previous)| wanted != previous);
+        if wanted.is_some() && previous.is_none() {
+            return unavailable("Live debanding is unavailable.".to_owned());
+        }
+        if let Some((wanted, _)) = live_change
+            && let Err(error) = engine.set_deband_option(wanted)
+        {
+            return unavailable(format!("Could not apply debanding: {error}"));
+        }
+        match SettingsStore::edit_raw_mpv_config_at(store.path().to_owned(), text) {
+            Ok((updated, changed)) => {
+                *store = updated;
+                if live_change.is_some() {
+                    self.active_deband = engine.deband_option();
+                }
+                self.startup_problem = None;
+                if changed || live_change.is_some() {
+                    DispatchResult::Applied {}
+                } else {
+                    DispatchResult::NoOp {}
+                }
+            }
+            Err(error) => {
+                let message = format!("Could not save mpv.conf: {error}");
+                if let Some((_, previous)) = live_change
+                    && let Err(restore) = engine.set_deband_option(previous)
+                {
+                    self.active_deband = engine.deband_option();
+                    return unavailable(format!(
+                        "{message}. Could not restore debanding: {restore}"
+                    ));
+                }
+                unavailable(message)
+            }
+        }
+    }
+}
+
+fn unavailable(message: String) -> DispatchResult {
+    DispatchResult::Rejected {
+        reason: RejectReason::Unavailable,
+        message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use crate::protocol::{Command, Query, QueryResult, SCHEMA_VERSION, SessionConfig};
+    use okp_core::app::AppIdentity;
+
+    fn view(session: &Session) -> AdvancedSettingsView {
+        match session.query(&Query::AdvancedSettings {}) {
+            QueryResult::AdvancedSettings { settings } => settings,
+            result => panic!("unexpected response: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_or_conflicting_edit_keeps_last_valid_options_across_restart_and_reset() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, r#"{"version":2,"advanced":{"keybindings":"play-pause=P"},"video":{"hwdec":true},"extension":{"keep":true}}"#).unwrap();
+        let config = SessionConfig {
+            schema_version: SCHEMA_VERSION,
+            app: AppIdentity::macos(),
+            data_dir: root.path().join("data"),
+            config_dir: root.path().to_owned(),
+            cache_dir: root.path().join("cache"),
+            hwdec: None,
+            mpv_options: ["ao", "vo"]
+                .map(|name| crate::protocol::MpvOption {
+                    name: name.to_owned(),
+                    value: "null".to_owned(),
+                })
+                .to_vec(),
+            shell_commands: Vec::new(),
+        };
+        let apply = |session: &Session, text: &str| {
+            session.dispatch(&Command::SetMpvConfig {
+                text: text.to_owned(),
+            })
+        };
+        let config_text = "# keep the comment\ndeband=yes\nhwdec=no\n";
+        let session = Session::new(&config).unwrap();
+        let default_deband = view(&session).active_deband;
+        assert_eq!(default_deband.as_deref(), Some("no"));
+        assert_eq!(apply(&session, config_text), DispatchResult::Applied {});
+        let valid = view(&session);
+        assert_eq!(valid.text, config_text);
+        assert!(valid.restart_required);
+        assert_eq!(valid.active_deband.as_deref(), Some("yes"));
+
+        let before = std::fs::read(&path).unwrap();
+        for bad in [
+            "deband=no\ncache=invalid",
+            "deband=no\nvo=null",
+            "deband=no\nload-scripts=yes",
+            "deband=no\nsyntax",
+        ] {
+            assert!(
+                matches!(
+                    apply(&session, bad),
+                    DispatchResult::Rejected { message, .. } if message.starts_with("Line 2:")
+                ),
+                "{bad}"
+            );
+            assert_eq!(view(&session), valid);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        drop(session);
+
+        let session = Session::new(&config).unwrap();
+        assert_eq!(view(&session).active_deband.as_deref(), Some("yes"));
+        assert!(!view(&session).restart_required);
+        assert!(
+            matches!(session.query(&Query::VideoSettings {}), QueryResult::VideoSettings { settings }
+            if settings.requested_decoder == "no" && !settings.hardware_decode_editable)
+        );
+
+        assert_eq!(apply(&session, ""), DispatchResult::Applied {});
+        let reset = view(&session);
+        assert!(reset.text.is_empty() && reset.restart_required);
+        assert_eq!(reset.active_deband, default_deband);
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["advanced"]["keybindings"], "play-pause=P");
+        assert_eq!(document["video"]["hwdec"], true);
+        assert_eq!(document["extension"]["keep"], true);
+        assert!(document["advanced"].get("mpv_conf").is_none());
+        drop(session);
+
+        let session = Session::new(&config).unwrap();
+        assert!(!view(&session).restart_required);
+        assert!(
+            matches!(session.query(&Query::VideoSettings {}), QueryResult::VideoSettings { settings }
+            if settings.hardware_decode_editable)
+        );
+    }
+}

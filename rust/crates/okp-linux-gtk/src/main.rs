@@ -34,6 +34,7 @@ use okp_core::player_commands::{
     PlayerCommandMenuPage, PlayerCommandSurface, ResolvedPlayerCommand,
 };
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode};
+use okp_core::raw_mpv_config::parse_raw_mpv_config;
 use okp_core::settings::{AppearanceTheme, HistoryRetention, UpdateChannel};
 use okp_core::settings_navigation::{SETTINGS_RAIL_ORDER, SettingsPage, search_settings};
 use okp_core::shortcuts::{
@@ -228,22 +229,6 @@ const AUDIO_DEVICE_RESTORE_MAX_ATTEMPTS: u8 = 50;
 const AB_LOOP_COMBINED_MARK_EPSILON_SECS: f64 = 0.5;
 const OSC_CLEARANCE_DIP: f64 = 88.0;
 const OSC_SUBTITLE_LIFT_PERCENT: f64 = 16.0;
-const PROTECTED_MPV_OPTIONS: &[&str] = &[
-    "config",
-    "terminal",
-    "idle",
-    "force-window",
-    "vo",
-    "wayland-embed-display",
-    "wayland-embed-parent",
-    "wayland-embed-size",
-    "wayland-embed-scale",
-    "wayland-embed-presentation-log",
-    // Re-enabling this would let mpv start a toplevel move it cannot own while
-    // the video plane is embedded, dereferencing a NULL xdg_toplevel and killing
-    // the process (#627). The host shell owns window dragging.
-    "window-dragging",
-];
 const LINUX_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
     GaplessPlaybackCapability::for_transition_path(
         PlaylistTransitionPath::ShellManagedAfterEndFile,
@@ -2108,12 +2093,6 @@ fn main() -> glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
     app.run()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RawMpvConfigError {
-    line: usize,
-    message: String,
 }
 
 #[derive(Clone, Copy)]

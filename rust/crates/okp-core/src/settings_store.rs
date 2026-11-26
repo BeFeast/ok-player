@@ -819,6 +819,49 @@ impl SettingsStore {
         ))
     }
 
+    /// Write only the validated snippet, preserving sibling Advanced settings
+    /// and fields from newer versions of the app.
+    pub fn edit_raw_mpv_config_at(path: PathBuf, text: &str) -> io::Result<(Self, bool)> {
+        let (data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                (data, serde_json::from_str(&json).map_err(io::Error::other)?)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let mut store = Self {
+            path,
+            data,
+            dirty: false,
+        };
+        store.set_raw_mpv_config(text);
+        let changed = store.dirty;
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = store.data.version.into();
+                if !raw["advanced"].is_object() {
+                    raw["advanced"] = serde_json::json!({});
+                }
+                let advanced = raw["advanced"].as_object_mut().expect("advanced object");
+                if let Some(text) = store.data.advanced.mpv_conf.as_deref() {
+                    advanced.insert("mpv_conf".to_owned(), text.into());
+                } else {
+                    advanced.remove("mpv_conf");
+                }
+                Self::write_document(&store.path, &raw)?;
+            } else {
+                Self::write_document(&store.path, &store.data)?;
+            }
+            store.dirty = false;
+        }
+        Ok((store, changed))
+    }
+
     /// Edit one video preference against the latest document. Keep the screenshot
     /// group, other video settings, and any fields from newer shells intact.
     pub fn edit_video_at(path: PathBuf, edit: VideoSettingsEdit) -> io::Result<(Self, bool)> {

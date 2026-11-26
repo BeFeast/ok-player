@@ -11,7 +11,8 @@
 //!
 //! The session decides; a shell only renders what it reports.
 
-pub mod audio_settings;
+pub mod advanced_settings;
+mod audio_settings;
 pub mod chapters;
 pub mod clip_export;
 mod coalesce;

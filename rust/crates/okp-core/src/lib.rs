@@ -52,6 +52,7 @@ pub mod poster_frame;
 pub mod presentation_evidence;
 pub mod progress_report;
 pub mod project_health;
+pub mod raw_mpv_config;
 pub mod recents_shelf;
 pub mod release_preparation;
 pub mod replay_cache;

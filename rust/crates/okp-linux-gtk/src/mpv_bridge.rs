@@ -1571,68 +1571,6 @@ fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
     mpv
 }
 
-pub(crate) fn parse_raw_mpv_config(text: &str) -> Result<Vec<(String, String)>, RawMpvConfigError> {
-    let mut options = Vec::new();
-
-    for (index, line) in text.lines().enumerate() {
-        let line_number = index + 1;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-
-        let option = trimmed.strip_prefix("--").unwrap_or(trimmed);
-        let Some((name, value)) = option.split_once('=') else {
-            return Err(raw_mpv_config_error(
-                line_number,
-                "Use key=value syntax, one option per line.",
-            ));
-        };
-        let name = name.trim();
-        let value = value.trim();
-
-        if name.is_empty() {
-            return Err(raw_mpv_config_error(line_number, "Option name is empty."));
-        }
-        if !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(raw_mpv_config_error(
-                line_number,
-                "Option names can use letters, numbers, hyphen, or underscore.",
-            ));
-        }
-        if name.contains('\0') || value.contains('\0') {
-            return Err(raw_mpv_config_error(
-                line_number,
-                "NUL bytes are not valid in mpv options.",
-            ));
-        }
-        if PROTECTED_MPV_OPTIONS
-            .iter()
-            .any(|protected| name.eq_ignore_ascii_case(protected))
-            || okp_core::subtitle_style::is_managed_option(name)
-        {
-            return Err(raw_mpv_config_error(
-                line_number,
-                &format!("{name} is managed by OK Player."),
-            ));
-        }
-
-        options.push((name.to_owned(), value.to_owned()));
-    }
-
-    Ok(options)
-}
-
-pub(crate) fn raw_mpv_config_error(line: usize, message: &str) -> RawMpvConfigError {
-    RawMpvConfigError {
-        line,
-        message: message.to_owned(),
-    }
-}
-
 pub(crate) fn apply_launch_args(
     state: &Rc<RefCell<PlayerState>>,
     launch_args: &LaunchArgs,

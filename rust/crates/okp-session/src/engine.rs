@@ -150,6 +150,14 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    fn deband_option(&self) -> Option<String> {
+        None
+    }
+
+    fn set_deband_option(&self, _value: &str) -> Result<(), String> {
+        Err("Live debanding is unavailable on this engine.".to_owned())
+    }
+
     fn set_hardware_decoder(&self, _value: &str) -> Result<(), String> {
         Err("hardware decode settings are unavailable on this engine".to_owned())
     }
@@ -236,8 +244,14 @@ unsafe impl Send for MpvEngine {}
 unsafe impl Sync for MpvEngine {}
 
 impl MpvEngine {
-    pub(crate) fn new(config: &SessionConfig, hwdec: &str) -> Result<Self, String> {
-        let mut mpv = Mpv::new_with_options(hwdec, &engine_options(config))
+    pub(crate) fn new(
+        config: &SessionConfig,
+        hwdec: &str,
+        startup_options: &[(String, String)],
+    ) -> Result<Self, String> {
+        let mut options = engine_options(config);
+        options.extend_from_slice(startup_options);
+        let mut mpv = Mpv::new_with_options(hwdec, &options)
             .map_err(|error| format!("libmpv could not start: {error}"))?;
         let (mpv_version, ffmpeg_version) = mpv.runtime_versions();
         #[cfg(target_os = "macos")]
@@ -440,7 +454,7 @@ impl Engine for MpvEngine {
             Command::ClipExport { .. } => {
                 return Err("a clip export action is not an engine command".to_owned());
             }
-            Command::VideoSettings { .. } => {
+            Command::VideoSettings { .. } | Command::SetMpvConfig { .. } => {
                 return Err("a video settings edit is not an engine command".to_owned());
             }
             Command::Subtitles { .. } => {
@@ -562,6 +576,16 @@ impl Engine for MpvEngine {
     fn seek_subtitle_cue(&self, step: i32, request_id: u64) -> Result<(), String> {
         self.mpv
             .seek_subtitle_cue_async_with_userdata(step, request_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn deband_option(&self) -> Option<String> {
+        self.mpv.deband_option().ok().flatten()
+    }
+
+    fn set_deband_option(&self, value: &str) -> Result<(), String> {
+        self.mpv
+            .set_deband_option(value)
             .map_err(|error| error.to_string())
     }
 

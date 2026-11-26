@@ -18,6 +18,7 @@ use okp_core::playlist::PlaylistItem;
 use okp_core::shortcuts::ShortcutAction;
 use serde::{Deserialize, Serialize};
 
+pub use crate::advanced_settings::AdvancedSettingsView;
 pub use crate::audio_settings::{AudioDeviceRow, AudioSettingsAction, AudioSettingsView};
 pub use crate::chapters::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView,
@@ -150,6 +151,9 @@ pub enum Command {
     /// Persist and apply one Video preference.
     VideoSettings {
         edit: VideoSettingsEdit,
+    },
+    SetMpvConfig {
+        text: String,
     },
     /// Load a source, replacing the current one.
     Open {
@@ -411,6 +415,7 @@ pub struct QueryEnvelope {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Query {
     VideoSettings {},
+    AdvancedSettings {},
     /// The full session state, as the event stream has reported it so far.
     Snapshot {},
     /// Tag metadata when the current loaded source is audio-only.
@@ -613,6 +618,9 @@ pub struct QueryReply {
 pub enum QueryResult {
     VideoSettings {
         settings: VideoSettingsView,
+    },
+    AdvancedSettings {
+        settings: AdvancedSettingsView,
     },
     Snapshot {
         snapshot: SessionSnapshot,
@@ -1093,7 +1101,7 @@ impl Command {
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),
             Self::ClipExport { action } => return Route::ClipExport(action),
-            Self::VideoSettings { .. } => return Route::Settings,
+            Self::VideoSettings { .. } | Self::SetMpvConfig { .. } => return Route::Settings,
             Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
             Self::SetAppearanceTheme { .. }

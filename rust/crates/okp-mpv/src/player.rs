@@ -1441,6 +1441,43 @@ impl Mpv {
         this.initialize()
     }
 
+    /// Ask this libmpv build to parse options on an isolated handle. The caller
+    /// must screen the option names before passing them here.
+    pub fn validate_advanced_options(
+        options: &[okp_core::raw_mpv_config::RawMpvOption],
+    ) -> Result<(), String> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        // The running engine has already set LC_NUMERIC for libmpv. Do not
+        // change process locale again when validating an edit.
+        let candidate = Self::create_uninitialized_handle()
+            .map_err(|error| format!("Could not validate mpv.conf: {error}"))?;
+        for option in options {
+            candidate
+                .set_option(&option.name, &option.value)
+                .map_err(|error| {
+                    let detail = match error {
+                        MpvError::LibMpv(code) => error_description(code),
+                        other => other.to_string(),
+                    };
+                    format!(
+                        "Line {}: libmpv rejected {} ({detail}).",
+                        option.line, option.name
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn deband_option(&self) -> Result<Option<String>, MpvError> {
+        self.reader().get_string("options/deband")
+    }
+
+    pub fn set_deband_option(&self, value: &str) -> Result<(), MpvError> {
+        self.set_string_property("options/deband", value)
+    }
+
     /// Try the OK Player patched-libmpv Wayland DMA-BUF embedding contract.
     ///
     /// `Ok(None)` means the linked libmpv does not expose that optional
