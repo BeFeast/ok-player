@@ -249,6 +249,26 @@ impl SettingsStore {
             .and_then(|raw| crate::lrclib::normalize_base_url(raw).ok())
     }
 
+    /// Configured karaoke service base URL when present and valid.
+    pub fn karaoke_service_url(&self) -> Option<String> {
+        self.data
+            .lyrics
+            .karaoke_service_url
+            .as_deref()
+            .and_then(|raw| crate::karaoke::normalize_service_url(raw).ok().flatten())
+    }
+
+    /// Configured karaoke service bearer token, trimmed; `None` when blank.
+    pub fn karaoke_service_token(&self) -> Option<String> {
+        self.data
+            .lyrics
+            .karaoke_service_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn auto_check_updates(&self) -> bool {
         self.data.updates.auto_check
     }

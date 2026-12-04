@@ -1,0 +1,890 @@
+//! On-demand karaoke orchestration for [`crate::Session`].
+//!
+//! The service client, job runner and stem cache live in [`okp_core::karaoke`]. This module
+//! owns the background worker, the stale-result guards, the playback mode (the file's own
+//! audio or the instrumental stem, added to the same file as an external audio track so the
+//! timeline, position, queue and history stay the file's), and the [`KaraokeView`]
+//! projection shells render.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use okp_core::karaoke::{
+    INSTRUMENTAL_TRACK_TITLE, KaraokeCache, KaraokeFailure, KaraokeJobRequest, KaraokeJobStatus,
+    KaraokeProgress, KaraokeServiceConfig, KaraokeStems, KaraokeTransport, UreqKaraokeTransport,
+    cache_key, normalize_service_url, run_job,
+};
+use okp_core::lrclib::{LyricsOrigin, ResolvedLyrics, ResolvedLyricsStatus};
+use serde::{Deserialize, Serialize};
+
+use okp_core::player::TrackKind;
+use okp_mpv::Track;
+
+use crate::protocol::{DispatchResult, MediaSource, RejectReason, SourceKind};
+
+/// Session commands for karaoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum KaraokeAction {
+    /// Make karaoke for the current audio file: the cache, else a service job.
+    Start {},
+    /// Cancel a running job (the remote job is cancelled too).
+    Cancel {},
+    /// Play the file's own audio or the instrumental stem.
+    SetMode { mode: KaraokeMode },
+    /// Override the service endpoint and token for this session (`None` = not set up).
+    Configure {
+        #[serde(default)]
+        service_url: Option<String>,
+        #[serde(default)]
+        token: Option<String>,
+    },
+}
+
+/// Which audio plays while karaoke is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KaraokeMode {
+    #[default]
+    Original,
+    Instrumental,
+}
+
+/// Lifecycle of karaoke for the current file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KaraokeState {
+    /// Nothing karaoke can work on (no local audio file).
+    Unavailable,
+    /// A local audio file is loaded; karaoke can start.
+    Idle,
+    /// Looking up the cache before anything is sent.
+    Checking,
+    Uploading,
+    /// The service is working on the job.
+    Processing,
+    Downloading,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
+/// Karaoke projection returned by `Query::Karaoke`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KaraokeView {
+    pub source: Option<MediaSource>,
+    pub state: KaraokeState,
+    pub mode: KaraokeMode,
+    /// Headline: the stage while running, the outcome otherwise.
+    pub message: Option<String>,
+    /// Secondary line: the service's note or the failure detail.
+    pub detail: Option<String>,
+    /// 0...1 for the upload or the service's own percentage; `None` when unknown.
+    pub progress: Option<f64>,
+    pub can_start: bool,
+    pub can_cancel: bool,
+    pub has_lyrics: bool,
+    pub has_vocals: bool,
+    /// A service endpoint is configured (a cached result works without one).
+    pub configured: bool,
+    pub private_session: bool,
+}
+
+/// Runs one job off the session thread; injectable so tests never touch the network.
+pub(crate) trait KaraokeRunner: Send + Sync {
+    fn run(
+        &self,
+        request: &KaraokeJobRequest<'_>,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(KaraokeProgress),
+    ) -> Result<KaraokeStems, KaraokeFailure>;
+}
+
+struct HostRunner {
+    transport: Arc<dyn KaraokeTransport>,
+}
+
+impl KaraokeRunner for HostRunner {
+    fn run(
+        &self,
+        request: &KaraokeJobRequest<'_>,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(KaraokeProgress),
+    ) -> Result<KaraokeStems, KaraokeFailure> {
+        let sleep = |interval: Duration| {
+            // Sleep in short steps so a cancel is noticed promptly.
+            let steps = (interval.as_millis() / 100).max(1);
+            for _ in 0..steps {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        run_job(request, self.transport.as_ref(), cancel, &sleep, progress)
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    request_id: u64,
+    progress: Option<KaraokeProgress>,
+    finished: Option<Result<KaraokeStems, KaraokeFailure>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Phase {
+    Unavailable,
+    Idle,
+    Running(Option<KaraokeProgress>),
+    Ready(KaraokeStems),
+    Failed(KaraokeFailure),
+}
+
+/// Session-owned karaoke state and worker.
+pub(crate) struct SessionKaraoke {
+    source: Option<MediaSource>,
+    title: Option<String>,
+    phase: Phase,
+    mode: KaraokeMode,
+    /// The mode last carried out on the engine for this file.
+    applied: Option<KaraokeMode>,
+    /// The audio track that played before the instrumental took over.
+    original_track: Option<i64>,
+    private_session: bool,
+    cache_dir: Option<PathBuf>,
+    config: KaraokeServiceConfig,
+    request_id: u64,
+    cancel: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Inbox>>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+    runner: Arc<dyn KaraokeRunner>,
+}
+
+impl SessionKaraoke {
+    pub(crate) fn new(
+        waker: Arc<dyn Fn() + Send + Sync>,
+        cache_dir: Option<PathBuf>,
+        service_url: Option<String>,
+        token: Option<String>,
+    ) -> Self {
+        Self::with_runner(
+            waker,
+            cache_dir,
+            KaraokeServiceConfig::new(service_url.as_deref(), token.as_deref()),
+            Arc::new(HostRunner {
+                transport: Arc::new(UreqKaraokeTransport),
+            }),
+        )
+    }
+
+    pub(crate) fn with_runner(
+        waker: Arc<dyn Fn() + Send + Sync>,
+        cache_dir: Option<PathBuf>,
+        config: KaraokeServiceConfig,
+        runner: Arc<dyn KaraokeRunner>,
+    ) -> Self {
+        Self {
+            source: None,
+            title: None,
+            phase: Phase::Unavailable,
+            mode: KaraokeMode::Original,
+            applied: None,
+            original_track: None,
+            private_session: false,
+            cache_dir,
+            config,
+            request_id: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            inbox: Arc::new(Mutex::new(Inbox::default())),
+            waker,
+            runner,
+        }
+    }
+
+    /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
+    /// video. A different file drops any running job and any result.
+    pub(crate) fn observe(
+        &mut self,
+        source: Option<&MediaSource>,
+        audio_file: bool,
+        title: Option<&str>,
+        private_session: bool,
+    ) -> bool {
+        let changed = self.private_session != private_session;
+        self.private_session = private_session;
+        let next = source
+            .filter(|source| audio_file && source.kind == SourceKind::Local)
+            .cloned();
+        self.title = title.map(str::to_owned);
+        if next == self.source {
+            return changed;
+        }
+        self.reset();
+        self.phase = if next.is_some() {
+            Phase::Idle
+        } else {
+            Phase::Unavailable
+        };
+        self.source = next;
+        true
+    }
+
+    fn reset(&mut self) {
+        self.request_id = self.request_id.wrapping_add(1);
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.mode = KaraokeMode::Original;
+        self.applied = None;
+        self.original_track = None;
+    }
+
+    pub(crate) fn dispatch(&mut self, action: &KaraokeAction) -> (DispatchResult, bool) {
+        match action {
+            KaraokeAction::Configure { service_url, token } => {
+                if let Some(raw) = service_url
+                    && let Err(message) = normalize_service_url(raw)
+                {
+                    return (
+                        DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message: message.to_owned(),
+                        },
+                        false,
+                    );
+                }
+                self.config = KaraokeServiceConfig::new(service_url.as_deref(), token.as_deref());
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::Start {} => {
+                let Some(source) = self.source.clone() else {
+                    return (
+                        DispatchResult::Rejected {
+                            reason: RejectReason::NoActiveMedia,
+                            message: "Karaoke needs a local audio file".to_owned(),
+                        },
+                        false,
+                    );
+                };
+                match &self.phase {
+                    Phase::Running(_) => return (DispatchResult::NoOp {}, false),
+                    Phase::Ready(_) => {
+                        if self.mode == KaraokeMode::Instrumental {
+                            return (DispatchResult::NoOp {}, false);
+                        }
+                        self.mode = KaraokeMode::Instrumental;
+                        return (DispatchResult::Applied {}, true);
+                    }
+                    _ => {}
+                }
+                self.request_id = self.request_id.wrapping_add(1);
+                self.cancel = Arc::new(AtomicBool::new(false));
+                if self.spawn(source) {
+                    self.phase = Phase::Running(None);
+                } else {
+                    self.phase = Phase::Failed(KaraokeFailure::Io(
+                        "Could not start the karaoke worker".to_owned(),
+                    ));
+                }
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::Cancel {} => {
+                if !matches!(self.phase, Phase::Running(_)) {
+                    return (DispatchResult::NoOp {}, false);
+                }
+                // The worker sees the flag, cancels the remote job and exits; its result is
+                // stale by request id and never applied.
+                self.cancel.store(true, Ordering::Release);
+                self.request_id = self.request_id.wrapping_add(1);
+                self.phase = Phase::Failed(KaraokeFailure::Cancelled);
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::SetMode { mode } => {
+                if !matches!(self.phase, Phase::Ready(_)) {
+                    return (
+                        DispatchResult::Rejected {
+                            reason: RejectReason::Unavailable,
+                            message: "Karaoke is not ready for this file".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                if self.mode == *mode {
+                    return (DispatchResult::NoOp {}, false);
+                }
+                self.mode = *mode;
+                (DispatchResult::Applied {}, true)
+            }
+        }
+    }
+
+    fn spawn(&self, source: MediaSource) -> bool {
+        let Some(cache_dir) = self.cache_dir.clone() else {
+            return false;
+        };
+        let request_id = self.request_id;
+        let media = PathBuf::from(&source.location);
+        let title = self.title.clone().or_else(|| {
+            media
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        });
+        let config = self.config.clone();
+        let allow_network = !self.private_session;
+        let cancel = Arc::clone(&self.cancel);
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let runner = Arc::clone(&self.runner);
+        {
+            let mut inbox = lock(&inbox);
+            *inbox = Inbox {
+                request_id,
+                ..Inbox::default()
+            };
+        }
+        thread::Builder::new()
+            .name("okp-session-karaoke".to_owned())
+            .spawn(move || {
+                let result = run_worker(
+                    &media,
+                    title.as_deref(),
+                    &config,
+                    &cache_dir,
+                    allow_network,
+                    runner.as_ref(),
+                    &cancel,
+                    &|progress| {
+                        let mut slot = lock(&inbox);
+                        if slot.request_id == request_id {
+                            slot.progress = Some(progress);
+                            drop(slot);
+                            waker();
+                        }
+                    },
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut slot = lock(&inbox);
+                if slot.request_id == request_id {
+                    slot.finished = Some(result);
+                    drop(slot);
+                    waker();
+                }
+            })
+            .is_ok()
+    }
+
+    /// Take worker progress and results. Returns whether the view changed.
+    pub(crate) fn poll(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Running(_)) {
+            return false;
+        }
+        let (progress, finished) = {
+            let mut inbox = lock(&self.inbox);
+            if inbox.request_id != self.request_id {
+                return false;
+            }
+            (inbox.progress.take(), inbox.finished.take())
+        };
+        if let Some(finished) = finished {
+            self.phase = match finished {
+                Ok(stems) => {
+                    self.mode = KaraokeMode::Instrumental;
+                    Phase::Ready(stems)
+                }
+                Err(failure) => Phase::Failed(failure),
+            };
+            return true;
+        }
+        if let Some(progress) = progress {
+            self.phase = Phase::Running(Some(progress));
+            return true;
+        }
+        false
+    }
+
+    /// Lyrics a ready job brought, for the lyrics panel.
+    pub(crate) fn lyrics(&self) -> Option<(MediaSource, Option<ResolvedLyrics>)> {
+        let source = self.source.clone()?;
+        let Phase::Ready(stems) = &self.phase else {
+            return Some((source, None));
+        };
+        let lyrics = stems.lyrics_document().map(|document| ResolvedLyrics {
+            status: if document.has_timings {
+                ResolvedLyricsStatus::Synced
+            } else {
+                ResolvedLyricsStatus::Plain
+            },
+            origin: LyricsOrigin::Karaoke,
+            document,
+            message: None,
+            detail: None,
+        });
+        Some((source, lyrics))
+    }
+
+    /// The engine steps that bring playback to the requested mode, given the observed tracks.
+    /// Each step is planned once per mode change, so a slow track list never repeats one.
+    pub(crate) fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
+        let Phase::Ready(stems) = &self.phase else {
+            return None;
+        };
+        if self.applied == Some(self.mode) {
+            return None;
+        }
+        let is_instrumental = |track: &&Track| {
+            track.kind == TrackKind::Audio
+                && track.external
+                && track.title.as_deref() == Some(INSTRUMENTAL_TRACK_TITLE)
+        };
+        let instrumental = tracks.iter().find(is_instrumental);
+        let current = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio && track.selected);
+        let step = match self.mode {
+            KaraokeMode::Instrumental => {
+                if let Some(current) = current
+                    && !is_instrumental(&current)
+                {
+                    self.original_track = Some(current.id);
+                }
+                match instrumental {
+                    Some(track) if track.selected => None,
+                    Some(track) => Some(EngineStep::SelectAudio(Some(track.id))),
+                    None => Some(EngineStep::AddInstrumental(stems.instrumental.clone())),
+                }
+            }
+            KaraokeMode::Original => match instrumental {
+                Some(track) if track.selected => {
+                    let original = self.original_track.or_else(|| {
+                        tracks
+                            .iter()
+                            .find(|track| track.kind == TrackKind::Audio && !track.external)
+                            .map(|track| track.id)
+                    });
+                    Some(EngineStep::SelectAudio(original))
+                }
+                _ => None,
+            },
+        };
+        self.applied = Some(self.mode);
+        step
+    }
+
+    #[must_use]
+    pub(crate) fn view(&self) -> KaraokeView {
+        let configured = self.config.is_configured();
+        let mut view = KaraokeView {
+            source: self.source.clone(),
+            state: KaraokeState::Unavailable,
+            mode: self.mode,
+            message: None,
+            detail: None,
+            progress: None,
+            can_start: false,
+            can_cancel: false,
+            has_lyrics: false,
+            has_vocals: false,
+            configured,
+            private_session: self.private_session,
+        };
+        match &self.phase {
+            Phase::Unavailable => {}
+            Phase::Idle => {
+                view.state = KaraokeState::Idle;
+                view.can_start = true;
+                if self.private_session {
+                    view.detail = Some("Private Session: only cached karaoke can play".to_owned());
+                } else if !configured {
+                    view.detail = KaraokeFailure::NotConfigured.detail();
+                }
+            }
+            Phase::Running(progress) => {
+                view.can_cancel = true;
+                match progress {
+                    None => {
+                        view.state = KaraokeState::Checking;
+                        view.message = Some("Preparing karaoke".to_owned());
+                    }
+                    Some(KaraokeProgress::Uploading { sent, total }) => {
+                        view.state = KaraokeState::Uploading;
+                        view.message = Some("Uploading to the karaoke service".to_owned());
+                        view.progress = (*total > 0).then(|| *sent as f64 / *total as f64);
+                    }
+                    Some(KaraokeProgress::Processing {
+                        status,
+                        percent,
+                        note,
+                        ..
+                    }) => {
+                        view.state = KaraokeState::Processing;
+                        view.message = Some(status.label().to_owned());
+                        view.detail = note.clone();
+                        view.progress = percent
+                            .filter(|_| *status != KaraokeJobStatus::Queued)
+                            .map(|p| f64::from(p) / 100.0);
+                    }
+                    Some(KaraokeProgress::Downloading { .. }) => {
+                        view.state = KaraokeState::Downloading;
+                        view.message = Some("Downloading the instrumental".to_owned());
+                    }
+                }
+            }
+            Phase::Ready(stems) => {
+                view.state = KaraokeState::Ready;
+                view.has_vocals = stems.vocals.is_some();
+                view.has_lyrics = stems.lyrics.is_some();
+                view.message = Some(if view.has_lyrics {
+                    "Karaoke ready".to_owned()
+                } else {
+                    "Karaoke ready · instrumental only".to_owned()
+                });
+                if !view.has_lyrics {
+                    view.detail = Some("The service found no lyrics for this track".to_owned());
+                }
+            }
+            Phase::Failed(failure) => {
+                view.state = if *failure == KaraokeFailure::Cancelled {
+                    KaraokeState::Cancelled
+                } else {
+                    KaraokeState::Failed
+                };
+                view.can_start = true;
+                view.message = Some(failure.message().to_owned());
+                view.detail = failure.detail();
+            }
+        }
+        view
+    }
+}
+
+/// One engine change [`SessionKaraoke::plan`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EngineStep {
+    /// Add the instrumental stem as an external audio track of the current file and select it.
+    AddInstrumental(PathBuf),
+    SelectAudio(Option<i64>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker(
+    media: &Path,
+    title: Option<&str>,
+    config: &KaraokeServiceConfig,
+    cache_dir: &Path,
+    allow_network: bool,
+    runner: &dyn KaraokeRunner,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(KaraokeProgress),
+) -> Result<KaraokeStems, KaraokeFailure> {
+    let key = cache_key(media).map_err(|error| KaraokeFailure::Io(error.to_string()))?;
+    let cache = KaraokeCache::new(cache_dir);
+    let request = KaraokeJobRequest {
+        media,
+        title,
+        config,
+        cache: &cache,
+        cache_key: &key,
+        allow_network,
+    };
+    runner.run(&request, cancel, progress)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Runner that reports one upload step, then waits for the test to release it.
+    struct GateRunner {
+        release: Mutex<mpsc::Receiver<Result<(), KaraokeFailure>>>,
+        instrumental: PathBuf,
+        lyrics: Option<PathBuf>,
+    }
+
+    impl KaraokeRunner for GateRunner {
+        fn run(
+            &self,
+            request: &KaraokeJobRequest<'_>,
+            cancel: &AtomicBool,
+            progress: &dyn Fn(KaraokeProgress),
+        ) -> Result<KaraokeStems, KaraokeFailure> {
+            if let Some(stems) = request.cache.read(request.cache_key) {
+                return Ok(stems);
+            }
+            if !request.allow_network {
+                return Err(KaraokeFailure::Private);
+            }
+            progress(KaraokeProgress::Uploading { sent: 1, total: 4 });
+            let outcome = lock(&self.release)
+                .recv()
+                .unwrap_or(Err(KaraokeFailure::Cancelled));
+            if cancel.load(Ordering::Acquire) {
+                return Err(KaraokeFailure::Cancelled);
+            }
+            outcome.map(|()| KaraokeStems {
+                instrumental: self.instrumental.clone(),
+                vocals: None,
+                lyrics: self.lyrics.clone(),
+                job_id: Some(3),
+            })
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        source: MediaSource,
+        release: mpsc::Sender<Result<(), KaraokeFailure>>,
+        karaoke: SessionKaraoke,
+    }
+
+    fn fixture(with_lyrics: bool) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("song.mp3");
+        std::fs::write(&media, b"audio").unwrap();
+        let instrumental = dir.path().join("karaoke.mp3");
+        std::fs::write(&instrumental, b"stem").unwrap();
+        let lyrics = dir.path().join("lyrics.lrc");
+        std::fs::write(&lyrics, "[00:01.00]One\n[00:02.00]Two\n").unwrap();
+        let (release, receiver) = mpsc::channel();
+        let runner = GateRunner {
+            release: Mutex::new(receiver),
+            instrumental,
+            lyrics: with_lyrics.then_some(lyrics),
+        };
+        let karaoke = SessionKaraoke::with_runner(
+            Arc::new(|| {}),
+            Some(dir.path().join("cache")),
+            KaraokeServiceConfig::new(Some("http://127.0.0.1:9"), None),
+            Arc::new(runner),
+        );
+        Fixture {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: media.to_string_lossy().into_owned(),
+            },
+            _dir: dir,
+            release,
+            karaoke,
+        }
+    }
+
+    fn wait_for(karaoke: &mut SessionKaraoke, state: KaraokeState) {
+        for _ in 0..200 {
+            karaoke.poll();
+            if karaoke.view().state == state {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never reached {state:?}: {:?}", karaoke.view());
+    }
+
+    fn track(id: i64, external: bool, selected: bool, title: Option<&str>) -> Track {
+        Track {
+            id,
+            kind: TrackKind::Audio,
+            selected,
+            external,
+            external_filename: None,
+            default: false,
+            title: title.map(str::to_owned),
+            lang: None,
+            codec: None,
+            audio_channels: None,
+        }
+    }
+
+    #[test]
+    fn only_local_audio_files_offer_karaoke() {
+        let mut f = fixture(true);
+        assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);
+        let url = MediaSource {
+            kind: SourceKind::Url,
+            location: "https://example.invalid/a.mp3".to_owned(),
+        };
+        f.karaoke.observe(Some(&url), true, None, false);
+        assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);
+        f.karaoke.observe(Some(&f.source), false, None, false);
+        assert_eq!(
+            f.karaoke.view().state,
+            KaraokeState::Unavailable,
+            "video files stay out"
+        );
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        let view = f.karaoke.view();
+        assert_eq!(view.state, KaraokeState::Idle);
+        assert!(view.can_start && view.configured);
+    }
+
+    #[test]
+    fn job_runs_to_ready_switches_to_instrumental_and_back() {
+        let mut f = fixture(true);
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        assert_eq!(
+            f.karaoke.dispatch(&KaraokeAction::Start {}).0,
+            DispatchResult::Applied {}
+        );
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        let view = f.karaoke.view();
+        assert_eq!(view.progress, Some(0.25));
+        assert!(view.can_cancel && !view.can_start);
+        assert_eq!(
+            f.karaoke.dispatch(&KaraokeAction::Start {}).0,
+            DispatchResult::NoOp {},
+            "a second start while running does nothing"
+        );
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        let view = f.karaoke.view();
+        assert_eq!(view.mode, KaraokeMode::Instrumental);
+        assert!(view.has_lyrics);
+        let (source, lyrics) = f.karaoke.lyrics().unwrap();
+        assert_eq!(source, f.source);
+        let lyrics = lyrics.unwrap();
+        assert_eq!(lyrics.origin, LyricsOrigin::Karaoke);
+        assert_eq!(lyrics.status, ResolvedLyricsStatus::Synced);
+
+        // First plan adds the instrumental; then nothing until the mode changes.
+        let original = [track(1, false, true, None)];
+        assert!(matches!(
+            f.karaoke.plan(&original),
+            Some(EngineStep::AddInstrumental(path)) if path.ends_with("karaoke.mp3")
+        ));
+        assert_eq!(f.karaoke.plan(&original), None);
+        let both = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+        ];
+        assert_eq!(
+            f.karaoke
+                .dispatch(&KaraokeAction::SetMode {
+                    mode: KaraokeMode::Original
+                })
+                .0,
+            DispatchResult::Applied {}
+        );
+        assert_eq!(
+            f.karaoke.plan(&both),
+            Some(EngineStep::SelectAudio(Some(1)))
+        );
+        let back = [
+            track(1, false, true, None),
+            track(2, true, false, Some(INSTRUMENTAL_TRACK_TITLE)),
+        ];
+        f.karaoke.dispatch(&KaraokeAction::SetMode {
+            mode: KaraokeMode::Instrumental,
+        });
+        assert_eq!(
+            f.karaoke.plan(&back),
+            Some(EngineStep::SelectAudio(Some(2)))
+        );
+        // Start on a ready file only switches back to the instrumental.
+        f.karaoke.dispatch(&KaraokeAction::SetMode {
+            mode: KaraokeMode::Original,
+        });
+        assert_eq!(
+            f.karaoke.dispatch(&KaraokeAction::Start {}).0,
+            DispatchResult::Applied {}
+        );
+        assert_eq!(f.karaoke.view().mode, KaraokeMode::Instrumental);
+    }
+
+    #[test]
+    fn instrumental_only_job_is_honest() {
+        let mut f = fixture(false);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        let view = f.karaoke.view();
+        assert!(!view.has_lyrics);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Karaoke ready · instrumental only")
+        );
+        assert_eq!(f.karaoke.lyrics().unwrap().1, None);
+    }
+
+    #[test]
+    fn cancel_and_failure_are_reported_and_a_new_start_is_offered() {
+        let mut f = fixture(true);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        assert_eq!(
+            f.karaoke.dispatch(&KaraokeAction::Cancel {}).0,
+            DispatchResult::Applied {}
+        );
+        let view = f.karaoke.view();
+        assert_eq!(view.state, KaraokeState::Cancelled);
+        assert!(view.can_start && !view.can_cancel);
+        // The released worker's late result is stale and ignored.
+        f.release.send(Ok(())).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(!f.karaoke.poll());
+        assert_eq!(f.karaoke.view().state, KaraokeState::Cancelled);
+
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        f.release
+            .send(Err(KaraokeFailure::Unreachable("refused".to_owned())))
+            .unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Failed);
+        let view = f.karaoke.view();
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Karaoke service is unreachable")
+        );
+        assert_eq!(view.detail.as_deref(), Some("refused"));
+        assert!(view.can_start);
+    }
+
+    #[test]
+    fn private_session_never_uploads_and_track_change_resets() {
+        let mut f = fixture(true);
+        f.karaoke.observe(Some(&f.source), true, None, true);
+        assert!(f.karaoke.view().private_session);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Failed);
+        assert_eq!(
+            f.karaoke.view().message.as_deref(),
+            Some("Karaoke is off in a Private Session")
+        );
+        f.karaoke.observe(None, false, None, true);
+        assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);
+        assert_eq!(f.karaoke.view().mode, KaraokeMode::Original);
+    }
+
+    #[test]
+    fn configure_validates_the_url() {
+        let mut f = fixture(true);
+        assert!(matches!(
+            f.karaoke
+                .dispatch(&KaraokeAction::Configure {
+                    service_url: Some("ftp://x".to_owned()),
+                    token: None
+                })
+                .0,
+            DispatchResult::Rejected { .. }
+        ));
+        f.karaoke.dispatch(&KaraokeAction::Configure {
+            service_url: None,
+            token: None,
+        });
+        assert!(!f.karaoke.view().configured);
+    }
+}

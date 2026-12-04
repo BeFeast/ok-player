@@ -51,6 +51,7 @@ use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, 
 use crate::engine::{Engine, MpvEngine, Observation};
 use crate::history::{HistoryAction, HistoryActionResult, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
+use crate::karaoke::{EngineStep, SessionKaraoke};
 use crate::lyrics::SessionLyrics;
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
@@ -160,6 +161,8 @@ struct State {
     tracks: TrackState,
     /// Local sidecar lyrics for the current audio track.
     lyrics: SessionLyrics,
+    /// On-demand karaoke (stem separation) for the current audio file.
+    karaoke: SessionKaraoke,
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
     /// Resolved media stream URL handed to libmpv while `machine.source` keeps
@@ -201,6 +204,8 @@ struct State {
     preview_worker: SessionPreviewWorker,
     /// Last active source observed by `refresh`, to bump preview source generation on transitions.
     last_observed_source: Option<MediaSource>,
+    /// The engine's latest track list, for karaoke's audio track switch.
+    karaoke_tracks: Vec<okp_mpv::Track>,
     /// Monotonic preview-worker counter incremented whenever media source changes or unloads.
     preview_source_generation: u64,
     /// Asynchronous clean/subtitled/clipboard screenshot coordinator.
@@ -391,6 +396,7 @@ impl Session {
         let playlist_signal = Arc::clone(&signal);
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
+        let karaoke_signal = Arc::clone(&signal);
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
@@ -399,6 +405,12 @@ impl Session {
         let clip_export_signal = Arc::clone(&signal);
         let save_video_signal = Arc::clone(&signal);
         let configured_lrclib = settings.as_ref().and_then(SettingsStore::lrclib_base_url);
+        let karaoke_url = settings
+            .as_ref()
+            .and_then(SettingsStore::karaoke_service_url);
+        let karaoke_token = settings
+            .as_ref()
+            .and_then(SettingsStore::karaoke_service_token);
         let uri_scheme_handling_enabled = settings
             .as_ref()
             .is_none_or(SettingsStore::uri_scheme_handling_enabled);
@@ -482,6 +494,12 @@ impl Session {
                     cache_dir.clone(),
                     configured_lrclib,
                 ),
+                karaoke: SessionKaraoke::new(
+                    Arc::new(move || karaoke_signal.notify()),
+                    cache_dir.clone(),
+                    karaoke_url,
+                    karaoke_token,
+                ),
                 url_resolver: SessionUrlResolver::new(
                     Arc::new(move || url_signal.notify()),
                     mpv_options,
@@ -511,6 +529,7 @@ impl Session {
                     preview_signal.notify()
                 })),
                 last_observed_source: None,
+                karaoke_tracks: Vec::new(),
                 preview_source_generation: 0,
                 screenshots: SessionScreenshots::new(
                     Arc::new(move || screenshot_signal.notify()),
@@ -843,6 +862,15 @@ impl Session {
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
                 }
+                let karaoke_source = state.karaoke.view().source;
+                if state.karaoke.observe(
+                    karaoke_source.as_ref(),
+                    karaoke_source.is_some(),
+                    None,
+                    private,
+                ) {
+                    state.queue.push_once(Event::KaraokeChanged {});
+                }
                 if state.replay_cache.set_private(private) {
                     state.queue.push_once(Event::ReplayCacheChanged {});
                 }
@@ -852,6 +880,14 @@ impl Session {
                 let (result, changed) = state.lyrics.dispatch(action);
                 if changed {
                     state.queue.push_once(Event::LyricsChanged {});
+                }
+                result
+            }
+            Route::Karaoke(action) => {
+                let (result, changed) = state.karaoke.dispatch(action);
+                if changed {
+                    state.queue.push_once(Event::KaraokeChanged {});
+                    state.sync_karaoke(engine);
                 }
                 result
             }
@@ -1097,6 +1133,12 @@ impl Session {
                 let position = at.or(state.queue.published().time_pos);
                 QueryResult::LyricsLookup {
                     lyrics: state.lyrics.lookup_view(position),
+                }
+            }
+            Query::Karaoke {} => {
+                let state = lock(&self.shared.state);
+                QueryResult::Karaoke {
+                    karaoke: state.karaoke.view(),
                 }
             }
             Query::WindowFit {
@@ -2273,6 +2315,20 @@ impl State {
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
         }
+        let karaoke_polled = self.karaoke.poll();
+        let karaoke_observed = self.karaoke.observe(
+            current.source.as_ref(),
+            self.audio_metadata.is_some() && current.video.is_none(),
+            self.audio_metadata
+                .as_ref()
+                .and_then(|audio| audio.title.as_deref()),
+            self.history.is_private(),
+        );
+        if karaoke_polled || karaoke_observed {
+            self.queue.push_once(Event::KaraokeChanged {});
+        }
+        self.karaoke_tracks = observation.tracks.clone();
+        self.sync_karaoke(engine);
         let mut seek_details_changed = false;
         if current.source != self.last_observed_source {
             self.last_observed_source = current.source.clone();
@@ -3816,6 +3872,39 @@ impl State {
     /// track the file does not have leaves the engine's own choice: forcing a
     /// missing id would turn that kind off, and for audio-only media leave
     /// nothing to play.
+    /// Bring the lyrics panel and the engine's audio track to the karaoke state.
+    fn sync_karaoke(&mut self, engine: &dyn Engine) {
+        if let Some((source, lyrics)) = self.karaoke.lyrics()
+            && self.lyrics.set_karaoke(&source, lyrics)
+        {
+            self.queue.push_once(Event::LyricsChanged {});
+        }
+        let step = self.karaoke.plan(&self.karaoke_tracks);
+        let result = match step {
+            None => return,
+            Some(EngineStep::AddInstrumental(path)) => engine.add_external_audio(
+                &path.to_string_lossy(),
+                okp_core::karaoke::INSTRUMENTAL_TRACK_TITLE,
+            ),
+            Some(EngineStep::SelectAudio(id)) => engine
+                .forward(
+                    &Command::SelectTrack {
+                        kind: TrackKind::Audio,
+                        id,
+                    },
+                    0,
+                )
+                .map(|_| ()),
+        };
+        if let Err(message) = result {
+            self.queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message,
+                request_id: None,
+            });
+        }
+    }
+
     fn select_pending_tracks(&mut self, engine: &dyn Engine) {
         let available = &self.machine.machine().snapshot().tracks;
         for (kind, id) in std::mem::take(&mut self.pending_tracks) {

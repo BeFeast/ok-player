@@ -15,6 +15,7 @@
     "sidecar",
     "cache",
     "lrclib_exact",
-    "lrclib_search"
+    "lrclib_search",
+    "karaoke"
   ]
 }

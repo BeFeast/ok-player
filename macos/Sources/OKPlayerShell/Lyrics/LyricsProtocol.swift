@@ -31,6 +31,7 @@ enum LyricsSourceKind: String, Codable, CaseIterable {
     case cache
     case lrclibExact = "lrclib_exact"
     case lrclibSearch = "lrclib_search"
+    case karaoke
 }
 
 /// Session commands for on-demand Level 1 LRCLIB lookup.

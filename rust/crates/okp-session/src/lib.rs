@@ -20,6 +20,7 @@ pub mod commands;
 mod engine;
 pub mod history;
 pub mod integration;
+pub mod karaoke;
 pub mod lyrics;
 pub mod machine;
 mod media_download;

@@ -34,6 +34,7 @@ pub use crate::history::{
     HistoryQueryResult, HistoryRetention, HistoryRetentionOption, HistorySection, HistoryState,
 };
 pub use crate::integration::{LinkAction, LinkInspection, LinkOrigin};
+pub use crate::karaoke::{KaraokeAction, KaraokeMode, KaraokeState, KaraokeView};
 pub use crate::lyrics::{
     LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,
     LyricsState, LyricsView,
@@ -263,6 +264,10 @@ pub enum Command {
     Lyrics {
         action: LyricsAction,
     },
+    /// On-demand karaoke: start, cancel, playback mode, or service configuration.
+    Karaoke {
+        action: KaraokeAction,
+    },
     /// Configure how `yt-dlp` is discovered/invoked for this session.
     ConfigureUrlResolver {
         mode: UrlResolverMode,
@@ -435,6 +440,8 @@ pub enum Query {
         #[serde(default)]
         at: Option<f64>,
     },
+    /// Karaoke state for the current audio file.
+    Karaoke {},
     /// The frame of a window fitted to a video on one screen
     /// ([`crate::window::fit_window`]). Reads no session state.
     WindowFit {
@@ -639,6 +646,9 @@ pub enum QueryResult {
     LyricsLookup {
         lyrics: LyricsLookupView,
     },
+    Karaoke {
+        karaoke: KaraokeView,
+    },
     /// The answer to `window_fit`, `initial_window_fit` and
     /// `compact_window_placement`; `null` when there
     /// is nothing to fit.
@@ -814,6 +824,8 @@ pub enum Event {
     },
     /// Local lyrics for the active audio track changed (query `lyrics` again).
     LyricsChanged {},
+    /// Karaoke state for the active file changed (query `karaoke` again).
+    KaraokeChanged {},
     /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
     ReplayCacheChanged {},
     /// Observed audio routing, processing, or file-local delay changed.
@@ -1037,6 +1049,7 @@ pub(crate) enum Route<'a> {
     /// with an `open`, so the command itself is never forwarded.
     Playlist(&'a PlaylistAction),
     Lyrics(&'a LyricsAction),
+    Karaoke(&'a KaraokeAction),
     Chapters(&'a ChaptersAction),
     SeekDetails(&'a SeekDetailsAction),
     Screenshot(&'a ScreenshotAction),
@@ -1106,6 +1119,7 @@ impl Command {
             Self::InvokeCommand { .. } => return Route::Registry,
             Self::Playlist { action } => return Route::Playlist(action),
             Self::Lyrics { action } => return Route::Lyrics(action),
+            Self::Karaoke { action } => return Route::Karaoke(action),
             Self::Chapters { action } => return Route::Chapters(action),
             Self::SeekDetails { action } => return Route::SeekDetails(action),
             Self::Screenshot { action } => return Route::Screenshot(action),

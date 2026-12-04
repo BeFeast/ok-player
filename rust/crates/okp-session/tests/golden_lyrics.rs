@@ -424,6 +424,7 @@ fn every_lyrics_enum_value_matches_the_fixture() {
         LyricsSourceKind::Cache,
         LyricsSourceKind::LrclibExact,
         LyricsSourceKind::LrclibSearch,
+        LyricsSourceKind::Karaoke,
     ];
     for source in &sources {
         match source {
@@ -431,7 +432,8 @@ fn every_lyrics_enum_value_matches_the_fixture() {
             | LyricsSourceKind::Sidecar
             | LyricsSourceKind::Cache
             | LyricsSourceKind::LrclibExact
-            | LyricsSourceKind::LrclibSearch => {}
+            | LyricsSourceKind::LrclibSearch
+            | LyricsSourceKind::Karaoke => {}
         }
     }
     golden(
