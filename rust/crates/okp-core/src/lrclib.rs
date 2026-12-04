@@ -332,6 +332,8 @@ pub enum LyricsOrigin {
     Cache,
     LrclibExact,
     LrclibSearch,
+    /// Synced lyrics delivered with a karaoke (stem separation) job.
+    Karaoke,
 }
 
 /// Outcome of resolving local and/or online lyrics for one track.

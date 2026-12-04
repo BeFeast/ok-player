@@ -1,0 +1,1379 @@
+//! On-demand karaoke (Level 2 of the audio lyrics design): a client for a self-hosted stem
+//! separation service, the job runner that drives one upload to finished stems, and the app
+//! cache that makes the second request for the same file instant.
+//!
+//! The service contract (`POST /jobs/upload` multipart -> `GET /jobs/{id}/status` ->
+//! `GET /share/{job_token}/{karaoke.mp3|vocals.mp3|lyrics.lrc}`, `POST /jobs/{id}/cancel`)
+//! is the only thing this module knows about the service. The endpoint and the optional bearer
+//! token are user settings; no host ships in the app. Every network call goes through
+//! [`KaraokeTransport`], so tests never leave the machine.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::lrc::{self, LrcDocument};
+
+/// Instrumental ("karaoke") stem name in the service's artifact allowlist.
+pub const INSTRUMENTAL_ARTIFACT: &str = "karaoke.mp3";
+/// Isolated vocals stem name.
+pub const VOCALS_ARTIFACT: &str = "vocals.mp3";
+/// Line-level synced lyrics.
+pub const LYRICS_ARTIFACT: &str = "lyrics.lrc";
+/// Title the engine gives the instrumental when it is added as an external audio track; the
+/// session finds the track again by this title.
+pub const INSTRUMENTAL_TRACK_TITLE: &str = "Karaoke instrumental";
+/// User agent for every request to the service.
+pub const KARAOKE_USER_AGENT: &str = "OK Player karaoke";
+/// How often a running job's status is polled.
+pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long one job may run on the service before the player gives up on it.
+pub const JOB_DEADLINE: Duration = Duration::from_secs(20 * 60);
+/// Consecutive failed status polls tolerated before the service counts as unreachable.
+pub const MAX_STATUS_FAILURES: u32 = 5;
+/// Largest stem download accepted (a stem of a long track is a few tens of MB).
+pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest JSON or lyrics response accepted.
+pub const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Timeout of a single status, cancel or lyrics request.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Extensions the service accepts for an upload.
+pub const UPLOAD_EXTENSIONS: [&str; 5] = ["mp3", "m4a", "wav", "flac", "ogg"];
+
+const CACHE_DIR: &str = "karaoke";
+const MANIFEST: &str = "manifest.json";
+const MANIFEST_VERSION: u32 = 1;
+
+/// Normalize a configured service URL. `Ok(None)` for a blank value (karaoke not set up).
+pub fn normalize_service_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or("Karaoke service URL must start with http:// or https://")?;
+    if rest.trim_end_matches('/').is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err("Karaoke service URL needs a host");
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("Karaoke service URL cannot carry a query or fragment");
+    }
+    Ok(Some(trimmed.trim_end_matches('/').to_owned()))
+}
+
+/// Endpoint and credentials of the karaoke service.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KaraokeServiceConfig {
+    /// Normalized base URL; `None` when karaoke is not set up.
+    pub base_url: Option<String>,
+    /// Optional bearer token.
+    pub token: Option<String>,
+}
+
+impl KaraokeServiceConfig {
+    #[must_use]
+    pub fn new(base_url: Option<&str>, token: Option<&str>) -> Self {
+        Self {
+            base_url: base_url.and_then(|raw| normalize_service_url(raw).ok().flatten()),
+            token: token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.base_url.is_some()
+    }
+}
+
+/// True when the service accepts this file's extension for an upload.
+#[must_use]
+pub fn is_uploadable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            UPLOAD_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+/// Cache key of one local media file: the path, size and modification time, so an edited or
+/// replaced file never reuses old stems, and nothing has to read the whole file to look it up.
+pub fn cache_key(path: &Path) -> io::Result<String> {
+    let metadata = fs::metadata(path)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update([0]);
+    hasher.update(metadata.len().to_le_bytes());
+    hasher.update([0]);
+    hasher.update(modified.to_le_bytes());
+    let digest = hasher.finalize();
+    Ok(digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Finished, cached result of one karaoke job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KaraokeStems {
+    pub instrumental: PathBuf,
+    pub vocals: Option<PathBuf>,
+    pub lyrics: Option<PathBuf>,
+    pub job_id: Option<u64>,
+}
+
+impl KaraokeStems {
+    /// Parsed synced or plain lyrics, when the job produced a usable sheet.
+    #[must_use]
+    pub fn lyrics_document(&self) -> Option<LrcDocument> {
+        let path = self.lyrics.as_ref()?;
+        let mut text = String::new();
+        File::open(path)
+            .ok()?
+            .take(MAX_JSON_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        let document = lrc::parse(Some(&text));
+        (!document.is_empty()).then_some(document)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CacheManifest {
+    version: u32,
+    #[serde(default)]
+    job_id: Option<u64>,
+    vocals: bool,
+    lyrics: bool,
+}
+
+/// Per-file stem cache under `<cache_root>/karaoke/<key>/`.
+///
+/// An entry is complete only when its manifest exists; it is written last and the entry
+/// directory is renamed into place, so a crash mid-download never leaves a half entry.
+#[derive(Clone, Debug)]
+pub struct KaraokeCache {
+    dir: PathBuf,
+}
+
+impl KaraokeCache {
+    #[must_use]
+    pub fn new(cache_root: &Path) -> Self {
+        Self {
+            dir: cache_root.join(CACHE_DIR),
+        }
+    }
+
+    #[must_use]
+    pub fn entry_dir(&self, key: &str) -> PathBuf {
+        self.dir.join(key)
+    }
+
+    /// A complete cached entry for `key`, if any.
+    #[must_use]
+    pub fn read(&self, key: &str) -> Option<KaraokeStems> {
+        let dir = self.entry_dir(key);
+        let mut text = String::new();
+        File::open(dir.join(MANIFEST))
+            .ok()?
+            .take(64 * 1024)
+            .read_to_string(&mut text)
+            .ok()?;
+        let manifest: CacheManifest = serde_json::from_str(&text).ok()?;
+        if manifest.version != MANIFEST_VERSION {
+            return None;
+        }
+        let instrumental = dir.join(INSTRUMENTAL_ARTIFACT);
+        if !instrumental.is_file() {
+            return None;
+        }
+        let optional = |wanted: bool, name: &str| {
+            let path = dir.join(name);
+            (wanted && path.is_file()).then_some(path)
+        };
+        Some(KaraokeStems {
+            instrumental,
+            vocals: optional(manifest.vocals, VOCALS_ARTIFACT),
+            lyrics: optional(manifest.lyrics, LYRICS_ARTIFACT),
+            job_id: manifest.job_id,
+        })
+    }
+
+    /// A fresh staging directory for one download.
+    pub fn stage(&self, key: &str) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.dir)?;
+        let staging = self
+            .dir
+            .join(format!(".{key}.{}.part", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&staging)?;
+        Ok(staging)
+    }
+
+    /// Finish a staged download: write the manifest and move the entry into place.
+    pub fn commit(
+        &self,
+        key: &str,
+        staging: &Path,
+        job_id: Option<u64>,
+    ) -> io::Result<KaraokeStems> {
+        let manifest = CacheManifest {
+            version: MANIFEST_VERSION,
+            job_id,
+            vocals: staging.join(VOCALS_ARTIFACT).is_file(),
+            lyrics: staging.join(LYRICS_ARTIFACT).is_file(),
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+        fs::write(staging.join(MANIFEST), bytes)?;
+        let target = self.entry_dir(key);
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        fs::rename(staging, &target)?;
+        self.read(key)
+            .ok_or_else(|| io::Error::other("karaoke cache entry is incomplete"))
+    }
+}
+
+/// Raw HTTP response of a [`KaraokeTransport`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KaraokeResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Transport-level failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    Cancelled,
+    Timeout,
+    TooLarge,
+    /// The service could not be reached at all (DNS, refused, reset).
+    Network(String),
+    /// A local file could not be read or written.
+    Io(String),
+}
+
+/// Injectable HTTP transport for the karaoke service.
+pub trait KaraokeTransport: Send + Sync {
+    /// `POST` a multipart upload of `file` as field `file`, plus an optional `title` field.
+    /// `progress(sent, total)` follows the request body bytes.
+    fn upload(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        file: &Path,
+        title: Option<&str>,
+        progress: &dyn Fn(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<KaraokeResponse, TransportError>;
+
+    /// A small `GET` or `POST` (no body) returning at most [`MAX_JSON_BYTES`].
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<KaraokeResponse, TransportError>;
+
+    /// Stream a `GET` into `dest`. Returns the HTTP status; `dest` holds the body only on 200.
+    fn download(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        dest: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<u16, TransportError>;
+}
+
+/// One multipart body: the title field, the file field header, the file bytes, the trailer.
+struct MultipartBody {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    file_len: u64,
+}
+
+impl MultipartBody {
+    fn new(boundary: &str, file: &Path, file_len: u64, title: Option<&str>) -> Self {
+        let mut head = Vec::new();
+        if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+            let title: String = title
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            head.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n{title}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        // The service keeps only a sanitized name and checks its extension; a plain ASCII
+        // name keeps the multipart header unambiguous whatever the real file is called.
+        let ext = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        head.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.{ext}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+        Self {
+            head,
+            tail,
+            file_len,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.head.len() as u64 + self.file_len + self.tail.len() as u64
+    }
+}
+
+/// Reader over a multipart body that reports progress and stops on cancel.
+struct ProgressReader<'a> {
+    inner: Box<dyn Read + 'a>,
+    sent: u64,
+    total: u64,
+    last_report: u64,
+    progress: &'a dyn Fn(u64, u64),
+    cancel: &'a AtomicBool,
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+        }
+        let read = self.inner.read(buf)?;
+        self.sent += read as u64;
+        if read == 0 || self.sent - self.last_report >= 64 * 1024 || self.sent == self.total {
+            self.last_report = self.sent;
+            (self.progress)(self.sent, self.total);
+        }
+        Ok(read)
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| {
+            url.strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('/'))
+        })
+}
+
+fn agent(url: &str, timeout: Option<Duration>) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(timeout)
+        .timeout_recv_body(timeout)
+        .max_redirects(3)
+        .http_status_as_error(false);
+    if is_loopback_url(url) {
+        config = config.proxy(None);
+    }
+    ureq::Agent::new_with_config(config.build())
+}
+
+fn map_ureq(error: &ureq::Error, cancel: &AtomicBool) -> TransportError {
+    if cancel.load(Ordering::Acquire) {
+        TransportError::Cancelled
+    } else if matches!(error, ureq::Error::Timeout(_)) {
+        TransportError::Timeout
+    } else {
+        TransportError::Network(error.to_string())
+    }
+}
+
+fn read_limited(
+    reader: &mut dyn Read,
+    limit: u64,
+    cancel: &AtomicBool,
+    sink: &mut dyn Write,
+) -> Result<(), TransportError> {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(TransportError::Cancelled);
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(read) => {
+                total += read as u64;
+                if total > limit {
+                    return Err(TransportError::TooLarge);
+                }
+                sink.write_all(&chunk[..read])
+                    .map_err(|error| TransportError::Io(error.to_string()))?;
+            }
+            Err(error) if error.kind() == ErrorKind::TimedOut => {
+                return Err(TransportError::Timeout);
+            }
+            Err(error) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(TransportError::Cancelled);
+                }
+                return Err(TransportError::Network(error.to_string()));
+            }
+        }
+    }
+}
+
+/// Production transport backed by `ureq`.
+#[derive(Debug, Default)]
+pub struct UreqKaraokeTransport;
+
+impl UreqKaraokeTransport {
+    fn finish(
+        response: ureq::http::Response<ureq::Body>,
+        cancel: &AtomicBool,
+    ) -> Result<KaraokeResponse, TransportError> {
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        read_limited(
+            &mut response.into_body().into_reader(),
+            MAX_JSON_BYTES,
+            cancel,
+            &mut body,
+        )?;
+        Ok(KaraokeResponse { status, body })
+    }
+}
+
+impl KaraokeTransport for UreqKaraokeTransport {
+    fn upload(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        file: &Path,
+        title: Option<&str>,
+        progress: &dyn Fn(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<KaraokeResponse, TransportError> {
+        let handle = File::open(file).map_err(|error| TransportError::Io(error.to_string()))?;
+        let file_len = handle
+            .metadata()
+            .map_err(|error| TransportError::Io(error.to_string()))?
+            .len();
+        let boundary = format!("okp-karaoke-{}", uuid::Uuid::new_v4().simple());
+        let body = MultipartBody::new(&boundary, file, file_len, title);
+        let total = body.len();
+        let mut reader = ProgressReader {
+            inner: Box::new(
+                io::Cursor::new(body.head.clone())
+                    .chain(handle.take(file_len))
+                    .chain(io::Cursor::new(body.tail.clone())),
+            ),
+            sent: 0,
+            total,
+            last_report: 0,
+            progress,
+            cancel,
+        };
+        progress(0, total);
+        // The service writes the upload to its store before it answers, so the response
+        // may take a while after the last byte; the connect timeout still fails fast.
+        let mut request = agent(url, Some(Duration::from_secs(300)))
+            .post(url)
+            .header("User-Agent", KARAOKE_USER_AGENT)
+            .header("Accept", "application/json")
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("Content-Length", total.to_string());
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = request
+            .send(ureq::SendBody::from_reader(&mut reader))
+            .map_err(|error| map_ureq(&error, cancel))?;
+        Self::finish(response, cancel)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<KaraokeResponse, TransportError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(TransportError::Cancelled);
+        }
+        let agent = agent(url, Some(REQUEST_TIMEOUT));
+        let auth = token.map(|token| format!("Bearer {token}"));
+        let result = if method.eq_ignore_ascii_case("POST") {
+            let mut request = agent
+                .post(url)
+                .header("User-Agent", KARAOKE_USER_AGENT)
+                .header("Accept", "application/json");
+            if let Some(auth) = &auth {
+                request = request.header("Authorization", auth);
+            }
+            request.send_empty()
+        } else {
+            let mut request = agent
+                .get(url)
+                .header("User-Agent", KARAOKE_USER_AGENT)
+                .header("Accept", "application/json");
+            if let Some(auth) = &auth {
+                request = request.header("Authorization", auth);
+            }
+            request.call()
+        };
+        let response = result.map_err(|error| map_ureq(&error, cancel))?;
+        Self::finish(response, cancel)
+    }
+
+    fn download(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        dest: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<u16, TransportError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(TransportError::Cancelled);
+        }
+        let mut request = agent(url, Some(Duration::from_secs(60)))
+            .get(url)
+            .header("User-Agent", KARAOKE_USER_AGENT);
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = request.call().map_err(|error| map_ureq(&error, cancel))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Ok(status);
+        }
+        let mut out = File::create(dest).map_err(|error| TransportError::Io(error.to_string()))?;
+        let result = read_limited(
+            &mut response.into_body().into_reader(),
+            MAX_ARTIFACT_BYTES,
+            cancel,
+            &mut out,
+        );
+        if result.is_err() {
+            drop(out);
+            let _ = fs::remove_file(dest);
+        }
+        result.map(|()| status)
+    }
+}
+
+/// Status of a job on the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KaraokeJobStatus {
+    Queued,
+    Downloading,
+    Separating,
+    Transcribing,
+    Completed,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+impl KaraokeJobStatus {
+    /// Short user-facing stage text.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Waiting in the service queue",
+            Self::Downloading => "Preparing the upload",
+            Self::Separating => "Separating vocals and instruments",
+            Self::Transcribing => "Syncing lyrics",
+            Self::Completed => "Finished",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Unknown => "Working",
+        }
+    }
+}
+
+/// The part of the service's job projection the player reads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KaraokeJob {
+    pub id: u64,
+    pub job_token: String,
+    pub status: KaraokeJobStatus,
+    #[serde(default)]
+    pub progress: Option<i64>,
+    #[serde(default)]
+    pub stage_note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Parse a job projection.
+pub fn parse_job(body: &[u8]) -> Result<KaraokeJob, KaraokeFailure> {
+    let job: KaraokeJob = serde_json::from_slice(body).map_err(|_| {
+        KaraokeFailure::Protocol("The karaoke service sent an unreadable job".to_owned())
+    })?;
+    if job.job_token.is_empty()
+        || job.job_token.contains('/')
+        || job.job_token.contains('?')
+        || job.job_token.contains('#')
+    {
+        return Err(KaraokeFailure::Protocol(
+            "The karaoke service sent an invalid job token".to_owned(),
+        ));
+    }
+    Ok(job)
+}
+
+/// Progress of a running job, reported to the session as it happens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KaraokeProgress {
+    Uploading {
+        sent: u64,
+        total: u64,
+    },
+    Processing {
+        job_id: u64,
+        status: KaraokeJobStatus,
+        percent: Option<u8>,
+        note: Option<String>,
+    },
+    Downloading {
+        job_id: u64,
+    },
+}
+
+/// Why a job did not produce stems.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KaraokeFailure {
+    NotConfigured,
+    /// Private Session: nothing may be uploaded or cached.
+    Private,
+    Unsupported,
+    Unreachable(String),
+    Unauthorized,
+    TooLarge,
+    JobFailed(String),
+    Protocol(String),
+    Io(String),
+    TimedOut,
+    Cancelled,
+}
+
+impl KaraokeFailure {
+    /// Headline for the shell.
+    #[must_use]
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "Karaoke service is not set up",
+            Self::Private => "Karaoke is off in a Private Session",
+            Self::Unsupported => "This file type cannot be sent for karaoke",
+            Self::Unreachable(_) => "Karaoke service is unreachable",
+            Self::Unauthorized => "Karaoke service refused access",
+            Self::TooLarge => "This file is too large for the karaoke service",
+            Self::JobFailed(_) => "Karaoke job failed",
+            Self::Protocol(_) => "Karaoke service sent an unexpected reply",
+            Self::Io(_) => "Could not save the karaoke tracks",
+            Self::TimedOut => "Karaoke job took too long",
+            Self::Cancelled => "Karaoke cancelled",
+        }
+    }
+
+    /// Secondary detail for the shell.
+    #[must_use]
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::NotConfigured => {
+                Some("Set karaoke_service_url in the lyrics section of settings.json".to_owned())
+            }
+            Self::Private => Some("Nothing is uploaded while the session is private".to_owned()),
+            Self::Unsupported => Some(format!("Supported: {}", UPLOAD_EXTENSIONS.join(", "))),
+            Self::Unauthorized => Some("Check the karaoke service token".to_owned()),
+            Self::Unreachable(detail)
+            | Self::JobFailed(detail)
+            | Self::Protocol(detail)
+            | Self::Io(detail) => (!detail.is_empty()).then(|| detail.clone()),
+            Self::TooLarge | Self::TimedOut | Self::Cancelled => None,
+        }
+    }
+}
+
+fn http_failure(status: u16, body: &[u8]) -> KaraokeFailure {
+    match status {
+        401 | 403 => KaraokeFailure::Unauthorized,
+        413 => KaraokeFailure::TooLarge,
+        415 => KaraokeFailure::Unsupported,
+        _ => {
+            let detail = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("detail")
+                        .and_then(|d| d.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            KaraokeFailure::Protocol(if detail.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {detail}")
+            })
+        }
+    }
+}
+
+fn transport_failure(error: TransportError) -> KaraokeFailure {
+    match error {
+        TransportError::Cancelled => KaraokeFailure::Cancelled,
+        TransportError::Timeout => {
+            KaraokeFailure::Unreachable("The service did not answer in time".to_owned())
+        }
+        TransportError::TooLarge => {
+            KaraokeFailure::Protocol("The service sent too much data".to_owned())
+        }
+        TransportError::Network(detail) => KaraokeFailure::Unreachable(detail),
+        TransportError::Io(detail) => KaraokeFailure::Io(detail),
+    }
+}
+
+/// Everything one job run needs.
+pub struct KaraokeJobRequest<'a> {
+    pub media: &'a Path,
+    pub title: Option<&'a str>,
+    pub config: &'a KaraokeServiceConfig,
+    pub cache: &'a KaraokeCache,
+    pub cache_key: &'a str,
+    /// When false (Private Session) nothing is uploaded and nothing is cached; only an
+    /// existing cache entry can be used.
+    pub allow_network: bool,
+}
+
+/// Run one karaoke job to cached stems: cache hit, else upload, poll, download.
+///
+/// `sleep` waits between status polls (tests pass a no-op). On cancel the remote job is
+/// cancelled best-effort and the staging directory is removed.
+pub fn run_job(
+    request: &KaraokeJobRequest<'_>,
+    transport: &dyn KaraokeTransport,
+    cancel: &AtomicBool,
+    sleep: &dyn Fn(Duration),
+    progress: &dyn Fn(KaraokeProgress),
+) -> Result<KaraokeStems, KaraokeFailure> {
+    if let Some(stems) = request.cache.read(request.cache_key) {
+        return Ok(stems);
+    }
+    if !request.allow_network {
+        return Err(KaraokeFailure::Private);
+    }
+    let Some(base) = request.config.base_url.as_deref() else {
+        return Err(KaraokeFailure::NotConfigured);
+    };
+    if !is_uploadable(request.media) {
+        return Err(KaraokeFailure::Unsupported);
+    }
+    let token = request.config.token.as_deref();
+
+    let uploaded = transport
+        .upload(
+            &format!("{base}/jobs/upload"),
+            token,
+            request.media,
+            request.title,
+            &|sent, total| progress(KaraokeProgress::Uploading { sent, total }),
+            cancel,
+        )
+        .map_err(transport_failure)?;
+    if !(200..300).contains(&uploaded.status) {
+        return Err(http_failure(uploaded.status, &uploaded.body));
+    }
+    let mut job = parse_job(&uploaded.body)?;
+    let started = Instant::now();
+    let mut failures = 0u32;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            cancel_remote(base, token, job.id, transport);
+            return Err(KaraokeFailure::Cancelled);
+        }
+        progress(KaraokeProgress::Processing {
+            job_id: job.id,
+            status: job.status,
+            percent: job.progress.map(|p| p.clamp(0, 100) as u8),
+            note: job.stage_note.clone(),
+        });
+        match job.status {
+            KaraokeJobStatus::Completed => break,
+            KaraokeJobStatus::Failed => {
+                return Err(KaraokeFailure::JobFailed(
+                    job.error.clone().unwrap_or_default(),
+                ));
+            }
+            KaraokeJobStatus::Cancelled => return Err(KaraokeFailure::Cancelled),
+            _ => {}
+        }
+        if started.elapsed() > JOB_DEADLINE {
+            cancel_remote(base, token, job.id, transport);
+            return Err(KaraokeFailure::TimedOut);
+        }
+        sleep(STATUS_POLL_INTERVAL);
+        match transport.request(
+            "GET",
+            &format!("{base}/jobs/{}/status", job.id),
+            token,
+            cancel,
+        ) {
+            Ok(response) if response.status == 200 => {
+                failures = 0;
+                job = parse_job(&response.body)?;
+            }
+            Ok(response) if matches!(response.status, 401 | 403 | 404) => {
+                return Err(http_failure(response.status, &response.body));
+            }
+            Err(TransportError::Cancelled) => continue,
+            Ok(_) | Err(_) => {
+                failures += 1;
+                if failures >= MAX_STATUS_FAILURES {
+                    return Err(KaraokeFailure::Unreachable(
+                        "The service stopped answering while the job was running".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    progress(KaraokeProgress::Downloading { job_id: job.id });
+    let staging = request
+        .cache
+        .stage(request.cache_key)
+        .map_err(|error| KaraokeFailure::Io(error.to_string()))?;
+    let result = download_stems(base, token, &job, &staging, transport, cancel).and_then(|()| {
+        request
+            .cache
+            .commit(request.cache_key, &staging, Some(job.id))
+            .map_err(|error| KaraokeFailure::Io(error.to_string()))
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn download_stems(
+    base: &str,
+    token: Option<&str>,
+    job: &KaraokeJob,
+    staging: &Path,
+    transport: &dyn KaraokeTransport,
+    cancel: &AtomicBool,
+) -> Result<(), KaraokeFailure> {
+    let url = |name: &str| format!("{base}/share/{}/{name}", job.job_token);
+    let status = transport
+        .download(
+            &url(INSTRUMENTAL_ARTIFACT),
+            token,
+            &staging.join(INSTRUMENTAL_ARTIFACT),
+            cancel,
+        )
+        .map_err(transport_failure)?;
+    if status != 200 {
+        return Err(if status == 404 {
+            KaraokeFailure::Protocol("The service has no instrumental for this job".to_owned())
+        } else {
+            http_failure(status, &[])
+        });
+    }
+    for optional in [LYRICS_ARTIFACT, VOCALS_ARTIFACT] {
+        let dest = staging.join(optional);
+        match transport.download(&url(optional), token, &dest, cancel) {
+            Ok(200) => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&dest);
+            }
+            Err(TransportError::Cancelled) => return Err(KaraokeFailure::Cancelled),
+            Err(error) => return Err(transport_failure(error)),
+        }
+    }
+    Ok(())
+}
+
+fn cancel_remote(base: &str, token: Option<&str>, job_id: u64, transport: &dyn KaraokeTransport) {
+    let fresh = AtomicBool::new(false);
+    let _ = transport.request(
+        "POST",
+        &format!("{base}/jobs/{job_id}/cancel"),
+        token,
+        &fresh,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Stub {
+        upload: Mutex<Option<Result<KaraokeResponse, TransportError>>>,
+        requests: Mutex<VecDeque<Result<KaraokeResponse, TransportError>>>,
+        downloads: Mutex<Vec<(String, u16, Vec<u8>)>>,
+        log: Mutex<Vec<String>>,
+        cancel_after_upload: Option<&'static AtomicBool>,
+    }
+
+    impl KaraokeTransport for Stub {
+        fn upload(
+            &self,
+            url: &str,
+            token: Option<&str>,
+            _file: &Path,
+            title: Option<&str>,
+            progress: &dyn Fn(u64, u64),
+            _cancel: &AtomicBool,
+        ) -> Result<KaraokeResponse, TransportError> {
+            self.log.lock().unwrap().push(format!(
+                "UPLOAD {url} token={} title={}",
+                token.unwrap_or("-"),
+                title.unwrap_or("-")
+            ));
+            progress(50, 100);
+            progress(100, 100);
+            if let Some(flag) = self.cancel_after_upload {
+                flag.store(true, Ordering::Release);
+            }
+            self.upload.lock().unwrap().take().expect("one upload")
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _token: Option<&str>,
+            _cancel: &AtomicBool,
+        ) -> Result<KaraokeResponse, TransportError> {
+            self.log.lock().unwrap().push(format!("{method} {url}"));
+            self.requests
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(KaraokeResponse {
+                    status: 200,
+                    body: b"{}".to_vec(),
+                }))
+        }
+
+        fn download(
+            &self,
+            url: &str,
+            _token: Option<&str>,
+            dest: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<u16, TransportError> {
+            self.log.lock().unwrap().push(format!("DOWNLOAD {url}"));
+            let downloads = self.downloads.lock().unwrap();
+            let Some((_, status, body)) = downloads
+                .iter()
+                .find(|(suffix, _, _)| url.ends_with(suffix))
+            else {
+                return Ok(404);
+            };
+            if *status == 200 {
+                fs::write(dest, body).unwrap();
+            }
+            Ok(*status)
+        }
+    }
+
+    fn job(status: &str, extra: &str) -> Result<KaraokeResponse, TransportError> {
+        Ok(KaraokeResponse {
+            status: 200,
+            body: format!(
+                r#"{{"id":7,"job_token":"tok_7","status":"{status}","progress":40,"stage_note":null,"error":{extra},"title":"x"}}"#
+            )
+            .into_bytes(),
+        })
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, KaraokeCache, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("song.mp3");
+        fs::write(&media, b"ID3 fake audio").unwrap();
+        let cache = KaraokeCache::new(&dir.path().join("cache"));
+        let key = cache_key(&media).unwrap();
+        (dir, media, cache, key)
+    }
+
+    fn config() -> KaraokeServiceConfig {
+        KaraokeServiceConfig::new(Some(" http://127.0.0.1:9/ "), Some(" secret "))
+    }
+
+    #[test]
+    fn service_url_normalization() {
+        assert_eq!(normalize_service_url("  "), Ok(None));
+        assert_eq!(
+            normalize_service_url("https://k.example/ "),
+            Ok(Some("https://k.example".to_owned()))
+        );
+        assert!(normalize_service_url("ftp://k").is_err());
+        assert!(normalize_service_url("http://").is_err());
+        assert!(normalize_service_url("http://k/?a").is_err());
+        let config = config();
+        assert_eq!(config.base_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(config.token.as_deref(), Some("secret"));
+        assert!(!KaraokeServiceConfig::new(Some(""), None).is_configured());
+    }
+
+    #[test]
+    fn cache_key_changes_when_the_file_changes() {
+        let (_dir, media, _cache, key) = fixture();
+        assert_eq!(key.len(), 32);
+        assert_eq!(cache_key(&media).unwrap(), key);
+        fs::write(&media, b"a longer replacement audio body").unwrap();
+        assert_ne!(cache_key(&media).unwrap(), key);
+    }
+
+    #[test]
+    fn completed_job_downloads_stems_caches_them_and_second_run_is_offline() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(Ok(KaraokeResponse {
+            status: 201,
+            body: job("queued", "null").unwrap().body,
+        }));
+        stub.requests
+            .lock()
+            .unwrap()
+            .extend([job("separating", "null"), job("completed", "null")]);
+        stub.downloads.lock().unwrap().extend([
+            (
+                INSTRUMENTAL_ARTIFACT.to_owned(),
+                200,
+                b"INSTRUMENTAL".to_vec(),
+            ),
+            (
+                LYRICS_ARTIFACT.to_owned(),
+                200,
+                b"[00:01.00]Hello\n[00:02.00]World\n".to_vec(),
+            ),
+            (VOCALS_ARTIFACT.to_owned(), 404, Vec::new()),
+        ]);
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: Some("Song"),
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let seen = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let stems = run_job(&request, &stub, &cancel, &|_| {}, &|p| {
+            seen.lock().unwrap().push(p)
+        })
+        .expect("stems");
+        assert_eq!(fs::read(&stems.instrumental).unwrap(), b"INSTRUMENTAL");
+        assert!(
+            stems.vocals.is_none(),
+            "a missing vocals stem stays optional"
+        );
+        let lyrics = stems.lyrics_document().expect("lyrics");
+        assert!(lyrics.has_timings);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(stems.job_id, Some(7));
+        let log = stub.log.lock().unwrap().clone();
+        assert_eq!(
+            log[0],
+            "UPLOAD http://127.0.0.1:9/jobs/upload token=secret title=Song"
+        );
+        assert!(log.contains(&"GET http://127.0.0.1:9/jobs/7/status".to_owned()));
+        assert!(log.contains(&"DOWNLOAD http://127.0.0.1:9/share/tok_7/karaoke.mp3".to_owned()));
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&KaraokeProgress::Uploading {
+            sent: 50,
+            total: 100
+        }));
+        assert!(seen.iter().any(|p| matches!(
+            p,
+            KaraokeProgress::Processing {
+                status: KaraokeJobStatus::Separating,
+                percent: Some(40),
+                ..
+            }
+        )));
+        assert!(seen.contains(&KaraokeProgress::Downloading { job_id: 7 }));
+        // No staging directories are left behind.
+        let leftovers: Vec<_> = fs::read_dir(cache.entry_dir(&key).parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Second run: cache hit, no network even with networking forbidden.
+        let offline = Stub::default();
+        let private = KaraokeJobRequest {
+            allow_network: false,
+            ..request
+        };
+        let again = run_job(&private, &offline, &cancel, &|_| {}, &|_| {}).expect("cached");
+        assert_eq!(again, stems);
+        assert!(offline.log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_job_reports_the_service_error_and_caches_nothing() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        stub.requests
+            .lock()
+            .unwrap()
+            .push_back(job("failed", "\"separation crashed\""));
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let error =
+            run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap_err();
+        assert_eq!(
+            error,
+            KaraokeFailure::JobFailed("separation crashed".to_owned())
+        );
+        assert_eq!(error.message(), "Karaoke job failed");
+        assert!(cache.read(&key).is_none());
+    }
+
+    #[test]
+    fn cancel_while_processing_cancels_the_remote_job() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub {
+            cancel_after_upload: Some(&CANCEL),
+            ..Stub::default()
+        };
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let error = run_job(&request, &stub, &CANCEL, &|_| {}, &|_| {}).unwrap_err();
+        assert_eq!(error, KaraokeFailure::Cancelled);
+        assert!(
+            stub.log
+                .lock()
+                .unwrap()
+                .contains(&"POST http://127.0.0.1:9/jobs/7/cancel".to_owned())
+        );
+    }
+
+    #[test]
+    fn honest_failures_before_and_at_upload() {
+        let (_dir, media, cache, key) = fixture();
+        let unconfigured = KaraokeServiceConfig::default();
+        let mut request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &unconfigured,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let none = Stub::default();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            run_job(&request, &none, &cancel, &|_| {}, &|_| {}),
+            Err(KaraokeFailure::NotConfigured)
+        );
+        let config = config();
+        request.config = &config;
+        request.allow_network = false;
+        assert_eq!(
+            run_job(&request, &none, &cancel, &|_| {}, &|_| {}),
+            Err(KaraokeFailure::Private),
+            "private session never uploads"
+        );
+        assert!(none.log.lock().unwrap().is_empty());
+        request.allow_network = true;
+
+        for (status, expected) in [
+            (401, KaraokeFailure::Unauthorized),
+            (413, KaraokeFailure::TooLarge),
+            (415, KaraokeFailure::Unsupported),
+        ] {
+            let stub = Stub::default();
+            *stub.upload.lock().unwrap() = Some(Ok(KaraokeResponse {
+                status,
+                body: Vec::new(),
+            }));
+            assert_eq!(
+                run_job(&request, &stub, &cancel, &|_| {}, &|_| {}),
+                Err(expected)
+            );
+        }
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(Err(TransportError::Network("refused".to_owned())));
+        assert_eq!(
+            run_job(&request, &stub, &cancel, &|_| {}, &|_| {}),
+            Err(KaraokeFailure::Unreachable("refused".to_owned()))
+        );
+
+        let wav = media.with_extension("opus");
+        fs::write(&wav, b"x").unwrap();
+        let opus_key = cache_key(&wav).unwrap();
+        let opus = KaraokeJobRequest {
+            media: &wav,
+            cache_key: &opus_key,
+            ..request
+        };
+        assert_eq!(
+            run_job(&opus, &none, &cancel, &|_| {}, &|_| {}),
+            Err(KaraokeFailure::Unsupported)
+        );
+    }
+
+    #[test]
+    fn status_polling_tolerates_brief_outages_then_reports_unreachable() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        stub.requests.lock().unwrap().extend(
+            (0..MAX_STATUS_FAILURES).map(|_| Err(TransportError::Network("reset".to_owned()))),
+        );
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        assert!(matches!(
+            run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}),
+            Err(KaraokeFailure::Unreachable(_))
+        ));
+    }
+
+    #[test]
+    fn ureq_transport_sends_a_sized_multipart_upload_and_downloads() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = Vec::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push(line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push((head, body));
+                let reply: &[u8] = if seen.len() == 1 {
+                    b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nSTEMS"
+                };
+                let mut stream = stream;
+                stream.write_all(reply).unwrap();
+            }
+            seen
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("Песня.flac");
+        fs::write(&media, b"AUDIO-BYTES").unwrap();
+        let reports = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let response = UreqKaraokeTransport
+            .upload(
+                &format!("http://127.0.0.1:{port}/jobs/upload"),
+                Some("tkn"),
+                &media,
+                Some("Title"),
+                &|sent, total| reports.lock().unwrap().push((sent, total)),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(response.status, 201);
+        let dest = dir.path().join("out.mp3");
+        let status = UreqKaraokeTransport
+            .download(
+                &format!("http://127.0.0.1:{port}/share/t/karaoke.mp3"),
+                None,
+                &dest,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(fs::read(&dest).unwrap(), b"STEMS");
+
+        let seen = server.join().unwrap();
+        let (head, body) = &seen[0];
+        let head = head.join("").to_ascii_lowercase();
+        assert!(head.starts_with("post /jobs/upload http/1.1"));
+        assert!(head.contains("authorization: bearer tkn"));
+        assert!(head.contains("content-type: multipart/form-data; boundary=okp-karaoke-"));
+        assert!(
+            !head.contains("transfer-encoding"),
+            "the upload carries a Content-Length"
+        );
+        let body = String::from_utf8_lossy(body);
+        assert!(body.contains("name=\"title\"\r\n\r\nTitle\r\n"));
+        assert!(body.contains("filename=\"upload.flac\""));
+        assert!(body.contains("\r\n\r\nAUDIO-BYTES\r\n--okp-karaoke-"));
+        let reports = reports.lock().unwrap();
+        let (last_sent, total) = *reports.last().unwrap();
+        assert_eq!(last_sent, total);
+        assert_eq!(total as usize, body.len());
+    }
+}

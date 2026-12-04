@@ -612,11 +612,20 @@ pub struct LyricsSettings {
     /// Custom LRCLIB base URL (defaults to `https://lrclib.net` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lrclib_base_url: Option<String>,
+    /// Base URL of the self-hosted karaoke (stem separation) service; blank or
+    /// absent means karaoke is not set up. No default host ships in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub karaoke_service_url: Option<String>,
+    /// Optional bearer token for the karaoke service (not needed on a trusted LAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub karaoke_service_token: Option<String>,
 }
 
 impl LyricsSettings {
     fn is_empty(&self) -> bool {
         self.lrclib_base_url.is_none()
+            && self.karaoke_service_url.is_none()
+            && self.karaoke_service_token.is_none()
     }
 }
 

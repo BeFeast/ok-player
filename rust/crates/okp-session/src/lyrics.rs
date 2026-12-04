@@ -79,6 +79,8 @@ pub enum LyricsSourceKind {
     Cache,
     LrclibExact,
     LrclibSearch,
+    /// Lyrics delivered with a karaoke job ([`crate::karaoke`]).
+    Karaoke,
 }
 
 impl From<LyricsOrigin> for LyricsSourceKind {
@@ -89,6 +91,7 @@ impl From<LyricsOrigin> for LyricsSourceKind {
             LyricsOrigin::Cache => Self::Cache,
             LyricsOrigin::LrclibExact => Self::LrclibExact,
             LyricsOrigin::LrclibSearch => Self::LrclibSearch,
+            LyricsOrigin::Karaoke => Self::Karaoke,
         }
     }
 }
@@ -264,6 +267,8 @@ pub(crate) struct SessionLyrics {
     inbox: Arc<Mutex<Option<FinishedLoad>>>,
     waker: Arc<dyn Fn() + Send + Sync>,
     loader: Arc<dyn LyricsLoader>,
+    /// Lyrics a finished karaoke job brought for `.0`; shown unless a local sidecar sheet exists.
+    karaoke: Option<(MediaSource, ResolvedLyrics)>,
 }
 
 impl SessionLyrics {
@@ -308,6 +313,7 @@ impl SessionLyrics {
             inbox: Arc::new(Mutex::new(None)),
             waker,
             loader,
+            karaoke: None,
         }
     }
 
@@ -326,8 +332,38 @@ impl SessionLyrics {
         self.metadata = LyricsMetadata::default();
         self.last_cache_probe_key = None;
         self.data = LoadedData::Unavailable;
+        self.karaoke = None;
         self.clear_inbox();
         changed
+    }
+
+    /// Show lyrics delivered by a karaoke job for `source` (or drop them with `None`).
+    /// A local sidecar sheet still wins; returns whether the projection may have changed.
+    pub(crate) fn set_karaoke(
+        &mut self,
+        source: &MediaSource,
+        lyrics: Option<ResolvedLyrics>,
+    ) -> bool {
+        let next = lyrics.map(|lyrics| (source.clone(), lyrics));
+        if self.karaoke == next {
+            return false;
+        }
+        self.karaoke = next;
+        true
+    }
+
+    fn karaoke_override(&self) -> Option<&ResolvedLyrics> {
+        let (source, lyrics) = self.karaoke.as_ref()?;
+        if self.requested_source.as_ref() != Some(source) {
+            return None;
+        }
+        let sidecar_sheet = matches!(
+            &self.data,
+            LoadedData::Ready(resolved)
+                if resolved.origin == LyricsOrigin::Sidecar
+                    && matches!(resolved.status, ResolvedLyricsStatus::Synced | ResolvedLyricsStatus::Plain)
+        );
+        (!sidecar_sheet).then_some(lyrics)
     }
 
     /// Update privacy state immediately when Private Session toggles.
@@ -568,6 +604,14 @@ impl SessionLyrics {
     /// Project the backward-compatible M25 `LyricsView` at `position_seconds`.
     #[must_use]
     pub(crate) fn view(&self, position_seconds: Option<f64>) -> LyricsView {
+        if let Some(karaoke) = self.karaoke_override() {
+            return project_local(
+                self.requested_source.clone(),
+                self.generation,
+                &karaoke.to_local_compat(),
+                position_seconds,
+            );
+        }
         match &self.data {
             LoadedData::Unavailable => LyricsView {
                 source: None,
@@ -603,6 +647,17 @@ impl SessionLyrics {
     #[must_use]
     pub(crate) fn lookup_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
         let can_offer_online = !self.private_session && self.metadata.has_lookup_metadata();
+        if let Some(karaoke) = self.karaoke_override() {
+            return project_lookup(
+                self.requested_source.clone(),
+                self.generation,
+                karaoke,
+                position_seconds,
+                false,
+                self.private_session,
+                self.metadata.has_lookup_metadata(),
+            );
+        }
         match &self.data {
             LoadedData::Unavailable => LyricsLookupView {
                 source: None,
@@ -672,6 +727,7 @@ impl SessionLyrics {
         self.metadata = LyricsMetadata::default();
         self.last_cache_probe_key = None;
         self.data = LoadedData::Unavailable;
+        self.karaoke = None;
         self.clear_inbox();
         true
     }

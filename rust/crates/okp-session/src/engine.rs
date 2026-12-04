@@ -102,6 +102,11 @@ pub(crate) trait Engine: Send + Sync {
     }
 
     /// Step playback by one frame (`forward` = `.`, `!forward` = `,`).
+    /// Add `path` as an external audio track of the current file, titled `title`, and select it.
+    fn add_external_audio(&self, _path: &str, _title: &str) -> Result<(), String> {
+        Err("external audio tracks are not supported by this engine".to_owned())
+    }
+
     fn frame_step(&self, _forward: bool, _request_id: u64) -> Result<(), String> {
         Err("frame stepping is unavailable on this engine".to_owned())
     }
@@ -461,6 +466,9 @@ impl Engine for MpvEngine {
             Command::Lyrics { .. } => {
                 return Err("a lyrics action is not an engine command".to_owned());
             }
+            Command::Karaoke { .. } => {
+                return Err("a karaoke action is not an engine command".to_owned());
+            }
             Command::ConfigureUrlResolver { .. } => {
                 return Err("url resolver configuration is not an engine command".to_owned());
             }
@@ -540,6 +548,12 @@ impl Engine for MpvEngine {
 
     fn stop_for_resolution(&self) {
         let _ = self.mpv.stop_sync();
+    }
+
+    fn add_external_audio(&self, path: &str, title: &str) -> Result<(), String> {
+        self.mpv
+            .command_async_with_userdata(&["audio-add", path, "select", title], 0)
+            .map_err(|error| error.to_string())
     }
 
     fn frame_step(&self, forward: bool, request_id: u64) -> Result<(), String> {

@@ -24,6 +24,7 @@ pub mod hwdec_policy;
 pub mod image_luma;
 pub mod integration;
 pub mod interaction_geometry;
+pub mod karaoke;
 pub mod key_press;
 pub mod launch_args;
 pub mod linux_renderer;

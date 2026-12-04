@@ -316,6 +316,7 @@ final class LyricsPanelView: NSView {
         case .cache: "Cached"
         case .lrclibExact: "LRCLIB"
         case .lrclibSearch: "LRCLIB"
+        case .karaoke: "Karaoke"
         case .sidecar, .none: nil
         }
         if let label, snapshot.state == .synced || snapshot.state == .plain || snapshot.state == .instrumental {
