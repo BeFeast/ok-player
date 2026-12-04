@@ -627,6 +627,56 @@ def unfinished_code_markers(root: Path) -> list[tuple[str, int, str]]:
     return [(rel, number, line) for (rel, number), line in sorted(hits.items())]
 
 
+def patch_files(root: Path) -> list[Path]:
+    """Patch files applied during packaging (`rust/patches/*.patch`, Flatpak)."""
+    return sorted(
+        path
+        for path in root.rglob("*.patch")
+        if path.is_file()
+        and not SKIP_DIRS & set(path.relative_to(root).parts)
+    )
+
+
+def unfinished_patch_markers(root: Path) -> list[tuple[str, int, str]]:
+    """Markers on the lines a patch *adds* - those become shipped code.
+
+    Context and removed lines are upstream's text (a marker on a `-` line is
+    one being deleted), hunk headers carry arbitrary function context, and
+    commentary before the first file header is prose, so only `+` lines after a
+    `+++` header are read. Each is masked like a line of the file it lands in.
+    """
+    hits: list[tuple[str, int, str]] = []
+    for path in patch_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (UnicodeDecodeError, OSError):
+            continue
+        target: Path | None = None
+        for number, line in enumerate(lines, start=1):
+            if line.startswith("+++ "):
+                name = line[4:].split("\t")[0].strip()
+                target = Path(name[2:] if name.startswith("b/") else name)
+                continue
+            if target is None or not line.startswith("+"):
+                continue
+            added = line[1:]
+            literals = (
+                STRING_OR_SINGLE_QUOTED
+                if target.suffix in SINGLE_QUOTE_STRING_SUFFIXES
+                or target.name in CODE_FILENAMES
+                else STRING_LITERAL
+            )
+            code = literals.sub('""', added)
+            stub_code = code
+            comments = comment_syntax(target)
+            if comments:
+                stub_code = blank_preserving_lines(stub_code, comments)
+            if BARE_MARKER.search(code) or RUST_STUBS.search(stub_code):
+                hits.append((rel, number, added.strip()[:160]))
+    return hits
+
+
 def annotate(title: str, message: str, file: str | None = None,
              line: int | None = None) -> None:
     location = ""
@@ -695,7 +745,8 @@ def main() -> int:
             )
 
     if not args.skip_tree:
-        for rel, number, line in unfinished_code_markers(root):
+        markers = unfinished_code_markers(root) + unfinished_patch_markers(root)
+        for rel, number, line in markers:
             failures += 1
             annotate(
                 "Unfinished-code marker in shipped source",

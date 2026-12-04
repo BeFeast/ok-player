@@ -631,6 +631,35 @@ fn a_panicking_stub_written_with_a_detached_bang_blocks_the_merge() {
 }
 
 #[test]
+fn a_marker_added_by_a_packaging_patch_blocks_the_merge() {
+    let fixture = Declaration::new("okp-gate-patch-marker");
+    let patch = fixture.root.path().join("embed.patch");
+    // Prose above the first header, a hunk header, context and removed lines
+    // are upstream's text; only the added lines become shipped code.
+    let upstream_only = "Notes about a TODO in prose.\n\
+        --- a/video/out/wayland_common.c\n\
+        +++ b/video/out/wayland_common.c\n\
+        @@ -1,3 +1,3 @@ static void TODO_context(void)\n \
+        int a; // TODO upstream context\n\
+        -    // FIXME being removed\n\
+        +    puts(\"TODO in a string\");\n";
+    fs::write(&patch, upstream_only).expect("write");
+    let clean = fixture.check("Patch the embed path", FINISHED_BODY);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr_of(&clean));
+
+    fs::write(
+        &patch,
+        format!("{upstream_only}+    // TODO: revisit the embed path\n"),
+    )
+    .expect("write");
+    let output = fixture.check("Patch the embed path", FINISHED_BODY);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("Unfinished-code marker"));
+    assert!(stderr_of(&output).contains("revisit the embed path"));
+}
+
+#[test]
 fn an_unfinished_marker_in_a_shipped_manifest_blocks_the_merge() {
     let fixture = Declaration::new("okp-gate-manifest-marker");
     let manifest = fixture.root.path().join("app.manifest");
