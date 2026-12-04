@@ -155,11 +155,8 @@ pub fn derive_state(position: f64, duration: f64, finished: bool) -> HistoryRowS
             label: "Duration unknown".to_owned(),
         };
     }
-    let percent = if duration > 0.0 {
-        position / duration
-    } else {
-        0.0
-    };
+    // Unknown and non-positive durations returned above.
+    let percent = position / duration;
     if percent < 0.05 {
         // round_ties_even mirrors C# Math.Round (banker's rounding at .5 midpoints).
         let minutes_in = ((position / 60.0).round_ties_even() as i64).max(1);

@@ -8937,7 +8937,12 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
 fn a_long_title_or_path_cannot_widen_a_recents_card() {
     on_gtk_thread(|| {
         let state = Rc::new(RefCell::new(PlayerState::default()));
-        let modest = recent_card(&recents_fixture_item("Short", "Videos"), Rc::clone(&state));
+        let toast = Rc::new(StatusToast::new());
+        let modest = recent_card(
+            &recents_fixture_item("Short", "Videos"),
+            Rc::clone(&state),
+            Rc::clone(&toast),
+        );
         let long_title = format!(
             "\u{1f3ac} {}#restored #4k #fanedit",
             "an-absurdly-long-title-segment ".repeat(24)
@@ -8946,6 +8951,7 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
         let hostile = recent_card(
             &recents_fixture_item(&long_title, &long_location),
             Rc::clone(&state),
+            toast,
         );
 
         let (modest_min, modest_natural, _, _) = modest.measure(gtk::Orientation::Horizontal, -1);

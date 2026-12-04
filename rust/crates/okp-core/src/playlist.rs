@@ -85,7 +85,8 @@ impl PlaylistItem {
         }
     }
 
-    /// Stable, lossless key used by the shared history document.
+    /// Stable key used by the shared history document. URLs are kept byte-for-byte; a local
+    /// path is stored as `to_string_lossy`, so a non-UTF-8 path is not round-tripped exactly.
     pub fn history_key(&self) -> String {
         match self {
             Self::Local(path) => path.to_string_lossy().into_owned(),

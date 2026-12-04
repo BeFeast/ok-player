@@ -282,7 +282,10 @@ fn continue_watching_welcome(
     shelf.set_hexpand(true);
     shelf.set_halign(gtk::Align::Fill);
     for item in items {
-        shelf.insert(&recent_card(item, Rc::clone(&state)), -1);
+        shelf.insert(
+            &recent_card(item, Rc::clone(&state), Rc::clone(&status_toast)),
+            -1,
+        );
     }
     let (history_child, history_button) = recent_history_column(
         surface.clone(),
@@ -321,7 +324,11 @@ fn continue_watching_welcome(
 /// out on a grid. The thumbnail is a sized frame with its poster as a non-measured overlay
 /// child, and both labels carry a Pango bound - see the comment on the title. Layout dictates
 /// the text here; the text never dictates layout (#702).
-pub(crate) fn recent_card(item: &HistoryItem, state: Rc<RefCell<PlayerState>>) -> gtk::Button {
+pub(crate) fn recent_card(
+    item: &HistoryItem,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("okp-recent-card");
     button.set_has_frame(false);
@@ -386,10 +393,15 @@ pub(crate) fn recent_card(item: &HistoryItem, state: Rc<RefCell<PlayerState>>) -
 
     let source = item.source();
     button.connect_clicked(move |_| {
-        load_history_source(&state, source.clone());
+        if !load_history_source(&state, source.clone()) {
+            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        }
     });
     button
 }
+
+/// What a Recents card and a History row say when their local file has gone away.
+const MISSING_HISTORY_FILE_NOTICE: &str = "History file is no longer available";
 
 /// Reopen a persisted History identity through the same load route as its original open.
 /// Returns `false` only when a local file disappeared after the History model was built.
@@ -901,7 +913,7 @@ fn history_row(
     let play_toast = Rc::clone(&status_toast);
     button.connect_clicked(move |_| {
         if !load_history_source(&play_state, source.clone()) {
-            play_toast.show("History file is no longer available");
+            play_toast.show(MISSING_HISTORY_FILE_NOTICE);
             return;
         }
         play_parent.present();
