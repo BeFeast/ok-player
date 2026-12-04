@@ -118,8 +118,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func presentPlayerWindowForHandoff() {
         windowPresentCount += 1
+        guard NSApp.isActive, !NSApp.isHidden else { return }
         window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func showInitialWindowIfActive() {
+        guard NSApp.isActive, !NSApp.isHidden, let window,
+              !window.isVisible, !window.isMiniaturized else { return }
+        window.makeKeyAndOrderFront(nil)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -265,7 +271,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         behaviour.window.onKeyDown = { [weak self] in self?.keyPressed() }
         behaviour.window.onPasteURL = { [weak self] in self?.pasteURLFromClipboard() }
-        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        window.center()
+        if smoke || verification != nil {
+            // The hosted UI checks launch the executable directly.
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            // Launch Services owns activation, including opens with -g or -j.
+            showInitialWindowIfActive()
+        }
         guard let video else { fail("No OpenGL pixel format is available for video"); return }
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("--") }
         // The smoke opens its fixture itself, once it has checked the idle state.
@@ -844,7 +858,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.terminate(nil)
     }
     func applicationWillTerminate(_ notification: Notification) { shutdown() }
-    func applicationDidBecomeActive(_ notification: Notification) { settings.updates.automaticallyCheck() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        showInitialWindowIfActive()
+        settings.updates.automaticallyCheck()
+    }
+    func applicationDidUnhide(_ notification: Notification) { showInitialWindowIfActive() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Let the geometry verifier inspect the windows after the real close path.
         verification?.scenarioID == "about-geometry" ? .terminateCancel : .terminateNow
