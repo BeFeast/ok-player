@@ -405,7 +405,7 @@ fn connect_native_mpv(
     // decoded and presented against that placeholder. Realize and the first
     // allocation arrive in either order, so whichever one completes the pair
     // starts the engine, exactly once.
-    let started = Rc::new(Cell::new(false));
+    let started = Rc::new(NativeStartLatch::default());
     let fallback_started = Rc::new(Cell::new(false));
 
     let realize_state = Rc::clone(&state);
@@ -461,7 +461,7 @@ fn connect_native_mpv(
     let unrealize_launch = Rc::clone(&launch_delivery);
     video_area.connect_unrealize(move |_| {
         // A later realization must be able to build the engine again.
-        unrealize_started.set(false);
+        unrealize_started.reset();
         let mut state = unrealize_state.borrow_mut();
         // A live native session is torn down below and rebuilt only by the next realization,
         // which reports the player ready again: launches wait for it rather than reach an
@@ -518,6 +518,29 @@ pub(crate) const fn native_engine_host_is_ready(realized: bool, width: i32, heig
     realized && width > 0 && height > 0
 }
 
+/// The one-shot gate between the host widget's realize/resize edges and the engine start.
+/// Whichever edge completes [`native_engine_host_is_ready`] claims it, exactly once per
+/// realization; `unrealize` resets it so the next realization starts a new engine.
+#[derive(Default)]
+pub(crate) struct NativeStartLatch {
+    started: Cell<bool>,
+}
+
+impl NativeStartLatch {
+    /// True for the single call that should start the engine now.
+    pub(crate) fn claim(&self, realized: bool, width: i32, height: i32) -> bool {
+        if self.started.get() || !native_engine_host_is_ready(realized, width, height) {
+            return false;
+        }
+        self.started.set(true);
+        true
+    }
+
+    pub(crate) fn reset(&self) {
+        self.started.set(false);
+    }
+}
+
 /// Build the native Wayland/EGL video plane and its engine once the host widget
 /// is both realized (so it has a `wl_surface`) and allocated (so the size handed
 /// to the engine is the real one). Runs at most once per realization.
@@ -527,15 +550,12 @@ fn start_native_mpv(
     auto_fallback: bool,
     state: &Rc<RefCell<PlayerState>>,
     launch_delivery: &LaunchDeliveryGate,
-    started: &Rc<Cell<bool>>,
+    started: &Rc<NativeStartLatch>,
     fallback_started: &Rc<Cell<bool>>,
 ) {
-    if started.get()
-        || !native_engine_host_is_ready(area.is_realized(), area.width(), area.height())
-    {
+    if !started.claim(area.is_realized(), area.width(), area.height()) {
         return;
     }
-    started.set(true);
     let plane = match NativeVideoPlane::create(area) {
         Ok(plane) => plane,
         Err(error) => {
@@ -2425,5 +2445,26 @@ mod native_engine_start_tests {
     fn a_negative_allocation_is_not_a_size() {
         assert!(!native_engine_host_is_ready(true, -1, 1080));
         assert!(!native_engine_host_is_ready(true, 1920, -1));
+    }
+
+    #[test]
+    fn the_native_start_latch_fires_once_whichever_edge_completes_the_pair() {
+        // Realize first: the 0x0 placeholder must not start the engine, the first
+        // real allocation does, and later resizes do not start a second one.
+        let latch = NativeStartLatch::default();
+        assert!(!latch.claim(true, 0, 0));
+        assert!(latch.claim(true, 1920, 1080));
+        assert!(!latch.claim(true, 1280, 720));
+
+        // Allocation first: nothing until the widget is realized, then exactly once.
+        let latch = NativeStartLatch::default();
+        assert!(!latch.claim(false, 1920, 1080));
+        assert!(latch.claim(true, 1920, 1080));
+        assert!(!latch.claim(true, 1920, 1080));
+
+        // Unrealize resets it, so the next realization builds a new engine.
+        latch.reset();
+        assert!(!latch.claim(false, 1920, 1080));
+        assert!(latch.claim(true, 1920, 1080));
     }
 }
