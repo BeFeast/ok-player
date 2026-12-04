@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -1245,11 +1246,14 @@ def run_cadence(executable, video, spec, temporary, evidence):
         statistics = bool(case.get("statistics"))
         result = {"name": case["name"], "main_stall_ms": stall, "statistics": statistics}
         evidence["passes"].append(result)
+        # A file of its own per pass: History would resume a played path.
+        clip = temporary / f"cadence-{case['name']}{video.suffix}"
+        shutil.copyfile(video, clip)
         command("/usr/bin/open", "-n", "-a", app,
                 "--env", f"OKP_CADENCE_LOG={log}",
                 "--env", f"OKP_CADENCE_STATISTICS={1 if statistics else 0}",
                 "--env", f"OKP_CADENCE_MAIN_STALL_MS={stall}",
-                video, "--args", "--start-muted")
+                clip, "--args", "--start-muted")
         deadline = time.monotonic() + spec["warmup_seconds"] + spec["window_seconds"] + 45
         start = end = None
         try:
