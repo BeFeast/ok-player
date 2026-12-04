@@ -102,14 +102,17 @@ final class GLSurface {
 /// update says a frame is due, the display link is started, and its next tick
 /// draws the frame on the render queue: `display()`, `CATransaction.flush()`, then
 /// `okp_session_render_report_swap`. Nothing is drawn without a due frame (or a
-/// redraw the view asks for after a resize), and nothing draws on the main thread.
+/// redraw the view asks for after a resize), and nothing on the way from libmpv's
+/// callback to the swap runs on the main thread: the display link ticks on a
+/// thread of its own (`DisplayLinkThread`).
 final class VideoLayer: CAOpenGLLayer {
     private static let renderQueueKey = DispatchSpecificKey<Bool>()
 
     let surface: GLSurface
     let pacer = FramePacer()
     let renderQueue = DispatchQueue(label: "uk.oklabs.ok-player.render", qos: .userInteractive)
-    /// Starts the display link; called on the main queue.
+    /// Starts the display link; called on the render queue. Set once, before the
+    /// render context is created.
     var startLink: (() -> Void)?
     /// Reports a renderer failure on the main queue, and whether it may pass: later
     /// frames may render after one that did not, while a renderer that could not be
@@ -209,9 +212,7 @@ final class VideoLayer: CAOpenGLLayer {
         pacer.with { $0.updateStarted() }
         guard let session else { return }
         let due = surface.withCurrentContext { okp_session_render_update(session) }
-        if pacer.with({ $0.updateFinished(frameDue: due) }) {
-            DispatchQueue.main.async { [weak self] in self?.startLink?() }
-        }
+        if pacer.with({ $0.updateFinished(frameDue: due) }) { startLink?() }
     }
 
     private func drawFrame() {
@@ -287,6 +288,86 @@ private func videoLayerUpdate(_ ctx: UnsafeMutableRawPointer?) {
     Unmanaged<VideoLayer>.fromOpaque(ctx).takeUnretainedValue().updateRequested()
 }
 
+/// The thread whose run loop drives the video's display link.
+///
+/// libmpv counts a frame as dropped when the swap of its predecessor comes after
+/// the frame's end time, so at 59.94 fps a tick that waits more than about 30 ms
+/// costs a frame. On the main run loop every busy stretch of the main thread
+/// delayed the ticks: Media information › Statistics reads libmpv synchronously
+/// twice a second, and each read waits for libmpv's core thread (#1000). Here
+/// nothing but the link and the blocks `perform` posts runs on the loop, and the
+/// link and its pausing are touched only on this thread, in the order posted.
+final class DisplayLinkThread {
+    private let runLoop: CFRunLoop
+    /// The link, once `attach` has run; read and changed only on this thread.
+    private var link: CADisplayLink?
+
+    init() {
+        var loop: CFRunLoop?
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            loop = CFRunLoopGetCurrent()
+            // A port keeps the run loop running before the link is added.
+            RunLoop.current.add(NSMachPort(), forMode: .default)
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "uk.oklabs.ok-player.display-link"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+        runLoop = loop!
+    }
+
+    /// Run `body` on the link thread after every block posted before it.
+    func perform(_ body: @escaping () -> Void) {
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue, body)
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    /// Add a paused link to this thread's run loop.
+    func attach(_ newLink: CADisplayLink) {
+        newLink.isPaused = true
+        perform { [self] in
+            link = newLink
+            newLink.add(to: .current, forMode: .default)
+        }
+    }
+
+    /// Let the link tick again; from any thread.
+    func resume() {
+        perform { [self] in link?.isPaused = false }
+    }
+
+    /// Invalidate the link and end the thread.
+    func stop() {
+        perform { [self] in
+            link?.invalidate()
+            link = nil
+            CFRunLoopStop(CFRunLoopGetCurrent())
+        }
+    }
+}
+
+/// The display link's target, called on `DisplayLinkThread`. The link retains it;
+/// it only holds the layer weakly.
+private final class FrameLinkTarget: NSObject {
+    weak var layer: VideoLayer?
+
+    init(layer: VideoLayer) {
+        self.layer = layer
+    }
+
+    @objc func fire(_ link: CADisplayLink) {
+        guard let layer else { link.isPaused = true; return }
+        switch layer.pacer.with({ $0.tick() }) {
+        case .draw: layer.scheduleDraw()
+        case .wait: break
+        case .pauseLink: link.isPaused = true
+        }
+    }
+}
+
 /// The video surface: a layer-hosting view over a `VideoLayer`, with the display
 /// link that paces its drawing.
 final class VideoView: NSView {
@@ -306,7 +387,8 @@ final class VideoView: NSView {
     var hidesInactiveVideo = true {
         didSet { videoLayer.isHidden = hidesInactiveVideo && !hasVideo }
     }
-    private var frameLink: CADisplayLink?
+    private let linkThread = DisplayLinkThread()
+    private var linkAttached = false
     private var tornDown = false
 
     init(surface: GLSurface) {
@@ -317,10 +399,14 @@ final class VideoView: NSView {
         // asks it to draw.
         layer = videoLayer
         wantsLayer = true
-        videoLayer.startLink = { [weak self] in self?.frameLink?.isPaused = false }
+        videoLayer.startLink = { [linkThread] in linkThread.resume() }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(surface:)") }
+
+    deinit {
+        linkThread.stop()
+    }
 
     // Key presses go on to the window, whose shortcut table handles Space and the
     // other single keys.
@@ -337,11 +423,10 @@ final class VideoView: NSView {
         super.viewDidMoveToWindow()
         guard let window, !tornDown else { return }
         videoLayer.contentsScale = window.backingScaleFactor
-        guard frameLink == nil else { return }
-        let link = displayLink(target: self, selector: #selector(frameLinkFired(_:)))
-        link.isPaused = true
-        link.add(to: .main, forMode: .common)
-        frameLink = link
+        guard !linkAttached else { return }
+        linkAttached = true
+        linkThread.attach(displayLink(target: FrameLinkTarget(layer: videoLayer),
+                                      selector: #selector(FrameLinkTarget.fire(_:))))
     }
 
     override func viewDidChangeBackingProperties() {
@@ -359,7 +444,7 @@ final class VideoView: NSView {
     func redraw() {
         guard hasVideo, !tornDown else { return }
         if videoLayer.pacer.with({ $0.redrawRequested() }) {
-            frameLink?.isPaused = false
+            linkThread.resume()
         }
     }
 
@@ -370,20 +455,11 @@ final class VideoView: NSView {
         redraw()
     }
 
-    @objc private func frameLinkFired(_ link: CADisplayLink) {
-        switch videoLayer.pacer.with({ $0.tick() }) {
-        case .draw: videoLayer.scheduleDraw()
-        case .wait: break
-        case .pauseLink: link.isPaused = true
-        }
-    }
-
     /// Stop the display link and destroy the render context. Call it before the
     /// session is freed.
     func shutdown() {
         tornDown = true
-        frameLink?.invalidate()
-        frameLink = nil
+        linkThread.stop()
         videoLayer.detach()
     }
 }
