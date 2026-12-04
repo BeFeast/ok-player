@@ -60,7 +60,7 @@ final class HandoffRouter {
         var index = 0
         while index < arguments.count {
             let token = arguments[index]
-            if skipPrefixes.contains(where: { token.hasPrefix($0) }) {
+            if token == PlayerLauncher.startMutedArgument || skipPrefixes.contains(where: { token.hasPrefix($0) }) {
                 index += 1
                 continue
             }

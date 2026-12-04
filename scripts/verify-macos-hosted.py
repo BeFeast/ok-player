@@ -152,7 +152,14 @@ def main():
                 info = plistlib.loads(package.read("OK Player.app/Contents/Info.plist"))
             if info["OKPSourceSHA"] != sha:
                 raise ValueError("The downloaded ZIP embeds a different source SHA")
-            if {case["appearance"] for case in result["appearances"]} != {"light", "dark"}:
+            if args.scenario == "background-launch":
+                focus = result["launch_services"]
+                if status == "passed" and (
+                    [sample["second"] for sample in focus["samples"]] != list(range(61))
+                    or not all(focus[key] for key in ("media_opened", "alive_at_end", "foreground_reopen"))
+                ):
+                    raise ValueError("Incomplete Launch Services evidence")
+            elif {case["appearance"] for case in result["appearances"]} != {"light", "dark"}:
                 raise ValueError("The hosted verdict is missing an appearance")
             for appearance in [*result["appearances"], *result.get("additional_controls", [])]:
                 for checkpoint in appearance["checkpoints"]:

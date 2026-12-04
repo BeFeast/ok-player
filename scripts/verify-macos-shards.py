@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 # total wall-clock vs ~53 min serial) with minimal runner-minute overhead.
 DEFAULT_SHARD_COUNT = 3
 DEFAULT_TASK_SECONDS = 25.0
-ESTIMATED_TASK_SECONDS = {"media-information": 32.0, "media-information-negative": 40.0}
+ESTIMATED_TASK_SECONDS = {
+    "background-launch": 85.0,
+    "media-information": 32.0,
+    "media-information-negative": 40.0,
+}
 SINGLE_REF_PREFIX = "mac-ci/verify/"
 
 # Measured wall-clock durations (seconds) from GitHub-hosted macos-26 runs 45588777327

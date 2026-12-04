@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "id": "background-launch",
+  "driver": "launch-services",
+  "fixture": "rotated-hevc.mov",
+  "observe_seconds": 60
+}

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS = ROOT / "macos" / "verification"
 ARCHIVE = "ok-player-macos-arm64.zip"
+BACKGROUND_LAUNCH = "background-launch"
+PLAYER_BUNDLE_ID = "uk.oklabs.ok-player"
 WINDOW_CONTROLS = {
     "window-chrome": "title_misaligned",
     "window-fullscreen": "video_fullscreen_disabled",
@@ -188,6 +191,11 @@ def command(*args, **kwargs):
 
 def read_scenario(path):
     spec = json.loads(path.read_text())
+    if path.stem == BACKGROUND_LAUNCH:
+        if (spec["schema_version"] != 1 or spec["id"] != path.stem
+                or spec["driver"] != "launch-services" or spec["observe_seconds"] != 60):
+            raise ValueError("Invalid Launch Services scenario")
+        return spec
     actions = {"open", "pause", "seek", "capture", "play_to", "play_until_hidden", "pointer_reveal",
                "enter_fullscreen", "leave_fullscreen", "check_subtitle_menu",
                "size_window", "close_media", "double_click",
@@ -346,7 +354,19 @@ def fixture(ffmpeg, temporary, spec, receipt):
     video = temporary / spec["fixture"]
     version = command(ffmpeg, "-version", capture_output=True, text=True).stdout.splitlines()[0]
     receipt["fixture"] = {"ffmpeg_version": version, "ffmpeg_sha256": digest(Path(ffmpeg))}
-    if spec["id"] == "compact-music":
+    if spec["id"] == BACKGROUND_LAUNCH:
+        short_clip = video.with_name("landscape-hevc.mov")
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=3", "-t", "4",
+                "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                "-x265-params", "pools=2:frame-threads=2:log-level=error",
+                "-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
+                "-colorspace", "bt2020nc", "-tag:v", "hvc1", short_clip, timeout=90)
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-stream_loop", "-1",
+                "-display_rotation", "-90", "-i", short_clip, "-t", "75", "-c", "copy", video)
+        receipt["fixture"].update(video_codec="hevc", pixel_format="yuv420p10le",
+                                  dimensions=[3840, 2160], rotation=-90)
+    elif spec["id"] == "compact-music":
         music_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-sidecar":
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
@@ -1073,7 +1093,7 @@ def prepare_app(args, temporary, receipt):
     receipt["executable_sha256"] = digest(executable)
     with (app / "Contents/Info.plist").open("rb") as stream:
         plist = plistlib.load(stream)
-    if plist["CFBundleIdentifier"] != "uk.oklabs.ok-player":
+    if plist["CFBundleIdentifier"] != PLAYER_BUNDLE_ID:
         raise ValueError("Unexpected bundle identifier")
     if plist.get("OKPPackageKind") != "ZIP preview":
         raise ValueError("The packaged app is missing the ZIP delivery marker")
@@ -1084,6 +1104,87 @@ def prepare_app(args, temporary, receipt):
     if args.source_sha and args.source_sha != plist["OKPSourceSHA"]:
         raise ValueError("Bundle revision does not match the requested Forgejo SHA")
     return executable
+
+
+
+def frontmost_bundle():
+    app = command("/usr/bin/lsappinfo", "front", capture_output=True, text=True).stdout.strip()
+    info = command("/usr/bin/lsappinfo", "info", "-only", "bundleID", app,
+                   capture_output=True, text=True).stdout.strip()
+    _, _, bundle_id = info.partition("=")
+    return bundle_id.strip().strip('"') or app
+
+
+def pids_for_executable(executable):
+    processes = command("/bin/ps", "-axww", "-o", "pid=,command=",
+                        capture_output=True, text=True).stdout
+    paths = {str(executable), str(executable.resolve())}
+    pids = []
+    for line in processes.splitlines():
+        pid, _, invocation = line.strip().partition(" ")
+        invocation = invocation.lstrip()
+        if any(invocation == path or invocation.startswith(path + " ") for path in paths):
+            pids.append(int(pid))
+    return pids
+
+
+def run_background_launch(executable, video, seconds, evidence):
+    # Verification mode explicitly activates OK Player. Use the production
+    # app bundle through Launch Services for both background and ordinary open.
+    app = executable.parents[2]
+    foreground = "com.apple.TextEdit"
+    command("/usr/bin/open", "-b", foreground)
+    for _ in range(50):
+        if frontmost_bundle() == foreground:
+            break
+        time.sleep(0.2)
+    else:
+        raise ValueError("TextEdit did not become frontmost before background launch")
+    if pids_for_executable(executable):
+        raise ValueError("The relocated app is already running")
+    evidence.update(baseline=foreground, samples=[], media_opened=False, alive_at_end=False,
+                    foreground_reopen=False, assertion_failures=[])
+    failures = evidence["assertion_failures"]
+    fixture_paths = {f"n{video}", f"n{video.resolve()}"}
+    started = time.monotonic()
+    try:
+        command("/usr/bin/open", "-g", "-j", "-a", app, video)
+        for second in range(seconds + 1):
+            time.sleep(max(0, started + second - time.monotonic()))
+            bundle_id = frontmost_bundle()
+            evidence["samples"].append({"second": second, "bundle_id": bundle_id})
+            print(f"background-launch t={second}s frontmost={bundle_id}", flush=True)
+            if bundle_id == PLAYER_BUNDLE_ID:
+                failures.append("OK Player became frontmost during background launch")
+                return
+            pids = pids_for_executable(executable)
+            if len(pids) == 1 and not evidence["media_opened"]:
+                opened = subprocess.run(
+                    ["/usr/sbin/lsof", "-a", "-p", str(pids[0]), "-Fn", "--", video],
+                    capture_output=True, text=True, timeout=5)
+                if opened.returncode == 0 and fixture_paths.intersection(opened.stdout.splitlines()):
+                    evidence.update(media_opened=True, pid=pids[0])
+        evidence["alive_at_end"] = pids == [evidence.get("pid")]
+        if not evidence["media_opened"]:
+            failures.append("OK Player never opened the rotated HEVC fixture")
+        elif not evidence["alive_at_end"]:
+            failures.append("The player that opened the fixture exited before the end of the observation")
+        if failures:
+            return
+        command("/usr/bin/open", "-a", app, video)
+        for _ in range(50):
+            if frontmost_bundle() == PLAYER_BUNDLE_ID and pids_for_executable(executable) == pids:
+                evidence["foreground_reopen"] = True
+                break
+            time.sleep(0.2)
+        if not evidence["foreground_reopen"]:
+            failures.append("A normal Launch Services open did not activate the running player")
+    finally:
+        for pid in pids_for_executable(executable):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 def about_expected(executable, receipt):
@@ -2549,6 +2650,11 @@ def main():
             if spec["id"] == "about-identity" and not args.negative_control:
                 receipt["about_expected"] = about_expected(executable, receipt)
             video = fixture(args.ffmpeg, temporary, spec, receipt)
+            if spec["id"] == BACKGROUND_LAUNCH:
+                evidence = receipt["launch_services"] = {}
+                run_background_launch(executable, video, spec["observe_seconds"], evidence)
+                receipt["status"] = "failed" if evidence["assertion_failures"] else "passed"
+                return 1 if receipt["status"] == "failed" else 0
             if spec["id"] in {"open-files-folders", "ok-player-links", "integration-browser-and-companion"}:
                 command("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
                         "/Support/lsregister", "-f", executable.parents[2])

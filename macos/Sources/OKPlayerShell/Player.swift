@@ -296,7 +296,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if smoke {
                 config = try SmokeHistory.config(fixture: smokePath, shellCommands: commands.shellCommands)
             } else {
-                config = .forApp(shellCommands: commands.shellCommands)
+                var appConfig = SessionConfig.forApp(shellCommands: commands.shellCommands)
+                if CommandLine.arguments.contains(PlayerLauncher.startMutedArgument) {
+                    appConfig.mpvOptions.append(MpvOption(name: "mute", value: "yes"))
+                }
+                config = appConfig
             }
             sessionConfig = config
             client = try SessionClient(config: config)
@@ -1297,11 +1301,17 @@ final class SmokeRun {
 
 /// Starts the app. The `ok-player` executable target only calls this.
 public enum PlayerLauncher {
+    static let startMutedArgument = "--start-muted"
+
     @MainActor
     public static func run() {
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
         let application = NSApplication.shared
-        application.setActivationPolicy(.regular)
+        // The app bundle is already registered as a regular application by
+        // Launch Services. Promote only a bare executable run from the CLI.
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            application.setActivationPolicy(.regular)
+        }
         let delegate = PlayerApp()
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }

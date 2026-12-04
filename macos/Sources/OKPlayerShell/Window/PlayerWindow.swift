@@ -304,7 +304,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     private func restore(_ frame: CGRect) {
         let safe = workArea.map { frame.fitted(inside: $0) } ?? frame
-        if window.frame != safe { window.setFrame(safe, display: true) }
+        if window.frame != safe { window.setFrame(safe, display: canDisplayFrameChange) }
     }
 
     var canTogglePin: Bool {
@@ -425,13 +425,19 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         applyFit(content, in: area)
     }
 
+    // Playback can discover its geometry before the app is brought forward.
+    // Keep the frame ready without asking AppKit to display the hidden window.
+    private var canDisplayFrameChange: Bool {
+        window.isVisible && NSApp.isActive && !NSApp.isHidden
+    }
+
     private func applyFit(_ content: CGRect, in area: CGRect) {
         var target = aspectFittedFrame(content: content, in: area)
-        window.setFrame(target, display: true)
+        window.setFrame(target, display: canDisplayFrameChange)
         if target.size != window.frame.size {
             // AppKit may enlarge a narrow frame for its native title controls.
             target = aspectFittedFrame(content: window.contentRect(forFrameRect: window.frame), in: area)
-            window.setFrame(target, display: true)
+            window.setFrame(target, display: canDisplayFrameChange)
         }
         lastFit = window.contentRect(forFrameRect: target)
     }
