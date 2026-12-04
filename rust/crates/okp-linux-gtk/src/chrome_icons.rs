@@ -471,30 +471,48 @@ mod tests {
     /// replaced rather than relaxed.
     #[test]
     fn the_generator_writes_only_the_still_first_party_icon() {
-        let generator = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/generate-chrome-icons.py"),
-        )
-        .expect("the icon generator must be readable");
+        // Run the generator and judge what it writes: exactly the still first-party
+        // icons, byte-identical to the shipped copies, and none of the retired set
+        // (which would overwrite the Adwaita artwork shipped under the same names).
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = tempfile::tempdir().expect("generator output directory");
+        let status = std::process::Command::new("python3")
+            .arg(manifest.join("../../../scripts/generate-chrome-icons.py"))
+            .arg(out.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("python3 must run the icon generator");
+        assert!(status.success(), "the icon generator failed: {status}");
 
-        for stem in GENERATED_CHROME_ICON_STEMS {
-            assert!(
-                generator.contains(&format!("\"{stem}\":")),
-                "the generator does not draw {stem}"
-            );
-            assert!(
-                generator.contains(&format!("GENERATED = (\"{stem}\",)")),
-                "the generator does not declare {stem} as written"
+        let mut written = std::fs::read_dir(out.path())
+            .expect("generator output")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("utf-8")
+            })
+            .collect::<Vec<_>>();
+        written.sort();
+        let mut expected = GENERATED_CHROME_ICON_STEMS
+            .iter()
+            .map(|stem| format!("{CHROME_ICON_PREFIX}{stem}-symbolic.svg"))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(
+            written, expected,
+            "the generator writes exactly the first-party icons"
+        );
+
+        for name in &written {
+            let generated = std::fs::read(out.path().join(name)).expect("generated icon");
+            let shipped = std::fs::read(manifest.join("icons").join(name)).expect("shipped icon");
+            assert_eq!(
+                generated, shipped,
+                "{name} differs from the generator's output"
             );
         }
-
-        assert!(
-            generator.contains("for name in sorted(GENERATED):"),
-            "the write loop must iterate the written set"
-        );
-        assert!(
-            !generator.contains("for name, body in sorted(ICONS.items()):"),
-            "the write loop must not iterate the whole retired set"
-        );
     }
 
     #[test]
