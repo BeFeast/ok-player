@@ -341,10 +341,10 @@ impl SessionLyrics {
     /// A local sidecar sheet still wins; returns whether the projection may have changed.
     pub(crate) fn set_karaoke(
         &mut self,
-        source: &MediaSource,
+        source: Option<&MediaSource>,
         lyrics: Option<ResolvedLyrics>,
     ) -> bool {
-        let next = lyrics.map(|lyrics| (source.clone(), lyrics));
+        let next = source.cloned().zip(lyrics);
         if self.karaoke == next {
             return false;
         }

@@ -115,6 +115,8 @@ enum Command: Codable, Equatable {
                              shuffle: Bool? = nil, gapless: Bool? = nil, defaultVolume: Double? = nil)
     /// On-demand Level 1 LRCLIB lookup, cancel, or endpoint configuration.
     case lyrics(action: LyricsAction)
+    /// On-demand karaoke: start, cancel, playback mode, or service configuration.
+    case karaoke(action: KaraokeAction)
     /// Configure how `yt-dlp` is discovered or overridden for this session.
     case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
     /// Validate and execute an `ok-player://` link off the caller's thread.
@@ -199,6 +201,8 @@ enum Query: Codable, Equatable {
     /// Local sidecar, disk cache, and on-demand LRCLIB lyrics for the current
     /// audio track, projected at `at` or the current published playhead.
     case lyricsLookup(at: Double? = nil)
+    /// Karaoke state for the current audio file.
+    case karaoke
     /// See `SessionClient.windowFit` and `SessionClient.initialWindowFit`.
     case windowFit(video: WindowSize, backingScale: Double, visibleFrame: WindowRect, minSize: WindowSize?,
                    chrome: WindowSize?)
@@ -278,6 +282,7 @@ enum QueryResult: Codable, Equatable {
     case audioMetadata(source: MediaSource?, value: AudioMetadata?)
     case lyrics(lyrics: LyricsSnapshot)
     case lyricsLookup(lyrics: LyricsLookupSnapshot)
+    case karaoke(karaoke: KaraokeSnapshot)
     case windowFit(frame: WindowRect?)
     case compactWindowSize(size: WindowSize?)
     case videoClick(intent: VideoClickIntent)
@@ -525,6 +530,8 @@ enum Event: Codable, Equatable {
     case notice(text: String)
     /// Local sidecar lyrics state changed; query `lyrics` again.
     case lyricsChanged
+    /// Karaoke state changed; query `karaoke` again.
+    case karaokeChanged
     /// Replay-cache status, progress, or storage changed; query `replayCache` again.
     case replayCacheChanged
     case audioSettingsChanged

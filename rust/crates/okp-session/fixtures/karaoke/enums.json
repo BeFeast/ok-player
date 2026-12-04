@@ -1,0 +1,17 @@
+{
+  "karaoke_state": [
+    "unavailable",
+    "idle",
+    "checking",
+    "uploading",
+    "processing",
+    "downloading",
+    "ready",
+    "failed",
+    "cancelled"
+  ],
+  "karaoke_mode": [
+    "original",
+    "instrumental"
+  ]
+}

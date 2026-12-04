@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "karaoke-stems",
+  "fixture": "karaoke-song.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "karaoke_unreachable"},
+    {"action": "karaoke_start_progress"},
+    {"action": "capture", "name": "karaoke-progress", "expect": "karaoke_progress"},
+    {"action": "karaoke_cancel"},
+    {"action": "karaoke_ready"},
+    {"action": "capture", "name": "karaoke-ready", "expect": "karaoke_ready"},
+    {"action": "karaoke_toggle_original"},
+    {"action": "karaoke_failed"},
+    {"action": "capture", "name": "karaoke-failed", "expect": "karaoke_failed"},
+    {"action": "karaoke_cached_reopen"},
+    {"action": "close_media"}
+  ]
+}

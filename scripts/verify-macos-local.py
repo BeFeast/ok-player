@@ -113,6 +113,7 @@ ACTION_CONTROLS = {
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),
     "lyrics-sidecar": ("lyrics_active_highlight_disabled", {"lyrics_sidecar:active_highlight"}),
     "lyrics-lookup": ("lyrics_lookup_cancel_disabled", {"lyrics_lookup:cancel_in_flight"}),
+    "karaoke-stems": ("karaoke_cancel_disabled", {"karaoke_stems:cancel_in_flight"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
     "integration-browser-and-companion": (
@@ -237,6 +238,8 @@ def read_scenario(path):
                "lyrics_lookup_loading", "lyrics_lookup_cancel_switch", "lyrics_lookup_synced",
                "lyrics_lookup_fuzzy_plain", "lyrics_lookup_instrumental", "lyrics_lookup_unavailable",
                "lyrics_lookup_timeout", "lyrics_lookup_cache_sidecar",
+               "karaoke_unreachable", "karaoke_start_progress", "karaoke_cancel", "karaoke_ready",
+               "karaoke_toggle_original", "karaoke_failed", "karaoke_cached_reopen",
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
@@ -329,6 +332,7 @@ def read_scenario(path):
                                            "music_hidden", "music_queue", "music_placeholder", "music_video",
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
+                                           "karaoke_progress", "karaoke_ready", "karaoke_failed",
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
@@ -346,7 +350,7 @@ def read_scenario(path):
                 raise ValueError("Subtitle menu check needs labels and an expected selected item")
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
-                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
+                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3", "karaoke-song.mp3",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
@@ -394,6 +398,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-lookup":
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
+    elif spec["id"] == "karaoke-stems":
+        karaoke_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
     elif video.name in {"chapter-thumbnails.mkv", "seek-ab.mkv"}:
@@ -695,6 +701,146 @@ def lyrics_lookup_fixtures(ffmpeg, audio, provenance):
     recorded.append(sidecar_lrc)
     for path in recorded:
         provenance[str(path.relative_to(audio.parent))] = digest(path)
+
+
+def karaoke_fixtures(ffmpeg, audio, provenance):
+    """The song, a second file whose job fails, and the instrumental the fake service returns."""
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    extras = audio.parent / "extras"
+    assets = audio.parent / "assets"
+    extras.mkdir()
+    assets.mkdir()
+    tracks = [
+        (audio, "sine=frequency=440:sample_rate=44100:duration=40", "Karaoke Fixture"),
+        (extras / "karaoke-fail.mp3", "sine=frequency=550:sample_rate=44100:duration=40", "Broken Fixture"),
+        (assets / "karaoke-instrumental.mp3", "sine=frequency=330:sample_rate=44100:duration=40", "Instrumental"),
+    ]
+    for path, source, title in tracks:
+        command(*prefix, "-f", "lavfi", "-i", source, "-c:a", "libmp3lame", "-b:a", "64k",
+                "-fflags", "+bitexact", "-id3v2_version", "3", "-metadata", f"title={title}",
+                "-metadata", "artist=Fixture Band", "-metadata", "album=Karaoke Sessions", str(path))
+        provenance[str(path.relative_to(audio.parent))] = digest(path)
+
+
+KARAOKE_LYRICS = "".join(f"[00:{second:02d}.00]{text}\n" for second, text in [
+    (1, "Lights go down across the stage"), (4, "Every voice is ringing clear"),
+    (7, "Turn the page and sing along"), (10, "Hold the note and draw it near"),
+    (13, "Echoes rolling through the hall"), (16, "Every chorus finds its way"),
+    (19, "Sing it louder, one and all"), (22, "Until the break of day"),
+])
+
+
+@contextmanager
+def karaoke_fixture(video, folder):
+    """A loopback fake of the karaoke service API that OK Player calls."""
+    import re
+
+    instrumental = (video.parent / "assets" / "karaoke-instrumental.mp3").read_bytes()
+    requests = []
+    jobs = {}
+    lock = Lock()
+    release = Event()
+
+    def job_json(job_id):
+        job = jobs[job_id]
+        status, progress, note, error = "separating", 40, "Separating stems (fixture)", None
+        if job["polls"] == 0:
+            status, progress, note = "queued", 0, None
+        elif job["title"] == "Broken Fixture":
+            status, error = "failed", "Separation failed on the GPU worker (fixture)"
+        elif job["cancelled"]:
+            status = "cancelled"
+        elif release.is_set() and job["polls"] >= 2:
+            status, progress, note = "completed", 100, None
+        return {"id": job_id, "job_token": f"tok{job_id}", "status": status, "progress": progress,
+                "stage_note": note, "error": error, "title": job["title"], "artifacts": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def send_body(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def send_json(self, status, payload):
+            self.send_body(status, json.dumps(payload).encode("utf-8"), "application/json")
+
+        def note(self, kind, **extra):
+            with lock:
+                requests.append({"kind": kind, "path": urlsplit(self.path).path,
+                                 "user_agent": self.headers.get("User-Agent", ""),
+                                 "authorization": self.headers.get("Authorization", ""), **extra})
+
+        def do_POST(self):
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            if path == "/jobs/upload":
+                match = re.search(rb'name="title"\r\n\r\n(.*?)\r\n', body)
+                title = match.group(1).decode("utf-8") if match else ""
+                with lock:
+                    job_id = len(jobs) + 1
+                    jobs[job_id] = {"title": title, "polls": 0, "cancelled": False}
+                    payload = job_json(job_id)
+                self.note("upload", title=title, bytes=length,
+                          chunked="chunked" in self.headers.get("Transfer-Encoding", ""),
+                          has_file=b'name="file"; filename="upload.mp3"' in body)
+                self.send_json(201, payload)
+                return
+            match = re.fullmatch(r"/jobs/(\d+)/cancel", path)
+            if match and int(match.group(1)) in jobs:
+                with lock:
+                    jobs[int(match.group(1))]["cancelled"] = True
+                    payload = job_json(int(match.group(1)))
+                self.note("cancel", job=int(match.group(1)))
+                self.send_json(200, payload)
+                return
+            self.send_json(404, {"detail": "not found"})
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/control/release":
+                release.set()
+                self.send_response(204)
+                self.end_headers()
+                return
+            match = re.fullmatch(r"/jobs/(\d+)/status", path)
+            if match and int(match.group(1)) in jobs:
+                with lock:
+                    jobs[int(match.group(1))]["polls"] += 1
+                    payload = job_json(int(match.group(1)))
+                self.note("status", job=int(match.group(1)), status=payload["status"])
+                self.send_json(200, payload)
+                return
+            match = re.fullmatch(r"/share/tok(\d+)/([a-z0-9.]+)", path)
+            if match:
+                self.note("artifact", job=int(match.group(1)), name=match.group(2))
+                if match.group(2) == "karaoke.mp3":
+                    self.send_body(200, instrumental, "audio/mpeg")
+                    return
+                if match.group(2) == "lyrics.lrc":
+                    self.send_body(200, KARAOKE_LYRICS.encode("utf-8"), "text/plain; charset=utf-8")
+                    return
+            self.send_json(404, {"detail": "artifact not found"})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+            with lock:
+                (folder / "karaoke-loopback.json").write_text(json.dumps(requests, indent=2) + "\n")
 
 
 def queue_fixtures(ffmpeg, temporary, scenario, provenance):
@@ -2121,6 +2267,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     is_save_video = scenario.stem == "save-online-video"
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
+                      else karaoke_fixture(video, folder) if scenario.stem == "karaoke-stems"
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else save_video_fixture(video, folder) if is_save_video
                       else replay_cache_fixture(video, folder) if is_replay_cache
@@ -2182,6 +2329,19 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                 "midnight_echo_get_count": count("/api/get", "Midnight Echo"),
                 "lost_transmission_get_count": count("/api/get", "Lost Transmission"),
             }
+        if scenario.stem == "karaoke-stems" and not negative_control:
+            requests = json.loads((folder / "karaoke-loopback.json").read_text())
+            uploads = [req for req in requests if req["kind"] == "upload"]
+            titles = [req["title"] for req in uploads]
+            cancels = [req["job"] for req in requests if req["kind"] == "cancel"]
+            if (titles != ["Karaoke Fixture", "Karaoke Fixture", "Broken Fixture"] or cancels != [1]
+                    or not all(req["has_file"] and not req["chunked"] for req in uploads)
+                    or not all(req["user_agent"] == "OK Player karaoke" for req in requests)
+                    or not all(req["authorization"] == "Bearer verify-token" for req in requests)):
+                return {**result, "status": "error",
+                        "error": f"Karaoke loopback requests violated the job/cancel/cache contract: {requests}"}
+            result["karaoke_loopback"] = {"uploads": titles, "cancelled_jobs": cancels,
+                                          "request_count": len(requests)}
         if scenario.stem == "open-youtube":
             requests = json.loads((folder / "open-url-loopback.json").read_text())
             if "yt-stale.mp4" in requests:

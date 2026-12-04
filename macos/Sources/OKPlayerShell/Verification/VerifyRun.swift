@@ -67,6 +67,7 @@ struct VerificationOptions {
         case "compact-music": "music_auto_entry_disabled"
         case "lyrics-sidecar": "lyrics_active_highlight_disabled"
         case "lyrics-lookup": "lyrics_lookup_cancel_disabled"
+        case "karaoke-stems": "karaoke_cancel_disabled"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
@@ -236,6 +237,10 @@ struct VerificationScenario: Decodable {
         case lyricsLookupSynced = "lyrics_lookup_synced", lyricsLookupFuzzyPlain = "lyrics_lookup_fuzzy_plain"
         case lyricsLookupInstrumental = "lyrics_lookup_instrumental", lyricsLookupUnavailable = "lyrics_lookup_unavailable"
         case lyricsLookupTimeout = "lyrics_lookup_timeout", lyricsLookupCacheSidecar = "lyrics_lookup_cache_sidecar"
+        case karaokeUnreachable = "karaoke_unreachable", karaokeStartProgress = "karaoke_start_progress"
+        case karaokeCancel = "karaoke_cancel", karaokeReady = "karaoke_ready"
+        case karaokeToggleOriginal = "karaoke_toggle_original", karaokeFailed = "karaoke_failed"
+        case karaokeCachedReopen = "karaoke_cached_reopen"
         case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
         case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
         case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"
@@ -307,6 +312,7 @@ struct VerificationScenario: Decodable {
         case lyricsSynced = "lyrics_synced", lyricsPlain = "lyrics_plain", lyricsMissing = "lyrics_missing"
         case lyricsLoading = "lyrics_loading", lyricsInstrumental = "lyrics_instrumental"
         case lyricsNotFound = "lyrics_not_found"
+        case karaokeProgress = "karaoke_progress", karaokeReady = "karaoke_ready", karaokeFailed = "karaoke_failed"
         case integrationEvidence = "integration_evidence"
         case integrationSettings = "integration_settings"
         case screenshotEvidence = "screenshot_evidence"
@@ -455,6 +461,7 @@ final class VerifyRun {
                 else if scenario.id == "compact-music" { try await performMusicStep(step) }
                 else if scenario.id == "lyrics-sidecar" { try await performLyricsStep(step) }
                 else if scenario.id == "lyrics-lookup" { try await performLyricsLookupStep(step) }
+                else if scenario.id == "karaoke-stems" { try await performKaraokeStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"
