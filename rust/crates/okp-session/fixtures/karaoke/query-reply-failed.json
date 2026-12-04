@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "result": {
+    "karaoke": {
+      "karaoke": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Neon Skyline.mp3"
+        },
+        "state": "failed",
+        "mode": "original",
+        "message": "Karaoke service is unreachable",
+        "detail": "connection refused",
+        "progress": null,
+        "can_start": true,
+        "can_cancel": false,
+        "has_lyrics": false,
+        "has_vocals": false,
+        "configured": true,
+        "private_session": false
+      }
+    }
+  }
+}

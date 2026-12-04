@@ -133,7 +133,14 @@ impl KaraokeRunner for HostRunner {
 struct Inbox {
     request_id: u64,
     progress: Option<KaraokeProgress>,
-    finished: Option<Result<KaraokeStems, KaraokeFailure>>,
+    finished: Option<Result<Ready, KaraokeFailure>>,
+}
+
+/// A finished job: the cached stems and the lyrics parsed once, off the session thread.
+#[derive(Debug, Clone, PartialEq)]
+struct Ready {
+    stems: KaraokeStems,
+    lyrics: Option<ResolvedLyrics>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,7 +148,7 @@ enum Phase {
     Unavailable,
     Idle,
     Running(Option<KaraokeProgress>),
-    Ready(KaraokeStems),
+    Ready(Box<Ready>),
     Failed(KaraokeFailure),
 }
 
@@ -163,6 +170,8 @@ pub(crate) struct SessionKaraoke {
     inbox: Arc<Mutex<Inbox>>,
     waker: Arc<dyn Fn() + Send + Sync>,
     runner: Arc<dyn KaraokeRunner>,
+    /// The lyrics handed to the lyrics panel are out of date.
+    lyrics_dirty: bool,
 }
 
 impl SessionKaraoke {
@@ -203,7 +212,18 @@ impl SessionKaraoke {
             inbox: Arc::new(Mutex::new(Inbox::default())),
             waker,
             runner,
+            lyrics_dirty: false,
         }
+    }
+
+    /// A new open or close was accepted: drop the job, the result and the engine state, even
+    /// when the same file is opened again (its external tracks are gone with the reload).
+    pub(crate) fn begin_source(&mut self) -> bool {
+        let changed = self.source.is_some() || self.phase != Phase::Unavailable;
+        self.reset();
+        self.source = None;
+        self.phase = Phase::Unavailable;
+        changed
     }
 
     /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
@@ -235,6 +255,7 @@ impl SessionKaraoke {
     }
 
     fn reset(&mut self) {
+        self.lyrics_dirty = true;
         self.request_id = self.request_id.wrapping_add(1);
         self.cancel.store(true, Ordering::Release);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -393,9 +414,10 @@ impl SessionKaraoke {
         };
         if let Some(finished) = finished {
             self.phase = match finished {
-                Ok(stems) => {
+                Ok(ready) => {
                     self.mode = KaraokeMode::Instrumental;
-                    Phase::Ready(stems)
+                    self.lyrics_dirty = true;
+                    Phase::Ready(Box::new(ready))
                 }
                 Err(failure) => Phase::Failed(failure),
             };
@@ -408,32 +430,26 @@ impl SessionKaraoke {
         false
     }
 
-    /// Lyrics a ready job brought, for the lyrics panel.
-    pub(crate) fn lyrics(&self) -> Option<(MediaSource, Option<ResolvedLyrics>)> {
-        let source = self.source.clone()?;
-        let Phase::Ready(stems) = &self.phase else {
-            return Some((source, None));
+    /// The lyrics a ready job brought, for the lyrics panel, once each time they change:
+    /// `(source, lyrics)`, where `None` lyrics drop any earlier karaoke sheet.
+    pub(crate) fn take_lyrics(&mut self) -> Option<(Option<MediaSource>, Option<ResolvedLyrics>)> {
+        if !std::mem::take(&mut self.lyrics_dirty) {
+            return None;
+        }
+        let lyrics = match &self.phase {
+            Phase::Ready(ready) => ready.lyrics.clone(),
+            _ => None,
         };
-        let lyrics = stems.lyrics_document().map(|document| ResolvedLyrics {
-            status: if document.has_timings {
-                ResolvedLyricsStatus::Synced
-            } else {
-                ResolvedLyricsStatus::Plain
-            },
-            origin: LyricsOrigin::Karaoke,
-            document,
-            message: None,
-            detail: None,
-        });
-        Some((source, lyrics))
+        Some((self.source.clone(), lyrics))
     }
 
     /// The engine steps that bring playback to the requested mode, given the observed tracks.
     /// Each step is planned once per mode change, so a slow track list never repeats one.
     pub(crate) fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
-        let Phase::Ready(stems) = &self.phase else {
+        let Phase::Ready(ready) = &self.phase else {
             return None;
         };
+        let stems = &ready.stems;
         if self.applied == Some(self.mode) {
             return None;
         }
@@ -535,7 +551,8 @@ impl SessionKaraoke {
                     }
                 }
             }
-            Phase::Ready(stems) => {
+            Phase::Ready(ready) => {
+                let stems = &ready.stems;
                 view.state = KaraokeState::Ready;
                 view.has_vocals = stems.vocals.is_some();
                 view.has_lyrics = stems.lyrics.is_some();
@@ -581,7 +598,7 @@ fn run_worker(
     runner: &dyn KaraokeRunner,
     cancel: &AtomicBool,
     progress: &dyn Fn(KaraokeProgress),
-) -> Result<KaraokeStems, KaraokeFailure> {
+) -> Result<Ready, KaraokeFailure> {
     let key = cache_key(media).map_err(|error| KaraokeFailure::Io(error.to_string()))?;
     let cache = KaraokeCache::new(cache_dir);
     let request = KaraokeJobRequest {
@@ -592,7 +609,19 @@ fn run_worker(
         cache_key: &key,
         allow_network,
     };
-    runner.run(&request, cancel, progress)
+    let stems = runner.run(&request, cancel, progress)?;
+    let lyrics = stems.lyrics_document().map(|document| ResolvedLyrics {
+        status: if document.has_timings {
+            ResolvedLyricsStatus::Synced
+        } else {
+            ResolvedLyricsStatus::Plain
+        },
+        origin: LyricsOrigin::Karaoke,
+        document,
+        message: None,
+        detail: None,
+    });
+    Ok(Ready { stems, lyrics })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -752,8 +781,9 @@ mod tests {
         let view = f.karaoke.view();
         assert_eq!(view.mode, KaraokeMode::Instrumental);
         assert!(view.has_lyrics);
-        let (source, lyrics) = f.karaoke.lyrics().unwrap();
-        assert_eq!(source, f.source);
+        let (source, lyrics) = f.karaoke.take_lyrics().unwrap();
+        assert_eq!(source.as_ref(), Some(&f.source));
+        assert!(f.karaoke.take_lyrics().is_none(), "handed over once");
         let lyrics = lyrics.unwrap();
         assert_eq!(lyrics.origin, LyricsOrigin::Karaoke);
         assert_eq!(lyrics.status, ResolvedLyricsStatus::Synced);
@@ -816,7 +846,7 @@ mod tests {
             view.message.as_deref(),
             Some("Karaoke ready · instrumental only")
         );
-        assert_eq!(f.karaoke.lyrics().unwrap().1, None);
+        assert_eq!(f.karaoke.take_lyrics().unwrap().1, None);
     }
 
     #[test]

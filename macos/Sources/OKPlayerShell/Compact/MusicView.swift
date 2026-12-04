@@ -14,6 +14,15 @@ final class MusicView: NSView {
     let next = TransportOverlay.iconButton("forward.end.fill", "Next Item")
     let queue = TransportOverlay.iconButton("list.bullet.rectangle", "Chapters & Up Next")
     let lyrics = TransportOverlay.iconButton("quote.bubble", "Lyrics")
+    let karaoke = TransportOverlay.iconButton("music.mic", "Karaoke")
+    /// Karaoke job status under the metadata; owned by `KaraokeController`.
+    var karaokeStrip: KaraokeStripView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let karaokeStrip { addSubview(karaokeStrip) }
+            needsLayout = true
+        }
+    }
     let more = TransportOverlay.iconButton("ellipsis", "More commands")
     let mute = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
     let seek = ScrubberView()
@@ -70,7 +79,7 @@ final class MusicView: NSView {
         material.blendingMode = .behindWindow
         material.state = .followsWindowActiveState
         ([material, header, artwork, title, detail, controls, queueHost, lyricsHost] as [NSView]).forEach(addSubview)
-        ([play, previous, next, queue, lyrics, more, mute, seek, elapsed, remaining, volume, switchToVideo] as [NSView])
+        ([play, previous, next, queue, lyrics, karaoke, more, mute, seek, elapsed, remaining, volume, switchToVideo] as [NSView])
             .forEach(controls.addSubview)
         queueHost.isHidden = true
         lyricsHost.isHidden = true
@@ -80,7 +89,8 @@ final class MusicView: NSView {
         play.bezelStyle = .circular
         play.bezelColor = .controlAccentColor
         play.contentTintColor = .white
-        for button in [previous, next, queue, lyrics, more, mute] {
+        karaoke.setButtonType(.onOff)
+        for button in [previous, next, queue, lyrics, karaoke, more, mute] {
             button.contentTintColor = .labelColor
             button.refusesFirstResponder = false
         }
@@ -113,7 +123,8 @@ final class MusicView: NSView {
         header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 36)
         header.label.frame = NSRect(x: 82, y: 8, width: max(0, bounds.width - 130), height: 17)
 
-        let side = panelExpanded ? 72 : max(80, min(width, bounds.height - 224))
+        let stripExtra: CGFloat = karaokeStrip.map { $0.isHidden ? 0 : KaraokeStripView.height + 6 } ?? 0
+        let side = panelExpanded ? 72 : max(80, min(width, bounds.height - 224 - stripExtra))
         artwork.frame = NSRect(x: panelExpanded ? inset : bounds.midX - side / 2,
                                y: 42, width: side, height: side)
         let titleX = panelExpanded ? artwork.frame.maxX + 14 : inset
@@ -121,7 +132,11 @@ final class MusicView: NSView {
         title.frame = NSRect(x: titleX, y: titleTop, width: bounds.width - inset - titleX, height: 28)
         detail.frame = NSRect(x: titleX, y: titleTop + 29, width: title.frame.width, height: 20)
 
-        let metadataEnd = max(detail.frame.maxY, artwork.frame.maxY)
+        var metadataEnd = max(detail.frame.maxY, artwork.frame.maxY)
+        if let karaokeStrip, !karaokeStrip.isHidden {
+            karaokeStrip.frame = NSRect(x: inset, y: metadataEnd + 6, width: width, height: KaraokeStripView.height)
+            metadataEnd = karaokeStrip.frame.maxY
+        }
         controls.frame = NSRect(x: inset, y: metadataEnd + 6, width: width, height: 105)
         elapsed.frame = NSRect(x: 0, y: 5, width: 52, height: 16)
         remaining.frame = NSRect(x: width - 56, y: 5, width: 56, height: 16)
@@ -130,6 +145,7 @@ final class MusicView: NSView {
         previous.frame = NSRect(x: play.frame.minX - 46, y: 31, width: 34, height: 32)
         next.frame = NSRect(x: play.frame.maxX + 12, y: 31, width: 34, height: 32)
         queue.frame = NSRect(x: 0, y: 31, width: 32, height: 32)
+        karaoke.frame = NSRect(x: 36, y: 31, width: 32, height: 32)
         lyrics.frame = NSRect(x: width - 66, y: 31, width: 32, height: 32)
         more.frame = NSRect(x: width - 32, y: 31, width: 32, height: 32)
         mute.frame = NSRect(x: 0, y: 74, width: 28, height: 26)

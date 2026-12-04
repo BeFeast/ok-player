@@ -34,6 +34,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let music = CompactMusic()
     /// Local sidecar lyrics view and session sync (Lyrics/).
     let lyrics = LyricsController()
+    /// On-demand karaoke button, status strip and session sync (Karaoke/).
+    let karaoke = KaraokeController()
     /// Loading, buffering and failure states over the video, and the toast.
     let statusLayer = StatusLayer()
     /// The Up Next side panel and its button on the controls.
@@ -231,6 +233,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         music.leaveMiniPlayer = { [weak self] in self?.miniPlayer.restore() }
         music.onQueueToggle = { [weak self] in _ = self?.upNext.toggle() }
         music.onLyricsToggle = { [weak self] in _ = self?.lyrics.toggle() }
+        music.view.karaokeStrip = karaoke.strip
+        karaoke.button = music.view.karaoke
+        karaoke.allowsCancel = verification?.control != "karaoke_cancel_disabled"
+        karaoke.onStripVisibilityChange = { [weak self] in self?.music.view.needsLayout = true }
+        karaoke.onReadyWithLyrics = { [weak self] in
+            guard let self, !self.lyrics.isShown else { return }
+            _ = self.lyrics.show()
+        }
         behaviour.onExitCompactMusic = { [weak self] in self?.music.restoreStandard() }
         music.onModeChange = { [weak self] active in
             guard let self else { return }
@@ -478,6 +488,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
         }
         lyrics.query = { [weak client] query in client?.query(query) }
+        karaoke.dispatch = { [weak client] command in
+            client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        }
+        karaoke.query = { [weak client] query in client?.query(query) }
         upNext.isFullscreen = { [weak behaviour] in behaviour?.window.isInFullscreen ?? false }
         upNext.panel.focusReturn = video
         upNext.onQueueError = { [weak self] message in self?.statusLayer.show(toast: message) }
@@ -769,6 +783,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         music.sessionChanged(snapshot)
         lyrics.sessionChanged(snapshot: snapshot, audioMetadata: music.audioMetadata, batch: batch)
+        karaoke.sessionChanged(snapshot: snapshot, batch: batch)
         var presented = snapshot
         if music.audioMetadata != nil { presented.video = nil }
         miniPlayer.sessionChanged(presented)

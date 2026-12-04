@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "karaoke": {
+      "action": {
+        "configure": {
+          "service_url": "http://127.0.0.1:41235",
+          "token": "verify-token"
+        }
+      }
+    }
+  }
+}

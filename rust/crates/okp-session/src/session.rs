@@ -2318,7 +2318,8 @@ impl State {
         let karaoke_polled = self.karaoke.poll();
         let karaoke_observed = self.karaoke.observe(
             current.source.as_ref(),
-            self.audio_metadata.is_some() && current.video.is_none(),
+            // Set only for audio files (cover art allowed), never for video.
+            self.audio_metadata.is_some(),
             self.audio_metadata
                 .as_ref()
                 .and_then(|audio| audio.title.as_deref()),
@@ -3665,6 +3666,9 @@ impl State {
             if self.lyrics.begin_source() {
                 self.queue.push_once(Event::LyricsChanged {});
             }
+            if self.karaoke.begin_source() {
+                self.queue.push_once(Event::KaraokeChanged {});
+            }
             self.pending_nav = None;
             self.container_fps = None;
             self.ab_loop = AbLoopPoints::default();
@@ -3874,8 +3878,8 @@ impl State {
     /// nothing to play.
     /// Bring the lyrics panel and the engine's audio track to the karaoke state.
     fn sync_karaoke(&mut self, engine: &dyn Engine) {
-        if let Some((source, lyrics)) = self.karaoke.lyrics()
-            && self.lyrics.set_karaoke(&source, lyrics)
+        if let Some((source, lyrics)) = self.karaoke.take_lyrics()
+            && self.lyrics.set_karaoke(source.as_ref(), lyrics)
         {
             self.queue.push_once(Event::LyricsChanged {});
         }

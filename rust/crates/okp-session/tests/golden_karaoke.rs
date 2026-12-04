@@ -1,0 +1,203 @@
+//! Golden protocol fixtures for on-demand karaoke commands, queries, and events.
+
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::fs;
+use std::path::PathBuf;
+
+use okp_session::SCHEMA_VERSION;
+use okp_session::protocol::{
+    Command, CommandEnvelope, Event, EventBatch, KaraokeAction, KaraokeMode, KaraokeState,
+    KaraokeView, MediaSource, Query, QueryEnvelope, QueryReply, QueryResult, SourceKind,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const CHECKED: &[&str] = &[
+    "command-cancel.json",
+    "command-configure.json",
+    "command-set-mode.json",
+    "command-start.json",
+    "enums.json",
+    "events.json",
+    "query-karaoke.json",
+    "query-reply-failed.json",
+    "query-reply-processing.json",
+    "query-reply-ready.json",
+];
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("karaoke")
+}
+
+fn golden<T>(name: &str, expected: T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    assert!(CHECKED.contains(&name), "{name} is missing from CHECKED");
+    let path = fixtures_dir().join(name);
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let document: Value =
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name} is not JSON: {error}"));
+    assert_eq!(
+        serde_json::to_value(&expected).expect("karaoke protocol serialises"),
+        document,
+        "{name}: Rust value no longer serialises to the fixture"
+    );
+    let decoded: T = serde_json::from_value(document)
+        .unwrap_or_else(|error| panic!("{name} no longer decodes: {error}"));
+    assert_eq!(decoded, expected, "{name}: decoding changed the value");
+}
+
+fn command(action: KaraokeAction) -> CommandEnvelope {
+    CommandEnvelope {
+        schema_version: SCHEMA_VERSION,
+        command: Command::Karaoke { action },
+    }
+}
+
+fn view(state: KaraokeState) -> KaraokeView {
+    KaraokeView {
+        source: Some(MediaSource {
+            kind: SourceKind::Local,
+            location: "/Users/example/Music/Neon Skyline.mp3".to_owned(),
+        }),
+        state,
+        mode: KaraokeMode::Original,
+        message: None,
+        detail: None,
+        progress: None,
+        can_start: false,
+        can_cancel: false,
+        has_lyrics: false,
+        has_vocals: false,
+        configured: true,
+        private_session: false,
+    }
+}
+
+fn reply(karaoke: KaraokeView) -> QueryReply {
+    QueryReply {
+        schema_version: SCHEMA_VERSION,
+        result: QueryResult::Karaoke { karaoke },
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Enums {
+    karaoke_state: Vec<KaraokeState>,
+    karaoke_mode: Vec<KaraokeMode>,
+}
+
+#[test]
+fn every_fixture_is_checked() {
+    let on_disk: BTreeSet<String> = fs::read_dir(fixtures_dir())
+        .expect("karaoke fixtures")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let checked: BTreeSet<String> = CHECKED.iter().map(|name| (*name).to_owned()).collect();
+    assert_eq!(on_disk, checked);
+}
+
+#[test]
+fn karaoke_protocol_matches_the_golden_documents() {
+    golden("command-start.json", command(KaraokeAction::Start {}));
+    golden("command-cancel.json", command(KaraokeAction::Cancel {}));
+    golden(
+        "command-set-mode.json",
+        command(KaraokeAction::SetMode {
+            mode: KaraokeMode::Original,
+        }),
+    );
+    golden(
+        "command-configure.json",
+        command(KaraokeAction::Configure {
+            service_url: Some("http://127.0.0.1:41235".to_owned()),
+            token: Some("verify-token".to_owned()),
+        }),
+    );
+    golden(
+        "query-karaoke.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::Karaoke {},
+        },
+    );
+    golden(
+        "query-reply-processing.json",
+        reply(KaraokeView {
+            message: Some("Separating vocals and instruments".to_owned()),
+            detail: Some("Separating stems".to_owned()),
+            progress: Some(0.4),
+            can_cancel: true,
+            ..view(KaraokeState::Processing)
+        }),
+    );
+    golden(
+        "query-reply-ready.json",
+        reply(KaraokeView {
+            mode: KaraokeMode::Instrumental,
+            message: Some("Karaoke ready".to_owned()),
+            has_lyrics: true,
+            ..view(KaraokeState::Ready)
+        }),
+    );
+    golden(
+        "query-reply-failed.json",
+        reply(KaraokeView {
+            message: Some("Karaoke service is unreachable".to_owned()),
+            detail: Some("connection refused".to_owned()),
+            can_start: true,
+            ..view(KaraokeState::Failed)
+        }),
+    );
+    golden(
+        "events.json",
+        EventBatch {
+            schema_version: SCHEMA_VERSION,
+            events: vec![Event::KaraokeChanged {}],
+        },
+    );
+
+    let states = vec![
+        KaraokeState::Unavailable,
+        KaraokeState::Idle,
+        KaraokeState::Checking,
+        KaraokeState::Uploading,
+        KaraokeState::Processing,
+        KaraokeState::Downloading,
+        KaraokeState::Ready,
+        KaraokeState::Failed,
+        KaraokeState::Cancelled,
+    ];
+    for state in &states {
+        match state {
+            KaraokeState::Unavailable
+            | KaraokeState::Idle
+            | KaraokeState::Checking
+            | KaraokeState::Uploading
+            | KaraokeState::Processing
+            | KaraokeState::Downloading
+            | KaraokeState::Ready
+            | KaraokeState::Failed
+            | KaraokeState::Cancelled => {}
+        }
+    }
+    let modes = vec![KaraokeMode::Original, KaraokeMode::Instrumental];
+    golden(
+        "enums.json",
+        Enums {
+            karaoke_state: states,
+            karaoke_mode: modes,
+        },
+    );
+}
