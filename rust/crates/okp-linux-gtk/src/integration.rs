@@ -607,9 +607,9 @@ impl UriSchemeRow {
 
 /// The "Open ok-player:// links" switch. Off writes a `[Removed Associations]` entry to the
 /// user's `mimeapps.list`, so GIO stops offering OK Player for the scheme; on removes it again.
-/// It is not a player-side refusal. Where `xdg-open` falls back to `xdg-mime`, which ignores
-/// that entry, a link can still start the player; the row and the status line say so (see
-/// [`UriSchemeState`]).
+/// Where `xdg-open` falls back to `xdg-mime`, which ignores that entry, a link can still start
+/// the player; the row and the status line say so (see [`UriSchemeState`]), and the link
+/// dispatcher refuses the link with a toast while the switch is off.
 fn uri_links_toggle_row(
     active: bool,
     state: Rc<RefCell<PlayerState>>,

@@ -27,6 +27,10 @@ use super::*;
 
 /// The toast a link shows in the Flatpak build, which does not run links in v1.
 pub(crate) const FLATPAK_LINK_MESSAGE: &str = "Links are not supported in the Flatpak build";
+/// The toast a link shows while the Settings switch "Open ok-player:// links" is off. The
+/// switch only removes the GIO association; where `xdg-open` falls back to `xdg-mime`, a link
+/// still starts the player, so the player itself refuses it.
+pub(crate) const LINKS_OFF_MESSAGE: &str = "Opening links is turned off in Settings";
 pub(crate) const ADDED_TO_UP_NEXT_MESSAGE: &str = "Added to Up Next";
 pub(crate) const PLAYS_NEXT_MESSAGE: &str = "Plays next";
 pub(crate) const ALREADY_IN_UP_NEXT_MESSAGE: &str = "Already in Up Next";
@@ -149,6 +153,8 @@ pub(crate) struct LinkDispatch {
     surface: Rc<dyn LinkSurface>,
     probe: &'static (dyn FsProbe + Sync),
     flatpak: bool,
+    /// Whether the user's link switch is on, read when a link is released.
+    links_enabled: Rc<dyn Fn() -> bool>,
 }
 
 impl LinkDispatch {
@@ -170,6 +176,11 @@ impl LinkDispatch {
             }),
             StdFsProbe::shared(),
             flatpak,
+            Rc::new(|| {
+                mimeapps::user_config_home()
+                    .as_deref()
+                    .is_none_or(integration::uri_scheme_handling_enabled)
+            }),
         )
     }
 
@@ -178,12 +189,14 @@ impl LinkDispatch {
         surface: Rc<dyn LinkSurface>,
         probe: &'static (dyn FsProbe + Sync),
         flatpak: bool,
+        links_enabled: Rc<dyn Fn() -> bool>,
     ) -> Self {
         Self {
             delivery,
             surface,
             probe,
             flatpak,
+            links_enabled,
         }
     }
 }
@@ -317,6 +330,16 @@ pub(crate) fn start_link_request(
             &[],
         );
         dispatch.surface.toast(FLATPAK_LINK_MESSAGE);
+        return LaunchApply::Applied;
+    }
+    if !(dispatch.links_enabled)() {
+        log_link(
+            link.origin,
+            link.action(),
+            "rejected: link handling is turned off in Settings",
+            &[],
+        );
+        dispatch.surface.toast(LINKS_OFF_MESSAGE);
         return LaunchApply::Applied;
     }
     let request = match &link.parsed {
@@ -682,6 +705,7 @@ mod tests {
         state: Rc<RefCell<PlayerState>>,
         delivery: LaunchDeliveryGate,
         surface: Rc<RecordingSurface>,
+        links_enabled: Rc<Cell<bool>>,
     }
 
     impl Player {
@@ -711,17 +735,23 @@ mod tests {
                 launch_args::LaunchDelivery::with_startup(startup),
             ));
             let surface = Rc::new(RecordingSurface::default());
+            let links_enabled = Rc::new(Cell::new(true));
             state.borrow_mut().link_dispatch = Some(LinkDispatch::new(
                 Rc::clone(&delivery),
                 Rc::clone(&surface) as Rc<dyn LinkSurface>,
                 probe,
                 flatpak,
+                Rc::new({
+                    let links_enabled = Rc::clone(&links_enabled);
+                    move || links_enabled.get()
+                }),
             ));
             Self {
                 root,
                 state,
                 delivery,
                 surface,
+                links_enabled,
             }
         }
 
@@ -1537,6 +1567,44 @@ mod tests {
         // Outside links nothing changed: an ordinary URL open still arms, direct or not.
         load_media_url(&player.state, direct.to_owned());
         assert_eq!(armed(&player).as_deref(), Some(direct));
+    }
+
+    #[test]
+    fn links_turned_off_in_settings_are_refused_from_every_entry_point() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        player.links_enabled.set(false);
+        let a = player.clip("one", "A.mkv");
+
+        // A forwarded launch (argv / second instance), MPRIS OpenUri and Open URL.
+        player.forward_link(&path_link("open", &a, ""));
+        settle(&context, &player.delivery);
+        route_mpris_open_uri(&player.state, path_link("open", &a, ""));
+        settle(&context, &player.delivery);
+        assert_eq!(
+            route_open_url_text(&player.state, path_link("add", &a, ""), false),
+            None
+        );
+        settle(&context, &player.delivery);
+
+        assert_eq!(
+            player.current_file(),
+            None,
+            "nothing may play while links are off"
+        );
+        let toasts = player
+            .surface
+            .take()
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::Toast(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(toasts, vec![toast(LINKS_OFF_MESSAGE); 3]);
+
+        // Turning the switch back on lets the same link through.
+        player.links_enabled.set(true);
+        player.forward_link(&path_link("open", &a, ""));
+        settle(&context, &player.delivery);
+        assert_eq!(player.current_file(), Some(a));
     }
 
     #[test]
