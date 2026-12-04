@@ -38,6 +38,7 @@ impl Store {
                 | Event::PlaylistChanged { .. }
                 | Event::Notice { .. }
                 | Event::LyricsChanged {}
+                | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
                 | Event::AudioSettingsChanged {}
                 | Event::SeekDetailsChanged {}
