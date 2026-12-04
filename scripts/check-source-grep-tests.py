@@ -58,6 +58,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import os
 import re
 import subprocess
@@ -760,7 +761,25 @@ def main() -> int:
         # alone, so the rule is now literal - no key may be added, ever. Moving
         # a grandfathered test means fixing it first, which is the direction the
         # ledger exists to push.
-        for entry in sorted(set(allowed) - set(base_entries)):
+        # Compared as multisets: a second copy of an existing line grows the
+        # file just as a new line does, and the ledger may only shrink.
+        base_counts = Counter(base_entries)
+        for entry, count in sorted(Counter(allowed).items()):
+            if count <= base_counts[entry]:
+                continue
+            if base_counts[entry]:
+                failures += 1
+                annotate(
+                    "error",
+                    "Source-grep allowlist grew",
+                    (
+                        f"{ALLOWLIST_PATH} lists `{entry}` {count} times, "
+                        f"{base_counts[entry]} at the base. The allowlist may only "
+                        "shrink: delete the duplicate line."
+                    ),
+                    file=ALLOWLIST_PATH,
+                )
+                continue
             failures += 1
             annotate(
                 "error",
