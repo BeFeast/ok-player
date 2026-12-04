@@ -80,6 +80,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var goToTimePanel: GoToTimePanel?
     var clipExportPanel: ClipExportPanel?
     var mediaInformationPanel: MediaInformationPanel?
+    /// The presentation-cadence log, when `OKP_CADENCE_LOG` asks for one (#1000).
+    var cadenceProbe: PlaybackCadenceProbe?
     lazy var commandPopover = CommandPopover(commands: commands)
     lazy var inputRouter = PlayerInputRouter(commands: commands, context: commandPopover)
     var menuBar: MenuBar?
@@ -308,6 +310,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             fail("\(error)"); return
         }
         self.client = client
+        if verification == nil && !smoke {
+            MainActor.assumeIsolated { cadenceProbe = PlaybackCadenceProbe.startIfRequested(app: self) }
+        }
         upNext.bookmarkThumbnails.setCacheDirectory(URL(fileURLWithPath: sessionConfig.cacheDir, isDirectory: true)
             .appendingPathComponent("bookmark-thumbs", isDirectory: true))
         miniPlayer.session = client
@@ -818,7 +823,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
         saveVideo.shutdown()
-        MainActor.assumeIsolated { mediaInformationPanel?.close() }
+        MainActor.assumeIsolated {
+            cadenceProbe?.stop()
+            cadenceProbe = nil
+            mediaInformationPanel?.close()
+        }
         if verification?.control != "about_owner_cleanup_disabled" { settings.close() }
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }

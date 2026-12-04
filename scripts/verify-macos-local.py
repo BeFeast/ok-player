@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS = ROOT / "macos" / "verification"
 ARCHIVE = "ok-player-macos-arm64.zip"
 BACKGROUND_LAUNCH = "background-launch"
+PLAYBACK_CADENCE = "playback-cadence"
 PLAYER_BUNDLE_ID = "uk.oklabs.ok-player"
 WINDOW_CONTROLS = {
     "window-chrome": "title_misaligned",
@@ -196,6 +197,11 @@ def read_scenario(path):
                 or spec["driver"] != "launch-services" or spec["observe_seconds"] != 60):
             raise ValueError("Invalid Launch Services scenario")
         return spec
+    if path.stem == PLAYBACK_CADENCE:
+        if (spec["schema_version"] != 1 or spec["id"] != path.stem or spec["driver"] != "cadence"
+                or spec["window_seconds"] < 15 or not spec["passes"]):
+            raise ValueError("Invalid playback cadence scenario")
+        return spec
     actions = {"open", "pause", "seek", "capture", "play_to", "play_until_hidden", "pointer_reveal",
                "enter_fullscreen", "leave_fullscreen", "check_subtitle_menu",
                "size_window", "close_media", "double_click",
@@ -366,6 +372,19 @@ def fixture(ffmpeg, temporary, spec, receipt):
                 "-display_rotation", "-90", "-i", short_clip, "-t", "75", "-c", "copy", video)
         receipt["fixture"].update(video_codec="hevc", pixel_format="yuv420p10le",
                                   dimensions=[3840, 2160], rotation=-90)
+    elif spec["id"] == PLAYBACK_CADENCE:
+        # Two seconds of 59.94 fps HEVC Main 10, looped without re-encoding: the
+        # acceptance clip's codec, depth and rate at a size a hosted runner decodes.
+        short_clip = video.with_name("cadence-short.mov")
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60000/1001", "-frames:v", "120",
+                "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                "-x265-params", "pools=2:frame-threads=2:log-level=error",
+                "-tag:v", "hvc1", short_clip, timeout=120)
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-stream_loop", "14",
+                "-i", short_clip, "-c", "copy", video, timeout=60)
+        receipt["fixture"].update(video_codec="hevc", pixel_format="yuv420p10le",
+                                  dimensions=[1280, 720], frame_rate="60000/1001", seconds=30)
     elif spec["id"] == "compact-music":
         music_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-sidecar":
@@ -1185,6 +1204,106 @@ def run_background_launch(executable, video, seconds, evidence):
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+
+
+def read_cadence(log):
+    samples = []
+    if log.is_file():
+        for line in log.read_text().splitlines():
+            try:
+                samples.append(json.loads(line))
+            except ValueError:
+                pass
+    return samples
+
+
+def cadence_window(samples, spec):
+    """The first sample after the warm-up and the first one a full window later."""
+    playing = [sample for sample in samples
+               if sample.get("status") == "playing" and sample.get("time_pos") is not None
+               and "vo_drops" in sample and (not sample["statistics_wanted"] or sample.get("statistics_open"))]
+    start = next((sample for sample in playing if sample["time_pos"] >= spec["warmup_seconds"]), None)
+    if start is None:
+        return None, None
+    end = next((sample for sample in playing
+                if sample["uptime"] - start["uptime"] >= spec["window_seconds"]), None)
+    return start, end
+
+
+def run_cadence(executable, video, spec, temporary, evidence):
+    """Play the fixture in the packaged app, opened the way Finder opens it, and
+    derive presented FPS and drop growth from the app's cadence log (#1000)."""
+    app = executable.parents[2]
+    failures = evidence.setdefault("assertion_failures", [])
+    evidence["passes"] = []
+    source_fps = spec["source_fps"]
+    for case in spec["passes"]:
+        if pids_for_executable(executable):
+            raise ValueError("The relocated app is already running")
+        log = temporary / f"cadence-{case['name']}.jsonl"
+        stall = int(case.get("main_stall_ms", 0))
+        statistics = bool(case.get("statistics"))
+        result = {"name": case["name"], "main_stall_ms": stall, "statistics": statistics}
+        evidence["passes"].append(result)
+        command("/usr/bin/open", "-n", "-a", app,
+                "--env", f"OKP_CADENCE_LOG={log}",
+                "--env", f"OKP_CADENCE_STATISTICS={1 if statistics else 0}",
+                "--env", f"OKP_CADENCE_MAIN_STALL_MS={stall}",
+                video, "--args", "--start-muted")
+        deadline = time.monotonic() + spec["warmup_seconds"] + spec["window_seconds"] + 45
+        start = end = None
+        try:
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                samples = read_cadence(log)
+                for sample in samples:
+                    sample["statistics_wanted"] = statistics
+                start, end = cadence_window(samples, spec)
+                if end is not None:
+                    break
+        finally:
+            for pid in pids_for_executable(executable):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            for _ in range(50):
+                if not pids_for_executable(executable):
+                    break
+                time.sleep(0.2)
+        samples = read_cadence(log)
+        result["samples"] = samples
+        if start is None or end is None:
+            failures.append(f"{case['name']}: no complete {spec['window_seconds']} s playing window "
+                            f"in {len(samples)} cadence samples")
+            continue
+        elapsed = end["uptime"] - start["uptime"]
+        presented = end["presented_frames"] - start["presented_frames"]
+        result.update(
+            window_start_uptime=start["uptime"], window_seconds=elapsed,
+            presented_frames=presented, presented_fps=presented / elapsed,
+            playback_rate=(end["time_pos"] - start["time_pos"]) / elapsed,
+            vo_drop_delta=end["vo_drops"] - start["vo_drops"],
+            decoder_drop_delta=end.get("decoder_drops", 0) - start.get("decoder_drops", 0),
+            swaps_match=end["swaps"] == end["presented_frames"],
+            hwdec=end.get("hwdec"), video_output=end.get("video_output"),
+            screen_max_fps=end.get("screen_max_fps"), source_fps=source_fps,
+        )
+        print(f"playback-cadence {case['name']}: {presented} frames / {elapsed:.3f} s = "
+              f"{result['presented_fps']:.3f} fps, rate {result['playback_rate']:.4f}, "
+              f"VO drops +{result['vo_drop_delta']}, decoder drops +{result['decoder_drop_delta']}, "
+              f"hwdec {result['hwdec']}, screen {result['screen_max_fps']} Hz", flush=True)
+        if result["vo_drop_delta"] != 0:
+            failures.append(f"{case['name']}: VO drop count grew by {result['vo_drop_delta']}")
+        if result["decoder_drop_delta"] != 0:
+            failures.append(f"{case['name']}: decoder drop count grew by {result['decoder_drop_delta']}")
+        if abs(result["presented_fps"] / source_fps - 1) > 0.01:
+            failures.append(f"{case['name']}: presented {result['presented_fps']:.3f} fps, "
+                            f"source {source_fps:.3f} fps ±1%")
+        if abs(result["playback_rate"] - 1) > 0.01:
+            failures.append(f"{case['name']}: playback clock ran at {result['playback_rate']:.4f}x")
+        if not result["swaps_match"]:
+            failures.append(f"{case['name']}: {end['swaps']} swaps reported for {end['presented_frames']} frames")
 
 
 def about_expected(executable, receipt):
@@ -2653,6 +2772,12 @@ def main():
             if spec["id"] == BACKGROUND_LAUNCH:
                 evidence = receipt["launch_services"] = {}
                 run_background_launch(executable, video, spec["observe_seconds"], evidence)
+                receipt["status"] = "failed" if evidence["assertion_failures"] else "passed"
+                return 1 if receipt["status"] == "failed" else 0
+            if spec["id"] == PLAYBACK_CADENCE:
+                evidence = receipt["cadence"] = {}
+                run_cadence(executable, video, spec, temporary, evidence)
+                (output / "cadence.json").write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
                 receipt["status"] = "failed" if evidence["assertion_failures"] else "passed"
                 return 1 if receipt["status"] == "failed" else 0
             if spec["id"] in {"open-files-folders", "ok-player-links", "integration-browser-and-companion"}:

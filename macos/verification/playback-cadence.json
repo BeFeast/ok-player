@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "playback-cadence",
+  "driver": "cadence",
+  "fixture": "cadence-hevc10.mov",
+  "source_fps": 59.94005994005994,
+  "warmup_seconds": 3,
+  "window_seconds": 15,
+  "passes": [
+    {"name": "statistics-open", "statistics": true, "main_stall_ms": 0},
+    {"name": "statistics-open-main-stall", "statistics": true, "main_stall_ms": 50}
+  ]
+}

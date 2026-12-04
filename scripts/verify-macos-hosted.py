@@ -159,6 +159,10 @@ def main():
                     or not all(focus[key] for key in ("media_opened", "alive_at_end", "foreground_reopen"))
                 ):
                     raise ValueError("Incomplete Launch Services evidence")
+            elif args.scenario == "playback-cadence":
+                cadence = result["cadence"]
+                if status == "passed" and not all("presented_fps" in case for case in cadence["passes"]):
+                    raise ValueError("Incomplete playback cadence evidence")
             elif {case["appearance"] for case in result["appearances"]} != {"light", "dark"}:
                 raise ValueError("The hosted verdict is missing an appearance")
             for appearance in [*result["appearances"], *result.get("additional_controls", [])]:
