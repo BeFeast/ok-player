@@ -213,12 +213,33 @@ pub fn suggested_filename(title: &str, extension: &str) -> String {
         }
     }
     let stem = stem.trim_matches([' ', '.']);
-    let stem = if stem.is_empty() { "video" } else { stem };
     let extension = normalized_extension(extension);
+    let stem = strip_same_extension(stem, &extension);
+    let stem = if stem.is_empty() { "video" } else { stem };
     if extension.is_empty() {
         stem.to_owned()
     } else {
         format!("{stem}.{extension}")
+    }
+}
+
+/// A title such as `clip.mp4` saved as MP4 keeps one extension, not `clip.mp4.mp4`.
+/// Only the exact same suffix is dropped (case-insensitively); any other suffix is
+/// part of the title and stays.
+fn strip_same_extension<'a>(stem: &'a str, extension: &str) -> &'a str {
+    if extension.is_empty() {
+        return stem;
+    }
+    let Some(dot) = stem.len().checked_sub(extension.len() + 1) else {
+        return stem;
+    };
+    match (stem.get(..dot), stem.get(dot..)) {
+        (Some(head), Some(suffix))
+            if suffix.starts_with('.') && suffix[1..].eq_ignore_ascii_case(extension) =>
+        {
+            head.trim_end_matches([' ', '.'])
+        }
+        _ => stem,
     }
 }
 
@@ -859,6 +880,26 @@ mod tests {
     #[test]
     fn saved_index_rejects_unknown_versions() {
         assert!(SavedVideoIndex::load(r#"{"version":99,"videos":{}}"#).is_none());
+    }
+
+    #[test]
+    fn suggested_filename_keeps_one_matching_extension() {
+        assert_eq!(suggested_filename("clip.mp4", "mp4"), "clip.mp4");
+        assert_eq!(suggested_filename("Clip.MP4", ".mp4"), "Clip.mp4");
+        assert_eq!(suggested_filename("Trip .mkv", "MKV"), "Trip.mkv");
+        // A different suffix belongs to the title.
+        assert_eq!(suggested_filename("clip.mp4", "mkv"), "clip.mp4.mkv");
+        assert_eq!(
+            suggested_filename("Release v1.2", "mp4"),
+            "Release v1.2.mp4"
+        );
+        assert_eq!(suggested_filename("notmp4", "mp4"), "notmp4.mp4");
+        // A title that is only the extension keeps it as its name.
+        assert_eq!(suggested_filename(".mp4", "mp4"), "mp4.mp4");
+        assert_eq!(suggested_filename("a.mp4", "mp4"), "a.mp4");
+        assert_eq!(suggested_filename("видео.webm", "webm"), "видео.webm");
+        assert_eq!(suggested_filename("ж.webm", "mp4"), "ж.webm.mp4");
+        assert_eq!(suggested_filename("clip.mp4", ""), "clip.mp4");
     }
 
     #[test]
