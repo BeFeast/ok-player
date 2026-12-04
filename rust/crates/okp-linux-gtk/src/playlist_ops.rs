@@ -1722,7 +1722,7 @@ pub(crate) fn media_paths_in_directory(directory: &Path) -> Vec<PathBuf> {
     let mut files = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| is_media_path(path))
+        .filter(|path| media_formats::is_folder_media(path))
         .collect::<Vec<_>>();
     files.sort_by(|left, right| {
         let left = left.file_name().and_then(|name| name.to_str());

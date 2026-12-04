@@ -25,6 +25,24 @@ pub fn is_media(path: impl AsRef<Path>) -> bool {
     extension_matches(path, extensions())
 }
 
+/// True for a dot-file: a file whose name starts with `.`. That covers the
+/// AppleDouble `._name.mp4` sidecars macOS writes next to every file it copies
+/// to a network or FAT volume (4 KiB of resource-fork metadata, not media) and
+/// other hidden files such as `.DS_Store`.
+pub fn is_hidden_file(path: impl AsRef<Path>) -> bool {
+    path.as_ref()
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().first() == Some(&b'.'))
+}
+
+/// True when a file met while listing a folder belongs in its playlist (Up
+/// Next, an opened folder): a media file by its extension that is not a hidden
+/// file. A file the user opens by name is judged by [`is_media`] alone.
+pub fn is_folder_media(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    is_media(path) && !is_hidden_file(path)
+}
+
 pub fn is_audio(path: impl AsRef<Path>) -> bool {
     extension_matches(path, AUDIO_EXTENSIONS.iter().copied())
 }
@@ -139,6 +157,26 @@ mod tests {
         for path in [r"C:\v\movie.mkv", r"C:\v\clip.MP4", "song.flac"] {
             assert!(is_media(path));
         }
+    }
+
+    #[test]
+    fn folder_listings_skip_appledouble_sidecars_and_hidden_files() {
+        // #1002: `._S01E01.mp4` is resource-fork metadata, not an episode.
+        for path in [
+            "/Volumes/share/._S01E01.mp4",
+            "/Volumes/share/.hidden.mkv",
+            "._clip.MOV",
+            "/Volumes/share/.DS_Store",
+        ] {
+            assert!(is_hidden_file(path), "{path}");
+            assert!(!is_folder_media(path), "{path}");
+        }
+        for path in ["/Volumes/share/S01E01.mp4", "/m/a._b.mkv", "song.flac"] {
+            assert!(!is_hidden_file(path), "{path}");
+            assert!(is_folder_media(path), "{path}");
+        }
+        // Not media, so not listed, hidden or not.
+        assert!(!is_folder_media("/m/notes.txt"));
     }
 
     #[test]

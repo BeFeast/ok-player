@@ -78,7 +78,7 @@ pub(crate) fn media_in_directory(
         if count >= FOLDER_SCAN_LIMIT {
             return Err(ListingStopped::TooLarge);
         }
-        if media_formats::is_media(&path) {
+        if media_formats::is_folder_media(&path) {
             files.push(path);
         }
     }
@@ -355,6 +355,10 @@ mod tests {
             "Episode 2.srt",
             "cover.jpg",
             "list.m3u",
+            // #1002: macOS AppleDouble sidecars and other dot-files are not media.
+            "._Episode 1.mkv",
+            ".hidden.mp4",
+            ".DS_Store",
         ] {
             fs::write(root.path().join(name), []).unwrap();
         }
