@@ -367,7 +367,8 @@ struct ProgressReader<'a> {
 impl Read for ProgressReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+            // Not `Interrupted`: read loops retry that kind, which would ignore the cancel.
+            return Err(io::Error::other("karaoke upload cancelled"));
         }
         let read = self.inner.read(buf)?;
         self.sent += read as u64;
@@ -1336,6 +1337,43 @@ mod tests {
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}),
             Err(KaraokeFailure::Unreachable(_))
         ));
+    }
+
+    #[test]
+    fn a_cancelled_upload_stops_instead_of_retrying() {
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration as StdDuration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(5)))
+                .unwrap();
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("song.mp3");
+        fs::write(&media, vec![0u8; 256 * 1024]).unwrap();
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let result = UreqKaraokeTransport.upload(
+            &format!("http://127.0.0.1:{port}/jobs/upload"),
+            None,
+            &media,
+            None,
+            &|_, _| {},
+            &cancel,
+        );
+        assert_eq!(result, Err(TransportError::Cancelled));
+        assert!(
+            started.elapsed() < StdDuration::from_secs(4),
+            "cancel returned promptly"
+        );
+        server.join().unwrap();
     }
 
     #[test]
