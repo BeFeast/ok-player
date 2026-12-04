@@ -237,11 +237,16 @@ enum NowPlayingArtwork {
 
     static func make(_ image: CGImage) -> MPMediaItemArtwork {
         let bounds = CGSize(width: image.width, height: image.height)
-        return MPMediaItemArtwork(boundsSize: bounds) { size in
-            let target = size.width >= 1 && size.height >= 1 ? size : bounds
-            guard let drawn = NowPlayingArtwork.render(image, filling: target) else { return NSImage(cgImage: image, size: bounds) }
-            return NSImage(cgImage: drawn, size: target)
-        }
+        return MPMediaItemArtwork(boundsSize: bounds) { size in NowPlayingArtwork.image(image, for: size) }
+    }
+
+    /// What one artwork request returns: a fresh bitmap of the size asked for, or of the
+    /// image's own size when the request names none.
+    static func image(_ image: CGImage, for size: CGSize) -> NSImage {
+        let bounds = CGSize(width: image.width, height: image.height)
+        let target = size.width >= 1 && size.height >= 1 ? size : bounds
+        guard let drawn = render(image, filling: target) else { return NSImage(cgImage: image, size: bounds) }
+        return NSImage(cgImage: drawn, size: target)
     }
 
     /// The app icon as artwork, on an opaque square.

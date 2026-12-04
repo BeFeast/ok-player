@@ -24,14 +24,22 @@ final class NowPlayingArtworkTests: XCTestCase {
 
     func testEachRequestGetsOpaquePixelsOfTheAskedSize() throws {
         let red = solid(384, 216, CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
-        let artwork = NowPlayingArtwork.make(red)
-        XCTAssertEqual(artwork.bounds.size, CGSize(width: 384, height: 216))
-        let image = try XCTUnwrap(artwork.image(at: CGSize(width: 300, height: 300)))
+        // MediaPlayer decides which size it hands the handler; the handler draws that size.
+        let image = NowPlayingArtwork.image(red, for: CGSize(width: 300, height: 300))
         XCTAssertEqual(image.size, CGSize(width: 300, height: 300))
         let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
         XCTAssertEqual(cg.width, 300)
         XCTAssertEqual(pixel(cg, x: 150, y: 150), [255, 0, 0, 255], "a wide frame covers a square request")
-        XCTAssertFalse(artwork.image(at: CGSize(width: 64, height: 64)) === image, "a fresh image per request")
+        XCTAssertFalse(NowPlayingArtwork.image(red, for: CGSize(width: 300, height: 300)) === image,
+                       "a fresh image per request")
+        XCTAssertEqual(NowPlayingArtwork.image(red, for: .zero).size, CGSize(width: 384, height: 216),
+                       "no size asked for: the image's own")
+
+        let artwork = NowPlayingArtwork.make(red)
+        XCTAssertEqual(artwork.bounds.size, CGSize(width: 384, height: 216))
+        let served = try XCTUnwrap(artwork.image(at: CGSize(width: 300, height: 300))
+            .flatMap { $0.cgImage(forProposedRect: nil, context: nil, hints: nil) })
+        XCTAssertEqual(pixel(served, x: served.width / 2, y: served.height / 2), [255, 0, 0, 255], "opaque pixels")
     }
 
     func testTheIconSitsOnItsTileColourNotOnTransparency() throws {
