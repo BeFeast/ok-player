@@ -15,6 +15,15 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/BeFeast/ok-player"
 rust-version = "1.96"
 
+# Line tables keep panics and backtraces readable while skipping full DWARF,
+# which dominates codegen and link time in dev and test builds. Release builds
+# and packaging are unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 [workspace.dependencies]
 async-io = "2.6.0"
 cc = "1.2.54"
