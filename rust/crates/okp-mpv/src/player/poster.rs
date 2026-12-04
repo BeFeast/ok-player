@@ -41,7 +41,14 @@ fn create_headless_decoder() -> Option<Mpv> {
         ("pause", "yes"),
         ("keep-open", "yes"),
         ("hr-seek", "yes"),
-        ("panscan", "1"),
+        // libmpv's software renderer never rotates, yet `vo_libmpv` declares that it can,
+        // so for a source with 90° display rotation it crops the unrotated image with a
+        // rotated rectangle and aborts in `mp_image_crop` (every portrait phone video).
+        // The decoder renders the stored frame as is and `render_upright` turns it.
+        ("video-rotate", "no"),
+        // `render_upright` asks for the frame at its own aspect and crops it here, so
+        // libmpv never computes a pan-and-scan crop of its own.
+        ("keepaspect", "no"),
         ("osd-level", "0"),
         ("autoload-files", "no"),
         ("access-references", "no"),
@@ -69,7 +76,6 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     history_poster_key(path)?;
     let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
-    let mut candidate = vec![0; POSTER_WIDTH * POSTER_HEIGHT * 4];
     let mut best = Vec::new();
     let mut scorer = PosterFrameScorer::new();
     let mut previous = None;
@@ -93,21 +99,9 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
         {
             break;
         }
-        if decoder
-            .render_software(
-                POSTER_WIDTH as i32,
-                POSTER_HEIGHT as i32,
-                POSTER_WIDTH * 4,
-                &mut candidate,
-            )
-            .is_err()
-        {
+        let Some(candidate) = render_upright(&mut decoder, POSTER_WIDTH, POSTER_HEIGHT) else {
             break;
-        }
-        #[cfg(target_endian = "big")]
-        for pixel in candidate.chunks_exact_mut(4) {
-            pixel.reverse();
-        }
+        };
         scorer.observe(offset, mean_bgra(&candidate, DEFAULT_STRIDE));
         if matches!(scorer.verdict(), PosterVerdict::Usable { offset: winner, .. } if winner == offset)
         {
@@ -136,20 +130,133 @@ pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut frame = vec![0; MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4];
+    render_upright(&mut decoder, MARKER_THUMB_WIDTH, MARKER_THUMB_HEIGHT)
+}
+
+/// The largest side a poster render asks libmpv for, so an extreme aspect ratio cannot
+/// request an unbounded buffer before the crop.
+const MAX_RENDER_SIDE: usize = 4096;
+
+/// Render the decoder's current frame upright and centre-cropped to `width`×`height`
+/// native-order RGBx, the way a pan-and-scan fill would show it.
+///
+/// The decoder runs with `video-rotate=no`, so libmpv draws the frame as stored. The
+/// display rotation comes from `video-dec-params`, which ignores that override, and the
+/// display size from `video-params`. The frame is rendered at the size that covers the
+/// target once turned upright, then rotated and cropped here.
+fn render_upright(decoder: &mut Mpv, width: usize, height: usize) -> Option<Vec<u8>> {
+    let rotate = decoder
+        .reader()
+        .get_i64("video-dec-params/rotate")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let display = |name: &str| {
+        decoder
+            .reader()
+            .get_i64(name)
+            .ok()
+            .flatten()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+    };
+    let source = display("video-params/dw").zip(display("video-params/dh"));
+    let plan = UprightPlan::new(width, height, source, rotate);
+    let mut stored = vec![0; plan.render_width * plan.render_height * 4];
     decoder
         .render_software(
-            MARKER_THUMB_WIDTH as i32,
-            MARKER_THUMB_HEIGHT as i32,
-            MARKER_THUMB_WIDTH * 4,
-            &mut frame,
+            plan.render_width as i32,
+            plan.render_height as i32,
+            plan.render_width * 4,
+            &mut stored,
         )
         .ok()?;
     #[cfg(target_endian = "big")]
-    for pixel in frame.chunks_exact_mut(4) {
+    for pixel in stored.as_chunks_mut::<4>().0 {
         pixel.reverse();
     }
-    Some(frame)
+    Some(plan.apply(&stored))
+}
+
+/// How a stored frame becomes an upright, centre-cropped `width`×`height` image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UprightPlan {
+    width: usize,
+    height: usize,
+    /// Clockwise quarter turns that bring the stored frame upright (0–3).
+    quarter_turns: usize,
+    /// The size libmpv renders the stored, unrotated frame at.
+    render_width: usize,
+    render_height: usize,
+}
+
+impl UprightPlan {
+    /// `source` is the stored frame's display size; `rotate` is libmpv's clockwise display
+    /// rotation in degrees. Without a known size the frame is rendered at the target size.
+    fn new(width: usize, height: usize, source: Option<(usize, usize)>, rotate: i64) -> Self {
+        let quarter_turns = match rotate.rem_euclid(360) {
+            45..=134 => 1,
+            135..=224 => 2,
+            225..=314 => 3,
+            _ => 0,
+        };
+        let sideways = quarter_turns % 2 == 1;
+        let (render_width, render_height) = match source {
+            Some((stored_width, stored_height)) => {
+                // Upright shape of the frame, then the smallest scale that covers the target.
+                let (upright_width, upright_height) = if sideways {
+                    (stored_height, stored_width)
+                } else {
+                    (stored_width, stored_height)
+                };
+                let scale = (width as f64 / upright_width as f64)
+                    .max(height as f64 / upright_height as f64);
+                // The epsilon keeps an exact fit (384.000…01) from rounding up a pixel.
+                let side = |stored: usize| {
+                    ((stored as f64 * scale - 1e-6).ceil() as usize).clamp(1, MAX_RENDER_SIDE)
+                };
+                (side(stored_width), side(stored_height))
+            }
+            None if sideways => (height, width),
+            None => (width, height),
+        };
+        Self {
+            width,
+            height,
+            quarter_turns,
+            render_width,
+            render_height,
+        }
+    }
+
+    /// Turn a `render_width`×`render_height` RGBx frame upright and crop its centre.
+    fn apply(&self, stored: &[u8]) -> Vec<u8> {
+        let (stored_width, stored_height) = (self.render_width, self.render_height);
+        let (upright_width, upright_height) = if self.quarter_turns % 2 == 1 {
+            (stored_height, stored_width)
+        } else {
+            (stored_width, stored_height)
+        };
+        let left = upright_width.saturating_sub(self.width) / 2;
+        let top = upright_height.saturating_sub(self.height) / 2;
+        let mut output = vec![0; self.width * self.height * 4];
+        for y in 0..self.height.min(upright_height) {
+            for x in 0..self.width.min(upright_width) {
+                let (ux, uy) = (x + left, y + top);
+                // The stored pixel shown at upright (ux, uy) after the clockwise turn.
+                let (sx, sy) = match self.quarter_turns {
+                    1 => (uy, stored_height - 1 - ux),
+                    2 => (stored_width - 1 - ux, stored_height - 1 - uy),
+                    3 => (stored_width - 1 - uy, ux),
+                    _ => (ux, uy),
+                };
+                let from = (sy * stored_width + sx) * 4;
+                let to = (y * self.width + x) * 4;
+                output[to..to + 4].copy_from_slice(&stored[from..from + 4]);
+            }
+        }
+        output
+    }
 }
 
 fn wait_for_poster_frame(decoder: &Mpv, deadline: Instant) -> bool {
@@ -201,5 +308,112 @@ mod tests {
         assert!(mean_bgra(&marker, DEFAULT_STRIDE) > 100.0);
         assert!(decode_frame_at(bright.to_str().unwrap(), -1.0).is_none());
         assert!(decode_frame_at(bright.to_str().unwrap(), f64::NAN).is_none());
+    }
+
+    /// A phone video stored landscape and flagged for a 90° turn, like an iPhone portrait
+    /// clip: before the fix the software renderer aborted the process in `mp_image_crop`.
+    #[test]
+    fn history_poster_turns_a_rotated_video_upright_instead_of_aborting() {
+        let root = unique_temp_dir("okp-rotated-poster");
+        let plain = root.path().join("plain.mp4");
+        let rotated = root.path().join("rotated.mp4");
+        // Stored 64×36: left half white, right half black.
+        let encode = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=white:s=64x36:r=10:d=8,drawbox=x=32:y=0:w=32:h=36:color=black:t=fill")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "2"])
+            .arg(&plain)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(encode.success());
+        // Clockwise 90° display rotation, as ffprobe reports for a portrait iPhone clip.
+        let flagged = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-display_rotation:v:0", "-90", "-i"])
+            .arg(&plain)
+            .args(["-c", "copy"])
+            .arg(&rotated)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(flagged.success());
+
+        let rotated = rotated.to_str().unwrap();
+        let poster = decode_history_poster(rotated, 8.0)
+            .expect("a rotated video should still give a poster");
+        assert_eq!(poster.len(), POSTER_WIDTH * POSTER_HEIGHT * 4);
+        // Upright, the stored left (white) half is on top and the right (black) half below.
+        let band = |rows: std::ops::Range<usize>| {
+            let start = rows.start * POSTER_WIDTH * 4;
+            let end = rows.end * POSTER_WIDTH * 4;
+            mean_bgra(&poster[start..end], DEFAULT_STRIDE)
+        };
+        let top = band(0..POSTER_HEIGHT / 4);
+        let bottom = band(POSTER_HEIGHT * 3 / 4..POSTER_HEIGHT);
+        assert!(
+            top > 200.0 && bottom < 60.0,
+            "upright poster: top {top}, bottom {bottom}"
+        );
+
+        let marker = decode_frame_at(rotated, 2.0).expect("a rotated marker thumbnail");
+        assert_eq!(marker.len(), MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4);
+    }
+
+    #[test]
+    fn upright_plan_covers_the_target_after_the_turn() {
+        // A 4K iPhone frame turned a quarter: render 683×384 stored, 384×683 upright.
+        let plan = UprightPlan::new(384, 216, Some((3840, 2160)), 90);
+        assert_eq!(
+            (plan.render_width, plan.render_height, plan.quarter_turns),
+            (683, 384, 1)
+        );
+        // Landscape without rotation keeps the target aspect.
+        let plan = UprightPlan::new(384, 216, Some((3840, 2160)), 0);
+        assert_eq!(
+            (plan.render_width, plan.render_height, plan.quarter_turns),
+            (384, 216, 0)
+        );
+        // A wide film is rendered wider and cropped at the sides.
+        let plan = UprightPlan::new(384, 216, Some((1482, 620)), 0);
+        assert_eq!((plan.render_width, plan.render_height), (517, 216));
+        assert_eq!(
+            UprightPlan::new(384, 216, Some((3840, 2160)), -90).quarter_turns,
+            3
+        );
+        assert_eq!(
+            UprightPlan::new(384, 216, Some((3840, 2160)), 180).quarter_turns,
+            2
+        );
+        // Unknown size: render the target directly, swapped when sideways.
+        let plan = UprightPlan::new(160, 90, None, 270);
+        assert_eq!((plan.render_width, plan.render_height), (90, 160));
+        let plan = UprightPlan::new(160, 90, Some((1, 100_000)), 0);
+        assert!(plan.render_width <= MAX_RENDER_SIDE && plan.render_height <= MAX_RENDER_SIDE);
+    }
+
+    #[test]
+    fn upright_plan_turns_pixels_clockwise() {
+        // Stored 3×2 frame, pixel value = index:  0 1 2 / 3 4 5.
+        let stored: Vec<u8> = (0..6u8).flat_map(|v| [v, v, v, 0]).collect();
+        let pixels = |plan: UprightPlan| -> Vec<u8> {
+            plan.apply(&stored)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect()
+        };
+        let plan = |turns: usize, width: usize, height: usize| UprightPlan {
+            width,
+            height,
+            quarter_turns: turns,
+            render_width: 3,
+            render_height: 2,
+        };
+        assert_eq!(pixels(plan(0, 3, 2)), [0, 1, 2, 3, 4, 5]);
+        // Clockwise: the stored bottom-left becomes the upright top-left.
+        assert_eq!(pixels(plan(1, 2, 3)), [3, 0, 4, 1, 5, 2]);
+        assert_eq!(pixels(plan(2, 3, 2)), [5, 4, 3, 2, 1, 0]);
+        assert_eq!(pixels(plan(3, 2, 3)), [2, 5, 1, 4, 0, 3]);
+        // Centre crop of the upright 2×3 to 2×1 keeps the middle row.
+        assert_eq!(pixels(plan(1, 2, 1)), [4, 1]);
     }
 }
