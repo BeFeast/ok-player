@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use okp_core::media_download::{
@@ -63,6 +64,11 @@ pub(crate) struct ReplayCacheRuntime {
     active: Option<ActiveReplayDownload>,
     staging_sequence: u64,
     status: ReplayCacheStatusSnapshot,
+    /// Page URL and format selector whose cached file the engine refused this session.
+    /// Streaming still works for them; downloading the same selection again would only
+    /// produce the same unusable file, so it is not armed until the selector changes
+    /// or the app restarts.
+    rejected: HashSet<(String, Option<String>)>,
 }
 
 impl Default for ReplayCacheRuntime {
@@ -87,6 +93,7 @@ impl Default for ReplayCacheRuntime {
             } else {
                 ReplayCacheStatusSnapshot::ToolUnavailable
             },
+            rejected: HashSet::new(),
         }
     }
 }
@@ -119,6 +126,12 @@ impl ReplayCacheRuntime {
         }
         if self.active.is_none() {
             self.status = ReplayCacheStatusSnapshot::Idle;
+        }
+        if self
+            .rejected
+            .contains(&(url.clone(), format_selector.clone()))
+        {
+            return;
         }
         self.candidate = Some(StreamCandidate {
             url,
@@ -172,7 +185,11 @@ impl ReplayCacheRuntime {
         }
     }
 
-    pub(crate) fn invalidate(&mut self, source_url: &str) {
+    /// Drop the cached file the engine refused and stop re-caching that selection for the
+    /// rest of the session.
+    pub(crate) fn reject(&mut self, source_url: &str, format_selector: Option<&str>) {
+        self.rejected
+            .insert((source_url.to_owned(), format_selector.map(str::to_owned)));
         let Some(cache) = self.cache() else {
             return;
         };
@@ -570,6 +587,34 @@ mod tests {
     use super::*;
     use crate::history::HistoryStore;
     use okp_core::media_download::DownloadedMedia;
+
+    #[test]
+    fn a_rejected_cached_selection_is_not_armed_again_this_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = ReplayCacheRuntime::with_tool_for_tests(root.path().to_path_buf());
+        let url = "https://example.com/watch?v=1";
+        let best = Some("best".to_owned());
+
+        runtime.offer_stream(url.to_owned(), 1, true, false, best.clone());
+        assert_eq!(runtime.armed_url(), Some(url));
+
+        runtime.reject(url, best.as_deref());
+        runtime.offer_stream(url.to_owned(), 2, true, false, best.clone());
+        assert_eq!(
+            runtime.armed_url(),
+            None,
+            "same selection must not re-cache"
+        );
+
+        // A different selector is a different file and may be cached.
+        runtime.offer_stream(url.to_owned(), 3, true, false, Some("worst".to_owned()));
+        assert_eq!(runtime.armed_url(), Some(url));
+        runtime.offer_stream(url.to_owned(), 4, true, false, None);
+        assert_eq!(runtime.armed_url(), Some(url));
+        // Other URLs are unaffected.
+        runtime.offer_stream("https://example.com/other".to_owned(), 5, true, false, best);
+        assert_eq!(runtime.armed_url(), Some("https://example.com/other"));
+    }
 
     #[test]
     fn switched_stream_remains_eligible_when_previous_download_finishes() {

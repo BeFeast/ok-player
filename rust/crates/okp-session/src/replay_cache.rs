@@ -5,7 +5,7 @@
 //! and in [`okp_core::replay_cache`]. Native shells only render [`ReplayCacheView`]
 //! and dispatch [`ReplayCacheAction`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -188,6 +188,13 @@ pub(crate) struct SessionReplayCache {
     status: InternalStatus,
     ineligible_generation: Option<u64>,
     last_notice: Option<String>,
+    /// The page URL and format selector of the replay handed out last, so a rejection
+    /// reported by URL alone can name the selection the engine refused.
+    acquired: Option<(String, Option<String>)>,
+    /// Selections whose cached file the engine refused this session. Streaming still
+    /// works for them; downloading the same selection again would only produce the same
+    /// unusable file, so it is not armed until the selector changes or the app restarts.
+    rejected: HashSet<(String, Option<String>)>,
 }
 
 pub(crate) struct PollOutcome {
@@ -227,6 +234,8 @@ impl SessionReplayCache {
             status,
             ineligible_generation: None,
             last_notice: None,
+            acquired: None,
+            rejected: HashSet::new(),
         }
     }
 
@@ -357,6 +366,12 @@ impl SessionReplayCache {
         if self.active.is_none() {
             self.status = InternalStatus::Idle;
         }
+        if self
+            .rejected
+            .contains(&(url.clone(), format_selector.clone()))
+        {
+            return;
+        }
         self.candidate = Some(StreamCandidate {
             url,
             source_generation,
@@ -380,7 +395,13 @@ impl SessionReplayCache {
         }
         let cache = self.open_cache()?;
         match cache.acquire_for_format(source_url, format_selector, unix_now_i64()) {
-            Ok(replay) => replay,
+            Ok(replay) => {
+                if replay.is_some() {
+                    self.acquired =
+                        Some((source_url.to_owned(), format_selector.map(str::to_owned)));
+                }
+                replay
+            }
             Err(error) => {
                 eprintln!("Failed to read replay cache: {error}");
                 self.status = InternalStatus::Error(
@@ -391,8 +412,15 @@ impl SessionReplayCache {
         }
     }
 
-    /// Invalidate a cached entry that failed playback so fallback streams fresh.
+    /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
+    /// re-caching the refused selection for the rest of the session.
     pub(crate) fn invalidate(&mut self, source_url: &str) {
+        let selector = self
+            .acquired
+            .take()
+            .filter(|(url, _)| url == source_url)
+            .and_then(|(_, selector)| selector);
+        self.rejected.insert((source_url.to_owned(), selector));
         if self.cache.is_none() && self.root.as_ref().is_none_or(|root| !root.is_dir()) {
             return;
         }
@@ -989,4 +1017,34 @@ fn cache_owner_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn cache_owner_alive(_pid: u32) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_cached_selection_is_not_armed_again_this_session() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = SessionReplayCache::new(
+            Some(root.path().to_path_buf()),
+            true,
+            MIN_REPLAY_CACHE_CAPACITY_BYTES,
+            Arc::new(|| {}),
+        );
+        let url = "https://example.com/clip.mp4";
+
+        cache.offer_stream(url.to_owned(), 1, None, false);
+        assert!(cache.candidate.is_some(), "a direct clip is armed at first");
+
+        cache.invalidate(url);
+        cache.offer_stream(url.to_owned(), 2, None, false);
+        assert!(
+            cache.candidate.is_none(),
+            "the refused selection must not re-cache"
+        );
+
+        cache.offer_stream("https://example.com/other.mp4".to_owned(), 3, None, false);
+        assert!(cache.candidate.is_some(), "other URLs are unaffected");
+    }
 }
