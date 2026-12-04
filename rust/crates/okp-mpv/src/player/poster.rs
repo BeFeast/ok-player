@@ -172,7 +172,7 @@ fn render_upright(decoder: &mut Mpv, width: usize, height: usize) -> Option<Vec<
         )
         .ok()?;
     #[cfg(target_endian = "big")]
-    for pixel in stored.chunks_exact_mut(4) {
+    for pixel in stored.as_chunks_mut::<4>().0 {
         pixel.reverse();
     }
     Some(plan.apply(&stored))
@@ -394,7 +394,12 @@ mod tests {
         // Stored 3×2 frame, pixel value = index:  0 1 2 / 3 4 5.
         let stored: Vec<u8> = (0..6u8).flat_map(|v| [v, v, v, 0]).collect();
         let pixels = |plan: UprightPlan| -> Vec<u8> {
-            plan.apply(&stored).chunks_exact(4).map(|p| p[0]).collect()
+            plan.apply(&stored)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect()
         };
         let plan = |turns: usize, width: usize, height: usize| UprightPlan {
             width,
