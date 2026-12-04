@@ -339,7 +339,14 @@ def strip_fenced_blocks(text: str) -> str:
         match = FENCE.match(line)
         if match:
             marker = match.group(1)
-            fences.append((index, marker[0], len(marker), match.group(2).strip()))
+            info = match.group(2).strip()
+            # CommonMark: a backtick fence's info string may not contain a
+            # backtick, so ```python`x is a paragraph, not an opener. Pairing it
+            # would blank the lines up to the next bare ``` (tilde fences may
+            # carry backticks in their info string).
+            if marker[0] == "`" and "`" in info:
+                continue
+            fences.append((index, marker[0], len(marker), info))
     paired: set[int] = set()
     open_at: tuple[int, str, int] | None = None
     for index, char, width, info in fences:

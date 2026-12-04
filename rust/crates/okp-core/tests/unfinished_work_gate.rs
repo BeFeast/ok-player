@@ -592,6 +592,20 @@ fn a_backtick_fence_does_not_close_on_a_tilde_fence() {
 }
 
 #[test]
+fn a_backtick_in_a_backtick_info_string_opens_no_fence() {
+    let fixture = Declaration::new("okp-gate-malformed-opener");
+    // CommonMark: ```python`x is a paragraph, not a fence opener. Pairing it
+    // with the next bare ``` blanked the WIP marker between them.
+    let body = "## What this changes\n\ntext\n\n\
+        ```python`invalid\n<!-- maestro:wip -->\n```\n\ntail\n";
+
+    let output = fixture.check("Some change", body);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("WIP marker"));
+}
+
+#[test]
 fn a_matching_tilde_fence_still_quotes_the_gate() {
     let fixture = Declaration::new("okp-gate-tilde-fence");
     let body = "## What this changes\n\nDocuments the gate.\n\n\
