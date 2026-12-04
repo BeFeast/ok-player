@@ -46,8 +46,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OKP_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=OKP_UPDATE_SOURCE_SHA");
     println!("cargo:rerun-if-env-changed=OKP_FEDORA_RPM");
-    println!("cargo:rerun-if-changed=../../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../../.git/refs/heads/main");
+    watch_git_head();
 
     let version = env::var("OKP_BUILD_VERSION")
         .or_else(|_| env::var("CARGO_PKG_VERSION"))
@@ -99,6 +98,52 @@ fn main() {
 /// the Fedora spec, the Flatpak manifest, the AppImage tree - has to learn about
 /// a new directory, and no installed file can go missing underneath the running
 /// shell.
+/// Rebuild when the checked-out commit changes, so the dev-build SHA follows it.
+///
+/// Paths come from git itself, so a worktree (where `.git` is a file), a packed
+/// branch ref and any branch name all resolve. Only existing paths are watched:
+/// Cargo treats a missing `rerun-if-changed` path as always stale. Outside a git
+/// checkout nothing is watched and `OKP_BUILD_SHA` decides.
+fn watch_git_head() {
+    let Some(head) = git_path("HEAD") else {
+        return;
+    };
+    println!("cargo:rerun-if-changed={}", head.display());
+    let Some(branch) = git_output(&["symbolic-ref", "-q", "HEAD"]) else {
+        return; // Detached: HEAD itself holds the commit.
+    };
+    match git_path(&branch) {
+        Some(loose) => println!("cargo:rerun-if-changed={}", loose.display()),
+        None => {
+            // A packed ref: a commit writes a new loose ref next to its siblings.
+            if let Some(packed) = git_path("packed-refs") {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+            let parent = Path::new(&branch).parent().and_then(|dir| dir.to_str());
+            if let Some(directory) = parent.and_then(git_path) {
+                println!("cargo:rerun-if-changed={}", directory.display());
+            }
+        }
+    }
+}
+
+fn git_path(name: &str) -> Option<PathBuf> {
+    git_output(&["rev-parse", "--path-format=absolute", "--git-path", name])
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn compile_chrome_icons() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR"));
     let icons = PathBuf::from("icons");
