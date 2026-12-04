@@ -696,6 +696,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         previousButton.isEnabled = false
         nextButton.isEnabled = false
         scrubber.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
+        scrubber.onAccessibilityStep = { [weak self] command in self?.dispatch?(command) }
         volumeSlider.onFraction = { [weak self] fraction in self?.volumeDragged(to: fraction) }
         volumeSlider.onRelease = { [weak self] event in self?.pointerMoved(to: event.locationInWindow) }
         volumeSlider.onNudge = { [weak self] delta in self?.dispatch?(.nudgeVolume(delta: delta)) }

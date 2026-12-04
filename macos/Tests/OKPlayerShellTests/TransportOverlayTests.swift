@@ -191,6 +191,23 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertEqual(controls.panel.frame.width, 668, accuracy: 0.5, "a narrower window keeps 16 points each side")
     }
 
+    /// #1004: VoiceOver or an AX client stepping the Seek slider seeks by the
+    /// same registry step as the arrow keys and Playback ▸ Seek Forward/Back.
+    func testAccessibilityIncrementAndDecrementRunTheSeekStepCommands() {
+        overlay.sessionChanged(snapshot(.paused, duration: 4000))
+        XCTAssertEqual(overlay.scrubber.accessibilityRole(), .slider)
+        XCTAssertTrue(overlay.scrubber.accessibilityPerformIncrement())
+        XCTAssertTrue(overlay.scrubber.accessibilityPerformDecrement())
+        XCTAssertEqual(dispatched, [.invokeCommand(id: "seek-forward"), .invokeCommand(id: "seek-back")])
+
+        // Nothing to seek: the action reports failure and sends nothing.
+        seekable = false
+        overlay.sessionChanged(snapshot(.ended, duration: nil))
+        dispatched = []
+        XCTAssertFalse(overlay.scrubber.accessibilityPerformIncrement())
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
     func testTheMuteButtonAsksTheSessionToToggleMute() {
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
         overlay.muteButton.performClick(nil)

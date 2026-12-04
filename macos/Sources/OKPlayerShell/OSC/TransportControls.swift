@@ -20,7 +20,10 @@ final class ScrubberView: NSView {
     var allowsFocus = true
     var highContrast = false { didSet { needsDisplay = true } }
     var onThemedSurface = false { didSet { needsDisplay = true } }
-    var onAccessibilitySeek: ((Double) -> Void)?
+    /// The session command an accessibility increment (`+1`) or decrement (`-1`)
+    /// runs: the registry's `seek-forward` / `seek-back` step, the same command
+    /// the arrow keys and Playback ▸ Seek Forward/Back run.
+    var onAccessibilityStep: ((Command) -> Void)?
     var onScrub: ((Phase, Double) -> Void)?
     /// A press on the enabled bar that has not been released yet.
     private(set) var isPressed = false
@@ -111,12 +114,16 @@ final class ScrubberView: NSView {
         }
     }
 
-    override func accessibilityPerformIncrement() -> Bool { accessibilitySeek(by: 0.05) }
-    override func accessibilityPerformDecrement() -> Bool { accessibilitySeek(by: -0.05) }
+    override func accessibilityPerformIncrement() -> Bool { accessibilityStep(forward: true) }
+    override func accessibilityPerformDecrement() -> Bool { accessibilityStep(forward: false) }
 
-    private func accessibilitySeek(by delta: Double) -> Bool {
-        guard isEnabled, allowsFocus, let onAccessibilitySeek else { return false }
-        onAccessibilitySeek(min(max(progress + delta, 0), 1))
+    static func accessibilityStepCommand(forward: Bool) -> Command {
+        .invokeCommand(id: forward ? "seek-forward" : "seek-back")
+    }
+
+    private func accessibilityStep(forward: Bool) -> Bool {
+        guard isEnabled, let onAccessibilityStep else { return false }
+        onAccessibilityStep(Self.accessibilityStepCommand(forward: forward))
         return true
     }
 

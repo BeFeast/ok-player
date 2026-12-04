@@ -50,10 +50,7 @@ final class CompactMusic: NSObject {
             button.action = action
         }
         view.seek.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
-        view.seek.onAccessibilitySeek = { [weak self] fraction in
-            guard let self, let duration = self.snapshot.duration else { return }
-            self.session?.dispatch(.seek(seconds: duration * fraction, mode: .absolute, precision: .exact))
-        }
+        view.seek.onAccessibilityStep = { [weak self] command in self?.session?.dispatch(command) }
         view.volume.onFraction = { [weak self] fraction in
             guard let self, let maximum = self.view.volume.volume?.max else { return }
             self.session?.dispatch(.setVolume(volume: VolumeTrack.level(atFraction: fraction, maximum: maximum)))

@@ -78,7 +78,7 @@ final class MiniPlayer: NSObject {
         autoHide.onChange = { [weak self] visible in self?.present(visible, animated: true) }
         controls.onLayout = { [weak self] in self?.updateSubtitleClearance() }
         controls.seek.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
-        controls.seek.onAccessibilitySeek = { [weak self] fraction in self?.seekExactly(to: fraction) }
+        controls.seek.onAccessibilityStep = { [weak self] command in self?.session?.dispatch(command) }
         for (button, action) in [(controls.expand, #selector(restore)), (controls.closeMedia, #selector(closeMedia)),
                                  (controls.play, #selector(togglePause)), (controls.mute, #selector(toggleMute)),
                                  (controls.more, #selector(openCommands))] {
@@ -323,11 +323,6 @@ final class MiniPlayer: NSObject {
     @objc private func toggleMute() { session?.dispatch(.toggleMute) }
     @objc private func openCommands() {
         showCommands?(controls.more.convert(NSPoint(x: controls.more.bounds.midX, y: controls.more.bounds.maxY), to: nil))
-    }
-
-    private func seekExactly(to fraction: Double) {
-        guard controls.seek.isEnabled, let duration = snapshot.duration else { return }
-        session?.dispatch(.seek(seconds: duration * fraction, mode: .absolute, precision: .exact))
     }
 
     private func cancelScrub() {
