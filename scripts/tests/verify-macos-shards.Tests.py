@@ -111,7 +111,9 @@ class DiscoveryAndShardingTests(unittest.TestCase):
     def test_discovers_every_repo_scenario_and_negative_control(self):
         tasks = shards_mod.discover_tasks(ROOT)
         verifier = shards_mod.load_local_verifier(ROOT)
-        repo_scenarios = sorted(p.stem for p in (ROOT / "macos" / "verification").glob("*.json"))
+        repo_scenarios = sorted(p.stem for p in (ROOT / "macos" / "verification").glob("*.json")
+                                if json.loads(p.read_text()).get("hosted_suite", True))
+        self.assertNotIn("playback-cadence", repo_scenarios, "on-request scenarios stay out of the suite")
         positives = [t for t in tasks if not t.negative_control]
         negatives = [t for t in tasks if t.negative_control]
 

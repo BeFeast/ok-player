@@ -169,7 +169,10 @@ def discover_tasks(root=ROOT, durations=None):
     """Discover every positive scenario and every negative control from the repository."""
     root = Path(root)
     weights = {**ESTIMATED_TASK_SECONDS, **MEASURED_TASK_SECONDS} if durations is None else durations
-    scenarios = sorted(path.stem for path in (root / "macos" / "verification").glob("*.json"))
+    # A scenario marked "hosted_suite": false runs only on request (verify-macos-hosted.py):
+    # playback-cadence measures presentation timing, which a hosted VM cannot hold.
+    scenarios = sorted(path.stem for path in (root / "macos" / "verification").glob("*.json")
+                       if json.loads(path.read_text()).get("hosted_suite", True))
     if not scenarios:
         raise ValueError(f"No verification scenarios found under {root / 'macos' / 'verification'}")
     verifier = load_local_verifier(root)

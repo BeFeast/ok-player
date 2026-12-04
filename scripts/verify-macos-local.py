@@ -375,17 +375,19 @@ def fixture(ffmpeg, temporary, spec, receipt):
                                   dimensions=[3840, 2160], rotation=-90)
     elif spec["id"] == PLAYBACK_CADENCE:
         # Two seconds of 59.94 fps HEVC Main 10, looped without re-encoding: the
-        # acceptance clip's codec, depth and rate at a size a hosted runner decodes.
+        # acceptance clip's codec, depth and rate at a size a hosted runner's
+        # virtual GPU can present.
         short_clip = video.with_name("cadence-short.mov")
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60000/1001", "-frames:v", "120",
+                "-f", "lavfi", "-i", f"testsrc2=size={spec['fixture_size']}:rate=60000/1001", "-frames:v", "120",
                 "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
                 "-x265-params", "pools=2:frame-threads=2:log-level=error",
                 "-tag:v", "hvc1", short_clip, timeout=120)
-        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-stream_loop", "14",
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-stream_loop", "19",
                 "-i", short_clip, "-c", "copy", video, timeout=60)
         receipt["fixture"].update(video_codec="hevc", pixel_format="yuv420p10le",
-                                  dimensions=[1280, 720], frame_rate="60000/1001", seconds=30)
+                                  dimensions=[int(n) for n in spec["fixture_size"].split("x")],
+                                  frame_rate="60000/1001", seconds=40)
     elif spec["id"] == "compact-music":
         music_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-sidecar":
