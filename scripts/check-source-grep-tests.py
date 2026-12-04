@@ -210,6 +210,9 @@ class TestFn:
     line: int
     body: str
     body_mask: str
+    # Offsets of the body in the file, so a declaration can be placed inside it.
+    start: int = 0
+    end: int = 0
 
 
 def find_tests(src: str, mask: str) -> list[TestFn]:
@@ -234,6 +237,8 @@ def find_tests(src: str, mask: str) -> list[TestFn]:
                 line=src.count("\n", 0, attr.start()) + 1,
                 body=src[brace:end],
                 body_mask=mask[brace:end],
+                start=brace,
+                end=end,
             )
         )
     return tests
@@ -459,7 +464,9 @@ def classify(test: TestFn, seeds: set[str]) -> tuple[bool, int, int, bool]:
     )
 
 
-def file_seeds(src: str, mask: str) -> tuple[set[str], set[str]]:
+def file_seeds(
+    src: str, mask: str
+) -> tuple[list[tuple[str, int, bool]], set[str]]:
     """(constant names, helper function names) that stand for source text.
 
     They are returned separately because they are used differently. A constant
@@ -477,12 +484,13 @@ def file_seeds(src: str, mask: str) -> tuple[set[str], set[str]]:
     bindings the macro would. Only functions declared in the same file are
     resolved: a helper in another module is not followed.
     """
-    constants: set[str] = set()
+    # Every const declaration, with where it is and whether it holds source text:
+    # a const declared inside one test is that test's alone (see `seeds_for`).
+    constants: list[tuple[str, int, bool]] = []
     helpers: set[str] = set()
     for m in CONST_BINDING.finditer(mask):
         rhs = mask[m.start(2) : m.end(2)]
-        if INCLUDE_STR_MACRO.search(rhs):
-            constants.add(m.group(1))
+        constants.append((m.group(1), m.start(), bool(INCLUDE_STR_MACRO.search(rhs))))
     for m in FN_SIGNATURE.finditer(mask):
         # Only a function that hands back the text itself is source text. A
         # helper that parses a fixture and returns a value is production code,
@@ -497,6 +505,29 @@ def file_seeds(src: str, mask: str) -> tuple[set[str], set[str]]:
             continue
         helpers.add(m.group(1))
     return constants, helpers
+
+
+def scoped_source_constants(
+    test: TestFn, constants: list[tuple[str, int, bool]], tests: list[TestFn]
+) -> set[str]:
+    """The source-text constants visible in `test`.
+
+    A const declared inside a test body is scoped to that body, as in Rust: it
+    neither seeds other tests nor is seeded by a same-named const elsewhere.
+    File-level consts seed every test, unless the test declares its own const
+    of that name, which shadows it.
+    """
+    def inside(pos: int, fn: TestFn) -> bool:
+        return fn.start <= pos < fn.end
+
+    local = {name for name, pos, _ in constants if inside(pos, test)}
+    local_source = {name for name, pos, source in constants if source and inside(pos, test)}
+    file_level_source = {
+        name
+        for name, pos, source in constants
+        if source and not any(inside(pos, fn) for fn in tests)
+    }
+    return (file_level_source - local) | local_source
 
 
 def seeds_for(test: TestFn, constants: set[str], helpers: set[str]) -> set[str]:
@@ -543,11 +574,13 @@ def scan(root: Path) -> tuple[list[tuple[str, TestFn, int, int]], set[str], dict
         mask = mask_literals(src)
         constants, helpers = file_seeds(src, mask)
         rel = path.relative_to(root).as_posix()
-        for test in find_tests(src, mask):
+        tests = find_tests(src, mask)
+        for test in tests:
             key = f"{rel}::{test.name}"
             key_counts[key] = key_counts.get(key, 0) + 1
+            visible = scoped_source_constants(test, constants, tests)
             only, grep, behav, uses_source = classify(
-                test, seeds_for(test, constants, helpers)
+                test, seeds_for(test, visible, helpers)
             )
             if only:
                 findings.append((rel, test, grep, behav))

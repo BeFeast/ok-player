@@ -1713,6 +1713,36 @@ fn an_inline_source_grep_is_seen_with_every_macro_delimiter() {
 }
 
 #[test]
+fn a_const_declared_inside_one_test_does_not_seed_another() {
+    // Two tests each declare their own `const FIXTURE`; only the first holds
+    // source text. A file-wide seed flagged the second, behavioural test too.
+    let workspace = Workspace::new("okp-gate-source-grep-const-scope");
+    workspace.write_tests(
+        r#"
+#[test]
+fn greps_its_own_source() {
+    const FIXTURE: &str = include_str!("lib.rs");
+    assert!(FIXTURE.contains("something"));
+}
+
+#[test]
+fn parses_a_plain_fixture() {
+    const FIXTURE: &str = "a=1";
+    assert!(FIXTURE.contains("a="));
+}
+"#,
+    );
+    workspace.write_allowlist("# empty\n");
+
+    let output = workspace.check();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("greps_its_own_source"), "{stdout}");
+    assert!(!stdout.contains("parses_a_plain_fixture"), "{stdout}");
+}
+
+#[test]
 fn one_unrelated_assertion_does_not_launder_a_source_grep() {
     let workspace = Workspace::new("okp-gate-laundered");
     workspace.write_tests(LAUNDERED_SOURCE_GREP_TEST);
