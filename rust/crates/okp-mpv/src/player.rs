@@ -18,10 +18,13 @@ use crate::ffi;
 use crate::pump::EventPump;
 
 mod poster;
+mod upright;
+
 pub use poster::{
     MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
     decode_history_poster, history_poster_key,
 };
+pub(crate) use upright::SoftwareRotation;
 
 pub(crate) const AUDIO_NORMALIZATION_FILTER_LABEL: &str = "@okpnorm";
 const AUDIO_NORMALIZATION_FILTER: &str = "@okpnorm:dynaudnorm";
@@ -439,6 +442,13 @@ impl RawReader {
 
     pub(crate) fn handle(&self) -> NonNull<ffi::mpv_handle> {
         self.handle
+    }
+
+    pub(crate) fn command(&self, args: &[&str]) -> Result<(), MpvError> {
+        // `_c_args` owns the CString buffers `ptrs` points into; it must outlive
+        // the mpv call, so it is bound (not dropped) for the whole scope.
+        let (_c_args, ptrs) = command_args(args)?;
+        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), ptrs.as_ptr()) })
     }
 
     pub(crate) fn set_string_property(&self, name: &str, value: &str) -> Result<(), MpvError> {
@@ -1365,6 +1375,7 @@ pub struct Mpv {
     discover_sidecars: bool,
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
+    software_rotation: Arc<SoftwareRotation>,
     #[cfg(debug_assertions)]
     blocking_read_guard: crate::guard::BlockingReadGuard,
 }
@@ -1500,6 +1511,7 @@ impl Mpv {
             discover_sidecars: true,
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
+            software_rotation: Arc::default(),
             #[cfg(debug_assertions)]
             blocking_read_guard: Default::default(),
         };
@@ -1607,6 +1619,7 @@ impl Mpv {
             self.pump = Some(EventPump::start(
                 self.handle,
                 Arc::clone(&self.auto_load_external_subtitles),
+                Arc::clone(&self.software_rotation),
             ));
         }
     }
@@ -1623,6 +1636,7 @@ impl Mpv {
             self.pump = Some(EventPump::start_without_audio_devices(
                 self.handle,
                 Arc::clone(&self.auto_load_external_subtitles),
+                Arc::clone(&self.software_rotation),
             ));
         }
     }
@@ -1874,6 +1888,16 @@ impl Mpv {
         self.render_context
             .map(|_| ())
             .ok_or(MpvError::MissingRenderContext)
+    }
+
+    /// Create the software render context for live playback, with the picture turned
+    /// upright in the filter chain. libmpv's software renderer cannot rotate and aborts on
+    /// a rotated source, so this session never hands it one (see `upright`). The headless
+    /// poster decoder keeps [`Mpv::create_software_render_context`] and turns its frames
+    /// itself.
+    pub fn create_software_playback_render_context(&mut self) -> Result<(), MpvError> {
+        self.software_rotation.enable(&self.reader())?;
+        self.create_software_render_context()
     }
 
     pub fn render_update_handle(&self) -> Result<RenderUpdateHandle, MpvError> {
@@ -2181,6 +2205,9 @@ impl Mpv {
     }
 
     pub fn set_video_rotation(&self, degrees: i64) -> Result<(), MpvError> {
+        if self.software_rotation.is_enabled() {
+            return self.software_rotation.set_user(&self.reader(), degrees);
+        }
         let degrees = normalized_video_rotation(degrees).to_string();
         self.command(&["set", "video-rotate", &degrees])
     }
@@ -2525,10 +2552,7 @@ impl Mpv {
     }
 
     fn command(&self, args: &[&str]) -> Result<(), MpvError> {
-        // `_c_args` owns the CString buffers `ptrs` points into; it must outlive
-        // the mpv call, so it is bound (not dropped) for the whole scope.
-        let (_c_args, ptrs) = command_args(args)?;
-        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), ptrs.as_ptr()) })
+        self.reader().command(args)
     }
 
     /// Fire-and-forget command dispatch for latency-sensitive transport
@@ -4442,6 +4466,119 @@ mod tests {
         assert_eq!(video_zoom(f64::NAN), 0.0);
         assert_eq!(video_pan(-4.0), -3.0);
         assert_eq!(video_pan(f64::INFINITY), 0.0);
+    }
+
+    /// A phone video stored landscape and flagged for a quarter turn. Before #996 the
+    /// software renderer cropped the stored frame with the turned rectangle and aborted
+    /// the process in `mp_image_crop`; now the picture plays upright at its own aspect.
+    #[test]
+    fn software_playback_turns_a_rotated_video_upright_instead_of_aborting() {
+        if !enter_real_mpv_case(
+            "software-rotation",
+            "player::tests::software_playback_turns_a_rotated_video_upright_instead_of_aborting",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-software-rotation");
+        let plain = root.path().join("plain.mp4");
+        let rotated = root.path().join("rotated.mp4");
+        // Stored 64x36: left half white, right half black.
+        let encode = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=white:s=64x36:r=10:d=8,drawbox=x=32:y=0:w=32:h=36:color=black:t=fill")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "2"])
+            .arg(&plain)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(encode.success());
+        // A display matrix of -90, as ffprobe reports for a portrait phone clip: mpv
+        // turns it 90 degrees clockwise.
+        let flagged = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-display_rotation:v:0", "-90", "-i"])
+            .arg(&plain)
+            .args(["-c", "copy"])
+            .arg(&rotated)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(flagged.success());
+
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("loop-file".to_owned(), "inf".to_owned()),
+        ];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.create_software_playback_render_context()
+            .expect("software render context");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&rotated).expect("load the rotated clip");
+
+        const SIDE: usize = 64;
+        let mut pixels = vec![0u8; SIDE * SIDE * 4];
+        // Mean brightness of a rectangle of the rendered frame.
+        let mean = |pixels: &[u8], x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for row in y {
+                for column in x.clone() {
+                    let at = (row * SIDE + column) * 4;
+                    sum += pixels[at..at + 3]
+                        .iter()
+                        .map(|&value| u64::from(value))
+                        .sum::<u64>();
+                    count += 3;
+                }
+            }
+            sum as f64 / count as f64
+        };
+        let mut render_until = |mpv: &mut Mpv, what: &str, done: &dyn Fn(&[u8]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                mpv.render_software(SIDE as i32, SIDE as i32, SIDE * 4, &mut pixels)
+                    .expect("software frame");
+                if done(&pixels) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: top {:.0}, bottom {:.0}, left {:.0}, right {:.0}, side bars {:.0}, \
+                     top bar {:.0}",
+                    mean(&pixels, 20..44, 0..16),
+                    mean(&pixels, 20..44, 48..64),
+                    mean(&pixels, 0..32, 24..40),
+                    mean(&pixels, 32..64, 24..40),
+                    mean(&pixels, 0..8, 0..64).max(mean(&pixels, 56..64, 0..64)),
+                    mean(&pixels, 0..64, 0..8),
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Upright the picture is 36x64, so in a square it is a centred portrait: the
+        // stored white half on top, black below, and black bars at the sides rather than
+        // a stretched frame.
+        render_until(&mut mpv, "upright portrait", &|pixels| {
+            mean(pixels, 20..44, 0..16) > 200.0
+                && mean(pixels, 20..44, 48..64) < 60.0
+                && mean(pixels, 0..8, 0..64) < 40.0
+                && mean(pixels, 56..64, 0..64) < 40.0
+        });
+
+        // A user quarter turn on top makes a half turn: a landscape picture with the
+        // white half on the right and black bars above and below.
+        mpv.set_video_rotation(90).expect("user rotation");
+        render_until(&mut mpv, "user-rotated landscape", &|pixels| {
+            mean(pixels, 32..64, 24..40) > 200.0
+                && mean(pixels, 0..32, 24..40) < 60.0
+                && mean(pixels, 0..64, 0..8) < 40.0
+        });
+        assert_eq!(
+            mpv.reader()
+                .get_string("video-rotate")
+                .expect("video-rotate")
+                .as_deref(),
+            Some("no"),
+            "the software session keeps libmpv's own rotation off"
+        );
     }
 
     #[test]

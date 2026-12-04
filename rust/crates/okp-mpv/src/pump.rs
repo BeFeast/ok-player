@@ -27,9 +27,9 @@ use libc::{c_char, c_void};
 use crate::ffi;
 use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
-    MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, Track, VideoDimensions,
-    WaylandPresentationFeedback, audio_device_selected, audio_devices_from_entries,
-    end_file_reason, media_info_with_source,
+    MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
+    VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
+    audio_devices_from_entries, end_file_reason, media_info_with_source,
 };
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
@@ -177,6 +177,7 @@ struct PumpShared {
     running: AtomicBool,
     decoder_warning_reported: AtomicBool,
     auto_load_external_subtitles: Arc<AtomicBool>,
+    software_rotation: Arc<SoftwareRotation>,
 }
 
 pub(crate) struct EventPump {
@@ -192,21 +193,34 @@ impl EventPump {
     pub(crate) fn start(
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
+        software_rotation: Arc<SoftwareRotation>,
     ) -> Self {
-        Self::start_with_audio_devices(handle, true, auto_load_external_subtitles)
+        Self::start_with_audio_devices(
+            handle,
+            true,
+            auto_load_external_subtitles,
+            software_rotation,
+        )
     }
 
     pub(crate) fn start_without_audio_devices(
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
+        software_rotation: Arc<SoftwareRotation>,
     ) -> Self {
-        Self::start_with_audio_devices(handle, false, auto_load_external_subtitles)
+        Self::start_with_audio_devices(
+            handle,
+            false,
+            auto_load_external_subtitles,
+            software_rotation,
+        )
     }
 
     fn start_with_audio_devices(
         handle: NonNull<ffi::mpv_handle>,
         observe_audio_devices: bool,
         auto_load_external_subtitles: Arc<AtomicBool>,
+        software_rotation: Arc<SoftwareRotation>,
     ) -> Self {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
@@ -225,6 +239,7 @@ impl EventPump {
             running: AtomicBool::new(true),
             decoder_warning_reported: AtomicBool::new(false),
             auto_load_external_subtitles,
+            software_rotation,
         });
 
         for (name, format) in OBSERVED_PROPERTIES {
@@ -569,6 +584,7 @@ fn drain_events(
             }
             ffi::MPV_EVENT_FILE_LOADED => {
                 lifecycle.loaded = lifecycle.started;
+                shared.software_rotation.refresh_source(&shared.reader);
                 let video_dimensions = shared.reader.video_dimensions().ok().flatten();
                 lock(&shared.snapshot).video_dimensions = video_dimensions;
                 // A successful load finalizes the previous source; discard any
@@ -599,6 +615,9 @@ fn drain_events(
                 });
             }
             ffi::MPV_EVENT_VIDEO_RECONFIG => {
+                // A track switch can change the display rotation; the filter's own
+                // reconfiguration finds the turn already applied.
+                shared.software_rotation.refresh_source(&shared.reader);
                 let video_dimensions = shared.reader.video_dimensions().ok().flatten();
                 if video_dimensions.is_some() {
                     lock(&shared.snapshot).video_dimensions = video_dimensions;

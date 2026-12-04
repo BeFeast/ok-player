@@ -1166,7 +1166,7 @@ fn connect_software_mpv(
             );
             return;
         };
-        if let Err(error) = mpv.create_software_render_context() {
+        if let Err(error) = mpv.create_software_playback_render_context() {
             eprintln!("Failed to create libmpv software render context: {error}");
             fail_software_renderer(
                 &realize_state,
