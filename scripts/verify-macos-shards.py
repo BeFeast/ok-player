@@ -21,6 +21,7 @@ DEFAULT_SHARD_COUNT = 3
 DEFAULT_TASK_SECONDS = 25.0
 ESTIMATED_TASK_SECONDS = {
     "background-launch": 85.0,
+    "playback-cadence": 75.0,
     "media-information": 32.0,
     "media-information-negative": 40.0,
 }
