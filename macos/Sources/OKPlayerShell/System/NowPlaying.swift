@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import MediaPlayer
 import UniformTypeIdentifiers
 
@@ -170,7 +170,7 @@ final class NowPlayingPublisher {
     static let seekTolerance = 0.75
 
     private let center: NowPlayingCenter
-    private let artwork: MPMediaItemArtwork?
+    private(set) var artwork: MPMediaItemArtwork?
     private let clock: () -> TimeInterval
     private(set) var published: NowPlayingState?
     private var publishedAt: TimeInterval = 0
@@ -200,11 +200,87 @@ final class NowPlayingPublisher {
         cleared = false
     }
 
+    /// Show other artwork. The published item goes out again at once, its position
+    /// moved on by the time since it was published.
+    func setArtwork(_ artwork: MPMediaItemArtwork?) {
+        guard artwork !== self.artwork else { return }
+        self.artwork = artwork
+        guard var state = published else { return }
+        let now = clock()
+        state.elapsed = state.extrapolatedElapsed(after: now - publishedAt)
+        center.publish(NowPlayingInfo.dictionary(state, artwork: artwork), playbackState: state.playback)
+        published = state
+        publishedAt = now
+    }
+
     /// Remove the info; the app stops being the Now Playing app.
     func clear() {
         guard !cleared else { return }
         center.publish(nil, playbackState: .stopped)
         published = nil
         cleared = true
+    }
+}
+
+/// Now Playing artwork from one immutable bitmap. MediaPlayer asks for the image on
+/// its own queue and encodes it as JPEG, which has no alpha. Handing it the shared,
+/// multi-representation app icon `NSImage` gave Control Center a garbled picture, so
+/// every request draws the same opaque sRGB pixels into a fresh bitmap of the size
+/// asked for.
+enum NowPlayingArtwork {
+    /// Behind the transparent corners of the icon: the pale tile of the OK Player mark
+    /// (`canvas` in brand/palette.json, #F2F6FC).
+    static let iconBackground = CGColor(srgbRed: 242 / 255, green: 246 / 255, blue: 252 / 255, alpha: 1)
+    /// The bundle icon's tile spans 824 of its 1024 units (Apple's icon grid); the
+    /// artwork scales it up so the tile fills the square instead of floating in a margin.
+    static let iconBody: CGFloat = 824 / 1024
+
+    static func make(_ image: CGImage) -> MPMediaItemArtwork {
+        let bounds = CGSize(width: image.width, height: image.height)
+        return MPMediaItemArtwork(boundsSize: bounds) { size in
+            let target = size.width >= 1 && size.height >= 1 ? size : bounds
+            guard let drawn = NowPlayingArtwork.render(image, filling: target) else { return NSImage(cgImage: image, size: bounds) }
+            return NSImage(cgImage: drawn, size: target)
+        }
+    }
+
+    /// The app icon as artwork, on an opaque square.
+    static func appIcon(_ icon: NSImage?, side: Int = 600) -> MPMediaItemArtwork? {
+        guard let icon, icon.isValid, let image = flatten(icon, side: side) else { return nil }
+        return make(image)
+    }
+
+    /// `image` scaled to cover `size` (centre crop), opaque, 8-bit sRGB.
+    static func render(_ image: CGImage, filling size: CGSize) -> CGImage? {
+        let width = max(1, Int(size.width.rounded())), height = max(1, Int(size.height.rounded()))
+        guard let context = bitmap(width: width, height: height) else { return nil }
+        let scale = max(CGFloat(width) / CGFloat(image.width), CGFloat(height) / CGFloat(image.height))
+        let drawn = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: (CGFloat(width) - drawn.width) / 2, y: (CGFloat(height) - drawn.height) / 2,
+                                       width: drawn.width, height: drawn.height))
+        return context.makeImage()
+    }
+
+    /// The icon drawn on its pale tile colour, so no transparent pixel reaches the JPEG.
+    static func flatten(_ icon: NSImage, side: Int) -> CGImage? {
+        guard side > 0, let context = bitmap(width: side, height: side) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        context.setFillColor(iconBackground)
+        context.fill(rect)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        icon.draw(in: rect.insetBy(dx: -rect.width * (1 / iconBody - 1) / 2, dy: -rect.height * (1 / iconBody - 1) / 2),
+                  from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage()
+    }
+
+    private static func bitmap(width: Int, height: Int) -> CGContext? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
     }
 }

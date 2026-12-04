@@ -367,6 +367,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {
             system.playlist = playlist
+            system.artworkLoader = { [weak self] request in
+                switch request.mediaKind {
+                case .audio: return await EmbeddedMusicArtwork.load(request.source)
+                case .video:
+                    guard let posters = self?.history.posters, let duration = request.duration else { return nil }
+                    return await posters.image(path: request.source.location, duration: duration,
+                                               privateSession: request.privateSession)
+                }
+            }
             system.start()
             settings.refreshIntegration()
         }

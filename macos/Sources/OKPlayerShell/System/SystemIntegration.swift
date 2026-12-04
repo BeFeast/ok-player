@@ -20,6 +20,14 @@ final class SystemIntegration: NSObject {
     private(set) var isStarted = false
     /// The display-sleep assertion the smoke saw while playing.
     private var smokeAssertion: UInt32?
+    /// Artwork while the open item has none of its own: the app icon.
+    private let fallbackArtwork: MPMediaItemArtwork?
+    /// The open item's own picture: embedded cover art of a song, a poster frame of a
+    /// local video. The app sets it; `nil` keeps the fallback for everything.
+    var artworkLoader: (@MainActor (NowPlayingArtworkRequest) async -> CGImage?)?
+    private var artworkRequest: NowPlayingArtworkRequest?
+    private var artworkGeneration: UInt64 = 0
+    private var artworkTask: Task<Void, Never>?
 
     var isRemoteCommandsActive: Bool { isStarted }
     var publishedNowPlaying: NowPlayingState? { nowPlaying.published }
@@ -55,6 +63,7 @@ final class SystemIntegration: NSObject {
         self.nowPlayingCenter = nowPlayingCenter
         self.recentList = recentList
         self.remoteSource = remoteSource
+        fallbackArtwork = artwork
         nowPlaying = NowPlayingPublisher(center: nowPlayingCenter, artwork: artwork, clock: clock)
         remote = RemoteCommandController(source: remoteSource, session: session)
         displaySleep = DisplaySleepGuard(power: power)
@@ -62,10 +71,9 @@ final class SystemIntegration: NSObject {
         super.init()
     }
 
-    /// The app icon as Now Playing artwork, until cover art arrives in Phase 2.
+    /// The app icon as Now Playing artwork, drawn once into an opaque bitmap.
     static func appIconArtwork() -> MPMediaItemArtwork? {
-        guard let icon = NSImage(named: NSImage.applicationIconName) else { return nil }
-        return MPMediaItemArtwork(boundsSize: icon.size) { _ in icon }
+        NowPlayingArtwork.appIcon(BrandIcon.application ?? NSImage(named: NSImage.applicationIconName))
     }
 
     /// Start receiving remote commands.
@@ -77,14 +85,40 @@ final class SystemIntegration: NSObject {
     /// Follow the session's state after a drained batch.
     func update(_ snapshot: SessionSnapshot) {
         self.snapshot = snapshot
+        updateArtwork(snapshot)
         nowPlaying.update(NowPlayingState(snapshot: snapshot, queue: playlist?.position ?? .single))
         displaySleep.update(snapshot)
         recents.update(snapshot)
         remote.refresh()
     }
 
+    /// Ask for the open item's own artwork once per item; until it arrives, and when it
+    /// has none, Now Playing shows the app icon. A song's cover is asked for at once, a
+    /// video's poster once its duration is known (the poster picks a frame inside it).
+    private func updateArtwork(_ snapshot: SessionSnapshot) {
+        let request = NowPlayingArtworkRequest(snapshot: snapshot, privateSession: privateSession)
+        let sameItem = request?.item == artworkRequest?.item
+        guard !sameItem || request?.lookup != artworkRequest?.lookup else { return }
+        artworkTask?.cancel()
+        artworkTask = nil
+        artworkRequest = request
+        artworkGeneration &+= 1
+        if !sameItem { nowPlaying.setArtwork(fallbackArtwork) }
+        guard let request, request.lookup.ready, let loader = artworkLoader else { return }
+        let generation = artworkGeneration
+        artworkTask = Task { @MainActor [weak self] in
+            let image = await loader(request)
+            guard !Task.isCancelled, let self, self.artworkGeneration == generation else { return }
+            self.artworkTask = nil
+            if let image { self.nowPlaying.setArtwork(NowPlayingArtwork.make(image)) }
+        }
+    }
+
     /// Stop remote commands, let the display sleep and clear Now Playing.
     func shutdown() {
+        artworkTask?.cancel()
+        artworkTask = nil
+        artworkRequest = nil
         isStarted = false
         remote.stop()
         displaySleep.release()
@@ -236,4 +270,36 @@ final class SystemIntegration: NSObject {
         fflush(stdout)
         return nil
     }
+}
+
+/// What the open item's own Now Playing artwork is looked up from.
+struct NowPlayingArtworkRequest {
+    var source: MediaSource
+    var mediaKind: MediaKind
+    /// Known once the file is open; a video's poster needs it.
+    var duration: Double?
+    var privateSession: Bool
+
+    init?(snapshot: SessionSnapshot, privateSession: Bool) {
+        guard snapshot.hasActiveMedia, let source = snapshot.source, source.kind == .local else { return nil }
+        self.source = source
+        mediaKind = snapshot.mediaKind
+        duration = snapshot.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        self.privateSession = privateSession
+    }
+
+    struct Item: Equatable {
+        var source: MediaSource
+        var privateSession: Bool
+    }
+
+    /// How the artwork is looked up. A video reads as audio until its first frame
+    /// geometry arrives, so a change of kind asks again.
+    struct Lookup: Equatable {
+        var mediaKind: MediaKind
+        var ready: Bool
+    }
+
+    var item: Item { Item(source: source, privateSession: privateSession) }
+    var lookup: Lookup { Lookup(mediaKind: mediaKind, ready: mediaKind == .audio || duration != nil) }
 }

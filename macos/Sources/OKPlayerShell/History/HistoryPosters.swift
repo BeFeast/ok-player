@@ -71,14 +71,21 @@ final class HistoryPosters: @unchecked Sendable {
     }
 
     func image(for entry: HistoryEntry, privateSession: Bool) async -> CGImage? {
-        guard entry.isAvailable, entry.source.kind == .local, !Task.isCancelled else { return nil }
+        guard entry.isAvailable, entry.source.kind == .local else { return nil }
+        return await image(path: entry.source.location, duration: entry.duration, privateSession: privateSession)
+    }
+
+    /// The poster of a local video: the history shelf's entries and the Now Playing artwork
+    /// of the open file share the decoder and the cache.
+    func image(path: String, duration: Double, privateSession: Bool) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
         let cancelled = PosterCancellation()
         let allowed = lock.withLock { isPrivate || privateSession || !canDecode ? nil : generation }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
                 queue.async {
                     let image = cancelled.isCancelled ? nil : self.resolve(
-                        path: entry.source.location, duration: entry.duration, generation: allowed, cancelled: cancelled)
+                        path: path, duration: duration, generation: allowed, cancelled: cancelled)
                     reply.resume(returning: image)
                 }
             }
