@@ -25,6 +25,8 @@ pub const INSTRUMENTAL_ARTIFACT: &str = "karaoke.mp3";
 pub const VOCALS_ARTIFACT: &str = "vocals.mp3";
 /// Line-level synced lyrics.
 pub const LYRICS_ARTIFACT: &str = "lyrics.lrc";
+/// Plain lyrics text, used when the service has no synced sheet.
+pub const PLAIN_LYRICS_ARTIFACT: &str = "lyrics.txt";
 /// Title the engine gives the instrumental when it is added as an external audio track; the
 /// session finds the track again by this title.
 pub const INSTRUMENTAL_TRACK_TITLE: &str = "Karaoke instrumental";
@@ -906,9 +908,19 @@ fn download_stems(
             http_failure(status, &[])
         });
     }
-    for optional in [LYRICS_ARTIFACT, VOCALS_ARTIFACT] {
-        let dest = staging.join(optional);
-        match transport.download(&url(optional), token, &dest, cancel) {
+    // Synced lyrics when the service has them, else its plain text (shown unsynced), then
+    // the vocals stem; each is optional.
+    let fetches = [
+        (LYRICS_ARTIFACT, LYRICS_ARTIFACT),
+        (PLAIN_LYRICS_ARTIFACT, LYRICS_ARTIFACT),
+        (VOCALS_ARTIFACT, VOCALS_ARTIFACT),
+    ];
+    for (artifact, file) in fetches {
+        let dest = staging.join(file);
+        if dest.is_file() {
+            continue;
+        }
+        match transport.download(&url(artifact), token, &dest, cancel) {
             Ok(200) => {}
             Ok(_) => {
                 let _ = fs::remove_file(&dest);
@@ -1143,6 +1155,43 @@ mod tests {
         let again = run_job(&private, &offline, &cancel, &|_| {}, &|_| {}).expect("cached");
         assert_eq!(again, stems);
         assert!(offline.log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_lyrics_text_is_used_when_the_service_has_no_synced_sheet() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("completed", "null"));
+        stub.downloads.lock().unwrap().extend([
+            (
+                INSTRUMENTAL_ARTIFACT.to_owned(),
+                200,
+                b"INSTRUMENTAL".to_vec(),
+            ),
+            (
+                PLAIN_LYRICS_ARTIFACT.to_owned(),
+                200,
+                b"Should auld acquaintance\nbe forgot\n".to_vec(),
+            ),
+            (VOCALS_ARTIFACT.to_owned(), 200, b"VOCALS".to_vec()),
+        ]);
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let stems = run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
+        let lyrics = stems.lyrics_document().expect("plain lyrics");
+        assert!(!lyrics.has_timings);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert!(stems.vocals.is_some());
+        let log = stub.log.lock().unwrap();
+        assert!(log.contains(&"DOWNLOAD http://127.0.0.1:9/share/tok_7/lyrics.lrc".to_owned()));
+        assert!(log.contains(&"DOWNLOAD http://127.0.0.1:9/share/tok_7/lyrics.txt".to_owned()));
     }
 
     #[test]
