@@ -1148,16 +1148,20 @@ while :; do sleep 1; done
             .request(request(&staging, DownloadContainer::Preserve, 1024))
             .expect("request should start");
 
+        // The shell creates the pid file before it writes the pid, so an
+        // existing file can still be empty: wait for a complete number.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !descendant_pid.exists() {
+        let pid: libc::pid_t = loop {
+            if let Some(pid) = fs::read_to_string(&descendant_pid)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
             assert!(Instant::now() < deadline, "fake descendant never started");
             thread::sleep(Duration::from_millis(10));
-        }
-        let pid: libc::pid_t = fs::read_to_string(&descendant_pid)
-            .expect("descendant pid")
-            .trim()
-            .parse()
-            .expect("numeric descendant pid");
+        };
         assert!(process_exists(pid));
 
         assert!(downloader.cancel(job_id));
