@@ -19,8 +19,9 @@ spec = importlib.util.spec_from_file_location("generate_macos_icon", ICON_SCRIPT
 icon = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(icon)
 
-# The ten images of a macOS iconset, by ICNS element type.
-ICONSET = {"icp4": 16, "ic11": 32, "icp5": 32, "ic12": 64, "ic07": 128,
+# The PNG images of the macOS iconset, by ICNS element type. No icp4/icp5: macOS 26
+# renders PNG data in those 16 and 32 pixel elements as noise.
+ICONSET = {"ic11": 32, "ic12": 64, "ic07": 128,
            "ic13": 256, "ic08": 256, "ic14": 512, "ic09": 512, "ic10": 1024}
 
 
@@ -208,7 +209,7 @@ class IconTests(unittest.TestCase):
             self.assertEqual(icon.png_size(png), (ICONSET[kind], ICONSET[kind]), kind)
 
     def test_container_round_trips_and_states_each_length(self):
-        pngs = [(kind, icon.PNG_SIGNATURE + bytes([index]) * index) for index, kind in enumerate(["icp4", "ic10"], 1)]
+        pngs = [(kind, icon.PNG_SIGNATURE + bytes([index]) * index) for index, kind in enumerate(["ic11", "ic10"], 1)]
         data = icon.pack_icns(pngs)
         self.assertEqual(data[:4], b"icns")
         self.assertEqual(int.from_bytes(data[4:8], "big"), len(data))
@@ -222,6 +223,10 @@ class IconTests(unittest.TestCase):
 
     def test_checked_in_icon_holds_every_size_of_the_iconset(self):
         self.assert_iconset(ICON.read_bytes())
+
+    def test_no_png_goes_into_the_small_1x_elements(self):
+        self.assertNotIn("icp4", [kind for kind, _ in icon.ICNS_ELEMENTS])
+        self.assertNotIn("icp5", [kind for kind, _ in icon.ICNS_ELEMENTS])
 
     @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert (librsvg) is not installed")
     def test_generator_renders_every_size_from_the_about_mark(self):

@@ -25,11 +25,14 @@ SVG_NS = "http://www.w3.org/2000/svg"
 CANVAS, BODY = 1024, 824
 TILE = "M33 0H95C119 0 128 9 128 33V95C128 119 119 128 95 128H33C9 128 0 119 0 95V33C0 9 9 0 33 0Z"
 
-# (ICNS element type, pixel size): the ten images of a standard macOS iconset,
-# 16/32/128/256/512 points at 1x and 2x.
+# (ICNS element type, pixel size): the PNG images of a macOS iconset, 16/32/128/256/512
+# points at 2x and 128/256/512 at 1x. There is deliberately no 16 or 32 point 1x image:
+# macOS 26 decodes PNG data in `icp4`/`icp5` as noise, which Finder's Get Info and
+# Control Center's Now Playing showed as a red and green square. IconServices scales those
+# sizes from the 2x images instead.
 ICNS_ELEMENTS = (
-    ("icp4", 16), ("ic11", 32),
-    ("icp5", 32), ("ic12", 64),
+    ("ic11", 32),
+    ("ic12", 64),
     ("ic07", 128), ("ic13", 256),
     ("ic08", 256), ("ic14", 512),
     ("ic09", 512), ("ic10", 1024),
