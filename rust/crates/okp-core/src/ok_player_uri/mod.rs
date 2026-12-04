@@ -195,7 +195,7 @@ pub enum Reason {
     RelativePath,
     /// A network path (`//host/…`, `\\host\…`).
     NetworkPath,
-    /// A device path (`/dev/…`, `\\?\…`, `\\.\…`).
+    /// A device or kernel pseudo-file path (`/dev/…`, `/proc/…`, `/sys/…`, `\\?\…`, `\\.\…`).
     DevicePath,
     /// A Windows drive path without a backslash after the colon (`C:foo`, `C:/foo`).
     DriveRelativePath,

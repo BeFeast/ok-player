@@ -150,12 +150,7 @@ fn url_target(url: &str, flavor: PathFlavor) -> Result<UrlTarget, Reason> {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    let host = if authority.starts_with('[') {
-        authority.split_inclusive(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.is_empty() {
+    if !is_valid_authority(authority) {
         return Err(Reason::InvalidUrl);
     }
     // A playlist or subtitle file rejects by the name the server will look up, exactly as a
@@ -165,6 +160,38 @@ fn url_target(url: &str, flavor: PathFlavor) -> Result<UrlTarget, Reason> {
         check_extension(&percent_decode_lenient(segment))?;
     }
     Ok(UrlTarget::Remote)
+}
+
+/// `host[:port]` or `[ipv6][:port]`: an IPv6 literal needs a non-empty bracket body and its
+/// closing `]`, a name needs at least one character that is not a dot, and a port (when its
+/// `:` is present) is one or more digits.
+fn is_valid_authority(authority: &str) -> bool {
+    let (host_ok, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((body, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let body_ok = !body.is_empty()
+            && body
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'));
+        match after {
+            "" => (body_ok, None),
+            _ => match after.strip_prefix(':') {
+                Some(port) => (body_ok, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        (
+            !host.is_empty() && host.bytes().any(|byte| byte != b'.'),
+            port,
+        )
+    };
+    host_ok && port.is_none_or(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_uri_scheme(scheme: &str) -> bool {
@@ -225,10 +252,27 @@ fn check_posix_path(path: &[u8]) -> Result<(), Reason> {
     if path.starts_with(b"//") {
         return Err(Reason::NetworkPath);
     }
-    if path == b"/dev" || path.starts_with(b"/dev/") {
+    if is_pseudo_file_path(path) {
         return Err(Reason::DevicePath);
     }
     check_local_file_name(last_component(path, b"/"))
+}
+
+/// Device nodes and kernel pseudo-files (`/dev`, `/proc`, `/sys`), judged after `.`, `..` and
+/// repeated slashes are resolved lexically, so `/./dev/shm/a.mkv` and `/m/../proc/1/fd/0.mkv`
+/// reject like the literal forms. Symlinks are the probe's business, not this syntax check.
+fn is_pseudo_file_path(path: &[u8]) -> bool {
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in path.split(|byte| *byte == b'/') {
+        match segment {
+            b"" | b"." => {}
+            b".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    matches!(segments.first(), Some(&(b"dev" | b"proc" | b"sys")))
 }
 
 fn check_windows_path(path: &str) -> Result<(), Reason> {
@@ -319,6 +363,64 @@ mod tests {
         assert_eq!(check_posix_path(b"/dev/sda"), Err(Reason::DevicePath));
         assert_eq!(check_posix_path(b"/dev"), Err(Reason::DevicePath));
         assert_eq!(check_posix_path(b"/devices/a.mkv"), Ok(()));
+        for path in [
+            &b"/./dev/shm/a.mkv"[..],
+            b"/media/../dev/shm/a.mkv",
+            b"/media//..//dev/a.mkv",
+            b"/proc/self/fd/0.mkv",
+            b"/sys/kernel/a.mkv",
+            b"/../../dev/a.mkv",
+        ] {
+            assert_eq!(
+                check_posix_path(path),
+                Err(Reason::DevicePath),
+                "{}",
+                String::from_utf8_lossy(path)
+            );
+        }
+        for path in [
+            &b"/media/dev/a.mkv"[..],
+            b"/processed/a.mkv",
+            b"/system/a.mkv",
+        ] {
+            assert_eq!(
+                check_posix_path(path),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(path)
+            );
+        }
+    }
+
+    #[test]
+    fn remote_authorities_need_a_real_host_and_a_numeric_port() {
+        for authority in [
+            "example.com",
+            "example.com:8080",
+            "[::1]",
+            "[2001:db8::1]:443",
+            "127.0.0.1:80",
+        ] {
+            assert!(is_valid_authority(authority), "{authority}");
+        }
+        for authority in [
+            "",
+            ".",
+            "..",
+            "[]",
+            "[]:80",
+            "[::1",
+            "[::1]x",
+            "[::1]:",
+            "[::1]:8a",
+            "[g::1]",
+            "example.com:",
+            "example.com:80a",
+            ":80",
+            "...:80",
+        ] {
+            assert!(!is_valid_authority(authority), "{authority}");
+        }
     }
 
     #[test]
