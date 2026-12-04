@@ -388,7 +388,8 @@ def inspects_source_text(arg_mask: str, direct: set[str], derived: set[str]) -> 
         for match in re.finditer(rf"\b{re.escape(name)}\b", arg_mask):
             head, tail = arg_mask[: match.start()], arg_mask[match.end() :]
             if name == "include_str":
-                call = re.match(r"!\s*\([^()]*\)", tail)
+                # Rust accepts any macro delimiter: include_str!(..), ![..], !{..}.
+                call = re.match(r"!\s*(?:\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\})", tail)
                 if not call:
                     continue
                 tail = tail[call.end() :]

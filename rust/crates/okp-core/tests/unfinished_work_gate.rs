@@ -631,6 +631,38 @@ fn a_panicking_stub_written_with_a_detached_bang_blocks_the_merge() {
 }
 
 #[test]
+fn a_panicking_stub_behind_a_nested_block_comment_blocks_the_merge() {
+    let fixture = Declaration::new("okp-gate-nested-comment-stub");
+    // Rust block comments nest, so this compiles and panics like `todo!()`.
+    let source = fixture.root.path().join("crate/src/lib.rs");
+    fs::create_dir_all(source.parent().expect("parent")).expect("fixture tree");
+    fs::write(
+        &source,
+        "pub fn seek() -> u32 {\n    todo /* outer /* inner */ outer */ !()\n}\n",
+    )
+    .expect("write");
+
+    let output = fixture.check("Add seeking", FINISHED_BODY);
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("Unfinished-code marker"));
+
+    // A stub that only appears inside a nested comment invokes nothing.
+    fs::write(
+        &source,
+        "pub fn seek() -> u32 {\n    /* a /* todo!() */ b */ 0\n}\n",
+    )
+    .expect("write");
+    let commented = fixture.check("Add seeking", FINISHED_BODY);
+    assert_eq!(
+        commented.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&commented)
+    );
+}
+
+#[test]
 fn a_marker_added_by_a_packaging_patch_blocks_the_merge() {
     let fixture = Declaration::new("okp-gate-patch-marker");
     let patch = fixture.root.path().join("embed.patch");
@@ -1654,6 +1686,30 @@ fn the_same_test_passes_once_it_is_grandfathered() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn an_inline_source_grep_is_seen_with_every_macro_delimiter() {
+    for (label, invocation) in [
+        ("parens", r#"include_str!("lib.rs")"#),
+        ("brackets", r#"include_str!["lib.rs"]"#),
+        ("braces", r#"include_str!{"lib.rs"}"#),
+    ] {
+        let workspace = Workspace::new(&format!("okp-gate-source-grep-{label}"));
+        workspace.write_tests(&format!(
+            "#[test]\nfn inline_grep_{label}() {{\n    assert!({invocation}.contains(\"something\"));\n}}\n"
+        ));
+        workspace.write_allowlist("# empty\n");
+
+        let output = workspace.check();
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{label}: {stdout}");
+        assert!(
+            stdout.contains(&format!("inline_grep_{label}")),
+            "{label}: {stdout}"
+        );
+    }
 }
 
 #[test]

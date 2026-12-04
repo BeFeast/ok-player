@@ -199,7 +199,10 @@ ACCEPTANCE_LABEL_ONLY = re.compile(
 # like any other stub. They are all one gap: anything rustc skips between the
 # identifier, the bang and the delimiter has to be skipped here. A line comment
 # must carry its newline, or the pattern would swallow the rest of the file.
-STUB_GAP = r"(?:\s|/\*.*?\*/|//[^\n]*\n)*"
+# Rust block comments nest, so `todo /* a /* b */ c */ !()` compiles too; one
+# level of nesting is matched explicitly (a regex cannot count deeper).
+BLOCK_COMMENT = r"/\*(?:[^*/]|\*(?!/)|/(?!\*)|/\*(?:[^*]|\*(?!/))*\*/)*\*/"
+STUB_GAP = rf"(?:\s|{BLOCK_COMMENT}|//[^\n]*\n)*"
 RUST_STUBS = re.compile(
     rf"\b(?:todo|unimplemented){STUB_GAP}!{STUB_GAP}[\(\[\{{]",
     re.DOTALL,
@@ -238,7 +241,7 @@ BARE_MARKER = re.compile(r"\b(TODO|FIXME)\b(?!\s*\(\s*#\d+\s*\))")
 # shape is not hypothetical here. The bare TODO/FIXME scan deliberately does NOT
 # use this text: a marker in a comment is exactly what that scan exists to
 # catch, and blanking comments for it would delete the rule.
-LINE_AND_BLOCK_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+LINE_AND_BLOCK_COMMENT = re.compile(rf"//[^\n]*|{BLOCK_COMMENT}")
 # A Rust raw string may span lines, and the literal mask runs one line at a
 # time, so a multi-line one survives it intact. If it closes on a line whose
 # text begins `//`, the comment pass then blanks the rest of that line - a stub
