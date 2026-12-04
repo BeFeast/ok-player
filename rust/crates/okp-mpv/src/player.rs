@@ -1896,8 +1896,7 @@ impl Mpv {
     /// poster decoder keeps [`Mpv::create_software_render_context`] and turns its frames
     /// itself.
     pub fn create_software_playback_render_context(&mut self) -> Result<(), MpvError> {
-        // Temporarily disabled to show the regression test failing.
-        let _disabled = SoftwareRotation::enable;
+        self.software_rotation.enable(&self.reader())?;
         self.create_software_render_context()
     }
 
