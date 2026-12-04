@@ -121,6 +121,21 @@ pub fn is_direct_media_url(url: &str) -> bool {
     direct_media_url_name(url).is_some()
 }
 
+/// Network schemes the player hands to the engine from the command line, Open URL,
+/// drop, paste, M3U entries and History keys. Anything else is refused, in particular
+/// mpv-internal protocols (`edl://`, `av://`, `lavfi://`, `memory://`, `fd://`, `mf://`,
+/// …) that would let pasted text build an arbitrary engine graph or read a descriptor.
+/// `file://` is not a stream URL; shells turn it into a local path themselves.
+pub const NETWORK_URL_SCHEMES: &[&str] = &[
+    "http", "https", // web, HLS, DASH and extractor pages
+    "rtsp", "rtsps", "rtmp", "rtmps", "rtmpe", "rtmpt", "rtmpts", // live cameras and streams
+    "srt", "udp", "rtp", // broadcast transports
+    "mms", "mmsh", "mmst", // legacy Windows Media streams
+    "smb", "ftp", "ftps", "sftp", // network shares and file servers
+];
+
+/// True when `text` is one absolute URL with a supported network scheme
+/// ([`NETWORK_URL_SCHEMES`], case-insensitive) and no whitespace.
 pub fn is_playable_url(text: Option<&str>) -> bool {
     let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
         return false;
@@ -130,8 +145,9 @@ pub fn is_playable_url(text: Option<&str>) -> bool {
         return false;
     };
 
-    !scheme.is_empty()
-        && !scheme.eq_ignore_ascii_case("file")
+    NETWORK_URL_SCHEMES
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
         && !rest.is_empty()
         && !text.chars().any(char::is_whitespace)
 }
@@ -362,9 +378,33 @@ mod tests {
             "http://host:8080/stream",
             "smb://nas/share/movie.mkv",
             "rtsp://host/live",
+            "RTMP://host/app/key",
+            "srt://host:9000",
+            "ftp://files.example/clip.mp4",
             "  https://example.com/v.mp4  ",
         ] {
             assert!(is_playable_url(Some(text)));
+        }
+    }
+
+    #[test]
+    fn is_playable_url_refuses_engine_internal_and_unknown_schemes() {
+        for text in [
+            "edl://clip.mp4,0,10;clip.mp4,20,10",
+            "av://lavfi:testsrc",
+            "lavfi://testsrc",
+            "memory://data",
+            "fd://3",
+            "fdclose://3",
+            "mf://@list.txt",
+            "appending:///tmp/a.ts",
+            "null://",
+            "file:///media/movie.mkv",
+            "ok-player://open?url=https%3A%2F%2Fexample.com%2Fa.mp4",
+            "javascript://alert",
+            "://example.com/v.mp4",
+        ] {
+            assert!(!is_playable_url(Some(text)), "{text} must be refused");
         }
     }
 
