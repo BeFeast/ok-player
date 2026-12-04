@@ -2,92 +2,56 @@ import Foundation
 
 /// When the video layer serves libmpv and when it draws, as plain state.
 ///
-/// libmpv's update callback asks for an update on the render thread. The update
+/// libmpv's update callback asks for an update on the render queue. The update
 /// serves libmpv (advanced control may be waiting for it) and says whether a new
-/// frame is due; only then is the display link started. A display-link tick with a
-/// due frame draws it; ticks without one let the link pause again. So a paused or
-/// idle player, whose libmpv announces no frames, draws nothing and stops ticking.
+/// frame is due; a due frame is drawn right there, on the render queue, in the
+/// same turn. libmpv paces it: drawing a new frame blocks until the frame's
+/// target time, and its video output waits for the swap the layer reports after
+/// the flush. So a paused or idle player, whose libmpv announces no frames, draws
+/// nothing.
 ///
-/// The update never waits for the main thread: libmpv can be blocked on the render
-/// thread while the main thread waits for libmpv, so only drawing is paced by the
-/// display link.
+/// Nothing on the way from libmpv's callback to the swap touches the main
+/// thread. libmpv counts a frame as dropped when its predecessor's swap comes
+/// later than the frame's end time, so with a 60 fps video a main thread busy
+/// for 30 ms (the Statistics panel reading libmpv, a layout pass) would cost
+/// frames if a frame had to wait for it (#1000).
+///
+/// The shell's own redraws (a resize, a new backing scale) are drawn on the
+/// render queue too; requests made while one is queued share it.
 struct FramePacing {
-    /// Ticks without a due frame before the display link is paused.
-    static let idleTicksBeforePause = 8
-
-    enum Tick: Equatable {
-        /// Draw now, on the render thread.
-        case draw
-        /// Nothing to draw on this tick.
-        case wait
-        /// Nothing to draw for a while: pause the display link.
-        case pauseLink
-    }
-
     private(set) var updateScheduled = false
-    private(set) var frameDue = false
-    private(set) var drawInFlight = false
-    private(set) var linkRunning = false
-    private var idleTicks = 0
+    private(set) var redrawScheduled = false
+
+    /// No update and no redraw is waiting for the render queue.
+    var isIdle: Bool { !updateScheduled && !redrawScheduled }
 
     /// libmpv's update callback fired. True when an update has to be scheduled on
-    /// the render thread; callbacks before it runs share that update.
+    /// the render queue; callbacks before it runs share that update.
     mutating func updateRequested() -> Bool {
         guard !updateScheduled else { return false }
         updateScheduled = true
         return true
     }
 
-    /// The render thread starts serving the update. A callback from now on
+    /// The render queue starts serving the update. A callback from now on
     /// schedules another one.
     mutating func updateStarted() {
         updateScheduled = false
     }
 
-    /// The update said whether a new frame is due. True when the display link has
-    /// to be started.
-    mutating func updateFinished(frameDue due: Bool) -> Bool {
-        guard due else { return false }
-        frameDue = true
-        return startLink()
-    }
-
     /// The shell wants the current frame drawn again, at a new size for instance.
-    /// True when the display link has to be started.
+    /// True when a redraw has to be scheduled on the render queue; requests before
+    /// it runs share that redraw.
     mutating func redrawRequested() -> Bool {
-        frameDue = true
-        return startLink()
-    }
-
-    /// A display-link tick.
-    mutating func tick() -> Tick {
-        if frameDue && !drawInFlight {
-            frameDue = false
-            drawInFlight = true
-            idleTicks = 0
-            return .draw
-        }
-        if frameDue || drawInFlight {
-            idleTicks = 0
-            return .wait
-        }
-        idleTicks += 1
-        guard idleTicks >= FramePacing.idleTicksBeforePause else { return .wait }
-        idleTicks = 0
-        linkRunning = false
-        return .pauseLink
-    }
-
-    /// The render thread finished a draw the last `.draw` tick started.
-    mutating func drawFinished() {
-        drawInFlight = false
-    }
-
-    private mutating func startLink() -> Bool {
-        guard !linkRunning else { return false }
-        linkRunning = true
-        idleTicks = 0
+        guard !redrawScheduled else { return false }
+        redrawScheduled = true
         return true
+    }
+
+    /// The render queue starts the redraw. A request from now on schedules
+    /// another one.
+    mutating func redrawStarted() {
+        redrawScheduled = false
     }
 }
 

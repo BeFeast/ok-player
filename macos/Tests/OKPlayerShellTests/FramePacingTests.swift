@@ -1,9 +1,10 @@
 import XCTest
 @testable import OKPlayerShell
 
-/// The video layer's pacing: libmpv's callback leads to an update on the render
-/// thread, a due frame to one draw on the next display-link tick, and no due frame
-/// to no draw at all, which is what keeps a paused or idle player from rendering.
+/// The video layer's pacing: libmpv's callback leads to one update on the render
+/// queue, which draws a due frame in the same turn, and the shell's redraws share
+/// one queued draw. No step waits for the main thread or a display-link tick
+/// (#1000).
 final class FramePacingTests: XCTestCase {
     func testCallbacksBeforeTheUpdateRunsShareOneUpdate() {
         var pacing = FramePacing()
@@ -14,55 +15,41 @@ final class FramePacingTests: XCTestCase {
         XCTAssertTrue(pacing.updateRequested(), "a callback during the update schedules the next one")
     }
 
-    func testAnUpdateWithoutADueFrameNeitherStartsTheLinkNorDraws() {
-        var pacing = FramePacing()
-        _ = pacing.updateRequested()
-        pacing.updateStarted()
-        XCTAssertFalse(pacing.updateFinished(frameDue: false))
-        XCTAssertFalse(pacing.linkRunning)
-        for _ in 0..<(FramePacing.idleTicksBeforePause * 3) {
-            XCTAssertNotEqual(pacing.tick(), .draw)
-        }
-    }
-
-    func testADueFrameStartsTheLinkAndIsDrawnOnceOnTheNextTick() {
-        var pacing = FramePacing()
-        XCTAssertTrue(pacing.updateFinished(frameDue: true), "the first due frame starts the link")
-        XCTAssertEqual(pacing.tick(), .draw)
-        pacing.drawFinished()
-        XCTAssertEqual(pacing.tick(), .wait, "one due frame is drawn once")
-        XCTAssertFalse(pacing.updateFinished(frameDue: true), "the link is already running")
-        XCTAssertEqual(pacing.tick(), .draw)
-    }
-
-    func testAFrameDueDuringADrawWaitsForThatDrawToFinish() {
-        var pacing = FramePacing()
-        _ = pacing.updateFinished(frameDue: true)
-        XCTAssertEqual(pacing.tick(), .draw)
-        _ = pacing.updateFinished(frameDue: true)
-        XCTAssertEqual(pacing.tick(), .wait, "never two draws in flight")
-        XCTAssertEqual(pacing.tick(), .wait)
-        pacing.drawFinished()
-        XCTAssertEqual(pacing.tick(), .draw)
-    }
-
-    func testTheLinkPausesAfterIdleTicksAndTheNextFrameStartsItAgain() {
-        var pacing = FramePacing()
-        _ = pacing.updateFinished(frameDue: true)
-        XCTAssertEqual(pacing.tick(), .draw)
-        pacing.drawFinished()
-        for _ in 1..<FramePacing.idleTicksBeforePause {
-            XCTAssertEqual(pacing.tick(), .wait)
-        }
-        XCTAssertEqual(pacing.tick(), .pauseLink)
-        XCTAssertFalse(pacing.linkRunning)
-        XCTAssertTrue(pacing.updateFinished(frameDue: true), "a paused link is started again")
-        XCTAssertEqual(pacing.tick(), .draw)
-    }
-
-    func testARedrawDrawsWithoutAFrameFromLibmpv() {
+    func testRedrawRequestsBeforeTheRedrawRunsShareOneRedraw() {
         var pacing = FramePacing()
         XCTAssertTrue(pacing.redrawRequested())
-        XCTAssertEqual(pacing.tick(), .draw)
+        XCTAssertFalse(pacing.redrawRequested(), "a live resize queues one redraw, not one per size")
+        pacing.redrawStarted()
+        XCTAssertTrue(pacing.redrawRequested(), "a request during the redraw schedules the next one")
+    }
+
+    func testThePacerIsIdleOnlyWithNothingQueued() {
+        var pacing = FramePacing()
+        XCTAssertTrue(pacing.isIdle)
+        _ = pacing.updateRequested()
+        XCTAssertFalse(pacing.isIdle)
+        pacing.updateStarted()
+        XCTAssertTrue(pacing.isIdle)
+        _ = pacing.redrawRequested()
+        XCTAssertFalse(pacing.isIdle)
+        pacing.redrawStarted()
+        XCTAssertTrue(pacing.isIdle)
+    }
+
+    /// A due frame is drawn and its swap reported on the render queue while the
+    /// main thread is blocked: the layer's frame path never waits for it.
+    @MainActor
+    func testADueFrameIsDrawnWhileTheMainThreadIsBlocked() throws {
+        guard let surface = GLSurface.make() else { throw XCTSkip("No OpenGL pixel format on this host") }
+        let layer = VideoLayer(surface: surface)
+        layer.bounds = CGRect(x: 0, y: 0, width: 64, height: 36)
+        let drawn = DispatchSemaphore(value: 0)
+        // The render queue is serial: work queued behind a redraw runs after it.
+        layer.scheduleRedraw()
+        layer.renderQueue.async { drawn.signal() }
+        // The main thread stays blocked for the whole wait.
+        XCTAssertEqual(drawn.wait(timeout: .now() + 2), .success,
+                       "the render queue finished without the main thread")
+        XCTAssertTrue(layer.pacer.with { $0.isIdle })
     }
 }

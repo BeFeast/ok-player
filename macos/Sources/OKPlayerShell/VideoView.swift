@@ -99,18 +99,18 @@ final class GLSurface {
 /// context and its own serial render queue.
 ///
 /// libmpv's update callback schedules an update on the render queue; when the
-/// update says a frame is due, the display link is started, and its next tick
-/// draws the frame on the render queue: `display()`, `CATransaction.flush()`, then
-/// `okp_session_render_report_swap`. Nothing is drawn without a due frame (or a
-/// redraw the view asks for after a resize), and nothing draws on the main thread.
+/// update says a frame is due, the render queue draws it in the same turn:
+/// `display()`, `CATransaction.flush()`, then `okp_session_render_report_swap`.
+/// libmpv's frame timing paces the drawing (see `FramePacing`), so no frame waits
+/// for the main thread or a display-link tick. Nothing is drawn without a due
+/// frame (or a redraw the view asks for after a resize), and nothing draws on the
+/// main thread.
 final class VideoLayer: CAOpenGLLayer {
     private static let renderQueueKey = DispatchSpecificKey<Bool>()
 
     let surface: GLSurface
     let pacer = FramePacer()
     let renderQueue = DispatchQueue(label: "uk.oklabs.ok-player.render", qos: .userInteractive)
-    /// Starts the display link; called on the main queue.
-    var startLink: (() -> Void)?
     /// Reports a renderer failure on the main queue, and whether it may pass: later
     /// frames may render after one that did not, while a renderer that could not be
     /// created never draws.
@@ -194,9 +194,14 @@ final class VideoLayer: CAOpenGLLayer {
         }
     }
 
-    /// From a display-link tick that returned `.draw`.
-    func scheduleDraw() {
-        renderQueue.async { [self] in drawFrame() }
+    /// Draw the current frame again on the render queue, at the layer's size then.
+    func scheduleRedraw() {
+        if pacer.with({ $0.redrawRequested() }) {
+            renderQueue.async { [self] in
+                pacer.with { $0.redrawStarted() }
+                drawFrame()
+            }
+        }
     }
 
     /// Ask libmpv's render context to service any pending VOCTRL (such as an async
@@ -209,13 +214,10 @@ final class VideoLayer: CAOpenGLLayer {
         pacer.with { $0.updateStarted() }
         guard let session else { return }
         let due = surface.withCurrentContext { okp_session_render_update(session) }
-        if pacer.with({ $0.updateFinished(frameDue: due) }) {
-            DispatchQueue.main.async { [weak self] in self?.startLink?() }
-        }
+        if due { drawFrame() }
     }
 
     private func drawFrame() {
-        defer { pacer.with { $0.drawFinished() } }
         guard let session else { return }
         drawing = true
         drewFrame = false
@@ -287,8 +289,7 @@ private func videoLayerUpdate(_ ctx: UnsafeMutableRawPointer?) {
     Unmanaged<VideoLayer>.fromOpaque(ctx).takeUnretainedValue().updateRequested()
 }
 
-/// The video surface: a layer-hosting view over a `VideoLayer`, with the display
-/// link that paces its drawing.
+/// The video surface: a layer-hosting view over a `VideoLayer`.
 final class VideoView: NSView {
     let videoLayer: VideoLayer
     /// A primary-button release on the video, with AppKit's click count.
@@ -306,7 +307,6 @@ final class VideoView: NSView {
     var hidesInactiveVideo = true {
         didSet { videoLayer.isHidden = hidesInactiveVideo && !hasVideo }
     }
-    private var frameLink: CADisplayLink?
     private var tornDown = false
 
     init(surface: GLSurface) {
@@ -317,7 +317,6 @@ final class VideoView: NSView {
         // asks it to draw.
         layer = videoLayer
         wantsLayer = true
-        videoLayer.startLink = { [weak self] in self?.frameLink?.isPaused = false }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(surface:)") }
@@ -337,11 +336,6 @@ final class VideoView: NSView {
         super.viewDidMoveToWindow()
         guard let window, !tornDown else { return }
         videoLayer.contentsScale = window.backingScaleFactor
-        guard frameLink == nil else { return }
-        let link = displayLink(target: self, selector: #selector(frameLinkFired(_:)))
-        link.isPaused = true
-        link.add(to: .main, forMode: .common)
-        frameLink = link
     }
 
     override func viewDidChangeBackingProperties() {
@@ -355,12 +349,10 @@ final class VideoView: NSView {
         redraw()
     }
 
-    /// Draw the current frame again on the next tick, if there is video.
+    /// Draw the current frame again, if there is video.
     func redraw() {
         guard hasVideo, !tornDown else { return }
-        if videoLayer.pacer.with({ $0.redrawRequested() }) {
-            frameLink?.isPaused = false
-        }
+        videoLayer.scheduleRedraw()
     }
 
     /// Nudge libmpv's render context and schedule a redraw so async screenshots complete promptly even while paused.
@@ -370,20 +362,10 @@ final class VideoView: NSView {
         redraw()
     }
 
-    @objc private func frameLinkFired(_ link: CADisplayLink) {
-        switch videoLayer.pacer.with({ $0.tick() }) {
-        case .draw: videoLayer.scheduleDraw()
-        case .wait: break
-        case .pauseLink: link.isPaused = true
-        }
-    }
-
-    /// Stop the display link and destroy the render context. Call it before the
-    /// session is freed.
+    /// Stop drawing and destroy the render context. Call it before the session is
+    /// freed.
     func shutdown() {
         tornDown = true
-        frameLink?.invalidate()
-        frameLink = nil
         videoLayer.detach()
     }
 }

@@ -1105,7 +1105,7 @@ final class SmokeRun {
             if let problem = app?.system.smokeCheckPlayingThenPause() { fail(problem) }
         case .pausing where snapshot.status == .paused:
             phase = .holding
-            // Wait for any in-flight render callback or display-link tick from before
+            // Wait for any in-flight render callback or redraw from before
             // pause to drain and stay quiet for 0.5 s, then measure two paused seconds.
             let now = ProcessInfo.processInfo.systemUptime
             waitForPauseSettle(startRenders: renders, lastCount: renders, quietSince: now, deadline: now + 3.0)
@@ -1122,9 +1122,7 @@ final class SmokeRun {
         guard phase == .holding, !cancelled, let app else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let current = renders
-        let pacerIdle = app.video?.videoLayer.pacer.with {
-            !$0.frameDue && !$0.drawInFlight && !$0.updateScheduled && !$0.linkRunning
-        } ?? true
+        let pacerIdle = app.video?.videoLayer.pacer.with { $0.isIdle } ?? true
         if current != lastCount || !pacerIdle {
             if now >= deadline {
                 fail("Pause rendering did not settle (\(current - startRenders) render calls during settle)")
