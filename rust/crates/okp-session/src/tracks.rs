@@ -231,14 +231,15 @@ impl TrackState {
                 .filter(move |track| track.kind == kind)
         };
         let secondary_id = self.effective_secondary_subtitle_id(snapshot);
-        let audio = of_kind(TrackKind::Audio)
+        let mut audio: Vec<TrackChoice> = of_kind(TrackKind::Audio)
             .map(|track| self.choice(track, None))
             .collect();
+        disambiguate(&mut audio, true);
         let has_primary = subtitle_tracks::has_primary_subtitle(
             of_kind(TrackKind::Subtitle).map(|track| (track.id, track.selected)),
             secondary_id,
         );
-        let subtitles = std::iter::once(TrackChoice {
+        let mut subtitles: Vec<TrackChoice> = std::iter::once(TrackChoice {
             id: None,
             label: "Off".to_owned(),
             selected: !has_primary,
@@ -246,6 +247,7 @@ impl TrackState {
         })
         .chain(of_kind(TrackKind::Subtitle).map(|track| self.choice(track, secondary_id)))
         .collect();
+        disambiguate(&mut subtitles, false);
         let scale = self.scale();
         let delay = self.delay(snapshot.subtitle_delay);
         TracksView {
@@ -311,6 +313,31 @@ impl TrackState {
             label,
             selected,
             audio_detail,
+        }
+    }
+}
+
+/// Suffix every track row whose label another row of the same list shares with
+/// its track id (`Full · SRT · #5`), so each menu entry, and the accessibility
+/// title a screen reader or script picks it by, is unique. The detail line of an
+/// audio row carries the suffix too, since the compact switcher shows it apart.
+fn disambiguate(rows: &mut [TrackChoice], audio: bool) {
+    let keyed: Vec<(i64, &str)> = rows
+        .iter()
+        .filter_map(|row| row.id.map(|id| (id, row.label.as_str())))
+        .collect();
+    let suffixes = track_label::duplicate_label_suffixes(&keyed);
+    let mut suffixes = suffixes.into_iter();
+    for row in rows.iter_mut().filter(|row| row.id.is_some()) {
+        let Some(Some(suffix)) = suffixes.next() else {
+            continue;
+        };
+        row.label = format!("{} · {suffix}", row.label);
+        if audio {
+            row.audio_detail = Some(match row.audio_detail.take() {
+                Some(detail) => format!("{detail} · {suffix}"),
+                None => suffix,
+            });
         }
     }
 }
@@ -439,6 +466,52 @@ mod tests {
         assert!(
             !view.subtitles[0].selected,
             "a subtitle is on, so Off is not"
+        );
+    }
+
+    #[test]
+    fn variant_titled_subtitles_name_their_language_and_duplicates_their_id() {
+        // #1001: Forced/Full per language, plus two tracks nothing tells apart.
+        let state = TrackState::default();
+        let subtitle = |id, title: &str, lang: Option<&str>| {
+            let mut track = track(id, TrackKind::Subtitle, false);
+            track.title = Some(title.to_owned());
+            track.lang = lang.map(str::to_owned);
+            track
+        };
+        let mut same_a = track(1, TrackKind::Audio, true);
+        same_a.title = Some("Stereo".to_owned());
+        let mut same_b = track(2, TrackKind::Audio, false);
+        same_b.title = Some("Stereo".to_owned());
+        let view = state.view(&playing(vec![
+            same_a,
+            same_b,
+            subtitle(3, "Forced", Some("rus")),
+            subtitle(4, "Full", Some("rus")),
+            subtitle(5, "Full", Some("eng")),
+            subtitle(6, "Full", None),
+            subtitle(7, "Full", None),
+        ]));
+        let labels =
+            |rows: &[TrackChoice]| rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            labels(&view.subtitles),
+            [
+                "Off",
+                "Forced · RUS",
+                "Full · RUS",
+                "Full · ENG",
+                "Full · #6",
+                "Full · #7",
+            ]
+        );
+        assert_eq!(labels(&view.audio), ["Stereo · #1", "Stereo · #2"]);
+        assert_eq!(
+            view.audio
+                .iter()
+                .map(|row| row.audio_detail.clone())
+                .collect::<Vec<_>>(),
+            [Some("#1".to_owned()), Some("#2".to_owned())]
         );
     }
 

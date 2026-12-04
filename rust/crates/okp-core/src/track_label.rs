@@ -50,13 +50,8 @@ pub fn audio_track_parts(
     let primary = primary_track_name(id, title, lang);
     let mut detail = Vec::new();
 
-    if clean(title).is_some()
-        && let Some(lang) = clean(lang)
-        && !primary
-            .to_ascii_lowercase()
-            .contains(&lang.to_ascii_lowercase())
-    {
-        detail.push(lang.to_ascii_uppercase());
+    if let Some(tag) = language_tag(title, lang) {
+        detail.push(tag);
     }
     if let Some(channels) = clean(channels) {
         detail.push(channels);
@@ -86,6 +81,12 @@ pub fn subtitle_track_label(
     default: bool,
 ) -> String {
     let mut parts = vec![primary_track_name(id, title, lang)];
+    // Releases often title their tracks by variant only (`Full`, `Forced`,
+    // `SDH`) and repeat those titles per language, so the language tag is what
+    // tells `Full · RUS · SRT` from `Full · ENG · SRT`.
+    if let Some(tag) = language_tag(title, lang) {
+        parts.push(tag);
+    }
 
     let format = subtitle_format::preset_format(codec, external_filename);
     if let Some(label) = format.label() {
@@ -112,6 +113,38 @@ pub fn subtitle_track_label(
     }
 
     parts.join(" · ")
+}
+
+/// The language tag a titled track adds after its name: the language code in
+/// capitals, unless there is no real title (the code is then the name itself)
+/// or a word of the title already starts with the code (`English` for `eng`,
+/// `Russian (SDH)` for `ru`). Matching word starts, not substrings, keeps a
+/// `Commentary` track from swallowing `en`.
+fn language_tag(title: Option<&str>, lang: Option<&str>) -> Option<String> {
+    let title = clean(title)?;
+    let lang = clean(lang)?.to_lowercase();
+    // ISO 639-2 `und` (undetermined) and `zxx` (no linguistic content) name
+    // no language: mpv reports `und` for an untagged sidecar.
+    if matches!(lang.as_str(), "und" | "zxx") {
+        return None;
+    }
+    let spelled_out = title
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.to_lowercase().starts_with(&lang));
+    (!spelled_out).then(|| lang.to_uppercase())
+}
+
+/// For rows of one switcher list, given as `(track id, label)`, the suffix
+/// each row needs so no two rows read the same: `Some("#<id>")` for every row
+/// whose label another row also has, `None` otherwise. mpv track ids are
+/// unique per kind, so the suffixed labels are always distinct.
+pub fn duplicate_label_suffixes(rows: &[(i64, &str)]) -> Vec<Option<String>> {
+    rows.iter()
+        .map(|(id, label)| {
+            let shared = rows.iter().filter(|(_, other)| other == label).count() > 1;
+            shared.then(|| format!("#{id}"))
+        })
+        .collect()
 }
 
 fn subtitle_codec_label(codec: &str) -> String {
@@ -297,6 +330,60 @@ mod tests {
                 "{codec} should not be tagged Image: {label}"
             );
         }
+    }
+
+    #[test]
+    fn subtitle_labels_name_the_language_of_variant_titled_tracks() {
+        // #1001: a release with Forced/Full/SDH per language.
+        let label = |id, title, lang| {
+            subtitle_track_label(
+                id,
+                Some(title),
+                Some(lang),
+                Some("subrip"),
+                None,
+                false,
+                false,
+            )
+        };
+        assert_eq!(label(3, "Forced", "rus"), "Forced · RUS · SRT");
+        assert_eq!(label(4, "Full", "rus"), "Full · RUS · SRT");
+        assert_eq!(label(7, "Full", "eng"), "Full · ENG · SRT");
+        assert_eq!(label(9, "Full", "ukr"), "Full · UKR · SRT");
+        // A title that already spells the language out is not tagged again.
+        assert_eq!(label(2, "English", "eng"), "English · SRT");
+        assert_eq!(label(5, "Russian (SDH)", "ru"), "Russian (SDH) · SRT");
+        assert_eq!(label(6, "Hebrew", "he"), "Hebrew · SRT");
+        // An undetermined language is no language.
+        assert_eq!(label(10, "Subtitles", "und"), "Subtitles · SRT");
+        // An untitled track is named by its code and not tagged twice.
+        assert_eq!(
+            subtitle_track_label(8, None, Some("rus"), Some("subrip"), None, false, false),
+            "rus · SRT"
+        );
+    }
+
+    #[test]
+    fn a_language_code_inside_a_word_of_the_title_still_gets_a_tag() {
+        assert_eq!(
+            audio_track_label(2, Some("Commentary"), Some("en"), None, None),
+            "Commentary · EN"
+        );
+    }
+
+    #[test]
+    fn duplicate_labels_get_the_track_id_and_unique_ones_stay_bare() {
+        let rows = [
+            (3, "Full · SRT"),
+            (4, "Forced · RUS · SRT"),
+            (5, "Full · SRT"),
+            (6, "SDH · SRT"),
+        ];
+        assert_eq!(
+            duplicate_label_suffixes(&rows),
+            [Some("#3".to_owned()), None, Some("#5".to_owned()), None]
+        );
+        assert_eq!(duplicate_label_suffixes(&[]), Vec::<Option<String>>::new());
     }
 
     #[test]
