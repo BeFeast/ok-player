@@ -29,9 +29,9 @@ final class KaraokeController: NSObject {
 
     override init() {
         super.init()
-        strip.onCancel = { [weak self] in self?.cancel() }
-        strip.onRetry = { [weak self] in self?.start() }
-        strip.onMode = { [weak self] mode in self?.setMode(mode) }
+        strip.onCancel = { [weak self] in _ = self?.cancel() }
+        strip.onRetry = { [weak self] in _ = self?.start() }
+        strip.onMode = { [weak self] mode in _ = self?.setMode(mode) }
     }
 
     func sessionChanged(snapshot: SessionSnapshot, batch: EventBatch) {
@@ -63,7 +63,7 @@ final class KaraokeController: NSObject {
     }
 
     @objc private func buttonPressed() {
-        primaryAction()
+        _ = primaryAction()
     }
 
     /// The Karaoke button: start (or retry) a job, or switch between the instrumental and
@@ -168,7 +168,7 @@ final class KaraokeStripView: NSView {
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
         modeControl.setAccessibilityLabel("Karaoke audio")
-        [titleLabel, detailLabel, progressBar, actionButton, modeControl].forEach(addSubview)
+        ([titleLabel, detailLabel, progressBar, actionButton, modeControl] as [NSView]).forEach(addSubview)
     }
 
     convenience init() { self.init(frame: .zero) }

@@ -81,7 +81,7 @@ extension VerifyRun {
 
         case .karaokeToggleOriginal:
             strip.modeControl.selectedSegment = 0
-            strip.modeControl.sendAction(strip.modeControl.action, to: strip.modeControl.target)
+            _ = strip.modeControl.sendAction(strip.modeControl.action, to: strip.modeControl.target)
             try await wait("Original selected: the file's own audio track plays again") {
                 karaoke.displayed.mode == .original && self.instrumentalTrack?.selected == false &&
                     self.snapshot.tracks.contains { $0.kind == .audio && !$0.external && $0.selected } &&

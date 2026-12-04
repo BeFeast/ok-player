@@ -862,13 +862,7 @@ impl Session {
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
                 }
-                let karaoke_source = state.karaoke.view().source;
-                if state.karaoke.observe(
-                    karaoke_source.as_ref(),
-                    karaoke_source.is_some(),
-                    None,
-                    private,
-                ) {
+                if state.karaoke.set_private(private) {
                     state.queue.push_once(Event::KaraokeChanged {});
                 }
                 if state.replay_cache.set_private(private) {

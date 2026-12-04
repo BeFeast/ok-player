@@ -121,9 +121,9 @@ pub fn cache_key(path: &Path) -> io::Result<String> {
         .map_or(0, |since| since.as_nanos());
     let mut hasher = Sha256::new();
     hasher.update(path.to_string_lossy().as_bytes());
-    hasher.update([0]);
+    hasher.update([0u8]);
     hasher.update(metadata.len().to_le_bytes());
-    hasher.update([0]);
+    hasher.update([0u8]);
     hasher.update(modified.to_le_bytes());
     let digest = hasher.finalize();
     Ok(digest

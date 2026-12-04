@@ -309,6 +309,7 @@ impl SessionHistory {
             | Command::SetPlaybackSettings { .. }
             | Command::AudioSettings { .. }
             | Command::Lyrics { .. }
+            | Command::Karaoke { .. }
             | Command::ConfigureUrlResolver { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }

@@ -20,8 +20,8 @@ use okp_core::karaoke::{
 use okp_core::lrclib::{LyricsOrigin, ResolvedLyrics, ResolvedLyricsStatus};
 use serde::{Deserialize, Serialize};
 
-use okp_core::player::TrackKind;
 use okp_mpv::Track;
+use okp_mpv::TrackKind;
 
 use crate::protocol::{DispatchResult, MediaSource, RejectReason, SourceKind};
 
@@ -252,6 +252,13 @@ impl SessionKaraoke {
         };
         self.source = next;
         true
+    }
+
+    /// Private Session toggled; returns whether the view changed.
+    pub(crate) fn set_private(&mut self, private_session: bool) -> bool {
+        let changed = self.private_session != private_session;
+        self.private_session = private_session;
+        changed
     }
 
     fn reset(&mut self) {
