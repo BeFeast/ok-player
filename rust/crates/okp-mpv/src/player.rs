@@ -211,6 +211,8 @@ pub struct PlaybackState {
     pub duration: Option<f64>,
     pub paused: bool,
     pub volume: Option<f64>,
+    /// libmpv's audio `mute` flag, which `--mute` or a `set_mute` turns on.
+    pub mute: bool,
     pub speed: Option<f64>,
     /// Seconds currently cached ahead of the playhead. Observed by the event
     /// pump so shells can render a buffered timeline without a UI-thread read.
@@ -481,6 +483,7 @@ impl RawReader {
             duration: self.get_double("duration")?,
             paused: self.get_flag("pause")?.unwrap_or(false),
             volume: self.get_double("volume")?,
+            mute: self.get_flag("mute")?.unwrap_or(false),
             speed: self.get_double("speed")?,
             cache_duration: self
                 .get_double("demuxer-cache-duration")?
@@ -916,6 +919,12 @@ impl RawReader {
                 .map(|value| value.to_string()),
         );
         stats.add_option(
+            "Delayed Frames",
+            self.get_i64("vo-delayed-frame-count")?
+                .filter(|value| *value >= 0)
+                .map(|value| value.to_string()),
+        );
+        stats.add_option(
             "Cache",
             self.get_double("demuxer-cache-duration")?
                 .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1198,6 +1207,11 @@ pub struct OpenGlRenderer {
     on_update: Box<RenderUpdate>,
     /// Swaps reported to libmpv through this context so far.
     swaps: u64,
+    /// Whether the last draw consumed a new video frame, as opposed to a
+    /// redraw of the current one or a display-sync repeat.
+    drew_new_frame: bool,
+    /// New video frames drawn and then presented through this context so far.
+    presented: u64,
 }
 
 impl fmt::Debug for OpenGlRenderer {
@@ -1206,6 +1220,7 @@ impl fmt::Debug for OpenGlRenderer {
             .debug_struct("OpenGlRenderer")
             .field("context", &self.context)
             .field("swaps", &self.swaps)
+            .field("presented", &self.presented)
             .finish_non_exhaustive()
     }
 }
@@ -1258,6 +1273,8 @@ impl OpenGlRenderer {
             context,
             on_update: Box::new(on_update),
             swaps: 0,
+            drew_new_frame: false,
+            presented: 0,
         };
         let callback_ctx = ptr::from_ref::<RenderUpdate>(&renderer.on_update)
             .cast_mut()
@@ -1287,7 +1304,14 @@ impl OpenGlRenderer {
     /// [`Self::report_swap`] once the result has been presented. A non-positive
     /// size draws nothing.
     pub fn draw(&mut self, width: i32, height: i32) -> Result<(), MpvError> {
-        render_context_frame(self.context, width, height)
+        self.drew_new_frame = false;
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+        let new_frame = next_frame_is_new(self.context);
+        render_context_frame(self.context, width, height)?;
+        self.drew_new_frame = new_frame;
+        Ok(())
     }
 
     /// Tell libmpv that the frame drawn last has been presented, so it can time
@@ -1300,8 +1324,38 @@ impl OpenGlRenderer {
         }
         .report_swap();
         self.swaps += 1;
+        if std::mem::take(&mut self.drew_new_frame) {
+            self.presented += 1;
+        }
         self.swaps
     }
+
+    /// New video frames presented through this context so far: draws that
+    /// consumed a frame libmpv queued (not a redraw or a display-sync repeat)
+    /// and were followed by [`Self::report_swap`]. A frame libmpv queued but
+    /// replaced before it was drawn is not counted, so this measures what
+    /// reached the screen rather than what was decoded.
+    pub fn presented_frames(&self) -> u64 {
+        self.presented
+    }
+}
+
+/// Whether the frame the next render call consumes is a new video frame. Reads
+/// render API metadata only, never a core property.
+fn next_frame_is_new(context: NonNull<ffi::mpv_render_context>) -> bool {
+    let mut info = ffi::mpv_render_frame_info::default();
+    let result = unsafe {
+        ffi::mpv_render_context_get_info(
+            context.as_ptr(),
+            ffi::mpv_render_param {
+                param_type: ffi::MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+                data: (&mut info as *mut ffi::mpv_render_frame_info).cast(),
+            },
+        )
+    };
+    result >= 0
+        && info.flags & ffi::MPV_RENDER_FRAME_INFO_PRESENT != 0
+        && info.flags & (ffi::MPV_RENDER_FRAME_INFO_REDRAW | ffi::MPV_RENDER_FRAME_INFO_REPEAT) == 0
 }
 
 impl Drop for OpenGlRenderer {

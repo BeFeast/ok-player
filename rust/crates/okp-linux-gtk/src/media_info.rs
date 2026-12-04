@@ -427,7 +427,7 @@ pub(crate) fn media_info_stats_sections(media_info: &MediaInfo) -> Vec<InfoSecti
     for row in playback.rows {
         let target = match row.label.as_str() {
             "Hardware Decode" | "Video Output" | "Scaler" | "Engine Tone Mapping" => &mut decode,
-            "A/V Sync" | "Dropped Frames" | "Cache" => &mut live,
+            "A/V Sync" | "Dropped Frames" | "Delayed Frames" | "Cache" => &mut live,
             _ => &mut display,
         };
         target.rows.push(row);

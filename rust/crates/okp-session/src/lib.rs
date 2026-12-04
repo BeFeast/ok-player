@@ -25,6 +25,7 @@ pub mod machine;
 mod media_download;
 pub mod open_paths;
 mod playlist;
+mod presentation;
 pub mod protocol;
 pub mod queue;
 pub mod reconcile;

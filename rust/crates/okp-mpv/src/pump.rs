@@ -44,6 +44,7 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     ("seekable", ffi::MPV_FORMAT_NONE),
     ("pause", ffi::MPV_FORMAT_NONE),
     ("volume", ffi::MPV_FORMAT_NONE),
+    ("mute", ffi::MPV_FORMAT_NONE),
     ("speed", ffi::MPV_FORMAT_NONE),
     ("demuxer-cache-duration", ffi::MPV_FORMAT_NONE),
     // Container frame rate for the seek/frame-step readout; changes on load.

@@ -140,9 +140,14 @@ fn split_statistics(section: &InfoSection, output: &mut Vec<InfoSection>) {
     let mut display = InfoSection::new("Display & Output");
     for row in section.rows.iter().filter(|row| reported_value(&row.value)) {
         let target = match row.label.as_str() {
-            "A/V Sync" | "Dropped Frames" | "Decoder Dropped Frames" | "Cache" | "Position" => {
-                &mut performance
-            }
+            "Presented FPS"
+            | "Presented Frames"
+            | "A/V Sync"
+            | "Dropped Frames"
+            | "Decoder Dropped Frames"
+            | "Delayed Frames"
+            | "Cache"
+            | "Position" => &mut performance,
             "Display FPS" | "Sync Mode" => &mut display,
             _ => &mut decode,
         };

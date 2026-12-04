@@ -396,8 +396,9 @@ impl PlayerMachine {
                     CommandOutcome::Rejected(RejectReason::NotFinite)
                 }
             }
-            // Mute is engine-global like volume. The engine does not report it back
-            // (OK Player owns every mute change), so the transition is applied here.
+            // Mute is engine-global like volume. The transition is applied here at
+            // once; the engine's own report (a mute it started with, or this
+            // change landing) arrives as `PropertyChange::Mute`.
             PlayerCommand::SetMute(muted) => {
                 self.snapshot.mute = *muted;
                 self.accept()

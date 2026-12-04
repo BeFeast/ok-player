@@ -127,6 +127,11 @@ struct State {
     /// The engine's pause flag as last observed. Pause is applied optimistically
     /// on dispatch, so only a change in the engine's report may override it.
     observed_paused: Option<bool>,
+    /// libmpv's mute flag as last observed. Mute is engine-global and applied
+    /// optimistically on dispatch, so, like pause, only a change in the
+    /// engine's report may override it. The first report carries a mute the
+    /// engine started with (`--start-muted`).
+    observed_mute: Option<bool>,
     audio_metadata: Option<AudioMetadata>,
     audio: AudioState,
     /// The engine's id for the current load, when it reports one. Events of an
@@ -457,6 +462,7 @@ impl Session {
                 queue: Coalescer::new(),
                 armed: true,
                 observed_paused: None,
+                observed_mute: None,
                 audio_metadata: None,
                 audio,
                 load: None,
@@ -4039,6 +4045,11 @@ impl State {
             )));
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::Speed(playback.speed)));
+        if self.observed_mute != Some(playback.mute) {
+            self.observed_mute = Some(playback.mute);
+            self.machine
+                .apply_event(PlayerEvent::Property(PropertyChange::Mute(playback.mute)));
+        }
         // Until the engine has loaded the current media, its per-file report
         // still describes the previous one.
         if !is_loaded(self.machine.machine().status()) {
@@ -4302,6 +4313,10 @@ mod tests {
             lock(&self.0.forwarded).push((command.clone(), request_id));
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
+            }
+            // libmpv reports its mute flag back, as the pump observes it.
+            if let Command::SetMute { muted } = command {
+                lock(&self.0.observation).playback.mute = *muted;
             }
             if matches!(command, Command::Open { .. } | Command::Close {}) {
                 lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState::default();
@@ -5339,6 +5354,42 @@ mod tests {
         ));
         assert!(session.snapshot().mute);
         assert_eq!(engine.forwarded(), vec![Command::SetMute { muted: true }]);
+    }
+
+    #[test]
+    fn an_engine_that_starts_muted_shows_muted_until_it_reports_otherwise() {
+        let state = Arc::new(FakeState::default());
+        {
+            let mut observation = lock(&state.observation);
+            observation.playback.volume = Some(100.0);
+            // `--start-muted` sets libmpv's mute option before any media.
+            observation.playback.mute = true;
+        }
+        let session = Session::with_engine(Box::new(FakeEngine(Arc::clone(&state))));
+        assert!(
+            wait_for(|| session.snapshot().mute),
+            "the first report shows muted"
+        );
+
+        // Reports that leave the flag alone keep it.
+        publish_and_settle(&state, |observation| {
+            observation.playback.volume = Some(90.0);
+        });
+        assert!(session.snapshot().mute);
+
+        // The first toggle clears libmpv's flag, and the report agrees.
+        assert!(matches!(
+            session.dispatch(&Command::ToggleMute {}),
+            DispatchResult::Accepted { .. }
+        ));
+        assert!(!session.snapshot().mute);
+        publish_and_settle(&state, |_| {});
+        assert!(!session.snapshot().mute);
+        assert_eq!(state.forwarded(), vec![Command::SetMute { muted: false }]);
+
+        // A mute libmpv turned on by itself shows too.
+        publish_and_settle(&state, |observation| observation.playback.mute = true);
+        assert!(session.snapshot().mute);
     }
 
     #[test]

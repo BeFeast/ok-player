@@ -1,6 +1,7 @@
 //! The engine seam: what the session needs from libmpv, and the libmpv adapter.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use okp_core::playlist::PlaylistItem;
 use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
@@ -11,6 +12,7 @@ use okp_mpv::{
     VideoDimensions,
 };
 
+use crate::presentation::{LogContext, PresentationMeter};
 use crate::protocol::{
     Command, EngineDiagnostics, MediaSource, RenderApi, SeekMode, SeekPrecision, SessionConfig,
     TrackKind, media_position, seek_seconds,
@@ -242,6 +244,10 @@ pub(crate) struct MpvEngine {
     last_clearance: Mutex<Option<(f64, f64)>>,
     base_subtitle_margin: i64,
     subtitle_margin: Mutex<i64>,
+    /// New video frames that reached the screen, from the render context's
+    /// count after each swap. Separate from `renderer` so a query never waits
+    /// for a draw.
+    presentation: Mutex<PresentationMeter>,
 }
 
 // SAFETY: the libmpv client API is thread-safe, and `Mpv` serialises its own
@@ -289,6 +295,7 @@ impl MpvEngine {
             last_clearance: Mutex::new(None),
             base_subtitle_margin,
             subtitle_margin: Mutex::new(base_subtitle_margin),
+            presentation: Mutex::new(PresentationMeter::from_env(Instant::now())),
         })
     }
 
@@ -340,6 +347,12 @@ impl MpvEngine {
         self.mpv
             .load_with_file_options(&target, &options)
             .map_err(|error| error.to_string())
+    }
+
+    fn presentation(&self) -> std::sync::MutexGuard<'_, PresentationMeter> {
+        self.presentation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn renderer(&self) -> std::sync::MutexGuard<'_, Option<OpenGlRenderer>> {
@@ -666,7 +679,25 @@ impl Engine for MpvEngine {
     }
 
     fn inspect_media_info(&self) -> Option<(i64, okp_mpv::MediaInfo)> {
-        self.mpv.inspect_media_info()
+        let (entry, mut info) = self.mpv.inspect_media_info()?;
+        // Only a shell that draws through the render context presents frames.
+        if self.renderer().is_some() {
+            let now = Instant::now();
+            let presentation = self.presentation();
+            match info
+                .sections
+                .iter_mut()
+                .find(|section| section.title == "Playback")
+            {
+                Some(section) => presentation.add_rows(section, now),
+                None => {
+                    let mut section = okp_core::media_info::InfoSection::new("Playback");
+                    presentation.add_rows(&mut section, now);
+                    info.sections.push(section);
+                }
+            }
+        }
+        Some((entry, info))
     }
 
     fn apply_audio_setting(&self, edit: &AudioSettingsEdit) -> Result<(), String> {
@@ -762,9 +793,24 @@ impl Engine for MpvEngine {
     }
 
     fn render_report_swap(&self) -> u64 {
-        self.renderer()
-            .as_mut()
-            .map_or(0, OpenGlRenderer::report_swap)
+        let (swaps, presented) = match self.renderer().as_mut() {
+            Some(renderer) => (renderer.report_swap(), renderer.presented_frames()),
+            None => return 0,
+        };
+        let now = Instant::now();
+        let mut presentation = self.presentation();
+        if presentation.sample(presented, now) && presentation.logging() {
+            let diagnostics = self.mpv.observed_playback_diagnostics();
+            presentation.write_line(
+                now,
+                LogContext {
+                    vo_drops: diagnostics.vo_drops,
+                    decoder_drops: diagnostics.decoder_drops,
+                    position: self.mpv.observed_playback_state().time_pos,
+                },
+            );
+        }
+        swaps
     }
 
     fn render_destroy(&self) {

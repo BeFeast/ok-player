@@ -1311,10 +1311,28 @@ final class SmokeRun {
 /// Starts the app. The `ok-player` executable target only calls this.
 public enum PlayerLauncher {
     static let startMutedArgument = "--start-muted"
+    /// Defaults key that turns on the presentation log, for acceptance runs:
+    /// `defaults write <bundle id> PresentationLog -bool YES`. The engine then
+    /// writes one line a second of presented video frames to
+    /// `~/Library/Logs/OK Player/presentation.log`. An `OKP_PRESENTATION_LOG`
+    /// set in the environment names the file instead.
+    static let presentationLogDefault = "PresentationLog"
+
+    /// Point the engine at the presentation log file when the defaults key asks
+    /// for it. Runs before the session, which reads the variable at start.
+    static func enablePresentationLogIfRequested(defaults: UserDefaults = .standard) {
+        guard defaults.bool(forKey: presentationLogDefault),
+              ProcessInfo.processInfo.environment["OKP_PRESENTATION_LOG"] == nil else { return }
+        let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/OK Player", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        setenv("OKP_PRESENTATION_LOG", logs.appendingPathComponent("presentation.log").path, 1)
+    }
 
     @MainActor
     public static func run() {
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
+        enablePresentationLogIfRequested()
         let application = NSApplication.shared
         // The app bundle is already registered as a regular application by
         // Launch Services. Promote only a bare executable run from the CLI.
