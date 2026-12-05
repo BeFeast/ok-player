@@ -39,6 +39,7 @@ serde_json = "1.0.150"
 sha2 = "0.11.0"
 tempfile = "3.23.0"
 thiserror = "2.0.17"
+tungstenite = { version = "0.29.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 ureq = "3.3.0"
 velopack = { version = "1.2.0", features = ["public-utils"] }
 zbus = "5.16.0"

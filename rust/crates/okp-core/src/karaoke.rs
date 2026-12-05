@@ -2,7 +2,8 @@
 //! separation service, the job runner that drives one upload to finished stems, and the app
 //! cache that makes the second request for the same file instant.
 //!
-//! The service contract (`POST /jobs/upload` multipart -> `GET /jobs/{id}/status` ->
+//! The service contract (`POST /jobs/upload` multipart -> live events on `WS /ws/{id}`, or
+//! `GET /jobs/{id}/status` polling when the socket is unavailable ->
 //! `GET /share/{job_token}/{karaoke.mp3|vocals.mp3|lyrics.lrc}`, `POST /jobs/{id}/cancel`)
 //! is the only thing this module knows about the service. The endpoint and the optional bearer
 //! token are user settings; no host ships in the app. Every network call goes through
@@ -10,6 +11,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +40,13 @@ pub const MAX_VOCAL_LEVEL: u8 = 100;
 pub const KARAOKE_USER_AGENT: &str = "OK Player karaoke";
 /// How often a running job's status is polled.
 pub const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Silence on the live progress socket after which the runner falls back to polling. The
+/// service sends a heartbeat every 5 s while a job runs.
+pub const LIVE_PROGRESS_STALL: Duration = Duration::from_secs(20);
+/// Longest single wait for a live progress frame, so a cancel is noticed promptly.
+pub const LIVE_PROGRESS_READ_SLICE: Duration = Duration::from_millis(250);
+/// Timeout of connecting to and upgrading the live progress socket.
+pub const LIVE_PROGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one job may run on the service before the player gives up on it.
 pub const JOB_DEADLINE: Duration = Duration::from_secs(20 * 60);
 /// Consecutive failed status polls tolerated before the service counts as unreachable.
@@ -289,8 +298,29 @@ pub enum TransportError {
     Io(String),
 }
 
+/// An open live progress channel (the service's per-job WebSocket).
+pub trait KaraokeEventStream: Send {
+    /// The next text frame. `Ok(None)` when nothing arrived within `wait`; an error when the
+    /// channel closed or broke.
+    fn next_text(&mut self, wait: Duration) -> Result<Option<String>, TransportError>;
+}
+
 /// Injectable HTTP transport for the karaoke service.
 pub trait KaraokeTransport: Send + Sync {
+    /// Open the live progress channel at `url` (`ws://` or `wss://`), with the same bearer
+    /// token as HTTP. Transports without live progress keep the default, and the runner polls.
+    fn open_events(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn KaraokeEventStream>, TransportError> {
+        let _ = (url, token, cancel);
+        Err(TransportError::Network(
+            "live progress is not available on this transport".to_owned(),
+        ))
+    }
+
     /// `POST` a multipart upload of `file` as field `file`, plus an optional `title` field.
     /// `progress(sent, total)` follows the request body bytes.
     fn upload(
@@ -484,7 +514,126 @@ impl UreqKaraokeTransport {
     }
 }
 
+type LiveSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+/// The live progress socket of [`UreqKaraokeTransport`].
+struct LiveEvents {
+    socket: LiveSocket,
+}
+
+impl LiveEvents {
+    fn tcp(&self) -> &TcpStream {
+        match self.socket.get_ref() {
+            tungstenite::stream::MaybeTlsStream::Rustls(stream) => &stream.sock,
+            tungstenite::stream::MaybeTlsStream::Plain(stream) => stream,
+            _ => unreachable!("only plain and rustls sockets are opened"),
+        }
+    }
+}
+
+impl KaraokeEventStream for LiveEvents {
+    fn next_text(&mut self, wait: Duration) -> Result<Option<String>, TransportError> {
+        use tungstenite::{Error, Message};
+        self.tcp()
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .map_err(|error| TransportError::Network(error.to_string()))?;
+        match self.socket.read() {
+            Ok(Message::Text(text)) => Ok(Some(text.as_str().to_owned())),
+            // Not part of the service's vocabulary: the caller treats it as a mismatch.
+            Ok(Message::Binary(_)) => Ok(Some(String::new())),
+            Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => Ok(None),
+            Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => Err(
+                TransportError::Network("the service closed the live progress socket".to_owned()),
+            ),
+            Err(Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(TransportError::Network(error.to_string())),
+        }
+    }
+}
+
+impl Drop for LiveEvents {
+    fn drop(&mut self) {
+        let _ = self
+            .tcp()
+            .set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = self.socket.close(None);
+        let _ = self.socket.flush();
+    }
+}
+
+fn open_live_socket(url: &str, token: Option<&str>) -> Result<LiveEvents, TransportError> {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::http::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
+
+    let network = |detail: String| TransportError::Network(detail);
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| network(error.to_string()))?;
+    let headers = request.headers_mut();
+    headers.insert(USER_AGENT, HeaderValue::from_static(KARAOKE_USER_AGENT));
+    if let Some(token) = token {
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| network("the token cannot be sent in a header".to_owned()))?;
+        headers.insert(AUTHORIZATION, value);
+    }
+    let uri = request.uri();
+    let secure = uri.scheme_str() == Some("wss");
+    let host = uri
+        .host()
+        .ok_or_else(|| network("no host in the live progress URL".to_owned()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let mut last = network(format!("{host} did not resolve"));
+    let mut connected = None;
+    for address in (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| network(error.to_string()))?
+    {
+        match TcpStream::connect_timeout(&address, LIVE_PROGRESS_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::TimedOut => last = TransportError::Timeout,
+            Err(error) => last = network(error.to_string()),
+        }
+    }
+    let stream = connected.ok_or(last)?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(LIVE_PROGRESS_CONNECT_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(LIVE_PROGRESS_CONNECT_TIMEOUT)))
+        .map_err(|error| network(error.to_string()))?;
+    let (socket, _response) = tungstenite::client_tls_with_config(request, stream, None, None)
+        .map_err(|error| match error {
+            tungstenite::HandshakeError::Interrupted(_) => TransportError::Timeout,
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
+                network(format!("upgrade refused with HTTP {}", response.status().as_u16()))
+            }
+            tungstenite::HandshakeError::Failure(error) => network(error.to_string()),
+        })?;
+    Ok(LiveEvents { socket })
+}
+
 impl KaraokeTransport for UreqKaraokeTransport {
+    fn open_events(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn KaraokeEventStream>, TransportError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(TransportError::Cancelled);
+        }
+        open_live_socket(url, token).map(|events| Box::new(events) as Box<dyn KaraokeEventStream>)
+    }
+
     fn upload(
         &self,
         url: &str,
@@ -614,6 +763,8 @@ pub enum KaraokeJobStatus {
     Downloading,
     Separating,
     Transcribing,
+    /// Sent only on the live channel, between the GPU work and completion.
+    Finalizing,
     Completed,
     Failed,
     Cancelled,
@@ -630,6 +781,7 @@ impl KaraokeJobStatus {
             Self::Downloading => "Preparing the upload",
             Self::Separating => "Separating vocals and instruments",
             Self::Transcribing => "Syncing lyrics",
+            Self::Finalizing => "Finishing up",
             Self::Completed => "Finished",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
@@ -1014,6 +1166,7 @@ pub fn run_job(
     let mut job = parse_job(&uploaded.body)?;
     let started = Instant::now();
     let mut failures = 0u32;
+    let mut live = open_live_progress(base, token, &job, transport, cancel);
     loop {
         if cancel.load(Ordering::Acquire) {
             cancel_remote(base, token, job.id, transport);
@@ -1038,6 +1191,19 @@ pub fn run_job(
         if started.elapsed() > JOB_DEADLINE {
             cancel_remote(base, token, job.id, transport);
             return Err(KaraokeFailure::TimedOut);
+        }
+        if let Some(stream) = live.as_mut() {
+            match await_live_event(stream.as_mut(), &mut job, cancel, started) {
+                LiveStep::Changed => continue,
+                LiveStep::Fallback(reason) => {
+                    eprintln!(
+                        "Karaoke live progress for job {} unavailable ({reason}); polling the job status every {} s",
+                        job.id,
+                        STATUS_POLL_INTERVAL.as_secs()
+                    );
+                    live = None;
+                }
+            }
         }
         sleep(STATUS_POLL_INTERVAL);
         match transport.request(
@@ -1080,6 +1246,143 @@ pub fn run_job(
         let _ = fs::remove_dir_all(&staging);
     }
     result
+}
+
+/// The service's live progress URL for a job (`http` -> `ws`, `https` -> `wss`).
+fn live_progress_url(base: &str, job_id: u64) -> Option<String> {
+    let rest = base
+        .strip_prefix("https://")
+        .map(|rest| ("wss://", rest))
+        .or_else(|| base.strip_prefix("http://").map(|rest| ("ws://", rest)))?;
+    Some(format!("{}{}/ws/{job_id}", rest.0, rest.1))
+}
+
+/// Open the job's live progress socket, or `None` (one log line) to poll instead.
+fn open_live_progress(
+    base: &str,
+    token: Option<&str>,
+    job: &KaraokeJob,
+    transport: &dyn KaraokeTransport,
+    cancel: &AtomicBool,
+) -> Option<Box<dyn KaraokeEventStream>> {
+    if matches!(
+        job.status,
+        KaraokeJobStatus::Completed | KaraokeJobStatus::Failed | KaraokeJobStatus::Cancelled
+    ) {
+        return None;
+    }
+    let url = live_progress_url(base, job.id)?;
+    match transport.open_events(&url, token, cancel) {
+        Ok(stream) => Some(stream),
+        Err(TransportError::Cancelled) => None,
+        Err(error) => {
+            let reason = match error {
+                TransportError::Network(detail) | TransportError::Io(detail) => detail,
+                other => format!("{other:?}"),
+            };
+            eprintln!(
+                "Karaoke live progress for job {} unavailable ({reason}); polling the job status every {} s",
+                job.id,
+                STATUS_POLL_INTERVAL.as_secs()
+            );
+            None
+        }
+    }
+}
+
+enum LiveStep {
+    /// The job changed, or the runner must look at cancel or the deadline.
+    Changed,
+    /// The socket broke, went silent or spoke another protocol: poll instead.
+    Fallback(String),
+}
+
+/// One event of the service's live progress vocabulary (`stage_change`, `heartbeat`,
+/// `cost_update`, `error`).
+#[derive(Deserialize)]
+struct LiveEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    job_id: Option<u64>,
+    #[serde(default)]
+    status: Option<KaraokeJobStatus>,
+    #[serde(default)]
+    progress: Option<i64>,
+    #[serde(default)]
+    stage_note: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Apply one live frame to `job`. `Ok(true)` when the job changed; `Err` on a frame that does
+/// not follow the protocol (or an `error` event, such as a job the socket may not see).
+fn apply_live_event(text: &str, job: &mut KaraokeJob) -> Result<bool, String> {
+    let event: LiveEvent = serde_json::from_str(text)
+        .map_err(|_| "the service sent an unreadable progress frame".to_owned())?;
+    if event.job_id.is_some_and(|id| id != job.id) {
+        return Ok(false);
+    }
+    match event.kind.as_str() {
+        "stage_change" | "heartbeat" => {
+            let status = event
+                .status
+                .ok_or_else(|| format!("a {} frame without a status", event.kind))?;
+            let before = (job.status, job.progress, job.stage_note.clone());
+            job.status = status;
+            if event.progress.is_some() {
+                job.progress = event.progress;
+            }
+            if event.kind == "stage_change" {
+                job.stage_note = event.stage_note;
+                job.error = event.error;
+            }
+            Ok(before != (job.status, job.progress, job.stage_note.clone()))
+        }
+        "error" => Err(format!(
+            "the service reported: {}",
+            event.error.unwrap_or_default()
+        )),
+        _ => Ok(false),
+    }
+}
+
+/// Wait for the next live change of `job`, falling back when the socket fails.
+fn await_live_event(
+    stream: &mut dyn KaraokeEventStream,
+    job: &mut KaraokeJob,
+    cancel: &AtomicBool,
+    started: Instant,
+) -> LiveStep {
+    let mut last_frame = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) || started.elapsed() > JOB_DEADLINE {
+            return LiveStep::Changed;
+        }
+        match stream.next_text(LIVE_PROGRESS_READ_SLICE) {
+            Ok(None) => {
+                if last_frame.elapsed() > LIVE_PROGRESS_STALL {
+                    return LiveStep::Fallback(format!(
+                        "no event for {} s",
+                        LIVE_PROGRESS_STALL.as_secs()
+                    ));
+                }
+            }
+            Ok(Some(text)) => {
+                last_frame = Instant::now();
+                match apply_live_event(&text, job) {
+                    Ok(true) => return LiveStep::Changed,
+                    Ok(false) => {}
+                    Err(reason) => return LiveStep::Fallback(reason),
+                }
+            }
+            Err(TransportError::Cancelled) => return LiveStep::Changed,
+            Err(TransportError::Network(detail) | TransportError::Io(detail)) => {
+                return LiveStep::Fallback(detail);
+            }
+            Err(other) => return LiveStep::Fallback(format!("{other:?}")),
+        }
+    }
 }
 
 fn download_stems(
@@ -1176,9 +1479,57 @@ mod tests {
         downloads: Mutex<Vec<(String, u16, Vec<u8>)>>,
         log: Mutex<Vec<String>>,
         cancel_after_upload: Option<&'static AtomicBool>,
+        /// Scripted live progress frames; `None` = no live channel (the default transport).
+        live: Mutex<Option<VecDeque<LiveFrame>>>,
+        /// Raised when the live script reaches [`CANCEL_MARKER`].
+        live_cancel: Option<&'static AtomicBool>,
+    }
+
+    type LiveFrame = Result<Option<String>, TransportError>;
+
+    /// A scripted live channel; `cancel` is raised when the script reaches a `Cancel` marker.
+    struct ScriptedEvents {
+        frames: VecDeque<LiveFrame>,
+        cancel: Option<&'static AtomicBool>,
+    }
+
+    const CANCEL_MARKER: &str = "<cancel>";
+
+    impl KaraokeEventStream for ScriptedEvents {
+        fn next_text(&mut self, _wait: Duration) -> Result<Option<String>, TransportError> {
+            match self.frames.pop_front() {
+                Some(Ok(Some(text))) if text == CANCEL_MARKER => {
+                    if let Some(flag) = self.cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    Ok(None)
+                }
+                Some(frame) => frame,
+                None => Err(TransportError::Network("script ended".to_owned())),
+            }
+        }
     }
 
     impl KaraokeTransport for Stub {
+        fn open_events(
+            &self,
+            url: &str,
+            token: Option<&str>,
+            _cancel: &AtomicBool,
+        ) -> Result<Box<dyn KaraokeEventStream>, TransportError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("WS {url} token={}", token.unwrap_or("-")));
+            match self.live.lock().unwrap().take() {
+                Some(frames) => Ok(Box::new(ScriptedEvents {
+                    frames,
+                    cancel: self.live_cancel,
+                })),
+                None => Err(TransportError::Network("upgrade refused with HTTP 404".to_owned())),
+            }
+        }
+
         fn upload(
             &self,
             url: &str,
@@ -1471,6 +1822,251 @@ mod tests {
         );
     }
 
+    fn stage(status: &str, progress: i64, note: &str) -> LiveFrame {
+        let note = if note.is_empty() {
+            "null".to_owned()
+        } else {
+            format!("\"{note}\"")
+        };
+        Ok(Some(format!(
+            r#"{{"type":"stage_change","job_id":7,"status":"{status}","progress":{progress},"stage_note":{note},"error":null,"ts":"2026-12-05T10:00:00+00:00"}}"#
+        )))
+    }
+
+    fn heartbeat(status: &str, progress: i64) -> LiveFrame {
+        Ok(Some(format!(
+            r#"{{"type":"heartbeat","job_id":7,"status":"{status}","progress":{progress},"ts":"2026-12-05T10:00:05+00:00"}}"#
+        )))
+    }
+
+    fn stems_downloads(stub: &Stub) {
+        stub.downloads.lock().unwrap().extend([
+            ("/share/tok_7/karaoke.mp3".to_owned(), 200, b"instrumental".to_vec()),
+            ("/share/tok_7/vocals.mp3".to_owned(), 200, b"vocals".to_vec()),
+        ]);
+    }
+
+    fn status_polls(stub: &Stub) -> usize {
+        stub.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("GET ") && line.ends_with("/status"))
+            .count()
+    }
+
+    #[test]
+    fn live_progress_url_follows_the_service_scheme() {
+        assert_eq!(
+            live_progress_url("https://karaoke.example", 715).as_deref(),
+            Some("wss://karaoke.example/ws/715")
+        );
+        assert_eq!(
+            live_progress_url("http://127.0.0.1:9/base", 7).as_deref(),
+            Some("ws://127.0.0.1:9/base/ws/7")
+        );
+        assert_eq!(live_progress_url("ftp://x", 7), None);
+    }
+
+    #[test]
+    fn live_progress_drives_the_job_without_status_polls() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        *stub.live.lock().unwrap() = Some(VecDeque::from([
+            // Replay of the current state on connect: nothing new.
+            stage("queued", 0, ""),
+            Ok(None),
+            stage("separating", 40, "Separating stems"),
+            heartbeat("separating", 40),
+            Ok(Some(
+                r#"{"type":"cost_update","job_id":7,"vast_cost":0.01,"vast_instance_id":null,"phase":"provisioned","ts":"x"}"#
+                    .to_owned(),
+            )),
+            // Another job's frame on a shared feed is ignored.
+            Ok(Some(
+                r#"{"type":"stage_change","job_id":8,"status":"failed","progress":0,"error":"other"}"#
+                    .to_owned(),
+            )),
+            stage("transcribing", 80, ""),
+            stage("finalizing", 95, ""),
+            stage("completed", 100, ""),
+        ]));
+        stems_downloads(&stub);
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let seen = Mutex::new(Vec::new());
+        let stems = run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|event| {
+            if let KaraokeProgress::Processing {
+                status, percent, ..
+            } = event
+            {
+                seen.lock().unwrap().push((status, percent));
+            }
+        })
+        .unwrap();
+        assert!(stems.instrumental.is_file());
+        assert_eq!(status_polls(&stub), 0, "{:?}", stub.log.lock().unwrap());
+        assert!(
+            stub.log
+                .lock()
+                .unwrap()
+                .contains(&"WS ws://127.0.0.1:9/ws/7 token=secret".to_owned())
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (KaraokeJobStatus::Queued, Some(40)),
+                (KaraokeJobStatus::Queued, Some(0)),
+                (KaraokeJobStatus::Separating, Some(40)),
+                (KaraokeJobStatus::Transcribing, Some(80)),
+                (KaraokeJobStatus::Finalizing, Some(95)),
+                (KaraokeJobStatus::Completed, Some(100)),
+            ]
+        );
+        assert_eq!(KaraokeJobStatus::Finalizing.label(), "Finishing up");
+    }
+
+    #[test]
+    fn a_dropped_live_channel_falls_back_to_polling_and_completes() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        *stub.live.lock().unwrap() = Some(VecDeque::from([
+            stage("separating", 40, ""),
+            Err(TransportError::Network("connection reset".to_owned())),
+        ]));
+        stub.requests
+            .lock()
+            .unwrap()
+            .extend([job("separating", "null"), job("completed", "null")]);
+        stems_downloads(&stub);
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let sleeps = Mutex::new(0);
+        run_job(
+            &request,
+            &stub,
+            &AtomicBool::new(false),
+            &|interval| {
+                assert_eq!(interval, STATUS_POLL_INTERVAL);
+                *sleeps.lock().unwrap() += 1;
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(status_polls(&stub), 2);
+        assert_eq!(*sleeps.lock().unwrap(), 2);
+        assert!(cache.read(&key).is_some());
+    }
+
+    #[test]
+    fn a_protocol_mismatch_or_refused_upgrade_falls_back_to_polling() {
+        for frames in [
+            Some(VecDeque::from([Ok(Some("<html>proxy</html>".to_owned()))])),
+            Some(VecDeque::from([Ok(Some(
+                r#"{"type":"error","job_id":7,"error":"job not found","ts":"x"}"#.to_owned(),
+            ))])),
+            Some(VecDeque::from([Ok(Some(
+                r#"{"type":"stage_change","job_id":7,"progress":5}"#.to_owned(),
+            ))])),
+            None,
+        ] {
+            let (_dir, media, cache, key) = fixture();
+            let stub = Stub::default();
+            *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+            *stub.live.lock().unwrap() = frames;
+            stub.requests
+                .lock()
+                .unwrap()
+                .push_back(job("completed", "null"));
+            stems_downloads(&stub);
+            let config = config();
+            let request = KaraokeJobRequest {
+                media: &media,
+                title: None,
+                config: &config,
+                cache: &cache,
+                cache_key: &key,
+                allow_network: true,
+            };
+            run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
+            assert_eq!(status_polls(&stub), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_job_on_the_live_channel_reports_the_service_error() {
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub::default();
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        *stub.live.lock().unwrap() = Some(VecDeque::from([Ok(Some(
+            r#"{"type":"stage_change","job_id":7,"status":"failed","progress":40,"stage_note":null,"error":"GPU worker crashed","ts":"x"}"#
+                .to_owned(),
+        ))]));
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let error =
+            run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap_err();
+        assert_eq!(error, KaraokeFailure::JobFailed("GPU worker crashed".to_owned()));
+        assert_eq!(status_polls(&stub), 0);
+    }
+
+    #[test]
+    fn cancel_while_following_live_progress_cancels_the_remote_job() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let (_dir, media, cache, key) = fixture();
+        let stub = Stub {
+            live_cancel: Some(&CANCEL),
+            ..Stub::default()
+        };
+        *stub.upload.lock().unwrap() = Some(job("queued", "null"));
+        *stub.live.lock().unwrap() = Some(VecDeque::from([
+            stage("separating", 40, ""),
+            Ok(Some(CANCEL_MARKER.to_owned())),
+            Ok(None),
+        ]));
+        let config = config();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: None,
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let error = run_job(&request, &stub, &CANCEL, &|_| {}, &|_| {}).unwrap_err();
+        assert_eq!(error, KaraokeFailure::Cancelled);
+        assert!(
+            stub.log
+                .lock()
+                .unwrap()
+                .contains(&"POST http://127.0.0.1:9/jobs/7/cancel".to_owned())
+        );
+        assert_eq!(status_polls(&stub), 0, "{:?}", stub.log.lock().unwrap());
+    }
+
     #[test]
     fn honest_failures_before_and_at_upload() {
         let (_dir, media, cache, key) = fixture();
@@ -1594,6 +2190,94 @@ mod tests {
             "cancel returned promptly"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn live_socket_sends_the_bearer_token_reads_frames_and_reports_the_close() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
+                let header = |name: &str| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                seen_tx
+                    .send((
+                        request.uri().path().to_owned(),
+                        header("authorization"),
+                        header("user-agent"),
+                        header("origin"),
+                    ))
+                    .unwrap();
+                Ok(response)
+            })
+            .unwrap();
+            socket
+                .send(tungstenite::Message::text(r#"{"type":"heartbeat","job_id":7}"#))
+                .unwrap();
+            go_rx.recv().unwrap();
+            socket.close(None).unwrap();
+            // Drain until the client acknowledges the close.
+            while socket.read().is_ok() {}
+        });
+
+        let cancel = AtomicBool::new(false);
+        let mut events = UreqKaraokeTransport
+            .open_events(&format!("ws://127.0.0.1:{port}/ws/7"), Some("secret"), &cancel)
+            .unwrap();
+        assert_eq!(
+            seen_rx.recv().unwrap(),
+            (
+                "/ws/7".to_owned(),
+                "Bearer secret".to_owned(),
+                KARAOKE_USER_AGENT.to_owned(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            events.next_text(Duration::from_secs(5)).unwrap().as_deref(),
+            Some(r#"{"type":"heartbeat","job_id":7}"#)
+        );
+        let started = Instant::now();
+        assert_eq!(events.next_text(Duration::from_millis(150)).unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "a quiet socket times out");
+        go_tx.send(()).unwrap();
+        let mut closed = None;
+        for _ in 0..40 {
+            match events.next_text(Duration::from_millis(100)) {
+                Ok(_) => {}
+                Err(error) => {
+                    closed = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(closed, Some(TransportError::Network(_))), "{closed:?}");
+        drop(events);
+        server.join().unwrap();
+
+        // Nothing listening: the open fails, and the runner would poll.
+        let refused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = refused.local_addr().unwrap().port();
+        drop(refused);
+        assert!(
+            UreqKaraokeTransport
+                .open_events(&format!("ws://127.0.0.1:{dead}/ws/7"), None, &cancel)
+                .is_err()
+        );
     }
 
     #[test]
