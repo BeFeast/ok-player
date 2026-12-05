@@ -21,17 +21,26 @@ final class KaraokeTests: XCTestCase {
         "karaoke/query-reply-service-connected.json",
         "karaoke/query-reply-service-not-set-up.json",
         "karaoke/service-enums.json",
+        "karaoke/command-set-vocal-level.json",
+        "karaoke/query-reply-blend.json",
+        "karaoke/query-reply-no-vocals.json",
     ]
 
     private static let source = MediaSource(kind: .local, location: "/Users/example/Music/Neon Skyline.mp3")
 
     private func view(_ state: KaraokeState, mode: KaraokeMode = .original, message: String? = nil,
                       detail: String? = nil, progress: Double? = nil, canStart: Bool = false,
-                      canCancel: Bool = false, hasLyrics: Bool = false) -> KaraokeSnapshot {
+                      canCancel: Bool = false, hasLyrics: Bool = false, hasVocals: Bool = false,
+                      vocalLevel: Int = 0, canBlend: Bool = false, blendNote: String? = nil,
+                      audioGraph: String? = nil) -> KaraokeSnapshot {
         KaraokeSnapshot(source: Self.source, state: state, mode: mode, message: message, detail: detail,
                         progress: progress, canStart: canStart, canCancel: canCancel, hasLyrics: hasLyrics,
-                        hasVocals: false, configured: true, privateSession: false)
+                        hasVocals: hasVocals, configured: true, privateSession: false, vocalLevel: vocalLevel,
+                        canBlend: canBlend, blendNote: blendNote, audioGraph: audioGraph)
     }
+
+    private static let mix50 =
+        "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]"
 
     func testGoldenKaraokeProtocolDocumentsRoundTrip() throws {
         let commands: [(String, Command)] = [
@@ -40,6 +49,7 @@ final class KaraokeTests: XCTestCase {
             ("karaoke/command-set-mode.json", .karaoke(action: .setMode(mode: .original))),
             ("karaoke/command-configure.json", .karaoke(action: .configure(
                 serviceUrl: "http://127.0.0.1:41235", token: "verify-token"))),
+            ("karaoke/command-set-vocal-level.json", .karaoke(action: .setVocalLevel(level: 50))),
         ]
         for (name, command) in commands {
             let envelope = CommandEnvelope(command: command)
@@ -57,6 +67,12 @@ final class KaraokeTests: XCTestCase {
                                                      hasLyrics: true)),
             ("karaoke/query-reply-failed.json", view(.failed, message: "Karaoke service is unreachable",
                                                       detail: "connection refused", canStart: true)),
+            ("karaoke/query-reply-blend.json", view(.ready, mode: .instrumental, message: "Karaoke ready",
+                                                     hasLyrics: true, hasVocals: true, vocalLevel: 50,
+                                                     canBlend: true, audioGraph: Self.mix50)),
+            ("karaoke/query-reply-no-vocals.json", view(.ready, mode: .instrumental, message: "Karaoke ready",
+                                                         hasLyrics: true, vocalLevel: 50,
+                                                         blendNote: "No vocals stem for this track · vocal blend is off")),
         ]
         for (name, snapshot) in replies {
             let reply = QueryReply(schemaVersion: SessionJSON.schemaVersion, result: .karaoke(karaoke: snapshot))
@@ -119,6 +135,57 @@ final class KaraokeTests: XCTestCase {
         XCTAssertEqual(controller.strip.detailLabel.stringValue, "worker crashed")
         XCTAssertEqual(controller.strip.actionButton.title, "Try Again")
         XCTAssertTrue(controller.strip.progressBar.isHidden)
+    }
+
+    func testVocalLevelRowFollowsTheSessionState() {
+        _ = NSApplication.shared
+        let controller = KaraokeController()
+        var reply = view(.processing, message: "Separating vocals and instruments", progress: 0.4, canCancel: true)
+        var sent: [Command] = []
+        controller.query = { _ in .karaoke(karaoke: reply) }
+        controller.dispatch = { command in sent.append(command); return .applied }
+        let strip = controller.strip
+        var reflows = 0
+        controller.onStripVisibilityChange = { reflows += 1 }
+
+        controller.refresh()
+        XCTAssertTrue(strip.vocalSlider.isHidden, "no level row while a job runs")
+        XCTAssertEqual(strip.preferredHeight, KaraokeStripView.height)
+
+        reflows = 0
+        reply = view(.ready, mode: .instrumental, message: "Karaoke ready", hasLyrics: true, hasVocals: true,
+                     vocalLevel: 0, canBlend: true)
+        controller.refresh()
+        XCTAssertEqual(reflows, 1, "the taller ready strip reflows the music layout")
+        XCTAssertEqual(strip.preferredHeight, KaraokeStripView.height + KaraokeStripView.blendRowHeight)
+        XCTAssertFalse(strip.vocalSlider.isHidden)
+        XCTAssertTrue(strip.vocalSlider.isEnabled)
+        XCTAssertTrue(strip.blendNoteLabel.isHidden)
+        XCTAssertEqual(strip.vocalValueLabel.stringValue, "0%")
+        XCTAssertFalse(strip.vocalSlider.isContinuous, "one engine graph rebuild per gesture")
+
+        strip.vocalSlider.doubleValue = 48.7
+        _ = strip.vocalSlider.sendAction(strip.vocalSlider.action, to: strip.vocalSlider.target)
+        XCTAssertEqual(sent.last, .karaoke(action: .setVocalLevel(level: 50)))
+
+        reply = view(.ready, mode: .original, message: "Karaoke ready", hasLyrics: true, hasVocals: true,
+                     vocalLevel: 50, canBlend: false, audioGraph: "[aid1]anull[ao]")
+        controller.refresh()
+        XCTAssertFalse(strip.vocalSlider.isEnabled, "the level only acts on the instrumental")
+        XCTAssertEqual(strip.vocalSlider.integerValue, 50)
+        XCTAssertEqual(strip.vocalValueLabel.stringValue, "50%")
+
+        reply = view(.ready, mode: .instrumental, message: "Karaoke ready", hasLyrics: true, vocalLevel: 50,
+                     blendNote: "No vocals stem for this track · vocal blend is off")
+        controller.refresh()
+        XCTAssertTrue(strip.vocalSlider.isHidden)
+        XCTAssertFalse(strip.blendNoteLabel.isHidden)
+        XCTAssertEqual(strip.blendNoteLabel.stringValue, "No vocals stem for this track · vocal blend is off")
+
+        controller.allowsBlend = false
+        let count = sent.count
+        XCTAssertNil(controller.setVocalLevel(30))
+        XCTAssertEqual(sent.count, count, "the negative control sends nothing")
     }
 
     func testGoldenKaraokeServiceDocumentsRoundTrip() throws {

@@ -236,6 +236,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         music.view.karaokeStrip = karaoke.strip
         karaoke.button = music.view.karaoke
         karaoke.allowsCancel = verification?.control != "karaoke_cancel_disabled"
+        karaoke.allowsBlend = verification?.control != "karaoke_blend_disabled"
         settings.allowsKaraokeServiceTest = verification?.control != "karaoke_service_test_disabled"
         karaoke.onStripVisibilityChange = { [weak self] in self?.music.view.needsLayout = true }
         karaoke.onReadyWithLyrics = { [weak self] in

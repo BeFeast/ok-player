@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "karaoke-vocal-blend",
+  "fixture": "karaoke-song.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "karaoke_blend_ready"},
+    {"action": "karaoke_blend_levels"},
+    {"action": "capture", "name": "karaoke-blend", "expect": "karaoke_blend"},
+    {"action": "karaoke_blend_original"},
+    {"action": "karaoke_blend_no_vocals"},
+    {"action": "capture", "name": "karaoke-no-vocals", "expect": "karaoke_blend"},
+    {"action": "close_media"}
+  ]
+}

@@ -68,6 +68,7 @@ struct VerificationOptions {
         case "lyrics-sidecar": "lyrics_active_highlight_disabled"
         case "lyrics-lookup": "lyrics_lookup_cancel_disabled"
         case "karaoke-stems": "karaoke_cancel_disabled"
+        case "karaoke-vocal-blend": "karaoke_blend_disabled"
         case "karaoke-service-settings": "karaoke_service_test_disabled"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
@@ -242,6 +243,8 @@ struct VerificationScenario: Decodable {
         case karaokeCancel = "karaoke_cancel", karaokeReady = "karaoke_ready"
         case karaokeToggleOriginal = "karaoke_toggle_original", karaokeFailed = "karaoke_failed"
         case karaokeCachedReopen = "karaoke_cached_reopen"
+        case karaokeBlendReady = "karaoke_blend_ready", karaokeBlendLevels = "karaoke_blend_levels"
+        case karaokeBlendOriginal = "karaoke_blend_original", karaokeBlendNoVocals = "karaoke_blend_no_vocals"
         case karaokeServiceOpen = "karaoke_service_open", karaokeServiceBlank = "karaoke_service_blank"
         case karaokeServiceBadUrl = "karaoke_service_bad_url", karaokeServiceUnreachable = "karaoke_service_unreachable"
         case karaokeServiceUnauthorized = "karaoke_service_unauthorized"
@@ -320,6 +323,7 @@ struct VerificationScenario: Decodable {
         case lyricsNotFound = "lyrics_not_found"
         case karaokeProgress = "karaoke_progress", karaokeReady = "karaoke_ready", karaokeFailed = "karaoke_failed"
         case karaokeService = "karaoke_service"
+        case karaokeBlend = "karaoke_blend"
         case integrationEvidence = "integration_evidence"
         case integrationSettings = "integration_settings"
         case screenshotEvidence = "screenshot_evidence"
@@ -469,6 +473,7 @@ final class VerifyRun {
                 else if scenario.id == "lyrics-sidecar" { try await performLyricsStep(step) }
                 else if scenario.id == "lyrics-lookup" { try await performLyricsLookupStep(step) }
                 else if scenario.id == "karaoke-stems" { try await performKaraokeStep(step) }
+                else if scenario.id == "karaoke-vocal-blend" { try await performKaraokeBlendStep(step) }
                 else if scenario.id == "karaoke-service-settings" { try await performKaraokeServiceStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }

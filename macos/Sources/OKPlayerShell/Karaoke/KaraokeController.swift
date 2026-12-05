@@ -10,11 +10,14 @@ final class KaraokeController: NSObject {
     var dispatch: ((Command) -> DispatchResult)?
     /// A job turned ready with lyrics while the instrumental plays: open the lyrics panel.
     var onReadyWithLyrics: (() -> Void)?
-    /// The strip appeared or disappeared; the music layout reflows.
+    /// The strip appeared, disappeared or changed height; the music layout reflows.
     var onStripVisibilityChange: (() -> Void)?
     /// Disconnected only by the `karaoke-stems` negative control so the verifier proves
     /// that cancelling a running job is checked live.
     var allowsCancel = true
+    /// Disconnected only by the `karaoke-vocal-blend` negative control so the verifier proves
+    /// that the vocal level reaches the engine's audio graph.
+    var allowsBlend = true
 
     private(set) var displayed = KaraokeSnapshot.empty
 
@@ -32,6 +35,7 @@ final class KaraokeController: NSObject {
         strip.onCancel = { [weak self] in _ = self?.cancel() }
         strip.onRetry = { [weak self] in _ = self?.start() }
         strip.onMode = { [weak self] mode in _ = self?.setMode(mode) }
+        strip.onVocalLevel = { [weak self] level in _ = self?.setVocalLevel(level) }
     }
 
     func sessionChanged(snapshot: SessionSnapshot, batch: EventBatch) {
@@ -53,10 +57,11 @@ final class KaraokeController: NSObject {
         guard case .karaoke(let view)? = query?(.karaoke) else { return }
         let wasReady = displayed.state == .ready && displayed.source == view.source
         let stripWasShown = !strip.isHidden
+        let stripHeight = strip.preferredHeight
         displayed = view
         strip.show(view)
         updateButton()
-        if stripWasShown == strip.isHidden { onStripVisibilityChange?() }
+        if stripWasShown == strip.isHidden || stripHeight != strip.preferredHeight { onStripVisibilityChange?() }
         if view.state == .ready && !wasReady && view.hasLyrics && view.mode == .instrumental {
             onReadyWithLyrics?()
         }
@@ -104,6 +109,14 @@ final class KaraokeController: NSObject {
     }
 
     @discardableResult
+    func setVocalLevel(_ level: Int) -> DispatchResult? {
+        guard allowsBlend else { return nil }
+        let result = dispatch?(.karaoke(action: .setVocalLevel(level: max(0, min(100, level)))))
+        refresh()
+        return result
+    }
+
+    @discardableResult
     func configure(serviceUrl: String?, token: String?) -> DispatchResult {
         dispatch?(.karaoke(action: .configure(serviceUrl: serviceUrl, token: token)))
             ?? .rejected(reason: .noActiveMedia, message: "No playback session")
@@ -129,9 +142,11 @@ final class KaraokeController: NSObject {
 }
 
 /// One-line karaoke status under the music metadata: stage, progress and Cancel while a
-/// job runs; the outcome with Try Again; or the Original / Karaoke switch when ready.
+/// job runs; the outcome with Try Again; or the Original / Karaoke switch when ready, with
+/// the vocal level row (or why there is none) under it.
 final class KaraokeStripView: NSView {
     static let height: CGFloat = 46
+    static let blendRowHeight: CGFloat = 24
 
     let titleLabel = NSTextField(labelWithString: "")
     let detailLabel = NSTextField(labelWithString: "")
@@ -139,9 +154,19 @@ final class KaraokeStripView: NSView {
     let actionButton = NSButton(title: "Cancel", target: nil, action: nil)
     let modeControl = NSSegmentedControl(labels: ["Original", "Karaoke"], trackingMode: .selectOne,
                                          target: nil, action: nil)
+    let vocalLabel = NSTextField(labelWithString: "Vocals")
+    let vocalSlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+    let vocalValueLabel = NSTextField(labelWithString: "0%")
+    let blendNoteLabel = NSTextField(labelWithString: "")
     var onCancel: (() -> Void)?
     var onRetry: (() -> Void)?
     var onMode: ((KaraokeMode) -> Void)?
+    var onVocalLevel: ((Int) -> Void)?
+
+    /// Height the music layout gives the strip: one more row for the vocal level when ready.
+    var preferredHeight: CGFloat {
+        displayed.state == .ready ? Self.height + Self.blendRowHeight : Self.height
+    }
     private(set) var displayed = KaraokeSnapshot.empty
 
     override var isFlipped: Bool { true }
@@ -168,7 +193,22 @@ final class KaraokeStripView: NSView {
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
         modeControl.setAccessibilityLabel("Karaoke audio")
-        ([titleLabel, detailLabel, progressBar, actionButton, modeControl] as [NSView]).forEach(addSubview)
+        vocalLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        vocalLabel.textColor = .secondaryLabelColor
+        vocalValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        vocalValueLabel.textColor = .secondaryLabelColor
+        vocalValueLabel.alignment = .right
+        blendNoteLabel.font = .systemFont(ofSize: 11)
+        blendNoteLabel.textColor = .secondaryLabelColor
+        blendNoteLabel.lineBreakMode = .byTruncatingTail
+        vocalSlider.controlSize = .small
+        // One change per gesture: every level rebuilds the engine's audio graph.
+        vocalSlider.isContinuous = false
+        vocalSlider.target = self
+        vocalSlider.action = #selector(vocalLevelChanged)
+        vocalSlider.setAccessibilityLabel("Vocal level")
+        ([titleLabel, detailLabel, progressBar, actionButton, modeControl, vocalLabel, vocalSlider,
+          vocalValueLabel, blendNoteLabel] as [NSView]).forEach(addSubview)
     }
 
     convenience init() { self.init(frame: .zero) }
@@ -200,6 +240,15 @@ final class KaraokeStripView: NSView {
         if let actionTitle, actionButton.title != actionTitle { actionButton.title = actionTitle }
         modeControl.isHidden = view.state != .ready
         modeControl.selectedSegment = view.mode == .instrumental ? 1 : 0
+        let ready = view.state == .ready
+        let blendShown = ready && view.hasVocals
+        for control in [vocalLabel, vocalSlider, vocalValueLabel] as [NSView] { control.isHidden = !blendShown }
+        vocalSlider.isEnabled = view.canBlend
+        vocalSlider.integerValue = view.vocalLevel
+        vocalValueLabel.stringValue = "\(view.vocalLevel)%"
+        vocalSlider.setAccessibilityValueDescription("\(view.vocalLevel)%")
+        blendNoteLabel.isHidden = !ready || view.hasVocals || view.blendNote == nil
+        blendNoteLabel.stringValue = view.blendNote ?? ""
         setAccessibilityValue([view.message, view.detail].compactMap { $0 }.joined(separator: ". "))
         needsLayout = true
     }
@@ -214,6 +263,11 @@ final class KaraokeStripView: NSView {
         detailLabel.frame = NSRect(x: 0, y: hasBar ? 29 : 20, width: textWidth, height: 15)
         modeControl.frame = NSRect(x: bounds.width - 150, y: 9, width: 150, height: 24)
         actionButton.frame = NSRect(x: bounds.width - 84, y: 9, width: 84, height: 24)
+        let row = Self.height
+        vocalLabel.frame = NSRect(x: 0, y: row + 4, width: 46, height: 15)
+        vocalValueLabel.frame = NSRect(x: bounds.width - 40, y: row + 4, width: 40, height: 15)
+        vocalSlider.frame = NSRect(x: 50, y: row + 1, width: max(0, bounds.width - 96), height: 20)
+        blendNoteLabel.frame = NSRect(x: 0, y: row + 4, width: bounds.width, height: 15)
     }
 
     @objc private func actionPressed() {
@@ -222,5 +276,12 @@ final class KaraokeStripView: NSView {
 
     @objc private func modeChanged() {
         onMode?(modeControl.selectedSegment == 1 ? .instrumental : .original)
+    }
+
+    @objc private func vocalLevelChanged() {
+        // 5 % steps; the session clamps and persists.
+        let level = Int((vocalSlider.doubleValue / 5).rounded()) * 5
+        vocalValueLabel.stringValue = "\(level)%"
+        onVocalLevel?(level)
     }
 }

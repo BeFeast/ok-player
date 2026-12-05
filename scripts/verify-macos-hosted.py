@@ -59,6 +59,7 @@ CONTROLS = {
     "lyrics-sidecar": "lyrics_active_highlight_disabled",
     "lyrics-lookup": "lyrics_lookup_cancel_disabled",
     "karaoke-stems": "karaoke_cancel_disabled",
+    "karaoke-vocal-blend": "karaoke_blend_disabled",
     "karaoke-service-settings": "karaoke_service_test_disabled",
     "ok-player-links": "ok_player_link_validation_disabled",
     "system-media-controls": "system_media_controls_disabled",

@@ -123,7 +123,7 @@ final class MusicView: NSView {
         header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 36)
         header.label.frame = NSRect(x: 82, y: 8, width: max(0, bounds.width - 130), height: 17)
 
-        let stripExtra: CGFloat = karaokeStrip.map { $0.isHidden ? 0 : KaraokeStripView.height + 6 } ?? 0
+        let stripExtra: CGFloat = karaokeStrip.map { $0.isHidden ? 0 : $0.preferredHeight + 6 } ?? 0
         let side = panelExpanded ? 72 : max(80, min(width, bounds.height - 224 - stripExtra))
         artwork.frame = NSRect(x: panelExpanded ? inset : bounds.midX - side / 2,
                                y: 42, width: side, height: side)
@@ -134,7 +134,7 @@ final class MusicView: NSView {
 
         var metadataEnd = max(detail.frame.maxY, artwork.frame.maxY)
         if let karaokeStrip, !karaokeStrip.isHidden {
-            karaokeStrip.frame = NSRect(x: inset, y: metadataEnd + 6, width: width, height: KaraokeStripView.height)
+            karaokeStrip.frame = NSRect(x: inset, y: metadataEnd + 6, width: width, height: karaokeStrip.preferredHeight)
             metadataEnd = karaokeStrip.frame.maxY
         }
         controls.frame = NSRect(x: inset, y: metadataEnd + 6, width: width, height: 105)

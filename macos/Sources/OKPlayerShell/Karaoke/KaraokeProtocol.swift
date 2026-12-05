@@ -26,6 +26,8 @@ enum KaraokeAction: Codable, Equatable {
     case start
     case cancel
     case setMode(mode: KaraokeMode)
+    /// Vocal blend level in percent (0 = pure instrumental), one global level.
+    case setVocalLevel(level: Int)
     case configure(serviceUrl: String? = nil, token: String? = nil)
     /// Save the service URL (blank = not set up) and the token edit to settings.json.
     case saveService(serviceUrl: String, token: KaraokeTokenEdit)
@@ -92,9 +94,17 @@ struct KaraokeSnapshot: Codable, Equatable {
     var hasVocals: Bool
     var configured: Bool
     var privateSession: Bool
+    /// Vocal blend level in percent (the global setting).
+    var vocalLevel: Int
+    /// The vocal level control acts now (ready, vocals stem present, instrumental playing).
+    var canBlend: Bool
+    /// Why this karaoke has no vocal blend (no vocals stem).
+    var blendNote: String?
+    /// The engine audio graph (mpv `lavfi-complex`) karaoke set for this file.
+    var audioGraph: String?
 
     static let empty = KaraokeSnapshot(
         source: nil, state: .unavailable, mode: .original, message: nil, detail: nil, progress: nil,
         canStart: false, canCancel: false, hasLyrics: false, hasVocals: false, configured: false,
-        privateSession: false)
+        privateSession: false, vocalLevel: 0, canBlend: false, blendNote: nil, audioGraph: nil)
 }
