@@ -216,6 +216,12 @@ extension VerifyRun {
         var hit = target.hitTest(plane.convert(point, to: target.superview))
         while let view = hit, !view.registeredDraggedTypes.contains(.fileURL) { hit = view.superview }
         guard hit === target else { throw VerifyError("The visible drop hit does not reach the registered destination") }
+        // A Finder drag carries strings and URLs as well as file URLs: no view anywhere
+        // over the window may take it before the drop target does.
+        let misses = DropRouting.misroutes(in: target, target: target)
+        guard misses.isEmpty else {
+            throw VerifyError("A Finder drag lands outside the drop target at \(DropRouting.describe(misses))")
+        }
         return (target, try VerificationDrag(window: app.window, location: plane.convert(point, to: nil), urls: urls))
     }
 

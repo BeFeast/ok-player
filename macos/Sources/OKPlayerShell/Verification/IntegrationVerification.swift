@@ -136,6 +136,20 @@ extension VerifyRun {
             } else {
                 nowPlayingOk = false
             }
+            // What Control Center draws: artwork that serves an image, and a known length.
+            do {
+                try await wait("live Now Playing carries artwork and duration", timeout: 8) {
+                    guard let (info, _) = self.app.system.currentNowPlayingCenter(),
+                          let artwork = info?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork,
+                          artwork.image(at: CGSize(width: 64, height: 64)) != nil,
+                          let duration = (info?[MPMediaItemPropertyPlaybackDuration] as? NSNumber)?.doubleValue else {
+                        return false
+                    }
+                    return duration > 0
+                }
+            } catch {
+                failures.append("system_media_controls:now_playing_artwork")
+            }
             let offer = RemoteCommandOffer.read()
             let remoteOk = app.system.isStarted
                 && offer.enabled.contains("play")
