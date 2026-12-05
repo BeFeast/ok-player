@@ -269,6 +269,15 @@ impl SettingsStore {
             .map(str::to_owned)
     }
 
+    /// Karaoke vocal blend level in percent, clamped to 0..=100 (0 when absent).
+    pub fn karaoke_vocal_level(&self) -> u8 {
+        self.data
+            .lyrics
+            .karaoke_vocal_level
+            .unwrap_or(0)
+            .min(crate::karaoke::MAX_VOCAL_LEVEL)
+    }
+
     pub fn auto_check_updates(&self) -> bool {
         self.data.updates.auto_check
     }
@@ -1187,6 +1196,67 @@ impl SettingsStore {
                 }
                 if let Some(limit) = max_bytes {
                     raw["online_video"]["replay_cache_max_bytes"] = limit.into();
+                }
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
+    /// Save the karaoke vocal blend level (percent; 0 removes the key, the default), preserving
+    /// unrelated sections and unknown keys. A level above 100 is rejected before any write.
+    pub fn edit_karaoke_vocal_level_at(path: PathBuf, level: u8) -> io::Result<(Self, bool)> {
+        if level > crate::karaoke::MAX_VOCAL_LEVEL {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the vocal level is a percentage from 0 to 100",
+            ));
+        }
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let next = (level > 0).then_some(level);
+        let changed = data.lyrics.karaoke_vocal_level != next;
+        data.lyrics.karaoke_vocal_level = next;
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["lyrics"].is_object() {
+                    raw["lyrics"] = serde_json::json!({});
+                }
+                let lyrics = raw["lyrics"].as_object_mut().expect("lyrics is an object");
+                match next {
+                    Some(level) => {
+                        lyrics.insert("karaoke_vocal_level".to_owned(), level.into());
+                    }
+                    None => {
+                        lyrics.remove("karaoke_vocal_level");
+                    }
+                }
+                if lyrics.is_empty() {
+                    raw.as_object_mut()
+                        .expect("settings document is an object")
+                        .remove("lyrics");
                 }
                 Self::write_document(&path, &raw)?;
             } else {
@@ -2631,6 +2701,46 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn edit_karaoke_vocal_level_at_writes_one_key_and_zero_removes_it() {
+        let dir = unique_temp_dir("okp-karaoke-vocal-level");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"lyrics":{"karaoke_service_url":"http://svc.example"},"custom_shell":{"keep":true}}"#,
+        )
+        .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 101).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "101 writes nothing"
+        );
+
+        let (store, changed) =
+            SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 40).unwrap();
+        assert!(changed);
+        assert_eq!(store.karaoke_vocal_level(), 40);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["lyrics"]["karaoke_vocal_level"], 40);
+        assert_eq!(saved["lyrics"]["karaoke_service_url"], "http://svc.example");
+        assert_eq!(saved["custom_shell"]["keep"], true);
+        let (_, again) = SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 40).unwrap();
+        assert!(!again);
+
+        let (store, changed) = SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 0).unwrap();
+        assert!(changed);
+        assert_eq!(store.karaoke_vocal_level(), 0);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("karaoke_vocal_level")
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["lyrics"]["karaoke_service_url"], "http://svc.example");
     }
 
     #[test]

@@ -102,9 +102,16 @@ pub(crate) trait Engine: Send + Sync {
     }
 
     /// Step playback by one frame (`forward` = `.`, `!forward` = `,`).
-    /// Add `path` as an external audio track of the current file, titled `title`, and select it.
-    fn add_external_audio(&self, _path: &str, _title: &str) -> Result<(), String> {
+    /// Add `path` as an external audio track of the current file, titled `title`; select it
+    /// when `select`, otherwise leave the current selection alone.
+    fn add_external_audio(&self, _path: &str, _title: &str, _select: bool) -> Result<(), String> {
         Err("external audio tracks are not supported by this engine".to_owned())
+    }
+
+    /// Route the current file's audio through an mpv `lavfi-complex` graph for this file only
+    /// (`file-local-options`, so the next file starts with the engine's own track choice).
+    fn set_audio_graph(&self, _graph: &str) -> Result<(), String> {
+        Err("audio filter graphs are not supported by this engine".to_owned())
     }
 
     fn frame_step(&self, _forward: bool, _request_id: u64) -> Result<(), String> {
@@ -550,9 +557,16 @@ impl Engine for MpvEngine {
         let _ = self.mpv.stop_sync();
     }
 
-    fn add_external_audio(&self, path: &str, title: &str) -> Result<(), String> {
+    fn add_external_audio(&self, path: &str, title: &str, select: bool) -> Result<(), String> {
+        let flag = if select { "select" } else { "auto" };
         self.mpv
-            .command_async_with_userdata(&["audio-add", path, "select", title], 0)
+            .command_async_with_userdata(&["audio-add", path, flag, title], 0)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_audio_graph(&self, graph: &str) -> Result<(), String> {
+        self.mpv
+            .command_async_with_userdata(&["set", "file-local-options/lavfi-complex", graph], 0)
             .map_err(|error| error.to_string())
     }
 

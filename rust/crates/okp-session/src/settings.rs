@@ -489,6 +489,33 @@ pub(crate) fn save_karaoke_service(
     }
 }
 
+/// Persist the karaoke vocal blend level (percent). No settings profile: nothing to save,
+/// the live session still applies the level.
+pub(crate) fn save_karaoke_vocal_level(
+    store: Option<&mut SettingsStore>,
+    level: u8,
+) -> Result<bool, DispatchResult> {
+    if level > okp_core::karaoke::MAX_VOCAL_LEVEL {
+        return Err(DispatchResult::Rejected {
+            reason: RejectReason::InvalidArgument,
+            message: "The vocal level is a percentage from 0 to 100".to_owned(),
+        });
+    }
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match SettingsStore::edit_karaoke_vocal_level_at(store.path().to_owned(), level) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: format!("Could not save the vocal level: {error}"),
+        }),
+    }
+}
+
 pub(crate) fn save_screenshots(
     store: Option<&mut SettingsStore>,
     patch: ScreenshotSettingsPatch,

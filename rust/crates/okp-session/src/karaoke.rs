@@ -3,8 +3,9 @@
 //! The service client, job runner and stem cache live in [`okp_core::karaoke`]. This module
 //! owns the background worker, the stale-result guards, the playback mode (the file's own
 //! audio or the instrumental stem, added to the same file as an external audio track so the
-//! timeline, position, queue and history stay the file's), and the [`KaraokeView`]
-//! projection shells render.
+//! timeline, position, queue and history stay the file's), the vocal blend (the vocals stem
+//! mixed over the instrumental through an mpv `lavfi-complex` graph of the same file), and the
+//! [`KaraokeView`] projection shells render.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +14,10 @@ use std::thread;
 use std::time::Duration;
 
 use okp_core::karaoke::{
-    INSTRUMENTAL_TRACK_TITLE, KaraokeAuthMode, KaraokeCache, KaraokeConnection, KaraokeFailure,
-    KaraokeJobRequest, KaraokeJobStatus, KaraokeProgress, KaraokeServiceConfig, KaraokeStems,
-    KaraokeTokenEdit, KaraokeTransport, UreqKaraokeTransport, cache_key, check_service,
-    normalize_service_url, run_job, token_hint,
+    INSTRUMENTAL_TRACK_TITLE, KaraokeAudioGraph, KaraokeAuthMode, KaraokeCache, KaraokeConnection,
+    KaraokeFailure, KaraokeJobRequest, KaraokeJobStatus, KaraokeProgress, KaraokeServiceConfig,
+    KaraokeStems, KaraokeTokenEdit, KaraokeTransport, MAX_VOCAL_LEVEL, UreqKaraokeTransport,
+    VOCALS_TRACK_TITLE, cache_key, check_service, normalize_service_url, run_job, token_hint,
 };
 use okp_core::lrclib::{LyricsOrigin, ResolvedLyrics, ResolvedLyricsStatus};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,10 @@ pub enum KaraokeAction {
     Cancel {},
     /// Play the file's own audio or the instrumental stem.
     SetMode { mode: KaraokeMode },
+    /// Vocal blend level in percent (0 = pure instrumental, 100 = the vocals stem's own
+    /// loudness), mixed over the instrumental in karaoke mode. One global level, saved to
+    /// `settings.json` (`lyrics.karaoke_vocal_level`).
+    SetVocalLevel { level: u8 },
     /// Override the service endpoint and token for this session (`None` = not set up).
     Configure {
         #[serde(default)]
@@ -136,6 +141,15 @@ pub struct KaraokeView {
     /// A service endpoint is configured (a cached result works without one).
     pub configured: bool,
     pub private_session: bool,
+    /// Vocal blend level in percent (the global setting, kept when a file has no vocals).
+    pub vocal_level: u8,
+    /// The vocal level control acts now: karaoke is ready with a vocals stem and the
+    /// instrumental plays.
+    pub can_blend: bool,
+    /// Why there is no vocal blend for this karaoke (no vocals stem); `None` otherwise.
+    pub blend_note: Option<String>,
+    /// The engine audio graph (mpv `lavfi-complex`) karaoke set for this file, if any.
+    pub audio_graph: Option<String>,
 }
 
 /// Runs one job off the session thread; injectable so tests never touch the network.
@@ -217,8 +231,16 @@ pub(crate) struct SessionKaraoke {
     title: Option<String>,
     phase: Phase,
     mode: KaraokeMode,
-    /// The mode last carried out on the engine for this file.
-    applied: Option<KaraokeMode>,
+    /// Global vocal blend level, percent.
+    vocal_level: u8,
+    /// The mode and effective level last carried out on the engine for this file.
+    applied: Option<Target>,
+    /// The audio graph set on the engine for this file; once set, playback stays in a graph
+    /// until the next file (see [`KaraokeAudioGraph`]).
+    graph: Option<String>,
+    /// External stem tracks already asked of the engine for this file.
+    instrumental_added: bool,
+    vocals_added: bool,
     /// The audio track that played before the instrumental took over.
     original_track: Option<i64>,
     private_session: bool,
@@ -243,15 +265,18 @@ impl SessionKaraoke {
         cache_dir: Option<PathBuf>,
         service_url: Option<String>,
         token: Option<String>,
+        vocal_level: u8,
     ) -> Self {
-        Self::with_runner(
+        let mut karaoke = Self::with_runner(
             waker,
             cache_dir,
             KaraokeServiceConfig::new(service_url.as_deref(), token.as_deref()),
             Arc::new(HostRunner {
                 transport: Arc::new(UreqKaraokeTransport),
             }),
-        )
+        );
+        karaoke.vocal_level = vocal_level.min(MAX_VOCAL_LEVEL);
+        karaoke
     }
 
     pub(crate) fn with_runner(
@@ -265,7 +290,11 @@ impl SessionKaraoke {
             title: None,
             phase: Phase::Unavailable,
             mode: KaraokeMode::Original,
+            vocal_level: 0,
             applied: None,
+            graph: None,
+            instrumental_added: false,
+            vocals_added: false,
             original_track: None,
             private_session: false,
             cache_dir,
@@ -335,6 +364,9 @@ impl SessionKaraoke {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.mode = KaraokeMode::Original;
         self.applied = None;
+        self.graph = None;
+        self.instrumental_added = false;
+        self.vocals_added = false;
         self.original_track = None;
     }
 
@@ -455,6 +487,22 @@ impl SessionKaraoke {
                     return (DispatchResult::NoOp {}, false);
                 }
                 self.mode = *mode;
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::SetVocalLevel { level } => {
+                if *level > MAX_VOCAL_LEVEL {
+                    return (
+                        DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message: "The vocal level is a percentage from 0 to 100".to_owned(),
+                        },
+                        false,
+                    );
+                }
+                if self.vocal_level == *level {
+                    return (DispatchResult::NoOp {}, false);
+                }
+                self.vocal_level = *level;
                 (DispatchResult::Applied {}, true)
             }
         }
@@ -660,53 +708,129 @@ impl SessionKaraoke {
         Some((self.source.clone(), lyrics))
     }
 
-    /// The engine steps that bring playback to the requested mode, given the observed tracks.
-    /// Each step is planned once per mode change, so a slow track list never repeats one.
+    /// The engine steps that bring playback to the requested mode and vocal level, given the
+    /// observed tracks. Each step is planned once per change, so a slow track list never
+    /// repeats one; a step that needs a track the engine has not listed yet waits for it.
+    ///
+    /// Without a vocal blend the instrumental is a plain audio track switch (no graph). The
+    /// first blend above 0 moves the file into an audio graph, and the file stays there until
+    /// it is reloaded: the original and the bare instrumental then play as one-input graphs.
     pub(crate) fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
         let Phase::Ready(ready) = &self.phase else {
             return None;
         };
         let stems = &ready.stems;
-        if self.applied == Some(self.mode) {
+        let level = if stems.vocals.is_some() {
+            self.vocal_level
+        } else {
+            0
+        };
+        let target = Target {
+            mode: self.mode,
+            level,
+        };
+        if self.applied == Some(target) {
             return None;
         }
+        let stem_track = |title: &str| {
+            tracks.iter().find(|track| {
+                track.kind == TrackKind::Audio
+                    && track.external
+                    && track.title.as_deref() == Some(title)
+            })
+        };
         let is_instrumental = |track: &&Track| {
             track.kind == TrackKind::Audio
                 && track.external
                 && track.title.as_deref() == Some(INSTRUMENTAL_TRACK_TITLE)
         };
-        let instrumental = tracks.iter().find(is_instrumental);
+        let instrumental = stem_track(INSTRUMENTAL_TRACK_TITLE);
         let current = tracks
             .iter()
             .find(|track| track.kind == TrackKind::Audio && track.selected);
-        let step = match self.mode {
-            KaraokeMode::Instrumental => {
-                if let Some(current) = current
-                    && !is_instrumental(&current)
-                {
-                    self.original_track = Some(current.id);
+        let file_track = || {
+            tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio && !track.external)
+                .map(|track| track.id)
+        };
+        let blend = self.mode == KaraokeMode::Instrumental && level > 0;
+        if !blend && self.graph.is_none() {
+            let step = match self.mode {
+                KaraokeMode::Instrumental => {
+                    if let Some(current) = current
+                        && !is_instrumental(&current)
+                    {
+                        self.original_track = Some(current.id);
+                    }
+                    match instrumental {
+                        Some(track) if track.selected => None,
+                        Some(track) => Some(EngineStep::SelectAudio(Some(track.id))),
+                        None => {
+                            self.instrumental_added = true;
+                            Some(EngineStep::AddInstrumental(stems.instrumental.clone()))
+                        }
+                    }
                 }
-                match instrumental {
-                    Some(track) if track.selected => None,
-                    Some(track) => Some(EngineStep::SelectAudio(Some(track.id))),
-                    None => Some(EngineStep::AddInstrumental(stems.instrumental.clone())),
+                KaraokeMode::Original => match instrumental {
+                    Some(track) if track.selected => Some(EngineStep::SelectAudio(
+                        self.original_track.or_else(file_track),
+                    )),
+                    _ => None,
+                },
+            };
+            self.applied = Some(target);
+            return step;
+        }
+        if self.graph.is_none()
+            && let Some(current) = current
+            && !current.external
+        {
+            self.original_track = Some(current.id);
+        }
+        let graph = match self.mode {
+            KaraokeMode::Original => match self.original_track.or_else(file_track) {
+                Some(track) => KaraokeAudioGraph::Single { track },
+                None => {
+                    self.applied = Some(target);
+                    return None;
+                }
+            },
+            KaraokeMode::Instrumental => {
+                let Some(instrumental) = instrumental else {
+                    if self.instrumental_added {
+                        return None;
+                    }
+                    self.instrumental_added = true;
+                    return Some(EngineStep::AddInstrumental(stems.instrumental.clone()));
+                };
+                if level == 0 {
+                    KaraokeAudioGraph::Single {
+                        track: instrumental.id,
+                    }
+                } else {
+                    let Some(vocals) = stem_track(VOCALS_TRACK_TITLE) else {
+                        if self.vocals_added {
+                            return None;
+                        }
+                        self.vocals_added = true;
+                        return stems.vocals.clone().map(EngineStep::AddVocals);
+                    };
+                    KaraokeAudioGraph::Blend {
+                        instrumental: instrumental.id,
+                        vocals: vocals.id,
+                        level,
+                    }
                 }
             }
-            KaraokeMode::Original => match instrumental {
-                Some(track) if track.selected => {
-                    let original = self.original_track.or_else(|| {
-                        tracks
-                            .iter()
-                            .find(|track| track.kind == TrackKind::Audio && !track.external)
-                            .map(|track| track.id)
-                    });
-                    Some(EngineStep::SelectAudio(original))
-                }
-                _ => None,
-            },
-        };
-        self.applied = Some(self.mode);
-        step
+        }
+        .lavfi();
+        self.applied = Some(target);
+        if self.graph.as_deref() == Some(graph.as_str()) {
+            return None;
+        }
+        self.graph = Some(graph.clone());
+        Some(EngineStep::SetGraph(graph))
     }
 
     #[must_use]
@@ -725,6 +849,10 @@ impl SessionKaraoke {
             has_vocals: false,
             configured,
             private_session: self.private_session,
+            vocal_level: self.vocal_level,
+            can_blend: false,
+            blend_note: None,
+            audio_graph: self.graph.clone(),
         };
         match &self.phase {
             Phase::Unavailable => {}
@@ -773,6 +901,11 @@ impl SessionKaraoke {
                 view.state = KaraokeState::Ready;
                 view.has_vocals = stems.vocals.is_some();
                 view.has_lyrics = stems.lyrics.is_some();
+                view.can_blend = view.has_vocals && self.mode == KaraokeMode::Instrumental;
+                if !view.has_vocals {
+                    view.blend_note =
+                        Some("No vocals stem for this track · vocal blend is off".to_owned());
+                }
                 view.message = Some(if view.has_lyrics {
                     "Karaoke ready".to_owned()
                 } else {
@@ -797,12 +930,23 @@ impl SessionKaraoke {
     }
 }
 
+/// The mode and effective vocal level (0 without a vocals stem) carried out on the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    mode: KaraokeMode,
+    level: u8,
+}
+
 /// One engine change [`SessionKaraoke::plan`] asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EngineStep {
     /// Add the instrumental stem as an external audio track of the current file and select it.
     AddInstrumental(PathBuf),
+    /// Add the vocals stem as an external audio track without selecting it.
+    AddVocals(PathBuf),
     SelectAudio(Option<i64>),
+    /// Route the file's audio through this `lavfi-complex` graph (for this file only).
+    SetGraph(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,6 +1000,7 @@ mod tests {
     struct GateRunner {
         release: Mutex<mpsc::Receiver<Result<(), KaraokeFailure>>>,
         instrumental: PathBuf,
+        vocals: Option<PathBuf>,
         lyrics: Option<PathBuf>,
     }
 
@@ -881,7 +1026,7 @@ mod tests {
             }
             outcome.map(|()| KaraokeStems {
                 instrumental: self.instrumental.clone(),
-                vocals: None,
+                vocals: self.vocals.clone(),
                 lyrics: self.lyrics.clone(),
                 job_id: Some(3),
             })
@@ -909,6 +1054,10 @@ mod tests {
     }
 
     fn fixture(with_lyrics: bool) -> Fixture {
+        fixture_with(with_lyrics, false)
+    }
+
+    fn fixture_with(with_lyrics: bool, with_vocals: bool) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("song.mp3");
         std::fs::write(&media, b"audio").unwrap();
@@ -916,10 +1065,13 @@ mod tests {
         std::fs::write(&instrumental, b"stem").unwrap();
         let lyrics = dir.path().join("lyrics.lrc");
         std::fs::write(&lyrics, "[00:01.00]One\n[00:02.00]Two\n").unwrap();
+        let vocals = dir.path().join("vocals.mp3");
+        std::fs::write(&vocals, b"vocals").unwrap();
         let (release, receiver) = mpsc::channel();
         let runner = GateRunner {
             release: Mutex::new(receiver),
             instrumental,
+            vocals: with_vocals.then_some(vocals),
             lyrics: with_lyrics.then_some(lyrics),
         };
         let karaoke = SessionKaraoke::with_runner(
@@ -1061,6 +1213,169 @@ mod tests {
             DispatchResult::Applied {}
         );
         assert_eq!(f.karaoke.view().mode, KaraokeMode::Instrumental);
+    }
+
+    fn level(karaoke: &mut SessionKaraoke, level: u8) -> DispatchResult {
+        karaoke.dispatch(&KaraokeAction::SetVocalLevel { level }).0
+    }
+
+    fn mode(karaoke: &mut SessionKaraoke, mode: KaraokeMode) {
+        karaoke.dispatch(&KaraokeAction::SetMode { mode });
+    }
+
+    fn graph_step(step: Option<EngineStep>) -> String {
+        match step {
+            Some(EngineStep::SetGraph(graph)) => graph,
+            other => panic!("expected a graph, got {other:?}"),
+        }
+    }
+
+    const MIX_50: &str =
+        "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
+
+    #[test]
+    fn vocal_blend_moves_the_file_into_a_graph_and_keeps_it_there() {
+        let mut f = fixture_with(true, true);
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        let view = f.karaoke.view();
+        assert!(view.has_vocals && view.can_blend && view.blend_note.is_none());
+        assert_eq!((view.vocal_level, view.audio_graph), (0, None));
+
+        // Level 0 is slice 1: a plain instrumental track, no graph.
+        let original = [track(1, false, true, None)];
+        assert!(matches!(
+            f.karaoke.plan(&original),
+            Some(EngineStep::AddInstrumental(_))
+        ));
+        let with_instrumental = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+        ];
+        assert_eq!(f.karaoke.plan(&with_instrumental), None);
+
+        // 50 %: the vocals stem is added unselected, then mixed once the engine lists it.
+        assert_eq!(level(&mut f.karaoke, 50), DispatchResult::Applied {});
+        assert_eq!(level(&mut f.karaoke, 50), DispatchResult::NoOp {});
+        assert!(matches!(
+            f.karaoke.plan(&with_instrumental),
+            Some(EngineStep::AddVocals(path)) if path.ends_with("vocals.mp3")
+        ));
+        assert_eq!(
+            f.karaoke.plan(&with_instrumental),
+            None,
+            "waits for the vocals track instead of adding it twice"
+        );
+        let all = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+            track(3, true, false, Some(VOCALS_TRACK_TITLE)),
+        ];
+        assert_eq!(graph_step(f.karaoke.plan(&all)), MIX_50);
+        assert_eq!(f.karaoke.view().audio_graph.as_deref(), Some(MIX_50));
+        assert_eq!(f.karaoke.plan(&all), None);
+
+        level(&mut f.karaoke, 100);
+        assert!(graph_step(f.karaoke.plan(&all)).contains("volume=1.00["));
+        // Back to 0 stays in the graph with the bare instrumental.
+        level(&mut f.karaoke, 0);
+        assert_eq!(graph_step(f.karaoke.plan(&all)), "[aid2]anull[ao]");
+        // Original is the file's own track through the graph; the level is kept, not applied.
+        mode(&mut f.karaoke, KaraokeMode::Original);
+        assert_eq!(graph_step(f.karaoke.plan(&all)), "[aid1]anull[ao]");
+        assert!(!f.karaoke.view().can_blend);
+        level(&mut f.karaoke, 50);
+        assert_eq!(f.karaoke.plan(&all), None);
+        assert_eq!(f.karaoke.view().vocal_level, 50);
+        mode(&mut f.karaoke, KaraokeMode::Instrumental);
+        assert_eq!(graph_step(f.karaoke.plan(&all)), MIX_50);
+
+        assert!(matches!(
+            level(&mut f.karaoke, 101),
+            DispatchResult::Rejected {
+                reason: RejectReason::InvalidArgument,
+                ..
+            }
+        ));
+        // A new file drops the graph (the engine's is file-local) but keeps the level.
+        f.karaoke.observe(None, false, None, false);
+        let view = f.karaoke.view();
+        assert_eq!((view.vocal_level, view.audio_graph), (50, None));
+    }
+
+    #[test]
+    fn a_saved_level_blends_as_soon_as_karaoke_is_ready() {
+        let mut f = fixture_with(false, true);
+        level(&mut f.karaoke, 40);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        assert!(matches!(
+            f.karaoke.plan(&[track(4, false, true, None)]),
+            Some(EngineStep::AddInstrumental(_))
+        ));
+        let with_instrumental = [
+            track(4, false, false, None),
+            track(5, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+        ];
+        assert!(matches!(
+            f.karaoke.plan(&with_instrumental),
+            Some(EngineStep::AddVocals(_))
+        ));
+        let all = [
+            track(4, false, false, None),
+            track(5, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+            track(6, true, false, Some(VOCALS_TRACK_TITLE)),
+        ];
+        assert_eq!(
+            graph_step(f.karaoke.plan(&all)),
+            "[aid6]volume=0.40[vocals];[aid5][vocals]amix=inputs=2:normalize=0:duration=first[ao]"
+        );
+        mode(&mut f.karaoke, KaraokeMode::Original);
+        assert_eq!(
+            graph_step(f.karaoke.plan(&all)),
+            "[aid4]anull[ao]",
+            "the track that played before karaoke"
+        );
+    }
+
+    #[test]
+    fn without_a_vocals_stem_the_level_is_kept_but_never_blends() {
+        let mut f = fixture(true);
+        level(&mut f.karaoke, 60);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        let view = f.karaoke.view();
+        assert!(!view.has_vocals && !view.can_blend);
+        assert_eq!(view.vocal_level, 60);
+        assert_eq!(
+            view.blend_note.as_deref(),
+            Some("No vocals stem for this track · vocal blend is off")
+        );
+        assert!(matches!(
+            f.karaoke.plan(&[track(1, false, true, None)]),
+            Some(EngineStep::AddInstrumental(_))
+        ));
+        let with_instrumental = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+        ];
+        assert_eq!(f.karaoke.plan(&with_instrumental), None);
+        level(&mut f.karaoke, 80);
+        assert_eq!(f.karaoke.plan(&with_instrumental), None);
+        assert_eq!(f.karaoke.view().audio_graph, None);
+        // Original / Karaoke still switch plain tracks.
+        mode(&mut f.karaoke, KaraokeMode::Original);
+        assert_eq!(
+            f.karaoke.plan(&with_instrumental),
+            Some(EngineStep::SelectAudio(Some(1)))
+        );
     }
 
     #[test]

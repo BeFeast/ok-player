@@ -619,6 +619,10 @@ pub struct LyricsSettings {
     /// Optional bearer token for the karaoke service (not needed on a trusted LAN).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub karaoke_service_token: Option<String>,
+    /// Vocal blend level in karaoke, percent (0 = pure instrumental, the default when absent).
+    /// One global level, not per file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub karaoke_vocal_level: Option<u8>,
 }
 
 impl LyricsSettings {
@@ -626,6 +630,7 @@ impl LyricsSettings {
         self.lrclib_base_url.is_none()
             && self.karaoke_service_url.is_none()
             && self.karaoke_service_token.is_none()
+            && self.karaoke_vocal_level.is_none()
     }
 }
 

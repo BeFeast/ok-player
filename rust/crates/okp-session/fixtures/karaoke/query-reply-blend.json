@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "result": {
+    "karaoke": {
+      "karaoke": {
+        "source": {
+          "kind": "local",
+          "location": "/Users/example/Music/Neon Skyline.mp3"
+        },
+        "state": "ready",
+        "mode": "instrumental",
+        "message": "Karaoke ready",
+        "detail": null,
+        "progress": null,
+        "can_start": false,
+        "can_cancel": false,
+        "has_lyrics": true,
+        "has_vocals": true,
+        "configured": true,
+        "private_session": false,
+        "vocal_level": 50,
+        "can_blend": true,
+        "blend_note": null,
+        "audio_graph": "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]"
+      }
+    }
+  }
+}

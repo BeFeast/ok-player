@@ -411,6 +411,9 @@ impl Session {
         let karaoke_token = settings
             .as_ref()
             .and_then(SettingsStore::karaoke_service_token);
+        let karaoke_vocal_level = settings
+            .as_ref()
+            .map_or(0, SettingsStore::karaoke_vocal_level);
         let uri_scheme_handling_enabled = settings
             .as_ref()
             .is_none_or(SettingsStore::uri_scheme_handling_enabled);
@@ -499,6 +502,7 @@ impl Session {
                     cache_dir.clone(),
                     karaoke_url,
                     karaoke_token,
+                    karaoke_vocal_level,
                 ),
                 url_resolver: SessionUrlResolver::new(
                     Arc::new(move || url_signal.notify()),
@@ -849,6 +853,14 @@ impl Session {
                 Ok(changed) => changed,
                 Err(rejected) => return rejected,
             };
+        }
+        if let Command::Karaoke {
+            action: KaraokeAction::SetVocalLevel { level },
+        } = command
+            && let Err(rejected) =
+                settings::save_karaoke_vocal_level(lock(&self.settings).as_mut(), *level)
+        {
+            return rejected;
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
@@ -3894,7 +3906,8 @@ impl State {
     /// track the file does not have leaves the engine's own choice: forcing a
     /// missing id would turn that kind off, and for audio-only media leave
     /// nothing to play.
-    /// Bring the lyrics panel and the engine's audio track to the karaoke state.
+    /// Bring the lyrics panel and the engine's audio (track or vocal blend graph) to the
+    /// karaoke state.
     fn sync_karaoke(&mut self, engine: &dyn Engine) {
         if let Some((source, lyrics)) = self.karaoke.take_lyrics()
             && self.lyrics.set_karaoke(source.as_ref(), lyrics)
@@ -3907,7 +3920,14 @@ impl State {
             Some(EngineStep::AddInstrumental(path)) => engine.add_external_audio(
                 &path.to_string_lossy(),
                 okp_core::karaoke::INSTRUMENTAL_TRACK_TITLE,
+                true,
             ),
+            Some(EngineStep::AddVocals(path)) => engine.add_external_audio(
+                &path.to_string_lossy(),
+                okp_core::karaoke::VOCALS_TRACK_TITLE,
+                false,
+            ),
+            Some(EngineStep::SetGraph(graph)) => engine.set_audio_graph(&graph),
             Some(EngineStep::SelectAudio(id)) => engine
                 .forward(
                     &Command::SelectTrack {
@@ -6692,6 +6712,52 @@ mod tests {
                 }
             });
             (format!("http://{addr}"), hits, stop, handle)
+        }
+
+        #[test]
+        fn karaoke_vocal_level_persists_across_sessions() {
+            let root = TestDir::new();
+            let settings_path = root.path().join("settings.json");
+            let start = || {
+                let (engine, _handle) = make_fake_engine();
+                Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    Some(SettingsStore::open_at(settings_path.clone())),
+                    Some(root.path().join("cache")),
+                )
+            };
+            let level = |session: &Session| match session.query(&Query::Karaoke {}) {
+                QueryResult::Karaoke { karaoke } => karaoke.vocal_level,
+                other => panic!("unexpected reply {other:?}"),
+            };
+            let set = |session: &Session, level: u8| {
+                session.dispatch(&Command::Karaoke {
+                    action: KaraokeAction::SetVocalLevel { level },
+                })
+            };
+            let session = start();
+            assert_eq!(level(&session), 0);
+            assert!(matches!(
+                set(&session, 120),
+                DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    ..
+                }
+            ));
+            assert!(!settings_path.exists(), "a rejected level writes nothing");
+            assert_eq!(set(&session, 35), DispatchResult::Applied {});
+            assert_eq!(set(&session, 35), DispatchResult::NoOp {});
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(saved["lyrics"]["karaoke_vocal_level"], 35);
+            drop(session);
+            let session = start();
+            assert_eq!(
+                level(&session),
+                35,
+                "the level comes back from settings.json"
+            );
         }
 
         #[test]

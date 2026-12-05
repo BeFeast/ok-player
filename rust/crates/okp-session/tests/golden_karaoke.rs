@@ -33,6 +33,9 @@ const CHECKED: &[&str] = &[
     "query-reply-service-connected.json",
     "query-reply-service-not-set-up.json",
     "service-enums.json",
+    "command-set-vocal-level.json",
+    "query-reply-blend.json",
+    "query-reply-no-vocals.json",
 ];
 
 fn fixtures_dir() -> PathBuf {
@@ -84,6 +87,10 @@ fn view(state: KaraokeState) -> KaraokeView {
         has_vocals: false,
         configured: true,
         private_session: false,
+        vocal_level: 0,
+        can_blend: false,
+        blend_note: None,
+        audio_graph: None,
     }
 }
 
@@ -156,6 +163,37 @@ fn karaoke_protocol_matches_the_golden_documents() {
             mode: KaraokeMode::Instrumental,
             message: Some("Karaoke ready".to_owned()),
             has_lyrics: true,
+            ..view(KaraokeState::Ready)
+        }),
+    );
+    golden(
+        "command-set-vocal-level.json",
+        command(KaraokeAction::SetVocalLevel { level: 50 }),
+    );
+    golden(
+        "query-reply-blend.json",
+        reply(KaraokeView {
+            mode: KaraokeMode::Instrumental,
+            message: Some("Karaoke ready".to_owned()),
+            has_lyrics: true,
+            has_vocals: true,
+            vocal_level: 50,
+            can_blend: true,
+            audio_graph: Some(
+                "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]"
+                    .to_owned(),
+            ),
+            ..view(KaraokeState::Ready)
+        }),
+    );
+    golden(
+        "query-reply-no-vocals.json",
+        reply(KaraokeView {
+            mode: KaraokeMode::Instrumental,
+            message: Some("Karaoke ready".to_owned()),
+            has_lyrics: true,
+            vocal_level: 50,
+            blend_note: Some("No vocals stem for this track · vocal blend is off".to_owned()),
             ..view(KaraokeState::Ready)
         }),
     );

@@ -30,6 +30,10 @@ pub const PLAIN_LYRICS_ARTIFACT: &str = "lyrics.txt";
 /// Title the engine gives the instrumental when it is added as an external audio track; the
 /// session finds the track again by this title.
 pub const INSTRUMENTAL_TRACK_TITLE: &str = "Karaoke instrumental";
+/// Title the engine gives the vocals stem when it is added (unselected) for the vocal blend.
+pub const VOCALS_TRACK_TITLE: &str = "Karaoke vocals";
+/// Largest vocal blend level, in percent of the vocals stem's own loudness.
+pub const MAX_VOCAL_LEVEL: u8 = 100;
 /// User agent for every request to the service.
 pub const KARAOKE_USER_AGENT: &str = "OK Player karaoke";
 /// How often a running job's status is polled.
@@ -904,6 +908,48 @@ pub fn check_service(
     }
 }
 
+/// The audio the engine's filter graph (mpv `lavfi-complex`) plays while karaoke owns it.
+///
+/// Once a file has entered the graph it stays there until the next file: mpv cannot hand
+/// playback back from `lavfi-complex` to a plain `aid` without dropping the audio (measured
+/// on mpv 0.41: `aid` stays `no` and the file ends), so the original and the bare
+/// instrumental are played through a one-input graph too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KaraokeAudioGraph {
+    /// One audio track as is (the file's own audio, or the instrumental at level 0).
+    Single { track: i64 },
+    /// The instrumental with the vocals stem mixed over it at `level` percent (1..=100).
+    Blend {
+        instrumental: i64,
+        vocals: i64,
+        level: u8,
+    },
+}
+
+impl KaraokeAudioGraph {
+    /// The mpv `lavfi-complex` value. The vocals stem is scaled linearly (100 = the stem's own
+    /// loudness, so instrumental + vocals at 100 is close to the original mix); `normalize=0`
+    /// keeps `amix` from halving the instrumental, `duration=first` ends with the instrumental.
+    #[must_use]
+    pub fn lavfi(&self) -> String {
+        match *self {
+            Self::Single { track } => format!("[aid{track}]anull[ao]"),
+            Self::Blend {
+                instrumental,
+                vocals,
+                level,
+            } => {
+                let level = level.min(MAX_VOCAL_LEVEL);
+                format!(
+                    "[aid{vocals}]volume={}.{:02}[vocals];[aid{instrumental}][vocals]amix=inputs=2:normalize=0:duration=first[ao]",
+                    level / 100,
+                    level % 100
+                )
+            }
+        }
+    }
+}
+
 /// A token as the shell may show it back: never more than its last four characters.
 #[must_use]
 pub fn token_hint(token: &str) -> String {
@@ -1097,6 +1143,29 @@ fn cancel_remote(base: &str, token: Option<&str>, job_id: u64, transport: &dyn K
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_graph_plays_one_track_or_blends_the_vocals_at_the_level() {
+        assert_eq!(
+            KaraokeAudioGraph::Single { track: 1 }.lavfi(),
+            "[aid1]anull[ao]"
+        );
+        let blend = |level| {
+            KaraokeAudioGraph::Blend {
+                instrumental: 2,
+                vocals: 3,
+                level,
+            }
+            .lavfi()
+        };
+        assert_eq!(
+            blend(50),
+            "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]"
+        );
+        assert!(blend(5).contains("volume=0.05["));
+        assert!(blend(100).contains("volume=1.00["));
+        assert!(blend(250).contains("volume=1.00["), "clamped to 100");
+    }
     use std::collections::VecDeque;
     use std::sync::Mutex;
 

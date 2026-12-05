@@ -17,7 +17,11 @@
         "has_lyrics": true,
         "has_vocals": false,
         "configured": true,
-        "private_session": false
+        "private_session": false,
+        "vocal_level": 0,
+        "can_blend": false,
+        "blend_note": null,
+        "audio_graph": null
       }
     }
   }
