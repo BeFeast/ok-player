@@ -8040,33 +8040,68 @@ fn idle_return_smoke_cancels_the_shutdown_timer_after_normal_exit() {
         .map(|(body, _)| format!("process_group_has_live_members() {{{body}\n}}"))
         .expect("idle-return shutdown helpers");
     let root = unique_temp_dir("okp-idle-return-timer-cleanup");
+    let stop_timeout = 3;
+    let probe_timeout = stop_timeout + 12;
     let probe = format!(
         r#"set -euo pipefail
 {stop}
-OUT_DIR={out}
-mkdir -p "$OUT_DIR"
-STOP_TIMEOUT_SECONDS=3
+OUT_DIR="$1"
+STOP_TIMEOUT_SECONDS={stop_timeout}
 X11_APP_CLEAR_WAITER=/bin/true
 gdbus() {{ printf '(false,)\n'; }}
-setsid bash -c 'trap "exit 0" TERM; while :; do sleep 1; done' &
+sleep() {{
+  if [[ "$1" == "$STOP_TIMEOUT_SECONDS" ]]; then
+    # Observe this exact watchdog PID and keep it live beyond the outer deadline.
+    printf '%s\n' "$BASHPID" >"$OUT_DIR/watchdog.pid"
+    exec sleep {watchdog_lifetime}
+  fi
+  command sleep "$@"
+}}
+app_pgid=""
+trap 'if [[ -n "$app_pgid" ]]; then kill -KILL -- "-$app_pgid" 2>/dev/null || true; fi' EXIT
+setsid bash -c '
+  out="$1"
+  shutdown() {{
+    while [[ ! -s "$out/watchdog.pid" ]]; do sleep 0.02; done
+    exit 0
+  }}
+  trap shutdown TERM
+  printf "%s\n" "$BASHPID" >"$1/player.pid"
+  while :; do sleep 0.02; done
+' _ "$OUT_DIR" &
 app_pid=$!
 app_pgid=$app_pid
-sleep 0.2
+while [[ ! -s "$OUT_DIR/player.pid" ]]; do sleep 0.02; done
+[[ "$(<"$OUT_DIR/player.pid")" == "$app_pid" ]]
+kill -0 "$app_pid"
 stop_app
+watchdog_pid="$(<"$OUT_DIR/watchdog.pid")"
+if kill -0 "$watchdog_pid" 2>/dev/null; then
+  echo "Shutdown left watchdog $watchdog_pid alive" >&2
+  kill "$watchdog_pid"
+  exit 1
+fi
 "#,
-        out = root.path().display()
+        watchdog_lifetime = probe_timeout * 2
     );
-    let started = std::time::Instant::now();
     let output = std::process::Command::new("timeout")
-        .args(["--kill-after=1s", "2s", "bash", "-c", &probe])
+        .args([
+            "--kill-after=1s",
+            &format!("{probe_timeout}s"),
+            "bash",
+            "-c",
+            &probe,
+            "_",
+        ])
+        .arg(root.path())
         .output()
         .expect("normal shutdown probe should run");
     assert!(
         output.status.success(),
-        "normal shutdown should cancel its timer: {}",
+        "normal shutdown should cancel its timer ({}): {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     assert!(
         fs::read_dir(root.path())
             .expect("shutdown evidence directory")
