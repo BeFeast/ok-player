@@ -64,13 +64,31 @@ extension VerifyRun {
             setSlider(strip, 50)
             if !karaoke.allowsBlend {
                 try await Task.sleep(nanoseconds: 600_000_000)
-                if karaoke.displayed.audioGraph == nil { recordBlendFailure("karaoke_blend:level_applied") }
+                if karaoke.displayed.audioGraph == nil && karaoke.displayed.blendNote == nil {
+                    recordBlendFailure("karaoke_blend:level_applied")
+                }
                 return
             }
-            try await wait("50 %: vocals stem added and mixed; mpv selects both stems") {
-                self.blendIs(level: "0.50") && karaoke.displayed.vocalLevel == 50 &&
-                    strip.vocalValueLabel.stringValue == "50%"
+            // Either mpv mixes (both stems selected under the published graph), or the engine's
+            // FFmpeg cannot build the graph and karaoke says so while the instrumental plays on.
+            try await wait("50 %: mixed, or honestly unavailable on this engine") {
+                karaoke.displayed.vocalLevel == 50 && (self.blendIs(level: "0.50") || self.blendUnavailable)
             }
+            if blendUnavailable {
+                blendEngineMixes = false
+                print("OKP_VERIFY vocal blend unavailable on this engine: graph refused, instrumental kept")
+                if !strip.vocalSlider.isHidden || strip.blendNoteLabel.isHidden ||
+                    karaoke.displayed.canBlend {
+                    recordBlendFailure("karaoke_blend:unavailable_projection")
+                }
+                try await Task.sleep(nanoseconds: 700_000_000)
+                if snapshot.source != source || snapshot.status != .playing || (snapshot.timePos ?? 0) <= started {
+                    recordBlendFailure("karaoke_blend:timeline_kept")
+                }
+                return
+            }
+            blendEngineMixes = true
+            if strip.vocalValueLabel.stringValue != "50%" { recordBlendFailure("karaoke_blend:level_label") }
             setSlider(strip, 100)
             try await wait("100 %: the vocals stem at its own loudness") { self.blendIs(level: "1.00") }
             setSlider(strip, 0)
@@ -97,14 +115,15 @@ extension VerifyRun {
                       let own = self.snapshot.tracks.first(where: { $0.kind == .audio && !$0.external }) else {
                     return false
                 }
-                let graphOK = !karaoke.allowsBlend || karaoke.displayed.audioGraph == "[aid\(own.id)]anull[ao]"
+                let graphOK = !karaoke.allowsBlend || !self.blendEngineMixes ||
+                    karaoke.displayed.audioGraph == "[aid\(own.id)]anull[ao]"
                 return graphOK && own.selected && self.stemTrack("Karaoke instrumental")?.selected == false &&
                     controls.karaoke.state == .off
             }
             controls.karaoke.performClick(nil)
             try await wait("Karaoke again: the saved level blends at once") {
                 karaoke.displayed.mode == .instrumental && controls.karaoke.state == .on &&
-                    (!karaoke.allowsBlend || self.blendIs(level: "0.50")) &&
+                    (!karaoke.allowsBlend || !self.blendEngineMixes || self.blendIs(level: "0.50")) &&
                     self.stemTrack("Karaoke instrumental")?.selected == true
             }
 
@@ -146,6 +165,15 @@ extension VerifyRun {
         default:
             throw VerifyError("Unsupported vocal blend step \(step.action.rawValue)")
         }
+    }
+
+    /// The engine refused the graph: karaoke shows why, publishes no graph, and the
+    /// instrumental still plays as a plain track.
+    private var blendUnavailable: Bool {
+        let view = app.karaoke.displayed
+        return view.hasVocals && !view.canBlend && view.audioGraph == nil &&
+            view.blendNote == "Vocal blend is not available in this build of the player" &&
+            stemTrack("Karaoke instrumental")?.selected == true
     }
 
     private func stemTrack(_ title: String) -> Track? {
@@ -203,6 +231,7 @@ extension VerifyRun {
             "audio_graph": karaoke.displayed.audioGraph ?? "",
             "has_vocals": karaoke.displayed.hasVocals,
             "blend_note": karaoke.displayed.blendNote ?? "",
+            "engine_mixes": blendEngineMixes,
         ])
         print("OKP_VERIFY captured \(name)")
     }

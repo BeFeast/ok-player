@@ -182,6 +182,12 @@ final class KaraokeTests: XCTestCase {
         XCTAssertFalse(strip.blendNoteLabel.isHidden)
         XCTAssertEqual(strip.blendNoteLabel.stringValue, "No vocals stem for this track · vocal blend is off")
 
+        reply = view(.ready, mode: .instrumental, message: "Karaoke ready", hasLyrics: true, hasVocals: true,
+                     vocalLevel: 50, blendNote: "Vocal blend is not available in this build of the player")
+        controller.refresh()
+        XCTAssertTrue(strip.vocalSlider.isHidden, "an engine that cannot mix shows why instead of a slider")
+        XCTAssertEqual(strip.blendNoteLabel.stringValue, "Vocal blend is not available in this build of the player")
+
         controller.allowsBlend = false
         let count = sent.count
         XCTAssertNil(controller.setVocalLevel(30))

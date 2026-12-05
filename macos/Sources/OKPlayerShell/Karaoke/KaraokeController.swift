@@ -241,13 +241,13 @@ final class KaraokeStripView: NSView {
         modeControl.isHidden = view.state != .ready
         modeControl.selectedSegment = view.mode == .instrumental ? 1 : 0
         let ready = view.state == .ready
-        let blendShown = ready && view.hasVocals
+        let blendShown = ready && view.hasVocals && view.blendNote == nil
         for control in [vocalLabel, vocalSlider, vocalValueLabel] as [NSView] { control.isHidden = !blendShown }
         vocalSlider.isEnabled = view.canBlend
         vocalSlider.integerValue = view.vocalLevel
         vocalValueLabel.stringValue = "\(view.vocalLevel)%"
         vocalSlider.setAccessibilityValueDescription("\(view.vocalLevel)%")
-        blendNoteLabel.isHidden = !ready || view.hasVocals || view.blendNote == nil
+        blendNoteLabel.isHidden = !ready || view.blendNote == nil
         blendNoteLabel.stringValue = view.blendNote ?? ""
         setAccessibilityValue([view.message, view.detail].compactMap { $0 }.joined(separator: ". "))
         needsLayout = true

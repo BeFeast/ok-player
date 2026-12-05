@@ -4115,6 +4115,12 @@ impl State {
                     .apply_event(PlayerEvent::Ended(CoreEndReason::Quit));
                 self.queue.push(Event::Shutdown {});
             }
+            MpvEvent::AudioGraphFailed { message } => {
+                // `refresh` re-plans karaoke after the events, now with the plain track switch.
+                if self.karaoke.graph_failed(&message) {
+                    self.queue.push_once(Event::KaraokeChanged {});
+                }
+            }
             MpvEvent::PlaybackRestart { .. }
             | MpvEvent::DecoderWarning { .. }
             | MpvEvent::VideoReconfig { .. } => {}

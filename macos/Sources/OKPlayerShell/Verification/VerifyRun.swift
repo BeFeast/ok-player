@@ -366,6 +366,8 @@ final class VerifyRun {
     var trackChecks: [String: Any] = [:]
     var copiedAboutDiagnostics: String?
     var failures: [String] = []
+    /// `karaoke-vocal-blend`: whether this engine built the mix graph (false = honest fallback).
+    var blendEngineMixes = true
     var welcomeReturnFrame: CGImage?
     var initialFrame: CGRect?
     var preFullscreenFrame: CGRect?

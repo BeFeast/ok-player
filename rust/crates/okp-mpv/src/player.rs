@@ -323,6 +323,11 @@ pub struct RawScreenshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MpvEvent {
+    /// libmpv could not build a `lavfi-complex` audio graph (for example an engine whose
+    /// FFmpeg lacks a filter the graph names). The previous audio keeps playing.
+    AudioGraphFailed {
+        message: String,
+    },
     /// libmpv logged a decoder problem while the source was open. This is
     /// diagnostic only: the engine has not said the source failed, and the
     /// shell must not stop playback on it. `EndFile` is the failure event.
@@ -4584,6 +4589,11 @@ mod tests {
             0,
         )
         .unwrap();
+        // As the session does: the vocals only after the instrumental is listed, so the
+        // stems get ids 2 and 3 in that order.
+        wait_tracks("the instrumental listed and selected", &|tracks| {
+            audio(tracks, 2) == Some(true)
+        });
         mpv.command_async_with_userdata(
             &["audio-add", &path(&vocals), "auto", "Karaoke vocals"],
             0,
@@ -4611,6 +4621,36 @@ mod tests {
                 && audio(tracks, 2) == Some(false)
                 && audio(tracks, 3) == Some(false)
         });
+        // A graph naming a filter the engine's FFmpeg lacks (the macOS runtime has no `amix`)
+        // is reported, and the audio that played before keeps playing.
+        mpv.take_lifecycle_events();
+        mpv.command_async_with_userdata(
+            &[
+                "set",
+                "file-local-options/lavfi-complex",
+                "[aid2][aid3]okpnosuchmix=inputs=2[ao]",
+            ],
+            0,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let message = loop {
+            let failed = mpv
+                .take_lifecycle_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    MpvEvent::AudioGraphFailed { message } => Some(message),
+                    _ => None,
+                });
+            if let Some(message) = failed {
+                break message;
+            }
+            assert!(Instant::now() < deadline, "no AudioGraphFailed event");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        eprintln!("audio graph failure reported as: {message}");
+        let tracks = mpv.observed_tracks();
+        assert_eq!(audio(&tracks, 1), Some(true), "{tracks:?}");
     }
 
     /// A phone video stored landscape and flagged for a quarter turn. Before #996 the

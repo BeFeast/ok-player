@@ -241,6 +241,9 @@ pub(crate) struct SessionKaraoke {
     /// External stem tracks already asked of the engine for this file.
     instrumental_added: bool,
     vocals_added: bool,
+    /// The engine could not build a blend graph (its FFmpeg lacks a mixing filter); kept for
+    /// the whole session, since the engine does not change while the app runs.
+    blend_failed: Option<String>,
     /// The audio track that played before the instrumental took over.
     original_track: Option<i64>,
     private_session: bool,
@@ -295,6 +298,7 @@ impl SessionKaraoke {
             graph: None,
             instrumental_added: false,
             vocals_added: false,
+            blend_failed: None,
             original_track: None,
             private_session: false,
             cache_dir,
@@ -708,6 +712,20 @@ impl SessionKaraoke {
         Some((self.source.clone(), lyrics))
     }
 
+    /// The engine could not build the blend graph it was given. The audio that played before
+    /// keeps playing (the graph never took over), so karaoke forgets the graph, turns the blend
+    /// off for the session and plans the plain track switch again. Returns whether the view
+    /// changed.
+    pub(crate) fn graph_failed(&mut self, message: &str) -> bool {
+        if self.graph.is_none() || self.blend_failed.is_some() {
+            return false;
+        }
+        self.blend_failed = Some(message.to_owned());
+        self.graph = None;
+        self.applied = None;
+        true
+    }
+
     /// The engine steps that bring playback to the requested mode and vocal level, given the
     /// observed tracks. Each step is planned once per change, so a slow track list never
     /// repeats one; a step that needs a track the engine has not listed yet waits for it.
@@ -720,7 +738,7 @@ impl SessionKaraoke {
             return None;
         };
         let stems = &ready.stems;
-        let level = if stems.vocals.is_some() {
+        let level = if stems.vocals.is_some() && self.blend_failed.is_none() {
             self.vocal_level
         } else {
             0
@@ -901,10 +919,14 @@ impl SessionKaraoke {
                 view.state = KaraokeState::Ready;
                 view.has_vocals = stems.vocals.is_some();
                 view.has_lyrics = stems.lyrics.is_some();
-                view.can_blend = view.has_vocals && self.mode == KaraokeMode::Instrumental;
+                view.can_blend = view.has_vocals
+                    && self.blend_failed.is_none()
+                    && self.mode == KaraokeMode::Instrumental;
                 if !view.has_vocals {
                     view.blend_note =
                         Some("No vocals stem for this track · vocal blend is off".to_owned());
+                } else if self.blend_failed.is_some() {
+                    view.blend_note = Some(BLEND_UNAVAILABLE.to_owned());
                 }
                 view.message = Some(if view.has_lyrics {
                     "Karaoke ready".to_owned()
@@ -929,6 +951,9 @@ impl SessionKaraoke {
         view
     }
 }
+
+/// Shown instead of the vocal level when the engine cannot mix (its FFmpeg lacks the filters).
+const BLEND_UNAVAILABLE: &str = "Vocal blend is not available in this build of the player";
 
 /// The mode and effective vocal level (0 without a vocals stem) carried out on the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1340,6 +1365,48 @@ mod tests {
             graph_step(f.karaoke.plan(&all)),
             "[aid4]anull[ao]",
             "the track that played before karaoke"
+        );
+    }
+
+    #[test]
+    fn an_engine_that_cannot_mix_turns_the_blend_off_honestly() {
+        let mut f = fixture_with(true, true);
+        f.karaoke.observe(Some(&f.source), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        assert!(
+            !f.karaoke.graph_failed("No such filter: 'amix'"),
+            "no graph yet, nothing to fail"
+        );
+        let all = [
+            track(1, false, false, None),
+            track(2, true, true, Some(INSTRUMENTAL_TRACK_TITLE)),
+            track(3, true, false, Some(VOCALS_TRACK_TITLE)),
+        ];
+        f.karaoke.plan(&[track(1, false, true, None)]);
+        level(&mut f.karaoke, 50);
+        assert_eq!(graph_step(f.karaoke.plan(&all)), MIX_50);
+
+        // The engine logged that it could not build the graph: the instrumental never stopped.
+        assert!(f.karaoke.graph_failed("ffmpeg: No such filter: 'amix'"));
+        assert!(!f.karaoke.graph_failed("again"), "reported once");
+        let view = f.karaoke.view();
+        assert!(view.has_vocals && !view.can_blend);
+        assert_eq!(view.audio_graph, None);
+        assert_eq!(view.vocal_level, 50, "the saved level is kept");
+        assert_eq!(
+            view.blend_note.as_deref(),
+            Some("Vocal blend is not available in this build of the player")
+        );
+        assert_eq!(f.karaoke.plan(&all), None, "the instrumental already plays");
+        level(&mut f.karaoke, 80);
+        assert_eq!(f.karaoke.plan(&all), None, "no new graph is tried");
+        mode(&mut f.karaoke, KaraokeMode::Original);
+        assert_eq!(
+            f.karaoke.plan(&all),
+            Some(EngineStep::SelectAudio(Some(1))),
+            "Original / Karaoke fall back to plain track switches"
         );
     }
 
