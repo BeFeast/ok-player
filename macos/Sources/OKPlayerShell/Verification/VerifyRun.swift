@@ -70,6 +70,7 @@ struct VerificationOptions {
         case "karaoke-stems": "karaoke_cancel_disabled"
         case "karaoke-vocal-blend": "karaoke_blend_disabled"
         case "karaoke-service-settings": "karaoke_service_test_disabled"
+        case "karaoke-live-progress": "karaoke_live_ws_refused"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
@@ -250,6 +251,8 @@ struct VerificationScenario: Decodable {
         case karaokeServiceUnauthorized = "karaoke_service_unauthorized"
         case karaokeServiceConnected = "karaoke_service_connected"
         case karaokeServiceRemoveToken = "karaoke_service_remove_token"
+        case karaokeLiveProgress = "karaoke_live_progress", karaokeLiveCancel = "karaoke_live_cancel"
+        case karaokeLiveReady = "karaoke_live_ready", karaokeLiveDrop = "karaoke_live_drop"
         case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
         case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
         case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"
@@ -477,6 +480,7 @@ final class VerifyRun {
                 else if scenario.id == "karaoke-stems" { try await performKaraokeStep(step) }
                 else if scenario.id == "karaoke-vocal-blend" { try await performKaraokeBlendStep(step) }
                 else if scenario.id == "karaoke-service-settings" { try await performKaraokeServiceStep(step) }
+                else if scenario.id == "karaoke-live-progress" { try await performKaraokeLiveStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"

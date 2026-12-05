@@ -138,21 +138,21 @@ extension VerifyRun {
         }
     }
 
-    private var instrumentalTrack: Track? {
+    var instrumentalTrack: Track? {
         snapshot.tracks.first { $0.kind == .audio && $0.external && $0.title == "Karaoke instrumental" }
     }
 
-    private func recordKaraokeFailure(_ code: String) {
+    func recordKaraokeFailure(_ code: String) {
         if !failures.contains(code) { failures.append(code) }
     }
 
-    private func triggerKaraokeControl(_ url: URL) async throws {
+    func triggerKaraokeControl(_ url: URL) async throws {
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         _ = try await URLSession.shared.data(for: request)
     }
 
-    private func captureKaraoke(_ name: String, expected: VerificationScenario.Expectation,
+    func captureKaraoke(_ name: String, expected: VerificationScenario.Expectation,
                                 window: NSWindow, video: VideoView) async throws {
         try await Task.sleep(nanoseconds: 330_000_000)
         guard let root = window.contentView else { throw VerifyError("Karaoke capture lost its window", blocked: true) }

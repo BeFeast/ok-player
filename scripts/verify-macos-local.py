@@ -116,6 +116,7 @@ ACTION_CONTROLS = {
     "karaoke-stems": ("karaoke_cancel_disabled", {"karaoke_stems:cancel_in_flight"}),
     "karaoke-vocal-blend": ("karaoke_blend_disabled", {"karaoke_blend:level_applied"}),
     "karaoke-service-settings": ("karaoke_service_test_disabled", {"karaoke_service:test_reports_states"}),
+    "karaoke-live-progress": ("karaoke_live_ws_refused", {"karaoke_live:progress_over_ws"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
     "integration-browser-and-companion": (
@@ -246,6 +247,7 @@ def read_scenario(path):
                "karaoke_service_open", "karaoke_service_blank", "karaoke_service_bad_url",
                "karaoke_service_unreachable", "karaoke_service_unauthorized", "karaoke_service_connected",
                "karaoke_service_remove_token",
+               "karaoke_live_progress", "karaoke_live_cancel", "karaoke_live_ready", "karaoke_live_drop",
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
@@ -405,7 +407,7 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-lookup":
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
-    elif spec["id"] in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend"}:
+    elif spec["id"] in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend", "karaoke-live-progress"}:
         karaoke_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
@@ -711,8 +713,9 @@ def lyrics_lookup_fixtures(ffmpeg, audio, provenance):
 
 
 def karaoke_fixtures(ffmpeg, audio, provenance):
-    """The song, a second file whose job fails, a third whose job has no vocals stem, and the
-    instrumental and vocals stems the fake service returns."""
+    """The song, a second file whose job fails, a third whose job has no vocals stem, a fourth
+    whose live progress socket drops mid-job, and the instrumental and vocals stems the fake
+    service returns."""
     prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
     extras = audio.parent / "extras"
     assets = audio.parent / "assets"
@@ -722,6 +725,7 @@ def karaoke_fixtures(ffmpeg, audio, provenance):
         (audio, "sine=frequency=440:sample_rate=44100:duration=40", "Karaoke Fixture"),
         (extras / "karaoke-fail.mp3", "sine=frequency=550:sample_rate=44100:duration=40", "Broken Fixture"),
         (extras / "karaoke-novocals.mp3", "sine=frequency=495:sample_rate=44100:duration=40", "No Vocals Fixture"),
+        (extras / "karaoke-drop.mp3", "sine=frequency=605:sample_rate=44100:duration=40", "Drop Fixture"),
         (assets / "karaoke-instrumental.mp3", "sine=frequency=330:sample_rate=44100:duration=40", "Instrumental"),
         (assets / "karaoke-vocals.mp3", "sine=frequency=880:sample_rate=44100:duration=40", "Vocals"),
     ]
@@ -742,10 +746,27 @@ KARAOKE_LYRICS = "".join(f"[00:{second:02d}.00]{text}\n" for second, text in [
 ])
 
 
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def websocket_text_frame(payload):
+    """One unmasked server text frame."""
+    data = json.dumps(payload).encode("utf-8")
+    if len(data) < 126:
+        header = bytes([0x81, len(data)])
+    else:
+        header = bytes([0x81, 126]) + len(data).to_bytes(2, "big")
+    return header + data
+
+
 @contextmanager
-def karaoke_fixture(video, folder):
-    """A loopback fake of the karaoke service API that OK Player calls."""
+def karaoke_fixture(video, folder, live=False):
+    """A loopback fake of the karaoke service API that OK Player calls. With `live`, it also
+    serves the service's per-job progress WebSocket (`/ws/{id}`); otherwise the upgrade gets a
+    404, as from a service or proxy without it, and the player polls."""
+    import base64
     import re
+    import socket
 
     instrumental = (video.parent / "assets" / "karaoke-instrumental.mp3").read_bytes()
     vocals = (video.parent / "assets" / "karaoke-vocals.mp3").read_bytes()
@@ -753,6 +774,20 @@ def karaoke_fixture(video, folder):
     jobs = {}
     lock = Lock()
     release = Event()
+    stopping = Event()
+    ws_refused = Event()
+
+    def live_stage(job_id, elapsed):
+        job = jobs[job_id]
+        if job["cancelled"]:
+            return "cancelled", 40, None, None
+        if elapsed < 0.3:
+            return "queued", 0, None, None
+        if job["title"] == "Broken Fixture":
+            return "failed", 40, None, "Separation failed on the GPU worker (fixture)"
+        if release.is_set() and job["title"] != "Drop Fixture" and elapsed >= 1.2:
+            return "completed", 100, None, None
+        return "separating", 40, "Separating stems (fixture)", None
 
     def job_json(job_id):
         job = jobs[job_id]
@@ -800,7 +835,8 @@ def karaoke_fixture(video, folder):
                 title = match.group(1).decode("utf-8") if match else ""
                 with lock:
                     job_id = len(jobs) + 1
-                    jobs[job_id] = {"title": title, "polls": 0, "cancelled": False}
+                    jobs[job_id] = {"title": title, "polls": 0, "cancelled": False,
+                                    "ws_connections": 0, "ws_frames": 0, "ws_dropped": False}
                     payload = job_json(job_id)
                 self.note("upload", title=title, bytes=length,
                           chunked="chunked" in self.headers.get("Transfer-Encoding", ""),
@@ -817,8 +853,88 @@ def karaoke_fixture(video, folder):
                 return
             self.send_json(404, {"detail": "not found"})
 
+        def serve_progress_socket(self, job_id):
+            """The service's per-job live progress feed: replay, stage changes, heartbeats."""
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            with lock:
+                jobs[job_id]["ws_connections"] += 1
+            self.note("ws", job=job_id)
+            connection = self.connection
+            connection.settimeout(0.1)
+            opened = time.monotonic()
+            sent = None
+            beat = opened
+            try:
+                while not stopping.is_set():
+                    now = time.monotonic()
+                    with lock:
+                        stage = live_stage(job_id, now - opened)
+                        title = jobs[job_id]["title"]
+                    status, progress, note, error = stage
+                    if stage != sent:
+                        connection.sendall(websocket_text_frame({
+                            "type": "stage_change", "job_id": job_id, "status": status, "progress": progress,
+                            "stage_note": note, "error": error, "ts": "2026-12-05T00:00:00+00:00"}))
+                        sent, beat = stage, now
+                        with lock:
+                            jobs[job_id]["ws_frames"] += 1
+                        if status in {"completed", "failed", "cancelled"}:
+                            connection.sendall(bytes([0x88, 0x02, 0x03, 0xE8]))
+                            break
+                    elif now - beat >= 1.0:
+                        connection.sendall(websocket_text_frame({
+                            "type": "heartbeat", "job_id": job_id, "status": status, "progress": progress,
+                            "ts": "2026-12-05T00:00:01+00:00"}))
+                        beat = now
+                        with lock:
+                            jobs[job_id]["ws_frames"] += 1
+                    if title == "Drop Fixture" and status == "separating" and now - opened >= 1.5:
+                        # The socket dies mid-job without a close frame.
+                        with lock:
+                            jobs[job_id]["ws_dropped"] = True
+                        self.note("ws_drop", job=job_id)
+                        connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    try:
+                        data = connection.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not data or data[0] & 0x0F == 0x8:
+                        break
+            except OSError:
+                pass
+
         def do_GET(self):
             path = urlsplit(self.path).path
+            match = re.fullmatch(r"/ws/(\d+)", path)
+            if (live and match and int(match.group(1)) in jobs
+                    and self.headers.get("Upgrade", "").lower() == "websocket"):
+                if ws_refused.is_set():
+                    self.note("ws_refused", job=int(match.group(1)))
+                    self.send_json(404, {"detail": "Not Found"})
+                    return
+                self.serve_progress_socket(int(match.group(1)))
+                return
+            if path in {"/control/refuse-ws", "/control/accept-ws"}:
+                (ws_refused.set if path == "/control/refuse-ws" else ws_refused.clear)()
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path == "/control/stats":
+                with lock:
+                    payload = {str(job_id): {key: job[key] for key in (
+                        "title", "polls", "cancelled", "ws_connections", "ws_frames", "ws_dropped")}
+                        for job_id, job in jobs.items()}
+                self.send_json(200, payload)
+                return
             if path == "/me":
                 # The service's identity endpoint: only the configured service token is trusted.
                 authorized = self.headers.get("Authorization", "") == f"Bearer {KARAOKE_SERVICE_TOKEN}"
@@ -865,6 +981,7 @@ def karaoke_fixture(video, folder):
             yield f"http://127.0.0.1:{server.server_port}"
         finally:
             release.set()
+            stopping.set()
             server.shutdown()
             thread.join()
             with lock:
@@ -2295,8 +2412,9 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     is_save_video = scenario.stem == "save-online-video"
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
-                      else karaoke_fixture(video, folder)
-                      if scenario.stem in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend"}
+                      else karaoke_fixture(video, folder, live=scenario.stem == "karaoke-live-progress")
+                      if scenario.stem in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend",
+                                           "karaoke-live-progress"}
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else save_video_fixture(video, folder) if is_save_video
                       else replay_cache_fixture(video, folder) if is_replay_cache
@@ -2371,6 +2489,26 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                         "error": f"Karaoke loopback requests violated the job/cancel/cache contract: {requests}"}
             result["karaoke_loopback"] = {"uploads": titles, "cancelled_jobs": cancels,
                                           "request_count": len(requests)}
+        if scenario.stem == "karaoke-live-progress" and not negative_control:
+            requests = json.loads((folder / "karaoke-loopback.json").read_text())
+            uploads = [req["title"] for req in requests if req["kind"] == "upload"]
+            polls = {job: sum(1 for req in requests if req["kind"] == "status" and req["job"] == job)
+                     for job in (1, 2, 3)}
+            sockets = {job: sum(1 for req in requests if req["kind"] == "ws" and req["job"] == job)
+                       for job in (1, 2, 3)}
+            cancels = [req["job"] for req in requests if req["kind"] == "cancel"]
+            drops = [req["job"] for req in requests if req["kind"] == "ws_drop"]
+            if (uploads != ["Karaoke Fixture", "Karaoke Fixture", "Drop Fixture"] or cancels != [1]
+                    or polls[1] != 0 or polls[2] != 0 or polls[3] < 1
+                    or not all(sockets[job] >= 1 for job in (1, 2, 3)) or drops != [3]
+                    or any(req["kind"] == "ws_refused" for req in requests)
+                    or not all(req["authorization"] == "Bearer verify-token"
+                               and req["user_agent"] == "OK Player karaoke" for req in requests)):
+                return {**result, "status": "error",
+                        "error": f"Karaoke live progress violated the socket/poll/cancel contract: {requests}"}
+            result["karaoke_live_loopback"] = {"uploads": uploads, "status_polls": polls,
+                                               "progress_sockets": sockets, "cancelled_jobs": cancels,
+                                               "dropped_sockets": drops}
         if scenario.stem == "karaoke-vocal-blend" and not negative_control:
             requests = json.loads((folder / "karaoke-loopback.json").read_text())
             titles = [req["title"] for req in requests if req["kind"] == "upload"]

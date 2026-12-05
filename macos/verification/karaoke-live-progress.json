@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "karaoke-live-progress",
+  "fixture": "karaoke-song.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "karaoke_live_progress"},
+    {"action": "capture", "name": "karaoke-live-progress", "expect": "karaoke_progress"},
+    {"action": "karaoke_live_cancel"},
+    {"action": "karaoke_live_ready"},
+    {"action": "capture", "name": "karaoke-live-ready", "expect": "karaoke_ready"},
+    {"action": "karaoke_live_drop"},
+    {"action": "close_media"}
+  ]
+}

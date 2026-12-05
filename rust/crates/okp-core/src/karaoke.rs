@@ -613,9 +613,9 @@ fn open_live_socket(url: &str, token: Option<&str>) -> Result<LiveEvents, Transp
     let (socket, _response) = tungstenite::client_tls_with_config(request, stream, None, None)
         .map_err(|error| match error {
             tungstenite::HandshakeError::Interrupted(_) => TransportError::Timeout,
-            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
-                network(format!("upgrade refused with HTTP {}", response.status().as_u16()))
-            }
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => network(
+                format!("upgrade refused with HTTP {}", response.status().as_u16()),
+            ),
             tungstenite::HandshakeError::Failure(error) => network(error.to_string()),
         })?;
     Ok(LiveEvents { socket })
@@ -1526,7 +1526,9 @@ mod tests {
                     frames,
                     cancel: self.live_cancel,
                 })),
-                None => Err(TransportError::Network("upgrade refused with HTTP 404".to_owned())),
+                None => Err(TransportError::Network(
+                    "upgrade refused with HTTP 404".to_owned(),
+                )),
             }
         }
 
@@ -1841,8 +1843,16 @@ mod tests {
 
     fn stems_downloads(stub: &Stub) {
         stub.downloads.lock().unwrap().extend([
-            ("/share/tok_7/karaoke.mp3".to_owned(), 200, b"instrumental".to_vec()),
-            ("/share/tok_7/vocals.mp3".to_owned(), 200, b"vocals".to_vec()),
+            (
+                "/share/tok_7/karaoke.mp3".to_owned(),
+                200,
+                b"instrumental".to_vec(),
+            ),
+            (
+                "/share/tok_7/vocals.mp3".to_owned(),
+                200,
+                b"vocals".to_vec(),
+            ),
         ]);
     }
 
@@ -1903,14 +1913,20 @@ mod tests {
             allow_network: true,
         };
         let seen = Mutex::new(Vec::new());
-        let stems = run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|event| {
-            if let KaraokeProgress::Processing {
-                status, percent, ..
-            } = event
-            {
-                seen.lock().unwrap().push((status, percent));
-            }
-        })
+        let stems = run_job(
+            &request,
+            &stub,
+            &AtomicBool::new(false),
+            &|_| {},
+            &|event| {
+                if let KaraokeProgress::Processing {
+                    status, percent, ..
+                } = event
+                {
+                    seen.lock().unwrap().push((status, percent));
+                }
+            },
+        )
         .unwrap();
         assert!(stems.instrumental.is_file());
         assert_eq!(status_polls(&stub), 0, "{:?}", stub.log.lock().unwrap());
@@ -2029,7 +2045,10 @@ mod tests {
         };
         let error =
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap_err();
-        assert_eq!(error, KaraokeFailure::JobFailed("GPU worker crashed".to_owned()));
+        assert_eq!(
+            error,
+            KaraokeFailure::JobFailed("GPU worker crashed".to_owned())
+        );
         assert_eq!(status_polls(&stub), 0);
     }
 
@@ -2193,6 +2212,8 @@ mod tests {
     }
 
     #[test]
+    // tungstenite's handshake callback returns its HTTP error response by value.
+    #[allow(clippy::result_large_err)]
     fn live_socket_sends_the_bearer_token_reads_frames_and_reports_the_close() {
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -2205,28 +2226,31 @@ mod tests {
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut socket = tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
-                let header = |name: &str| {
-                    request
-                        .headers()
-                        .get(name)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                seen_tx
-                    .send((
-                        request.uri().path().to_owned(),
-                        header("authorization"),
-                        header("user-agent"),
-                        header("origin"),
-                    ))
-                    .unwrap();
-                Ok(response)
-            })
-            .unwrap();
+            let mut socket =
+                tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
+                    let header = |name: &str| {
+                        request
+                            .headers()
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    seen_tx
+                        .send((
+                            request.uri().path().to_owned(),
+                            header("authorization"),
+                            header("user-agent"),
+                            header("origin"),
+                        ))
+                        .unwrap();
+                    Ok(response)
+                })
+                .unwrap();
             socket
-                .send(tungstenite::Message::text(r#"{"type":"heartbeat","job_id":7}"#))
+                .send(tungstenite::Message::text(
+                    r#"{"type":"heartbeat","job_id":7}"#,
+                ))
                 .unwrap();
             go_rx.recv().unwrap();
             socket.close(None).unwrap();
@@ -2236,7 +2260,11 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut events = UreqKaraokeTransport
-            .open_events(&format!("ws://127.0.0.1:{port}/ws/7"), Some("secret"), &cancel)
+            .open_events(
+                &format!("ws://127.0.0.1:{port}/ws/7"),
+                Some("secret"),
+                &cancel,
+            )
             .unwrap();
         assert_eq!(
             seen_rx.recv().unwrap(),
@@ -2253,7 +2281,10 @@ mod tests {
         );
         let started = Instant::now();
         assert_eq!(events.next_text(Duration::from_millis(150)).unwrap(), None);
-        assert!(started.elapsed() < Duration::from_secs(2), "a quiet socket times out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a quiet socket times out"
+        );
         go_tx.send(()).unwrap();
         let mut closed = None;
         for _ in 0..40 {
@@ -2265,7 +2296,10 @@ mod tests {
                 }
             }
         }
-        assert!(matches!(closed, Some(TransportError::Network(_))), "{closed:?}");
+        assert!(
+            matches!(closed, Some(TransportError::Network(_))),
+            "{closed:?}"
+        );
         drop(events);
         server.join().unwrap();
 
@@ -2277,6 +2311,115 @@ mod tests {
             UreqKaraokeTransport
                 .open_events(&format!("ws://127.0.0.1:{dead}/ws/7"), None, &cancel)
                 .is_err()
+        );
+    }
+
+    /// Manual smoke against a real karaoke service: `OKP_KARAOKE_SMOKE_URL`,
+    /// `OKP_KARAOKE_SMOKE_TOKEN_FILE` (optional) and `OKP_KARAOKE_SMOKE_MEDIA`, then
+    /// `cargo test -p okp-core real_service_live_progress -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a real karaoke service"]
+    fn real_service_live_progress_smoke() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Counting {
+            polls: AtomicUsize,
+        }
+        impl KaraokeTransport for Counting {
+            fn open_events(
+                &self,
+                url: &str,
+                token: Option<&str>,
+                cancel: &AtomicBool,
+            ) -> Result<Box<dyn KaraokeEventStream>, TransportError> {
+                UreqKaraokeTransport.open_events(url, token, cancel)
+            }
+            fn upload(
+                &self,
+                url: &str,
+                token: Option<&str>,
+                file: &Path,
+                title: Option<&str>,
+                progress: &dyn Fn(u64, u64),
+                cancel: &AtomicBool,
+            ) -> Result<KaraokeResponse, TransportError> {
+                UreqKaraokeTransport.upload(url, token, file, title, progress, cancel)
+            }
+            fn request(
+                &self,
+                method: &str,
+                url: &str,
+                token: Option<&str>,
+                cancel: &AtomicBool,
+            ) -> Result<KaraokeResponse, TransportError> {
+                if url.ends_with("/status") {
+                    self.polls.fetch_add(1, Ordering::Relaxed);
+                }
+                UreqKaraokeTransport.request(method, url, token, cancel)
+            }
+            fn download(
+                &self,
+                url: &str,
+                token: Option<&str>,
+                dest: &Path,
+                cancel: &AtomicBool,
+            ) -> Result<u16, TransportError> {
+                UreqKaraokeTransport.download(url, token, dest, cancel)
+            }
+        }
+
+        let url = std::env::var("OKP_KARAOKE_SMOKE_URL").expect("OKP_KARAOKE_SMOKE_URL");
+        let media = PathBuf::from(std::env::var("OKP_KARAOKE_SMOKE_MEDIA").expect("media"));
+        let token = std::env::var("OKP_KARAOKE_SMOKE_TOKEN_FILE")
+            .ok()
+            .map(|file| fs::read_to_string(file).unwrap().trim().to_owned());
+        let config = KaraokeServiceConfig::new(Some(&url), token.as_deref());
+        let dir = tempfile::tempdir().unwrap();
+        let cache = KaraokeCache::new(dir.path());
+        let key = cache_key(&media).unwrap();
+        let request = KaraokeJobRequest {
+            media: &media,
+            title: Some("OK Player live progress smoke"),
+            config: &config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: true,
+        };
+        let transport = Counting {
+            polls: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let last = Mutex::new(None);
+        let stems = run_job(
+            &request,
+            &transport,
+            &AtomicBool::new(false),
+            &|interval| std::thread::sleep(interval),
+            &|event| {
+                if let KaraokeProgress::Processing {
+                    job_id,
+                    status,
+                    percent,
+                    note,
+                } = &event
+                {
+                    let line = format!("job {job_id}: {status:?} {percent:?} {note:?}");
+                    let mut last = last.lock().unwrap();
+                    if last.as_ref() != Some(&line) {
+                        println!("{:>6.1} s  {line}", started.elapsed().as_secs_f64());
+                        *last = Some(line);
+                    }
+                }
+            },
+        )
+        .unwrap();
+        println!(
+            "completed in {:.1} s; status polls: {}; instrumental {} bytes; vocals {}; lyrics {}",
+            started.elapsed().as_secs_f64(),
+            transport.polls.load(Ordering::Relaxed),
+            fs::metadata(&stems.instrumental).unwrap().len(),
+            stems.vocals.is_some(),
+            stems.lyrics.is_some()
         );
     }
 
