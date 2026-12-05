@@ -3915,6 +3915,11 @@ impl State {
             self.queue.push_once(Event::LyricsChanged {});
         }
         let step = self.karaoke.plan(&self.karaoke_tracks);
+        if matches!(step, Some(EngineStep::SetGraph(_))) {
+            // `KaraokeView.audio_graph` changes with the graph, often on a later observation
+            // (once the engine lists the vocals track) rather than in the dispatch that asked.
+            self.queue.push_once(Event::KaraokeChanged {});
+        }
         let result = match step {
             None => return,
             Some(EngineStep::AddInstrumental(path)) => engine.add_external_audio(

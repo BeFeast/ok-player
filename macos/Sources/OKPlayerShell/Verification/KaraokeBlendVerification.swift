@@ -7,6 +7,19 @@ extension VerifyRun {
     /// audio graph the session sets on mpv (`KaraokeView.audio_graph`) and the track selection mpv
     /// itself reports back, never audio samples.
     func performKaraokeBlendStep(_ step: VerificationScenario.Step) async throws {
+        do {
+            try await runKaraokeBlendStep(step)
+        } catch {
+            let view = app.karaoke.displayed
+            let stems = snapshot.tracks.filter { $0.kind == .audio }
+                .map { "\($0.id):\($0.title ?? "file"):\($0.selected ? "on" : "off")" }.joined(separator: " ")
+            print("OKP_VERIFY blend state at failure: mode=\(view.mode.rawValue) level=\(view.vocalLevel) " +
+                  "graph=\(view.audioGraph ?? "none") tracks=\(stems)")
+            throw error
+        }
+    }
+
+    private func runKaraokeBlendStep(_ step: VerificationScenario.Step) async throws {
         guard let window = app.window, let video = app.video, let baseURL = options.httpFixture else {
             throw VerifyError("Vocal blend verification needs the player window, session, and loopback service",
                               blocked: true)
