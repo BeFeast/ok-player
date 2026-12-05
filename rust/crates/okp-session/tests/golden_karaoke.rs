@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
-    Command, CommandEnvelope, Event, EventBatch, KaraokeAction, KaraokeMode, KaraokeState,
+    Command, CommandEnvelope, Event, EventBatch, KaraokeAction, KaraokeAuthMode,
+    KaraokeConnectionState, KaraokeMode, KaraokeServiceView, KaraokeState, KaraokeTokenEdit,
     KaraokeView, MediaSource, Query, QueryEnvelope, QueryReply, QueryResult, SourceKind,
 };
 use serde::de::DeserializeOwned;
@@ -25,6 +26,13 @@ const CHECKED: &[&str] = &[
     "query-reply-failed.json",
     "query-reply-processing.json",
     "query-reply-ready.json",
+    "command-save-service.json",
+    "command-save-service-keep.json",
+    "command-test-connection.json",
+    "query-karaoke-service.json",
+    "query-reply-service-connected.json",
+    "query-reply-service-not-set-up.json",
+    "service-enums.json",
 ];
 
 fn fixtures_dir() -> PathBuf {
@@ -198,6 +206,111 @@ fn karaoke_protocol_matches_the_golden_documents() {
         Enums {
             karaoke_state: states,
             karaoke_mode: modes,
+        },
+    );
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct ServiceEnums {
+    karaoke_connection: Vec<KaraokeConnectionState>,
+    karaoke_auth: Vec<KaraokeAuthMode>,
+}
+
+fn service_reply(karaoke_service: KaraokeServiceView) -> QueryReply {
+    QueryReply {
+        schema_version: SCHEMA_VERSION,
+        result: QueryResult::KaraokeService { karaoke_service },
+    }
+}
+
+#[test]
+fn karaoke_service_protocol_matches_the_golden_documents() {
+    golden(
+        "command-save-service.json",
+        command(KaraokeAction::SaveService {
+            service_url: "http://127.0.0.1:41235".to_owned(),
+            token: KaraokeTokenEdit::Set {
+                token: "verify-token".to_owned(),
+            },
+        }),
+    );
+    golden(
+        "command-save-service-keep.json",
+        command(KaraokeAction::SaveService {
+            service_url: String::new(),
+            token: KaraokeTokenEdit::Keep {},
+        }),
+    );
+    golden(
+        "command-test-connection.json",
+        command(KaraokeAction::TestConnection {}),
+    );
+    golden(
+        "query-karaoke-service.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::KaraokeService {},
+        },
+    );
+    golden(
+        "query-reply-service-connected.json",
+        service_reply(KaraokeServiceView {
+            service_url: Some("http://127.0.0.1:41235".to_owned()),
+            has_token: true,
+            token_hint: Some("••••3f9a".to_owned()),
+            connection: KaraokeConnectionState::Connected,
+            auth: Some(KaraokeAuthMode::MachineBearer),
+            message: "Connected · Service token".to_owned(),
+            detail: None,
+            can_test: true,
+        }),
+    );
+    golden(
+        "query-reply-service-not-set-up.json",
+        service_reply(KaraokeServiceView {
+            service_url: None,
+            has_token: false,
+            token_hint: None,
+            connection: KaraokeConnectionState::NotSetUp,
+            auth: None,
+            message: "Karaoke service is not set up".to_owned(),
+            detail: Some("Enter the service URL to turn karaoke on".to_owned()),
+            can_test: true,
+        }),
+    );
+    let connection = vec![
+        KaraokeConnectionState::NotSetUp,
+        KaraokeConnectionState::Untested,
+        KaraokeConnectionState::Testing,
+        KaraokeConnectionState::Connected,
+        KaraokeConnectionState::Unreachable,
+        KaraokeConnectionState::Unauthorized,
+        KaraokeConnectionState::Unexpected,
+    ];
+    for state in &connection {
+        match state {
+            KaraokeConnectionState::NotSetUp
+            | KaraokeConnectionState::Untested
+            | KaraokeConnectionState::Testing
+            | KaraokeConnectionState::Connected
+            | KaraokeConnectionState::Unreachable
+            | KaraokeConnectionState::Unauthorized
+            | KaraokeConnectionState::Unexpected => {}
+        }
+    }
+    let auth = vec![
+        KaraokeAuthMode::TrustedLan,
+        KaraokeAuthMode::MachineBearer,
+        KaraokeAuthMode::ExtensionToken,
+        KaraokeAuthMode::ClerkUser,
+        KaraokeAuthMode::Public,
+        KaraokeAuthMode::Other,
+    ];
+    golden(
+        "service-enums.json",
+        ServiceEnums {
+            karaoke_connection: connection,
+            karaoke_auth: auth,
         },
     );
 }

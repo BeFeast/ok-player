@@ -461,6 +461,34 @@ pub(crate) fn save_replay_cache(
     }
 }
 
+/// Persist the karaoke service URL and token edit. No settings profile: nothing to save,
+/// the live session still applies the change.
+pub(crate) fn save_karaoke_service(
+    store: Option<&mut SettingsStore>,
+    service_url: &str,
+    token: &okp_core::karaoke::KaraokeTokenEdit,
+) -> Result<bool, DispatchResult> {
+    if let Err(message) = okp_core::karaoke::normalize_service_url(service_url) {
+        return Err(DispatchResult::Rejected {
+            reason: RejectReason::InvalidArgument,
+            message: message.to_owned(),
+        });
+    }
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match SettingsStore::edit_karaoke_service_at(store.path().to_owned(), service_url, token) {
+        Ok((updated, changed)) => {
+            *store = updated;
+            Ok(changed)
+        }
+        Err(error) => Err(DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: format!("Could not save the karaoke service settings: {error}"),
+        }),
+    }
+}
+
 pub(crate) fn save_screenshots(
     store: Option<&mut SettingsStore>,
     patch: ScreenshotSettingsPatch,

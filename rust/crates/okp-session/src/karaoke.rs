@@ -13,9 +13,10 @@ use std::thread;
 use std::time::Duration;
 
 use okp_core::karaoke::{
-    INSTRUMENTAL_TRACK_TITLE, KaraokeCache, KaraokeFailure, KaraokeJobRequest, KaraokeJobStatus,
-    KaraokeProgress, KaraokeServiceConfig, KaraokeStems, KaraokeTransport, UreqKaraokeTransport,
-    cache_key, normalize_service_url, run_job,
+    INSTRUMENTAL_TRACK_TITLE, KaraokeAuthMode, KaraokeCache, KaraokeConnection, KaraokeFailure,
+    KaraokeJobRequest, KaraokeJobStatus, KaraokeProgress, KaraokeServiceConfig, KaraokeStems,
+    KaraokeTokenEdit, KaraokeTransport, UreqKaraokeTransport, cache_key, check_service,
+    normalize_service_url, run_job, token_hint,
 };
 use okp_core::lrclib::{LyricsOrigin, ResolvedLyrics, ResolvedLyricsStatus};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,49 @@ pub enum KaraokeAction {
         #[serde(default)]
         token: Option<String>,
     },
+    /// Save the service URL (blank = not set up) and the token edit to `settings.json`
+    /// (`lyrics.karaoke_service_url` / `lyrics.karaoke_service_token`) and use them at once.
+    SaveService {
+        service_url: String,
+        token: KaraokeTokenEdit,
+    },
+    /// Test the configured service (`GET /me`, never an upload); the outcome arrives with
+    /// `karaoke_changed` and is read with `Query::KaraokeService`.
+    TestConnection {},
+}
+
+/// Result of the last karaoke service connection test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KaraokeConnectionState {
+    /// No service URL: karaoke is off.
+    NotSetUp,
+    /// Configured, not tested since the last change.
+    Untested,
+    Testing,
+    Connected,
+    Unreachable,
+    Unauthorized,
+    /// Something answered, but not like the karaoke service.
+    Unexpected,
+}
+
+/// Karaoke service settings projection returned by `Query::KaraokeService`.
+/// The token itself never leaves the core; only whether one is stored and its hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KaraokeServiceView {
+    /// Normalized service URL in use; `None` when not set up.
+    pub service_url: Option<String>,
+    pub has_token: bool,
+    /// The stored token masked to at most its last four characters.
+    pub token_hint: Option<String>,
+    pub connection: KaraokeConnectionState,
+    /// How the service identified the caller, after a successful test.
+    pub auth: Option<KaraokeAuthMode>,
+    pub message: String,
+    pub detail: Option<String>,
+    pub can_test: bool,
 }
 
 /// Which audio plays while karaoke is ready.
@@ -102,6 +146,9 @@ pub(crate) trait KaraokeRunner: Send + Sync {
         cancel: &AtomicBool,
         progress: &dyn Fn(KaraokeProgress),
     ) -> Result<KaraokeStems, KaraokeFailure>;
+
+    /// One connection test against the service.
+    fn check(&self, config: &KaraokeServiceConfig, cancel: &AtomicBool) -> KaraokeConnection;
 }
 
 struct HostRunner {
@@ -127,6 +174,18 @@ impl KaraokeRunner for HostRunner {
         };
         run_job(request, self.transport.as_ref(), cancel, &sleep, progress)
     }
+
+    fn check(&self, config: &KaraokeServiceConfig, cancel: &AtomicBool) -> KaraokeConnection {
+        check_service(config, self.transport.as_ref(), cancel)
+    }
+}
+
+/// The connection test: idle with the last outcome, or running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Check {
+    Untested,
+    Testing,
+    Done(KaraokeConnection),
 }
 
 #[derive(Default)]
@@ -172,6 +231,10 @@ pub(crate) struct SessionKaraoke {
     runner: Arc<dyn KaraokeRunner>,
     /// The lyrics handed to the lyrics panel are out of date.
     lyrics_dirty: bool,
+    check: Check,
+    check_id: u64,
+    check_cancel: Arc<AtomicBool>,
+    check_inbox: Arc<Mutex<(u64, Option<KaraokeConnection>)>>,
 }
 
 impl SessionKaraoke {
@@ -213,6 +276,10 @@ impl SessionKaraoke {
             waker,
             runner,
             lyrics_dirty: false,
+            check: Check::Untested,
+            check_id: 0,
+            check_cancel: Arc::new(AtomicBool::new(false)),
+            check_inbox: Arc::new(Mutex::new((0, None))),
         }
     }
 
@@ -285,7 +352,50 @@ impl SessionKaraoke {
                         false,
                     );
                 }
-                self.config = KaraokeServiceConfig::new(service_url.as_deref(), token.as_deref());
+                self.set_config(KaraokeServiceConfig::new(
+                    service_url.as_deref(),
+                    token.as_deref(),
+                ));
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::SaveService { service_url, token } => {
+                if let Err(message) = normalize_service_url(service_url) {
+                    return (
+                        DispatchResult::Rejected {
+                            reason: RejectReason::InvalidArgument,
+                            message: message.to_owned(),
+                        },
+                        false,
+                    );
+                }
+                let token = match token {
+                    KaraokeTokenEdit::Keep {} => self.config.token.clone(),
+                    KaraokeTokenEdit::Clear {} => None,
+                    KaraokeTokenEdit::Set { token } => Some(token.clone()),
+                };
+                let config = KaraokeServiceConfig::new(Some(service_url), token.as_deref());
+                if config == self.config {
+                    return (DispatchResult::NoOp {}, false);
+                }
+                self.set_config(config);
+                (DispatchResult::Applied {}, true)
+            }
+            KaraokeAction::TestConnection {} => {
+                if self.check == Check::Testing {
+                    return (DispatchResult::NoOp {}, false);
+                }
+                self.check_id = self.check_id.wrapping_add(1);
+                if !self.config.is_configured() {
+                    self.check = Check::Done(KaraokeConnection::NotSetUp);
+                    return (DispatchResult::Applied {}, true);
+                }
+                self.check = if self.spawn_check() {
+                    Check::Testing
+                } else {
+                    Check::Done(KaraokeConnection::Unexpected(
+                        "Could not start the connection test".to_owned(),
+                    ))
+                };
                 (DispatchResult::Applied {}, true)
             }
             KaraokeAction::Start {} => {
@@ -350,6 +460,101 @@ impl SessionKaraoke {
         }
     }
 
+    /// Use a new endpoint: any running test is stale and the last outcome no longer applies.
+    fn set_config(&mut self, config: KaraokeServiceConfig) {
+        self.config = config;
+        self.check_cancel.store(true, Ordering::Release);
+        self.check_cancel = Arc::new(AtomicBool::new(false));
+        self.check_id = self.check_id.wrapping_add(1);
+        self.check = Check::Untested;
+    }
+
+    fn spawn_check(&self) -> bool {
+        let check_id = self.check_id;
+        let config = self.config.clone();
+        let cancel = Arc::clone(&self.check_cancel);
+        let inbox = Arc::clone(&self.check_inbox);
+        let waker = Arc::clone(&self.waker);
+        let runner = Arc::clone(&self.runner);
+        *lock(&inbox) = (check_id, None);
+        thread::Builder::new()
+            .name("okp-session-karaoke-check".to_owned())
+            .spawn(move || {
+                let outcome = runner.check(&config, &cancel);
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut slot = lock(&inbox);
+                if slot.0 == check_id {
+                    slot.1 = Some(outcome);
+                    drop(slot);
+                    waker();
+                }
+            })
+            .is_ok()
+    }
+
+    fn poll_check(&mut self) -> bool {
+        if self.check != Check::Testing {
+            return false;
+        }
+        let outcome = {
+            let mut inbox = lock(&self.check_inbox);
+            if inbox.0 != self.check_id {
+                return false;
+            }
+            inbox.1.take()
+        };
+        match outcome {
+            Some(outcome) => {
+                self.check = Check::Done(outcome);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Settings -> Integration projection of the service endpoint and the last test.
+    #[must_use]
+    pub(crate) fn service_view(&self) -> KaraokeServiceView {
+        let has_token = self.config.token.is_some();
+        let mut view = KaraokeServiceView {
+            service_url: self.config.base_url.clone(),
+            has_token,
+            token_hint: self.config.token.as_deref().map(token_hint),
+            connection: KaraokeConnectionState::Untested,
+            auth: None,
+            message: "Not tested yet".to_owned(),
+            detail: None,
+            can_test: self.check != Check::Testing,
+        };
+        let outcome = match &self.check {
+            _ if !self.config.is_configured() => Some(KaraokeConnection::NotSetUp),
+            Check::Untested => None,
+            Check::Testing => {
+                view.connection = KaraokeConnectionState::Testing;
+                view.message = "Testing the connection…".to_owned();
+                None
+            }
+            Check::Done(outcome) => Some(outcome.clone()),
+        };
+        if let Some(outcome) = outcome {
+            view.connection = match &outcome {
+                KaraokeConnection::NotSetUp => KaraokeConnectionState::NotSetUp,
+                KaraokeConnection::Connected { auth } => {
+                    view.auth = Some(*auth);
+                    KaraokeConnectionState::Connected
+                }
+                KaraokeConnection::Unreachable(_) => KaraokeConnectionState::Unreachable,
+                KaraokeConnection::Unauthorized => KaraokeConnectionState::Unauthorized,
+                KaraokeConnection::Unexpected(_) => KaraokeConnectionState::Unexpected,
+            };
+            view.message = outcome.message();
+            view.detail = outcome.detail(has_token);
+        }
+        view
+    }
+
     fn spawn(&self, source: MediaSource) -> bool {
         let Some(cache_dir) = self.cache_dir.clone() else {
             return false;
@@ -409,6 +614,11 @@ impl SessionKaraoke {
 
     /// Take worker progress and results. Returns whether the view changed.
     pub(crate) fn poll(&mut self) -> bool {
+        let checked = self.poll_check();
+        self.poll_job() || checked
+    }
+
+    fn poll_job(&mut self) -> bool {
         if !matches!(self.phase, Phase::Running(_)) {
             return false;
         }
@@ -676,6 +886,19 @@ mod tests {
                 job_id: Some(3),
             })
         }
+
+        fn check(&self, config: &KaraokeServiceConfig, _cancel: &AtomicBool) -> KaraokeConnection {
+            match (config.base_url.as_deref(), config.token.as_deref()) {
+                (Some("http://127.0.0.1:9"), _) => {
+                    KaraokeConnection::Unreachable("connection refused".to_owned())
+                }
+                (Some(_), Some("good-token")) => KaraokeConnection::Connected {
+                    auth: KaraokeAuthMode::MachineBearer,
+                },
+                (Some(_), _) => KaraokeConnection::Unauthorized,
+                (None, _) => KaraokeConnection::NotSetUp,
+            }
+        }
     }
 
     struct Fixture {
@@ -923,5 +1146,111 @@ mod tests {
             token: None,
         });
         assert!(!f.karaoke.view().configured);
+    }
+
+    fn settle_check(karaoke: &mut SessionKaraoke) -> KaraokeServiceView {
+        for _ in 0..200 {
+            karaoke.poll();
+            let view = karaoke.service_view();
+            if view.connection != KaraokeConnectionState::Testing {
+                return view;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("connection test never finished");
+    }
+
+    fn save(karaoke: &mut SessionKaraoke, url: &str, token: KaraokeTokenEdit) -> DispatchResult {
+        karaoke
+            .dispatch(&KaraokeAction::SaveService {
+                service_url: url.to_owned(),
+                token,
+            })
+            .0
+    }
+
+    #[test]
+    fn service_settings_and_connection_test_report_honest_states() {
+        let mut f = fixture(true);
+        let k = &mut f.karaoke;
+
+        // Blank -> not set up, and testing never reaches the runner.
+        assert_eq!(
+            save(k, "  ", KaraokeTokenEdit::Clear {}),
+            DispatchResult::Applied {}
+        );
+        let view = k.service_view();
+        assert_eq!(view.connection, KaraokeConnectionState::NotSetUp);
+        assert_eq!(view.message, "Karaoke service is not set up");
+        assert!(!k.view().configured);
+        k.dispatch(&KaraokeAction::TestConnection {});
+        assert_eq!(
+            k.service_view().connection,
+            KaraokeConnectionState::NotSetUp
+        );
+
+        // A bad URL is rejected and changes nothing.
+        assert!(matches!(
+            save(k, "svc.example", KaraokeTokenEdit::Keep {}),
+            DispatchResult::Rejected {
+                reason: RejectReason::InvalidArgument,
+                ..
+            }
+        ));
+        assert_eq!(k.service_view().service_url, None);
+
+        // Unreachable.
+        save(k, "http://127.0.0.1:9", KaraokeTokenEdit::Keep {});
+        assert_eq!(
+            k.service_view().connection,
+            KaraokeConnectionState::Untested
+        );
+        k.dispatch(&KaraokeAction::TestConnection {});
+        let view = settle_check(k);
+        assert_eq!(view.connection, KaraokeConnectionState::Unreachable);
+        assert_eq!(view.detail.as_deref(), Some("connection refused"));
+
+        // 401 without a token says to add one.
+        save(k, "http://svc.example/", KaraokeTokenEdit::Keep {});
+        k.dispatch(&KaraokeAction::TestConnection {});
+        let view = settle_check(k);
+        assert_eq!(view.connection, KaraokeConnectionState::Unauthorized);
+        assert_eq!(view.service_url.as_deref(), Some("http://svc.example"));
+        assert!(!view.has_token);
+        assert!(view.detail.unwrap().contains("add a service token"));
+
+        // A token: success with the auth mode, and the token is only ever hinted.
+        save(
+            k,
+            "http://svc.example",
+            KaraokeTokenEdit::Set {
+                token: "good-token".to_owned(),
+            },
+        );
+        k.dispatch(&KaraokeAction::TestConnection {});
+        let view = settle_check(k);
+        assert_eq!(view.connection, KaraokeConnectionState::Connected);
+        assert_eq!(view.auth, Some(KaraokeAuthMode::MachineBearer));
+        assert_eq!(view.message, "Connected · Service token");
+        assert!(view.has_token);
+        assert_eq!(view.token_hint.as_deref(), Some("••••"));
+        assert!(!serde_json::to_string(&view).unwrap().contains("good-token"));
+        assert!(k.view().configured);
+
+        // Keep keeps the token; saving the same values is a no-op that keeps the result.
+        assert_eq!(
+            save(k, "http://svc.example", KaraokeTokenEdit::Keep {}),
+            DispatchResult::NoOp {}
+        );
+        assert_eq!(
+            k.service_view().connection,
+            KaraokeConnectionState::Connected
+        );
+
+        // Clearing the token makes the old result stale.
+        save(k, "http://svc.example", KaraokeTokenEdit::Clear {});
+        let view = k.service_view();
+        assert_eq!(view.connection, KaraokeConnectionState::Untested);
+        assert!(!view.has_token && view.token_hint.is_none());
     }
 }

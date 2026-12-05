@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "command": {
+    "karaoke": {
+      "action": {
+        "save_service": {
+          "service_url": "http://127.0.0.1:41235",
+          "token": {
+            "set": {
+              "token": "verify-token"
+            }
+          }
+        }
+      }
+    }
+  }
+}

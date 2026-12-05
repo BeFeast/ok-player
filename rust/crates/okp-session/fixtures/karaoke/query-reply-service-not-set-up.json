@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "result": {
+    "karaoke_service": {
+      "karaoke_service": {
+        "service_url": null,
+        "has_token": false,
+        "token_hint": null,
+        "connection": "not_set_up",
+        "auth": null,
+        "message": "Karaoke service is not set up",
+        "detail": "Enter the service URL to turn karaoke on",
+        "can_test": true
+      }
+    }
+  }
+}

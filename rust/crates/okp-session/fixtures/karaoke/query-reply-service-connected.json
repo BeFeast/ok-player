@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "result": {
+    "karaoke_service": {
+      "karaoke_service": {
+        "service_url": "http://127.0.0.1:41235",
+        "has_token": true,
+        "token_hint": "••••3f9a",
+        "connection": "connected",
+        "auth": "machine_bearer",
+        "message": "Connected · Service token",
+        "detail": null,
+        "can_test": true
+      }
+    }
+  }
+}

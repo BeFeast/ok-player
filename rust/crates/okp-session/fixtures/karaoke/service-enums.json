@@ -1,0 +1,19 @@
+{
+  "karaoke_connection": [
+    "not_set_up",
+    "untested",
+    "testing",
+    "connected",
+    "unreachable",
+    "unauthorized",
+    "unexpected"
+  ],
+  "karaoke_auth": [
+    "trusted_lan",
+    "machine_bearer",
+    "extension_token",
+    "clerk_user",
+    "public",
+    "other"
+  ]
+}

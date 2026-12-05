@@ -1203,6 +1203,82 @@ impl SettingsStore {
         ))
     }
 
+    /// Save the karaoke service URL (normalized; blank removes it) and apply `token` to the
+    /// stored bearer token, preserving unrelated sections and unknown keys. An invalid URL is
+    /// rejected before anything is written.
+    pub fn edit_karaoke_service_at(
+        path: PathBuf,
+        service_url: &str,
+        token: &crate::karaoke::KaraokeTokenEdit,
+    ) -> io::Result<(Self, bool)> {
+        use crate::karaoke::KaraokeTokenEdit;
+        let url = crate::karaoke::normalize_service_url(service_url)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        let (mut data, mut raw) = match fs::read_to_string(&path) {
+            Ok(json) => {
+                let data = Settings::load(&json).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
+                })?;
+                let raw: serde_json::Value =
+                    serde_json::from_str(&json).map_err(io::Error::other)?;
+                (data, raw)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (Settings::default(), serde_json::Value::Null)
+            }
+            Err(error) => return Err(error),
+        };
+        let next_token = match token {
+            KaraokeTokenEdit::Keep {} => data.lyrics.karaoke_service_token.clone(),
+            KaraokeTokenEdit::Clear {} => None,
+            KaraokeTokenEdit::Set { token } => {
+                Some(token.trim().to_owned()).filter(|token| !token.is_empty())
+            }
+        };
+        let changed = data.lyrics.karaoke_service_url != url
+            || data.lyrics.karaoke_service_token != next_token;
+        data.lyrics.karaoke_service_url = url.clone();
+        data.lyrics.karaoke_service_token = next_token.clone();
+        if changed {
+            if raw.get("version").is_some() {
+                raw["version"] = data.version.into();
+                if !raw["lyrics"].is_object() {
+                    raw["lyrics"] = serde_json::json!({});
+                }
+                let lyrics = raw["lyrics"].as_object_mut().expect("lyrics is an object");
+                for (key, value) in [
+                    ("karaoke_service_url", url),
+                    ("karaoke_service_token", next_token),
+                ] {
+                    match value {
+                        Some(value) => {
+                            lyrics.insert(key.to_owned(), value.into());
+                        }
+                        None => {
+                            lyrics.remove(key);
+                        }
+                    }
+                }
+                if lyrics.is_empty() {
+                    raw.as_object_mut()
+                        .expect("settings document is an object")
+                        .remove("lyrics");
+                }
+                Self::write_document(&path, &raw)?;
+            } else {
+                Self::write_document(&path, &data)?;
+            }
+        }
+        Ok((
+            Self {
+                path,
+                data,
+                dirty: false,
+            },
+            changed,
+        ))
+    }
+
     /// Edit `screenshots.format` and/or `screenshots.directory` on disk,
     /// preserving unrelated sections and fields of the canonical settings
     /// document. Rejects relative or empty directory paths before writing.
@@ -2555,5 +2631,79 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn edit_karaoke_service_at_writes_the_slice_one_keys_and_keeps_everything_else() {
+        use crate::karaoke::KaraokeTokenEdit;
+        let dir = unique_temp_dir("okp-karaoke-service-edit");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"lyrics":{"lrclib_base_url":"https://lrclib.net"},"custom_shell":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            SettingsStore::edit_karaoke_service_at(
+                path.clone(),
+                "ftp://x",
+                &KaraokeTokenEdit::Keep {}
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before,
+            "a bad URL writes nothing"
+        );
+
+        let (store, changed) = SettingsStore::edit_karaoke_service_at(
+            path.clone(),
+            " http://svc.example:8080/ ",
+            &KaraokeTokenEdit::Set {
+                token: " secret-token ".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            store.karaoke_service_url().as_deref(),
+            Some("http://svc.example:8080")
+        );
+        assert_eq!(
+            store.karaoke_service_token().as_deref(),
+            Some("secret-token")
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["lyrics"]["karaoke_service_url"],
+            "http://svc.example:8080"
+        );
+        assert_eq!(saved["lyrics"]["karaoke_service_token"], "secret-token");
+        assert_eq!(saved["lyrics"]["lrclib_base_url"], "https://lrclib.net");
+        assert_eq!(saved["custom_shell"]["keep"], true);
+
+        // Keep leaves the token; the same values again are no change.
+        let (_, again) = SettingsStore::edit_karaoke_service_at(
+            path.clone(),
+            "http://svc.example:8080",
+            &KaraokeTokenEdit::Keep {},
+        )
+        .unwrap();
+        assert!(!again);
+
+        // A blank URL and Clear remove both keys, keeping the rest of the lyrics section.
+        let (cleared, changed) =
+            SettingsStore::edit_karaoke_service_at(path.clone(), "  ", &KaraokeTokenEdit::Clear {})
+                .unwrap();
+        assert!(changed);
+        assert_eq!(cleared.karaoke_service_url(), None);
+        assert_eq!(cleared.karaoke_service_token(), None);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["lyrics"].get("karaoke_service_url").is_none());
+        assert!(saved["lyrics"].get("karaoke_service_token").is_none());
+        assert_eq!(saved["lyrics"]["lrclib_base_url"], "https://lrclib.net");
     }
 }

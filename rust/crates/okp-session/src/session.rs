@@ -58,10 +58,10 @@ use crate::open_paths::{self, OpenFormats};
 use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
-    EventBatch, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply, QueryResult,
-    QueueMode, RejectReason, ReplayCacheAction, ReplayCacheView, Route, SCHEMA_VERSION, SeekMode,
-    SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status, Track, TrackKind,
-    VideoGeometry, parse_envelope, to_json,
+    EventBatch, KaraokeAction, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply,
+    QueryResult, QueueMode, RejectReason, ReplayCacheAction, ReplayCacheView, Route,
+    SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status,
+    Track, TrackKind, VideoGeometry, parse_envelope, to_json,
 };
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
@@ -836,6 +836,20 @@ impl Session {
                 DispatchResult::NoOp {}
             };
         }
+        let mut saved_karaoke = false;
+        if let Command::Karaoke {
+            action: KaraokeAction::SaveService { service_url, token },
+        } = command
+        {
+            saved_karaoke = match settings::save_karaoke_service(
+                lock(&self.settings).as_mut(),
+                service_url,
+                token,
+            ) {
+                Ok(changed) => changed,
+                Err(rejected) => return rejected,
+            };
+        }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let result = match command.route() {
@@ -883,7 +897,11 @@ impl Session {
                     state.queue.push_once(Event::KaraokeChanged {});
                     state.sync_karaoke(engine);
                 }
-                result
+                if saved_karaoke && matches!(result, DispatchResult::NoOp {}) {
+                    DispatchResult::Applied {}
+                } else {
+                    result
+                }
             }
             Route::UrlResolver => {
                 if let Command::ConfigureUrlResolver {
@@ -1133,6 +1151,12 @@ impl Session {
                 let state = lock(&self.shared.state);
                 QueryResult::Karaoke {
                     karaoke: state.karaoke.view(),
+                }
+            }
+            Query::KaraokeService {} => {
+                let state = lock(&self.shared.state);
+                QueryResult::KaraokeService {
+                    karaoke_service: state.karaoke.service_view(),
                 }
             }
             Query::WindowFit {
@@ -6668,6 +6692,89 @@ mod tests {
                 }
             });
             (format!("http://{addr}"), hits, stop, handle)
+        }
+
+        #[test]
+        fn karaoke_service_settings_persist_and_the_connection_test_reaches_the_service() {
+            use crate::protocol::{KaraokeConnectionState, KaraokeTokenEdit};
+            let root = TestDir::new();
+            let settings_path = root.path().join("settings.json");
+            let store = SettingsStore::open_at(settings_path.clone());
+            let (base, _hits, stop, server) = spawn_media_server(vec![(
+                "/me",
+                br#"{"subject":"lan","state":"trusted_lan","is_admin":true}"#.to_vec(),
+            )]);
+            let (engine, _handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(store),
+                Some(root.path().join("cache")),
+            );
+            let service = |session: &Session| match session.query(&Query::KaraokeService {}) {
+                QueryResult::KaraokeService { karaoke_service } => karaoke_service,
+                other => panic!("unexpected reply {other:?}"),
+            };
+
+            assert!(matches!(
+                session.dispatch(&Command::Karaoke {
+                    action: KaraokeAction::SaveService {
+                        service_url: "not a url".to_owned(),
+                        token: KaraokeTokenEdit::Keep {},
+                    },
+                }),
+                DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    ..
+                }
+            ));
+            assert!(!settings_path.exists(), "a rejected URL writes nothing");
+            assert_eq!(
+                service(&session).connection,
+                KaraokeConnectionState::NotSetUp
+            );
+
+            assert_eq!(
+                session.dispatch(&Command::Karaoke {
+                    action: KaraokeAction::SaveService {
+                        service_url: format!("{base}/"),
+                        token: KaraokeTokenEdit::Set {
+                            token: "lan-token-0123456789".to_owned(),
+                        },
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(saved["lyrics"]["karaoke_service_url"], base.as_str());
+            assert_eq!(
+                saved["lyrics"]["karaoke_service_token"],
+                "lan-token-0123456789"
+            );
+            let view = service(&session);
+            assert_eq!(view.service_url.as_deref(), Some(base.as_str()));
+            assert_eq!(view.token_hint.as_deref(), Some("••••6789"));
+            assert_eq!(view.connection, KaraokeConnectionState::Untested);
+
+            assert_eq!(
+                session.dispatch(&Command::Karaoke {
+                    action: KaraokeAction::TestConnection {},
+                }),
+                DispatchResult::Applied {}
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let view = loop {
+                let view = service(&session);
+                if view.connection != KaraokeConnectionState::Testing || Instant::now() > deadline {
+                    break view;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(view.connection, KaraokeConnectionState::Connected);
+            assert_eq!(view.message, "Connected · Trusted network");
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            server.join().unwrap();
         }
 
         #[test]

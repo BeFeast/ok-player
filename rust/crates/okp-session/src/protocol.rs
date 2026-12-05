@@ -34,7 +34,10 @@ pub use crate::history::{
     HistoryQueryResult, HistoryRetention, HistoryRetentionOption, HistorySection, HistoryState,
 };
 pub use crate::integration::{LinkAction, LinkInspection, LinkOrigin};
-pub use crate::karaoke::{KaraokeAction, KaraokeMode, KaraokeState, KaraokeView};
+pub use crate::karaoke::{
+    KaraokeAction, KaraokeConnectionState, KaraokeMode, KaraokeServiceView, KaraokeState,
+    KaraokeView,
+};
 pub use crate::lyrics::{
     LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,
     LyricsState, LyricsView,
@@ -76,6 +79,7 @@ pub use okp_core::integration::{
     IntegrationCapabilityId, IntegrationProbe, IntegrationStatusLevel, IntegrationStatusRow,
     IntegrationStatusView, MediaControlsProbe, UriSchemeProbe,
 };
+pub use okp_core::karaoke::{KaraokeAuthMode, KaraokeTokenEdit};
 pub use okp_core::replay_cache::ReplayCacheLimitOption;
 pub use okp_core::settings_store::{PictureAdjustment, VideoSettingsEdit};
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
@@ -442,6 +446,8 @@ pub enum Query {
     },
     /// Karaoke state for the current audio file.
     Karaoke {},
+    /// Karaoke service settings and the last connection test (Settings -> Integration).
+    KaraokeService {},
     /// The frame of a window fitted to a video on one screen
     /// ([`crate::window::fit_window`]). Reads no session state.
     WindowFit {
@@ -648,6 +654,9 @@ pub enum QueryResult {
     },
     Karaoke {
         karaoke: KaraokeView,
+    },
+    KaraokeService {
+        karaoke_service: KaraokeServiceView,
     },
     /// The answer to `window_fit`, `initial_window_fit` and
     /// `compact_window_placement`; `null` when there

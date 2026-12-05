@@ -98,6 +98,18 @@ impl KaraokeServiceConfig {
     }
 }
 
+/// How a settings save treats the stored bearer token (the shell never gets it back).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum KaraokeTokenEdit {
+    /// Leave the stored token as it is.
+    Keep {},
+    /// Remove the stored token.
+    Clear {},
+    /// Store this token (trimmed; blank clears).
+    Set { token: String },
+}
+
 /// True when the service accepts this file's extension for an upload.
 #[must_use]
 pub fn is_uploadable(path: &Path) -> bool {
@@ -762,6 +774,145 @@ fn transport_failure(error: TransportError) -> KaraokeFailure {
         TransportError::Network(detail) => KaraokeFailure::Unreachable(detail),
         TransportError::Io(detail) => KaraokeFailure::Io(detail),
     }
+}
+
+/// Path of the service's caller-identity endpoint, used by the connection test.
+pub const IDENTITY_PATH: &str = "/me";
+
+/// How the service identified the caller (`GET /me` -> `state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KaraokeAuthMode {
+    /// The service trusts the caller's network; no token was needed.
+    TrustedLan,
+    /// The configured service token was accepted.
+    MachineBearer,
+    /// A personal token minted for one user was accepted.
+    ExtensionToken,
+    /// A signed-in user session.
+    ClerkUser,
+    /// The service answered without an identity.
+    Public,
+    /// A state this client does not know yet.
+    #[serde(other)]
+    Other,
+}
+
+impl KaraokeAuthMode {
+    /// Short label for the shell.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrustedLan => "Trusted network",
+            Self::MachineBearer => "Service token",
+            Self::ExtensionToken => "Personal token",
+            Self::ClerkUser => "Signed-in user",
+            Self::Public => "No sign-in",
+            Self::Other => "Signed in",
+        }
+    }
+}
+
+/// Outcome of a connection test against the karaoke service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KaraokeConnection {
+    /// No service URL is configured.
+    NotSetUp,
+    /// The service answered `/me` and said how it identified the caller.
+    Connected { auth: KaraokeAuthMode },
+    /// Nothing answered (DNS, refused, timeout).
+    Unreachable(String),
+    /// The service answered 401/403: a token is missing or wrong.
+    Unauthorized,
+    /// Something answered, but not like the karaoke service.
+    Unexpected(String),
+}
+
+impl KaraokeConnection {
+    /// Headline for the shell.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotSetUp => "Karaoke service is not set up".to_owned(),
+            Self::Connected { auth } => format!("Connected · {}", auth.label()),
+            Self::Unreachable(_) => "Karaoke service is unreachable".to_owned(),
+            Self::Unauthorized => "Karaoke service refused access".to_owned(),
+            Self::Unexpected(_) => "This address did not answer like a karaoke service".to_owned(),
+        }
+    }
+
+    /// Secondary detail for the shell.
+    #[must_use]
+    pub fn detail(&self, has_token: bool) -> Option<String> {
+        match self {
+            Self::NotSetUp => Some("Enter the service URL to turn karaoke on".to_owned()),
+            Self::Connected { .. } => None,
+            Self::Unauthorized => Some(if has_token {
+                "The service did not accept this token".to_owned()
+            } else {
+                "This network is not trusted by the service: add a service token".to_owned()
+            }),
+            Self::Unreachable(detail) | Self::Unexpected(detail) => {
+                (!detail.is_empty()).then(|| detail.clone())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    state: KaraokeAuthMode,
+}
+
+/// Ask the service who we are (`GET {base}/me`) with the configured token. Never uploads.
+pub fn check_service(
+    config: &KaraokeServiceConfig,
+    transport: &dyn KaraokeTransport,
+    cancel: &AtomicBool,
+) -> KaraokeConnection {
+    let Some(base) = config.base_url.as_deref() else {
+        return KaraokeConnection::NotSetUp;
+    };
+    let url = format!("{base}{IDENTITY_PATH}");
+    match transport.request("GET", &url, config.token.as_deref(), cancel) {
+        Ok(response) if response.status == 200 => {
+            match serde_json::from_slice::<Identity>(&response.body) {
+                Ok(identity) => KaraokeConnection::Connected {
+                    auth: identity.state,
+                },
+                Err(_) => KaraokeConnection::Unexpected(
+                    "The reply carries no karaoke service identity".to_owned(),
+                ),
+            }
+        }
+        Ok(response) => match http_failure(response.status, &response.body) {
+            KaraokeFailure::Unauthorized => KaraokeConnection::Unauthorized,
+            KaraokeFailure::Protocol(detail) => KaraokeConnection::Unexpected(detail),
+            other => KaraokeConnection::Unexpected(format!(
+                "HTTP {}: {}",
+                response.status,
+                other.message()
+            )),
+        },
+        Err(error) => match transport_failure(error) {
+            KaraokeFailure::Unreachable(detail) => KaraokeConnection::Unreachable(detail),
+            KaraokeFailure::Cancelled => {
+                KaraokeConnection::Unreachable("The test was cancelled".to_owned())
+            }
+            other => KaraokeConnection::Unexpected(other.detail().unwrap_or_default()),
+        },
+    }
+}
+
+/// A token as the shell may show it back: never more than its last four characters.
+#[must_use]
+pub fn token_hint(token: &str) -> String {
+    let chars: Vec<char> = token.trim().chars().collect();
+    if chars.len() < 16 {
+        return "••••".to_owned();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("••••{tail}")
 }
 
 /// Everything one job run needs.
@@ -1462,5 +1613,194 @@ mod tests {
         let (last_sent, total) = *reports.last().unwrap();
         assert_eq!(last_sent, total);
         assert_eq!(total as usize, body.len());
+    }
+
+    fn checked(
+        responses: Vec<Result<KaraokeResponse, TransportError>>,
+        token: Option<&str>,
+    ) -> KaraokeConnection {
+        let stub = Stub {
+            requests: Mutex::new(responses.into()),
+            ..Stub::default()
+        };
+        let config = KaraokeServiceConfig::new(Some("http://svc.example/"), token);
+        let result = check_service(&config, &stub, &AtomicBool::new(false));
+        assert_eq!(
+            *stub.log.lock().unwrap(),
+            vec!["GET http://svc.example/me".to_owned()]
+        );
+        result
+    }
+
+    fn reply(status: u16, body: &str) -> Result<KaraokeResponse, TransportError> {
+        Ok(KaraokeResponse {
+            status,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    #[test]
+    fn connection_test_reports_every_state_honestly() {
+        let blank = Stub::default();
+        assert_eq!(
+            check_service(
+                &KaraokeServiceConfig::new(Some("  "), Some("t")),
+                &blank,
+                &AtomicBool::new(false)
+            ),
+            KaraokeConnection::NotSetUp
+        );
+        assert!(
+            blank.log.lock().unwrap().is_empty(),
+            "blank URL never touches the network"
+        );
+
+        let ok = checked(
+            vec![reply(
+                200,
+                r#"{"subject":"m","state":"machine_bearer","is_admin":true}"#,
+            )],
+            Some("tok"),
+        );
+        assert_eq!(
+            ok,
+            KaraokeConnection::Connected {
+                auth: KaraokeAuthMode::MachineBearer
+            }
+        );
+        assert_eq!(ok.message(), "Connected · Service token");
+        let lan = checked(vec![reply(200, r#"{"state":"trusted_lan"}"#)], None);
+        assert_eq!(lan.message(), "Connected · Trusted network");
+        let future = checked(vec![reply(200, r#"{"state":"quantum_badge"}"#)], None);
+        assert_eq!(
+            future,
+            KaraokeConnection::Connected {
+                auth: KaraokeAuthMode::Other
+            }
+        );
+
+        let refused = checked(
+            vec![reply(401, r#"{"detail":"authentication required"}"#)],
+            None,
+        );
+        assert_eq!(refused, KaraokeConnection::Unauthorized);
+        assert_eq!(
+            refused.detail(false).as_deref(),
+            Some("This network is not trusted by the service: add a service token")
+        );
+        assert_eq!(
+            KaraokeConnection::Unauthorized.detail(true).as_deref(),
+            Some("The service did not accept this token")
+        );
+        assert_eq!(
+            checked(vec![reply(403, "")], Some("x")),
+            KaraokeConnection::Unauthorized
+        );
+
+        assert_eq!(
+            checked(
+                vec![Err(TransportError::Network(
+                    "connection refused".to_owned()
+                ))],
+                None
+            ),
+            KaraokeConnection::Unreachable("connection refused".to_owned())
+        );
+        assert!(matches!(
+            checked(vec![Err(TransportError::Timeout)], None),
+            KaraokeConnection::Unreachable(_)
+        ));
+        assert_eq!(
+            checked(vec![reply(404, r#"{"detail":"Not Found"}"#)], None),
+            KaraokeConnection::Unexpected("HTTP 404: Not Found".to_owned())
+        );
+        assert_eq!(
+            checked(vec![reply(200, "<html>router</html>")], None),
+            KaraokeConnection::Unexpected(
+                "The reply carries no karaoke service identity".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn token_hint_never_shows_the_whole_token() {
+        assert_eq!(token_hint("short"), "••••");
+        assert_eq!(
+            token_hint("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "••••6789"
+        );
+        assert!(!token_hint("abcdefghijklmnop").contains("abcd"));
+    }
+
+    #[test]
+    fn connection_test_over_a_real_socket_sends_the_bearer_token() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    head.push(line.trim_end().to_owned());
+                }
+                let authorized = head
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: bearer good-token"));
+                let (status, body) = if authorized {
+                    (
+                        "200 OK",
+                        r#"{"subject":"svc","state":"machine_bearer","is_admin":true}"#,
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"detail":"authentication required"}"#,
+                    )
+                };
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                seen.push(head[0].clone());
+            }
+            seen
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let cancel = AtomicBool::new(false);
+        let bad = check_service(
+            &KaraokeServiceConfig::new(Some(&base), Some("wrong")),
+            &UreqKaraokeTransport,
+            &cancel,
+        );
+        let good = check_service(
+            &KaraokeServiceConfig::new(Some(&base), Some("good-token")),
+            &UreqKaraokeTransport,
+            &cancel,
+        );
+        assert_eq!(bad, KaraokeConnection::Unauthorized);
+        assert_eq!(
+            good,
+            KaraokeConnection::Connected {
+                auth: KaraokeAuthMode::MachineBearer
+            }
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET /me HTTP/1.1".to_owned(); 2]
+        );
     }
 }
