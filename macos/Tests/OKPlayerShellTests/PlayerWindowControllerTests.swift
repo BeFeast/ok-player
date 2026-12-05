@@ -179,6 +179,34 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(fullscreenToggles, 1)
     }
 
+    func testFullscreenRestoresTheRequestedFrameAfterNativeGeometryChanges() {
+        controller.verificationWorkArea = CGRect(x: 0, y: 0, width: 1200, height: 950)
+        window.setFrame(CGRect(x: 192, y: 218, width: 640, height: 360), display: false)
+        let standard = window.frame
+        let nativeFrame = CGRect(x: 32, y: 172, width: 960, height: 540)
+        let center = NotificationCenter.default
+        controller.toggleFullscreen = { [unowned self] in
+            self.window.setFrame(nativeFrame, display: false)
+            center.post(name: NSWindow.willEnterFullScreenNotification, object: self.window)
+            self.window.flagged = true
+            center.post(name: NSWindow.didEnterFullScreenNotification, object: self.window)
+        }
+        XCTAssertTrue(controller.perform(.toggleFullscreen))
+
+        let restored = expectation(description: "Restored standard frame after AppKit exits fullscreen")
+        controller.onFullscreenChanged = { [unowned self] entered in
+            XCTAssertFalse(entered)
+            XCTAssertEqual(self.window.frame, standard)
+            restored.fulfill()
+        }
+        center.post(name: NSWindow.willExitFullScreenNotification, object: window)
+        window.flagged = false
+        center.post(name: NSWindow.didExitFullScreenNotification, object: window)
+        window.setFrame(nativeFrame, display: false)
+        wait(for: [restored], timeout: 2)
+        XCTAssertEqual(window.frame, standard)
+    }
+
     func testFailedNativeFullscreenRestoresThePinnedWindowLevel() {
         controller.togglePin()
         XCTAssertTrue(controller.isPinned)

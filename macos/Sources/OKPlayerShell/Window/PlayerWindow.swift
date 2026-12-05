@@ -372,6 +372,9 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         if window.isCompactMusic, command == .toggleFullscreen { onExitCompactMusic?() }
         guard !window.isMiniPlayer, !window.isCompactMusic, !fullscreenTransition,
               command.togglesFullscreen(isFullscreen: window.isInFullscreen) else { return false }
+        // Capture the standard frame after leaving the compact presentation
+        // and before AppKit starts resizing the window for its new Space.
+        if !window.isInFullscreen { normalFrame = window.frame }
         toggleFullscreen()
         return true
     }
@@ -523,7 +526,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     }
 
     @objc private func willEnterFullScreen(_ notification: Notification) {
-        normalFrame = window.frame
+        // The native title-bar action can enter without going through perform.
+        if normalFrame == nil { normalFrame = window.frame }
         fullscreenTransition = true
         chrome.fullscreen = true
         applyChrome(animated: false)
@@ -544,6 +548,15 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     }
 
     @objc private func didExitFullScreen(_ notification: Notification) {
+        // AppKit can still apply its own frame as it unwinds this notification.
+        // Restore the standard frame on the next main queue turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.window.isInFullscreen else { return }
+            self.finishExitingFullscreen()
+        }
+    }
+
+    private func finishExitingFullscreen() {
         fullscreenTransition = false
         chrome.fullscreen = false
         applyChrome(animated: false)
