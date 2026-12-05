@@ -714,6 +714,13 @@ global prefix in newest-first order (history key breaks ties) and then groups
 the results. Increase the limit to extend a page. The `end_cap` is empty
 until all matching rows are included.
 
+A local entry whose file has a ready karaoke result in the cache, for its
+current size and modification time, carries `karaoke: true`; the flag is
+omitted otherwise. It is never stored in the history file: a background thread
+checks the cache, and a changed answer arrives as `history` `changed`. The
+karaoke `open {source, resume_from}` command opens such a source and starts
+karaoke from the cache once it loads.
+
 History events are discrete: they keep their order among the `error` events.
 The golden documents for this group are in
 `rust/crates/okp-session/fixtures/history/`.
