@@ -2680,6 +2680,10 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
     current_released, offline = Event(), Event()
 
     class Handler(SimpleHTTPRequestHandler):
+        # The updater reuses connections for the manifest and its detached
+        # signature. Serve both on a correctly framed persistent connection.
+        protocol_version = "HTTP/1.1"
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=feed, **kwargs)
 

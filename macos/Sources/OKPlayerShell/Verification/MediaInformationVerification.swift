@@ -36,11 +36,18 @@ extension VerifyRun {
                                   && panel.frame.origin != before.origin && panel.copyButton.isEnabled,
                                   "move_resize")
         case .mediaInformationCopy:
+            try await wait("Media Information published copyable diagnostics") {
+                panel.copyButton.isEnabled && panel.presentation?.information != nil
+            }
+            guard let action = panel.copyButton.action else { throw VerifyError("Missing Copy All action") }
             let pasteboard = NSPasteboard.general
             let prior = pasteboard.changeCount
-            panel.copyButton.performClick(nil)
+            // Dispatch the same action synchronously. performClick can spin the
+            // run loop for its highlight, letting the live statistics refresh
+            // between the copy action and our read of the published text.
+            let sent = NSApp.sendAction(action, to: panel.copyButton.target, from: panel.copyButton)
             let copied = pasteboard.string(forType: .string)
-            checkMediaInformation(pasteboard.changeCount != prior
+            checkMediaInformation(sent && pasteboard.changeCount != prior
                                   && copied == panel.presentation?.information?.clipboardText
                                   && copied?.contains("Matroska") == true
                                   && copied?.contains("Resolution: 640 x 360") == true

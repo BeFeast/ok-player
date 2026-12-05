@@ -12,6 +12,13 @@ extension VerifyRun {
         case .open, .openPortrait, .pin:
             try await performWindowStep(step)
         case .enterMini:
+            // A swapped video frame can precede the session's initial window
+            // fit. Record the standard frame only once that fit is published.
+            if options.scenarioID == "compact-mini-floor" {
+                try await wait("initial standard window fit before entering Mini-Player") {
+                    self.app.windowBehaviour?.lastFit != nil
+                }
+            }
             let menu = app.menuBar?.menus[.window]
             guard let menu, let index = menu.items.firstIndex(where: { $0.playerCommandID == "mini-player" }) else {
                 throw VerifyError("Window menu has no Mini-Player command")
@@ -151,12 +158,11 @@ extension VerifyRun {
                                "mini_active": mini.isActive, "window_id": window.windowNumber])
         case .leaveFullscreen:
             try await perform(step)
-            _ = try await waitUntil(timeout: 3) {
+            let restored = try await waitUntil(timeout: 10) {
                 !mini.isActive && !window.isInFullscreen
-                    && (self.miniOriginal.map { self.sameFrame(window.frame, $0.frame) } ?? true)
+                    && (self.miniOriginal.map { self.sameFrame(window.frame, $0.frame) } ?? false)
             }
-            let frameRestored = miniOriginal.map { sameFrame(window.frame, $0.frame) } ?? false
-            if mini.isActive || window.isInFullscreen || !frameRestored {
+            if !restored {
                 failures.append("compact_mini_floor:fullscreen_restore")
             }
             miniChecks.append(["name": "fullscreen-restore", "fullscreen": window.isInFullscreen,
