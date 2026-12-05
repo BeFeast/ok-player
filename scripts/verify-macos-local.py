@@ -857,11 +857,10 @@ def karaoke_fixture(video, folder, live=False):
             """The service's per-job live progress feed: replay, stage changes, heartbeats."""
             key = self.headers.get("Sec-WebSocket-Key", "")
             accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
-            self.send_response(101)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header("Sec-WebSocket-Accept", accept)
-            self.end_headers()
+            # Written by hand: BaseHTTPRequestHandler answers in HTTP/1.0, which no WebSocket
+            # client accepts for an upgrade.
+            self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                              f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
             self.wfile.flush()
             self.close_connection = True
             with lock:
