@@ -8,6 +8,7 @@ final class KaraokeTests: XCTestCase {
         "karaoke/command-configure.json",
         "karaoke/command-set-mode.json",
         "karaoke/command-start.json",
+        "karaoke/command-open.json",
         "karaoke/enums.json",
         "karaoke/events.json",
         "karaoke/query-karaoke.json",
@@ -200,6 +201,9 @@ final class KaraokeTests: XCTestCase {
                 serviceUrl: "http://127.0.0.1:41235", token: .set(token: "verify-token")))),
             ("karaoke/command-save-service-keep.json", .karaoke(action: .saveService(serviceUrl: "", token: .keep))),
             ("karaoke/command-test-connection.json", .karaoke(action: .testConnection)),
+            ("karaoke/command-open.json", .karaoke(action: .open(
+                source: MediaSource(kind: .local, location: "/Users/example/Music/Karaoke Fixture.mp3"),
+                resumeFrom: 42))),
         ]
         for (name, command) in commands {
             let envelope = CommandEnvelope(command: command)

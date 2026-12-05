@@ -172,6 +172,11 @@ pub struct HistoryEntry {
     /// Omitted in older replies and for available media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
+    /// `true` when a ready karaoke result is cached for the local file as it is now
+    /// (same path, size and modification time); omitted otherwise. Derived from the
+    /// karaoke cache, never stored in the history file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub karaoke: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -56,6 +56,8 @@ extension HistoryEntry: Identifiable {
     /// The source is the entry's identity in the history file.
     var id: String { "\(source.kind.rawValue):\(source.location)" }
     var isAvailable: Bool { available != false }
+    /// A ready karaoke result is cached for the file as it is now.
+    var hasKaraoke: Bool { karaoke == true && isAvailable }
 }
 
 /// The Welcome view's Continue watching shelf: the session's `welcome_shelf` answer.
@@ -81,6 +83,10 @@ final class ContinueWatchingModel {
     @ObservationIgnored var onShowHistory: () -> Void = {}
     @ObservationIgnored var onShowSettings: () -> Void = {}
     @ObservationIgnored var onPrivacyChanged: (Bool) -> Void = { _ in }
+    /// Opens a source with that `resume_from` and starts karaoke for it.
+    @ObservationIgnored var onOpenInKaraoke: (MediaSource, Double?) -> Void = { _, _ in }
+    /// Off only for the `karaoke-history` negative control.
+    @ObservationIgnored var showsKaraokeBadge = true
 
     /// `open` opens a source with that `resume_from`.
     init(session: HistorySessionLink, open: @escaping (MediaSource, Double?) -> Void) {
@@ -96,7 +102,7 @@ final class ContinueWatchingModel {
         let query = HistoryQuery.welcomeShelf(limit: Self.shelfLimit, utcOffsetSeconds: session.utcOffsetSeconds())
         switch session.history(query) {
         case .success(.welcomeShelf(let privateSession, let entries)):
-            self.entries = entries
+            self.entries = showsKaraokeBadge ? entries : entries.map { var entry = $0; entry.karaoke = nil; return entry }
             self.privateSession = privateSession
             onPrivacyChanged(privateSession)
             problem = nil
@@ -112,6 +118,12 @@ final class ContinueWatchingModel {
     /// A click on a card.
     func resume(_ entry: HistoryEntry) {
         opener(entry.source, HistoryOpening.resume.resumeFrom)
+    }
+
+    /// The card's Open in Karaoke: the file opens and plays its cached karaoke result.
+    func openInKaraoke(_ entry: HistoryEntry) {
+        guard entry.hasKaraoke else { return }
+        onOpenInKaraoke(entry.source, HistoryOpening.resume.resumeFrom)
     }
 
     func openFile() { onOpenFile() }
@@ -176,6 +188,8 @@ final class HistoryPageModel {
     @ObservationIgnored var onHistoryCleared: () -> Void = {}
     @ObservationIgnored var onToast: (String) -> Void = { _ in }
     @ObservationIgnored var onSaveVideo: (HistoryEntry) -> Void = { _ in }
+    /// Opens a source with that `resume_from` and starts karaoke for it.
+    @ObservationIgnored var onOpenInKaraoke: (MediaSource, Double?) -> Void = { _, _ in }
     @ObservationIgnored var confirmTrash: ((HistoryEntry, @escaping () -> Void) -> Void)?
     @ObservationIgnored var confirmClear: ((@escaping () -> Void) -> Void)?
 
@@ -261,6 +275,15 @@ final class HistoryPageModel {
         guard entry.isAvailable else { return }
         notice = nil
         opener(entry.source, opening.resumeFrom)
+    }
+
+    /// Open in Karaoke, offered only on rows with a cached karaoke result. The session opens
+    /// the file and starts karaoke from the cache once it has loaded; if the result has gone
+    /// meanwhile it runs the usual karaoke flow and reports that.
+    func openInKaraoke(_ entry: HistoryEntry) {
+        guard entry.hasKaraoke else { return }
+        notice = nil
+        onOpenInKaraoke(entry.source, HistoryOpening.resume.resumeFrom)
     }
 
     /// Forget the entry; the media itself is untouched.

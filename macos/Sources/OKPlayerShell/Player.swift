@@ -567,6 +567,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
+    /// History's Open in Karaoke: the session opens `source` and starts karaoke for it once
+    /// it has loaded, from the cache when the file's result is there.
+    func playInKaraoke(_ source: MediaSource, resumeFrom: Double? = nil) {
+        guard let client else { return }
+        let result = client.dispatch(.karaoke(action: .open(source: source, resumeFrom: resumeFrom)))
+        statusLayer.opened(result)
+        if case .rejected = result { return }
+        showOpening(OpenNotice.displayName(for: source))
+    }
     /// A file or folder named `name` is opening: the status layer shows it loading,
     /// in the Welcome view's and the Open prompt's place.
     func showOpening(_ name: String) {

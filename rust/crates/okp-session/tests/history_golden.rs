@@ -36,6 +36,7 @@ const CHECKED: &[&str] = &[
     "query-page.json",
     "query-privacy.json",
     "query-reply-welcome-shelf.json",
+    "query-reply-welcome-shelf-karaoke.json",
     "query-reply-page.json",
     "query-reply-privacy.json",
     "events.json",
@@ -188,6 +189,31 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 updated_at_unix: 1_699_990_000,
                 resume_from: Some(1325.5),
                 available: None,
+                karaoke: None,
+            }],
+        }),
+    );
+    golden(
+        "query-reply-welcome-shelf-karaoke.json",
+        query_reply(HistoryQueryResult::WelcomeShelf {
+            private_session: false,
+            entries: vec![HistoryEntry {
+                source: MediaSource {
+                    kind: SourceKind::Local,
+                    location: "/Users/example/Music/Karaoke Fixture.mp3".to_owned(),
+                },
+                title: "Karaoke Fixture".to_owned(),
+                location: "Music".to_owned(),
+                position: 42.0,
+                duration: 210.0,
+                progress: 0.2,
+                state: HistoryState::Progress,
+                state_label: "2m left".to_owned(),
+                when_label: "Today 11:40".to_owned(),
+                updated_at_unix: 1_699_990_000,
+                resume_from: Some(42.0),
+                available: None,
+                karaoke: Some(true),
             }],
         }),
     );
@@ -218,6 +244,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                     updated_at_unix: 1_686_528_000,
                     resume_from: None,
                     available: None,
+                    karaoke: None,
                 }],
             }],
         }),

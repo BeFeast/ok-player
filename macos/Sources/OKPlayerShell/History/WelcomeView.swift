@@ -136,6 +136,12 @@ struct WelcomeView: View {
             ForEach(model.entries.prefix(count)) { entry in
                 ContinueWatchingCard(entry: entry, posters: posters, privateSession: model.privateSession,
                                      width: width) { model.resume(entry) }
+                    .contextMenu {
+                        Button("Resume") { model.resume(entry) }
+                        if entry.hasKaraoke {
+                            Button("Open in Karaoke") { model.openInKaraoke(entry) }
+                        }
+                    }
             }
             HistoryButton("shelf-arrow", action: model.showHistory) {
                 Image(systemName: "chevron.right")
@@ -166,6 +172,14 @@ struct ContinueWatchingCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 HistoryPoster(entry: entry, posters: posters, privateSession: privateSession,
                               width: width, height: width * 9 / 16)
+                    .overlay(alignment: .topLeading) {
+                        if entry.hasKaraoke {
+                            KaraokeBadge()
+                                .background(.black.opacity(0.55), in: Capsule())
+                                .padding(6)
+                                .historyBounds("karaoke-badge:\(entry.id)")
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         Text(historyStateText(entry))
                             .font(.caption2.weight(.semibold))

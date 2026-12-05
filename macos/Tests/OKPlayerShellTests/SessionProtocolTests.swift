@@ -196,6 +196,7 @@ final class SessionProtocolTests: XCTestCase {
             "query-reply-command-registry.json", "query-reply-shortcut-table.json",
             "history/enums.json", "history/events.json",
             "history/query-reply-page.json", "history/query-reply-privacy.json", "history/query-reply-welcome-shelf.json",
+            "history/query-reply-welcome-shelf-karaoke.json",
             "playlist-enums.json", "playlist-events.json", "playlist-query-reply.json", "playlist-query-reply-empty.json",
         ]).union(TransportProtocolTests.covered.map { "transport/\($0)" })
             .union(StatusProtocolTests.covered.map { "status/\($0)" })
@@ -290,6 +291,20 @@ final class SessionProtocolTests: XCTestCase {
         XCTAssertEqual(shortcuts.first { $0.action == "open-settings" }?.primary,
                        ShortcutChord(key: "comma", modifiers: ShortcutModifiers(cmd: true), label: "Cmd+,"))
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object("query-reply-shortcut-table.json"))
+    }
+
+    func testAShelfEntryWithACachedKaraokeResultCarriesTheBadge() throws {
+        let name = "history/query-reply-welcome-shelf-karaoke.json"
+        let reply = try GoldenFixtures.decode(QueryReply.self, name)
+        var entry = HistoryEntry(
+            source: MediaSource(kind: .local, location: "/Users/example/Music/Karaoke Fixture.mp3"),
+            title: "Karaoke Fixture", location: "Music",
+            position: 42, duration: 210, progress: 0.2, state: .progress,
+            stateLabel: "2m left", whenLabel: "Today 11:40", updatedAtUnix: 1_699_990_000, resumeFrom: 42)
+        entry.karaoke = true
+        XCTAssertEqual(reply.result, .history(result: .welcomeShelf(privateSession: false, entries: [entry])))
+        XCTAssertTrue(entry.hasKaraoke)
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
     }
 
     func testTheHistoryShelfReplyDecodesEveryField() throws {

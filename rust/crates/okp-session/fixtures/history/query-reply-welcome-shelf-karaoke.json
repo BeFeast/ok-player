@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "result": {
+    "history": {
+      "result": {
+        "welcome_shelf": {
+          "private_session": false,
+          "entries": [
+            {
+              "source": { "kind": "local", "location": "/Users/example/Music/Karaoke Fixture.mp3" },
+              "title": "Karaoke Fixture",
+              "location": "Music",
+              "position": 42.0,
+              "duration": 210.0,
+              "progress": 0.2,
+              "state": "progress",
+              "state_label": "2m left",
+              "when_label": "Today 11:40",
+              "updated_at_unix": 1699990000,
+              "resume_from": 42.0,
+              "karaoke": true
+            }
+          ]
+        }
+      }
+    }
+  }
+}

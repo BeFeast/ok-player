@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "karaoke-history",
+  "fixture": "karaoke-song.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "karaoke_history_ready"},
+    {"action": "close_media"},
+    {"action": "karaoke_history_badge"},
+    {"action": "capture", "name": "karaoke-history-badge", "expect": "karaoke_history"},
+    {"action": "karaoke_history_open"},
+    {"action": "close_media"},
+    {"action": "karaoke_history_stale"},
+    {"action": "capture", "name": "karaoke-history-stale", "expect": "karaoke_history"}
+  ]
+}

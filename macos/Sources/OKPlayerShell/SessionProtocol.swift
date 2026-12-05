@@ -707,6 +707,9 @@ struct HistoryEntry: Codable, Equatable {
     var resumeFrom: Double?
     /// Replies omit this flag when the source is available.
     var available: Bool? = nil
+    /// `true` when a ready karaoke result is cached for the local file as it is now;
+    /// omitted otherwise.
+    var karaoke: Bool? = nil
 }
 
 /// One day group of the History page.

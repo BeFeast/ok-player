@@ -133,6 +133,29 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertTrue(session.actions.isEmpty, "opening is not a history action")
     }
 
+    func testOpenInKaraokeIsOfferedOnlyForACachedResult() throws {
+        let shelf = try HistoryFixtures.result("history/query-reply-welcome-shelf-karaoke.json")
+        session.answer = { _ in shelf }
+        let model = shelfModel()
+        var karaoke: [Opened] = []
+        model.onOpenInKaraoke = { source, resumeFrom in karaoke.append(Opened(source: source, resumeFrom: resumeFrom)) }
+        model.refresh()
+        let card = try XCTUnwrap(model.entries.first)
+        XCTAssertTrue(card.hasKaraoke)
+        model.openInKaraoke(card)
+        XCTAssertEqual(karaoke, [Opened(source: card.source, resumeFrom: nil)])
+        XCTAssertTrue(opened.isEmpty, "Open in Karaoke is not a plain open")
+
+        var stale = card
+        stale.karaoke = nil
+        model.openInKaraoke(stale)
+        var missing = card
+        missing.available = false
+        XCTAssertFalse(missing.hasKaraoke, "a missing file has no badge")
+        model.openInKaraoke(missing)
+        XCTAssertEqual(karaoke.count, 1, "no cached result, no Open in Karaoke")
+    }
+
     func testAnEmptyOrUnreadableShelfShowsTheFirstRunCard() {
         let model = shelfModel()
         session.answer = { _ in .history(result: .welcomeShelf(privateSession: true, entries: [])) }

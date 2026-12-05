@@ -221,9 +221,15 @@ struct HistoryRow: View {
                     }
                     Spacer(minLength: 4)
                     VStack(alignment: .trailing, spacing: 3) {
-                        Text(entry.whenLabel)
-                            .font(.caption)
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        HStack(spacing: 6) {
+                            if entry.hasKaraoke {
+                                KaraokeBadge()
+                                    .historyBounds("karaoke-badge:\(entry.id)")
+                            }
+                            Text(entry.whenLabel)
+                                .font(.caption)
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        }
                         Text(entry.isAvailable ? historyStateText(entry) : "Missing")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle((entry.state == .progress && entry.isAvailable
@@ -262,6 +268,9 @@ struct HistoryRow: View {
             .disabled(!entry.isAvailable)
         Button("Play from Start") { model.open(entry, .fromStart) }
             .disabled(!entry.isAvailable)
+        if entry.hasKaraoke {
+            Button("Open in Karaoke") { model.openInKaraoke(entry) }
+        }
         Divider()
         Button("Remove from History") { model.remove(entry) }
         if model.canSaveVideo(entry) {
@@ -273,6 +282,22 @@ struct HistoryRow: View {
             Divider()
             Button("Move to Trash…", role: .destructive) { model.requestMoveToTrash(entry) }
         }
+    }
+}
+
+/// The small mark of a history entry whose karaoke result is cached.
+struct KaraokeBadge: View {
+    var body: some View {
+        Label("Karaoke", systemImage: "music.mic")
+            .labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(PaletteRole.link.swiftUI)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(PaletteRole.link.swiftUI.opacity(0.14), in: Capsule())
+            .fixedSize()
+            .accessibilityLabel("Karaoke ready")
+            .help("Karaoke is ready for this file")
     }
 }
 

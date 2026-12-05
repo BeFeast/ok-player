@@ -62,6 +62,7 @@ CONTROLS = {
     "karaoke-vocal-blend": "karaoke_blend_disabled",
     "karaoke-service-settings": "karaoke_service_test_disabled",
     "karaoke-live-progress": "karaoke_live_ws_refused",
+    "karaoke-history": "karaoke_history_badge_hidden",
     "ok-player-links": "ok_player_link_validation_disabled",
     "system-media-controls": "system_media_controls_disabled",
     "integration-browser-and-companion": "integration_status_misreported",

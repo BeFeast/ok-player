@@ -49,7 +49,7 @@ use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipEx
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
-use crate::history::{HistoryAction, HistoryActionResult, Report, SessionHistory};
+use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
 use crate::lyrics::SessionLyrics;
@@ -163,6 +163,8 @@ struct State {
     lyrics: SessionLyrics,
     /// On-demand karaoke (stem separation) for the current audio file.
     karaoke: SessionKaraoke,
+    /// The karaoke badge of history rows, checked against the cache off this thread.
+    karaoke_badges: KaraokeBadges,
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
     /// Resolved media stream URL handed to libmpv while `machine.source` keeps
@@ -397,6 +399,7 @@ impl Session {
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
         let karaoke_signal = Arc::clone(&signal);
+        let badges_signal = Arc::clone(&signal);
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
@@ -504,6 +507,10 @@ impl Session {
                     karaoke_token,
                     karaoke_vocal_level,
                 ),
+                karaoke_badges: KaraokeBadges::new(
+                    cache_dir.clone(),
+                    Arc::new(move || badges_signal.notify()),
+                ),
                 url_resolver: SessionUrlResolver::new(
                     Arc::new(move || url_signal.notify()),
                     mpv_options,
@@ -582,6 +589,32 @@ impl Session {
         }
         drop(slot);
         self.shared.signal.notify();
+    }
+
+    /// History's "Open in Karaoke": open `source` as `open` would, then start karaoke for it
+    /// once it has loaded (from the cache at once when the file has a ready result).
+    fn open_in_karaoke(&self, source: &MediaSource, resume_from: Option<f64>) -> DispatchResult {
+        let result = self.dispatch(&Command::Open {
+            source: source.clone(),
+            resume_from,
+            audio_track: None,
+            subtitle_track: None,
+        });
+        if matches!(
+            result,
+            DispatchResult::Rejected { .. } | DispatchResult::Failed { .. }
+        ) {
+            return result;
+        }
+        let engine = &*self.shared.engine;
+        let mut state = lock(&self.shared.state);
+        if state.karaoke.start_when_loaded(source.clone()) {
+            state.queue.push_once(Event::KaraokeChanged {});
+            state.sync_karaoke(engine);
+        }
+        drop(state);
+        self.shared.signal.notify();
+        result
     }
 
     /// Validate `command` with the core state machine and, only if it accepts,
@@ -839,6 +872,16 @@ impl Session {
             } else {
                 DispatchResult::NoOp {}
             };
+        }
+        if let Command::Karaoke {
+            action:
+                KaraokeAction::Open {
+                    source,
+                    resume_from,
+                },
+        } = command
+        {
+            return self.open_in_karaoke(source, *resume_from);
         }
         let mut saved_karaoke = false;
         if let Command::Karaoke {
@@ -1216,9 +1259,12 @@ impl Session {
             } => QueryResult::WindowFit {
                 frame: window::compact_placement(*frame, *visible_frame, *snap),
             },
-            Query::History { query } => QueryResult::History {
-                result: lock(&self.shared.state).history.query(query),
-            },
+            Query::History { query } => {
+                let state = lock(&self.shared.state);
+                let mut result = state.history.query(query);
+                state.karaoke_badges.annotate(&mut result);
+                QueryResult::History { result }
+            }
             Query::CommandRegistry {
                 fullscreen,
                 mini_player,
@@ -2344,6 +2390,11 @@ impl State {
         );
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
+        }
+        if self.karaoke_badges.take_changed() {
+            self.queue.push_once(Event::History {
+                event: crate::protocol::HistoryEvent::Changed {},
+            });
         }
         let karaoke_polled = self.karaoke.poll();
         let karaoke_observed = self.karaoke.observe(
@@ -6768,6 +6819,122 @@ mod tests {
                 level(&session),
                 35,
                 "the level comes back from settings.json"
+            );
+        }
+
+        #[test]
+        fn open_in_karaoke_plays_the_cached_result_and_history_shows_the_badge() {
+            use crate::history::{HistoryQuery, HistoryQueryResult};
+            use crate::protocol::{KaraokeMode, KaraokeState};
+            use okp_core::karaoke::{INSTRUMENTAL_ARTIFACT, KaraokeCache, cache_key};
+            let root = TestDir::new();
+            let media = root.path().join("song.mp3");
+            fs::write(&media, b"audio").unwrap();
+            let cache_dir = root.path().join("cache");
+            let cache = KaraokeCache::new(&cache_dir);
+            let key = cache_key(&media).unwrap();
+            let staging = cache.stage(&key).unwrap();
+            fs::write(staging.join(INSTRUMENTAL_ARTIFACT), b"stem").unwrap();
+            cache.commit(&key, &staging, Some(5)).unwrap();
+            let source = MediaSource {
+                kind: SourceKind::Local,
+                location: media.to_string_lossy().into_owned(),
+            };
+            let mut store = crate::history::HistoryStore::in_memory();
+            store.record_source_opened(
+                &source.to_item(),
+                Some(6.0),
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+            let (engine, fake) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(store),
+                None,
+                Some(cache_dir),
+            );
+            let karaoke = |session: &Session| match session.query(&Query::Karaoke {}) {
+                QueryResult::Karaoke { karaoke } => karaoke,
+                other => panic!("unexpected reply {other:?}"),
+            };
+
+            // Private Session reads the cache: Open in Karaoke never needs the service.
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            assert!(matches!(
+                session.dispatch(&Command::Karaoke {
+                    action: KaraokeAction::Open {
+                        source: source.clone(),
+                        resume_from: None,
+                    },
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(matches!(
+                fake.forwarded().last(),
+                Some(Command::Open { source: opened, .. }) if *opened == source
+            ));
+            assert_eq!(karaoke(&session).state, KaraokeState::Unavailable);
+            fake.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(6.0);
+                    obs.audio_metadata = Some(okp_mpv::AudioMetadata {
+                        title: Some("Song".to_owned()),
+                        artist: None,
+                        album: None,
+                    });
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| karaoke(&session).state == KaraokeState::Ready));
+            assert_eq!(karaoke(&session).mode, KaraokeMode::Instrumental);
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: false },
+            });
+
+            // A history row of the same file shows the badge once the background check ran.
+            let badge = |session: &Session| match session.query(&Query::History {
+                query: HistoryQuery::PageWindow {
+                    search: String::new(),
+                    utc_offset_seconds: 0,
+                    limit: 10,
+                },
+            }) {
+                QueryResult::History {
+                    result: HistoryQueryResult::Page { sections, .. },
+                } => sections
+                    .iter()
+                    .flat_map(|section| section.entries.iter())
+                    .find(|entry| entry.source == source)
+                    .map(|entry| entry.karaoke),
+                other => panic!("unexpected reply {other:?}"),
+            };
+            assert!(
+                wait_for(|| badge(&session) == Some(Some(true))),
+                "badge {:?} in {:?}",
+                badge(&session),
+                session.query(&Query::History {
+                    query: HistoryQuery::PageWindow {
+                        search: String::new(),
+                        utc_offset_seconds: 0,
+                        limit: 10,
+                    },
+                })
+            );
+            let file = fs::File::options().write(true).open(&media).unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+            drop(file);
+            assert!(
+                wait_for(|| badge(&session) == Some(None)),
+                "a changed file loses the badge"
             );
         }
 

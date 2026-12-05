@@ -362,6 +362,14 @@ extension HistoryIntegration {
                           app.statusLayer.show(toast: error.userMessage)
                       }
                   })
+        let openInKaraoke: (MediaSource, Double?) -> Void = { [weak app] source, resumeFrom in
+            app?.history.hideHistory()
+            app?.playInKaraoke(source, resumeFrom: resumeFrom)
+            app?.window?.makeKeyAndOrderFront(nil)
+        }
+        welcome.onOpenInKaraoke = openInKaraoke
+        welcome.showsKaraokeBadge = app.verification?.control != "karaoke_history_badge_hidden"
+        page.onOpenInKaraoke = openInKaraoke
         page.allowsPagination = app.verification?.control != "history_pagination_disabled"
         page.trashFailureRemovesRowForVerification = app.verification?.control == "history_trash_failure_removes_row"
         onHistoryCleared = { [weak app] in app?.system.clearRecentDocuments() }

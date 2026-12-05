@@ -20,6 +20,7 @@ const CHECKED: &[&str] = &[
     "command-configure.json",
     "command-set-mode.json",
     "command-start.json",
+    "command-open.json",
     "enums.json",
     "events.json",
     "query-karaoke.json",
@@ -127,6 +128,16 @@ fn every_fixture_is_checked() {
 fn karaoke_protocol_matches_the_golden_documents() {
     golden("command-start.json", command(KaraokeAction::Start {}));
     golden("command-cancel.json", command(KaraokeAction::Cancel {}));
+    golden(
+        "command-open.json",
+        command(KaraokeAction::Open {
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: "/Users/example/Music/Karaoke Fixture.mp3".to_owned(),
+            },
+            resume_from: Some(42.0),
+        }),
+    );
     golden(
         "command-set-mode.json",
         command(KaraokeAction::SetMode {

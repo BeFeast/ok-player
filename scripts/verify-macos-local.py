@@ -117,6 +117,7 @@ ACTION_CONTROLS = {
     "karaoke-vocal-blend": ("karaoke_blend_disabled", {"karaoke_blend:level_applied"}),
     "karaoke-service-settings": ("karaoke_service_test_disabled", {"karaoke_service:test_reports_states"}),
     "karaoke-live-progress": ("karaoke_live_ws_refused", {"karaoke_live:progress_over_ws"}),
+    "karaoke-history": ("karaoke_history_badge_hidden", {"karaoke_history:badge_shown"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
     "integration-browser-and-companion": (
@@ -248,6 +249,7 @@ def read_scenario(path):
                "karaoke_service_unreachable", "karaoke_service_unauthorized", "karaoke_service_connected",
                "karaoke_service_remove_token",
                "karaoke_live_progress", "karaoke_live_cancel", "karaoke_live_ready", "karaoke_live_drop",
+               "karaoke_history_ready", "karaoke_history_badge", "karaoke_history_open", "karaoke_history_stale",
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
@@ -341,7 +343,7 @@ def read_scenario(path):
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
                                            "karaoke_progress", "karaoke_ready", "karaoke_failed",
-                                           "karaoke_service", "karaoke_blend",
+                                           "karaoke_service", "karaoke_blend", "karaoke_history",
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
@@ -407,7 +409,8 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-lookup":
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
-    elif spec["id"] in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend", "karaoke-live-progress"}:
+    elif spec["id"] in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend",
+                                      "karaoke-live-progress", "karaoke-history"}:
         karaoke_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
@@ -2413,7 +2416,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
                       else karaoke_fixture(video, folder, live=scenario.stem == "karaoke-live-progress")
                       if scenario.stem in {"karaoke-stems", "karaoke-service-settings", "karaoke-vocal-blend",
-                                           "karaoke-live-progress"}
+                                           "karaoke-live-progress", "karaoke-history"}
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else save_video_fixture(video, folder) if is_save_video
                       else replay_cache_fixture(video, folder) if is_replay_cache
@@ -2517,6 +2520,13 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                 return {**result, "status": "error",
                         "error": f"Vocal blend loopback requests violated the two-job/vocals contract: {requests}"}
             result["karaoke_blend_loopback"] = {"uploads": titles, "artifacts": stems}
+        if scenario.stem == "karaoke-history" and not negative_control:
+            requests = json.loads((folder / "karaoke-loopback.json").read_text())
+            titles = [req["title"] for req in requests if req["kind"] == "upload"]
+            if titles != ["Karaoke Fixture"]:
+                return {**result, "status": "error",
+                        "error": f"Open in Karaoke must reuse the cached result without a new upload: {requests}"}
+            result["karaoke_history_loopback"] = {"uploads": titles, "request_count": len(requests)}
         if scenario.stem == "karaoke-service-settings" and not negative_control:
             requests = json.loads((folder / "karaoke-loopback.json").read_text())
             identity = [(req["status"], req["authorization"]) for req in requests if req["kind"] == "me"]

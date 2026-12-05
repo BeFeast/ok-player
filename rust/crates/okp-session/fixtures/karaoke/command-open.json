@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "command": {
+    "karaoke": {
+      "action": {
+        "open": {
+          "source": { "kind": "local", "location": "/Users/example/Music/Karaoke Fixture.mp3" },
+          "resume_from": 42.0
+        }
+      }
+    }
+  }
+}

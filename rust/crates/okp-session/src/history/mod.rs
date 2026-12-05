@@ -23,12 +23,14 @@
 //! The file is written on a thread of its own (`writer.rs`); the session lock
 //! is held only to serialise the document.
 
+mod karaoke_badges;
 mod store;
 #[cfg(test)]
 mod tests;
 mod wire;
 mod writer;
 
+pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
 pub use store::{HISTORY_FILE_NAME, HistoryStore};
 pub use wire::{
@@ -1133,6 +1135,7 @@ impl SessionHistory {
                 self.store.resume_position_for_source(&source)
             },
             available: None,
+            karaoke: None,
         }
     }
 }

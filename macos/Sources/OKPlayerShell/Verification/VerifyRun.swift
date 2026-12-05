@@ -71,6 +71,7 @@ struct VerificationOptions {
         case "karaoke-vocal-blend": "karaoke_blend_disabled"
         case "karaoke-service-settings": "karaoke_service_test_disabled"
         case "karaoke-live-progress": "karaoke_live_ws_refused"
+        case "karaoke-history": "karaoke_history_badge_hidden"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
@@ -253,6 +254,8 @@ struct VerificationScenario: Decodable {
         case karaokeServiceRemoveToken = "karaoke_service_remove_token"
         case karaokeLiveProgress = "karaoke_live_progress", karaokeLiveCancel = "karaoke_live_cancel"
         case karaokeLiveReady = "karaoke_live_ready", karaokeLiveDrop = "karaoke_live_drop"
+        case karaokeHistoryReady = "karaoke_history_ready", karaokeHistoryBadge = "karaoke_history_badge"
+        case karaokeHistoryOpen = "karaoke_history_open", karaokeHistoryStale = "karaoke_history_stale"
         case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
         case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
         case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"
@@ -327,6 +330,7 @@ struct VerificationScenario: Decodable {
         case karaokeProgress = "karaoke_progress", karaokeReady = "karaoke_ready", karaokeFailed = "karaoke_failed"
         case karaokeService = "karaoke_service"
         case karaokeBlend = "karaoke_blend"
+        case karaokeHistory = "karaoke_history"
         case integrationEvidence = "integration_evidence"
         case integrationSettings = "integration_settings"
         case screenshotEvidence = "screenshot_evidence"
@@ -481,6 +485,7 @@ final class VerifyRun {
                 else if scenario.id == "karaoke-vocal-blend" { try await performKaraokeBlendStep(step) }
                 else if scenario.id == "karaoke-service-settings" { try await performKaraokeServiceStep(step) }
                 else if scenario.id == "karaoke-live-progress" { try await performKaraokeLiveStep(step) }
+                else if scenario.id == "karaoke-history" { try await performKaraokeHistoryStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"

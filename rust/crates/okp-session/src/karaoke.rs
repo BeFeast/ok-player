@@ -28,7 +28,7 @@ use okp_mpv::TrackKind;
 use crate::protocol::{DispatchResult, MediaSource, RejectReason, SourceKind};
 
 /// Session commands for karaoke.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KaraokeAction {
     /// Make karaoke for the current audio file: the cache, else a service job.
@@ -57,6 +57,14 @@ pub enum KaraokeAction {
     /// Test the configured service (`GET /me`, never an upload); the outcome arrives with
     /// `karaoke_changed` and is read with `Query::KaraokeService`.
     TestConnection {},
+    /// Open `source` like `open` and start karaoke for it once it has loaded: from the
+    /// cache at once, else the usual job (never in a Private Session). History's
+    /// "Open in Karaoke".
+    Open {
+        source: MediaSource,
+        #[serde(default)]
+        resume_from: Option<f64>,
+    },
 }
 
 /// Result of the last karaoke service connection test.
@@ -260,6 +268,9 @@ pub(crate) struct SessionKaraoke {
     check_id: u64,
     check_cancel: Arc<AtomicBool>,
     check_inbox: Arc<Mutex<(u64, Option<KaraokeConnection>)>>,
+    /// Start karaoke once this file has loaded (`KaraokeAction::Open`); dropped by the
+    /// next open or close.
+    start_when_loaded: Option<MediaSource>,
 }
 
 impl SessionKaraoke {
@@ -313,6 +324,7 @@ impl SessionKaraoke {
             check_id: 0,
             check_cancel: Arc::new(AtomicBool::new(false)),
             check_inbox: Arc::new(Mutex::new((0, None))),
+            start_when_loaded: None,
         }
     }
 
@@ -323,7 +335,18 @@ impl SessionKaraoke {
         self.reset();
         self.source = None;
         self.phase = Phase::Unavailable;
+        self.start_when_loaded = None;
         changed
+    }
+
+    /// The open of `source` was accepted: start karaoke as soon as it has loaded as a local
+    /// audio file.
+    pub(crate) fn start_when_loaded(&mut self, source: MediaSource) -> bool {
+        if self.source.as_ref() == Some(&source) && self.phase == Phase::Idle {
+            return self.dispatch(&KaraokeAction::Start {}).1;
+        }
+        self.start_when_loaded = Some(source);
+        false
     }
 
     /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
@@ -351,6 +374,10 @@ impl SessionKaraoke {
             Phase::Unavailable
         };
         self.source = next;
+        if self.source.is_some() && self.start_when_loaded == self.source {
+            self.start_when_loaded = None;
+            self.dispatch(&KaraokeAction::Start {});
+        }
         true
     }
 
@@ -416,6 +443,14 @@ impl SessionKaraoke {
                 self.set_config(config);
                 (DispatchResult::Applied {}, true)
             }
+            // Carried out by the session: an open, then `start_when_loaded`.
+            KaraokeAction::Open { .. } => (
+                DispatchResult::Rejected {
+                    reason: RejectReason::Malformed,
+                    message: "Open in Karaoke is handled by the session".to_owned(),
+                },
+                false,
+            ),
             KaraokeAction::TestConnection {} => {
                 if self.check == Check::Testing {
                     return (DispatchResult::NoOp {}, false);
@@ -1493,6 +1528,97 @@ mod tests {
         );
         assert_eq!(view.detail.as_deref(), Some("refused"));
         assert!(view.can_start);
+    }
+
+    fn cache_ready_result(f: &Fixture) {
+        let media = PathBuf::from(&f.source.location);
+        let cache = KaraokeCache::new(&media.parent().unwrap().join("cache"));
+        let key = cache_key(&media).unwrap();
+        let staging = cache.stage(&key).unwrap();
+        std::fs::write(
+            staging.join(okp_core::karaoke::INSTRUMENTAL_ARTIFACT),
+            b"stem",
+        )
+        .unwrap();
+        cache.commit(&key, &staging, Some(7)).unwrap();
+    }
+
+    #[test]
+    fn open_in_karaoke_starts_from_the_cache_once_the_file_loads() {
+        let mut f = fixture(false);
+        cache_ready_result(&f);
+        f.karaoke.begin_source();
+        assert!(!f.karaoke.start_when_loaded(f.source.clone()));
+        assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);
+        // Private Session reads the cache; only an upload is off.
+        f.karaoke.observe(Some(&f.source), true, Some("Song"), true);
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        assert_eq!(f.karaoke.view().mode, KaraokeMode::Instrumental);
+
+        // Opening the same file again restarts it from the cache.
+        f.karaoke.begin_source();
+        f.karaoke.start_when_loaded(f.source.clone());
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+    }
+
+    #[test]
+    fn open_in_karaoke_without_a_cache_runs_the_usual_flow() {
+        let mut f = fixture(false);
+        f.karaoke.begin_source();
+        f.karaoke.start_when_loaded(f.source.clone());
+        f.karaoke.observe(Some(&f.source), true, Some("Song"), true);
+        wait_for(&mut f.karaoke, KaraokeState::Failed);
+        assert_eq!(
+            f.karaoke.view().message.as_deref(),
+            Some("Karaoke is off in a Private Session")
+        );
+
+        f.karaoke.begin_source();
+        f.karaoke.start_when_loaded(f.source.clone());
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        f.release.send(Ok(())).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+    }
+
+    #[test]
+    fn open_in_karaoke_is_dropped_by_the_next_open() {
+        let mut f = fixture(false);
+        cache_ready_result(&f);
+        f.karaoke.begin_source();
+        f.karaoke.start_when_loaded(f.source.clone());
+        f.karaoke.begin_source();
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        assert_eq!(f.karaoke.view().state, KaraokeState::Idle);
+        thread::sleep(Duration::from_millis(50));
+        f.karaoke.poll();
+        assert_eq!(f.karaoke.view().state, KaraokeState::Idle);
+    }
+
+    #[test]
+    fn open_in_karaoke_of_the_loaded_file_starts_at_once() {
+        let mut f = fixture(false);
+        cache_ready_result(&f);
+        f.karaoke
+            .observe(Some(&f.source), true, Some("Song"), false);
+        assert!(f.karaoke.start_when_loaded(f.source.clone()));
+        wait_for(&mut f.karaoke, KaraokeState::Ready);
+        assert_eq!(
+            f.karaoke
+                .dispatch(&KaraokeAction::Open {
+                    source: f.source.clone(),
+                    resume_from: None,
+                })
+                .0,
+            DispatchResult::Rejected {
+                reason: RejectReason::Malformed,
+                message: "Open in Karaoke is handled by the session".to_owned(),
+            }
+        );
     }
 
     #[test]

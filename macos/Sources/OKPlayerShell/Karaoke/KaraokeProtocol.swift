@@ -33,6 +33,8 @@ enum KaraokeAction: Codable, Equatable {
     case saveService(serviceUrl: String, token: KaraokeTokenEdit)
     /// Test the configured service (`GET /me`); the result arrives with `karaokeChanged`.
     case testConnection
+    /// Open the source and start karaoke for it once loaded (from the cache when ready).
+    case open(source: MediaSource, resumeFrom: Double? = nil)
 }
 
 /// How a save treats the stored service token; the shell never reads the token back.
