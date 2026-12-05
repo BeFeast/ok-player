@@ -679,15 +679,15 @@ impl SessionKaraoke {
                     &config,
                     &cache_dir,
                     access,
-                    runner.as_ref(),
-                    &cancel,
-                    &|progress| {
-                        let mut slot = lock(&inbox);
-                        if slot.request_id == request_id {
-                            slot.progress = Some(progress);
-                            drop(slot);
-                            waker();
-                        }
+                    |request| {
+                        runner.run(request, &cancel, &|progress| {
+                            let mut slot = lock(&inbox);
+                            if slot.request_id == request_id {
+                                slot.progress = Some(progress);
+                                drop(slot);
+                                waker();
+                            }
+                        })
                     },
                 );
                 if cancel.load(Ordering::Acquire) {
@@ -1027,9 +1027,7 @@ fn run_worker(
     config: &KaraokeServiceConfig,
     cache_dir: &Path,
     access: JobAccess,
-    runner: &dyn KaraokeRunner,
-    cancel: &AtomicBool,
-    progress: &dyn Fn(KaraokeProgress),
+    run_job: impl FnOnce(&KaraokeJobRequest<'_>) -> Result<KaraokeStems, KaraokeFailure>,
 ) -> Result<Ready, KaraokeFailure> {
     let cache = KaraokeCache::new(cache_dir);
     let stems = if access == JobAccess::CacheOnly {
@@ -1047,7 +1045,7 @@ fn run_worker(
             cache_key: &key,
             allow_network: access == JobAccess::Service,
         };
-        runner.run(&request, cancel, progress)?
+        run_job(&request)?
     };
     let lyrics = stems.lyrics_document().map(|document| ResolvedLyrics {
         status: if document.has_timings {
