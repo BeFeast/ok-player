@@ -14,7 +14,8 @@ extension VerifyRun {
             let stems = snapshot.tracks.filter { $0.kind == .audio }
                 .map { "\($0.id):\($0.title ?? "file"):\($0.selected ? "on" : "off")" }.joined(separator: " ")
             print("OKP_VERIFY blend state at failure: mode=\(view.mode.rawValue) level=\(view.vocalLevel) " +
-                  "graph=\(view.audioGraph ?? "none") tracks=\(stems)")
+                  "graph=\(view.audioGraph ?? "none") tracks=\(stems) status=\(snapshot.status) " +
+                  "time=\(snapshot.timePos ?? -1)")
             throw error
         }
     }

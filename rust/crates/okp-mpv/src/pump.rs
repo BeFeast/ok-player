@@ -71,6 +71,9 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     ("ab-loop-b", ffi::MPV_FORMAT_NONE),
     // Lists that only change on load / track or device selection.
     ("track-list", ffi::MPV_FORMAT_NONE),
+    // An audio graph selects its input tracks; older engines (mpv 0.36) do not report that
+    // as a track-list change, so a graph change refreshes the tracks too.
+    ("lavfi-complex", ffi::MPV_FORMAT_NONE),
     ("chapter-list", ffi::MPV_FORMAT_NONE),
     ("audio-device-list", ffi::MPV_FORMAT_NODE),
     ("audio-device", ffi::MPV_FORMAT_STRING),
@@ -671,7 +674,7 @@ fn drain_events(
                     && !property.name.is_null()
                 {
                     match unsafe { CStr::from_ptr(property.name) }.to_bytes() {
-                        b"track-list" | b"secondary-sid" => {
+                        b"track-list" | b"secondary-sid" | b"lavfi-complex" => {
                             flags.tracks = true;
                             flags.media_info = true;
                         }

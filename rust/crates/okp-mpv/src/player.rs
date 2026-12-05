@@ -4522,6 +4522,97 @@ mod tests {
         assert_eq!(video_pan(f64::INFINITY), 0.0);
     }
 
+    /// Karaoke's vocal blend routes the file's audio through `lavfi-complex`. mpv marks the
+    /// tracks a graph uses as selected without a `track-list` change of its own, so the
+    /// observed tracks must refresh when the graph changes or the shells never see the blend.
+    #[test]
+    fn observed_tracks_follow_a_lavfi_complex_audio_graph() {
+        if !enter_real_mpv_case(
+            "lavfi-complex-tracks",
+            "player::tests::observed_tracks_follow_a_lavfi_complex_audio_graph",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-lavfi-complex");
+        let tone = |name: &str, frequency: u32| {
+            let path = root.path().join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "sine=frequency={frequency}:sample_rate=44100:duration=20"
+                ))
+                .args(["-c:a", "libmp3lame", "-b:a", "64k"])
+                .arg(&path)
+                .status()
+                .expect("ffmpeg is required for this test");
+            assert!(status.success());
+            path
+        };
+        let song = tone("song.mp3", 440);
+        let instrumental = tone("karaoke.mp3", 330);
+        let vocals = tone("vocals.mp3", 880);
+        let options = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_with_options("no", &options).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).expect("load the song");
+        let wait_tracks = |what: &str, done: &dyn Fn(&[Track]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let tracks = mpv.observed_tracks();
+                if done(&tracks) {
+                    return tracks;
+                }
+                assert!(Instant::now() < deadline, "{what}: {tracks:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let audio = |tracks: &[Track], id: i64| {
+            tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio && track.id == id)
+                .map(|track| track.selected)
+        };
+        wait_tracks("the song loads", &|tracks| audio(tracks, 1) == Some(true));
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        mpv.command_async_with_userdata(
+            &[
+                "audio-add",
+                &path(&instrumental),
+                "select",
+                "Karaoke instrumental",
+            ],
+            0,
+        )
+        .unwrap();
+        mpv.command_async_with_userdata(
+            &["audio-add", &path(&vocals), "auto", "Karaoke vocals"],
+            0,
+        )
+        .unwrap();
+        wait_tracks("both stems listed, the instrumental selected", &|tracks| {
+            audio(tracks, 2) == Some(true) && audio(tracks, 3) == Some(false)
+        });
+        let blend =
+            "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
+        mpv.command_async_with_userdata(&["set", "file-local-options/lavfi-complex", blend], 0)
+            .unwrap();
+        wait_tracks("the graph's inputs are observed as selected", &|tracks| {
+            audio(tracks, 1) == Some(false)
+                && audio(tracks, 2) == Some(true)
+                && audio(tracks, 3) == Some(true)
+        });
+        mpv.command_async_with_userdata(
+            &["set", "file-local-options/lavfi-complex", "[aid1]anull[ao]"],
+            0,
+        )
+        .unwrap();
+        wait_tracks("a one-input graph of the file's own track", &|tracks| {
+            audio(tracks, 1) == Some(true)
+                && audio(tracks, 2) == Some(false)
+                && audio(tracks, 3) == Some(false)
+        });
+    }
+
     /// A phone video stored landscape and flagged for a quarter turn. Before #996 the
     /// software renderer cropped the stored frame with the turned rectangle and aborted
     /// the process in `mp_image_crop`; now the picture plays upright at its own aspect.
