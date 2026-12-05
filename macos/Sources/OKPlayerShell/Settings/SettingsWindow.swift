@@ -39,6 +39,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var integrationPane: IntegrationSettingsPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
     private(set) var replayCachePane: ReplayCacheSettingsPane?
+    private(set) var karaokeServiceView: KaraokeServiceSnapshot = .empty
+    private(set) var karaokeServicePane: KaraokeServiceSettingsPane?
     private(set) var aboutPane: AboutPane?
     private var saveProblem: String?
     private var privacyProblem: String?
@@ -48,6 +50,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private var screenshotProblem: String?
     private var integrationProblem: String?
     private var replayCacheProblem: String?
+    private var karaokeServiceProblem: String?
     var search: (String) -> [SettingsSearchHit] = { _ in [] }
     var onSelectTheme: ((AppearanceSelection) -> Void)?
     var onTogglePrivateSession: ((Bool) -> Void)?
@@ -80,6 +83,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     var onSelectReplayCacheLimit: ((UInt64) -> Void)?
     var onCancelReplayCacheDownload: (() -> Void)?
     var onClearReplayCache: (() -> Void)?
+    var onSaveKaraokeService: ((String, KaraokeTokenEdit) -> Void)?
+    var onTestKaraokeService: ((String, KaraokeTokenEdit) -> Void)?
     var aboutDiagnostics: () -> AboutDiagnostics = { AboutDiagnostics(runtime: nil) }
     var updates: PlayerUpdates?
     var openUpdateURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -216,6 +221,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
+        karaokeServicePane = nil
         resultButtons = hits.map { hit in
             let label = hit.label == hit.destination.title ? hit.label : "\(hit.label) — \(hit.destination.title)"
             return makeButton(hit.destination, label: label)
@@ -265,6 +271,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         videoPane = nil
         integrationPane = nil
         replayCachePane = nil
+        karaokeServicePane = nil
         if destination.available && selectedPage == .appearance {
             content.setRows([appearanceCard()])
         } else if destination.available && selectedPage == .playback {
@@ -334,7 +341,13 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             replayPane.onClearCache = { [weak self] in self?.onClearReplayCache?() }
             replayCachePane = replayPane
 
-            content.setRows([pane, replayPane, integrationCard()])
+            let karaokePane = KaraokeServiceSettingsPane(view: karaokeServiceView)
+            karaokePane.show(karaokeServiceView, problem: karaokeServiceProblem)
+            karaokePane.onSave = { [weak self] url, token in self?.onSaveKaraokeService?(url, token) }
+            karaokePane.onTest = { [weak self] url, token in self?.onTestKaraokeService?(url, token) }
+            karaokeServicePane = karaokePane
+
+            content.setRows([pane, replayPane, karaokePane, integrationCard()])
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates.view)])
         } else if destination.available && selectedPage == .about {
@@ -505,6 +518,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     func showReplayCacheFeedback(_ message: String?) {
         replayCachePane?.showFeedback(message)
+    }
+
+    func showKaraokeService(_ view: KaraokeServiceSnapshot, problem: String?) {
+        karaokeServiceView = view
+        karaokeServiceProblem = problem
+        karaokeServicePane?.show(view, problem: problem)
     }
 
     private func updateThemeControls() {

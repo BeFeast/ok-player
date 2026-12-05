@@ -114,6 +114,7 @@ ACTION_CONTROLS = {
     "lyrics-sidecar": ("lyrics_active_highlight_disabled", {"lyrics_sidecar:active_highlight"}),
     "lyrics-lookup": ("lyrics_lookup_cancel_disabled", {"lyrics_lookup:cancel_in_flight"}),
     "karaoke-stems": ("karaoke_cancel_disabled", {"karaoke_stems:cancel_in_flight"}),
+    "karaoke-service-settings": ("karaoke_service_test_disabled", {"karaoke_service:test_reports_states"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
     "integration-browser-and-companion": (
@@ -240,6 +241,9 @@ def read_scenario(path):
                "lyrics_lookup_timeout", "lyrics_lookup_cache_sidecar",
                "karaoke_unreachable", "karaoke_start_progress", "karaoke_cancel", "karaoke_ready",
                "karaoke_toggle_original", "karaoke_failed", "karaoke_cached_reopen",
+               "karaoke_service_open", "karaoke_service_blank", "karaoke_service_bad_url",
+               "karaoke_service_unreachable", "karaoke_service_unauthorized", "karaoke_service_connected",
+               "karaoke_service_remove_token",
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
@@ -333,6 +337,7 @@ def read_scenario(path):
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
                                            "karaoke_progress", "karaoke_ready", "karaoke_failed",
+                                           "karaoke_service",
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
@@ -398,7 +403,7 @@ def fixture(ffmpeg, temporary, spec, receipt):
         lyrics_fixtures(ffmpeg, video, receipt["fixture"])
     elif spec["id"] == "lyrics-lookup":
         lyrics_lookup_fixtures(ffmpeg, video, receipt["fixture"])
-    elif spec["id"] == "karaoke-stems":
+    elif spec["id"] in {"karaoke-stems", "karaoke-service-settings"}:
         karaoke_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name in {"01-chaptered.mkv", "bookmarks-clip.mkv"}:
         video = chapters_fixtures(ffmpeg, temporary, spec["id"], receipt["fixture"])
@@ -722,6 +727,8 @@ def karaoke_fixtures(ffmpeg, audio, provenance):
         provenance[str(path.relative_to(audio.parent))] = digest(path)
 
 
+KARAOKE_SERVICE_TOKEN = "verify-service-token-4f2a"
+
 KARAOKE_LYRICS = "".join(f"[00:{second:02d}.00]{text}\n" for second, text in [
     (1, "Lights go down across the stage"), (4, "Every voice is ringing clear"),
     (7, "Turn the page and sing along"), (10, "Hold the note and draw it near"),
@@ -806,6 +813,16 @@ def karaoke_fixture(video, folder):
 
         def do_GET(self):
             path = urlsplit(self.path).path
+            if path == "/me":
+                # The service's identity endpoint: only the configured service token is trusted.
+                authorized = self.headers.get("Authorization", "") == f"Bearer {KARAOKE_SERVICE_TOKEN}"
+                self.note("me", status=200 if authorized else 401)
+                if authorized:
+                    self.send_json(200, {"subject": "fixture-machine", "email": None, "display_name": None,
+                                         "state": "machine_bearer", "is_admin": True})
+                else:
+                    self.send_json(401, {"detail": "authentication required"})
+                return
             if path == "/control/release":
                 release.set()
                 self.send_response(204)
@@ -2267,7 +2284,8 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     is_save_video = scenario.stem == "save-online-video"
     fixture_server = (feedback_fixture(folder, appearance) if scenario.stem == "feedback-dialog"
                       else lrclib_fixture(folder) if scenario.stem == "lyrics-lookup"
-                      else karaoke_fixture(video, folder) if scenario.stem == "karaoke-stems"
+                      else karaoke_fixture(video, folder)
+                      if scenario.stem in {"karaoke-stems", "karaoke-service-settings"}
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else save_video_fixture(video, folder) if is_save_video
                       else replay_cache_fixture(video, folder) if is_replay_cache
@@ -2342,6 +2360,15 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                         "error": f"Karaoke loopback requests violated the job/cancel/cache contract: {requests}"}
             result["karaoke_loopback"] = {"uploads": titles, "cancelled_jobs": cancels,
                                           "request_count": len(requests)}
+        if scenario.stem == "karaoke-service-settings" and not negative_control:
+            requests = json.loads((folder / "karaoke-loopback.json").read_text())
+            identity = [(req["status"], req["authorization"]) for req in requests if req["kind"] == "me"]
+            expected = [(401, ""), (200, f"Bearer {KARAOKE_SERVICE_TOKEN}")]
+            if identity != expected or any(req["kind"] != "me" for req in requests) or any(
+                    req["user_agent"] != "OK Player karaoke" for req in requests):
+                return {**result, "status": "error",
+                        "error": f"Karaoke service test violated the /me-only contract: {requests}"}
+            result["karaoke_service_loopback"] = {"identity_requests": [status for status, _ in identity]}
         if scenario.stem == "open-youtube":
             requests = json.loads((folder / "open-url-loopback.json").read_text())
             if "yt-stale.mp4" in requests:

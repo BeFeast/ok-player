@@ -236,6 +236,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         music.view.karaokeStrip = karaoke.strip
         karaoke.button = music.view.karaoke
         karaoke.allowsCancel = verification?.control != "karaoke_cancel_disabled"
+        settings.allowsKaraokeServiceTest = verification?.control != "karaoke_service_test_disabled"
         karaoke.onStripVisibilityChange = { [weak self] in self?.music.view.needsLayout = true }
         karaoke.onReadyWithLyrics = { [weak self] in
             guard let self, !self.lyrics.isShown else { return }
@@ -712,6 +713,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if batch.events.contains(.replayCacheChanged) {
             settings.refreshReplayCache()
+        }
+        if batch.events.contains(.karaokeChanged),
+           settings.window?.isVisible == true && settings.window?.selectedPage == .integration {
+            settings.refreshKaraokeService()
         }
         let subtitleSnapshotChanged = batch.events.contains { event in
             if case .subtitlesChanged = event { return true }

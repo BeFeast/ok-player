@@ -20,6 +20,9 @@ final class PlayerSettings {
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var replayCache: ReplayCacheView = .empty
+    private(set) var karaokeService: KaraokeServiceSnapshot = .empty
+    /// Verification negative control (`karaoke_service_test_disabled`): Test Connection does nothing.
+    var allowsKaraokeServiceTest = true
     var autoAppearance: NSAppearance? { didSet { applyAppearance() } }
     var writeTheme: ((AppearanceSelection) -> Result<AppearanceTheme, SessionClientError>)?
     var writeRetention: ((HistoryRetention) -> Result<HistoryRetention, SessionClientError>)?
@@ -52,6 +55,7 @@ final class PlayerSettings {
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
+        refreshKaraokeService()
     }
 
     func refreshSubtitles(problem: String? = nil) {
@@ -131,6 +135,43 @@ final class PlayerSettings {
         window?.showIntegration(integrationStatus, problem: problem)
     }
 
+    func refreshKaraokeService(problem: String? = nil) {
+        if case .karaokeService(let view)? = client?.query(.karaokeService) {
+            karaokeService = view
+        }
+        window?.showKaraokeService(karaokeService, problem: problem)
+    }
+
+    /// Save the karaoke service URL and token edit through the session (which validates and
+    /// writes settings.json). Returns whether the session accepted it.
+    @discardableResult
+    func saveKaraokeService(serviceUrl: String, token: KaraokeTokenEdit) -> Bool {
+        switch client?.dispatch(.karaoke(action: .saveService(serviceUrl: serviceUrl, token: token))) {
+        case .applied?, .noOp?:
+            window?.karaokeServicePane?.clearTypedToken()
+            refreshKaraokeService()
+            return true
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshKaraokeService(problem: message)
+        default:
+            refreshKaraokeService(problem: "Could not save the karaoke service settings.")
+        }
+        return false
+    }
+
+    /// Save pending edits, then test the saved service; the outcome arrives with `karaokeChanged`.
+    func testKaraokeService(serviceUrl: String, token: KaraokeTokenEdit) {
+        guard allowsKaraokeServiceTest, saveKaraokeService(serviceUrl: serviceUrl, token: token) else { return }
+        switch client?.dispatch(.karaoke(action: .testConnection)) {
+        case .applied?, .noOp?:
+            refreshKaraokeService()
+        case .rejected(_, let message)?, .failed(_, let message)?:
+            refreshKaraokeService(problem: message)
+        default:
+            refreshKaraokeService(problem: "Could not test the karaoke service.")
+        }
+    }
+
     func refreshReplayCache(problem: String? = nil) {
         if case .replayCache(let view)? = client?.query(.replayCache) {
             replayCache = view
@@ -196,6 +237,12 @@ final class PlayerSettings {
             made.onSelectReplayCacheLimit = { [weak self] bytes in self?.setReplayCacheLimit(bytes) }
             made.onCancelReplayCacheDownload = { [weak self] in self?.cancelReplayCacheDownload() }
             made.onClearReplayCache = { [weak self] in self?.clearReplayCache() }
+            made.onSaveKaraokeService = { [weak self] url, token in
+                _ = self?.saveKaraokeService(serviceUrl: url, token: token)
+            }
+            made.onTestKaraokeService = { [weak self] url, token in
+                self?.testKaraokeService(serviceUrl: url, token: token)
+            }
             made.aboutDiagnostics = { [weak self] in
                 let runtime: EngineDiagnostics?
                 if case .engineDiagnostics(let diagnostics)? = self?.client?.query(.engineDiagnostics) {
@@ -222,6 +269,7 @@ final class PlayerSettings {
         refreshPrivacy()
         refreshIntegration()
         refreshReplayCache()
+        refreshKaraokeService()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         refreshAudio()

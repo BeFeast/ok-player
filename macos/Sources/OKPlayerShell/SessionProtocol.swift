@@ -203,6 +203,8 @@ enum Query: Codable, Equatable {
     case lyricsLookup(at: Double? = nil)
     /// Karaoke state for the current audio file.
     case karaoke
+    /// Karaoke service settings and the last connection test (Settings → Integration).
+    case karaokeService
     /// See `SessionClient.windowFit` and `SessionClient.initialWindowFit`.
     case windowFit(video: WindowSize, backingScale: Double, visibleFrame: WindowRect, minSize: WindowSize?,
                    chrome: WindowSize?)
@@ -283,6 +285,7 @@ enum QueryResult: Codable, Equatable {
     case lyrics(lyrics: LyricsSnapshot)
     case lyricsLookup(lyrics: LyricsLookupSnapshot)
     case karaoke(karaoke: KaraokeSnapshot)
+    case karaokeService(karaokeService: KaraokeServiceSnapshot)
     case windowFit(frame: WindowRect?)
     case compactWindowSize(size: WindowSize?)
     case videoClick(intent: VideoClickIntent)

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "karaoke-service-settings",
+  "fixture": "karaoke-song.mp3",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "karaoke_service_open"},
+    {"action": "karaoke_service_blank"},
+    {"action": "karaoke_service_bad_url"},
+    {"action": "karaoke_service_unreachable"},
+    {"action": "karaoke_service_unauthorized"},
+    {"action": "karaoke_service_connected"},
+    {"action": "capture", "name": "karaoke-service-connected", "expect": "karaoke_service"},
+    {"action": "karaoke_service_remove_token"}
+  ]
+}

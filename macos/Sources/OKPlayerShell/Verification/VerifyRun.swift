@@ -68,6 +68,7 @@ struct VerificationOptions {
         case "lyrics-sidecar": "lyrics_active_highlight_disabled"
         case "lyrics-lookup": "lyrics_lookup_cancel_disabled"
         case "karaoke-stems": "karaoke_cancel_disabled"
+        case "karaoke-service-settings": "karaoke_service_test_disabled"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
@@ -241,6 +242,11 @@ struct VerificationScenario: Decodable {
         case karaokeCancel = "karaoke_cancel", karaokeReady = "karaoke_ready"
         case karaokeToggleOriginal = "karaoke_toggle_original", karaokeFailed = "karaoke_failed"
         case karaokeCachedReopen = "karaoke_cached_reopen"
+        case karaokeServiceOpen = "karaoke_service_open", karaokeServiceBlank = "karaoke_service_blank"
+        case karaokeServiceBadUrl = "karaoke_service_bad_url", karaokeServiceUnreachable = "karaoke_service_unreachable"
+        case karaokeServiceUnauthorized = "karaoke_service_unauthorized"
+        case karaokeServiceConnected = "karaoke_service_connected"
+        case karaokeServiceRemoveToken = "karaoke_service_remove_token"
         case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
         case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
         case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"
@@ -313,6 +319,7 @@ struct VerificationScenario: Decodable {
         case lyricsLoading = "lyrics_loading", lyricsInstrumental = "lyrics_instrumental"
         case lyricsNotFound = "lyrics_not_found"
         case karaokeProgress = "karaoke_progress", karaokeReady = "karaoke_ready", karaokeFailed = "karaoke_failed"
+        case karaokeService = "karaoke_service"
         case integrationEvidence = "integration_evidence"
         case integrationSettings = "integration_settings"
         case screenshotEvidence = "screenshot_evidence"
@@ -462,6 +469,7 @@ final class VerifyRun {
                 else if scenario.id == "lyrics-sidecar" { try await performLyricsStep(step) }
                 else if scenario.id == "lyrics-lookup" { try await performLyricsLookupStep(step) }
                 else if scenario.id == "karaoke-stems" { try await performKaraokeStep(step) }
+                else if scenario.id == "karaoke-service-settings" { try await performKaraokeServiceStep(step) }
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"

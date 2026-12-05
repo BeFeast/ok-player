@@ -27,6 +27,55 @@ enum KaraokeAction: Codable, Equatable {
     case cancel
     case setMode(mode: KaraokeMode)
     case configure(serviceUrl: String? = nil, token: String? = nil)
+    /// Save the service URL (blank = not set up) and the token edit to settings.json.
+    case saveService(serviceUrl: String, token: KaraokeTokenEdit)
+    /// Test the configured service (`GET /me`); the result arrives with `karaokeChanged`.
+    case testConnection
+}
+
+/// How a save treats the stored service token; the shell never reads the token back.
+enum KaraokeTokenEdit: Codable, Equatable {
+    case keep
+    case clear
+    case set(token: String)
+}
+
+/// Result of the last karaoke service connection test.
+enum KaraokeConnectionState: String, Codable, CaseIterable {
+    case notSetUp = "not_set_up"
+    case untested
+    case testing
+    case connected
+    case unreachable
+    case unauthorized
+    case unexpected
+}
+
+/// How the service identified the caller after a successful test.
+enum KaraokeAuthMode: String, Codable, CaseIterable {
+    case trustedLan = "trusted_lan"
+    case machineBearer = "machine_bearer"
+    case extensionToken = "extension_token"
+    case clerkUser = "clerk_user"
+    case `public`
+    case other
+}
+
+/// Settings → Integration projection returned by `Query.karaokeService`
+/// (`KaraokeServiceView` in okp-session). Carries only a masked token hint.
+struct KaraokeServiceSnapshot: Codable, Equatable {
+    var serviceUrl: String?
+    var hasToken: Bool
+    var tokenHint: String?
+    var connection: KaraokeConnectionState
+    var auth: KaraokeAuthMode?
+    var message: String
+    var detail: String?
+    var canTest: Bool
+
+    static let empty = KaraokeServiceSnapshot(
+        serviceUrl: nil, hasToken: false, tokenHint: nil, connection: .notSetUp, auth: nil,
+        message: "Karaoke service is not set up", detail: nil, canTest: true)
 }
 
 /// The karaoke view returned by `Query.karaoke`.
