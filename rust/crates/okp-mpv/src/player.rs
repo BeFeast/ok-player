@@ -4602,27 +4602,9 @@ mod tests {
         wait_tracks("both stems listed, the instrumental selected", &|tracks| {
             audio(tracks, 2) == Some(true) && audio(tracks, 3) == Some(false)
         });
-        let blend =
-            "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
-        mpv.command_async_with_userdata(&["set", "file-local-options/lavfi-complex", blend], 0)
-            .unwrap();
-        wait_tracks("the graph's inputs are observed as selected", &|tracks| {
-            audio(tracks, 1) == Some(false)
-                && audio(tracks, 2) == Some(true)
-                && audio(tracks, 3) == Some(true)
-        });
-        mpv.command_async_with_userdata(
-            &["set", "file-local-options/lavfi-complex", "[aid1]anull[ao]"],
-            0,
-        )
-        .unwrap();
-        wait_tracks("a one-input graph of the file's own track", &|tracks| {
-            audio(tracks, 1) == Some(true)
-                && audio(tracks, 2) == Some(false)
-                && audio(tracks, 3) == Some(false)
-        });
         // A graph naming a filter the engine's FFmpeg lacks (the macOS runtime has no `amix`)
-        // is reported, and the audio that played before keeps playing.
+        // is reported, and the instrumental that played before keeps playing (the graph never
+        // took over), as karaoke's first blend on such an engine.
         mpv.take_lifecycle_events();
         mpv.command_async_with_userdata(
             &[
@@ -4650,7 +4632,26 @@ mod tests {
         };
         eprintln!("audio graph failure reported as: {message}");
         let tracks = mpv.observed_tracks();
-        assert_eq!(audio(&tracks, 1), Some(true), "{tracks:?}");
+        assert_eq!(audio(&tracks, 2), Some(true), "{tracks:?}");
+        let blend =
+            "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
+        mpv.command_async_with_userdata(&["set", "file-local-options/lavfi-complex", blend], 0)
+            .unwrap();
+        wait_tracks("the graph's inputs are observed as selected", &|tracks| {
+            audio(tracks, 1) == Some(false)
+                && audio(tracks, 2) == Some(true)
+                && audio(tracks, 3) == Some(true)
+        });
+        mpv.command_async_with_userdata(
+            &["set", "file-local-options/lavfi-complex", "[aid1]anull[ao]"],
+            0,
+        )
+        .unwrap();
+        wait_tracks("a one-input graph of the file's own track", &|tracks| {
+            audio(tracks, 1) == Some(true)
+                && audio(tracks, 2) == Some(false)
+                && audio(tracks, 3) == Some(false)
+        });
     }
 
     /// A phone video stored landscape and flagged for a quarter turn. Before #996 the
