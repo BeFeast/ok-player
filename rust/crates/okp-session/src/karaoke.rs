@@ -58,8 +58,7 @@ pub enum KaraokeAction {
     /// `karaoke_changed` and is read with `Query::KaraokeService`.
     TestConnection {},
     /// Open `source` like `open` and start karaoke for it once it has loaded: from the
-    /// cache at once, else the usual job (never in a Private Session). History's
-    /// "Open in Karaoke".
+    /// cache if a result is available. History's "Open in Karaoke" never uploads.
     Open {
         source: MediaSource,
         #[serde(default)]
@@ -339,14 +338,9 @@ impl SessionKaraoke {
         changed
     }
 
-    /// The open of `source` was accepted: start karaoke as soon as it has loaded as a local
-    /// audio file.
-    pub(crate) fn start_when_loaded(&mut self, source: MediaSource) -> bool {
-        if self.source.as_ref() == Some(&source) && self.phase == Phase::Idle {
-            return self.dispatch(&KaraokeAction::Start {}).1;
-        }
+    /// The open was accepted; the next matching audio load may use cached stems.
+    pub(crate) fn start_when_loaded(&mut self, source: MediaSource) {
         self.start_when_loaded = Some(source);
-        false
     }
 
     /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
@@ -374,9 +368,11 @@ impl SessionKaraoke {
             Phase::Unavailable
         };
         self.source = next;
-        if self.source.is_some() && self.start_when_loaded == self.source {
+        if let Some(source) = &self.source
+            && self.start_when_loaded.as_ref() == Some(source)
+        {
             self.start_when_loaded = None;
-            self.dispatch(&KaraokeAction::Start {});
+            self.start(source.clone(), JobAccess::CacheOnly);
         }
         true
     }
@@ -490,15 +486,12 @@ impl SessionKaraoke {
                     }
                     _ => {}
                 }
-                self.request_id = self.request_id.wrapping_add(1);
-                self.cancel = Arc::new(AtomicBool::new(false));
-                if self.spawn(source) {
-                    self.phase = Phase::Running(None);
+                let access = if self.private_session {
+                    JobAccess::Private
                 } else {
-                    self.phase = Phase::Failed(KaraokeFailure::Io(
-                        "Could not start the karaoke worker".to_owned(),
-                    ));
-                }
+                    JobAccess::Service
+                };
+                self.start(source, access);
                 (DispatchResult::Applied {}, true)
             }
             KaraokeAction::Cancel {} => {
@@ -642,7 +635,19 @@ impl SessionKaraoke {
         view
     }
 
-    fn spawn(&self, source: MediaSource) -> bool {
+    fn start(&mut self, source: MediaSource, access: JobAccess) {
+        self.request_id = self.request_id.wrapping_add(1);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.phase = if self.spawn(source, access) {
+            Phase::Running(None)
+        } else {
+            Phase::Failed(KaraokeFailure::Io(
+                "Could not start the karaoke worker".to_owned(),
+            ))
+        };
+    }
+
+    fn spawn(&self, source: MediaSource, access: JobAccess) -> bool {
         let Some(cache_dir) = self.cache_dir.clone() else {
             return false;
         };
@@ -654,7 +659,6 @@ impl SessionKaraoke {
                 .map(|stem| stem.to_string_lossy().into_owned())
         });
         let config = self.config.clone();
-        let allow_network = !self.private_session;
         let cancel = Arc::clone(&self.cancel);
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker);
@@ -674,7 +678,7 @@ impl SessionKaraoke {
                     title.as_deref(),
                     &config,
                     &cache_dir,
-                    allow_network,
+                    access,
                     runner.as_ref(),
                     &cancel,
                     &|progress| {
@@ -1010,27 +1014,41 @@ pub(crate) enum EngineStep {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(PartialEq, Eq)]
+enum JobAccess {
+    CacheOnly,
+    Private,
+    Service,
+}
+
 fn run_worker(
     media: &Path,
     title: Option<&str>,
     config: &KaraokeServiceConfig,
     cache_dir: &Path,
-    allow_network: bool,
+    access: JobAccess,
     runner: &dyn KaraokeRunner,
     cancel: &AtomicBool,
     progress: &dyn Fn(KaraokeProgress),
 ) -> Result<Ready, KaraokeFailure> {
-    let key = cache_key(media).map_err(|error| KaraokeFailure::Io(error.to_string()))?;
     let cache = KaraokeCache::new(cache_dir);
-    let request = KaraokeJobRequest {
-        media,
-        title,
-        config,
-        cache: &cache,
-        cache_key: &key,
-        allow_network,
+    let stems = if access == JobAccess::CacheOnly {
+        cache_key(media)
+            .ok()
+            .and_then(|key| cache.read(&key))
+            .ok_or(KaraokeFailure::CacheMiss)?
+    } else {
+        let key = cache_key(media).map_err(|error| KaraokeFailure::Io(error.to_string()))?;
+        let request = KaraokeJobRequest {
+            media,
+            title,
+            config,
+            cache: &cache,
+            cache_key: &key,
+            allow_network: access == JobAccess::Service,
+        };
+        runner.run(&request, cancel, progress)?
     };
-    let stems = runner.run(&request, cancel, progress)?;
     let lyrics = stems.lyrics_document().map(|document| ResolvedLyrics {
         status: if document.has_timings {
             ResolvedLyricsStatus::Synced
@@ -1548,7 +1566,7 @@ mod tests {
         let mut f = fixture(false);
         cache_ready_result(&f);
         f.karaoke.begin_source();
-        assert!(!f.karaoke.start_when_loaded(f.source.clone()));
+        f.karaoke.start_when_loaded(f.source.clone());
         assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);
         // Private Session reads the cache; only an upload is off.
         f.karaoke.observe(Some(&f.source), true, Some("Song"), true);
@@ -1564,21 +1582,27 @@ mod tests {
     }
 
     #[test]
-    fn open_in_karaoke_without_a_cache_runs_the_usual_flow() {
+    fn open_in_karaoke_after_eviction_keeps_original_and_never_uploads() {
         let mut f = fixture(false);
-        f.karaoke.begin_source();
-        f.karaoke.start_when_loaded(f.source.clone());
-        f.karaoke.observe(Some(&f.source), true, Some("Song"), true);
-        wait_for(&mut f.karaoke, KaraokeState::Failed);
-        assert_eq!(
-            f.karaoke.view().message.as_deref(),
-            Some("Karaoke is off in a Private Session")
-        );
-
+        cache_ready_result(&f);
+        let media = PathBuf::from(&f.source.location);
+        let cache = KaraokeCache::new(&media.parent().unwrap().join("cache"));
+        std::fs::remove_dir_all(cache.entry_dir(&cache_key(&media).unwrap())).unwrap();
         f.karaoke.begin_source();
         f.karaoke.start_when_loaded(f.source.clone());
         f.karaoke
             .observe(Some(&f.source), true, Some("Song"), false);
+        wait_for(&mut f.karaoke, KaraokeState::Failed);
+        let view = f.karaoke.view();
+        assert_eq!(view.mode, KaraokeMode::Original);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Cached karaoke is no longer available")
+        );
+        assert!(view.can_start);
+
+        // An explicit retry retains the usual Karaoke button behavior.
+        f.karaoke.dispatch(&KaraokeAction::Start {});
         wait_for(&mut f.karaoke, KaraokeState::Uploading);
         f.release.send(Ok(())).unwrap();
         wait_for(&mut f.karaoke, KaraokeState::Ready);
@@ -1597,28 +1621,6 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         f.karaoke.poll();
         assert_eq!(f.karaoke.view().state, KaraokeState::Idle);
-    }
-
-    #[test]
-    fn open_in_karaoke_of_the_loaded_file_starts_at_once() {
-        let mut f = fixture(false);
-        cache_ready_result(&f);
-        f.karaoke
-            .observe(Some(&f.source), true, Some("Song"), false);
-        assert!(f.karaoke.start_when_loaded(f.source.clone()));
-        wait_for(&mut f.karaoke, KaraokeState::Ready);
-        assert_eq!(
-            f.karaoke
-                .dispatch(&KaraokeAction::Open {
-                    source: f.source.clone(),
-                    resume_from: None,
-                })
-                .0,
-            DispatchResult::Rejected {
-                reason: RejectReason::Malformed,
-                message: "Open in Karaoke is handled by the session".to_owned(),
-            }
-        );
     }
 
     #[test]

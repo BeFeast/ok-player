@@ -250,6 +250,7 @@ def read_scenario(path):
                "karaoke_service_remove_token",
                "karaoke_live_progress", "karaoke_live_cancel", "karaoke_live_ready", "karaoke_live_drop",
                "karaoke_history_ready", "karaoke_history_badge", "karaoke_history_open", "karaoke_history_stale",
+               "karaoke_history_cache_miss",
                "open_url_open_sheet", "open_url_submit_direct", "open_url_invalid_preserves",
                "open_url_paste_and_drop", "open_url_error", "open_url_retry_recover",
                "youtube_missing_tooling", "youtube_resolve_and_play", "youtube_dash_and_live",
@@ -2525,7 +2526,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
             titles = [req["title"] for req in requests if req["kind"] == "upload"]
             if titles != ["Karaoke Fixture"]:
                 return {**result, "status": "error",
-                        "error": f"Open in Karaoke must reuse the cached result without a new upload: {requests}"}
+                        "error": f"Open in Karaoke must never start a new upload: {requests}"}
             result["karaoke_history_loopback"] = {"uploads": titles, "request_count": len(requests)}
         if scenario.stem == "karaoke-service-settings" and not negative_control:
             requests = json.loads((folder / "karaoke-loopback.json").read_text())

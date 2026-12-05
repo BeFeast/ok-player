@@ -279,7 +279,7 @@ final class HistoryPageModel {
 
     /// Open in Karaoke, offered only on rows with a cached karaoke result. The session opens
     /// the file and starts karaoke from the cache once it has loaded; if the result has gone
-    /// meanwhile it runs the usual karaoke flow and reports that.
+    /// meanwhile it plays the original and reports the cache miss.
     func openInKaraoke(_ entry: HistoryEntry) {
         guard entry.hasKaraoke else { return }
         notice = nil

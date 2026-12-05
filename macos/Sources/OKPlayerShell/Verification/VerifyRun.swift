@@ -256,6 +256,7 @@ struct VerificationScenario: Decodable {
         case karaokeLiveReady = "karaoke_live_ready", karaokeLiveDrop = "karaoke_live_drop"
         case karaokeHistoryReady = "karaoke_history_ready", karaokeHistoryBadge = "karaoke_history_badge"
         case karaokeHistoryOpen = "karaoke_history_open", karaokeHistoryStale = "karaoke_history_stale"
+        case karaokeHistoryCacheMiss = "karaoke_history_cache_miss"
         case openUrlOpenSheet = "open_url_open_sheet", openUrlSubmitDirect = "open_url_submit_direct"
         case openUrlInvalidPreserves = "open_url_invalid_preserves", openUrlPasteAndDrop = "open_url_paste_and_drop"
         case openUrlError = "open_url_error", openUrlRetryRecover = "open_url_retry_recover"

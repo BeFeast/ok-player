@@ -94,6 +94,20 @@ extension VerifyRun {
                     history.shelfBounds["karaoke-badge:\(fixtureID)"] == nil
             }
 
+        case .karaokeHistoryCacheMiss:
+            guard let entry = history.welcome.entries.first(where: { $0.id == fixtureID }) else {
+                throw VerifyError("The karaoke fixture is not on the Welcome shelf")
+            }
+            // An already-open menu can dispatch the action after its cached result became stale.
+            history.welcome.onOpenInKaraoke(entry.source, nil)
+            try await wait("stale karaoke action plays the original and reports a cache miss") {
+                self.snapshot.source?.location == self.options.fixture.path &&
+                    self.snapshot.status == .playing &&
+                    karaoke.displayed.state == .failed && karaoke.displayed.mode == .original &&
+                    karaoke.displayed.message == "Cached karaoke is no longer available" &&
+                    self.karaokeInstrumental == nil
+            }
+
         case .capture:
             guard let name = step.name else { throw VerifyError("Missing karaoke history checkpoint") }
             try await Task.sleep(nanoseconds: 330_000_000)

@@ -842,6 +842,8 @@ pub enum KaraokeProgress {
 /// Why a job did not produce stems.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KaraokeFailure {
+    /// A cache-only open could no longer find a complete result for this file.
+    CacheMiss,
     NotConfigured,
     /// Private Session: nothing may be uploaded or cached.
     Private,
@@ -861,6 +863,7 @@ impl KaraokeFailure {
     #[must_use]
     pub fn message(&self) -> &'static str {
         match self {
+            Self::CacheMiss => "Cached karaoke is no longer available",
             Self::NotConfigured => "Karaoke service is not set up",
             Self::Private => "Karaoke is off in a Private Session",
             Self::Unsupported => "This file type cannot be sent for karaoke",
@@ -889,7 +892,7 @@ impl KaraokeFailure {
             | Self::JobFailed(detail)
             | Self::Protocol(detail)
             | Self::Io(detail) => (!detail.is_empty()).then(|| detail.clone()),
-            Self::TooLarge | Self::TimedOut | Self::Cancelled => None,
+            Self::CacheMiss | Self::TooLarge | Self::TimedOut | Self::Cancelled => None,
         }
     }
 }

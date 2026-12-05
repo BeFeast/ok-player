@@ -591,32 +591,6 @@ impl Session {
         self.shared.signal.notify();
     }
 
-    /// History's "Open in Karaoke": open `source` as `open` would, then start karaoke for it
-    /// once it has loaded (from the cache at once when the file has a ready result).
-    fn open_in_karaoke(&self, source: &MediaSource, resume_from: Option<f64>) -> DispatchResult {
-        let result = self.dispatch(&Command::Open {
-            source: source.clone(),
-            resume_from,
-            audio_track: None,
-            subtitle_track: None,
-        });
-        if matches!(
-            result,
-            DispatchResult::Rejected { .. } | DispatchResult::Failed { .. }
-        ) {
-            return result;
-        }
-        let engine = &*self.shared.engine;
-        let mut state = lock(&self.shared.state);
-        if state.karaoke.start_when_loaded(source.clone()) {
-            state.queue.push_once(Event::KaraokeChanged {});
-            state.sync_karaoke(engine);
-        }
-        drop(state);
-        self.shared.signal.notify();
-        result
-    }
-
     /// Validate `command` with the core state machine and, only if it accepts,
     /// hand it to the engine. A playlist command is decided by the session's
     /// playlist, and an item it plays is opened the same way. A history action
@@ -873,16 +847,6 @@ impl Session {
                 DispatchResult::NoOp {}
             };
         }
-        if let Command::Karaoke {
-            action:
-                KaraokeAction::Open {
-                    source,
-                    resume_from,
-                },
-        } = command
-        {
-            return self.open_in_karaoke(source, *resume_from);
-        }
         let mut saved_karaoke = false;
         if let Command::Karaoke {
             action: KaraokeAction::SaveService { service_url, token },
@@ -943,6 +907,22 @@ impl Session {
                 let (result, changed) = state.lyrics.dispatch(action);
                 if changed {
                     state.queue.push_once(Event::LyricsChanged {});
+                }
+                result
+            }
+            Route::Karaoke(KaraokeAction::Open {
+                source,
+                resume_from,
+            }) => {
+                let open = Command::Open {
+                    source: source.clone(),
+                    resume_from: *resume_from,
+                    audio_track: None,
+                    subtitle_track: None,
+                };
+                let result = state.dispatch_player(engine, &open);
+                if matches!(result, DispatchResult::Accepted { .. }) {
+                    state.karaoke.start_when_loaded(source.clone());
                 }
                 result
             }
@@ -1011,14 +991,7 @@ impl Session {
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
             }
-            Route::Player(_) => {
-                if matches!(command, Command::Open { .. } | Command::Close {}) {
-                    state.user_open_serial = state.user_open_serial.wrapping_add(1);
-                }
-                let result = state.forward(engine, command);
-                state.playlist.follow(command, &result);
-                result
-            }
+            Route::Player(_) => state.dispatch_player(engine, command),
         };
         drop(state);
         self.shared.signal.notify();
@@ -2277,6 +2250,15 @@ fn event_loop(shared: &Arc<Shared>) {
 }
 
 impl State {
+    fn dispatch_player(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
+        if matches!(command, Command::Open { .. } | Command::Close {}) {
+            self.user_open_serial = self.user_open_serial.wrapping_add(1);
+        }
+        let result = self.forward(engine, command);
+        self.playlist.follow(command, &result);
+        result
+    }
+
     /// Fold the engine's latest report into the machine and the queue. Returns
     /// when a held playhead update or a timed history save falls due.
     fn refresh(&mut self, engine: &dyn Engine, now: Instant) -> Option<Instant> {

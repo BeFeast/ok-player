@@ -719,7 +719,10 @@ current size and modification time, carries `karaoke: true`; the flag is
 omitted otherwise. It is never stored in the history file: a background thread
 checks the cache, and a changed answer arrives as `history` `changed`. The
 karaoke `open {source, resume_from}` command opens such a source and starts
-karaoke from the cache once it loads.
+karaoke from the cache once it loads. If the result has disappeared, the
+original audio plays and the karaoke status reports the cache miss. The
+`open` action never uploads. The regular karaoke `start` action is available
+for an explicit retry.
 
 History events are discrete: they keep their order among the `error` events.
 The golden documents for this group are in

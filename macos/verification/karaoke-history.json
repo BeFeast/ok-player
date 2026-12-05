@@ -12,6 +12,7 @@
     {"action": "karaoke_history_open"},
     {"action": "close_media"},
     {"action": "karaoke_history_stale"},
-    {"action": "capture", "name": "karaoke-history-stale", "expect": "karaoke_history"}
+    {"action": "capture", "name": "karaoke-history-stale", "expect": "karaoke_history"},
+    {"action": "karaoke_history_cache_miss"}
   ]
 }
