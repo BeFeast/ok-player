@@ -213,6 +213,37 @@ extension VerifyRun {
                 return state == .playing && self.app.system.displaySleepAssertionID != nil
             }
 
+        case .integrationMediaModes:
+            // #1017: the system's repeat and shuffle commands set the session's modes,
+            // and the system shows what the Up Next buttons show.
+            let center = MPRemoteCommandCenter.shared()
+            let list = { self.app.upNext.panel.list }
+            if !center.changeRepeatModeCommand.isEnabled || !center.changeShuffleModeCommand.isEnabled {
+                failures.append("system_repeat_shuffle:offered")
+            }
+            for mode in [RepeatMode.all, .one, .off] {
+                let status = app.system.deliverRemote(.changeRepeatMode(mode))
+                let applied = try await waitUntil(timeout: 4) {
+                    list().repeat == mode
+                        && center.changeRepeatModeCommand.currentRepeatType == SystemRemoteCommandSource.repeatType(mode)
+                }
+                if status != .success || !applied { failures.append("system_repeat_shuffle:repeat_\(mode.rawValue)") }
+            }
+            for enabled in [true, false] {
+                let status = app.system.deliverRemote(.changeShuffle(enabled: enabled))
+                let applied = try await waitUntil(timeout: 4) {
+                    list().shuffle == enabled
+                        && center.changeShuffleModeCommand.currentShuffleType == (enabled ? .items : .off)
+                }
+                if status != .success || !applied { failures.append("system_repeat_shuffle:shuffle_\(enabled)") }
+            }
+            // Up Next's own repeat button is reflected back to the system.
+            app.upNext.panel.repeatButton.performClick(nil)
+            let reflected = try await waitUntil(timeout: 4) {
+                list().repeat == .one && center.changeRepeatModeCommand.currentRepeatType == .one
+            }
+            if !reflected { failures.append("system_repeat_shuffle:reflects_up_next") }
+
         // MARK: - Scenario 3: integration-browser-and-companion
         case .integrationCompanionLaunch:
             let beforeSwaps = swaps

@@ -89,7 +89,15 @@ final class SystemIntegration: NSObject {
         nowPlaying.update(NowPlayingState(snapshot: snapshot, queue: playlist?.position ?? .single))
         displaySleep.update(snapshot)
         recents.update(snapshot)
+        remote.mediaOpen = snapshot.source != nil
         remote.refresh()
+    }
+
+    /// Off only for the hosted negative control: repeat and shuffle from the system
+    /// reach nothing.
+    var acceptsRemotePlaylistModes: Bool {
+        get { remote.acceptsPlaylistModes }
+        set { remote.acceptsPlaylistModes = newValue }
     }
 
     /// Ask for the open item's own artwork once per item; until it arrives, and when it
@@ -203,7 +211,8 @@ final class SystemIntegration: NSObject {
     private func smokeCheckOffered() -> String? {
         let offer = RemoteCommandOffer.read()
         let expected = RemoteCommandOffer.installed(next: playlist?.canStep(.next) ?? false,
-                                                    previous: playlist?.canStep(.previous) ?? false)
+                                                    previous: playlist?.canStep(.previous) ?? false,
+                                                    modes: playlist != nil && snapshot.source != nil)
         guard offer == expected else { return "The remote-command center offers \(offer), not \(expected)" }
         return nil
     }

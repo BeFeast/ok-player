@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "system-repeat-shuffle",
+  "fixture": "open-preview.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    { "action": "integration_media_playing" },
+    { "action": "integration_media_modes" }
+  ]
+}

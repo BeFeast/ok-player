@@ -36,6 +36,7 @@ final class UpNextController: NSObject {
     var chooseSavePath: ((@escaping (URL) -> Void) -> Void)?
     var verifyMovesDisabled = false
     var verifyAddDisabled = false
+    var verifyClearDisabled = false
     var verifyAutoAdvanceDisabled = false
     var verifyChapterArrowsDisabled = false
     var verifyIntervalMarkersDisabled = false
@@ -55,6 +56,7 @@ final class UpNextController: NSObject {
         panel.dispatch = { [weak self] command in
             guard let self else { return }
             if self.verifyMovesDisabled, case .playlist(action: .move) = command { return }
+            if self.verifyClearDisabled, case .playlist(action: .clearQueue) = command { return }
             if self.verifyAutoAdvanceDisabled, case .playlist(action: .setAutoAdvance) = command { return }
             if self.verifyBookmarkPrivateGuardDisabled,
                case .chapters(action: .addBookmark) = command,

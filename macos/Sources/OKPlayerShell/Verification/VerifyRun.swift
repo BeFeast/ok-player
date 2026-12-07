@@ -26,6 +26,7 @@ struct VerificationOptions {
         case "osc-layout": "slot_collapse_disabled"
         case "osc-idle-and-pins": "panel_pin_disabled"
         case "osc-volume-speed": "volume_wheel_disabled"
+        case "osc-volume-reset": "volume_unity_reset_disabled"
         case "osc-status": "copy_details_disabled"
         case "settings-shell-appearance": "appearance_persistence_disabled"
         case "settings-playback": "playback_persistence_disabled"
@@ -52,11 +53,13 @@ struct VerificationOptions {
         case "history-remove-trash-clear": "history_trash_failure_removes_row"
         case "context-idle-and-playback": "context_clamp_disabled"
         case "command-keyboard": "text_priority_disabled"
+        case "command-companion-space": "companion_space_disabled"
         case "about-identity": "about_copy_disabled"
         case "about-geometry": "about_owner_cleanup_disabled"
         case "queue-show": "queue_pin_disabled"
         case "queue-edit": "queue_move_disabled"
         case "queue-single": "queue_add_disabled"
+        case "queue-clear": "queue_clear_disabled"
         case "queue-modes-m3u": "auto_advance_toggle_disabled"
         case "chapters-panel": "chapter_arrows_disabled"
         case "chapters-interval-markers": "interval_markers_disabled"
@@ -75,6 +78,7 @@ struct VerificationOptions {
         case "karaoke-history": "karaoke_history_badge_hidden"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
+        case "system-repeat-shuffle": "remote_playlist_modes_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
         case "settings-integration": "replay_cache_limit_persistence_disabled"
         case "integration-replay-cache": "replay_cache_hit_disabled"
@@ -163,7 +167,7 @@ struct VerificationScenario: Decodable {
         case sizeOSC = "size_osc", checkMore = "check_more", checkSeek = "check_seek"
         case checkIdle = "check_idle", checkPins = "check_pins"
         case showVolume = "show_volume", checkWheel = "check_wheel", checkSpeedMute = "check_speed_mute"
-        case setUnity = "set_unity"
+        case setUnity = "set_unity", checkUnityReset = "check_unity_reset"
         case openStall = "open_stall", releaseStall = "release_stall", openFailure = "open_failure"
         case openBuffer = "open_buffer", releaseBuffer = "release_buffer"
         case checkFailureActions = "check_failure_actions", checkStale = "check_stale"
@@ -210,11 +214,13 @@ struct VerificationScenario: Decodable {
         case checkPlaybackKeys = "check_playback_keys", checkQueueKeys = "check_queue_keys"
         case feedbackOpen = "feedback_open", feedbackSend = "feedback_send"
         case checkEscapePriority = "check_escape_priority", checkTextPriority = "check_text_priority"
+        case checkCompanionSpace = "check_companion_space"
         case aboutPlayback = "about_playback", aboutMenu = "about_menu", aboutRail = "about_rail", aboutCopy = "about_copy"
         case aboutResize = "about_resize", aboutFooter = "about_footer", aboutClose = "about_close"
         case openQueue = "open_queue", openQueueURL = "open_queue_url", showQueue = "show_queue"
         case checkQueueJump = "check_queue_jump", previewQueueMove = "preview_queue_move"
         case checkQueueEdit = "check_queue_edit", openQueueMenu = "open_queue_menu"
+        case checkQueueClear = "check_queue_clear"
         case checkQueueActions = "check_queue_actions", checkQueueAdd = "check_queue_add"
         case openQueueModes = "open_queue_modes", checkQueueRepeatOne = "check_queue_repeat_one"
         case checkQueueShuffleAll = "check_queue_shuffle_all", checkQueueShuffleEofAndM3u = "check_queue_shuffle_eof_and_m3u"
@@ -271,6 +277,7 @@ struct VerificationScenario: Decodable {
         case integrationLinkDisable = "integration_link_disable"
         case integrationMediaPlaying = "integration_media_playing"
         case integrationMediaRemoteControl = "integration_media_remote_control"
+        case integrationMediaModes = "integration_media_modes"
         case integrationCompanionLaunch = "integration_companion_launch"
         case integrationBrowserBridge = "integration_browser_bridge"
         case integrationSettingsPage = "integration_settings_page"
@@ -479,7 +486,8 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("open-") || scenario.id == "welcome-first-run" {
                     try await performOpenStep(step)
                 }
-                else if scenario.id == "context-idle-and-playback" || scenario.id == "command-keyboard" {
+                else if scenario.id == "context-idle-and-playback" || scenario.id == "command-keyboard"
+                    || scenario.id == "command-companion-space" {
                     try await performCommandStep(step)
                 }
                 else if scenario.id == "compact-music" { try await performMusicStep(step) }
@@ -493,6 +501,7 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"
+                    || scenario.id == "system-repeat-shuffle"
                     || scenario.id == "integration-browser-and-companion" {
                     try await performIntegrationStep(step)
                 }

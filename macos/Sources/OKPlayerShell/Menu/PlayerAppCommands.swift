@@ -27,6 +27,22 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         return commands.validate(menuItem)
     }
 
+    /// Space in Settings, About, History and Media Information plays and pauses
+    /// (`CompanionSpace`). A local monitor sees the press before the window does,
+    /// so a focused button there does not take it.
+    func installCompanionSpace() {
+        companionSpace.enabled = verification?.control != "companion_space_disabled"
+        companionSpace.isCompanion = { [weak self] window in
+            guard let self else { return false }
+            return window is SettingsWindow || window is MediaInformationPanel || window === self.history.window
+        }
+        guard companionSpaceMonitor == nil else { return }
+        companionSpaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.companionSpace.handle(event, in: event.window) ? nil : event
+        }
+    }
+
     /// The registry commands this shell carries out. Call it before the session
     /// starts: the session config lists them, and the registry reports every
     /// command neither the session nor this shell runs as unavailable.

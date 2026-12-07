@@ -9,6 +9,54 @@ final class RemoteCommandTests: XCTestCase {
     private let session = SessionRecorder()
     private lazy var controller = RemoteCommandController(source: source, session: { [unowned self] in self.session.dispatch($0) })
 
+    func testRepeatAndShuffleSetTheSessionPlaylistModesWhileMediaIsOpen() throws {
+        controller.start()
+        controller.mediaOpen = true
+        let cases: [(RemoteCommand, Command)] = [
+            (.changeRepeatMode(.all), .playlist(action: .setRepeat(mode: .all))),
+            (.changeRepeatMode(.one), .playlist(action: .setRepeat(mode: .one))),
+            (.changeRepeatMode(.off), .playlist(action: .setRepeat(mode: .off))),
+            (.changeShuffle(enabled: true), .playlist(action: .setShuffle(enabled: true, seed: nil))),
+            (.changeShuffle(enabled: false), .playlist(action: .setShuffle(enabled: false, seed: nil))),
+        ]
+        for (remote, _) in cases {
+            XCTAssertEqual(try XCTUnwrap(source.fire(remote)), .success, "\(remote)")
+        }
+        XCTAssertEqual(session.commands, cases.map { $0.1 })
+    }
+
+    /// Negative control: with no media, or with the modes disconnected, nothing reaches the session.
+    func testRepeatAndShuffleReachNothingWithoutMediaOrWhenDisconnected() {
+        controller.start()
+        XCTAssertEqual(source.fire(.changeRepeatMode(.all)), .noActionableNowPlayingItem)
+        XCTAssertEqual(source.fire(.changeShuffle(enabled: true)), .noActionableNowPlayingItem)
+        controller.mediaOpen = true
+        controller.acceptsPlaylistModes = false
+        XCTAssertEqual(source.fire(.changeRepeatMode(.all)), .commandFailed)
+        XCTAssertEqual(session.commands, [])
+    }
+
+    func testRepeatAndShuffleAreOfferedWithTheSessionModesOnlyWhileMediaIsOpen() {
+        let playlist = FakePlaylist()
+        controller.playlist = playlist
+        controller.start()
+        XCTAssertEqual(source.offeredModes, [nil], "withdrawn without media")
+        controller.mediaOpen = true
+        playlist.modes = PlaylistModes(repeat: .all, shuffle: true)
+        controller.refresh()
+        XCTAssertEqual(source.offeredModes.last, PlaylistModes(repeat: .all, shuffle: true))
+        let writes = source.offeredModes.count
+        controller.refresh()
+        XCTAssertEqual(source.offeredModes.count, writes, "an unchanged offer is not written again")
+        playlist.modes.repeat = .one
+        controller.refresh()
+        XCTAssertEqual(source.offeredModes.last, PlaylistModes(repeat: .one, shuffle: true),
+                       "the Up Next buttons and the system stay in step")
+        controller.mediaOpen = false
+        controller.refresh()
+        XCTAssertEqual(source.offeredModes.last, .some(nil))
+    }
+
     func testEveryRemoteCommandBecomesTheMatchingSessionCommand() throws {
         controller.start()
         let cases: [(RemoteCommand, Command)] = [
@@ -174,6 +222,32 @@ final class SystemRemoteCommandSourceTests: XCTestCase {
         controller.playlist = nil
         controller.start()
         XCTAssertEqual(RemoteCommandOffer.read(center), offer(alwaysOffered), "installing again offers them again")
+    }
+
+    func testTheSystemRepeatAndShuffleCommandsShowTheSessionModes() throws {
+        let playlist = FakePlaylist()
+        playlist.canGoNext = false
+        playlist.canGoPrevious = false
+        controller.playlist = playlist
+        controller.start()
+        XCTAssertFalse(center.changeRepeatModeCommand.isEnabled, "no media, no repeat")
+        XCTAssertFalse(center.changeShuffleModeCommand.isEnabled)
+        controller.mediaOpen = true
+        playlist.modes = PlaylistModes(repeat: .all, shuffle: true)
+        controller.refresh()
+        XCTAssertEqual(RemoteCommandOffer.read(center), offer(alwaysOffered + ["changeRepeatMode", "changeShuffleMode"]))
+        XCTAssertEqual(RemoteCommandOffer.read(center),
+                       RemoteCommandOffer.installed(next: false, previous: false, modes: true))
+        XCTAssertEqual(center.changeRepeatModeCommand.currentRepeatType, .all)
+        XCTAssertEqual(center.changeShuffleModeCommand.currentShuffleType, .items)
+        XCTAssertEqual(SystemRemoteCommandSource.repeatMode(.one), .one)
+        XCTAssertEqual(SystemRemoteCommandSource.repeatMode(.off), .off)
+        // Without event details there is no mode to pass on.
+        XCTAssertEqual(source.deliver(center.changeRepeatModeCommand), .commandFailed)
+        XCTAssertEqual(source.deliver(center.changeShuffleModeCommand), .commandFailed)
+        XCTAssertEqual(session.commands, [])
+        controller.stop()
+        XCTAssertFalse(center.changeRepeatModeCommand.isEnabled)
     }
 
     func testEachSystemCommandRunsItsOwnHandler() {
