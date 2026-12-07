@@ -110,6 +110,8 @@ MEASURED_TASK_SECONDS = {
     "lyrics-sidecar-negative": 15.4,
     "context-idle-and-playback-negative": 15.4,
     "queue-edit": 15.1,
+    "queue-clear": 10.0,
+    "queue-clear-negative": 12.0,
     "settings-shell-appearance-negative": 14.8,
     "lyrics-sidecar": 14.0,
     "welcome-private-and-drop-negative": 13.4,

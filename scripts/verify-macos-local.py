@@ -48,6 +48,7 @@ QUEUE_CONTROLS = {
     "queue-show": ("queue_pin_disabled", {"queue_show:pin"}),
     "queue-edit": ("queue_move_disabled", {"queue_edit:reorder"}),
     "queue-single": ("queue_add_disabled", {"queue_single:add"}),
+    "queue-clear": ("queue_clear_disabled", {"queue_clear:cleared"}),
     "queue-modes-m3u": ("auto_advance_toggle_disabled", {"queue_modes_m3u:auto_advance_stop"}),
 }
 SETTINGS = "settings-shell-appearance"

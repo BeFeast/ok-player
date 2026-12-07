@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "queue-clear",
+  "fixture": "S01E01.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open_queue"},
+    {"action": "show_queue"},
+    {"action": "check_queue_clear"},
+    {"action": "capture", "name": "cleared", "expect": "queue_panel"}
+  ]
+}
