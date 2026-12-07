@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "about-first-activation",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "about_playback"},
+    {"action": "about_first_settings"},
+    {"action": "about_first_menu"}
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "window-drag",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "size_window"},
+    {"action": "open"},
+    {"action": "play_to", "seconds": 1.1},
+    {"action": "drag_video"},
+    {"action": "pointer_reveal"},
+    {"action": "drag_scrubber"}
+  ]
+}

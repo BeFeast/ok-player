@@ -12,6 +12,10 @@ extension VerifyRun {
             }
         case .aboutMenu:
             try verifyAboutMenu()
+        case .aboutFirstSettings:
+            try await verifyFirstSettingsShortcut()
+        case .aboutFirstMenu:
+            try await verifyFirstAboutMenu()
         case .aboutRail:
             app.showSettings()
             guard let window = app.settings.window,
@@ -84,6 +88,80 @@ extension VerifyRun {
         let (window, _) = try aboutWindow()
         checkAbout(existing == nil || existing === window, "reused_settings_window")
         checkAbout(NSApp.windows.filter { $0.isVisible && $0 is SettingsWindow }.count == 1, "one_settings_window")
+    }
+
+    /// A frame saved on a display the player is not on (#1011). The hosted Mac
+    /// has one display, so it stands in a frame beside it.
+    private func frameOffPlayerScreen() throws -> CGRect {
+        guard let screen = app.window.screen else { throw VerifyError("The player has no display", blocked: true) }
+        return CGRect(x: screen.frame.maxX + 400, y: screen.frame.midY - 300, width: 940, height: 698)
+    }
+
+    /// One Command-comma from the player, from a cold Settings, while a frame
+    /// from another display is saved: Settings is visible, key and on the
+    /// player's display after that one action.
+    private func verifyFirstSettingsShortcut() async throws {
+        guard app.settings.window == nil else { throw VerifyError("Settings was already open before the first action") }
+        app.settings.verificationSavedFrame = try frameOffPlayerScreen()
+        app.settings.anchorsToPlayerScreen = options.control != "settings_screen_anchor_disabled"
+        app.window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        try await wait("the player window is key before Command-comma") { self.app.window.isKeyWindow }
+        guard let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                         timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: app.window.windowNumber, context: nil, characters: ",",
+                                         charactersIgnoringModifiers: ",", isARepeat: false, keyCode: 43) else {
+            throw VerifyError("Could not construct Command-comma")
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        NSApp.sendEvent(key)
+        let handled = ProcessInfo.processInfo.systemUptime - started
+        try await checkFirstActivation(prefix: "settings", page: nil, handledSeconds: handled)
+    }
+
+    /// Close Settings, leave its frame on another display, then one About from
+    /// the application menu reopens the same window at About on the player's display.
+    private func verifyFirstAboutMenu() async throws {
+        guard let window = app.settings.window else { throw VerifyError("Settings never opened") }
+        window.performClose(nil)
+        try await wait("Settings closed") { !window.isVisible }
+        window.setFrame(try frameOffPlayerScreen(), display: false)
+        app.window.makeKeyAndOrderFront(nil)
+        try await wait("the player window is key before About") { self.app.window.isKeyWindow }
+        guard let menu = app.menuBar?.menus[.app],
+              let index = menu.items.firstIndex(where: { $0.title == "About OK Player" }) else {
+            throw VerifyError("The application menu has no About item")
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        menu.performActionForItem(at: index)
+        let handled = ProcessInfo.processInfo.systemUptime - started
+        try await checkFirstActivation(prefix: "about", page: .about, handledSeconds: handled)
+        checkAbout(app.settings.window === window, "about_reused_window")
+    }
+
+    private func checkFirstActivation(prefix: String, page: SettingsPage?, handledSeconds: Double) async throws {
+        // No second action is sent: only time passes for AppKit to settle.
+        let key = try await waitUntil(timeout: 2) {
+            guard let settings = self.app.settings.window else { return false }
+            return settings.isVisible && settings.isKeyWindow && NSApp.keyWindow === settings
+        }
+        guard let settings = app.settings.window, let screen = app.window.screen else {
+            checkAbout(false, "\(prefix)_first_key")
+            return
+        }
+        checkAbout(key && (page == nil || settings.selectedPage == page), "\(prefix)_first_key")
+        let onPlayerScreen = screen.visibleFrame.insetBy(dx: -1, dy: -1).contains(settings.frame)
+        checkAbout(onPlayerScreen, "\(prefix)_on_player_screen")
+        let front = NSApp.orderedWindows.first { $0.isVisible }
+        checkAbout(front === settings, "\(prefix)_frontmost")
+        observations.append([
+            "name": "\(prefix)-first-activation", "handled_ms": Int((handledSeconds * 1000).rounded()),
+            "key": key, "on_player_screen": onPlayerScreen,
+            "settings_frame": [settings.frame.minX, settings.frame.minY, settings.frame.width, settings.frame.height],
+            "player_screen": [screen.visibleFrame.minX, screen.visibleFrame.minY,
+                              screen.visibleFrame.width, screen.visibleFrame.height],
+            "selected_page": settings.selectedPage.rawValue,
+        ])
     }
 
     private func verifyAboutCopy() throws {

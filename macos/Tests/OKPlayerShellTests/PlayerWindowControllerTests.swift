@@ -248,6 +248,68 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertEqual(pauses, 1, "the double click's first click does not pause")
     }
 
+    // MARK: Window drag (#1012)
+
+    /// Press at `start` on the video, drag through `path` (offsets in points) and release.
+    private func drag(from start: NSPoint, through path: [CGVector]) throws {
+        let screenStart = window.convertPoint(toScreen: start)
+        func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
+            let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: window.convertPoint(fromScreen: screen),
+                                                    modifierFlags: [], timestamp: 0,
+                                                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                    clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        video.mouseDown(with: try event(.leftMouseDown, CGVector(dx: 0, dy: 0)))
+        for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
+        video.mouseUp(with: try event(.leftMouseUp, path.last ?? CGVector(dx: 0, dy: 0)))
+    }
+
+    func testADragOnTheVideoMovesTheWindowAndIsNotAClick() throws {
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let before = window.frame
+        try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 3, dy: 0), CGVector(dx: 30, dy: -20)])
+        XCTAssertEqual(window.frame.minX - before.minX, 30, accuracy: 0.5)
+        XCTAssertEqual(window.frame.minY - before.minY, -20, accuracy: 0.5)
+        XCTAssertEqual(window.frame.size, before.size)
+        XCTAssertTrue(held.isEmpty, "the release after a drag is not a click")
+        XCTAssertEqual(pauses, 0)
+    }
+
+    func testAPressThatStaysUnderTheThresholdIsStillAClick() throws {
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let before = window.frame
+        try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 3, dy: 2)])
+        XCTAssertEqual(window.frame, before)
+        XCTAssertEqual(held.count, 1, "a jittery click still pauses")
+        try XCTUnwrap(held.first).fire()
+        XCTAssertEqual(pauses, 1)
+    }
+
+    func testADragCancelsTheSingleClickBeforeIt() throws {
+        try release(clickCount: 1)
+        try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 40, dy: 0)])
+        for click in held { click.fire() }
+        XCTAssertEqual(pauses, 0, "a click followed by a drag is not a pause")
+    }
+
+    func testADragInFullscreenDoesNotMoveTheWindow() throws {
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        window.flagged = true
+        let before = window.frame
+        try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 40, dy: -30)])
+        XCTAssertEqual(window.frame, before)
+        XCTAssertFalse(controller.canDragWindow)
+    }
+
+    func testTheNegativeControlKeepsTheWindowInPlace() throws {
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        controller.allowWindowDrag = false
+        let before = window.frame
+        try drag(from: NSPoint(x: 300, y: 200), through: [CGVector(dx: 40, dy: -30)])
+        XCTAssertEqual(window.frame, before)
+    }
+
     // MARK: Fit and aspect
 
     func testTheWindowTakesTheFitTheSessionOwesWithTheControlBarsRoom() {

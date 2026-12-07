@@ -59,6 +59,10 @@ UPDATES_ROUTE = "settings-updates-route"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
     "about-geometry": ("about_owner_cleanup_disabled", {"about-geometry:owner_close"}),
+    "about-first-activation": (
+        "settings_screen_anchor_disabled",
+        {"about-first-activation:settings_on_player_screen", "about-first-activation:about_on_player_screen"},
+    ),
 }
 SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
 PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
@@ -102,6 +106,7 @@ ACTION_CONTROLS = {
     **QUEUE_CONTROLS,
     **HISTORY_CONTROLS,
     **CHAPTERS_CONTROLS,
+    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window"}),
     "window-chrome": ("title_misaligned", {f"window_chrome:alignment:{checkpoint}"
                                          for checkpoint in ("welcome", "playing", "revealed")}),
     "welcome-return": ("inactive_video_visible", {f"welcome_return:canvas:{checkpoint}" for checkpoint in

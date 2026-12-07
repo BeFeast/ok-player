@@ -412,11 +412,44 @@ final class VideoView: NSView {
     // other single keys.
     override var acceptsFirstResponder: Bool { true }
 
-    // Taking the press keeps the release coming back to this view.
-    override func mouseDown(with event: NSEvent) {}
+    /// Whether a press on the video may move the window now (#1012). The window
+    /// controller answers: never in fullscreen or the Mini-Player, which moves
+    /// itself.
+    var canDragWindow: () -> Bool = { false }
+    /// A press has just become a window move: a pending single click is void.
+    var onWindowDragBegan: (() -> Void)?
+    private var drag: WindowDrag?
+
+    // Taking the press keeps the drags and the release coming back to this view.
+    override func mouseDown(with event: NSEvent) {
+        drag = nil
+        guard let window, canDragWindow() else { return }
+        drag = WindowDrag(start: screenPoint(of: event, in: window), frame: window.frame)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var current = drag, let window, canDragWindow() else { return }
+        let point = screenPoint(of: event, in: window)
+        let began = !current.moved
+        guard let origin = current.origin(at: point) else { return }
+        drag = current
+        if began { onWindowDragBegan?() }
+        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? window.screen
+        let proposed = CGRect(origin: origin, size: window.frame.size)
+        // AppKit's own rule for a dragged title bar: never under the menu bar.
+        window.setFrameOrigin(window.constrainFrameRect(proposed, to: screen).origin)
+    }
 
     override func mouseUp(with event: NSEvent) {
-        onClick?(event.clickCount)
+        let moved = drag?.moved ?? false
+        drag = nil
+        if !moved { onClick?(event.clickCount) }
+    }
+
+    private func screenPoint(of event: NSEvent, in window: NSWindow) -> CGPoint {
+        // Windowless CGEvents already carry screen coordinates.
+        event.window == nil && event.windowNumber != window.windowNumber
+            ? event.locationInWindow : window.convertPoint(toScreen: event.locationInWindow)
     }
 
     override func viewDidMoveToWindow() {
