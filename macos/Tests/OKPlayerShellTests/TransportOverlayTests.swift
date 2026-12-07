@@ -220,6 +220,10 @@ final class TransportOverlayTests: XCTestCase {
                        modifiers: NSEvent.ModifierFlags = [.option]) throws -> Bool {
         window.layoutIfNeeded()
         let point = view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
+        return try press(atWindowPoint: point, modifiers: modifiers)
+    }
+
+    private func press(atWindowPoint point: NSPoint, modifiers: NSEvent.ModifierFlags = [.option]) throws -> Bool {
         func press(at location: NSPoint) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: modifiers,
                                              timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -270,12 +274,17 @@ final class TransportOverlayTests: XCTestCase {
 
     func testOptionClickIsLeftAloneAwayFromTheVolumeHiddenOrDisconnected() throws {
         showControls()
-        XCTAssertFalse(try press(overlay.playButton), "Option-click elsewhere is not a volume reset")
+        // Over the video, well above the controls.
+        let video = overlay.convert(NSPoint(x: overlay.bounds.midX, y: overlay.bounds.maxY - 12), to: nil)
+        XCTAssertFalse(try press(atWindowPoint: video), "Option-click over the video is not a volume reset")
         overlay.acceptsUnityReset = false
         XCTAssertFalse(try press(overlay.muteButton))
         overlay.acceptsUnityReset = true
-        timer.elapse()
-        XCTAssertFalse(try press(overlay.muteButton), "hidden controls take no clicks")
+        // The session projects controls that take no clicks.
+        reply.osc.revealed.hitTestable = false
+        reply.osc.hidden.hitTestable = false
+        overlay.sessionChanged(snapshot(.paused, duration: 4000))
+        XCTAssertFalse(try press(overlay.muteButton), "controls without hit-testing take no clicks")
         XCTAssertTrue(dispatched.isEmpty)
     }
 
