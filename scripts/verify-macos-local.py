@@ -37,6 +37,9 @@ TRANSPORT_CONTROLS = {
     "osc-layout": ("slot_collapse_disabled", {"osc_layout:narrow", "osc_layout:floor", "osc_layout:more"}),
     "osc-idle-and-pins": ("panel_pin_disabled", {"osc_idle_and_pins:panel"}),
     "osc-volume-speed": ("volume_wheel_disabled", {"osc_volume_speed:wheel"}),
+    "osc-volume-reset": ("volume_unity_reset_disabled", {"osc_volume_reset:speaker_boosted",
+                                                         "osc_volume_reset:speaker_muted",
+                                                         "osc_volume_reset:slider"}),
     "osc-status": ("copy_details_disabled", {"osc_status:copy_details"}),
     "osc-seek-and-ab": ("ab_loop_disabled", {"osc_seek_and_ab:ab_loop"}),
 }
@@ -109,6 +112,8 @@ ACTION_CONTROLS = {
                        ("after-eof", "after-close-menu", "after-close-shortcut", "after-open-another")}),
     "context-idle-and-playback": ("context_clamp_disabled", {"context:work_area_clamp"}),
     "command-keyboard": ("text_priority_disabled", {"keyboard:text_priority"}),
+    "command-companion-space": ("companion_space_disabled", {f"companion_space:{window}" for window in
+                                                             ("settings", "about", "history", "media_information")}),
     "compact-mini": ("compact_snap_disabled", {"compact_mini:corner_snap"}),
     "compact-mini-floor": ("compact_clearance_disabled", {"compact_mini_floor:clearance"}),
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),
@@ -278,7 +283,7 @@ def read_scenario(path):
                "audio_settings_edit", "audio_settings_reopen",
                "media_information_open", "media_information_tab", "media_information_resize",
                "media_information_copy", "media_information_switch",
-               "check_queue_clear"}
+               "check_unity_reset", "check_companion_space", "check_queue_clear"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",

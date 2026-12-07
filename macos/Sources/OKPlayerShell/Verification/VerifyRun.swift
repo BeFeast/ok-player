@@ -26,6 +26,7 @@ struct VerificationOptions {
         case "osc-layout": "slot_collapse_disabled"
         case "osc-idle-and-pins": "panel_pin_disabled"
         case "osc-volume-speed": "volume_wheel_disabled"
+        case "osc-volume-reset": "volume_unity_reset_disabled"
         case "osc-status": "copy_details_disabled"
         case "settings-shell-appearance": "appearance_persistence_disabled"
         case "settings-playback": "playback_persistence_disabled"
@@ -52,6 +53,7 @@ struct VerificationOptions {
         case "history-remove-trash-clear": "history_trash_failure_removes_row"
         case "context-idle-and-playback": "context_clamp_disabled"
         case "command-keyboard": "text_priority_disabled"
+        case "command-companion-space": "companion_space_disabled"
         case "about-identity": "about_copy_disabled"
         case "about-geometry": "about_owner_cleanup_disabled"
         case "queue-show": "queue_pin_disabled"
@@ -163,7 +165,7 @@ struct VerificationScenario: Decodable {
         case sizeOSC = "size_osc", checkMore = "check_more", checkSeek = "check_seek"
         case checkIdle = "check_idle", checkPins = "check_pins"
         case showVolume = "show_volume", checkWheel = "check_wheel", checkSpeedMute = "check_speed_mute"
-        case setUnity = "set_unity"
+        case setUnity = "set_unity", checkUnityReset = "check_unity_reset"
         case openStall = "open_stall", releaseStall = "release_stall", openFailure = "open_failure"
         case openBuffer = "open_buffer", releaseBuffer = "release_buffer"
         case checkFailureActions = "check_failure_actions", checkStale = "check_stale"
@@ -210,6 +212,7 @@ struct VerificationScenario: Decodable {
         case checkPlaybackKeys = "check_playback_keys", checkQueueKeys = "check_queue_keys"
         case feedbackOpen = "feedback_open", feedbackSend = "feedback_send"
         case checkEscapePriority = "check_escape_priority", checkTextPriority = "check_text_priority"
+        case checkCompanionSpace = "check_companion_space"
         case aboutPlayback = "about_playback", aboutMenu = "about_menu", aboutRail = "about_rail", aboutCopy = "about_copy"
         case aboutResize = "about_resize", aboutFooter = "about_footer", aboutClose = "about_close"
         case openQueue = "open_queue", openQueueURL = "open_queue_url", showQueue = "show_queue"
@@ -478,7 +481,8 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("open-") || scenario.id == "welcome-first-run" {
                     try await performOpenStep(step)
                 }
-                else if scenario.id == "context-idle-and-playback" || scenario.id == "command-keyboard" {
+                else if scenario.id == "context-idle-and-playback" || scenario.id == "command-keyboard"
+                    || scenario.id == "command-companion-space" {
                     try await performCommandStep(step)
                 }
                 else if scenario.id == "compact-music" { try await performMusicStep(step) }
