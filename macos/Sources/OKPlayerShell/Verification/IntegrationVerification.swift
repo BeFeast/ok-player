@@ -243,9 +243,6 @@ extension VerifyRun {
                 list().repeat == .one && center.changeRepeatModeCommand.currentRepeatType == .one
             }
             if !reflected { failures.append("system_repeat_shuffle:reflects_up_next") }
-            observations.append(["name": "remote-modes", "repeat": list().repeat.rawValue, "shuffle": list().shuffle,
-                                 "remote_repeat": center.changeRepeatModeCommand.currentRepeatType.rawValue,
-                                 "remote_shuffle": center.changeShuffleModeCommand.currentShuffleType.rawValue])
 
         // MARK: - Scenario 3: integration-browser-and-companion
         case .integrationCompanionLaunch:
