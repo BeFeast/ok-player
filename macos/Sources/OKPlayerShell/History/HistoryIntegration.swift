@@ -25,6 +25,8 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
     var onToast: (String) -> Void = { _ in }
     private(set) var activeAlert: NSAlert?
     private var historyWindow: NSWindow?
+    /// The History window, once made.
+    var window: NSWindow? { historyWindow }
 
     /// `open` opens a source with that `resume_from`, `openFile` runs the Open panel,
     /// and `reveal` shows a local file in Finder.

@@ -276,6 +276,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             ("Move Up", list.moving(from: row, before: row - 1)),
             ("Move Down", list.moving(from: row, before: row + 2)),
             ("Remove from Up Next", list.removal(ofRow: row)),
+            ("Clear Queue", list.clearing),
         ]
         return actions.map { title, command in
             let item = NSMenuItem(title: title, action: #selector(runMenuItem(_:)), keyEquivalent: "")

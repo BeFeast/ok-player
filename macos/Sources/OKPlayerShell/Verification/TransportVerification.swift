@@ -51,6 +51,8 @@ extension VerifyRun {
             try await checkWheel()
         case .checkSpeedMute:
             try await checkSpeedMute()
+        case .checkUnityReset:
+            try await checkUnityReset()
         case .openStall:
             app.play(try source("stall.mp4"))
             try await wait("HTTP source shows a loading surface") {
@@ -197,6 +199,65 @@ extension VerifyRun {
             }
         }
         if abs((snapshot.volume ?? before) - before - 1) >= 0.05 { failures.append("osc_volume_speed:wheel") }
+    }
+
+    /// #1013: Option-click on the speaker or the volume slider sets exactly 100 %
+    /// and clears mute from a boosted, a muted and a quiet level; a plain click on
+    /// the speaker still toggles mute.
+    private func checkUnityReset() async throws {
+        func unity() -> Bool {
+            abs((snapshot.volume ?? -1) - VolumeView.unityLevel) < 0.05 && osc.transport?.volume.muted == false
+        }
+        try await typeVolume("130", expecting: 130)
+        try optionClick(osc.muteButton, at: 0.5)
+        if !(try await waitUntil(condition: unity)) {
+            failures.append("osc_volume_reset:speaker_boosted")
+        }
+
+        try await typeVolume("70", expecting: 70)
+        osc.muteButton.performClick(nil)
+        try await wait("speaker muted playback") { self.osc.transport?.volume.muted == true }
+        try optionClick(osc.muteButton, at: 0.5)
+        if !(try await waitUntil(condition: unity)) {
+            failures.append("osc_volume_reset:speaker_muted")
+        }
+
+        try await typeVolume("40", expecting: 40)
+        try movePointer(over: osc.muteButton)
+        try await wait("speaker hover opened the volume capsule") { !self.osc.volumeCapsule.isHidden }
+        // A quarter of the way along the track: a plain click there is not 100 %.
+        try optionClick(osc.volumeSlider, at: 0.25)
+        if !(try await waitUntil(condition: unity)) {
+            failures.append("osc_volume_reset:slider")
+        }
+
+        try await typeVolume("100", expecting: 100)
+        osc.muteButton.performClick(nil)
+        if !(try await waitUntil { self.osc.transport?.volume.muted == true }) {
+            failures.append("osc_volume_reset:plain_click_mutes")
+        }
+        osc.muteButton.performClick(nil)
+        try await wait("a second plain click unmuted") { self.osc.transport?.volume.muted == false }
+    }
+
+    /// Deliver an Option-click at `fraction` across `view` through the player
+    /// window, as AppKit would. The release is queued first, so a control that
+    /// tracks the press (the negative control) ends its tracking on it.
+    private func optionClick(_ view: NSView, at fraction: CGFloat) throws {
+        guard let window = app.window else { throw VerifyError("The player window is unavailable") }
+        let point = view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [.option],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw VerifyError("AppKit could not construct an Option-click")
+            }
+            return event
+        }
+        let down = try event(.leftMouseDown)
+        NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+        window.sendEvent(down)
     }
 
     private func checkSpeedMute() async throws {
