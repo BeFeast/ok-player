@@ -91,9 +91,6 @@ extension VerifyRun {
             return now != before && (now == .playing || now == .paused)
         }
         if !toggled { failures.append("companion_space:\(name)") }
-        observations.append(["name": "companion-space-\(name)", "before": before.rawValue,
-                             "after": snapshot.status.rawValue,
-                             "first_responder": window.firstResponder.map { String(describing: type(of: $0)) } ?? ""])
     }
 
     /// Queue a Space press for `window`, so it reaches the app's event monitors
