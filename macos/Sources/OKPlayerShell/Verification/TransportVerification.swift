@@ -230,8 +230,6 @@ extension VerifyRun {
         if !(try await waitUntil(condition: unity)) {
             failures.append("osc_volume_reset:slider")
         }
-        observations.append(["name": "unity-reset", "volume": snapshot.volume ?? -1,
-                             "tooltip": osc.muteButton.toolTip ?? ""])
 
         try await typeVolume("100", expecting: 100)
         osc.muteButton.performClick(nil)
