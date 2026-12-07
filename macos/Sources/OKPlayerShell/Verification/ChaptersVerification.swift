@@ -113,8 +113,6 @@ extension VerifyRun {
             app.osc.previousButton.isEnabled || app.osc.nextButton.isEnabled {
             failures.append("interval_markers:rows")
         }
-        observations.append(["name": "interval-markers", "rows": chaptersPane.markerRows.map(\.titleLabel.stringValue),
-                             "heading": chaptersPane.markersHeadingLabel.stringValue])
         guard chaptersPane.markerRows.count == 4 else { return }
         chaptersPane.markerRows[2].activate()
         let jumped = try await waitUntil(timeout: 6) { abs((self.snapshot.timePos ?? -1) - 60) <= 0.6 }
