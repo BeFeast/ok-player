@@ -306,7 +306,10 @@ def read_scenario(path):
                         "updates_skip", "updates_offline", "updates_about"})
     if path.stem in ABOUT_CONTROLS:
         actions.update({"about_playback", "about_menu", "about_rail", "about_copy",
-                        "about_resize", "about_footer", "about_close"})
+                        "about_resize", "about_footer", "about_close",
+                        "about_first_settings", "about_first_menu"})
+    if path.stem == "window-drag":
+        actions.update({"drag_video", "drag_scrubber"})
     if (spec["schema_version"] != 1 or spec["id"] != path.stem
             or spec["appearances"] != ["light", "dark"] or not spec["steps"]):
         raise ValueError("Unsupported scenario ID, schema or appearances")
