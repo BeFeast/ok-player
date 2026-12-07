@@ -503,6 +503,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.onQueueError = { [weak self] message in self?.statusLayer.show(toast: message) }
         upNext.verifyMovesDisabled = verification?.control == "queue_move_disabled"
         upNext.verifyAddDisabled = verification?.control == "queue_add_disabled"
+        upNext.verifyClearDisabled = verification?.control == "queue_clear_disabled"
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
         upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"

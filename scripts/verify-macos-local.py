@@ -51,6 +51,7 @@ QUEUE_CONTROLS = {
     "queue-show": ("queue_pin_disabled", {"queue_show:pin"}),
     "queue-edit": ("queue_move_disabled", {"queue_edit:reorder"}),
     "queue-single": ("queue_add_disabled", {"queue_single:add"}),
+    "queue-clear": ("queue_clear_disabled", {"queue_clear:cleared"}),
     "queue-modes-m3u": ("auto_advance_toggle_disabled", {"queue_modes_m3u:auto_advance_stop"}),
 }
 SETTINGS = "settings-shell-appearance"
@@ -282,7 +283,7 @@ def read_scenario(path):
                "audio_settings_edit", "audio_settings_reopen",
                "media_information_open", "media_information_tab", "media_information_resize",
                "media_information_copy", "media_information_switch",
-               "check_unity_reset", "check_companion_space"}
+               "check_unity_reset", "check_companion_space", "check_queue_clear"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",

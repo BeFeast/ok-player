@@ -32,6 +32,8 @@ extension VerifyRun {
             try await checkQueueActions()
         case .checkQueueAdd:
             try await checkQueueAdd()
+        case .checkQueueClear:
+            try await checkQueueClear()
         case .capture:
             guard let name = step.name, step.expect == .queuePanel else {
                 throw VerifyError("Queue capture lacks a name or panel expectation")
@@ -135,8 +137,28 @@ extension VerifyRun {
         }
         if queueNames != [episodes[0], episodes[2], episodes[1]] { failures.append("queue_edit:reorder") }
         if queuePanel.tableView(queuePanel.tableView, pasteboardWriterForRow: 0) != nil ||
-            queuePanel.menuItems(forRow: 0).contains(where: \.isEnabled) {
+            queuePanel.menuItems(forRow: 0).contains(where: { $0.isEnabled && $0.title != "Clear Queue" }) {
             failures.append("queue_edit:current_protection")
+        }
+    }
+
+    /// #1015: Clear Queue from the row menu leaves only the current item, which
+    /// keeps playing, and is offered no longer.
+    private func checkQueueClear() async throws {
+        guard queueNames.count == 3, let current = snapshot.source, snapshot.status == .playing else {
+            throw VerifyError("Clear Queue needs a playing three-item queue")
+        }
+        let position = snapshot.timePos ?? 0
+        try chooseQueueMenuItem("Clear Queue", row: 2)
+        let cleared = try await waitUntil {
+            self.queuePanel.list.rows.count == 1 && self.queuePanel.list.rows.first?.source == current
+        }
+        if !cleared { failures.append("queue_clear:cleared") }
+        try await wait("the current item kept playing") {
+            self.snapshot.source == current && self.snapshot.status == .playing && (self.snapshot.timePos ?? 0) > position
+        }
+        if cleared, queuePanel.menuItems(forRow: 0).contains(where: { $0.title == "Clear Queue" && $0.isEnabled }) {
+            failures.append("queue_clear:single_item_disabled")
         }
     }
 
