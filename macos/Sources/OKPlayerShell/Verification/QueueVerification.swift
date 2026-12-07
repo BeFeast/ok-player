@@ -160,7 +160,6 @@ extension VerifyRun {
         if cleared, queuePanel.menuItems(forRow: 0).contains(where: { $0.title == "Clear Queue" && $0.isEnabled }) {
             failures.append("queue_clear:single_item_disabled")
         }
-        observations.append(["name": "queue-clear", "rows": queueNames, "source": current.location])
     }
 
     private func openQueueMenu() throws {
