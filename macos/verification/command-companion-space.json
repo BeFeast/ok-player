@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "command-companion-space",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "check_companion_space"}
+  ]
+}

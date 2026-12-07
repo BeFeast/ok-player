@@ -71,6 +71,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     var onMenuOpen: ((NSMenu) -> Void)?
     var moreActions: (() -> [NSMenuItem])?
     var acceptsVolumeWheel = true
+    /// Option-click on the speaker or the open volume capsule sets exactly 100 %
+    /// (Linux Ctrl-click, #282); off only for the hosted negative control.
+    var acceptsUnityReset = true
     var collapsesSlots = true
 
     /// The last transport view the session gave.
@@ -258,8 +261,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeSlider.setAccessibilityValue(view.volume.readout)
         volumeReadout.update(view.volume)
         volumeWick.volume = view.volume
-        Self.setSymbol(muteButton, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                       view.volume.muted ? "Unmute" : "Mute")
+        let muteLabel = view.volume.muted ? "Unmute" : "Mute"
+        Self.setSymbol(muteButton, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", muteLabel)
+        muteButton.toolTip = Self.muteToolTip(muteLabel)
         muteButton.contentTintColor = (view.volume.muted ? PaletteRole.warning : PaletteRole.text).overVideo
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
@@ -432,6 +436,9 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         case .mouseMoved:
             pointerMoved(to: point)
         case .leftMouseDown, .rightMouseDown:
+            if event.type == .leftMouseDown, event.modifierFlags.contains(.option), resetVolume(at: point) {
+                return true
+            }
             if takesScroll(at: point) { noteActivity() }
             if !volumeCapsule.isHidden {
                 let local = convert(point, from: nil)
@@ -494,6 +501,26 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         previousButton.isEnabled = onPrevious != nil && chapterSteps.previous
         nextButton.isEnabled = onNext != nil && chapterSteps.next
     }
+    /// An Option-click on the speaker or the open volume capsule sets audible unity
+    /// instead of the control's own click, as Ctrl-click does on Linux (#282). It is
+    /// taken before the button or slider sees the press, so the mute toggle and the
+    /// slider position do not also apply.
+    private func resetVolume(at point: NSPoint) -> Bool {
+        guard acceptsUnityReset, surface?.hitTestable == true, transport != nil,
+              volumeReadout.currentEditor() == nil else { return false }
+        let local = convert(point, from: nil)
+        let overSpeaker = !panel.isHidden && !muteButton.isHidden &&
+            muteButton.frame.contains(panel.convert(local, from: self))
+        let overCapsule = !volumeCapsule.isHidden && capsuleRect.contains(local)
+        guard overSpeaker || overCapsule else { return false }
+        noteActivity()
+        dispatch?(.setVolume(volume: VolumeView.unityLevel))
+        openVolume()
+        return true
+    }
+
+    static func muteToolTip(_ label: String) -> String { "\(label) (M) · Option-click: 100%" }
+
     @objc private func toggleMute() {
         dispatch?(.toggleMute)
         if surface?.hitTestable == true { openVolume() }
@@ -695,6 +722,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
         previousButton.isEnabled = false
         nextButton.isEnabled = false
+        muteButton.toolTip = Self.muteToolTip("Mute")
         scrubber.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
         scrubber.onAccessibilityStep = { [weak self] command in self?.dispatch?(command) }
         volumeSlider.onFraction = { [weak self] fraction in self?.volumeDragged(to: fraction) }
@@ -823,7 +851,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private static func setSymbol(_ button: NSButton, _ name: String, _ label: String) {
-        guard button.toolTip != label else { return }
+        guard button.accessibilityLabel() != label else { return }
         button.image = symbol(name, label)
         if button.image == nil { button.title = label }
         button.toolTip = label

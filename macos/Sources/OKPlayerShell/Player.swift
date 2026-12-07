@@ -74,6 +74,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// The idle Welcome view (Continue watching) and the History window.
     lazy var history: HistoryIntegration = HistoryIntegration(app: self)
+    lazy var companionSpace = CompanionSpace(commands: commands)
+    var companionSpaceMonitor: Any?
     /// The registry commands of the menu bar and the window keys (Menu/).
     let commands = PlayerCommands()
     lazy var settings = PlayerSettings(updateDefaults: verification == nil && !smoke ? .standard : nil)
@@ -215,6 +217,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         osc.moreActions = { [weak self] in self?.oscMenuActions() ?? [] }
         osc.collapsesSlots = verification?.control != "slot_collapse_disabled"
         osc.acceptsVolumeWheel = verification?.control != "volume_wheel_disabled"
+        osc.acceptsUnityReset = verification?.control != "volume_unity_reset_disabled"
         miniPlayer.install(in: root, video: videoArea, above: osc, status: statusLayer, controller: behaviour)
         miniPlayer.snapsToCorners = verification?.control != "compact_snap_disabled"
         miniPlayer.liftsSubtitles = verification?.control != "compact_clearance_disabled"
@@ -300,6 +303,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The smoke opens its fixture itself, once it has checked the idle state.
         let smokePath = smoke ? openRouter.takeHeld().first?.path ?? args.first : nil
         registerPlayerCommands()
+        installCompanionSpace()
         let client: SessionClient
         let sessionConfig: SessionConfig
         do {
@@ -501,6 +505,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.onQueueError = { [weak self] message in self?.statusLayer.show(toast: message) }
         upNext.verifyMovesDisabled = verification?.control == "queue_move_disabled"
         upNext.verifyAddDisabled = verification?.control == "queue_add_disabled"
+        upNext.verifyClearDisabled = verification?.control == "queue_clear_disabled"
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
         upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"

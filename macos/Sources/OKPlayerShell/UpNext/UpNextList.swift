@@ -51,6 +51,12 @@ struct UpNextList: Codable, Equatable {
         return .playlist(action: .remove(index: entry.index))
     }
 
+    /// Clear Queue: everything but the current item goes; offered from any row
+    /// while there is more than one item (Linux `panels.rs` "Clear queue").
+    var clearing: Command? {
+        rows.count > 1 ? .playlist(action: .clearQueue) : nil
+    }
+
     func playNext(ofRow row: Int) -> Command? {
         guard let entry = self.row(at: row), entry.canPlayNext else { return nil }
         return .playlist(action: .playNext(index: entry.index))

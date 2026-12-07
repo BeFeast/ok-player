@@ -58,14 +58,16 @@ final class UpNextPanelTests: XCTestCase {
         try press(UpNextKey.forwardDeleteKeyCode, "\u{F728}", onRow: 1)
         XCTAssertEqual(dispatched, [])
         let items = panel.menuItems(forRow: 1)
-        XCTAssertEqual(items.map(\.title), ["Play", "Play Next", "Move Up", "Move Down", "Remove from Up Next"])
-        XCTAssertEqual(items.map(\.isEnabled), [false, false, false, false, false])
+        XCTAssertEqual(items.map(\.title),
+                       ["Play", "Play Next", "Move Up", "Move Down", "Remove from Up Next", "Clear Queue"])
+        XCTAssertEqual(items.map(\.isEnabled), [false, false, false, false, false, true],
+                       "Clear Queue keeps the current item, so the current row offers it too")
     }
 
     func testTheRowMenuPlaysAndRemovesItsRow() {
         let items = panel.menuItems(forRow: 2)
-        XCTAssertEqual(items.map(\.isEnabled), [true, false, true, false, true])
-        for item in [items.first!, items.last!] { _ = NSApp.sendAction(item.action!, to: item.target, from: item) }
+        XCTAssertEqual(items.map(\.isEnabled), [true, false, true, false, true, true])
+        for item in [items[0], items[4]] { _ = NSApp.sendAction(item.action!, to: item.target, from: item) }
         XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 2)), .playlist(action: .remove(index: 2))])
         XCTAssertEqual(panel.menuItems(forRow: 3), [], "no menu below the last row")
     }
@@ -183,5 +185,22 @@ final class UpNextPanelTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
         XCTAssertEqual(controller.panel.nowPlayingCard.frame.height, 66, accuracy: 1)
         floorWindow.close()
+    }
+
+    func testClearQueueAsksTheSessionToKeepOnlyTheCurrentItem() throws {
+        let clear = try XCTUnwrap(panel.menuItems(forRow: 0).first { $0.title == "Clear Queue" })
+        XCTAssertTrue(clear.isEnabled)
+        _ = NSApp.sendAction(clear.action!, to: clear.target, from: clear)
+        XCTAssertEqual(dispatched, [.playlist(action: .clearQueue)])
+    }
+
+    /// Negative control: with one item there is nothing to clear.
+    func testClearQueueIsOfferedButDisabledForASingleItem() throws {
+        panel.show(upNextView(upNextPlaylist(["a.mkv"], current: 0), title: "A"))
+        let clear = try XCTUnwrap(panel.menuItems(forRow: 0).first { $0.title == "Clear Queue" })
+        XCTAssertFalse(clear.isEnabled)
+        XCTAssertNil(clear.representedObject)
+        _ = NSApp.sendAction(clear.action!, to: clear.target, from: clear)
+        XCTAssertEqual(dispatched, [])
     }
 }
