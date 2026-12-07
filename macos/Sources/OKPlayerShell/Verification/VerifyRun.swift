@@ -74,6 +74,7 @@ struct VerificationOptions {
         case "karaoke-history": "karaoke_history_badge_hidden"
         case "ok-player-links": "ok_player_link_validation_disabled"
         case "system-media-controls": "system_media_controls_disabled"
+        case "system-repeat-shuffle": "remote_playlist_modes_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
         case "settings-integration": "replay_cache_limit_persistence_disabled"
         case "integration-replay-cache": "replay_cache_hit_disabled"
@@ -269,6 +270,7 @@ struct VerificationScenario: Decodable {
         case integrationLinkDisable = "integration_link_disable"
         case integrationMediaPlaying = "integration_media_playing"
         case integrationMediaRemoteControl = "integration_media_remote_control"
+        case integrationMediaModes = "integration_media_modes"
         case integrationCompanionLaunch = "integration_companion_launch"
         case integrationBrowserBridge = "integration_browser_bridge"
         case integrationSettingsPage = "integration_settings_page"
@@ -490,6 +492,7 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("compact-mini") { try await performMiniStep(step) }
                 else if scenario.id == "feedback-dialog" { try await performFeedbackStep(step) }
                 else if scenario.id == "ok-player-links" || scenario.id == "system-media-controls"
+                    || scenario.id == "system-repeat-shuffle"
                     || scenario.id == "integration-browser-and-companion" {
                     try await performIntegrationStep(step)
                 }

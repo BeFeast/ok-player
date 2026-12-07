@@ -19,6 +19,8 @@ final class SessionPlaylist: PlaylistNavigation {
         return QueuePosition(index: index, count: state.items.count)
     }
 
+    var modes: PlaylistModes { PlaylistModes(repeat: state.repeat, shuffle: state.shuffle) }
+
     func canStep(_ step: PlaylistStep) -> Bool {
         state.items.count >= 2
     }

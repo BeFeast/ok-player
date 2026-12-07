@@ -120,6 +120,9 @@ ACTION_CONTROLS = {
     "karaoke-history": ("karaoke_history_badge_hidden", {"karaoke_history:badge_shown"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
+    "system-repeat-shuffle": ("remote_playlist_modes_disabled", {
+        "system_repeat_shuffle:repeat_all", "system_repeat_shuffle:repeat_one",
+        "system_repeat_shuffle:shuffle_true"}),
     "integration-browser-and-companion": (
         "integration_status_misreported",
         {"integration_browser_and_companion:truthful_file_associations"},

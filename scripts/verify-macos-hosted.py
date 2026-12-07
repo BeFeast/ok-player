@@ -65,6 +65,7 @@ CONTROLS = {
     "karaoke-history": "karaoke_history_badge_hidden",
     "ok-player-links": "ok_player_link_validation_disabled",
     "system-media-controls": "system_media_controls_disabled",
+    "system-repeat-shuffle": "remote_playlist_modes_disabled",
     "integration-browser-and-companion": "integration_status_misreported",
     "chapters-panel": "chapter_arrows_disabled",
     "chapter-thumbnails": "seek_preview_stale_guard_disabled",
