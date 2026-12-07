@@ -501,6 +501,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         upNext.verifyAddDisabled = verification?.control == "queue_add_disabled"
         upNext.verifyAutoAdvanceDisabled = verification?.control == "auto_advance_toggle_disabled"
         upNext.verifyChapterArrowsDisabled = verification?.control == "chapter_arrows_disabled"
+        upNext.verifyIntervalMarkersDisabled = verification?.control == "interval_markers_disabled"
         upNext.verifyBookmarkPrivateGuardDisabled = verification?.control == "bookmark_private_guard_disabled"
         statusLayer.overlay.focusReturn = video
         video.videoLayer.onError = { [weak self] message, transient in self?.fail(message, clearsOnOpen: transient) }

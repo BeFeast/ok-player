@@ -41,6 +41,14 @@ struct BookmarkRow: Codable, Equatable {
     var timeLabel: String
 }
 
+/// An evenly spaced preview point of media without chapter metadata.
+struct IntervalMarkerRow: Codable, Equatable {
+    var index: Int
+    var time: Double
+    var title: String
+    var timeLabel: String
+}
+
 struct ChaptersView: Codable, Equatable {
     var chapters: [ChapterRow] = []
     var currentIndex: Int?
@@ -48,6 +56,9 @@ struct ChaptersView: Codable, Equatable {
     var canNext = false
     var chaptersHeading: String?
     var emptyMessage: String?
+    var markers: [IntervalMarkerRow] = []
+    var markersHeading: String?
+    var markersCaption: String?
     var bookmarks: [BookmarkRow] = []
     var bookmarksHeading: String?
     var bookmarkTicks: [Double] = []

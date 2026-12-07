@@ -15,6 +15,9 @@ use crate::protocol::{SessionSnapshot, SourceKind, Status};
 pub const EMPTY_CHAPTERS_MESSAGE: &str = "No chapters. Add a bookmark to mark moments.";
 /// Honest empty-state copy for a stream without embedded chapters.
 pub const EMPTY_STREAM_CHAPTERS_MESSAGE: &str = "No chapters in this stream.";
+/// Caption under the interval markers heading (the Linux side panel's copy).
+pub const INTERVAL_MARKERS_CAPTION: &str =
+    "Evenly spaced preview points for media without chapter metadata.";
 /// Notice displayed while Private Session prevents saving new bookmarks.
 pub const PRIVATE_BOOKMARKS_NOTICE: &str = "Private session is on — new bookmarks won’t be saved.";
 
@@ -87,6 +90,21 @@ pub struct BookmarkRow {
     pub time_label: String,
 }
 
+/// One evenly spaced preview point of media without chapter metadata
+/// (`okp_core::chapter_math::fallback_interval_chapters`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntervalMarkerRow {
+    /// 0-based marker index.
+    pub index: usize,
+    /// Marker time in seconds; a click seeks here.
+    pub time: f64,
+    /// `"Marker N"`.
+    pub title: String,
+    /// Formatted timestamp (`MM:SS` or `HH:MM:SS`).
+    pub time_label: String,
+}
+
 /// What the Chapters tab and OSC chapter arrows render for the current session state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,8 +117,16 @@ pub struct ChaptersView {
     pub can_next: bool,
     /// `"CHAPTERS · N"` when chapters exist, `null` when empty.
     pub chapters_heading: Option<String>,
-    /// Honest empty-state message when no chapters exist; never invents markers.
+    /// Honest empty-state message when there are neither chapters nor interval markers.
     pub empty_message: Option<String>,
+    /// Evenly spaced preview points while the media has no embedded chapters and is
+    /// long enough for them, as the Linux side panel shows; never mixed with
+    /// embedded chapters, and not chapters for the OSC arrows.
+    pub markers: Vec<IntervalMarkerRow>,
+    /// `"INTERVAL MARKERS · N"` when markers exist, `null` otherwise.
+    pub markers_heading: Option<String>,
+    /// [`INTERVAL_MARKERS_CAPTION`] when markers exist, `null` otherwise.
+    pub markers_caption: Option<String>,
     pub bookmarks: Vec<BookmarkRow>,
     /// `"BOOKMARKS · N"` when the active source supports persistent bookmarks.
     pub bookmarks_heading: Option<String>,
@@ -181,7 +207,30 @@ impl ChaptersView {
 
         let chapters_heading =
             (!chapters.is_empty()).then(|| format!("CHAPTERS · {}", chapters.len()));
-        let empty_message = if !chapters.is_empty() || !has_media {
+        let markers: Vec<IntervalMarkerRow> = if has_media
+            && chapter_math::active_chapter_source(!chapters.is_empty(), duration)
+                == Some(chapter_math::ChapterSource::Interval)
+        {
+            chapter_math::fallback_interval_chapters(duration)
+                .into_iter()
+                .map(|marker| IntervalMarkerRow {
+                    index: marker.index,
+                    time: marker.time,
+                    title: format!(
+                        "{} {}",
+                        chapter_math::ChapterSource::Interval.label(),
+                        marker.index + 1
+                    ),
+                    time_label: time_code::format_clock(marker.time),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let markers_heading =
+            (!markers.is_empty()).then(|| format!("INTERVAL MARKERS · {}", markers.len()));
+        let markers_caption = (!markers.is_empty()).then(|| INTERVAL_MARKERS_CAPTION.to_owned());
+        let empty_message = if !chapters.is_empty() || !markers.is_empty() || !has_media {
             None
         } else if bookmarks_supported {
             Some(EMPTY_CHAPTERS_MESSAGE.to_owned())
@@ -229,6 +278,9 @@ impl ChaptersView {
             can_next,
             chapters_heading,
             empty_message,
+            markers,
+            markers_heading,
+            markers_caption,
             bookmarks: bookmark_rows,
             bookmarks_heading,
             bookmark_ticks,
@@ -327,18 +379,55 @@ mod tests {
     }
 
     #[test]
-    fn empty_chapterless_file_has_honest_message_and_no_invented_markers() {
-        let snapshot = local_snapshot(Some(4.0), Some(120.0));
+    fn chapterless_file_gets_linux_interval_markers_and_no_chapter_steps() {
+        let snapshot = local_snapshot(Some(4.0), Some(600.0));
         let view = ChaptersView::project(&snapshot, &[], false);
         assert!(view.chapters.is_empty());
         assert_eq!(view.current_index, None);
-        assert!(!view.can_previous);
+        assert!(!view.can_previous, "markers are not chapters for the OSC arrows");
         assert!(!view.can_next);
         assert_eq!(view.chapters_heading, None);
-        assert_eq!(view.empty_message.as_deref(), Some(EMPTY_CHAPTERS_MESSAGE));
+        // The same rule and spacing as the Linux side panel (`chapter_math`).
+        let expected = chapter_math::fallback_interval_chapters(600.0);
+        assert_eq!(view.markers.len(), expected.len());
+        assert_eq!(view.markers.len(), 10, "every minute of a ten-minute file");
+        for (row, marker) in view.markers.iter().zip(&expected) {
+            assert_eq!((row.index, row.time), (marker.index, marker.time));
+        }
+        assert_eq!(view.markers[0].title, "Marker 1");
+        assert_eq!(view.markers[0].time_label, "00:00");
+        assert_eq!(view.markers[9].title, "Marker 10");
+        assert_eq!(view.markers[9].time_label, "09:00");
+        assert_eq!(view.markers_heading.as_deref(), Some("INTERVAL MARKERS · 10"));
+        assert_eq!(view.markers_caption.as_deref(), Some(INTERVAL_MARKERS_CAPTION));
+        assert_eq!(view.empty_message, None, "markers replace the empty state");
         assert!(view.bookmarks_supported);
         assert_eq!(view.bookmarks_heading.as_deref(), Some("BOOKMARKS · 0"));
         assert!(view.can_add_bookmark);
+    }
+
+    #[test]
+    fn embedded_chapters_win_and_short_or_unknown_media_keeps_the_empty_state() {
+        let mut chaptered = local_snapshot(Some(4.0), Some(600.0));
+        chaptered.chapters = vec![Chapter {
+            index: 0,
+            time: 0.0,
+            title: Some("Intro".to_owned()),
+        }];
+        let view = ChaptersView::project(&chaptered, &[], false);
+        assert_eq!(view.chapters.len(), 1);
+        assert!(view.markers.is_empty(), "never mixed with embedded chapters");
+        assert_eq!(view.markers_heading, None);
+        assert_eq!(view.markers_caption, None);
+
+        for duration in [Some(8.0), Some(30.0), None] {
+            let view = ChaptersView::project(&local_snapshot(Some(1.0), duration), &[], false);
+            assert!(view.markers.is_empty(), "{duration:?}");
+            assert_eq!(view.empty_message.as_deref(), Some(EMPTY_CHAPTERS_MESSAGE), "{duration:?}");
+        }
+
+        let idle = ChaptersView::project(&SessionSnapshot::default(), &[], false);
+        assert!(idle.markers.is_empty(), "no media, no markers");
     }
 
     #[test]

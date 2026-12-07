@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "result": {
+    "chapters": {
+      "view": {
+        "chapters": [],
+        "current_index": null,
+        "can_previous": false,
+        "can_next": false,
+        "chapters_heading": null,
+        "empty_message": null,
+        "markers": [
+          {
+            "index": 0,
+            "time": 0.0,
+            "title": "Marker 1",
+            "time_label": "00:00"
+          },
+          {
+            "index": 1,
+            "time": 30.0,
+            "title": "Marker 2",
+            "time_label": "00:30"
+          },
+          {
+            "index": 2,
+            "time": 60.0,
+            "title": "Marker 3",
+            "time_label": "01:00"
+          },
+          {
+            "index": 3,
+            "time": 90.0,
+            "title": "Marker 4",
+            "time_label": "01:30"
+          }
+        ],
+        "markers_heading": "INTERVAL MARKERS · 4",
+        "markers_caption": "Evenly spaced preview points for media without chapter metadata.",
+        "bookmarks": [],
+        "bookmarks_heading": "BOOKMARKS · 0",
+        "bookmark_ticks": [],
+        "bookmarks_supported": true,
+        "can_add_bookmark": true,
+        "private_session": false,
+        "privacy_notice": null
+      }
+    }
+  }
+}

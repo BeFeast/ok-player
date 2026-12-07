@@ -38,6 +38,7 @@ CONTROLS = {
     "queue-show": "queue_pin_disabled",
     "queue-edit": "queue_move_disabled",
     "queue-single": "queue_add_disabled",
+    "chapters-interval-markers": "interval_markers_disabled",
     "queue-modes-m3u": "auto_advance_toggle_disabled",
     "subtitle-switcher": "track_pin_disabled",
     "welcome-first-run": "welcome_focus_disabled",

@@ -38,6 +38,7 @@ final class UpNextController: NSObject {
     var verifyAddDisabled = false
     var verifyAutoAdvanceDisabled = false
     var verifyChapterArrowsDisabled = false
+    var verifyIntervalMarkersDisabled = false
     var verifyBookmarkPrivateGuardDisabled = false
     private(set) var lastChaptersActionResult: ChaptersActionResult?
     private weak var standardRoot: NSView?
@@ -167,7 +168,12 @@ final class UpNextController: NSObject {
     }
 
     func refreshChapters(source: MediaSource? = nil) {
-        guard case .chapters(let view)? = query?(.chapters) else { return }
+        guard case .chapters(var view)? = query?(.chapters) else { return }
+        if verifyIntervalMarkersDisabled {
+            view.markers = []
+            view.markersHeading = nil
+            view.markersCaption = nil
+        }
         let resolvedSource = source ?? shownSource
         panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails)
         onChaptersChange?(view)

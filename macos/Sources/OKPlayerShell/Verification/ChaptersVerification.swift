@@ -16,6 +16,8 @@ extension VerifyRun {
             try await chaptersJumpAndArrows()
         case .chaptersFolderPageKeys:
             try await chaptersFolderPageKeys()
+        case .chaptersIntervalMarkers:
+            try await chaptersIntervalMarkers()
         case .bookmarksAddRenameAndJump:
             try await bookmarksAddRenameAndJump()
         case .bookmarksReopenPrivateDeleteAndUnwritable:
@@ -79,6 +81,44 @@ extension VerifyRun {
             app.osc.nextButton.toolTip != "Next chapter" {
             failures.append("chapters_panel:initial_populated")
         }
+    }
+
+    /// #1016: a 95 s file without chapter metadata lists the session's interval
+    /// markers (every 30 s, as on Linux) instead of the empty state; a click seeks.
+    private func chaptersIntervalMarkers() async throws {
+        let before = swaps
+        app.application(NSApp, open: [options.fixture])
+        try await wait("chapterless 95 s fixture playing") {
+            self.snapshot.source?.location == self.options.fixture.path &&
+                self.snapshot.status == .playing && self.swaps > before &&
+                (self.snapshot.duration ?? 0) > 90
+        }
+        positionStandardWindow()
+        app.osc.noteActivity()
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused before the markers check") { self.snapshot.status == .paused }
+        app.upNext.button.performClick(nil)
+        guard app.upNext.isShown else { throw VerifyError("The OSC did not open the side panel") }
+        sidePanel.select(.chapters)
+        app.window.contentView?.layoutSubtreeIfNeeded()
+
+        let listed = try await waitUntil {
+            self.chaptersPane.markerRows.map(\.titleLabel.stringValue) == ["Marker 1", "Marker 2", "Marker 3", "Marker 4"]
+        }
+        if !listed || chaptersPane.markersHeadingLabel.isHidden ||
+            chaptersPane.markersHeadingLabel.stringValue != "INTERVAL MARKERS · 4" ||
+            chaptersPane.markersCaptionLabel.stringValue != "Evenly spaced preview points for media without chapter metadata." ||
+            chaptersPane.markerRows.map(\.timeLabel.stringValue) != ["00:00", "00:30", "01:00", "01:30"] ||
+            !chaptersPane.emptyBox.isHidden || !chaptersPane.chapterRows.isEmpty ||
+            app.osc.previousButton.isEnabled || app.osc.nextButton.isEnabled {
+            failures.append("interval_markers:rows")
+        }
+        observations.append(["name": "interval-markers", "rows": chaptersPane.markerRows.map(\.titleLabel.stringValue),
+                             "heading": chaptersPane.markersHeadingLabel.stringValue])
+        guard chaptersPane.markerRows.count == 4 else { return }
+        chaptersPane.markerRows[2].activate()
+        let jumped = try await waitUntil(timeout: 6) { abs((self.snapshot.timePos ?? -1) - 60) <= 0.6 }
+        if !jumped { failures.append("interval_markers:jump") }
     }
 
     private func chaptersJumpAndArrows() async throws {

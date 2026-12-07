@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView, Command,
+    IntervalMarkerRow,
     CommandEnvelope, DispatchReply, DispatchResult, Query, QueryEnvelope, QueryReply, QueryResult,
 };
 use serde::Serialize;
@@ -34,6 +35,7 @@ const CHECKED: &[&str] = &[
     "reply-failed.json",
     "query-chapters.json",
     "query-reply-chapters.json",
+    "query-reply-chapters-markers.json",
 ];
 
 fn golden<T>(name: &str, expected: T)
@@ -165,6 +167,9 @@ fn chapters_query_and_reply_match_fixtures() {
                     can_next: false,
                     chapters_heading: Some("CHAPTERS · 2".to_owned()),
                     empty_message: None,
+                    markers: Vec::new(),
+                    markers_heading: None,
+                    markers_caption: None,
                     bookmarks: vec![BookmarkRow {
                         time: 42.5,
                         custom_title: Some("Key scene".to_owned()),
@@ -173,6 +178,48 @@ fn chapters_query_and_reply_match_fixtures() {
                     }],
                     bookmarks_heading: Some("BOOKMARKS · 1".to_owned()),
                     bookmark_ticks: vec![42.5 / 120.0],
+                    bookmarks_supported: true,
+                    can_add_bookmark: true,
+                    private_session: false,
+                    privacy_notice: None,
+                },
+            },
+        },
+    );
+}
+
+#[test]
+fn interval_markers_view_matches_its_fixture() {
+    let markers = [0.0, 30.0, 60.0, 90.0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, time)| IntervalMarkerRow {
+            index,
+            time,
+            title: format!("Marker {}", index + 1),
+            time_label: format!("{:02}:{:02}", time as u64 / 60, time as u64 % 60),
+        })
+        .collect();
+    golden(
+        "query-reply-chapters-markers.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::Chapters {
+                view: ChaptersView {
+                    chapters: Vec::new(),
+                    current_index: None,
+                    can_previous: false,
+                    can_next: false,
+                    chapters_heading: None,
+                    empty_message: None,
+                    markers,
+                    markers_heading: Some("INTERVAL MARKERS · 4".to_owned()),
+                    markers_caption: Some(
+                        "Evenly spaced preview points for media without chapter metadata.".to_owned(),
+                    ),
+                    bookmarks: Vec::new(),
+                    bookmarks_heading: Some("BOOKMARKS · 0".to_owned()),
+                    bookmark_ticks: Vec::new(),
                     bookmarks_supported: true,
                     can_add_bookmark: true,
                     private_session: false,

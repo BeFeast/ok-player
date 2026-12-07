@@ -2,7 +2,6 @@
 //! through the session's `chapters` command and query.
 
 use super::*;
-use crate::chapters::EMPTY_CHAPTERS_MESSAGE;
 use crate::protocol::{SeekMode, SeekPrecision};
 
 fn take_forwarded(engine: &Arc<FakeState>) -> Vec<Command> {
@@ -175,10 +174,16 @@ fn bookmarks_add_rename_jump_remove_and_honor_private_session() {
 
     let initial = chapters_view(&session);
     assert!(initial.chapters.is_empty());
+    // Two minutes without chapter metadata: interval markers every 30 s, as on Linux.
     assert_eq!(
-        initial.empty_message.as_deref(),
-        Some(EMPTY_CHAPTERS_MESSAGE)
+        initial
+            .markers
+            .iter()
+            .map(|marker| marker.time)
+            .collect::<Vec<_>>(),
+        [0.0, 30.0, 60.0, 90.0]
     );
+    assert_eq!(initial.empty_message, None);
     assert!(initial.bookmarks.is_empty());
 
     // Add bookmark at current playhead (42.0 s).
