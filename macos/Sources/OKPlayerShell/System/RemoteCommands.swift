@@ -13,6 +13,15 @@ enum RemoteCommand: Equatable {
     case skipForward(seconds: Double)
     case skipBackward(seconds: Double)
     case changePlaybackRate(rate: Double)
+    case changeRepeatMode(RepeatMode)
+    case changeShuffle(enabled: Bool)
+}
+
+/// The session playlist's repeat mode and shuffle, as the system's repeat and
+/// shuffle commands show them.
+struct PlaylistModes: Equatable {
+    var `repeat`: RepeatMode
+    var shuffle: Bool
 }
 
 enum PlaylistStep: Equatable {
@@ -23,6 +32,8 @@ enum PlaylistStep: Equatable {
 /// them. `SessionPlaylist` implements it over the session playlist.
 protocol PlaylistNavigation: AnyObject {
     var position: QueuePosition { get }
+    /// The repeat mode and shuffle the Up Next buttons show.
+    var modes: PlaylistModes { get }
     func canStep(_ step: PlaylistStep) -> Bool
     func step(_ step: PlaylistStep) -> DispatchResult
 }
@@ -63,6 +74,10 @@ enum RemoteCommandMapping {
         case .changePlaybackRate(let rate):
             guard rate.isFinite, rate > 0 else { return .refused }
             return .session(.setSpeed(speed: min(max(rate, rates.lowerBound), rates.upperBound)))
+        case .changeRepeatMode(let mode):
+            return .session(.playlist(action: .setRepeat(mode: mode)))
+        case .changeShuffle(let enabled):
+            return .session(.playlist(action: .setShuffle(enabled: enabled, seed: nil)))
         }
     }
 
@@ -94,18 +109,26 @@ protocol RemoteCommandSource: AnyObject {
     func install(_ handler: @escaping (RemoteCommand) -> MPRemoteCommandHandlerStatus)
     /// Offer or withdraw the next and previous item commands.
     func setPlaylistSteps(next: Bool, previous: Bool)
+    /// Offer the repeat and shuffle commands showing `modes`, or withdraw them (`nil`).
+    func setPlaylistModes(_ modes: PlaylistModes?)
     /// Stop delivering commands.
     func uninstall()
 }
 
 /// Turns remote commands into session commands and keeps Next and Previous offered
-/// only while the playlist has somewhere to go.
+/// only while the playlist has somewhere to go, and repeat and shuffle only while
+/// media is open, showing the session's modes (Linux MPRIS `LoopStatus`, `Shuffle`).
 final class RemoteCommandController {
     private let source: RemoteCommandSource
     private let session: (Command) -> DispatchResult
     var playlist: PlaylistNavigation?
+    /// Media is open; the app follows the session snapshot.
+    var mediaOpen = false
+    /// Off only for the hosted negative control.
+    var acceptsPlaylistModes = true
     private var installed = false
     private var offered: (next: Bool, previous: Bool)?
+    private var offeredModes: PlaylistModes??
 
     init(source: RemoteCommandSource, session: @escaping (Command) -> DispatchResult) {
         self.source = source
@@ -120,6 +143,13 @@ final class RemoteCommandController {
     }
 
     func handle(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
+        switch command {
+        case .changeRepeatMode, .changeShuffle:
+            guard acceptsPlaylistModes else { return .commandFailed }
+            guard mediaOpen else { return .noActionableNowPlayingItem }
+        default:
+            break
+        }
         switch RemoteCommandMapping.route(command) {
         case .session(let sessionCommand):
             return RemoteCommandMapping.status(session(sessionCommand))
@@ -131,20 +161,28 @@ final class RemoteCommandController {
         }
     }
 
-    /// Offer Next and Previous per the playlist; writes only when that changes.
+    /// Offer Next and Previous per the playlist, and repeat and shuffle with the
+    /// session's modes while media is open; writes only what changed.
     func refresh() {
         guard installed else { return }
         let next = playlist?.canStep(.next) ?? false
         let previous = playlist?.canStep(.previous) ?? false
-        if let offered, offered.next == next, offered.previous == previous { return }
-        offered = (next, previous)
-        source.setPlaylistSteps(next: next, previous: previous)
+        if offered?.next != next || offered?.previous != previous {
+            offered = (next, previous)
+            source.setPlaylistSteps(next: next, previous: previous)
+        }
+        let modes = mediaOpen ? playlist?.modes : nil
+        if offeredModes != .some(modes) {
+            offeredModes = .some(modes)
+            source.setPlaylistModes(modes)
+        }
     }
 
     func stop() {
         guard installed else { return }
         installed = false
         offered = nil
+        offeredModes = nil
         source.uninstall()
     }
 }
@@ -189,11 +227,44 @@ final class SystemRemoteCommandSource: RemoteCommandSource {
             guard let event = event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
             return onMain(.changePlaybackRate(rate: Double(event.playbackRate)))
         }
+        add(center.changeRepeatModeCommand, enabled: false) { event in
+            guard let event = event as? MPChangeRepeatModeCommandEvent else { return .commandFailed }
+            return onMain(.changeRepeatMode(Self.repeatMode(event.repeatType)))
+        }
+        add(center.changeShuffleModeCommand, enabled: false) { event in
+            guard let event = event as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
+            return onMain(.changeShuffle(enabled: event.shuffleType != .off))
+        }
     }
 
-    private func add(_ command: MPRemoteCommand,
+    static func repeatMode(_ type: MPRepeatType) -> RepeatMode {
+        switch type {
+        case .one: return .one
+        case .all: return .all
+        default: return .off
+        }
+    }
+
+    static func repeatType(_ mode: RepeatMode) -> MPRepeatType {
+        switch mode {
+        case .off: return .off
+        case .one: return .one
+        case .all: return .all
+        }
+    }
+
+    /// Offered only while media is open, like Next and Previous.
+    func setPlaylistModes(_ modes: PlaylistModes?) {
+        center.changeRepeatModeCommand.isEnabled = modes != nil
+        center.changeShuffleModeCommand.isEnabled = modes != nil
+        guard let modes else { return }
+        center.changeRepeatModeCommand.currentRepeatType = Self.repeatType(modes.repeat)
+        center.changeShuffleModeCommand.currentShuffleType = modes.shuffle ? .items : .off
+    }
+
+    private func add(_ command: MPRemoteCommand, enabled: Bool = true,
                      _ handler: @escaping (MPRemoteCommandEvent?) -> MPRemoteCommandHandlerStatus) {
-        command.isEnabled = true
+        command.isEnabled = enabled
         handlers[ObjectIdentifier(command)] = handler
         targets.append((command, command.addTarget(handler: { event in handler(event) })))
     }
@@ -237,6 +308,8 @@ struct RemoteCommandOffer: Equatable {
             ("skipForward", center.skipForwardCommand), ("skipBackward", center.skipBackwardCommand),
             ("changePlaybackPosition", center.changePlaybackPositionCommand),
             ("changePlaybackRate", center.changePlaybackRateCommand),
+            ("changeRepeatMode", center.changeRepeatModeCommand),
+            ("changeShuffleMode", center.changeShuffleModeCommand),
         ]
         return RemoteCommandOffer(
             enabled: commands.filter { $0.command.isEnabled }.map { $0.name },
@@ -245,13 +318,14 @@ struct RemoteCommandOffer: Equatable {
             playbackRates: center.changePlaybackRateCommand.supportedPlaybackRates.map(\.doubleValue))
     }
 
-    /// The offer while the shell's handlers are installed.
-    static func installed(next: Bool, previous: Bool) -> RemoteCommandOffer {
+    /// The offer while the shell's handlers are installed; `modes` while media is open.
+    static func installed(next: Bool, previous: Bool, modes: Bool = false) -> RemoteCommandOffer {
         let steps = [("nextTrack", next), ("previousTrack", previous)].filter { $0.1 }.map { $0.0 }
         let interval = [RemoteCommandMapping.skipInterval]
         return RemoteCommandOffer(
             enabled: ["play", "pause", "togglePlayPause", "stop"] + steps
-                + ["skipForward", "skipBackward", "changePlaybackPosition", "changePlaybackRate"],
+                + ["skipForward", "skipBackward", "changePlaybackPosition", "changePlaybackRate"]
+                + (modes ? ["changeRepeatMode", "changeShuffleMode"] : []),
             skipForwardIntervals: interval, skipBackwardIntervals: interval,
             playbackRates: RemoteCommandMapping.offeredRates)
     }

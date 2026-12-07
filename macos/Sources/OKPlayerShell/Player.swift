@@ -102,6 +102,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return verification.scenarioID == "system-media-controls"
             || verification.scenarioID == "integration-browser-and-companion"
             || verification.scenarioID == "settings-integration"
+            || verification.scenarioID == "system-repeat-shuffle"
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -392,6 +393,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
         playlist.state = client.store.playlist
         if shouldRunSystemIntegration {
+            system.acceptsRemotePlaylistModes = verification?.control != "remote_playlist_modes_disabled"
             system.playlist = playlist
             system.artworkLoader = { [weak self] request in
                 switch request.mediaKind {
