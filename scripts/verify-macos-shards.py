@@ -90,6 +90,8 @@ MEASURED_TASK_SECONDS = {
     "command-keyboard": 23.8,
     "queue-show": 21.6,
     "command-keyboard-negative": 20.7,
+    "command-companion-space": 12.0,
+    "command-companion-space-negative": 22.0,
     "capture-clean-and-subtitled-negative": 20.0,
     "window-chrome-negative": 19.8,
     "queue-show-negative": 19.6,

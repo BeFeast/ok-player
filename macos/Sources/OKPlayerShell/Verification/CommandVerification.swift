@@ -26,6 +26,8 @@ extension VerifyRun {
             try await checkEscapePriority()
         case .checkTextPriority:
             try await checkTextPriority()
+        case .checkCompanionSpace:
+            try await checkCompanionSpace()
         case .capture:
             guard let name = step.name, let expected = step.expect else {
                 throw VerifyError("Command capture needs a name and expected state")
@@ -34,6 +36,76 @@ extension VerifyRun {
         default:
             throw VerifyError("Unsupported command action \(step.action.rawValue)")
         }
+    }
+
+    /// #1014: Space plays and pauses from Settings, its About page, History and
+    /// Media Information, once per press; a query typed in Settings keeps it.
+    private func checkCompanionSpace() async throws {
+        try await wait("the fixture plays") { self.snapshot.status == .playing }
+        app.showSettings()
+        guard let settings = app.settings.window, settings.isVisible else { throw VerifyError("Settings did not open") }
+        // Settings opens with its empty search field focused; Space still plays and pauses.
+        try await companionToggles(settings, "settings")
+
+        let status = snapshot.status
+        try postSpace(to: settings, repeat: true)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        if snapshot.status != status { failures.append("companion_space:held_repeat") }
+
+        guard settings.makeFirstResponder(settings.searchField),
+              let editor = settings.searchField.currentEditor() as? NSTextView else {
+            throw VerifyError("The Settings search field did not take focus")
+        }
+        editor.insertText("vol", replacementRange: editor.selectedRange())
+        try postSpace(to: settings)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        if snapshot.status != status || !settings.searchField.stringValue.hasSuffix(" ") {
+            failures.append("companion_space:text_keeps_space")
+        }
+        settings.navigate(to: .about)
+        _ = settings.makeFirstResponder(nil)
+        try await companionToggles(settings, "about")
+        settings.close()
+
+        app.history.showHistory()
+        guard let history = app.history.window, history.isVisible else { throw VerifyError("History did not open") }
+        try await companionToggles(history, "history")
+        history.close()
+
+        app.showMediaInformation()
+        guard let information = app.mediaInformationPanel, information.isVisible else {
+            throw VerifyError("Media Information did not open")
+        }
+        try await companionToggles(information, "media_information")
+        information.close()
+    }
+
+    /// Space in `window`, made key, switches playing and paused.
+    private func companionToggles(_ window: NSWindow, _ name: String) async throws {
+        window.makeKeyAndOrderFront(nil)
+        try await wait("\(name) is the key window") { window.isKeyWindow }
+        let before = snapshot.status
+        try postSpace(to: window)
+        let toggled = try await waitUntil {
+            let now = self.snapshot.status
+            return now != before && (now == .playing || now == .paused)
+        }
+        if !toggled { failures.append("companion_space:\(name)") }
+        observations.append(["name": "companion-space-\(name)", "before": before.rawValue,
+                             "after": snapshot.status.rawValue,
+                             "first_responder": window.firstResponder.map { String(describing: type(of: $0)) } ?? ""])
+    }
+
+    /// Queue a Space press for `window`, so it reaches the app's event monitors
+    /// as a real key press does.
+    private func postSpace(to window: NSWindow, repeat isRepeat: Bool = false) throws {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil, characters: " ",
+                                           charactersIgnoringModifiers: " ", isARepeat: isRepeat, keyCode: 49) else {
+            throw VerifyError("Could not make a Space key event")
+        }
+        NSApp.postEvent(event, atStart: false)
     }
 
     private func checkContextIdle() throws {

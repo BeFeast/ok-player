@@ -108,6 +108,8 @@ ACTION_CONTROLS = {
                        ("after-eof", "after-close-menu", "after-close-shortcut", "after-open-another")}),
     "context-idle-and-playback": ("context_clamp_disabled", {"context:work_area_clamp"}),
     "command-keyboard": ("text_priority_disabled", {"keyboard:text_priority"}),
+    "command-companion-space": ("companion_space_disabled", {f"companion_space:{window}" for window in
+                                                             ("settings", "about", "history", "media_information")}),
     "compact-mini": ("compact_snap_disabled", {"compact_mini:corner_snap"}),
     "compact-mini-floor": ("compact_clearance_disabled", {"compact_mini_floor:clearance"}),
     "compact-music": ("music_auto_entry_disabled", {"compact_music:auto_entry"}),

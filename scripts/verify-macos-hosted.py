@@ -48,6 +48,7 @@ CONTROLS = {
     "open-youtube": "youtube_missing_tooling_unhandled",
     "context-idle-and-playback": "context_clamp_disabled",
     "command-keyboard": "text_priority_disabled",
+    "command-companion-space": "companion_space_disabled",
     "about-identity": "about_copy_disabled",
     "about-geometry": "about_owner_cleanup_disabled",
     "welcome-resume-shelf": "history_poster_disabled",

@@ -74,6 +74,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// The idle Welcome view (Continue watching) and the History window.
     lazy var history: HistoryIntegration = HistoryIntegration(app: self)
+    lazy var companionSpace = CompanionSpace(commands: commands)
+    var companionSpaceMonitor: Any?
     /// The registry commands of the menu bar and the window keys (Menu/).
     let commands = PlayerCommands()
     lazy var settings = PlayerSettings(updateDefaults: verification == nil && !smoke ? .standard : nil)
@@ -299,6 +301,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The smoke opens its fixture itself, once it has checked the idle state.
         let smokePath = smoke ? openRouter.takeHeld().first?.path ?? args.first : nil
         registerPlayerCommands()
+        installCompanionSpace()
         let client: SessionClient
         let sessionConfig: SessionConfig
         do {
