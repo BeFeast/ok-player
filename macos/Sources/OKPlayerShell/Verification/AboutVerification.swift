@@ -91,10 +91,13 @@ extension VerifyRun {
     }
 
     /// A frame saved on a display the player is not on (#1011). The hosted Mac
-    /// has one display, so it stands in a frame beside it.
+    /// has one display, so it stands in a frame that mostly hangs past its
+    /// right edge: AppKit pulls a window that is wholly off every display back
+    /// on its own, but leaves one that still shows a strip of its title bar.
     private func frameOffPlayerScreen() throws -> CGRect {
         guard let screen = app.window.screen else { throw VerifyError("The player has no display", blocked: true) }
-        return CGRect(x: screen.frame.maxX + 400, y: screen.frame.midY - 300, width: 940, height: 698)
+        let area = screen.visibleFrame
+        return CGRect(x: area.maxX - 240, y: area.maxY - 560, width: 940, height: 540)
     }
 
     /// One Command-comma from the player, from a cold Settings, while a frame
