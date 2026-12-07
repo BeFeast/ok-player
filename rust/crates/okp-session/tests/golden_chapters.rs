@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView, Command,
-    IntervalMarkerRow,
-    CommandEnvelope, DispatchReply, DispatchResult, Query, QueryEnvelope, QueryReply, QueryResult,
+    CommandEnvelope, DispatchReply, DispatchResult, IntervalMarkerRow, Query, QueryEnvelope,
+    QueryReply, QueryResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -215,7 +215,8 @@ fn interval_markers_view_matches_its_fixture() {
                     markers,
                     markers_heading: Some("INTERVAL MARKERS · 4".to_owned()),
                     markers_caption: Some(
-                        "Evenly spaced preview points for media without chapter metadata.".to_owned(),
+                        "Evenly spaced preview points for media without chapter metadata."
+                            .to_owned(),
                     ),
                     bookmarks: Vec::new(),
                     bookmarks_heading: Some("BOOKMARKS · 0".to_owned()),

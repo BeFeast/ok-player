@@ -384,7 +384,10 @@ mod tests {
         let view = ChaptersView::project(&snapshot, &[], false);
         assert!(view.chapters.is_empty());
         assert_eq!(view.current_index, None);
-        assert!(!view.can_previous, "markers are not chapters for the OSC arrows");
+        assert!(
+            !view.can_previous,
+            "markers are not chapters for the OSC arrows"
+        );
         assert!(!view.can_next);
         assert_eq!(view.chapters_heading, None);
         // The same rule and spacing as the Linux side panel (`chapter_math`).
@@ -398,8 +401,14 @@ mod tests {
         assert_eq!(view.markers[0].time_label, "00:00");
         assert_eq!(view.markers[9].title, "Marker 10");
         assert_eq!(view.markers[9].time_label, "09:00");
-        assert_eq!(view.markers_heading.as_deref(), Some("INTERVAL MARKERS · 10"));
-        assert_eq!(view.markers_caption.as_deref(), Some(INTERVAL_MARKERS_CAPTION));
+        assert_eq!(
+            view.markers_heading.as_deref(),
+            Some("INTERVAL MARKERS · 10")
+        );
+        assert_eq!(
+            view.markers_caption.as_deref(),
+            Some(INTERVAL_MARKERS_CAPTION)
+        );
         assert_eq!(view.empty_message, None, "markers replace the empty state");
         assert!(view.bookmarks_supported);
         assert_eq!(view.bookmarks_heading.as_deref(), Some("BOOKMARKS · 0"));
@@ -416,14 +425,21 @@ mod tests {
         }];
         let view = ChaptersView::project(&chaptered, &[], false);
         assert_eq!(view.chapters.len(), 1);
-        assert!(view.markers.is_empty(), "never mixed with embedded chapters");
+        assert!(
+            view.markers.is_empty(),
+            "never mixed with embedded chapters"
+        );
         assert_eq!(view.markers_heading, None);
         assert_eq!(view.markers_caption, None);
 
         for duration in [Some(8.0), Some(30.0), None] {
             let view = ChaptersView::project(&local_snapshot(Some(1.0), duration), &[], false);
             assert!(view.markers.is_empty(), "{duration:?}");
-            assert_eq!(view.empty_message.as_deref(), Some(EMPTY_CHAPTERS_MESSAGE), "{duration:?}");
+            assert_eq!(
+                view.empty_message.as_deref(),
+                Some(EMPTY_CHAPTERS_MESSAGE),
+                "{duration:?}"
+            );
         }
 
         let idle = ChaptersView::project(&SessionSnapshot::default(), &[], false);
