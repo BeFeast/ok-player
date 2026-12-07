@@ -148,7 +148,7 @@ extension VerifyRun {
             // A held single click would pause after the double-click interval.
             try await Task.sleep(nanoseconds: UInt64((NSEvent.doubleClickInterval + 0.3) * 1_000_000_000))
             if snapshot.status != playing { failures.append("window_drag:no_click") }
-            observations.append(["name": "drag-video", "window_before": dimensions(before),
+            interactionChecks.append(["name": "drag-video", "window_before": dimensions(before),
                                  "window_after": dimensions(window.frame), "playback": snapshot.status.rawValue])
         case .dragScrubber:
             // The scrubber keeps its own drag: it seeks and the window stays.
@@ -158,7 +158,7 @@ extension VerifyRun {
             let start = scrubber.convert(NSPoint(x: scrubber.bounds.midX, y: scrubber.bounds.midY), to: nil)
             try dragPointer(in: window, from: start, by: CGVector(dx: 60, dy: 0))
             if !sameFrame(window.frame, before) { failures.append("window_drag:scrubber_keeps_window") }
-            observations.append(["name": "drag-scrubber", "window_before": dimensions(before),
+            interactionChecks.append(["name": "drag-scrubber", "window_before": dimensions(before),
                                  "window_after": dimensions(window.frame)])
         case .capture:
             guard let name = step.name, let expected = step.expect else { throw VerifyError("Window checkpoint is missing fields") }

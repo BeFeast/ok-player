@@ -154,7 +154,7 @@ extension VerifyRun {
         checkAbout(onPlayerScreen, "\(prefix)_on_player_screen")
         let front = NSApp.orderedWindows.first { $0.isVisible }
         checkAbout(front === settings, "\(prefix)_frontmost")
-        observations.append([
+        interactionChecks.append([
             "name": "\(prefix)-first-activation", "handled_ms": Int((handledSeconds * 1000).rounded()),
             "key": key, "on_player_screen": onPlayerScreen,
             "settings_frame": [settings.frame.minX, settings.frame.minY, settings.frame.width, settings.frame.height],

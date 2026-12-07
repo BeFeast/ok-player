@@ -388,6 +388,9 @@ final class VerifyRun {
     var testWindow: NSWindow?
     var miniOriginal: (frame: CGRect, level: NSWindow.Level, id: Int, media: MediaSource?, client: SessionClient)?
     var miniChecks: [[String: Any]] = []
+    /// Measurements of checks that capture no PNG (#1011, #1012); kept out of
+    /// `checkpoints`, which mirror the scenario's capture steps.
+    var interactionChecks: [[String: Any]] = []
     var lyricsDeepScrollOffset: CGFloat = 0
     var videoRotationVerified = false
     private var visibleCueBottom: CGFloat?
@@ -524,6 +527,7 @@ final class VerifyRun {
         result["subtitle_menu"] = subtitleMenu
         result["track_checks"] = trackChecks.isEmpty ? nil : trackChecks
         result["mini_checks"] = miniChecks.isEmpty ? nil : miniChecks
+        result["interaction_checks"] = interactionChecks.isEmpty ? nil : interactionChecks
         result["copied_about_diagnostics"] = copiedAboutDiagnostics
         do {
             try options.write(result)
