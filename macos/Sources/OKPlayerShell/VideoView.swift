@@ -434,10 +434,13 @@ final class VideoView: NSView {
         guard let origin = current.origin(at: point) else { return }
         drag = current
         if began { onWindowDragBegan?() }
-        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? window.screen
-        let proposed = CGRect(origin: origin, size: window.frame.size)
-        // AppKit's own rule for a dragged title bar: never under the menu bar.
-        window.setFrameOrigin(window.constrainFrameRect(proposed, to: screen).origin)
+        // As with a dragged title bar, the window may leave the screen at the
+        // sides and bottom but its top never goes under the menu bar.
+        var target = origin
+        if let area = (NSScreen.screens.first { $0.frame.contains(point) } ?? window.screen)?.visibleFrame {
+            target.y = min(target.y, area.maxY - window.frame.height)
+        }
+        window.setFrameOrigin(target)
     }
 
     override func mouseUp(with event: NSEvent) {
