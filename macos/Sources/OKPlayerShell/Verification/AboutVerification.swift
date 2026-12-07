@@ -90,14 +90,22 @@ extension VerifyRun {
         checkAbout(NSApp.windows.filter { $0.isVisible && $0 is SettingsWindow }.count == 1, "one_settings_window")
     }
 
-    /// A frame saved on a display the player is not on (#1011). The hosted Mac
-    /// has one display, so it stands in a frame that mostly hangs past its
-    /// right edge: AppKit pulls a window that is wholly off every display back
-    /// on its own, but leaves one that still shows a strip of its title bar.
+    /// The player's display in this scenario (#1011). The hosted Mac has one
+    /// display, and AppKit pulls any window that leaves it back on its own, so
+    /// the left 640 points of it stand in for the player's display and the
+    /// rest for the other one.
+    private func playerDisplay() throws -> CGRect {
+        guard let screen = app.window.screen else { throw VerifyError("The player has no display", blocked: true) }
+        let area = screen.visibleFrame
+        return CGRect(x: area.minX, y: area.minY, width: min(640, area.width), height: area.height)
+    }
+
+    /// A Settings frame saved on the other display: against the right edge,
+    /// mostly outside `playerDisplay()`, wholly on the real screen.
     private func frameOffPlayerScreen() throws -> CGRect {
         guard let screen = app.window.screen else { throw VerifyError("The player has no display", blocked: true) }
         let area = screen.visibleFrame
-        return CGRect(x: area.maxX - 240, y: area.maxY - 560, width: 940, height: 540)
+        return CGRect(x: area.maxX - 620, y: area.maxY - 480, width: 620, height: 480)
     }
 
     /// One Command-comma from the player, from a cold Settings, while a frame
@@ -107,6 +115,8 @@ extension VerifyRun {
         guard app.settings.window == nil else { throw VerifyError("Settings was already open before the first action") }
         app.settings.verificationSavedFrame = try frameOffPlayerScreen()
         app.settings.anchorsToPlayerScreen = options.control != "settings_screen_anchor_disabled"
+        let display = try playerDisplay()
+        app.settings.playerScreenFrame = { display }
         app.window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         try await wait("the player window is key before Command-comma") { self.app.window.isKeyWindow }
@@ -148,12 +158,13 @@ extension VerifyRun {
             guard let settings = self.app.settings.window else { return false }
             return settings.isVisible && settings.isKeyWindow && NSApp.keyWindow === settings
         }
-        guard let settings = app.settings.window, let screen = app.window.screen else {
+        guard let settings = app.settings.window else {
             checkAbout(false, "\(prefix)_first_key")
             return
         }
+        let display = try playerDisplay()
         checkAbout(key && (page == nil || settings.selectedPage == page), "\(prefix)_first_key")
-        let onPlayerScreen = screen.visibleFrame.insetBy(dx: -1, dy: -1).contains(settings.frame)
+        let onPlayerScreen = display.insetBy(dx: -1, dy: -1).contains(settings.frame)
         checkAbout(onPlayerScreen, "\(prefix)_on_player_screen")
         let front = NSApp.orderedWindows.first { $0.isVisible }
         checkAbout(front === settings, "\(prefix)_frontmost")
@@ -161,8 +172,7 @@ extension VerifyRun {
             "name": "\(prefix)-first-activation", "handled_ms": Int((handledSeconds * 1000).rounded()),
             "key": key, "on_player_screen": onPlayerScreen,
             "settings_frame": [settings.frame.minX, settings.frame.minY, settings.frame.width, settings.frame.height],
-            "player_screen": [screen.visibleFrame.minX, screen.visibleFrame.minY,
-                              screen.visibleFrame.width, screen.visibleFrame.height],
+            "player_display": [display.minX, display.minY, display.width, display.height],
             "selected_page": settings.selectedPage.rawValue,
         ])
     }
