@@ -8,6 +8,8 @@ final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
     private let list = NSStackView()
     private var rows: [ShortcutSettingsRow] = []
     private weak var recorder: ShortcutRecorderButton?
+    /// A recorder is waiting for a key.
+    var isRecording: Bool { recorder != nil }
     private var monitor: Any?
     var onEdit: ((ShortcutEdit) -> Void)?
 
