@@ -279,7 +279,8 @@ def read_scenario(path):
                "save_video_private_and_local",
                "audio_settings_edit", "audio_settings_reopen",
                "media_information_open", "media_information_tab", "media_information_resize",
-               "media_information_copy", "media_information_switch"}
+               "media_information_copy", "media_information_switch",
+               "check_unity_reset"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
