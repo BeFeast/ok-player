@@ -214,6 +214,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         osc.moreActions = { [weak self] in self?.oscMenuActions() ?? [] }
         osc.collapsesSlots = verification?.control != "slot_collapse_disabled"
         osc.acceptsVolumeWheel = verification?.control != "volume_wheel_disabled"
+        osc.acceptsUnityReset = verification?.control != "volume_unity_reset_disabled"
         miniPlayer.install(in: root, video: videoArea, above: osc, status: statusLayer, controller: behaviour)
         miniPlayer.snapsToCorners = verification?.control != "compact_snap_disabled"
         miniPlayer.liftsSubtitles = verification?.control != "compact_clearance_disabled"

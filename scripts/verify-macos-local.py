@@ -37,6 +37,9 @@ TRANSPORT_CONTROLS = {
     "osc-layout": ("slot_collapse_disabled", {"osc_layout:narrow", "osc_layout:floor", "osc_layout:more"}),
     "osc-idle-and-pins": ("panel_pin_disabled", {"osc_idle_and_pins:panel"}),
     "osc-volume-speed": ("volume_wheel_disabled", {"osc_volume_speed:wheel"}),
+    "osc-volume-reset": ("volume_unity_reset_disabled", {"osc_volume_reset:speaker_boosted",
+                                                         "osc_volume_reset:speaker_muted",
+                                                         "osc_volume_reset:slider"}),
     "osc-status": ("copy_details_disabled", {"osc_status:copy_details"}),
     "osc-seek-and-ab": ("ab_loop_disabled", {"osc_seek_and_ab:ab_loop"}),
 }

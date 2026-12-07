@@ -26,6 +26,7 @@ CONTROLS = {
     "osc-layout": "slot_collapse_disabled",
     "osc-idle-and-pins": "panel_pin_disabled",
     "osc-volume-speed": "volume_wheel_disabled",
+    "osc-volume-reset": "volume_unity_reset_disabled",
     "osc-status": "copy_details_disabled",
     "settings-shell-appearance": "appearance_persistence_disabled",
     "settings-playback": "playback_persistence_disabled",

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "osc-volume-reset",
+  "fixture": "01-h264-1080p24-tone.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [
+    {"action": "open"},
+    {"action": "size_osc", "width": 1120},
+    {"action": "show_volume"},
+    {"action": "check_unity_reset"},
+    {"action": "show_volume"},
+    {"action": "capture", "name": "unity", "expect": "volume"}
+  ]
+}
