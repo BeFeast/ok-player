@@ -220,9 +220,15 @@ final class TransportOverlayTests: XCTestCase {
                        modifiers: NSEvent.ModifierFlags = [.option]) throws -> Bool {
         window.layoutIfNeeded()
         let point = view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
-        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: modifiers,
-                                                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                                                     eventNumber: 0, clickCount: 1, pressure: 1))
+        func press(at location: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: modifiers,
+                                             timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                             eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        var event = try press(at: point)
+        // The window is never shown, so AppKit may not resolve the event's window;
+        // the overlay then reads the location in screen coordinates, as for a CGEvent.
+        if event.window == nil { event = try press(at: window.convertPoint(toScreen: point)) }
         return overlay.handleWindowInput(event)
     }
 
