@@ -104,6 +104,8 @@ MEASURED_TASK_SECONDS = {
     "compact-mini-floor": 17.2,
     "osc-layout": 17.2,
     "osc-volume-speed": 17.1,
+    "osc-volume-reset": 17.0,
+    "osc-volume-reset-negative": 22.0,
     "compact-mini-floor-negative": 17.0,
     "bookmarks": 16.8,
     "window-fullscreen": 16.3,

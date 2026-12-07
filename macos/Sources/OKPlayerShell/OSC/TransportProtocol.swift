@@ -25,6 +25,10 @@ struct TransportView: Codable, Equatable {
 }
 
 struct VolumeView: Codable, Equatable {
+    /// Audible unity, the level the 100 % mark stands for: okp-core
+    /// `volume::UNITY_VOLUME`.
+    static let unityLevel: Double = 100
+
     /// Percent, 0 to `max`.
     var level: Double
     var max: Double

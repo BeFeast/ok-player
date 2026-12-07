@@ -213,4 +213,84 @@ final class TransportOverlayTests: XCTestCase {
         overlay.muteButton.performClick(nil)
         XCTAssertEqual(dispatched, [.toggleMute])
     }
+
+    /// A left press over `view` at `fraction` of its width, offered to the overlay
+    /// first, as the player window does before AppKit's own dispatch.
+    private func press(_ view: NSView, at fraction: CGFloat = 0.5,
+                       modifiers: NSEvent.ModifierFlags = [.option]) throws -> Bool {
+        window.layoutIfNeeded()
+        let point = view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
+        return try press(atWindowPoint: point, modifiers: modifiers)
+    }
+
+    private func press(atWindowPoint point: NSPoint, modifiers: NSEvent.ModifierFlags = [.option]) throws -> Bool {
+        func press(at location: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: modifiers,
+                                             timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                             eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        var event = try press(at: point)
+        // The window is never shown, so AppKit may not resolve the event's window;
+        // the overlay then reads the location in screen coordinates, as for a CGEvent.
+        if event.window == nil { event = try press(at: window.convertPoint(toScreen: point)) }
+        return overlay.handleWindowInput(event)
+    }
+
+    /// The controls shown over playing media, with the volume capsule installed
+    /// in the window as the player does.
+    private func showControls() {
+        overlay.installVolume(in: window.contentView!, above: overlay)
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        dispatched = []
+    }
+
+    func testOptionClickOnTheSpeakerSetsExactlyUnityInsteadOfMuting() throws {
+        showControls()
+        XCTAssertTrue(try press(overlay.muteButton), "the overlay takes the press before the button")
+        XCTAssertEqual(dispatched, [.setVolume(volume: 100)])
+        XCTAssertFalse(overlay.volumeCapsule.isHidden, "the capsule shows the new level")
+    }
+
+    func testOptionClickOnTheOpenSliderSetsExactlyUnityInsteadOfItsPosition() throws {
+        showControls()
+        overlay.openVolume()
+        XCTAssertTrue(try press(overlay.volumeSlider, at: 0.25))
+        XCTAssertEqual(dispatched, [.setVolume(volume: 100)])
+    }
+
+    /// Negative control: without Option the press is the control's own, so the
+    /// speaker still mutes and the slider still follows the pointer.
+    func testAPlainPressStaysWithTheSpeakerAndTheSlider() throws {
+        showControls()
+        XCTAssertFalse(try press(overlay.muteButton, modifiers: []))
+        XCTAssertFalse(try press(overlay.muteButton, modifiers: [.command]))
+        XCTAssertTrue(dispatched.isEmpty)
+        overlay.muteButton.performClick(nil)
+        XCTAssertEqual(dispatched, [.toggleMute])
+        overlay.openVolume()
+        XCTAssertFalse(try press(overlay.volumeSlider, at: 0.25, modifiers: []))
+        XCTAssertEqual(dispatched, [.toggleMute])
+    }
+
+    func testOptionClickIsLeftAloneAwayFromTheVolumeHiddenOrDisconnected() throws {
+        showControls()
+        // Over the video, well above the controls.
+        let video = overlay.convert(NSPoint(x: overlay.bounds.midX, y: overlay.bounds.maxY - 12), to: nil)
+        XCTAssertFalse(try press(atWindowPoint: video), "Option-click over the video is not a volume reset")
+        overlay.acceptsUnityReset = false
+        XCTAssertFalse(try press(overlay.muteButton))
+        overlay.acceptsUnityReset = true
+        // The session projects controls that take no clicks.
+        reply.osc.revealed.hitTestable = false
+        reply.osc.hidden.hitTestable = false
+        overlay.sessionChanged(snapshot(.paused, duration: 4000))
+        XCTAssertFalse(try press(overlay.muteButton), "controls without hit-testing take no clicks")
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
+    func testTheSpeakerTooltipNamesTheGestureAndTheLabelStaysPlain() {
+        showControls()
+        XCTAssertEqual(overlay.muteButton.toolTip, "Mute (M) · Option-click: 100%")
+        XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Mute")
+    }
 }
