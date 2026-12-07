@@ -246,7 +246,7 @@ extension VerifyRun {
     /// window, as AppKit would. The release is queued first, so a control that
     /// tracks the press (the negative control) ends its tracking on it.
     private func optionClick(_ view: NSView, at fraction: CGFloat) throws {
-        let window = app.window
+        guard let window = app.window else { throw VerifyError("The player window is unavailable") }
         let point = view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [.option],
