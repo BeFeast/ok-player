@@ -148,6 +148,8 @@ MEASURED_TASK_SECONDS = {
     "ok-player-links": 6.0,
     "system-media-controls": 5.7,
     "system-media-controls-negative": 5.2,
+    "system-repeat-shuffle": 6.0,
+    "system-repeat-shuffle-negative": 14.0,
     "history-remove-trash-clear-negative": 5.1,
     "tagged-sidecars": 5.0,
 }

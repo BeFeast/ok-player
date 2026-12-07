@@ -126,6 +126,9 @@ ACTION_CONTROLS = {
     "karaoke-history": ("karaoke_history_badge_hidden", {"karaoke_history:badge_shown"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
     "system-media-controls": ("system_media_controls_disabled", {"system_media_controls:now_playing_and_remote"}),
+    "system-repeat-shuffle": ("remote_playlist_modes_disabled", {
+        "system_repeat_shuffle:repeat_all", "system_repeat_shuffle:repeat_one",
+        "system_repeat_shuffle:shuffle_true"}),
     "integration-browser-and-companion": (
         "integration_status_misreported",
         {"integration_browser_and_companion:truthful_file_associations"},
@@ -283,7 +286,7 @@ def read_scenario(path):
                "audio_settings_edit", "audio_settings_reopen",
                "media_information_open", "media_information_tab", "media_information_resize",
                "media_information_copy", "media_information_switch",
-               "check_unity_reset", "check_companion_space", "check_queue_clear"}
+               "check_unity_reset", "check_companion_space", "check_queue_clear", "integration_media_modes"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",

@@ -32,6 +32,12 @@ final class FakeRemoteCommandSource: RemoteCommandSource {
         offeredSteps.append((next, previous))
     }
 
+    private(set) var offeredModes: [PlaylistModes?] = []
+
+    func setPlaylistModes(_ modes: PlaylistModes?) {
+        offeredModes.append(modes)
+    }
+
     func uninstall() {
         handler = nil
         uninstalls += 1
@@ -89,6 +95,7 @@ final class FakePlaylist: PlaylistNavigation {
     var position = QueuePosition(index: 1, count: 3)
     var canGoNext = true
     var canGoPrevious = true
+    var modes = PlaylistModes(repeat: .off, shuffle: false)
     private(set) var steps: [PlaylistStep] = []
 
     func canStep(_ step: PlaylistStep) -> Bool {
