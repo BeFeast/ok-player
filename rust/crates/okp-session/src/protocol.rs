@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::advanced_settings::AdvancedSettingsView;
 pub use crate::audio_settings::{AudioDeviceRow, AudioSettingsAction, AudioSettingsView};
 pub use crate::chapters::{
-    BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView,
+    BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView, IntervalMarkerRow,
 };
 pub use crate::clip_export::{
     ClipExportAction, ClipExportActionResult, ClipExportJobState, ClipExportJobView, ClipExportView,

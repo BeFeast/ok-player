@@ -170,4 +170,49 @@ final class ChaptersTests: XCTestCase {
         controller.refreshChapters()
         XCTAssertEqual(chaptersUpdates.last?.canNext, false)
     }
+
+    func testIntervalMarkersReplyDecodesAndRoundTripsGoldenFixture() throws {
+        let name = "chapters/query-reply-chapters-markers.json"
+        let reply = try GoldenFixtures.decode(QueryReply.self, name)
+        guard case .chapters(let view) = reply.result else { return XCTFail("expected chapters query reply") }
+        XCTAssertTrue(view.chapters.isEmpty)
+        XCTAssertEqual(view.markers.map(\.time), [0, 30, 60, 90])
+        XCTAssertEqual(view.markers.map(\.title), ["Marker 1", "Marker 2", "Marker 3", "Marker 4"])
+        XCTAssertEqual(view.markersHeading, "INTERVAL MARKERS · 4")
+        XCTAssertEqual(view.markersCaption, "Evenly spaced preview points for media without chapter metadata.")
+        XCTAssertNil(view.emptyMessage)
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
+    }
+
+    func testChaptersPaneListsIntervalMarkersAndAClickSeeksToOne() throws {
+        _ = NSApplication.shared
+        let pane = ChaptersPane()
+        var dispatched: [Command] = []
+        pane.dispatch = { dispatched.append($0) }
+        let reply = try GoldenFixtures.decode(QueryReply.self, "chapters/query-reply-chapters-markers.json")
+        guard case .chapters(let view) = reply.result else { return XCTFail("expected chapters query reply") }
+        pane.show(view, source: MediaSource(kind: .local, location: "/Users/example/Movies/long.mp4"), thumbnails: nil)
+
+        XCTAssertFalse(pane.markersHeadingLabel.isHidden)
+        XCTAssertEqual(pane.markersHeadingLabel.stringValue, "INTERVAL MARKERS · 4")
+        XCTAssertFalse(pane.markersCaptionLabel.isHidden)
+        XCTAssertTrue(pane.emptyBox.isHidden, "markers replace the empty state")
+        XCTAssertTrue(pane.chapterRows.isEmpty, "markers are not chapters")
+        XCTAssertEqual(pane.markerRows.map(\.titleLabel.stringValue), ["Marker 1", "Marker 2", "Marker 3", "Marker 4"])
+        XCTAssertEqual(pane.markerRows[2].timeLabel.stringValue, "01:00")
+        pane.markerRows[2].activate()
+        XCTAssertEqual(dispatched, [.seek(seconds: 60, mode: .absolute, precision: .exact)])
+    }
+
+    /// Negative control: a view without markers shows the empty state and no marker rows.
+    func testChaptersPaneWithoutMarkersKeepsTheEmptyState() {
+        _ = NSApplication.shared
+        let pane = ChaptersPane()
+        pane.show(ChaptersView(emptyMessage: "No chapters. Add a bookmark to mark moments."),
+                  source: nil, thumbnails: nil)
+        XCTAssertTrue(pane.markersHeadingLabel.isHidden)
+        XCTAssertTrue(pane.markersCaptionLabel.isHidden)
+        XCTAssertTrue(pane.markerRows.isEmpty)
+        XCTAssertFalse(pane.emptyBox.isHidden)
+    }
 }

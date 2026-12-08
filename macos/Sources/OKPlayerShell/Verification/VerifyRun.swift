@@ -62,6 +62,7 @@ struct VerificationOptions {
         case "queue-clear": "queue_clear_disabled"
         case "queue-modes-m3u": "auto_advance_toggle_disabled"
         case "chapters-panel": "chapter_arrows_disabled"
+        case "chapters-interval-markers": "interval_markers_disabled"
         case "chapter-thumbnails": "seek_preview_stale_guard_disabled"
         case "bookmarks": "bookmark_private_guard_disabled"
         case "osc-seek-and-ab": "ab_loop_disabled"
@@ -224,6 +225,7 @@ struct VerificationScenario: Decodable {
         case openQueueModes = "open_queue_modes", checkQueueRepeatOne = "check_queue_repeat_one"
         case checkQueueShuffleAll = "check_queue_shuffle_all", checkQueueShuffleEofAndM3u = "check_queue_shuffle_eof_and_m3u"
         case chaptersOpenPopulated = "chapters_open_populated", chaptersJumpAndArrows = "chapters_jump_and_arrows"
+        case chaptersIntervalMarkers = "chapters_interval_markers"
         case chaptersFolderPageKeys = "chapters_folder_page_keys"
         case bookmarksAddRenameAndJump = "bookmarks_add_rename_and_jump"
         case bookmarksReopenPrivateDeleteAndUnwritable = "bookmarks_reopen_private_delete_and_unwritable"
@@ -472,7 +474,8 @@ final class VerifyRun {
                 else if scenario.id == "settings-updates-route" { try await performUpdatesRouteStep(step) }
                 else if scenario.id.hasPrefix("about-") { try await performAboutStep(step) }
                 else if scenario.id == "queue-modes-m3u" { try await performQueueModesStep(step) }
-                else if scenario.id == "chapters-panel" || scenario.id == "bookmarks" { try await performChaptersStep(step) }
+                else if scenario.id == "chapters-panel" || scenario.id == "bookmarks"
+                    || scenario.id == "chapters-interval-markers" { try await performChaptersStep(step) }
                 else if scenario.id.hasPrefix("queue-") { try await performQueueStep(step) }
                 else if scenario.id.hasSuffix("-switcher") { try await performTrackStep(step) }
                 else if scenario.id == "welcome-return" { try await performWelcomeReturnStep(step) }

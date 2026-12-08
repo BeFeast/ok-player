@@ -1,20 +1,24 @@
 import AppKit
 
 /// The Chapters & Bookmarks tab inside the side panel. Renders the session's projected
-/// `ChaptersView` verbatim: embedded chapters with current-chapter highlight, honest
-/// empty state without invented markers, and persistent named bookmarks with thumbnails.
+/// `ChaptersView` verbatim: embedded chapters with current-chapter highlight, the
+/// session's interval markers for media without chapters (a click seeks there), the
+/// empty state, and persistent named bookmarks with thumbnails.
 final class ChaptersPane: NSView {
     var dispatch: ((Command) -> Void)?
     weak var focusReturn: NSView?
 
     private(set) var view = ChaptersView()
     private(set) var chapterRows: [ChapterRowView] = []
+    private(set) var markerRows: [ChapterRowView] = []
     private(set) var bookmarkRows: [BookmarkRowView] = []
     private(set) var editingBookmarkTime: Double?
     private(set) var errorMessage: String?
 
     let scrollView = NSScrollView()
     let chaptersHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
+    let markersHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
+    let markersCaptionLabel = NSTextField(wrappingLabelWithString: "")
     let emptyBox = EmptyChaptersCardView()
     let emptyLabel = NSTextField(wrappingLabelWithString: "")
     let bookmarksHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
@@ -25,6 +29,7 @@ final class ChaptersPane: NSView {
     private let documentView = FlippedDocumentView()
     private let stack = NSStackView()
     private let chaptersContainer = NSStackView()
+    private let markersContainer = NSStackView()
     private let bookmarksContainer = NSStackView()
     private var activeSourcePath: String?
     private weak var thumbnails: BookmarkThumbnails?
@@ -89,6 +94,12 @@ final class ChaptersPane: NSView {
 
         rebuildChapters()
 
+        markersHeadingLabel.stringValue = view.markersHeading ?? ""
+        markersHeadingLabel.isHidden = view.markersHeading == nil
+        markersCaptionLabel.stringValue = view.markersCaption ?? ""
+        markersCaptionLabel.isHidden = view.markersCaption == nil
+        rebuildMarkers()
+
         bookmarksHeadingLabel.stringValue = view.bookmarksHeading ?? ""
         bookmarksHeadingLabel.isHidden = !view.bookmarksSupported
 
@@ -132,6 +143,38 @@ final class ChaptersPane: NSView {
             chapterRows.append(rowView)
             chaptersContainer.addArrangedSubview(rowView)
             rowView.widthAnchor.constraint(equalTo: chaptersContainer.widthAnchor).isActive = true
+        }
+    }
+
+    private func rebuildMarkers() {
+        for existing in markersContainer.arrangedSubviews {
+            markersContainer.removeArrangedSubview(existing)
+            existing.removeFromSuperview()
+        }
+        markerRows.removeAll()
+        markersContainer.isHidden = view.markers.isEmpty
+        for marker in view.markers {
+            let row = ChapterRow(index: marker.index, time: marker.time, title: marker.title,
+                                 timeLabel: marker.timeLabel, isCurrent: false)
+            let rowView = ChapterRowView(row: row)
+            rowView.setAccessibilityIdentifier("interval-marker-row-\(marker.index)")
+            rowView.toolTip = "Jump to this interval marker"
+            let time = marker.time
+            rowView.onActivate = { [weak self] _ in
+                self?.dispatch?(.seek(seconds: time, mode: .absolute, precision: .exact))
+            }
+            if let path = activeSourcePath, let thumbnails {
+                if let cached = thumbnails.cachedImage(path: path, time: time) {
+                    rowView.setThumbnail(cached)
+                } else {
+                    thumbnails.request(path: path, time: time) { [weak rowView] image in
+                        rowView?.setThumbnail(image)
+                    }
+                }
+            }
+            markerRows.append(rowView)
+            markersContainer.addArrangedSubview(rowView)
+            rowView.widthAnchor.constraint(equalTo: markersContainer.widthAnchor).isActive = true
         }
     }
 
@@ -208,6 +251,13 @@ final class ChaptersPane: NSView {
         chaptersContainer.spacing = 4
         chaptersContainer.translatesAutoresizingMaskIntoConstraints = false
 
+        markersContainer.orientation = .vertical
+        markersContainer.alignment = .leading
+        markersContainer.spacing = 4
+        markersContainer.translatesAutoresizingMaskIntoConstraints = false
+        markersCaptionLabel.font = .systemFont(ofSize: 11.5)
+        markersCaptionLabel.textColor = UpNextMaterial.muted
+
         bookmarksContainer.orientation = .vertical
         bookmarksContainer.alignment = .leading
         bookmarksContainer.spacing = 4
@@ -231,6 +281,9 @@ final class ChaptersPane: NSView {
         let views: [NSView] = [
             chaptersHeadingLabel,
             chaptersContainer,
+            markersHeadingLabel,
+            markersCaptionLabel,
+            markersContainer,
             emptyBox,
             bookmarksHeadingLabel,
             privacyBanner,
@@ -241,11 +294,13 @@ final class ChaptersPane: NSView {
         for subview in views {
             subview.translatesAutoresizingMaskIntoConstraints = false
             stack.addArrangedSubview(subview)
-            if subview !== chaptersHeadingLabel && subview !== bookmarksHeadingLabel {
+            if subview !== chaptersHeadingLabel && subview !== bookmarksHeadingLabel && subview !== markersHeadingLabel {
                 subview.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
         stack.setCustomSpacing(12, after: chaptersContainer)
+        stack.setCustomSpacing(4, after: markersHeadingLabel)
+        stack.setCustomSpacing(12, after: markersContainer)
         stack.setCustomSpacing(12, after: emptyBox)
         stack.setCustomSpacing(10, after: bookmarksContainer)
 
