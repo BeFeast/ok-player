@@ -250,7 +250,7 @@ fn load_media_url_with_intent(
         return;
     }
 
-    save_current_progress(state, false);
+    save_current_progress(state);
 
     let result = {
         let state = state.borrow();
@@ -314,7 +314,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return true;
     };
 
-    save_current_progress(state, false);
+    save_current_progress(state);
     let path = cached.path.clone();
     let result = {
         let state = state.borrow();
@@ -356,7 +356,7 @@ pub(crate) fn load_media_path_internal(
     }
     if save_previous {
         note_window_open(state);
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -458,7 +458,7 @@ pub(crate) fn load_media_path_with_playlist(
         return false;
     }
     if save_previous {
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -560,7 +560,7 @@ pub(crate) fn load_media_url_with_playlist(
         return false;
     }
     if save_previous {
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -1495,7 +1495,9 @@ pub(crate) fn speed_matches(left: f64, right: f64) -> bool {
     (left - right).abs() < 0.005
 }
 
-pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: bool) {
+/// Save where the current media is, with its per-file choices. A sample never marks the
+/// media finished: end of file is recorded by [`finish_current_progress`] alone (#766).
+pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     let snapshot = {
         let state = state.borrow();
         let Some(source) = current_history_source(&state) else {
@@ -1567,7 +1569,7 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: 
             &source.history_key(),
             position,
             duration,
-            finished,
+            false,
         );
     }
 }

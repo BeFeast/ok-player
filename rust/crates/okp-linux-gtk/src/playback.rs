@@ -1035,7 +1035,7 @@ pub(crate) fn close_current_media(
         return false;
     }
 
-    save_current_progress(state, false);
+    save_current_progress(state);
 
     let result = {
         let state = state.borrow();

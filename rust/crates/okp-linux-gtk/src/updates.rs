@@ -756,7 +756,7 @@ pub(crate) fn restart_into_installed_build(
         status_toast.show("Could not restart OK Player");
         return;
     };
-    save_current_progress(state, false);
+    save_current_progress(state);
     let spawned = Command::new(path)
         .env(RESTART_AWAIT_PRIMARY, "1")
         .stdin(Stdio::null())
@@ -1819,7 +1819,7 @@ fn run_update_download(state: Rc<RefCell<PlayerState>>, status_toast: Rc<StatusT
         refresh_linux_update_views(&state);
         return;
     };
-    save_current_progress(&state, false);
+    save_current_progress(&state);
 
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1886,7 +1886,7 @@ pub(crate) fn start_update_apply(state: Rc<RefCell<PlayerState>>, status_toast: 
         refresh_linux_update_views(&state);
         return;
     };
-    save_current_progress(&state, false);
+    save_current_progress(&state);
 
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1959,7 +1959,7 @@ pub(crate) fn restart_for_pending_update(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
 ) {
-    save_current_progress(state, false);
+    save_current_progress(state);
     if !close_player_window() {
         eprintln!("Could not close the player window to finish the update restart");
         status_toast.show("Could not restart OK Player");

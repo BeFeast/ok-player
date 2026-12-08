@@ -384,7 +384,7 @@ pub(crate) fn connect_progress_persistence(
 ) {
     let timer_state = Rc::clone(&state);
     glib::timeout_add_local(Duration::from_secs(10), move || {
-        save_current_progress(&timer_state, false);
+        save_current_progress(&timer_state);
         glib::ControlFlow::Continue
     });
 
@@ -399,7 +399,7 @@ pub(crate) fn connect_progress_persistence(
             eprintln!("window close lifecycle: close-request");
         }
         close_companion_windows(&close_state);
-        save_current_progress(&close_state, false);
+        save_current_progress(&close_state);
         shutdown_replay_cache(&close_state);
         let save_worker = shutdown_save_video(&close_state);
         // Unmap before any destroy-path libmpv work. After minimize + secondary
