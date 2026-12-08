@@ -1300,11 +1300,14 @@ mod tests {
         history.record_sample(&playing, Some((10.0, 600.0)), false, title());
         history.save().expect("save after clear");
         assert_eq!(history.entry_count(), 0);
-        assert_eq!(HistoryStore::open_path(history_path.clone()).entry_count(), 0);
+        assert_eq!(
+            HistoryStore::open_path(history_path.clone()).entry_count(),
+            0
+        );
 
         // Another file still records.
-        history.record_sample(&other, Some((30.0, 600.0)), false, title());
-        assert_eq!(history.resume_position_for_source(&other), Some(30.0));
+        history.record_sample(&other, Some((90.0, 600.0)), false, title());
+        assert_eq!(history.resume_position_for_source(&other), Some(90.0));
 
         // The user opens the cleared file again: it records from then on.
         history.begin_source_open(&playing, HistoryOpenIntent::Explicit);
