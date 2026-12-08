@@ -340,6 +340,63 @@ mod tests {
     }
 
     #[test]
+    fn unknown_duration_rows_rank_by_recency_but_never_resume() {
+        // #796: an entry without a usable duration (live stream, length never read) is
+        // listed like any other row, by recency, with the "Duration unknown" label and no
+        // progress fill; it never offers a resume point however far it was played.
+        let history = history([
+            (
+                "https://live.example.test/channel.m3u8",
+                entry(1800.0, 0.0, false, 40),
+            ),
+            ("/media/progress.mkv", entry(240.0, 600.0, false, 30)),
+            ("/media/nan.mkv", entry(90.0, f64::NAN, false, 20)),
+            ("/media/finished.mkv", entry(0.0, 600.0, true, 10)),
+        ]);
+
+        let WelcomeShelf::Items(shelf) = select(&history, 10) else {
+            panic!("expected shelf items");
+        };
+        let rows = search(&history, "");
+        let paths = |items: &[HistoryItem]| {
+            items
+                .iter()
+                .map(|item| item.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&shelf),
+            paths(&rows),
+            "shelf and History list the same rows"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|item| (
+                    item.title.as_str(),
+                    item.state_kind,
+                    item.state_label.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("channel", HistoryStateKind::Barely, "Duration unknown"),
+                ("progress", HistoryStateKind::Progress, "6m left"),
+                ("nan", HistoryStateKind::Barely, "Duration unknown"),
+                ("finished", HistoryStateKind::Finished, "Finished"),
+            ]
+        );
+        assert_eq!(rows[0].progress, 0.0);
+        assert_eq!(rows[2].progress, 0.0);
+        for (path, entry) in &history.files {
+            let unknown = !(entry.duration.is_finite() && entry.duration > 0.0);
+            if unknown {
+                assert!(!is_resumable(entry), "{path} must not resume");
+                assert_eq!(history.resume_position(path), None, "{path}");
+            }
+        }
+        assert_eq!(history.resume_position("/media/progress.mkv"), Some(240.0));
+    }
+
+    #[test]
     fn persisted_items_remain_readable_while_private_recording_is_active() {
         let history = history([
             ("/media/a.mkv", entry(120.0, 600.0, false, 40)),
