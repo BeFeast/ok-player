@@ -5415,6 +5415,7 @@ fn load_selected_local_paths_preserves_folder_playlist_for_single_media() {
     let state = Rc::new(RefCell::new(PlayerState::default()));
 
     assert!(load_selected_local_paths(&state, vec![second.clone()]));
+    settle_folder_up_next(&state);
 
     let state_ref = state.borrow();
     assert_eq!(state_ref.current_file, Some(second.clone()));

@@ -1025,6 +1025,7 @@ mod tests {
             let y = playing.clip("show", "Y.mkv");
             let target = playing.clip("elsewhere", "T.mkv");
             load_media_path(&playing.state, x.clone());
+            settle_folder_up_next(&playing.state);
             assert_eq!(playing.playlist(), [local(&x), local(&y)]);
             playing.forward_link(&path_link(action, &target, ""));
             settle(&context, &playing.delivery);
@@ -1068,6 +1069,7 @@ mod tests {
         let b = player.clip("show", "B.mkv");
         player.forward_link(&path_link("open", &b, "&t=1:30"));
         settle(&context, &player.delivery);
+        settle_folder_up_next(&player.state);
 
         let state = player.state.borrow();
         assert_eq!(state.current_file.as_deref(), Some(b.as_path()));
@@ -1270,6 +1272,7 @@ mod tests {
                 let film = player.clip("films", "film.mkv");
                 let abandoned = player.clip("nas", "clip.mkv");
                 load_media_path(&player.state, x.clone());
+                settle_folder_up_next(&player.state);
 
                 // A link to a disk that is spinning up; the user gives up and opens something.
                 player.forward_link(&path_link("open", &abandoned, link_extra));

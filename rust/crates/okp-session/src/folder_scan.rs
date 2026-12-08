@@ -1,0 +1,321 @@
+//! A local file's folder Up Next, listed off the caller's thread, for a shell that
+//! keeps its own playlist.
+//!
+//! Opening a local file makes the rest of its folder the Up Next. Listing that
+//! folder can take a long time on a sleeping network mount or in a folder with
+//! thousands of entries, so a shell must not do it on its UI thread: it plays the
+//! file at once with itself as the only item, starts a [`FolderScans`] job, and
+//! folds the listing in when [`FolderScans::take_finished`] hands it back. A newer
+//! open supersedes the job, and whatever the superseded job finds is dropped.
+//!
+//! The listing itself is the session's own (see `playlist::scan`): the same media
+//! filter, the same natural order by file name, the same entry limit.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use okp_core::playlist::PlaylistItem;
+
+use crate::playlist::scan::{self, Finished, HostFilesystem, Inbox, Job, Outcome};
+
+pub use crate::playlist::scan::{FOLDER_SCAN_LIMIT, Filesystem as FolderReader};
+
+/// A finished listing of the folder of `file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderScanned {
+    /// The file whose folder was listed.
+    pub file: PathBuf,
+    /// The folder's media in natural order by file name.
+    pub siblings: Vec<PathBuf>,
+}
+
+impl FolderScanned {
+    /// The Up Next once the folder is known: its media in natural order, with
+    /// `file` first if the listing missed it, then every item of `current` the
+    /// folder does not already hold (something queued while it was listed), in
+    /// its order.
+    pub fn merged_with(&self, current: &[PlaylistItem]) -> Vec<PlaylistItem> {
+        let mut items = scan::folder_playlist(&self.file, self.siblings.clone());
+        for item in current {
+            if !items.contains(item) {
+                items.push(item.clone());
+            }
+        }
+        items
+    }
+}
+
+struct ActiveScan {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// At most one folder listing in flight; starting a new one supersedes it.
+pub struct FolderScans {
+    reader: Arc<dyn FolderReader>,
+    inbox: Inbox,
+    next_job: u64,
+    active: Option<ActiveScan>,
+}
+
+impl Default for FolderScans {
+    fn default() -> Self {
+        Self::with_reader(Arc::new(HostFilesystem))
+    }
+}
+
+impl std::fmt::Debug for FolderScans {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FolderScans")
+            .field("next_job", &self.next_job)
+            .field("scanning", &self.is_scanning())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FolderScans {
+    /// Listings read through `reader`; tests pass a slow or huge one.
+    pub fn with_reader(reader: Arc<dyn FolderReader>) -> Self {
+        Self {
+            reader,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            next_job: 0,
+            active: None,
+        }
+    }
+
+    /// List the folder of `file` on a thread of its own, superseding any listing
+    /// in flight. Returns at once.
+    pub fn start(&mut self, file: PathBuf) {
+        self.cancel();
+        self.next_job = self.next_job.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = scan::spawn(
+            Arc::clone(&self.reader),
+            Job::Folder(file),
+            self.next_job,
+            Arc::clone(&cancel),
+            Arc::clone(&self.inbox),
+            Arc::new(|| {}),
+        );
+        if started {
+            self.active = Some(ActiveScan {
+                id: self.next_job,
+                cancel,
+            });
+        }
+    }
+
+    /// Stop the listing in flight; whatever it reports is dropped.
+    pub fn cancel(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a listing is in flight.
+    pub fn is_scanning(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// The listing in flight, once it has finished. A folder that could not be
+    /// listed (unreadable, or more than [`FOLDER_SCAN_LIMIT`] entries) ends the
+    /// job with nothing to merge; a superseded job's result never comes back.
+    pub fn take_finished(&mut self) -> Option<FolderScanned> {
+        let finished = std::mem::take(
+            &mut *self
+                .inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut scanned = None;
+        for Finished { job, outcome } in finished {
+            if self.active.take_if(|active| active.id == job).is_none() {
+                continue;
+            }
+            if let Outcome::Folder {
+                file,
+                siblings: Some(siblings),
+            } = outcome
+            {
+                scanned = Some(FolderScanned { file, siblings });
+            }
+        }
+        scanned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::path::Path;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    fn local(path: &str) -> PlaylistItem {
+        PlaylistItem::Local(PathBuf::from(path))
+    }
+
+    /// Folders with fixed entries; a listing of `held` waits until released.
+    #[derive(Default)]
+    struct HeldFolders {
+        entries: Vec<(PathBuf, Vec<&'static str>)>,
+        held: Option<PathBuf>,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    impl HeldFolders {
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+    }
+
+    impl FolderReader for HeldFolders {
+        fn read_dir(&self, dir: &Path) -> io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+            if self.held.as_deref() == Some(dir) {
+                let mut released = self.released.lock().unwrap();
+                while !*released {
+                    released = self.wake.wait(released).unwrap();
+                }
+            }
+            let names = self
+                .entries
+                .iter()
+                .find(|(path, _)| path == dir)
+                .map(|(_, names)| names.clone())
+                .ok_or(io::ErrorKind::NotFound)?;
+            let dir = dir.to_path_buf();
+            Ok(Box::new(names.into_iter().map(move |name| dir.join(name))))
+        }
+
+        fn is_dir(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn read_to_string(&self, _: &Path) -> io::Result<String> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn finished_within(scans: &mut FolderScans, limit: Duration) -> Option<FolderScanned> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(scanned) = scans.take_finished() {
+                return Some(scanned);
+            }
+            if !scans.is_scanning() || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn start_returns_while_the_listing_is_held_and_the_result_arrives_after() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(
+                PathBuf::from("/media"),
+                vec![
+                    "Episode 10.mkv",
+                    "Episode 2.mkv",
+                    "notes.txt",
+                    "Episode 1.mkv",
+                ],
+            )],
+            held: Some(PathBuf::from("/media")),
+            ..HeldFolders::default()
+        });
+        let mut scans = FolderScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        let started = Instant::now();
+        scans.start(PathBuf::from("/media/Episode 2.mkv"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "start must not wait for the listing"
+        );
+        assert!(scans.is_scanning());
+        assert_eq!(scans.take_finished(), None, "the listing is still held");
+
+        folders.release();
+        let scanned = finished_within(&mut scans, Duration::from_secs(5)).expect("listing");
+        assert_eq!(
+            scanned.merged_with(&[local("/media/Episode 2.mkv")]),
+            [
+                local("/media/Episode 1.mkv"),
+                local("/media/Episode 2.mkv"),
+                local("/media/Episode 10.mkv"),
+            ]
+        );
+        assert!(!scans.is_scanning());
+    }
+
+    #[test]
+    fn a_superseded_listing_is_dropped() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![
+                (PathBuf::from("/a"), vec!["0.mkv", "1.mkv"]),
+                (PathBuf::from("/b"), vec!["y.mkv", "x.mkv"]),
+            ],
+            held: Some(PathBuf::from("/a")),
+            ..HeldFolders::default()
+        });
+        let mut scans = FolderScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        scans.start(PathBuf::from("/a/1.mkv"));
+        scans.start(PathBuf::from("/b/y.mkv"));
+        let newer = finished_within(&mut scans, Duration::from_secs(5)).expect("newer listing");
+        assert_eq!(newer.file, PathBuf::from("/b/y.mkv"));
+
+        // The older listing finishes after all; it never comes back.
+        folders.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(scans.take_finished(), None);
+    }
+
+    #[test]
+    fn a_cancelled_listing_is_dropped() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/a"), vec!["0.mkv"])],
+            held: Some(PathBuf::from("/a")),
+            ..HeldFolders::default()
+        });
+        let mut scans = FolderScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+        scans.start(PathBuf::from("/a/0.mkv"));
+        scans.cancel();
+        folders.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!scans.is_scanning());
+        assert_eq!(scans.take_finished(), None);
+    }
+
+    #[test]
+    fn an_unreadable_folder_ends_the_listing_with_nothing_to_merge() {
+        let mut scans = FolderScans::with_reader(Arc::new(HeldFolders::default()));
+        scans.start(PathBuf::from("/missing/a.mkv"));
+        assert_eq!(finished_within(&mut scans, Duration::from_secs(5)), None);
+        assert!(!scans.is_scanning());
+    }
+
+    #[test]
+    fn items_queued_while_listing_follow_the_folder() {
+        let scanned = FolderScanned {
+            file: PathBuf::from("/m/c.mkv"),
+            siblings: vec![PathBuf::from("/m/a.mkv"), PathBuf::from("/m/b.mkv")],
+        };
+        let queued = PlaylistItem::Url("https://example.test/next.mp4".to_owned());
+        assert_eq!(
+            scanned.merged_with(&[local("/m/c.mkv"), queued.clone(), local("/m/a.mkv")]),
+            [
+                local("/m/c.mkv"),
+                local("/m/a.mkv"),
+                local("/m/b.mkv"),
+                queued
+            ]
+        );
+    }
+}

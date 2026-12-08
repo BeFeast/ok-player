@@ -258,6 +258,10 @@ struct PlayerState {
     replay_cache: replay_cache::ReplayCacheRuntime,
     current_nfo_title: okp_core::nfo_metadata::NfoTitleState,
     nfo_title_jobs: NfoTitleJobs,
+    /// The folder listing that fills Up Next after a local open (#870).
+    folder_scans: okp_session::folder_scan::FolderScans,
+    /// The source generation the folder listing in flight belongs to.
+    folder_scan_generation: u64,
     source_generation: u64,
     initial_window_fit: window_fit::InitialFitState,
     /// The idle geometry the running playback session took the window from, so
