@@ -1169,10 +1169,20 @@ pub(crate) fn build_controls(
     up_next_list.add_css_class("okp-up-next-list");
     up_next_list.set_selection_mode(gtk::SelectionMode::None);
 
-    let up_next_scroller = gtk::ScrolledWindow::new();
-    up_next_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    up_next_scroller.set_child(Some(&up_next_list));
-    up_next_scroller.set_vexpand(true);
+    let chapters_scroller = gtk::ScrolledWindow::new();
+    chapters_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    chapters_scroller.set_child(Some(&up_next_list));
+    chapters_scroller.set_vexpand(true);
+
+    // Up Next lives on its own page: a list view must be the scrolled window's direct
+    // child to create rows only for what is on screen (#1035).
+    let up_next = UpNextList::new(&state);
+    let side_panel_stack = gtk::Stack::new();
+    side_panel_stack.set_transition_type(gtk::StackTransitionType::None);
+    side_panel_stack.set_vexpand(true);
+    side_panel_stack.add_named(&chapters_scroller, Some(SIDE_PANEL_PAGE_CHAPTERS));
+    side_panel_stack.add_named(&up_next.scroller, Some(SIDE_PANEL_PAGE_UP_NEXT));
+    side_panel_stack.set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
 
     let up_next_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     up_next_header.add_css_class("okp-side-panel-header");
@@ -1183,7 +1193,7 @@ pub(crate) fn build_controls(
     up_next_panel.add_css_class("okp-up-next-panel");
     up_next_panel.set_width_request(SIDE_PANEL_WIDTH);
     up_next_panel.append(&up_next_header);
-    up_next_panel.append(&up_next_scroller);
+    up_next_panel.append(&side_panel_stack);
 
     let side_panel_fade_revealer = gtk::Revealer::new();
     side_panel_fade_revealer.set_transition_duration(if playback_animations_enabled() {
@@ -1243,18 +1253,8 @@ pub(crate) fn build_controls(
     let row_parent = window.clone();
     let row_detection = Rc::clone(&chapter_detection);
     let (thumbnail_sender, thumbnail_receiver) = mpsc::channel();
-    up_next_list.connect_row_activated(move |_, row| {
-        let index = row.index();
-        if index < 0 {
-            return;
-        }
-
-        match row_actions
-            .borrow()
-            .get(index as usize)
-            .copied()
-            .unwrap_or(SidePanelAction::None)
-        {
+    let dispatch_side_panel_action = Rc::new(move |action: SidePanelAction| {
+        match action {
             SidePanelAction::None => {}
             SidePanelAction::Chapter(time) => seek_to_chapter(&up_next_state, time),
             SidePanelAction::Playlist(index) => {
@@ -1273,6 +1273,25 @@ pub(crate) fn build_controls(
             ),
             SidePanelAction::DetectChapters => detect_chapters(&row_detection, &row_toast),
         }
+    });
+    let chapters_dispatch = Rc::clone(&dispatch_side_panel_action);
+    up_next_list.connect_row_activated(move |_, row| {
+        let Ok(index) = usize::try_from(row.index()) else {
+            return;
+        };
+        let action = row_actions
+            .borrow()
+            .get(index)
+            .copied()
+            .unwrap_or(SidePanelAction::None);
+        chapters_dispatch(action);
+    });
+    up_next.view.connect_activate(move |view, position| {
+        let action = view
+            .model()
+            .and_then(|model| model_entry(&model, position))
+            .map_or(SidePanelAction::None, |entry| entry.action());
+        dispatch_side_panel_action(action);
     });
 
     let chapters_tab_mode = Rc::clone(&side_panel_mode);
@@ -1486,6 +1505,8 @@ pub(crate) fn build_controls(
         chapters_tab,
         up_next_tab,
         up_next_list,
+        up_next,
+        side_panel_stack,
         side_panel_user_visible,
         side_panel_pinned,
         side_panel_mode,
