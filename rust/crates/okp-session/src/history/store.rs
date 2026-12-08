@@ -235,6 +235,56 @@ impl HistoryStore {
         self.data.resume_position(&source.history_key())
     }
 
+    /// Where an open of `source` starts and which remembered choices it gets,
+    /// by the rules both shells follow: a private session restores nothing, and
+    /// resuming also needs the resume setting on. The position follows the core
+    /// resume rule (past the first 5%, before the end, unfinished).
+    pub fn restore_for_open(
+        &self,
+        source: &PlaylistItem,
+        private_session: bool,
+        resume_enabled: bool,
+    ) -> OpenRestore {
+        if private_session {
+            return OpenRestore::default();
+        }
+        OpenRestore {
+            resume_from: resume_enabled
+                .then(|| self.resume_position_for_source(source))
+                .flatten(),
+            choices: self.playback_preferences_for_source(source),
+        }
+    }
+
+    /// Record a progress save for `source`. With a finite position and a
+    /// positive duration it records where the media is (the position held
+    /// within the duration). Without one, a URL is still recorded as opened, as
+    /// a live stream may never report a duration; a local file records nothing.
+    pub fn record_sample(
+        &mut self,
+        source: &PlaylistItem,
+        sample: Option<(f64, f64)>,
+        private_session: bool,
+        title_update: HistoryTitleUpdate,
+    ) {
+        match sample.filter(|(position, duration)| {
+            position.is_finite() && duration.is_finite() && *duration > 0.0
+        }) {
+            Some((position, duration)) => self.record_source_with_title(
+                source,
+                position.clamp(0.0, duration),
+                duration,
+                false,
+                private_session,
+                title_update,
+            ),
+            None if matches!(source, PlaylistItem::Url(_)) => {
+                self.record_source_opened(source, None, private_session, title_update)
+            }
+            None => {}
+        }
+    }
+
     /// Sorted `(time, custom_title)` bookmark entries persisted for `source`.
     pub fn named_bookmarks(&self, source: &PlaylistItem) -> Vec<(f64, Option<String>)> {
         self.data.named_bookmarks(&source.history_key())
@@ -680,6 +730,15 @@ impl HistoryStore {
         self.read_failed = snapshot.read_failed;
         self.cleared = snapshot.cleared;
     }
+}
+
+/// What an open restores from the history: see [`HistoryStore::restore_for_open`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenRestore {
+    /// Where to start (seconds), or `None` for the beginning.
+    pub resume_from: Option<f64>,
+    /// The tracks, delays, speed, volume and geometry remembered for the media.
+    pub choices: Option<Preferences>,
 }
 
 /// One row of the History page.
@@ -1316,6 +1375,75 @@ mod tests {
         let (found, _) = history.page_rows("gone", None);
         assert_eq!(found.len(), 1);
         assert!(!found[0].available);
+    }
+
+    #[test]
+    fn an_open_restores_position_and_choices_unless_the_session_is_private() {
+        let mut history = store();
+        let source = local("/media/movie.mkv");
+        let choices = Preferences {
+            audio_track_id: Some(2),
+            audio_enabled: Some(true),
+            speed: Some(1.25),
+            ..Preferences::default()
+        };
+        record(&mut history, "/media/movie.mkv", 120.0, 600.0, false);
+        history.record_source_preferences(&source, choices.clone(), false);
+
+        assert_eq!(
+            history.restore_for_open(&source, false, true),
+            OpenRestore {
+                resume_from: Some(120.0),
+                choices: Some(choices.clone()),
+            }
+        );
+        // The resume setting turns off resuming only; remembered choices still apply.
+        assert_eq!(
+            history.restore_for_open(&source, false, false),
+            OpenRestore {
+                resume_from: None,
+                choices: Some(choices),
+            }
+        );
+        // A private session restores nothing, whatever the setting.
+        assert_eq!(
+            history.restore_for_open(&source, true, true),
+            OpenRestore::default()
+        );
+        assert_eq!(
+            history.restore_for_open(&local("/media/never-seen.mkv"), false, true),
+            OpenRestore::default()
+        );
+    }
+
+    #[test]
+    fn a_progress_sample_records_where_the_media_is_or_that_a_url_opened() {
+        let mut history = store();
+        let movie = local("/media/movie.mkv");
+        let live = PlaylistItem::Url("https://example.test/live".to_owned());
+        let title = || HistoryTitleUpdate::Preserve;
+
+        // A position past the end is held at the end.
+        history.record_sample(&movie, Some((700.0, 600.0)), false, title());
+        assert_eq!(history.data.files[&movie.history_key()].position, 600.0);
+        history.record_sample(&movie, Some((120.0, 600.0)), false, title());
+        assert_eq!(history.resume_position_for_source(&movie), Some(120.0));
+
+        // No usable duration: a local file records nothing new.
+        for sample in [None, Some((130.0, 0.0)), Some((f64::NAN, 600.0))] {
+            history.record_sample(&movie, sample, false, title());
+            assert_eq!(history.resume_position_for_source(&movie), Some(120.0));
+        }
+
+        // ...but a URL is still listed as opened, as a live stream never reports one.
+        history.record_sample(&live, None, false, title());
+        assert_eq!(history.search("").len(), 2);
+
+        // A private session records nothing at all.
+        let private = PlaylistItem::Url("https://example.test/private".to_owned());
+        history.record_sample(&private, Some((60.0, 600.0)), true, title());
+        history.record_sample(&private, None, true, title());
+        assert_eq!(history.entry_count(), 2);
     }
 
     #[test]

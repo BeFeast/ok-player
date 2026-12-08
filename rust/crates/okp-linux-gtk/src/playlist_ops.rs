@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
+use okp_session::history::OpenRestore;
 
 pub(crate) const fn select_codec_environment(
     native_fedora_rpm: bool,
@@ -500,20 +501,14 @@ pub(crate) fn remember_loaded_media_with_playlist(
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
-        None
-    } else {
-        state
-            .history
-            .resume_position_for_source(&preferences_source)
-    };
-    let preferences = if state.private_session {
-        None
-    } else {
-        state
-            .history
-            .playback_preferences_for_source(&preferences_source)
-    };
+    let OpenRestore {
+        resume_from: remembered_resume,
+        choices: preferences,
+    } = state.history.restore_for_open(
+        &preferences_source,
+        state.private_session,
+        state.settings.resume_enabled(),
+    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -655,16 +650,14 @@ pub(crate) fn remember_loaded_url_with_playlist(
     state.folder_scans.cancel();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
-        None
-    } else {
-        state.history.resume_position_for_source(&source)
-    };
-    let preferences = if state.private_session {
-        None
-    } else {
-        state.history.playback_preferences_for_source(&source)
-    };
+    let OpenRestore {
+        resume_from: remembered_resume,
+        choices: preferences,
+    } = state.history.restore_for_open(
+        &source,
+        state.private_session,
+        state.settings.resume_enabled(),
+    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -1094,10 +1087,17 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = state
-        .borrow()
-        .history
-        .playback_preferences_for_source(&PlaylistItem::Local(path.clone()));
+    let preferences = {
+        let state = state.borrow();
+        state
+            .history
+            .restore_for_open(
+                &PlaylistItem::Local(path.clone()),
+                state.private_session,
+                false,
+            )
+            .choices
+    };
     let mut state = state.borrow_mut();
     state.pending_resume = None;
     state.pending_preferences =
@@ -1542,20 +1542,12 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: 
         .filter(|duration| duration.is_finite() && *duration > 0.0);
 
     let mut state = state.borrow_mut();
-    if let Some(duration) = duration.filter(|_| position.is_finite()) {
-        state.history.record_source_with_title(
-            &source,
-            position.clamp(0.0, duration),
-            duration,
-            finished,
-            private_session,
-            title_update,
-        );
-    } else if matches!(source, PlaylistItem::Url(_)) {
-        state
-            .history
-            .record_source_opened(&source, None, private_session, title_update);
-    }
+    state.history.record_sample(
+        &source,
+        duration.map(|duration| (position, duration)),
+        private_session,
+        title_update,
+    );
     state
         .history
         .record_source_preferences(&source, preferences, private_session);
