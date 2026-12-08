@@ -577,10 +577,12 @@ pub(crate) fn add_bookmark_at_position(
                 None => Err("Open media first"),
                 Some(position) => {
                     let private_session = state.private_session;
-                    match state
-                        .history
-                        .add_bookmark_persisted(&path, position, private_session)
-                    {
+                    match state.history.add_bookmark_persisted(
+                        &PlaylistItem::Local(path),
+                        position,
+                        None,
+                        private_session,
+                    ) {
                         Ok(okp_core::history::HistoryWriteResult::Changed) => Ok(position),
                         Ok(okp_core::history::HistoryWriteResult::Unchanged) => {
                             Err("Bookmark already here")
@@ -624,7 +626,10 @@ pub(crate) fn remove_bookmark_at(
         let Some(path) = state.current_file.clone() else {
             return;
         };
-        match state.history.remove_bookmark_persisted(&path, time) {
+        match state
+            .history
+            .remove_bookmark_persisted(&PlaylistItem::Local(path), time)
+        {
             Ok(true) => Some("Bookmark removed"),
             // Nothing matched — the row is already gone, so stay quiet.
             Ok(false) => None,
@@ -1002,7 +1007,7 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
 
 pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let mut state = state.borrow_mut();
-    match state.history.clear_persisted() {
+    match state.history.clear_persisted(None) {
         Ok(removed) => {
             // The side panel and History/Continue Watching surfaces read directly from
             // this store on their next UI poll. Clearing the pending restore state keeps

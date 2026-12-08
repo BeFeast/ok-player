@@ -206,8 +206,9 @@ impl HistoryStore {
         self.recording_session.suppress(source);
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_source_suppressed(&self, source: &PlaylistItem) -> bool {
+    /// Whether lifecycle writes for `source` are suppressed for the rest of this
+    /// playback session (after removing or trashing the media that plays).
+    pub fn is_source_suppressed(&self, source: &PlaylistItem) -> bool {
         self.recording_session.is_suppressed(source)
     }
 
@@ -239,6 +240,34 @@ impl HistoryStore {
         self.data.named_bookmarks(&source.history_key())
     }
 
+    /// Sorted bookmark times persisted for `source` (empty when none).
+    pub fn bookmarks(&self, source: &PlaylistItem) -> Vec<f64> {
+        self.data
+            .files
+            .get(&source.history_key())
+            .map(|record| record.bookmarks.clone())
+            .unwrap_or_default()
+    }
+
+    /// Add a persistent bookmark for `source` and write the file in the same
+    /// step, rolling back on IO failure so memory and disk stay in lock-step: a
+    /// caller that reports "bookmarked" only after `Changed` never advertises a
+    /// mark a crash would lose. `Unchanged` means a mark already sat there,
+    /// `Suppressed` that the private session (or a removal guard) gated it.
+    pub fn add_bookmark_persisted(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: Option<&str>,
+        private_session: bool,
+    ) -> io::Result<HistoryWriteResult> {
+        let (result, before) = self.add_bookmark_unsaved(source, time, title, private_session);
+        if let Some(before) = before {
+            self.commit(before)?;
+        }
+        Ok(result)
+    }
+
     /// Add a persistent bookmark for `source` and write through `write`, rolling back on
     /// IO failure so memory and disk stay in lock-step.
     pub(crate) fn add_bookmark_with(
@@ -249,6 +278,20 @@ impl HistoryStore {
         private_session: bool,
         write: impl FnOnce(Vec<u8>) -> io::Result<()>,
     ) -> io::Result<HistoryWriteResult> {
+        let (result, before) = self.add_bookmark_unsaved(source, time, title, private_session);
+        if let Some(before) = before {
+            self.commit_with(before, write)?;
+        }
+        Ok(result)
+    }
+
+    fn add_bookmark_unsaved(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: Option<&str>,
+        private_session: bool,
+    ) -> (HistoryWriteResult, Option<HistoryStoreSnapshot>) {
         let before = self.snapshot();
         let key = source.history_key();
         let mode = self.write_mode(source, private_session);
@@ -256,19 +299,12 @@ impl HistoryStore {
             .data
             .add_named_bookmark(&key, time, title, self.now_unix(), mode);
         if result != HistoryWriteResult::Changed {
-            return Ok(result);
+            return (result, None);
         }
         self.listable_paths.insert(key);
         self.cleared = false;
         self.dirty = true;
-        if let Err(error) = self.take_unsaved().and_then(|document| match document {
-            Some(document) => write(document),
-            None => Ok(()),
-        }) {
-            self.restore(before);
-            return Err(error);
-        }
-        Ok(result)
+        (result, Some(before))
     }
 
     /// Rename a persistent bookmark for `source` and write through `write`, rolling back on
@@ -291,14 +327,25 @@ impl HistoryStore {
             return Ok(result);
         }
         self.dirty = true;
-        if let Err(error) = self.take_unsaved().and_then(|document| match document {
-            Some(document) => write(document),
-            None => Ok(()),
-        }) {
-            self.restore(before);
-            return Err(error);
-        }
+        self.commit_with(before, write)?;
         Ok(result)
+    }
+
+    /// Remove the bookmark nearest `time` for `source` and write the file,
+    /// restoring the prior store if the write fails, so a mark removed only in
+    /// memory never reappears on the next launch. `Ok(false)` means nothing
+    /// matched and nothing was written. Explicit deletions remain available in a
+    /// private session.
+    pub fn remove_bookmark_persisted(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+    ) -> io::Result<bool> {
+        let Some(before) = self.remove_bookmark_unsaved(source, time) else {
+            return Ok(false);
+        };
+        self.commit(before)?;
+        Ok(true)
     }
 
     /// Remove a persistent bookmark for `source` and write through `write`, rolling back on
@@ -309,20 +356,24 @@ impl HistoryStore {
         time: f64,
         write: impl FnOnce(Vec<u8>) -> io::Result<()>,
     ) -> io::Result<bool> {
-        let before = self.snapshot();
-        let key = source.history_key();
-        if !self.data.remove_bookmark(&key, time) {
+        let Some(before) = self.remove_bookmark_unsaved(source, time) else {
             return Ok(false);
+        };
+        self.commit_with(before, write)?;
+        Ok(true)
+    }
+
+    fn remove_bookmark_unsaved(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+    ) -> Option<HistoryStoreSnapshot> {
+        let before = self.snapshot();
+        if !self.data.remove_bookmark(&source.history_key(), time) {
+            return None;
         }
         self.dirty = true;
-        if let Err(error) = self.take_unsaved().and_then(|document| match document {
-            Some(document) => write(document),
-            None => Ok(()),
-        }) {
-            self.restore(before);
-            return Err(error);
-        }
-        Ok(true)
+        Some(before)
     }
 
     /// Merge per-file playback preferences for `source`.
@@ -383,10 +434,7 @@ impl HistoryStore {
         let Some(before) = self.remove_unsaved(source, active) else {
             return Ok(false);
         };
-        if let Err(error) = self.save() {
-            self.restore(before);
-            return Err(error);
-        }
+        self.commit(before)?;
         Ok(true)
     }
 
@@ -401,13 +449,7 @@ impl HistoryStore {
         let Some(before) = self.remove_unsaved(source, active) else {
             return Ok(false);
         };
-        if let Err(error) = self.take_unsaved().and_then(|document| match document {
-            Some(document) => write(document),
-            None => Ok(()),
-        }) {
-            self.restore(before);
-            return Err(error);
-        }
+        self.commit_with(before, write)?;
         Ok(true)
     }
 
@@ -431,6 +473,21 @@ impl HistoryStore {
         Some(before)
     }
 
+    /// Clear every entry and write the empty history to the file, returning how
+    /// many entries went. Restores the full prior state if the write fails.
+    /// Suppresses incidental saves for `active_source` until an explicit reopen.
+    /// Clearing an empty history writes nothing, but still counts as a clear for
+    /// [`HistoryStore::was_cleared`].
+    pub fn clear_persisted(&mut self, active_source: Option<&PlaylistItem>) -> io::Result<usize> {
+        let removed = self.data.files.len();
+        let Some(before) = self.clear_unsaved(active_source) else {
+            self.cleared = true;
+            return Ok(0);
+        };
+        self.commit(before)?;
+        Ok(removed)
+    }
+
     /// Clear every entry in memory and persist the empty history through
     /// `write`. Restores the full prior state if `write` fails. Suppresses
     /// incidental saves for `active_source` until an explicit reopen.
@@ -439,10 +496,19 @@ impl HistoryStore {
         active_source: Option<&PlaylistItem>,
         write: impl FnOnce(Vec<u8>) -> io::Result<()>,
     ) -> io::Result<bool> {
-        let had_entries = !self.data.files.is_empty();
-        let had_read_failure = self.read_failed;
-        if !had_entries && !had_read_failure {
+        let Some(before) = self.clear_unsaved(active_source) else {
             return Ok(false);
+        };
+        self.commit_with(before, write)?;
+        Ok(true)
+    }
+
+    fn clear_unsaved(
+        &mut self,
+        active_source: Option<&PlaylistItem>,
+    ) -> Option<HistoryStoreSnapshot> {
+        if self.data.files.is_empty() && !self.read_failed {
+            return None;
         }
         let before = self.snapshot();
         self.data.clear();
@@ -453,14 +519,7 @@ impl HistoryStore {
             self.recording_session.suppress(source);
         }
         self.dirty = true;
-        if let Err(error) = self.take_unsaved().and_then(|document| match document {
-            Some(document) => write(document),
-            None => Ok(()),
-        }) {
-            self.restore(before);
-            return Err(error);
-        }
-        Ok(true)
+        Some(before)
     }
 
     /// Prune entries strictly older than `days` and persist through `write`.
@@ -470,14 +529,67 @@ impl HistoryStore {
         days: i64,
         write: impl FnOnce(Vec<u8>) -> io::Result<()>,
     ) -> io::Result<usize> {
+        let Some((removed, before)) = self.prune_unsaved(days) else {
+            return Ok(0);
+        };
+        self.commit_with(before, write)?;
+        Ok(removed)
+    }
+
+    /// Prune entries strictly older than `days` and persist directly to the
+    /// backing file (on startup, before a writer thread takes the file over, and
+    /// in the GTK shell, which writes the file itself). Restores the full prior
+    /// state if the write fails.
+    pub fn prune_older_than_persisted(&mut self, days: i64) -> io::Result<usize> {
+        let Some((removed, before)) = self.prune_unsaved(days) else {
+            return Ok(0);
+        };
+        self.commit(before)?;
+        Ok(removed)
+    }
+
+    fn prune_unsaved(&mut self, days: i64) -> Option<(usize, HistoryStoreSnapshot)> {
         let before = self.snapshot();
         let removed = self.data.prune_older_than(self.now_unix(), days);
         if removed == 0 {
-            return Ok(0);
+            return None;
         }
         self.listable_paths
             .retain(|path| self.data.files.contains_key(path));
         self.dirty = true;
+        Some((removed, before))
+    }
+
+    /// Read the file again after it could not be read, keeping this session's
+    /// write guards (removed sources stay suppressed). Changes not yet saved
+    /// are dropped with the old document. A history without a file, or whose
+    /// file a writer thread owns, stays as it is.
+    pub fn retry_read(&mut self) {
+        let Some(path) = self.file.as_ref().map(|file| file.path.clone()) else {
+            return;
+        };
+        let recording_session = std::mem::take(&mut self.recording_session);
+        *self = Self::open_path_with_clock(path, self.clock);
+        self.recording_session = recording_session;
+    }
+
+    /// Write what changed since `before` to the file; restore `before` if that
+    /// fails.
+    fn commit(&mut self, before: HistoryStoreSnapshot) -> io::Result<()> {
+        if let Err(error) = self.save() {
+            self.restore(before);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Hand what changed since `before` to `write`; restore `before` if that
+    /// fails.
+    fn commit_with(
+        &mut self,
+        before: HistoryStoreSnapshot,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if let Err(error) = self.take_unsaved().and_then(|document| match document {
             Some(document) => write(document),
             None => Ok(()),
@@ -485,25 +597,7 @@ impl HistoryStore {
             self.restore(before);
             return Err(error);
         }
-        Ok(removed)
-    }
-
-    /// Prune entries strictly older than `days` and persist directly to the
-    /// backing file (used during startup before the writer thread takes ownership).
-    pub fn prune_older_than_persisted(&mut self, days: i64) -> io::Result<usize> {
-        let before = self.snapshot();
-        let removed = self.data.prune_older_than(self.now_unix(), days);
-        if removed == 0 {
-            return Ok(0);
-        }
-        self.listable_paths
-            .retain(|path| self.data.files.contains_key(path));
-        self.dirty = true;
-        if let Err(error) = self.save() {
-            self.restore(before);
-            return Err(error);
-        }
-        Ok(removed)
+        Ok(())
     }
 
     /// Write the document if anything changed since the last save.
@@ -932,6 +1026,216 @@ mod tests {
 
         assert_eq!(history.data.files[key].bookmarks, vec![42.0]);
         assert_eq!(history.resume_position_for_source(&local(key)), Some(120.0));
+    }
+
+    #[test]
+    fn add_and_remove_bookmarks_round_trip_and_sort() {
+        let mut history = store();
+        let source = local("/media/movie.mkv");
+
+        for (time, expected) in [
+            (100.0, HistoryWriteResult::Changed),
+            (10.0, HistoryWriteResult::Changed),
+            // A near-duplicate within half a second is refused.
+            (100.2, HistoryWriteResult::Unchanged),
+        ] {
+            assert_eq!(
+                history
+                    .add_bookmark_persisted(&source, time, None, false)
+                    .expect("an in-memory history saves"),
+                expected
+            );
+        }
+        assert_eq!(history.bookmarks(&source), vec![10.0, 100.0]);
+
+        assert!(history.remove_bookmark_persisted(&source, 10.0).unwrap());
+        assert!(!history.remove_bookmark_persisted(&source, 555.0).unwrap());
+        assert_eq!(history.bookmarks(&source), vec![100.0]);
+    }
+
+    #[test]
+    fn a_private_session_adds_no_bookmark_but_removes_one() {
+        let mut history = store();
+        let source = local("/media/movie.mkv");
+        history
+            .add_bookmark_persisted(&source, 42.0, None, false)
+            .unwrap();
+
+        assert_eq!(
+            history
+                .add_bookmark_persisted(&source, 90.0, None, true)
+                .unwrap(),
+            HistoryWriteResult::Suppressed
+        );
+        assert!(history.remove_bookmark_persisted(&source, 42.0).unwrap());
+        assert!(history.bookmarks(&source).is_empty());
+    }
+
+    #[test]
+    fn add_bookmark_persisted_rolls_back_when_the_save_fails() {
+        let mut history = unwritable_store();
+        let source = local("/media/movie.mkv");
+
+        let error = history
+            .add_bookmark_persisted(&source, 42.0, None, false)
+            .expect_err("save must fail on an unwritable path");
+        assert!(!error.to_string().is_empty());
+        // The mark must not linger in memory once the write that would have persisted it
+        // failed - otherwise the UI reports success for a change that vanishes on restart.
+        assert!(history.bookmarks(&source).is_empty());
+        assert!(history.search_including_missing("").is_empty());
+    }
+
+    #[test]
+    fn remove_bookmark_persisted_rolls_back_when_the_save_fails() {
+        let mut history = unwritable_store();
+        let source = local("/media/movie.mkv");
+        // Seed a mark without a save so the failing removal can be exercised.
+        assert_eq!(
+            history.add_bookmark_unsaved(&source, 42.0, None, false).0,
+            HistoryWriteResult::Changed
+        );
+
+        history
+            .remove_bookmark_persisted(&source, 42.0)
+            .expect_err("save must fail on an unwritable path");
+        // The mark survives on disk, so it must survive in memory too; dropping it only
+        // in memory would make it reappear on the next launch.
+        assert_eq!(history.bookmarks(&source), vec![42.0]);
+    }
+
+    #[test]
+    fn persisted_bookmark_helpers_skip_the_save_when_nothing_changes() {
+        let mut history = unwritable_store();
+        let source = local("/media/movie.mkv");
+        history.add_bookmark_unsaved(&source, 42.0, None, false);
+
+        // A duplicate add and a no-match remove change nothing, so no save is attempted
+        // and the unwritable path is never reached.
+        assert_eq!(
+            history
+                .add_bookmark_persisted(&source, 42.2, None, false)
+                .ok(),
+            Some(HistoryWriteResult::Unchanged)
+        );
+        assert_eq!(
+            history.remove_bookmark_persisted(&source, 900.0).ok(),
+            Some(false)
+        );
+        assert_eq!(history.bookmarks(&source), vec![42.0]);
+    }
+
+    #[test]
+    fn clear_removes_progress_preferences_bookmarks_and_chapters() {
+        let mut history = store();
+        let source = local("/media/movie.mkv");
+        let key = source.history_key();
+
+        record(&mut history, "/media/movie.mkv", 120.0, 600.0, false);
+        history.record_source_preferences(
+            &source,
+            Preferences {
+                speed: Some(1.25),
+                ..Preferences::default()
+            },
+            false,
+        );
+        history
+            .add_bookmark_persisted(&source, 42.0, None, false)
+            .unwrap();
+        history
+            .data
+            .files
+            .get_mut(&key)
+            .expect("current file entry")
+            .chapters
+            .push(okp_core::history::ChapterMark {
+                time: 75.0,
+                title: "Scene".to_owned(),
+            });
+
+        assert_eq!(history.clear_persisted(None).unwrap(), 1);
+
+        assert_eq!(history.resume_position_for_source(&source), None);
+        assert_eq!(history.playback_preferences_for_source(&source), None);
+        assert!(history.bookmarks(&source).is_empty());
+        assert!(!history.data.files.contains_key(&key));
+        assert!(history.was_cleared());
+        assert!(!history.read_failed());
+        // Without an active source nothing is suppressed: the next sample records again.
+        record(&mut history, "/media/movie.mkv", 130.0, 600.0, false);
+        assert_eq!(history.resume_position_for_source(&source), Some(130.0));
+    }
+
+    #[test]
+    fn clearing_an_empty_history_writes_nothing_and_still_counts_as_a_clear() {
+        let mut history = unwritable_store();
+
+        assert_eq!(history.clear_persisted(None).ok(), Some(0));
+        assert!(history.was_cleared());
+    }
+
+    #[test]
+    fn persisted_clear_rolls_back_everything_when_the_save_fails() {
+        let mut history = unwritable_store();
+        let source = local("/media/movie.mkv");
+        record(&mut history, "/media/movie.mkv", 120.0, 600.0, false);
+        history.add_bookmark_unsaved(&source, 42.0, None, false);
+
+        history
+            .clear_persisted(Some(&source))
+            .expect_err("save must fail on an unwritable path");
+
+        assert_eq!(history.resume_position_for_source(&source), Some(120.0));
+        assert_eq!(history.bookmarks(&source), vec![42.0]);
+        assert!(!history.was_cleared());
+        assert!(!history.is_source_suppressed(&source));
+    }
+
+    #[test]
+    fn persisted_retention_rolls_back_when_the_save_fails() {
+        let mut history = unwritable_store();
+        let source = local("/media/old.mkv");
+        record(&mut history, "/media/old.mkv", 120.0, 600.0, false);
+        history
+            .data
+            .files
+            .get_mut(&source.history_key())
+            .expect("old entry")
+            .updated_at_unix = 1;
+
+        history
+            .prune_older_than_persisted(7)
+            .expect_err("save must fail on an unwritable path");
+
+        assert_eq!(history.resume_position_for_source(&source), Some(120.0));
+    }
+
+    #[test]
+    fn retry_read_reads_the_file_again_and_keeps_removal_guards() {
+        let root = unique_temp_dir("okp-session-history-retry-read");
+        let path = root.path().join("history.json");
+        fs::write(&path, b"not json").expect("corrupt fixture");
+        let removed = PlaylistItem::Url("https://example.test/removed".to_owned());
+        let mut history = HistoryStore::open_path(path.clone());
+        assert!(history.read_failed());
+        history.suppress_source(&removed);
+
+        // Another process (or the user) repairs the file.
+        let mut repaired = HistoryStore::open_path(root.path().join("repaired.json"));
+        record(&mut repaired, "/media/movie.mkv", 120.0, 600.0, false);
+        repaired.save().expect("write the repaired document");
+        fs::rename(root.path().join("repaired.json"), &path).expect("put it in place");
+
+        history.retry_read();
+        assert!(!history.read_failed());
+        assert_eq!(
+            history.resume_position_for_source(&local("/media/movie.mkv")),
+            Some(120.0)
+        );
+        assert!(history.is_source_suppressed(&removed));
+        history.record_source_opened(&removed, None, false, HistoryTitleUpdate::Preserve);
+        assert_eq!(history.entry_count(), 1);
     }
 
     #[test]

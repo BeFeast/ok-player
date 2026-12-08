@@ -503,12 +503,16 @@ pub(crate) fn remember_loaded_media_with_playlist(
     let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
         None
     } else {
-        state.history.resume_position(&path)
+        state
+            .history
+            .resume_position_for_source(&preferences_source)
     };
     let preferences = if state.private_session {
         None
     } else {
-        state.history.playback_preferences(&path)
+        state
+            .history
+            .playback_preferences_for_source(&preferences_source)
     };
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
@@ -1090,7 +1094,10 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = state.borrow().history.playback_preferences(&path);
+    let preferences = state
+        .borrow()
+        .history
+        .playback_preferences_for_source(&PlaylistItem::Local(path.clone()));
     let mut state = state.borrow_mut();
     state.pending_resume = None;
     state.pending_preferences =

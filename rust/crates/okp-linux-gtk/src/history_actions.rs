@@ -365,7 +365,7 @@ mod tests {
         );
 
         let notice_for = |history: &mut history::HistoryStore, private_session: bool| match history
-            .add_bookmark_persisted(&path, 42.0, private_session)
+            .add_bookmark_persisted(&source, 42.0, None, private_session)
         {
             Ok(okp_core::history::HistoryWriteResult::Suppressed) => {
                 okp_core::history::bookmark_suppressed_notice(
