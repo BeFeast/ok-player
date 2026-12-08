@@ -9292,3 +9292,735 @@ fn the_idle_footer_gives_up_its_status_text_before_its_buttons() {
         assert_eq!(status.ellipsize(), pango::EllipsizeMode::End);
     });
 }
+
+// --- Up Next as a virtualized list (#1035) ----------------------------------------------------
+
+fn folder_queue_snapshot(count: usize, current: usize) -> SidePanelSnapshot {
+    let playlist = (0..count)
+        .map(|index| local_item(&format!("/media/folder/Clip {index:04}.mkv")))
+        .collect::<Vec<_>>();
+    SidePanelSnapshot {
+        has_media: true,
+        current_file: Some(PathBuf::from(format!(
+            "/media/folder/Clip {current:04}.mkv"
+        ))),
+        playlist,
+        queue_current: Some(current),
+        queue_next: (current + 1 < count).then_some(current + 1),
+        ..SidePanelSnapshot::default()
+    }
+}
+
+fn queue_row_state(entry: &UpNextEntry) -> Option<okp_session::queue::QueueRowState> {
+    match entry {
+        UpNextEntry::Item { row, .. } => Some(row.state),
+        _ => None,
+    }
+}
+
+#[test]
+fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
+    use okp_session::queue::QueueRowState;
+
+    let entries = up_next_entries(&folder_queue_snapshot(5000, 0));
+
+    assert_eq!(entries.len(), 5002, "card + heading + 5,000 items");
+    let UpNextEntry::Pinned { row: pinned, .. } = &entries[0] else {
+        panic!("the now-playing card leads the panel, got {:?}", entries[0]);
+    };
+    assert_eq!(pinned.title, "Clip 0000.mkv");
+    assert_eq!(pinned.state, QueueRowState::Current);
+    assert_eq!(
+        entries[1],
+        UpNextEntry::Heading("FROM THIS FOLDER · 5000".to_owned())
+    );
+    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Current));
+    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Next));
+    assert_eq!(queue_row_state(&entries[4]), Some(QueueRowState::Upcoming));
+    assert_eq!(current_entry_position(&entries), Some(2));
+
+    // Activation: the playing row and the non-item rows do nothing, other rows jump.
+    assert!(!entries[0].is_activatable());
+    assert!(!entries[1].is_activatable());
+    assert!(!entries[2].is_activatable());
+    assert!(matches!(entries[3].action(), SidePanelAction::Playlist(1)));
+    assert!(matches!(
+        entries[5001].action(),
+        SidePanelAction::Playlist(4999)
+    ));
+
+    // The menu's sensitivity inputs: only the last item cannot move down.
+    let UpNextEntry::Item {
+        can_move_down: first_moves_down,
+        has_peers,
+        ..
+    } = &entries[2]
+    else {
+        unreachable!();
+    };
+    assert!(*first_moves_down && *has_peers);
+    let UpNextEntry::Item {
+        can_move_down: last_moves_down,
+        ..
+    } = &entries[5001]
+    else {
+        unreachable!();
+    };
+    assert!(!last_moves_down);
+
+    assert_eq!(entries[0].accessible_label(), "Clip 0000.mkv, now playing");
+    assert_eq!(entries[3].accessible_label(), "Clip 0001.mkv, next");
+    assert_eq!(entries[4].accessible_label(), "Clip 0002.mkv");
+}
+
+#[test]
+fn up_next_marks_played_items_behind_the_current_one() {
+    use okp_session::queue::QueueRowState;
+
+    let entries = up_next_entries(&folder_queue_snapshot(10, 4));
+    let states = entries
+        .iter()
+        .filter_map(queue_row_state)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        states,
+        [
+            vec![QueueRowState::Behind; 4],
+            vec![QueueRowState::Current, QueueRowState::Next],
+            vec![QueueRowState::Upcoming; 4],
+        ]
+        .concat()
+    );
+    assert_eq!(current_entry_position(&entries), Some(6));
+    assert_eq!(entries[2].accessible_label(), "Clip 0000.mkv, played");
+}
+
+#[test]
+fn up_next_short_queue_pins_the_item_and_offers_add_files() {
+    let url = "https://stream.example.com/live/channel-one.m3u8".to_owned();
+    let snapshot = SidePanelSnapshot {
+        has_media: true,
+        current_url: Some(url.clone()),
+        playlist: vec![url_item(&url)],
+        queue_current: Some(0),
+        ..SidePanelSnapshot::default()
+    };
+
+    let entries = up_next_entries(&snapshot);
+
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(entries[0], UpNextEntry::Pinned { .. }));
+    assert!(!entries[0].is_activatable());
+    assert_eq!(entries[1], UpNextEntry::AddFiles);
+    assert!(matches!(entries[1].action(), SidePanelAction::AddFiles));
+    assert_eq!(current_entry_position(&entries), None);
+}
+
+#[test]
+fn up_next_splices_only_the_rows_a_playlist_change_touches() {
+    let before = up_next_entries(&folder_queue_snapshot(5000, 0));
+
+    assert!(
+        entry_splices(&before, &before).is_empty(),
+        "no change, no edit"
+    );
+
+    // Moving on to the next item changes the card and the old/new NOW and NEXT rows.
+    let advanced = up_next_entries(&folder_queue_snapshot(5000, 1));
+    assert_eq!(
+        entry_splices(&before, &advanced),
+        vec![
+            EntrySplice {
+                position: 0,
+                removed: 1,
+                added: 0..1,
+            },
+            EntrySplice {
+                position: 2,
+                removed: 3,
+                added: 2..5,
+            },
+        ]
+    );
+
+    // A grown queue updates the heading and the former last row, then appends.
+    let grown = up_next_entries(&folder_queue_snapshot(5001, 0));
+    assert_eq!(
+        entry_splices(&before, &grown),
+        vec![
+            EntrySplice {
+                position: 1,
+                removed: 1,
+                added: 1..2,
+            },
+            EntrySplice {
+                position: 5001,
+                removed: 1,
+                added: 5001..5003,
+            },
+        ]
+    );
+
+    // A shrunk queue removes only its tail.
+    let shrunk = up_next_entries(&folder_queue_snapshot(4000, 0));
+    let splices = entry_splices(&before, &shrunk);
+    let touched = splices
+        .iter()
+        .map(|splice| splice.removed + splice.added.len())
+        .sum::<usize>();
+    assert!(
+        touched < 1010,
+        "shrinking touched {touched} rows: {splices:?}"
+    );
+}
+
+#[test]
+fn up_next_splices_reproduce_the_new_rows_in_order() {
+    let cases = [
+        (folder_queue_snapshot(50, 0), folder_queue_snapshot(50, 7)),
+        (folder_queue_snapshot(50, 7), folder_queue_snapshot(10, 2)),
+        (folder_queue_snapshot(10, 2), folder_queue_snapshot(60, 59)),
+        (folder_queue_snapshot(1, 0), folder_queue_snapshot(80, 40)),
+        (folder_queue_snapshot(80, 40), SidePanelSnapshot::default()),
+    ];
+    for (from, to) in cases {
+        let old = up_next_entries(&from);
+        let new = up_next_entries(&to);
+        let mut applied = old.clone();
+        for splice in entry_splices(&old, &new) {
+            applied.splice(
+                splice.position..splice.position + splice.removed,
+                new[splice.added.clone()].iter().cloned(),
+            );
+        }
+        assert_eq!(applied, new);
+    }
+}
+
+#[test]
+fn up_next_falls_back_to_one_splice_when_changes_are_scattered() {
+    let old = up_next_entries(&folder_queue_snapshot(200, 0));
+    let mut new = old.clone();
+    // Every other row renamed: more runs than are worth separate edits.
+    for entry in new.iter_mut().skip(2).step_by(2) {
+        if let UpNextEntry::Item { row, .. } = entry {
+            row.title.push_str(" (renamed)");
+        }
+    }
+    let splices = entry_splices(&old, &new);
+    assert_eq!(splices.len(), 1, "{splices:?}");
+    assert_eq!(splices[0].position, 2);
+}
+
+fn settle_main_loop(rounds: usize) {
+    let context = glib::MainContext::default();
+    for _ in 0..rounds {
+        while context.pending() {
+            context.iteration(false);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every realized `row` node in the Up Next scroller: one per bound list view item, or one
+/// per item of a list box. Counted from the scroller so a regression to any other
+/// container is still caught.
+fn up_next_rows(list: &UpNextList) -> Vec<gtk::Widget> {
+    fn collect(widget: &gtk::Widget, rows: &mut Vec<gtk::Widget>) {
+        if widget.css_name() == "row" {
+            rows.push(widget.clone());
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            collect(&next, rows);
+            child = next.next_sibling();
+        }
+    }
+    let mut rows = Vec::new();
+    collect(list.scroller.upcast_ref(), &mut rows);
+    rows
+}
+
+fn widget_count(widget: &gtk::Widget) -> usize {
+    let mut count = 1;
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        count += widget_count(&widget);
+        child = widget.next_sibling();
+    }
+    count
+}
+
+fn row_labels(row: &gtk::Widget) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(label) = row.downcast_ref::<gtk::Label>() {
+        labels.push(label.text().to_string());
+    }
+    let mut child = row.first_child();
+    while let Some(widget) = child {
+        labels.extend(row_labels(&widget));
+        child = widget.next_sibling();
+    }
+    labels
+}
+
+fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+    if let Some(found) = widget.downcast_ref::<T>() {
+        return Some(found.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_descendant::<T>(&widget) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+/// A side-panel-sized window holding the Up Next list, as the player lays it out.
+fn up_next_window(state: &Rc<RefCell<PlayerState>>) -> (gtk::Window, UpNextList) {
+    let list = UpNextList::new(state);
+    let window = gtk::Window::new();
+    window.set_default_size(SIDE_PANEL_WIDTH, 600);
+    window.set_child(Some(&list.scroller));
+    window.present();
+    settle_main_loop(20);
+    (window, list)
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+
+        let started = Instant::now();
+        let touched = list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 0)));
+        let spliced = started.elapsed();
+        settle_main_loop(20);
+
+        let model_len = list.view.model().map_or(0, |model| model.n_items());
+        let rows = up_next_rows(&list);
+        let widgets = widget_count(list.scroller.upcast_ref());
+        println!(
+            "UPNEXT 5000 items: model={model_len} rows={} widgets={widgets} splice={spliced:?}",
+            rows.len()
+        );
+        assert_eq!(model_len, 5002);
+        assert_eq!(list.len(), 5002);
+        assert_eq!(touched, 5002);
+        // A one-row-per-item list realizes 5,002 rows and ~60,000 widgets here.
+        assert!(
+            !rows.is_empty() && rows.len() <= 250,
+            "the list realized {} rows for 5,002 entries",
+            rows.len()
+        );
+        assert!(widgets <= 4000, "the list holds {widgets} widgets");
+
+        // Scrolling to the far end binds the rows there instead of growing the list.
+        list.scroll_to(5001);
+        settle_main_loop(20);
+        let rows = up_next_rows(&list);
+        assert!(rows.len() <= 250, "{} rows after scrolling", rows.len());
+        assert!(
+            rows.iter()
+                .any(|row| row_labels(row).contains(&"Clip 4999.mkv".to_owned())),
+            "the last item is on screen after scrolling to it"
+        );
+        // GTK recycles the row nodes it scrolled away from (the card, the heading, the
+        // playing row): every row must carry the classes of what it shows now.
+        let mut queue_rows = 0;
+        for row in &rows {
+            let labels = row_labels(row);
+            let shows = |text: &str| labels.iter().any(|label| label == text);
+            let expected: &[&str] = if shows("NOW PLAYING") {
+                &["okp-now-playing-pinned-row", "is-current"]
+            } else if labels
+                .iter()
+                .any(|label| label.starts_with("FROM THIS FOLDER"))
+            {
+                &["okp-panel-heading-row"]
+            } else if shows("NOW") {
+                &["okp-up-next-row", "is-current"]
+            } else {
+                queue_rows += 1;
+                &["okp-up-next-row"]
+            };
+            let ours = row
+                .css_classes()
+                .iter()
+                .map(|class| class.to_string())
+                .filter(|class| class.starts_with("okp-") || class.starts_with("is-"))
+                .collect::<Vec<_>>();
+            assert_eq!(ours, expected, "row showing {labels:?}");
+        }
+        assert!(queue_rows > 10, "the rows around the end are queue rows");
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+        list.set_entries(up_next_entries(&folder_queue_snapshot(20, 3)));
+        settle_main_loop(20);
+
+        let rows = up_next_rows(&list);
+        let row_with = |text: &str| {
+            rows.iter()
+                .find(|row| row_labels(row).iter().any(|label| label == text))
+                .cloned()
+                .unwrap_or_else(|| panic!("no row shows {text:?}"))
+        };
+
+        let card = row_with("NOW PLAYING");
+        assert!(card.has_css_class("okp-now-playing-pinned-row"));
+        assert!(card.has_css_class("is-current"));
+        assert!(!card.has_css_class("okp-up-next-row"));
+
+        let heading = row_with("FROM THIS FOLDER · 20");
+        assert!(heading.has_css_class("okp-panel-heading-row"));
+        assert!(!heading.has_css_class("okp-up-next-row"));
+
+        let behind = row_with("Clip 0000.mkv");
+        assert!(behind.has_css_class("okp-up-next-row"));
+        assert!(behind.has_css_class("is-behind"));
+        assert_eq!(
+            behind.tooltip_text().as_deref(),
+            Some("/media/folder/Clip 0000.mkv")
+        );
+
+        let now = rows
+            .iter()
+            .find(|row| {
+                row.has_css_class("okp-up-next-row") && row_labels(row).contains(&"NOW".to_owned())
+            })
+            .expect("the playing item's row");
+        assert!(now.has_css_class("is-current"));
+        assert!(row_labels(now).contains(&"Clip 0003.mkv".to_owned()));
+
+        let next = row_with("NEXT");
+        assert!(row_labels(&next).contains(&"Clip 0004.mkv".to_owned()));
+        assert!(!next.has_css_class("is-current") && !next.has_css_class("is-behind"));
+        let upcoming = row_with("Clip 0005.mkv");
+        assert!(
+            row_labels(&upcoming).contains(&"6".to_owned()),
+            "queue number"
+        );
+
+        // Rows are reorderable: a drag source on the handle, a drop target on the row.
+        let has_controller = |widget: &gtk::Widget, kind: glib::Type| {
+            let controllers = widget.observe_controllers();
+            (0..controllers.n_items()).any(|index| {
+                controllers
+                    .item(index)
+                    .is_some_and(|controller| controller.type_().is_a(kind))
+            })
+        };
+        assert!(has_controller(&upcoming, gtk::DropTarget::static_type()));
+        let handle = {
+            let mut found = None;
+            let mut stack = vec![upcoming.clone()];
+            while let Some(widget) = stack.pop() {
+                if widget.has_css_class("okp-up-next-drag-handle") {
+                    found = Some(widget.clone());
+                    break;
+                }
+                let mut child = widget.first_child();
+                while let Some(next) = child {
+                    child = next.next_sibling();
+                    stack.push(next);
+                }
+            }
+            found.expect("a drag handle on the row")
+        };
+        assert!(has_controller(&handle, gtk::DragSource::static_type()));
+
+        // A recycled row drops the classes of what it showed before.
+        list.set_entries(up_next_entries(&folder_queue_snapshot(20, 0)));
+        settle_main_loop(20);
+        let rows = up_next_rows(&list);
+        assert!(
+            !rows.iter().any(|row| row.has_css_class("is-behind")),
+            "no item is behind the first one"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(
+                    |row| row.has_css_class("okp-up-next-row") && row.has_css_class("is-current")
+                )
+                .count(),
+            1
+        );
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+        list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
+        let current = list.current_position().expect("a playing row");
+        assert_eq!(current, 2502);
+        list.scroll_to(current);
+        settle_main_loop(30);
+
+        let adjustment = list.scroller.vadjustment();
+        let offset = adjustment.value();
+        assert!(offset > 0.0, "scrolled to the playing row");
+        let rows = up_next_rows(&list);
+        assert!(
+            rows.iter()
+                .any(|row| row.has_css_class("okp-up-next-row") && row.has_css_class("is-current")),
+            "the playing row is on screen"
+        );
+
+        let touched = list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2499)));
+        settle_main_loop(20);
+        assert!(
+            touched <= 8,
+            "moving NOW back one row touched {touched} rows"
+        );
+        assert!(
+            (adjustment.value() - offset).abs() < 1.0,
+            "scroll moved from {offset} to {}",
+            adjustment.value()
+        );
+        assert_eq!(list.current_position(), Some(2501));
+        assert_eq!(
+            list.entry(2501).map(|entry| entry.accessible_label()),
+            Some("Clip 2499.mkv, now playing".to_owned())
+        );
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
+    on_gtk_thread(|| {
+        let items = (0..4)
+            .map(|index| local_item(&format!("/media/folder/Clip {index:04}.mkv")))
+            .collect::<Vec<_>>();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        state.borrow_mut().playlist = Playlist::from_items(items.clone(), Some(&items[0]), false);
+        let snapshot = SidePanelSnapshot {
+            queue_current: Some(0),
+            queue_next: Some(1),
+            current_file: Some(PathBuf::from("/media/folder/Clip 0000.mkv")),
+            playlist: items.clone(),
+            has_media: true,
+            ..SidePanelSnapshot::default()
+        };
+        let (window, list) = up_next_window(&state);
+        list.set_entries(up_next_entries(&snapshot));
+        settle_main_loop(20);
+
+        let rows = up_next_rows(&list);
+        let row_menu = |title: &str| {
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.has_css_class("okp-up-next-row")
+                        && row_labels(row).contains(&title.to_owned())
+                })
+                .unwrap_or_else(|| panic!("no queue row for {title}"));
+            find_descendant::<gtk::MenuButton>(row).expect("a row menu")
+        };
+        let menu_actions = |menu: &gtk::MenuButton| {
+            assert!(menu.popover().is_none(), "the menu is built when it opens");
+            menu.popup();
+            settle_main_loop(5);
+            let popover = menu.popover().expect("opening builds the menu");
+            let mut buttons = Vec::new();
+            let mut child = popover.child().expect("menu content").first_child();
+            while let Some(widget) = child {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    buttons.push(button.clone());
+                }
+                child = widget.next_sibling();
+            }
+            menu.popdown();
+            buttons
+        };
+        let sensitivity = |buttons: &[gtk::Button]| {
+            buttons
+                .iter()
+                .map(|button| {
+                    (
+                        button
+                            .label()
+                            .map(|label| label.to_string())
+                            .unwrap_or_default(),
+                        button.is_sensitive(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let playing = menu_actions(&row_menu("Clip 0000.mkv"));
+        assert_eq!(
+            sensitivity(&playing),
+            [
+                ("Move up".to_owned(), false),
+                ("Play next".to_owned(), false),
+                ("Move down".to_owned(), true),
+                ("Remove from queue".to_owned(), false),
+                ("Clear queue".to_owned(), true),
+            ]
+        );
+        let last = menu_actions(&row_menu("Clip 0003.mkv"));
+        assert_eq!(
+            sensitivity(&last),
+            [
+                ("Move up".to_owned(), true),
+                ("Play next".to_owned(), true),
+                ("Move down".to_owned(), false),
+                ("Remove from queue".to_owned(), true),
+                ("Clear queue".to_owned(), true),
+            ]
+        );
+
+        // "Play next" moves the last item behind the playing one.
+        last[1].emit_clicked();
+        assert_eq!(state.borrow().playlist.items()[1], items[3]);
+        // "Clear queue" keeps only the playing item.
+        playing[4].emit_clicked();
+        assert_eq!(state.borrow().playlist.items(), &items[..1]);
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        // The panel page is filled and scrolled while still hidden, as when the Up Next
+        // tab is picked: the view is mapped only afterwards.
+        let list = UpNextList::new(&state);
+        let stack = gtk::Stack::new();
+        let chapters = gtk::Label::new(Some("chapters"));
+        stack.add_named(&chapters, Some(SIDE_PANEL_PAGE_CHAPTERS));
+        stack.add_named(&list.scroller, Some(SIDE_PANEL_PAGE_UP_NEXT));
+        stack.set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
+        let window = gtk::Window::new();
+        window.set_default_size(SIDE_PANEL_WIDTH, 600);
+        window.set_child(Some(&stack));
+        window.present();
+        settle_main_loop(20);
+
+        list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
+        stack.set_visible_child_name(SIDE_PANEL_PAGE_UP_NEXT);
+        list.scroll_to(list.current_position().expect("a playing row"));
+        settle_main_loop(30);
+
+        let rows = up_next_rows(&list);
+        let shown = rows
+            .iter()
+            .filter(|row| row.is_drawable() && row.allocated_height() > 0)
+            .map(row_labels)
+            .collect::<Vec<_>>();
+        println!(
+            "UPNEXT deep scroll: {} rows, drawable {:?}",
+            rows.len(),
+            shown.len()
+        );
+        assert!(
+            shown.iter().any(|labels| labels.contains(&"NOW".to_owned())
+                && labels.contains(&"Clip 2500.mkv".to_owned())),
+            "the playing queue row is on screen: {shown:?}"
+        );
+        assert!(
+            shown.len() >= 8,
+            "a full panel of rows around it: {shown:?}"
+        );
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&activated);
+        list.view
+            .connect_activate(move |_, position| record.borrow_mut().push(position));
+        list.set_entries(up_next_entries(&folder_queue_snapshot(20, 3)));
+        settle_main_loop(20);
+
+        let rows = up_next_rows(&list);
+        let press_enter = |pick: &dyn Fn(&gtk::Widget) -> bool| {
+            let row = rows
+                .iter()
+                .find(|row| pick(row))
+                .expect("a row to press Enter on");
+            // The key binding GTK's list rows install for Enter / Space.
+            row.emit_by_name::<()>("activate-keybinding", &[]);
+            settle_main_loop(2);
+        };
+        let shows = |text: &'static str| {
+            move |row: &gtk::Widget| row_labels(row).iter().any(|label| label == text)
+        };
+
+        press_enter(&shows("NOW PLAYING"));
+        press_enter(&shows("FROM THIS FOLDER · 20"));
+        press_enter(&shows("NOW"));
+        assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
+
+        press_enter(&shows("NEXT"));
+        press_enter(&shows("Clip 0000.mkv"));
+        // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
+        assert_eq!(*activated.borrow(), vec![6, 2]);
+        let actions = activated
+            .borrow()
+            .iter()
+            .map(|position| list.entry(*position as usize).map(|entry| entry.action()))
+            .map(|action| match action {
+                Some(SidePanelAction::Playlist(index)) => Some(index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actions, vec![Some(4), Some(0)]);
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_cleared_before_it_is_shown_drops_the_scroll_asked_for_the_old_queue() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let list = UpNextList::new(&state);
+        // Asked while the panel is not on screen: the scroll waits for the first layout.
+        list.set_entries(up_next_entries(&folder_queue_snapshot(200, 150)));
+        list.scroll_to(list.current_position().expect("a playing row"));
+        list.clear();
+        list.set_entries(up_next_entries(&folder_queue_snapshot(200, 0)));
+
+        let window = gtk::Window::new();
+        window.set_default_size(SIDE_PANEL_WIDTH, 600);
+        window.set_child(Some(&list.scroller));
+        window.present();
+        settle_main_loop(30);
+
+        assert_eq!(
+            list.scroller.vadjustment().value(),
+            0.0,
+            "the new queue opens at its top, where its playing row is"
+        );
+        window.close();
+    });
+}

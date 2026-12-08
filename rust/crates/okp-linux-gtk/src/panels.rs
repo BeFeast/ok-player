@@ -1,5 +1,3 @@
-use okp_session::queue::{QueueRow, QueueRowState, QueueView};
-
 use super::*;
 
 pub(crate) fn update_up_next_panel(
@@ -115,6 +113,7 @@ pub(crate) fn update_up_next_panel(
             0.0,
         );
         clear_list_box(&controls.up_next_list);
+        controls.up_next.clear();
         return;
     }
 
@@ -160,8 +159,13 @@ pub(crate) fn update_up_next_panel(
     let mut actions = Vec::new();
 
     match mode {
-        SidePanelMode::Chapters => render_chapters_panel(controls, state, &snapshot, &mut actions),
-        SidePanelMode::UpNext => render_playlist_panel(controls, state, &snapshot, &mut actions),
+        SidePanelMode::Chapters => {
+            render_chapters_panel(controls, state, &snapshot, &mut actions);
+            controls
+                .side_panel_stack
+                .set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
+        }
+        SidePanelMode::UpNext => render_playlist_panel(controls, &snapshot),
     }
 
     controls.side_panel_actions.replace(actions);
@@ -415,138 +419,6 @@ pub(crate) fn current_chapter_index(chapters: &[Chapter], position: Option<f64>)
         .map(|chapter| chapter.time)
         .collect::<Vec<_>>();
     chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
-}
-
-fn render_playlist_panel(
-    controls: &Controls,
-    state: &Rc<RefCell<PlayerState>>,
-    snapshot: &SidePanelSnapshot,
-    actions: &mut Vec<SidePanelAction>,
-) {
-    let current_index = snapshot.queue_current.or_else(|| {
-        snapshot.playlist.iter().position(|item| {
-            item.is_current(
-                snapshot.current_file.as_deref(),
-                snapshot.current_url.as_deref(),
-            )
-        })
-    });
-    let queue = QueueView::project(
-        &snapshot.playlist,
-        current_index,
-        snapshot.queue_next,
-        snapshot.current_title.as_deref(),
-        false,
-    );
-    let pinned = queue
-        .current_index
-        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0));
-    if let Some(index) = pinned {
-        controls.up_next_list.append(&now_playing_pinned_row(
-            &snapshot.playlist[index],
-            &queue.rows[index],
-        ));
-        actions.push(SidePanelAction::None);
-    }
-
-    let Some(heading) = &queue.heading else {
-        controls.up_next_list.append(&add_files_row());
-        actions.push(SidePanelAction::AddFiles);
-        return;
-    };
-    controls.up_next_list.append(&panel_heading_row(heading));
-    actions.push(SidePanelAction::None);
-
-    for row in &queue.rows {
-        controls.up_next_list.append(&playlist_row(
-            &snapshot.playlist[row.index],
-            row,
-            queue.rows.len(),
-            Rc::clone(state),
-        ));
-        actions.push(SidePanelAction::Playlist(row.index));
-    }
-}
-
-/// The pinned now-playing row used at the top of a short queue. It mirrors the
-/// full queue's current row (NOW badge + source icon + ellipsizing title) but
-/// drops the reorder / remove action buttons — a single-item queue has nothing
-/// to reorder and the current item is not removable — so the lone entry reads as
-/// a calm pinned card instead of a row of greyed-out controls.
-fn now_playing_pinned_row(item: &PlaylistItem, entry: &QueueRow) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("okp-now-playing-pinned-row");
-    row.set_activatable(false);
-    row.set_selectable(false);
-    if entry.state == QueueRowState::Current {
-        row.add_css_class("is-current");
-    }
-    row.set_tooltip_text(Some(&item.display_location()));
-
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row_box.set_hexpand(true);
-
-    let thumbnail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    thumbnail.add_css_class("okp-now-playing-thumb");
-    thumbnail.set_size_request(54, 34);
-    thumbnail.set_valign(gtk::Align::Center);
-    let icon = playlist_row_icon(item);
-    icon.set_pixel_size(14);
-    icon.set_hexpand(true);
-    icon.set_vexpand(true);
-    icon.set_halign(gtk::Align::Center);
-    icon.set_valign(gtk::Align::Center);
-    thumbnail.append(&icon);
-
-    let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    labels.set_hexpand(true);
-    labels.set_valign(gtk::Align::Center);
-    let title = gtk::Label::new(Some(&entry.title));
-    title.add_css_class("okp-now-playing-title");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_ellipsize(pango::EllipsizeMode::End);
-    let state = gtk::Label::new(Some("NOW PLAYING"));
-    state.add_css_class("okp-now-playing-state");
-    state.set_xalign(0.0);
-    labels.append(&title);
-    labels.append(&state);
-
-    row_box.append(&thumbnail);
-    row_box.append(&labels);
-    row.set_child(Some(&row_box));
-    row
-}
-
-/// The "Add files to queue" affordance row for the short-queue state. Activation
-/// is dispatched through [`SidePanelAction::AddFiles`] by the list's row-activated
-/// handler, so this only needs to render — keeping it a plain (state-free) widget
-/// the poll can rebuild, mirroring [`add_bookmark_row`].
-pub(crate) fn add_files_row() -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("okp-up-next-row");
-    row.add_css_class("okp-add-files-row");
-    row.set_selectable(false);
-    row.set_tooltip_text(Some("Append local media files to Up Next"));
-
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row_box.set_hexpand(true);
-
-    let icon = gtk::Image::from_icon_name("okp-list-add-symbolic");
-    icon.add_css_class("okp-add-files-icon");
-    icon.set_pixel_size(16);
-    icon.set_valign(gtk::Align::Center);
-
-    let label = gtk::Label::new(Some("Add files to queue"));
-    label.add_css_class("okp-up-next-file");
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-
-    row_box.append(&icon);
-    row_box.append(&label);
-    row.set_child(Some(&row_box));
-    row
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
@@ -947,153 +819,6 @@ pub(crate) fn clear_list_box(list: &gtk::ListBox) {
     }
 }
 
-fn playlist_row(
-    item: &PlaylistItem,
-    entry: &QueueRow,
-    playlist_len: usize,
-    state: Rc<RefCell<PlayerState>>,
-) -> gtk::ListBoxRow {
-    let index = entry.index;
-    let is_current = entry.state == QueueRowState::Current;
-    let is_next = entry.state == QueueRowState::Next;
-    let is_behind = entry.state == QueueRowState::Behind;
-    let row = gtk::ListBoxRow::new();
-    row.add_css_class("okp-up-next-row");
-    row.set_activatable(!is_current);
-    row.set_selectable(false);
-    row.set_tooltip_text(Some(&item.display_location()));
-    if is_current {
-        row.add_css_class("is-current");
-    } else if is_behind {
-        // Already played this session — dim it so the eye lands on what is next.
-        row.add_css_class("is-behind");
-    }
-
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row_box.set_hexpand(true);
-
-    // A fixed-width lane keeps the now/next badge or queue number in a single
-    // column so the titles line up down the list.
-    let lane = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    lane.add_css_class("okp-up-next-lane");
-    lane.set_halign(gtk::Align::Start);
-    lane.set_valign(gtk::Align::Center);
-    if is_current {
-        lane.append(&now_playing_badge("NOW"));
-    } else if is_next {
-        lane.append(&up_next_badge("NEXT"));
-    } else if is_behind {
-        let watched = gtk::Image::from_icon_name("okp-object-select-symbolic");
-        watched.add_css_class("okp-up-next-watched-icon");
-        watched.set_pixel_size(13);
-        watched.set_hexpand(true);
-        watched.set_halign(gtk::Align::Center);
-        lane.append(&watched);
-    } else {
-        let number = gtk::Label::new(Some(&format!("{}", index + 1)));
-        number.add_css_class("okp-up-next-index");
-        number.set_xalign(0.5);
-        number.set_hexpand(true);
-        lane.append(&number);
-    }
-
-    let icon = playlist_row_icon(item);
-
-    let title = gtk::Label::new(Some(&entry.title));
-    title.add_css_class("okp-up-next-file");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_ellipsize(pango::EllipsizeMode::End);
-
-    let drag_handle = playlist_drag_handle();
-
-    let actions = playlist_actions_menu(entry, playlist_len, Rc::clone(&state));
-
-    connect_playlist_row_drag_reorder(&row, &drag_handle, index, state);
-
-    row_box.append(&drag_handle);
-    row_box.append(&lane);
-    row_box.append(&icon);
-    row_box.append(&title);
-    row_box.append(&actions);
-    row.set_child(Some(&row_box));
-    row
-}
-
-fn playlist_actions_menu(
-    entry: &QueueRow,
-    playlist_len: usize,
-    state: Rc<RefCell<PlayerState>>,
-) -> gtk::MenuButton {
-    let index = entry.index;
-    let menu = gtk::MenuButton::builder()
-        .icon_name("okp-view-more-symbolic")
-        .build();
-    menu.add_css_class("okp-up-next-actions-menu");
-    menu.set_has_frame(false);
-    menu.set_tooltip_text(Some("Queue actions"));
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    content.add_css_class("okp-up-next-actions-popover");
-
-    let move_up = playlist_menu_action("okp-go-up-symbolic", "Move up", index > 0);
-    let move_up_state = Rc::clone(&state);
-    move_up.connect_clicked(move |_| {
-        move_playlist_item(&move_up_state, index, index.saturating_sub(1));
-    });
-    content.append(&move_up);
-
-    let play_next = playlist_menu_action(
-        "okp-media-skip-forward-symbolic",
-        "Play next",
-        entry.can_play_next,
-    );
-    let play_next_state = Rc::clone(&state);
-    play_next.connect_clicked(move |_| {
-        play_playlist_item_next(&play_next_state, index);
-    });
-    content.append(&play_next);
-
-    let move_down = playlist_menu_action(
-        "okp-go-down-symbolic",
-        "Move down",
-        index + 1 < playlist_len,
-    );
-    let move_down_state = Rc::clone(&state);
-    move_down.connect_clicked(move |_| {
-        move_playlist_item(&move_down_state, index, index + 1);
-    });
-    content.append(&move_down);
-
-    let remove = playlist_menu_action(
-        "okp-list-remove-symbolic",
-        "Remove from queue",
-        entry.state != QueueRowState::Current && playlist_len > 1,
-    );
-    let remove_state = Rc::clone(&state);
-    remove.connect_clicked(move |_| {
-        remove_playlist_item(&remove_state, index);
-    });
-    content.append(&remove);
-
-    let clear_queue = playlist_menu_action(
-        "okp-edit-clear-all-symbolic",
-        "Clear queue",
-        playlist_len > 1,
-    );
-    let clear_queue_state = Rc::clone(&state);
-    clear_queue.connect_clicked(move |_| {
-        clear_playlist_queue(&clear_queue_state);
-    });
-    content.append(&clear_queue);
-
-    let popover = gtk::Popover::new();
-    popover.set_has_arrow(false);
-    popover.set_child(Some(&content));
-    menu.set_popover(Some(&popover));
-    menu
-}
-
 pub(crate) fn playlist_menu_action(icon_name: &str, label: &str, sensitive: bool) -> gtk::Button {
     let button = gtk::Button::builder()
         .icon_name(icon_name)
@@ -1144,47 +869,6 @@ pub(crate) fn playlist_action_button(
     button.set_tooltip_text(Some(tooltip));
     button.set_sensitive(sensitive);
     button
-}
-
-pub(crate) fn connect_playlist_row_drag_reorder(
-    row: &gtk::ListBoxRow,
-    handle: &impl IsA<gtk::Widget>,
-    index: usize,
-    state: Rc<RefCell<PlayerState>>,
-) {
-    let drag = gtk::DragSource::builder()
-        .actions(gdk::DragAction::MOVE)
-        .build();
-    drag.connect_prepare(move |_, _, _| {
-        Some(gdk::ContentProvider::for_value(&(index as u32).to_value()))
-    });
-    handle.add_controller(drag);
-
-    let drop = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
-    let enter_row = row.clone();
-    drop.connect_enter(move |_, _, _| {
-        enter_row.add_css_class("is-drop-target");
-        gdk::DragAction::MOVE
-    });
-    let leave_row = row.clone();
-    drop.connect_leave(move |_| {
-        leave_row.remove_css_class("is-drop-target");
-    });
-    let drop_row = row.clone();
-    drop.connect_drop(move |_, value, _, y| {
-        drop_row.remove_css_class("is-drop-target");
-        let Ok(source_index) = value.get::<u32>() else {
-            return false;
-        };
-        let drop_after = y >= f64::from(drop_row.allocated_height()) / 2.0;
-        let Some(target_index) =
-            Playlist::drop_target_index(source_index as usize, index, drop_after)
-        else {
-            return false;
-        };
-        move_playlist_item(&state, source_index as usize, target_index)
-    });
-    row.add_controller(drop);
 }
 
 /// Representative Chapters/Up Next content used by the visual smoke hook
@@ -1346,8 +1030,13 @@ pub(crate) fn open_side_panel_preview(
     clear_list_box(&controls.up_next_list);
     let mut actions = Vec::new();
     match mode {
-        SidePanelMode::Chapters => render_chapters_panel(controls, state, &snapshot, &mut actions),
-        SidePanelMode::UpNext => render_playlist_panel(controls, state, &snapshot, &mut actions),
+        SidePanelMode::Chapters => {
+            render_chapters_panel(controls, state, &snapshot, &mut actions);
+            controls
+                .side_panel_stack
+                .set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
+        }
+        SidePanelMode::UpNext => render_playlist_panel(controls, &snapshot),
     }
     controls.side_panel_actions.replace(actions);
     let duration = snapshot.duration.unwrap_or(0.0);

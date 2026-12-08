@@ -108,6 +108,7 @@ mod signed_appimage;
 mod thumbnails;
 mod toast_text;
 mod track_popovers;
+mod up_next_view;
 mod updates;
 mod window;
 pub(crate) use about::*;
@@ -142,6 +143,7 @@ pub(crate) use settings_switch::*;
 pub(crate) use settings_window::*;
 pub(crate) use toast_text::*;
 pub(crate) use track_popovers::*;
+pub(crate) use up_next_view::*;
 pub(crate) use updates::*;
 pub(crate) use window::*;
 
@@ -917,7 +919,12 @@ struct Controls {
     side_panel_fade_revealer: gtk::Revealer,
     chapters_tab: gtk::Button,
     up_next_tab: gtk::Button,
+    // The Chapters page (chapters, interval markers, bookmarks): a short list box.
     up_next_list: gtk::ListBox,
+    // The Up Next page: a virtualized list view over the queue (#1035).
+    up_next: UpNextList,
+    // Shows one of the two pages above.
+    side_panel_stack: gtk::Stack,
     side_panel_user_visible: Rc<Cell<bool>>,
     side_panel_pinned: Rc<Cell<bool>>,
     side_panel_mode: Rc<Cell<SidePanelMode>>,
