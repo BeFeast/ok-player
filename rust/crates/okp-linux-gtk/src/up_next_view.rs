@@ -591,9 +591,12 @@ fn playlist_row_content(
     row_box.set_hexpand(true);
 
     // A fixed-width lane keeps the now/next badge or queue number in a single
-    // column so the titles line up down the list.
+    // column so the titles line up down the list. The number and check mark expand to
+    // centre themselves inside the lane; GTK would propagate that expand flag to the
+    // lane and widen it on those rows only, so the lane opts out explicitly (#1037).
     let lane = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     lane.add_css_class("okp-up-next-lane");
+    lane.set_hexpand(false);
     lane.set_halign(gtk::Align::Start);
     lane.set_valign(gtk::Align::Center);
     if is_current {

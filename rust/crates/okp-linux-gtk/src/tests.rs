@@ -10027,6 +10027,135 @@ fn up_next_cleared_before_it_is_shown_drops_the_scroll_asked_for_the_old_queue()
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
+    fn with_class(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+        if widget.has_css_class(class) {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            if let Some(found) = with_class(&next, class) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+
+    on_gtk_thread(|| {
+        // The lane's fixed width is a stylesheet rule, so lay the rows out under it.
+        let css = AppStylesheet::install();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+        // Played rows (check mark), the playing row (NOW), the next row (NEXT) and
+        // numbered upcoming rows, all in one visible screen.
+        // Short titles leave the row free width, which is what an expanding lane took.
+        list.set_entries(up_next_entries(&folder_queue_snapshot(9, 3)));
+        settle_main_loop(20);
+
+        let columns = up_next_rows(&list)
+            .iter()
+            .filter(|row| row.has_css_class("okp-up-next-row") && row.allocated_height() > 0)
+            .map(|row| {
+                let x_in_row = |class: &str| {
+                    let widget = with_class(row, class)
+                        .unwrap_or_else(|| panic!("a {class} in {:?}", row_labels(row)));
+                    let bounds = widget.compute_bounds(row).expect("laid out in the row");
+                    (bounds.x().round() as i32, bounds.width().round() as i32)
+                };
+                let labels = row_labels(row);
+                let lane = x_in_row("okp-up-next-lane");
+                let icon = x_in_row("okp-up-next-source-icon");
+                let title = x_in_row("okp-up-next-file");
+                (labels, lane.1, icon.0, title.0)
+            })
+            .collect::<Vec<_>>();
+        for (labels, lane_width, icon_x, title_x) in &columns {
+            println!(
+                "UPNEXT column {labels:?}: lane_w={lane_width} icon_x={icon_x} title_x={title_x}"
+            );
+        }
+
+        // Captured before the assertions, so a failing layout is on record too.
+        if let Some(dir) = env::var_os("OKP_UP_NEXT_SHOT_DIR").map(PathBuf::from) {
+            let settings = gtk::Settings::default().expect("GTK settings");
+            let prefer_dark = settings.is_gtk_application_prefer_dark_theme();
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                settings.set_gtk_application_prefer_dark_theme(dark);
+                settle_main_loop(10);
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&window)).snapshot(
+                    &snapshot,
+                    f64::from(window.width()),
+                    f64::from(window.height()),
+                );
+                let node = snapshot.to_node().expect("a rendered list");
+                let texture = window
+                    .renderer()
+                    .expect("a window renderer")
+                    .render_texture(&node, None);
+                let path = dir.join(format!("up-next-rows-{theme}.png"));
+                texture.save_to_png(&path).expect("write the list shot");
+                println!("UPNEXT shot {}", path.display());
+            }
+            settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+        }
+
+        let lane_shows = |text: &str| columns.iter().any(|(labels, ..)| labels[0] == text);
+        assert!(
+            lane_shows("NOW") && lane_shows("NEXT") && lane_shows("6"),
+            "{columns:?}"
+        );
+        assert!(
+            columns
+                .iter()
+                .filter(|(labels, ..)| labels.len() == 1)
+                .count()
+                == 3,
+            "three played rows carry only their title: {columns:?}"
+        );
+
+        let (_, lane_width, icon_x, title_x) = &columns[0];
+        for column in &columns {
+            assert_eq!(
+                (&column.1, &column.2, &column.3),
+                (lane_width, icon_x, title_x),
+                "every row keeps the lane width, icon and title column: {column:?} vs {:?}",
+                columns[0]
+            );
+        }
+        window.close();
+        drop(css);
+    });
+}
+
+/// The player stylesheet on the test display for as long as the guard lives, so a
+/// display-backed test can lay widgets out under it without leaking it into the next test.
+struct AppStylesheet(gtk::CssProvider);
+
+impl AppStylesheet {
+    fn install() -> Self {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_data(&css::stylesheet());
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("a test display"),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        Self(provider)
+    }
+}
+
+impl Drop for AppStylesheet {
+    fn drop(&mut self) {
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
     on_gtk_thread(|| {
         let root = tempfile::tempdir().expect("temporary media directory");
