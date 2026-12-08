@@ -1,6 +1,7 @@
 use super::*;
 use okp_core::history_format::{self, HistoryBucket, HistoryStateKind, LocalDateTime};
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
+use okp_session::history::HistoryPageRow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WELCOME_ITEM_LIMIT: usize = 3;
@@ -586,7 +587,8 @@ pub(crate) fn idle_footer_settings_button(
 fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
     let state = state.borrow();
     let preview = env::var("OKP_HISTORY_STATE").ok();
-    let mut items = state.history.search("");
+    // The session store lists the page, media that is gone included (shown as Missing).
+    let (mut items, _) = state.history.page_rows("", None);
     let read_failed = preview.as_deref() == Some("error") || state.history.read_failed();
     let cleared = preview.as_deref() == Some("cleared") || state.history.was_cleared();
     let no_match = preview.as_deref() == Some("no-match");
@@ -597,8 +599,9 @@ fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceMode
         items.clear();
     }
     // Share the same cached posters and generation queue as the welcome shelf. Private
-    // sessions expose cached posters but enqueue no new generation work.
-    crate::thumbnails::project_posters(&mut items, state.private_session);
+    // sessions expose cached posters but enqueue no new generation work. Missing media has
+    // no frame to show or generate.
+    project_available_posters(&mut items, state.private_session);
     HistorySurfaceModel {
         items,
         private_session: state.private_session,
@@ -606,6 +609,25 @@ fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceMode
         read_failed,
         cleared,
         no_match,
+    }
+}
+
+fn project_available_posters(rows: &mut [HistoryPageRow], private_session: bool) {
+    let mut available: Vec<HistoryItem> = rows
+        .iter()
+        .filter(|row| row.available)
+        .map(|row| row.item.clone())
+        .collect();
+    crate::thumbnails::project_posters(&mut available, private_session);
+    let mut projected = available.into_iter();
+    for row in rows.iter_mut() {
+        if row.available {
+            if let Some(item) = projected.next() {
+                row.item = item;
+            }
+        } else {
+            row.item.poster_path = None;
+        }
     }
 }
 
@@ -749,7 +771,7 @@ fn history_page_shell() -> (gtk::ScrolledWindow, gtk::Box) {
 #[allow(clippy::too_many_arguments)]
 fn render_history_rows(
     host: &gtk::Box,
-    items: &[HistoryItem],
+    items: &[HistoryPageRow],
     query: &str,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
@@ -761,10 +783,10 @@ fn render_history_rows(
     let query = query.trim().to_lowercase();
     let filtered = items
         .iter()
-        .filter(|item| {
+        .filter(|row| {
             query.is_empty()
-                || item.title.to_lowercase().contains(&query)
-                || item.location.to_lowercase().contains(&query)
+                || row.item.title.to_lowercase().contains(&query)
+                || row.item.location.to_lowercase().contains(&query)
         })
         .collect::<Vec<_>>();
     if filtered.is_empty() {
@@ -802,8 +824,8 @@ fn render_history_rows(
         let bucket_items = filtered
             .iter()
             .copied()
-            .filter(|item| {
-                local_datetime(item.updated_at_unix)
+            .filter(|row| {
+                local_datetime(row.item.updated_at_unix)
                     .is_some_and(|when| history_format::bucket_for(when, now) == bucket)
             })
             .collect::<Vec<_>>();
@@ -830,12 +852,13 @@ fn render_history_rows(
 }
 
 fn history_row(
-    item: &HistoryItem,
+    row: &HistoryPageRow,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Overlay {
+    let item = &row.item;
     let button = gtk::Button::new();
     button.add_css_class("okp-history-row");
     button.set_has_frame(false);
@@ -843,13 +866,12 @@ fn history_row(
     button.set_size_request(-1, HISTORY_ROW_MIN_HEIGHT);
     button.set_tooltip_text(Some(&item.path));
 
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 13);
-    row.append(&history_thumbnail(
-        item,
-        64,
-        36,
-        item.state_kind == HistoryStateKind::Finished,
-    ));
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 13);
+    content.append(&if row.available {
+        history_thumbnail(item, 64, 36, item.state_kind == HistoryStateKind::Finished)
+    } else {
+        missing_thumbnail(64, 36)
+    });
     let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
     text.set_hexpand(true);
     text.set_valign(gtk::Align::Center);
@@ -867,7 +889,7 @@ fn history_row(
     location.set_ellipsize(pango::EllipsizeMode::End);
     location.set_tooltip_text(Some(&item.path));
     text.append(&location);
-    row.append(&text);
+    content.append(&text);
 
     let right = gtk::Box::new(gtk::Orientation::Vertical, 5);
     right.set_halign(gtk::Align::End);
@@ -883,6 +905,15 @@ fn history_row(
     when.set_xalign(1.0);
     right.append(&when);
     match item.state_kind {
+        // The media is gone: it cannot be resumed, only removed from History.
+        _ if !row.available => {
+            let state_label = gtk::Label::new(Some("Missing"));
+            state_label.add_css_class("okp-history-barely-label");
+            state_label.add_css_class("okp-history-missing-label");
+            state_label.set_hexpand(true);
+            state_label.set_xalign(1.0);
+            right.append(&state_label);
+        }
         HistoryStateKind::Finished => {
             let state_label = gtk::Label::new(Some("✓ Finished"));
             state_label.add_css_class("okp-history-finished-chip");
@@ -904,8 +935,12 @@ fn history_row(
             right.append(&state_label);
         }
     }
-    row.append(&right);
-    button.set_child(Some(&row));
+    content.append(&right);
+    button.set_child(Some(&content));
+    if !row.available {
+        button.add_css_class("is-missing");
+        button.set_sensitive(false);
+    }
 
     let source = item.source();
     let play_state = Rc::clone(&state);
@@ -1054,6 +1089,25 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
         progress.set_halign(gtk::Align::Fill);
         overlay.add_overlay(&progress);
     }
+    overlay
+}
+
+/// The thumbnail of a row whose media is gone: a warning in place of the frame.
+fn missing_thumbnail(width: i32, height: i32) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    overlay.add_css_class("okp-history-thumbnail");
+    overlay.add_css_class("is-missing");
+    overlay.set_size_request(width, height);
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    frame.add_css_class("okp-history-thumbnail-placeholder");
+    frame.set_size_request(width, height);
+    let icon = gtk::Image::from_icon_name("okp-dialog-warning-symbolic");
+    icon.add_css_class("okp-history-thumbnail-icon");
+    icon.set_pixel_size(16);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    frame.append(&icon);
+    overlay.set_child(Some(&frame));
     overlay
 }
 

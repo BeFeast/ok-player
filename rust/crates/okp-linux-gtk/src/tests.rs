@@ -10321,3 +10321,143 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
         assert!(state.playlist.items().is_empty(), "nothing was queued");
     });
 }
+
+/// Every descendant of `widget` (itself included) that carries `class`, in tree order.
+fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget> {
+    let mut found = Vec::new();
+    if widget.has_css_class(class) {
+        found.push(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        found.extend(descendants_with_class(&next, class));
+        child = next.next_sibling();
+    }
+    found
+}
+
+fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
+    descendants_with_class(widget, class)
+        .first()
+        .and_then(|label| label.downcast_ref::<gtk::Label>())
+        .map(|label| label.text().to_string())
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
+    on_gtk_thread(|| {
+        chrome_icons::register_chrome_icons();
+        let css = AppStylesheet::install();
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let present = root.path().join("Present.mkv");
+        fs::write(&present, b"media").expect("present media");
+        let gone = root.path().join("Gone.mkv");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let mut document = okp_core::history::History::default();
+        for (path, title, updated_at_unix) in
+            [(&gone, "Gone", now - 60), (&present, "Present", now - 120)]
+        {
+            document.files.insert(
+                path.to_string_lossy().into_owned(),
+                okp_core::history::FileEntry {
+                    position: 900.0,
+                    duration: 3600.0,
+                    updated_at_unix,
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        let history_path = root.path().join("history.json");
+        fs::write(
+            &history_path,
+            serde_json::to_vec_pretty(&document).expect("serialise history"),
+        )
+        .expect("history file");
+
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history_path.clone()),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(900, 600);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+        settle_main_loop(60);
+
+        let rows = descendants_with_class(surface.history_host.upcast_ref(), "okp-history-row");
+        let described: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    label_text_with_class(row, "okp-history-row-title").unwrap_or_default(),
+                    row.is_sensitive(),
+                    label_text_with_class(row, "okp-history-missing-label"),
+                )
+            })
+            .collect();
+        println!("HISTORY rows {described:?}");
+        assert_eq!(
+            described,
+            vec![
+                ("Gone".to_owned(), false, Some("Missing".to_owned())),
+                ("Present".to_owned(), true, None),
+            ],
+            "a deleted file stays listed, says Missing and cannot be resumed"
+        );
+        let gone_row = &rows[0];
+        assert!(
+            descendants_with_class(gone_row, "okp-history-thumb-progress").is_empty(),
+            "a missing file shows no progress bar"
+        );
+        assert!(
+            descendants_with_class(&rows[1], "okp-history-thumb-progress").len() == 1,
+            "an available file keeps its progress bar"
+        );
+
+        // Its actions stay usable: removing it from History works.
+        let wrap = gone_row
+            .parent()
+            .expect("the row sits in its overlay")
+            .downcast::<gtk::Overlay>()
+            .expect("row overlay");
+        let actions =
+            find_descendant::<gtk::MenuButton>(wrap.upcast_ref()).expect("row actions button");
+        assert!(
+            actions.is_sensitive(),
+            "the actions of a missing row stay usable"
+        );
+        let popover = actions.popover().expect("actions popover");
+        let remove = descendants_with_class(popover.upcast_ref(), "okp-history-menu-action")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| {
+                find_descendant::<gtk::Label>(button.upcast_ref())
+                    .is_some_and(|label| label.text() == "Remove from history")
+            })
+            .expect("Remove from history action");
+        remove.emit_clicked();
+        settle_main_loop(20);
+        let remaining = okp_core::history::History::load(
+            &fs::read_to_string(&history_path).expect("history after removal"),
+        )
+        .expect("history loads");
+        assert!(
+            !remaining
+                .files
+                .contains_key(&gone.to_string_lossy().into_owned()),
+            "the missing entry was removed from the file"
+        );
+        assert_eq!(remaining.files.len(), 1);
+
+        window.close();
+        drop(css);
+    });
+}

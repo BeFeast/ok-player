@@ -423,6 +423,26 @@ impl HistoryStore {
         okp_core::recents_shelf::search(&self.data, query)
     }
 
+    /// The History page: every entry matching `query`, newest first, with media
+    /// that is gone still listed and marked unavailable, so it can be removed.
+    /// At most `limit` rows when given; the flag says whether more match. Both
+    /// shells list their History page from here.
+    pub fn page_rows(&self, query: &str, limit: Option<usize>) -> (Vec<HistoryPageRow>, bool) {
+        let mut items = self.search_including_missing(query);
+        let has_more = limit.is_some_and(|limit| items.len() > limit);
+        if let Some(limit) = limit {
+            items.truncate(limit);
+        }
+        let rows = items
+            .into_iter()
+            .map(|item| HistoryPageRow {
+                available: is_history_path_listable(&item.path),
+                item,
+            })
+            .collect();
+        (rows, has_more)
+    }
+
     /// Remove one exact local-or-URL identity and persist it atomically. If `active` is true,
     /// every later incidental write for that source is suppressed until an explicit reopen.
     /// A failed save restores both the record and the session guard.
@@ -660,6 +680,15 @@ impl HistoryStore {
         self.read_failed = snapshot.read_failed;
         self.cleared = snapshot.cleared;
     }
+}
+
+/// One row of the History page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryPageRow {
+    pub item: HistoryItem,
+    /// The media can be opened: a URL, a network location, or a local file
+    /// that is still there. A local file that is gone stays listed as missing.
+    pub available: bool,
 }
 
 struct HistoryStoreSnapshot {
@@ -1236,6 +1265,57 @@ mod tests {
         assert!(history.is_source_suppressed(&removed));
         history.record_source_opened(&removed, None, false, HistoryTitleUpdate::Preserve);
         assert_eq!(history.entry_count(), 1);
+    }
+
+    #[test]
+    fn page_rows_keep_missing_media_listed_and_marked() {
+        let root = unique_temp_dir("okp-session-history-page-rows");
+        let present = root.path().join("present.mkv");
+        fs::write(&present, b"media").expect("media fixture");
+        let gone = root.path().join("gone.mkv");
+        let url = "https://example.test/watch?id=1";
+        let mut data = History::default();
+        for (path, updated_at_unix) in [
+            (gone.to_string_lossy().into_owned(), 30),
+            (present.to_string_lossy().into_owned(), 20),
+            (url.to_owned(), 10),
+        ] {
+            data.files.insert(
+                path,
+                okp_core::history::FileEntry {
+                    position: 120.0,
+                    duration: 600.0,
+                    updated_at_unix,
+                    ..Default::default()
+                },
+            );
+        }
+        // As opened from disk: which media is there is decided when the file loads.
+        let history = HistoryStore::with_data(None, data, unix_now);
+
+        let (rows, has_more) = history.page_rows("", None);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.item.path.clone(), row.available))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (gone.to_string_lossy().into_owned(), false),
+                (present.to_string_lossy().into_owned(), true),
+                (url.to_owned(), true),
+            ]
+        );
+        assert!(!has_more);
+        // The listings that hide missing media still do.
+        assert_eq!(history.search("").len(), 2);
+
+        let (window, has_more) = history.page_rows("", Some(2));
+        assert_eq!(window.len(), 2);
+        assert!(has_more);
+        let (found, _) = history.page_rows("gone", None);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].available);
     }
 
     #[test]
