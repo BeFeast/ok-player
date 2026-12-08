@@ -1007,13 +1007,9 @@ fn history_row(
     overlay
 }
 
-fn history_action_button(icon_name: &str, label: &str) -> gtk::Button {
-    let button = gtk::Button::builder()
-        .icon_name(icon_name)
-        .label(label)
-        .build();
+pub(crate) fn history_action_button(icon_name: &str, label: &str) -> gtk::Button {
+    let button = menu_action_button(icon_name, label);
     button.add_css_class("okp-history-menu-action");
-    button.set_has_frame(false);
     button
 }
 

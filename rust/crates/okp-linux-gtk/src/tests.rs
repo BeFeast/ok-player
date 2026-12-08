@@ -9857,10 +9857,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 .iter()
                 .map(|button| {
                     (
-                        button
-                            .label()
-                            .map(|label| label.to_string())
-                            .unwrap_or_default(),
+                        menu_action_parts(button).1.unwrap_or_default(),
                         button.is_sensitive(),
                     )
                 })
@@ -10023,4 +10020,138 @@ fn up_next_cleared_before_it_is_shown_drops_the_scroll_asked_for_the_old_queue()
         );
         window.close();
     });
+}
+
+/// The icon and text a flat menu action shows: (icon name, label text, icon drawn).
+fn menu_action_parts(button: &gtk::Button) -> (Option<String>, Option<String>, bool) {
+    let image = find_descendant::<gtk::Image>(button.upcast_ref());
+    let label = find_descendant::<gtk::Label>(button.upcast_ref());
+    (
+        image
+            .as_ref()
+            .and_then(|image| image.icon_name())
+            .map(|name| name.to_string()),
+        label.map(|label| label.text().to_string()),
+        image.is_some_and(|image| image.is_drawable() && image.allocated_width() > 0),
+    )
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn history_and_queue_menu_actions_show_their_icon_beside_readable_text() {
+    on_gtk_thread(|| {
+        chrome_icons::register_chrome_icons();
+        let css = AppStylesheet::install();
+        let shot_dir = env::var_os("OKP_MENU_ACTION_SHOT_DIR").map(PathBuf::from);
+        let settings = gtk::Settings::default().expect("GTK settings");
+        let prefer_dark = settings.is_gtk_application_prefer_dark_theme();
+        for theme in ["is-light", "is-dark"] {
+            settings.set_gtk_application_prefer_dark_theme(theme == "is-dark");
+            let actions = [
+                ("okp-go-down-symbolic", "Save video…"),
+                ("okp-list-remove-symbolic", "Remove from history"),
+                ("okp-edit-clear-symbolic", "Move to Trash…"),
+            ];
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            list.add_css_class("okp-history-actions-popover");
+            let buttons = actions
+                .iter()
+                .map(|(icon, label)| {
+                    let button = history_view::history_action_button(icon, label);
+                    list.append(&button);
+                    button
+                })
+                .collect::<Vec<_>>();
+            let queue_action = playlist_menu_action("okp-go-up-symbolic", "Move up", true);
+            list.append(&queue_action);
+
+            let window = gtk::Window::new();
+            window.add_css_class(theme);
+            window.set_default_size(240, 200);
+            window.set_child(Some(&list));
+            window.present();
+            settle_main_loop(20);
+
+            let theme_icons = gtk::IconTheme::for_display(&gdk::Display::default().unwrap());
+            for (button, (icon, label)) in buttons.iter().zip(actions) {
+                assert!(button.has_css_class("okp-history-menu-action"));
+                let parts = menu_action_parts(button);
+                println!("MENU {theme} {parts:?}");
+                assert_eq!(
+                    parts,
+                    (Some(icon.to_owned()), Some(label.to_owned()), true),
+                    "the History action shows its icon and its text"
+                );
+                assert!(theme_icons.has_icon(icon), "{icon} ships with the player");
+            }
+            let queue_parts = menu_action_parts(&queue_action);
+            println!("MENU {theme} {queue_parts:?}");
+            assert_eq!(
+                queue_parts,
+                (
+                    Some("okp-go-up-symbolic".to_owned()),
+                    Some("Move up".to_owned()),
+                    true
+                )
+            );
+            // The icon leads the text on one line.
+            let icon = find_descendant::<gtk::Image>(buttons[1].upcast_ref()).unwrap();
+            let text = find_descendant::<gtk::Label>(buttons[1].upcast_ref()).unwrap();
+            let icon_bounds = icon.compute_bounds(&buttons[1]).unwrap();
+            let text_bounds = text.compute_bounds(&buttons[1]).unwrap();
+            assert!(icon_bounds.x() + icon_bounds.width() <= text_bounds.x());
+            assert!(
+                (icon_bounds.y() + icon_bounds.height() / 2.0
+                    - (text_bounds.y() + text_bounds.height() / 2.0))
+                    .abs()
+                    <= 2.0
+            );
+
+            if let Some(dir) = &shot_dir {
+                let (width, height) = (list.width(), list.height());
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&window)).snapshot(
+                    &snapshot,
+                    f64::from(window.width()),
+                    f64::from(window.height()),
+                );
+                let node = snapshot.to_node().expect("a rendered menu");
+                let texture = window
+                    .renderer()
+                    .expect("a window renderer")
+                    .render_texture(&node, None);
+                let path = dir.join(format!("history-menu-{theme}.png"));
+                texture.save_to_png(&path).expect("write the menu baseline");
+                println!("MENU shot {} ({width}x{height})", path.display());
+            }
+            window.close();
+        }
+        settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+        drop(css);
+    });
+}
+
+/// The player stylesheet on the test display for as long as the guard lives, so a
+/// display-backed test can lay widgets out under it without leaking it into the next test.
+struct AppStylesheet(gtk::CssProvider);
+
+impl AppStylesheet {
+    fn install() -> Self {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_data(&css::stylesheet());
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("a test display"),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        Self(provider)
+    }
+}
+
+impl Drop for AppStylesheet {
+    fn drop(&mut self) {
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.0);
+        }
+    }
 }

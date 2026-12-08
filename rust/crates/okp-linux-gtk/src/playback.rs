@@ -586,7 +586,10 @@ pub(crate) fn add_bookmark_at_position(
                             Err("Bookmark already here")
                         }
                         Ok(okp_core::history::HistoryWriteResult::Suppressed) => {
-                            Err("Private session — bookmark not saved")
+                            Err(okp_core::history::bookmark_suppressed_notice(
+                                private_session,
+                                okp_core::history::BookmarkWrite::Add,
+                            ))
                         }
                         Err(error) => {
                             eprintln!("Failed to save bookmark: {error}");
