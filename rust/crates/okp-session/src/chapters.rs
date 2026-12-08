@@ -422,7 +422,9 @@ mod tests {
         assert_eq!(view.empty_message, None, "markers replace the empty state");
         // Timeline ticks at every marker inside the media, as the Linux timeline draws them
         // (the marker at 0 coincides with the start and gets no tick).
-        let ticks: Vec<f64> = (1..10).map(|minute| f64::from(minute) * 60.0 / 600.0).collect();
+        let ticks: Vec<f64> = (1..10)
+            .map(|minute| f64::from(minute) * 60.0 / 600.0)
+            .collect();
         assert_eq!(view.marker_ticks, ticks);
         assert!(view.bookmarks_supported);
         assert_eq!(view.bookmarks_heading.as_deref(), Some("BOOKMARKS · 0"));
@@ -445,7 +447,10 @@ mod tests {
         );
         assert_eq!(view.markers_heading, None);
         assert_eq!(view.markers_caption, None);
-        assert!(view.marker_ticks.is_empty(), "no marker ticks next to chapters");
+        assert!(
+            view.marker_ticks.is_empty(),
+            "no marker ticks next to chapters"
+        );
 
         for duration in [Some(8.0), Some(30.0), None] {
             let view = ChaptersView::project(&local_snapshot(Some(1.0), duration), &[], false);
