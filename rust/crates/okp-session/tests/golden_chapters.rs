@@ -170,6 +170,7 @@ fn chapters_query_and_reply_match_fixtures() {
                     markers: Vec::new(),
                     markers_heading: None,
                     markers_caption: None,
+                    marker_ticks: Vec::new(),
                     bookmarks: vec![BookmarkRow {
                         time: 42.5,
                         custom_title: Some("Key scene".to_owned()),
@@ -218,6 +219,7 @@ fn interval_markers_view_matches_its_fixture() {
                         "Evenly spaced preview points for media without chapter metadata."
                             .to_owned(),
                     ),
+                    marker_ticks: vec![0.25, 0.5, 0.75],
                     bookmarks: Vec::new(),
                     bookmarks_heading: Some("BOOKMARKS · 0".to_owned()),
                     bookmark_ticks: Vec::new(),

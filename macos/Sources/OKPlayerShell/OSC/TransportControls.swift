@@ -14,6 +14,9 @@ final class ScrubberView: NSView {
     var buffered = 0.0 { didSet { if buffered != oldValue { needsDisplay = true } } }
     var ticks: [Double] = [] { didSet { if ticks != oldValue { needsDisplay = true } } }
     var bookmarkTicks: [Double] = [] { didSet { if bookmarkTicks != oldValue { needsDisplay = true } } }
+    /// Interval marker positions of media without chapter metadata: fainter and shorter
+    /// than chapter ticks, as on the Linux timeline.
+    var markerTicks: [Double] = [] { didSet { if markerTicks != oldValue { needsDisplay = true } } }
     var abLoop: AbLoopView? { didSet { if abLoop != oldValue { needsDisplay = true } } }
     var isEnabled = false { didSet { if isEnabled != oldValue { needsDisplay = true } } }
     /// The controls are shown, so the bar may take keyboard focus.
@@ -71,6 +74,11 @@ final class ScrubberView: NSView {
                 xRadius: 2,
                 yRadius: 2
             ).fill()
+        }
+        (themed ? NSColor.labelColor : PaletteRole.text.overVideo).withAlphaComponent(0.6).setFill()
+        for tick in markerTicks where tick > 0 && tick < 1 {
+            let x = track.minX + track.width * CGFloat(tick)
+            NSRect(x: x - 0.5, y: track.minY - 1, width: 1, height: track.height + 2).fill()
         }
         (themed ? NSColor.labelColor : PaletteRole.text.overVideo).setFill()
         for tick in ticks where tick > 0 && tick < 1 {

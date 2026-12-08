@@ -175,6 +175,7 @@ final class UpNextController: NSObject {
             view.markers = []
             view.markersHeading = nil
             view.markersCaption = nil
+            view.markerTicks = []
         }
         let resolvedSource = source ?? shownSource
         panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails)

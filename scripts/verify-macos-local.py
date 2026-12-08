@@ -98,7 +98,7 @@ HISTORY_RETENTION = "history-privacy-retention"
 HISTORY_RETENTION_PHASES = ("configure", "relaunch")
 CHAPTERS_CONTROLS = {
     "chapters-panel": ("chapter_arrows_disabled", {"chapters_panel:osc_chapter_arrows"}),
-    "chapters-interval-markers": ("interval_markers_disabled", {"interval_markers:rows"}),
+    "chapters-interval-markers": ("interval_markers_disabled", {"interval_markers:rows", "interval_markers:ticks"}),
     "chapter-thumbnails": ("seek_preview_stale_guard_disabled", {"chapter_thumbnails:stale_source_guard"}),
     "bookmarks": ("bookmark_private_guard_disabled", {"bookmarks:private_guard"}),
 }

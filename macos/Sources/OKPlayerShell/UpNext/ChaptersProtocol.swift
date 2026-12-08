@@ -59,6 +59,8 @@ struct ChaptersView: Codable, Equatable {
     var markers: [IntervalMarkerRow] = []
     var markersHeading: String?
     var markersCaption: String?
+    /// Interval marker positions (0..1) for the scrubber's marker ticks.
+    var markerTicks: [Double] = []
     var bookmarks: [BookmarkRow] = []
     var bookmarksHeading: String?
     var bookmarkTicks: [Double] = []

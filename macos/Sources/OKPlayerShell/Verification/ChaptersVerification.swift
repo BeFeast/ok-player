@@ -113,6 +113,14 @@ extension VerifyRun {
             app.osc.previousButton.isEnabled || app.osc.nextButton.isEnabled {
             failures.append("interval_markers:rows")
         }
+        // #1024: the scrubber ticks every marker inside the media (not the one at 0), as on Linux.
+        let expectedTicks = [30.0, 60.0, 90.0].map { $0 / (snapshot.duration ?? 1) }
+        let ticks = app.osc.scrubber.markerTicks
+        print("OKP_VERIFY interval marker ticks: \(ticks)")
+        if ticks.count != expectedTicks.count || zip(ticks, expectedTicks).contains(where: { abs($0 - $1) > 0.002 }) ||
+            !app.osc.scrubber.ticks.isEmpty {
+            failures.append("interval_markers:ticks")
+        }
         guard chaptersPane.markerRows.count == 4 else { return }
         chaptersPane.markerRows[2].activate()
         let jumped = try await waitUntil(timeout: 6) { abs((self.snapshot.timePos ?? -1) - 60) <= 0.6 }

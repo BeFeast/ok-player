@@ -496,6 +496,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.osc.chapterSteps = (previous: view.canPrevious, next: view.canNext)
             self.osc.scrubber.bookmarkTicks = view.bookmarkTicks
+            self.osc.scrubber.markerTicks = view.markerTicks
         }
         lyrics.dispatch = { [weak client] command in
             client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
