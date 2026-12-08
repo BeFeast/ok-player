@@ -56,7 +56,16 @@ extension VerifyRun {
                 karaoke.displayed.state == .cancelled && strip.titleLabel.stringValue == "Karaoke cancelled" &&
                     strip.actionButton.title == "Try Again" && self.snapshot.status == .playing
             }
-            let job = try await karaokeLiveStats()["1"]
+            // The UI switches to Cancelled at once; the job's worker notices the flag within one
+            // live-progress read slice (250 ms) and only then posts the remote cancel. Give that
+            // request a bounded window to reach the loopback service before asserting.
+            var job = try await karaokeLiveStats()["1"]
+            let limit = ProcessInfo.processInfo.systemUptime + 3
+            while (job?["cancelled"] as? Bool) != true, ProcessInfo.processInfo.systemUptime < limit {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                job = try await karaokeLiveStats()["1"]
+            }
+            print("OKP_VERIFY karaoke live job 1 after cancel: \(job ?? [:])")
             if (job?["cancelled"] as? Bool) != true {
                 recordKaraokeFailure("karaoke_live:cancel_reached_service")
             }
