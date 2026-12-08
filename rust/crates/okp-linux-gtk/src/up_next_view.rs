@@ -259,6 +259,8 @@ pub(crate) struct UpNextList {
     pub(crate) view: gtk::ListView,
     store: gio::ListStore,
     entries: RefCell<Vec<UpNextEntry>>,
+    // The row a scroll was asked for and not yet applied (see `scroll_to`).
+    pending_scroll: Rc<Cell<Option<u32>>>,
 }
 
 impl UpNextList {
@@ -314,6 +316,7 @@ impl UpNextList {
             view,
             store,
             entries: RefCell::new(Vec::new()),
+            pending_scroll: Rc::new(Cell::new(None)),
         }
     }
 
@@ -359,12 +362,36 @@ impl UpNextList {
     }
 
     /// Bring the row at `position` into view (the least scrolling that shows it).
+    ///
+    /// GTK applies `list.scroll-to-item` against the view's current allocation: asked while
+    /// the page is hidden or just shown, before the view has been laid out, it leaves the
+    /// view showing only the first row. So the scroll waits for a frame in which the view
+    /// is mapped and allocated; a newer request replaces a pending one.
     pub(crate) fn scroll_to(&self, position: usize) {
-        if position < self.len() {
-            let _ = self
-                .view
-                .activate_action("list.scroll-to-item", Some(&(position as u32).to_variant()));
+        let Ok(position) = u32::try_from(position) else {
+            return;
+        };
+        if position as usize >= self.len() {
+            return;
         }
+        if self.pending_scroll.replace(Some(position)).is_some() {
+            return; // the frame callback already waiting applies the newest position
+        }
+        let pending = Rc::clone(&self.pending_scroll);
+        let frames = Cell::new(0_u32);
+        self.view.add_tick_callback(move |view, _| {
+            frames.set(frames.get() + 1);
+            // The first frame after mapping lays the view out; scroll on the next one.
+            if frames.get() < 2 || view.height() <= 0 {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(position) = pending.take()
+                && view.model().is_some_and(|model| position < model.n_items())
+            {
+                let _ = view.activate_action("list.scroll-to-item", Some(&position.to_variant()));
+            }
+            glib::ControlFlow::Break
+        });
     }
 }
 

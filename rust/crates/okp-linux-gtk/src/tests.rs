@@ -9899,3 +9899,101 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
         window.close();
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        // The panel page is filled and scrolled while still hidden, as when the Up Next
+        // tab is picked: the view is mapped only afterwards.
+        let list = UpNextList::new(&state);
+        let stack = gtk::Stack::new();
+        let chapters = gtk::Label::new(Some("chapters"));
+        stack.add_named(&chapters, Some(SIDE_PANEL_PAGE_CHAPTERS));
+        stack.add_named(&list.scroller, Some(SIDE_PANEL_PAGE_UP_NEXT));
+        stack.set_visible_child_name(SIDE_PANEL_PAGE_CHAPTERS);
+        let window = gtk::Window::new();
+        window.set_default_size(SIDE_PANEL_WIDTH, 600);
+        window.set_child(Some(&stack));
+        window.present();
+        settle_main_loop(20);
+
+        list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
+        stack.set_visible_child_name(SIDE_PANEL_PAGE_UP_NEXT);
+        list.scroll_to(list.current_position().expect("a playing row"));
+        settle_main_loop(30);
+
+        let rows = up_next_rows(&list);
+        let shown = rows
+            .iter()
+            .filter(|row| row.is_drawable() && row.allocated_height() > 0)
+            .map(row_labels)
+            .collect::<Vec<_>>();
+        println!(
+            "UPNEXT deep scroll: {} rows, drawable {:?}",
+            rows.len(),
+            shown.len()
+        );
+        assert!(
+            shown.iter().any(|labels| labels.contains(&"NOW".to_owned())
+                && labels.contains(&"Clip 2500.mkv".to_owned())),
+            "the playing queue row is on screen: {shown:?}"
+        );
+        assert!(
+            shown.len() >= 8,
+            "a full panel of rows around it: {shown:?}"
+        );
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let (window, list) = up_next_window(&state);
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&activated);
+        list.view
+            .connect_activate(move |_, position| record.borrow_mut().push(position));
+        list.set_entries(up_next_entries(&folder_queue_snapshot(20, 3)));
+        settle_main_loop(20);
+
+        let rows = up_next_rows(&list);
+        let press_enter = |pick: &dyn Fn(&gtk::Widget) -> bool| {
+            let row = rows
+                .iter()
+                .find(|row| pick(row))
+                .expect("a row to press Enter on");
+            // The key binding GTK's list rows install for Enter / Space.
+            row.emit_by_name::<()>("activate-keybinding", &[]);
+            settle_main_loop(2);
+        };
+        let shows = |text: &'static str| {
+            move |row: &gtk::Widget| row_labels(row).iter().any(|label| label == text)
+        };
+
+        press_enter(&shows("NOW PLAYING"));
+        press_enter(&shows("FROM THIS FOLDER · 20"));
+        press_enter(&shows("NOW"));
+        assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
+
+        press_enter(&shows("NEXT"));
+        press_enter(&shows("Clip 0000.mkv"));
+        // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
+        assert_eq!(*activated.borrow(), vec![6, 2]);
+        let actions = activated
+            .borrow()
+            .iter()
+            .map(|position| list.entry(*position as usize).map(|entry| entry.action()))
+            .map(|action| match action {
+                Some(SidePanelAction::Playlist(index)) => Some(index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actions, vec![Some(4), Some(0)]);
+        window.close();
+    });
+}
