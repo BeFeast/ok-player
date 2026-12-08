@@ -334,7 +334,7 @@ impl AppImageUpdates {
                         .borrow()
                         .upgrade()
                         .ok_or("The player window has closed.")?;
-                    save_current_progress(&player, false);
+                    save_current_progress(&player);
                     child
                         .stdin
                         .take()

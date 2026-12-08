@@ -32,7 +32,7 @@ mod writer;
 
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
-pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore};
+pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,
@@ -208,10 +208,11 @@ impl SessionHistory {
         else {
             return Cow::Borrowed(command);
         };
-        if self.private_session || !self.resume_enabled {
-            return Cow::Borrowed(command);
-        }
-        let Some(position) = self.store.resume_position_for_source(&source.to_item()) else {
+        let Some(position) = self
+            .store
+            .restore_for_open(&source.to_item(), self.private_session, self.resume_enabled)
+            .resume_from
+        else {
             return Cow::Borrowed(command);
         };
         self.prepared_resume = Some(position);
@@ -394,11 +395,10 @@ impl SessionHistory {
         now: Instant,
     ) {
         self.store.begin_source_open(&source, intent);
-        let remembered = if self.private_session {
-            None
-        } else {
-            self.store.playback_preferences_for_source(&source)
-        };
+        let remembered = self
+            .store
+            .restore_for_open(&source, self.private_session, self.resume_enabled)
+            .choices;
         if let Some(remembered) = &remembered {
             // Volume and speed are engine-global, so they can be set before the
             // media loads and it starts with them.
@@ -542,20 +542,12 @@ impl SessionHistory {
             current.last_saved = now;
             if current.loaded && !current.ended {
                 let title = current.title_update();
-                match current.sample {
-                    Some((position, duration)) => self.store.record_source_with_title(
-                        &current.source,
-                        position.clamp(0.0, duration),
-                        duration,
-                        false,
-                        self.private_session,
-                        title,
-                    ),
-                    None if matches!(current.source, PlaylistItem::Url(_)) => self
-                        .store
-                        .record_source_opened(&current.source, None, self.private_session, title),
-                    None => {}
-                }
+                self.store.record_sample(
+                    &current.source,
+                    current.sample,
+                    self.private_session,
+                    title,
+                );
             }
         }
         self.flush(queue);

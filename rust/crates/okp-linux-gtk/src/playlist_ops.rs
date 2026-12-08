@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
+use okp_session::history::OpenRestore;
 
 pub(crate) const fn select_codec_environment(
     native_fedora_rpm: bool,
@@ -249,7 +250,7 @@ fn load_media_url_with_intent(
         return;
     }
 
-    save_current_progress(state, false);
+    save_current_progress(state);
 
     let result = {
         let state = state.borrow();
@@ -313,7 +314,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return true;
     };
 
-    save_current_progress(state, false);
+    save_current_progress(state);
     let path = cached.path.clone();
     let result = {
         let state = state.borrow();
@@ -355,7 +356,7 @@ pub(crate) fn load_media_path_internal(
     }
     if save_previous {
         note_window_open(state);
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -457,7 +458,7 @@ pub(crate) fn load_media_path_with_playlist(
         return false;
     }
     if save_previous {
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -500,20 +501,14 @@ pub(crate) fn remember_loaded_media_with_playlist(
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
-        None
-    } else {
-        state
-            .history
-            .resume_position_for_source(&preferences_source)
-    };
-    let preferences = if state.private_session {
-        None
-    } else {
-        state
-            .history
-            .playback_preferences_for_source(&preferences_source)
-    };
+    let OpenRestore {
+        resume_from: remembered_resume,
+        choices: preferences,
+    } = state.history.restore_for_open(
+        &preferences_source,
+        state.private_session,
+        state.settings.resume_enabled(),
+    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -565,7 +560,7 @@ pub(crate) fn load_media_url_with_playlist(
         return false;
     }
     if save_previous {
-        save_current_progress(state, false);
+        save_current_progress(state);
     }
 
     let result = {
@@ -655,16 +650,14 @@ pub(crate) fn remember_loaded_url_with_playlist(
     state.folder_scans.cancel();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
-        None
-    } else {
-        state.history.resume_position_for_source(&source)
-    };
-    let preferences = if state.private_session {
-        None
-    } else {
-        state.history.playback_preferences_for_source(&source)
-    };
+    let OpenRestore {
+        resume_from: remembered_resume,
+        choices: preferences,
+    } = state.history.restore_for_open(
+        &source,
+        state.private_session,
+        state.settings.resume_enabled(),
+    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -1094,15 +1087,29 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = state
-        .borrow()
-        .history
-        .playback_preferences_for_source(&PlaylistItem::Local(path.clone()));
+    let preferences = restart_current_file_preferences(state, &path);
     let mut state = state.borrow_mut();
     state.pending_resume = None;
     state.pending_preferences =
         preferences.map(|preferences| (PlaylistItem::Local(path), preferences));
     true
+}
+
+/// The remembered choices a repeat of `path` re-applies: as for any open, none in a
+/// private session. A repeat starts at zero, so no position is restored.
+fn restart_current_file_preferences(
+    state: &Rc<RefCell<PlayerState>>,
+    path: &Path,
+) -> Option<history::PlaybackPreferences> {
+    let state = state.borrow();
+    state
+        .history
+        .restore_for_open(
+            &PlaylistItem::Local(path.to_path_buf()),
+            state.private_session,
+            false,
+        )
+        .choices
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an
@@ -1488,7 +1495,9 @@ pub(crate) fn speed_matches(left: f64, right: f64) -> bool {
     (left - right).abs() < 0.005
 }
 
-pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: bool) {
+/// Save where the current media is, with its per-file choices. A sample never marks the
+/// media finished: end of file is recorded by [`finish_current_progress`] alone (#766).
+pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     let snapshot = {
         let state = state.borrow();
         let Some(source) = current_history_source(&state) else {
@@ -1542,20 +1551,12 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: 
         .filter(|duration| duration.is_finite() && *duration > 0.0);
 
     let mut state = state.borrow_mut();
-    if let Some(duration) = duration.filter(|_| position.is_finite()) {
-        state.history.record_source_with_title(
-            &source,
-            position.clamp(0.0, duration),
-            duration,
-            finished,
-            private_session,
-            title_update,
-        );
-    } else if matches!(source, PlaylistItem::Url(_)) {
-        state
-            .history
-            .record_source_opened(&source, None, private_session, title_update);
-    }
+    state.history.record_sample(
+        &source,
+        duration.map(|duration| (position, duration)),
+        private_session,
+        title_update,
+    );
     state
         .history
         .record_source_preferences(&source, preferences, private_session);
@@ -1568,7 +1569,7 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>, finished: 
             &source.history_key(),
             position,
             duration,
-            finished,
+            false,
         );
     }
 }
@@ -1981,6 +1982,65 @@ mod queue_tests {
         let rows = state.borrow().history.search("");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source(), clip());
+    }
+
+    #[test]
+    fn an_open_restores_remembered_position_and_choices_except_in_a_private_session() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let path = root.path().join("movie.mkv");
+        let source = PlaylistItem::Local(path.clone());
+        let choices = history::PlaybackPreferences {
+            subtitle_delay: Some(0.25),
+            ..history::PlaybackPreferences::default()
+        };
+        let mut store = history::HistoryStore::open_test(root.path().join("history.json"));
+        store.record_source_with_title(
+            &source,
+            120.0,
+            600.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        store.record_source_preferences(&source, choices.clone(), false);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store,
+            ..PlayerState::default()
+        }));
+
+        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        {
+            let state = state.borrow();
+            assert_eq!(
+                state.pending_resume.map(|pending| pending.target.seconds),
+                Some(120.0)
+            );
+            assert_eq!(
+                state.pending_preferences,
+                Some((source.clone(), choices.clone()))
+            );
+        }
+
+        state.borrow_mut().private_session = true;
+        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        {
+            let state = state.borrow();
+            assert!(
+                state.pending_resume.is_none(),
+                "a private open starts at zero"
+            );
+            assert!(
+                state.pending_preferences.is_none(),
+                "a private open applies no remembered choices"
+            );
+        }
+        assert!(restart_current_file_preferences(&state, &path).is_none());
+
+        state.borrow_mut().private_session = false;
+        assert_eq!(
+            restart_current_file_preferences(&state, &path),
+            Some(choices)
+        );
     }
 
     #[test]
