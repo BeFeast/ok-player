@@ -9078,6 +9078,150 @@ fn a_notice_shown_while_a_reveal_is_pending_keeps_its_text() {
     });
 }
 
+/// Runs the GTK main context and collects reveal results until the toast settles on a reveal
+/// outcome, so a test observes what the user would see after the launcher returns.
+fn pump_reveal_feedback(toast: &StatusToast) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let context = glib::MainContext::default();
+    loop {
+        while context.iteration(false) {}
+        toast.drain_file_reveal_jobs();
+        let text = toast.label.text().to_string();
+        if text != "Saved to" || Instant::now() >= deadline {
+            return text;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A saved-screenshot toast whose reveal launcher talks to a private bus instead of the desktop.
+fn saved_screenshot_toast_on(bus: &file_reveal::test_bus::PrivateBus, path: &Path) -> StatusToast {
+    let toast = StatusToast::with_reveal_jobs(FileRevealJobs::with_launcher(
+        DesktopFileRevealLauncher::on_bus(bus.address.as_str()),
+    ));
+    toast.show_saved_screenshot(path);
+    assert!(
+        toast.path_button.is_visible(),
+        "the saved path must be shown"
+    );
+    assert!(
+        toast.revealer.can_target(),
+        "the saved-screenshot toast must accept pointer input"
+    );
+    toast
+}
+
+fn assert_showed_exactly(calls: &file_reveal::test_bus::ShowItemsLog, path: &Path) {
+    let calls = calls.lock().expect("mock file manager call log");
+    assert_eq!(
+        calls.len(),
+        1,
+        "one activation must ask the file manager once: {calls:?}"
+    );
+    assert_eq!(calls[0].0.len(), 1, "unexpected ShowItems list: {calls:?}");
+    assert_eq!(
+        gtk::gio::File::for_uri(&calls[0].0[0]).path().as_deref(),
+        Some(path),
+        "ShowItems must select the saved file itself: {}",
+        calls[0].0[0]
+    );
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn clicking_the_saved_path_selects_the_screenshot_in_the_file_manager() {
+    on_gtk_thread(|| {
+        let bus = file_reveal::test_bus::PrivateBus::start();
+        let (_file_manager, calls) = file_reveal::test_bus::serve_mock_file_manager(&bus);
+        let root = unique_temp_dir("okp-toast-reveal-click");
+        let path = root.path().join("OK Player кадр 01.png");
+        fs::write(&path, b"frame").expect("test screenshot");
+        let toast = saved_screenshot_toast_on(&bus, &path);
+
+        toast.path_button.emit_clicked();
+
+        assert_eq!(pump_reveal_feedback(&toast), "Opened file location");
+        assert_showed_exactly(&calls, &path);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn keyboard_activation_of_the_saved_path_selects_the_screenshot() {
+    on_gtk_thread(|| {
+        let bus = file_reveal::test_bus::PrivateBus::start();
+        let (_file_manager, calls) = file_reveal::test_bus::serve_mock_file_manager(&bus);
+        let root = unique_temp_dir("okp-toast-reveal-keyboard");
+        let path = root.path().join("frame.png");
+        fs::write(&path, b"frame").expect("test screenshot");
+        let toast = saved_screenshot_toast_on(&bus, &path);
+
+        // Enter and Space on a focused GtkButton emit its `activate` keybinding signal, which
+        // only clicks a realized button: put the toast in a window the way the player does.
+        let window = gtk::Window::new();
+        window.set_default_size(640, 360);
+        window.set_child(Some(toast.widget()));
+        window.present();
+        let context = glib::MainContext::default();
+        let realized_by = Instant::now() + Duration::from_secs(5);
+        while !toast.path_button.is_realized() && Instant::now() < realized_by {
+            while context.iteration(false) {}
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            toast.path_button.is_realized(),
+            "the toast must be on screen"
+        );
+        assert!(
+            toast.path_button.is_focusable() && toast.path_button.grab_focus(),
+            "the saved path must take keyboard focus"
+        );
+        assert!(
+            toast.path_button.activate(),
+            "the path button must activate"
+        );
+
+        assert_eq!(pump_reveal_feedback(&toast), "Opened file location");
+        assert_showed_exactly(&calls, &path);
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_copied_frame_toast_reveals_nothing() {
+    on_gtk_thread(|| {
+        let bus = file_reveal::test_bus::PrivateBus::start();
+        let (_file_manager, calls) = file_reveal::test_bus::serve_mock_file_manager(&bus);
+        let root = unique_temp_dir("okp-toast-reveal-clipboard");
+        let path = root.path().join("frame.png");
+        fs::write(&path, b"frame").expect("test screenshot");
+        let toast = StatusToast::with_reveal_jobs(FileRevealJobs::with_launcher(
+            DesktopFileRevealLauncher::on_bus(bus.address.as_str()),
+        ));
+
+        // The clipboard capture is a temporary file: the toast must not link to it.
+        toast.show_screenshot("Frame copied", &path);
+        assert!(!toast.path_button.is_visible());
+        assert!(!toast.revealer.can_target());
+        toast.path_button.emit_clicked();
+
+        // Give a wrongly started reveal the time it would need to reach the bus.
+        let context = glib::MainContext::default();
+        let settle_until = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < settle_until {
+            while context.iteration(false) {}
+            toast.drain_file_reveal_jobs();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(toast.label.text(), "Frame copied");
+        assert!(
+            calls.lock().expect("mock file manager call log").is_empty(),
+            "a clipboard-only toast must never reach the file manager"
+        );
+    });
+}
+
 // The idle canvas' own width floor, measured through GTK rather than asserted about the
 // source. A run of prose that neither wraps nor ellipsizes reports its whole sentence as its
 // *minimum* width, and a minimum propagates up: the canvas ends up unable to be narrower
