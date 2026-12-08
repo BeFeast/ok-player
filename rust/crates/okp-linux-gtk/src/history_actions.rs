@@ -238,10 +238,11 @@ fn reconcile_player_after_trash(
             // libmpv refuses its stop command. Advancing the generation drops late callbacks.
             eprintln!("Failed to stop media after moving it to Trash: {error}");
         }
-        let mut playlist = state.borrow().playlist.clone();
-        playlist.remove_unavailable_source(source);
-        clear_loaded_media_state(state);
-        state.borrow_mut().playlist = playlist;
+        state
+            .borrow_mut()
+            .playlist
+            .remove_unavailable_source(source);
+        retire_loaded_media(state);
         return;
     }
 
@@ -452,12 +453,7 @@ mod tests {
 
             // The actual EOF/repeat call chain must preserve the removal guard, including
             // the underlying path/URL loader and remember-loaded callbacks.
-            assert!(load_playlist_item_with_playlist(
-                &state,
-                source.clone(),
-                vec![source.clone()],
-                false,
-            ));
+            assert!(load_playlist_item(&state, source.clone(), false));
             assert!(state.borrow().history.is_source_suppressed(&source));
             state.borrow_mut().history.record_source_opened(
                 &source,
@@ -468,12 +464,7 @@ mod tests {
             assert!(state.borrow().history.search("").is_empty());
 
             // A user-driven playlist selection follows the same route with explicit intent.
-            assert!(load_playlist_item_with_playlist(
-                &state,
-                source.clone(),
-                vec![source.clone()],
-                true,
-            ));
+            assert!(load_playlist_item(&state, source.clone(), true));
             assert!(!state.borrow().history.is_source_suppressed(&source));
         }
     }
@@ -488,7 +479,7 @@ mod tests {
                 PlaylistItem::Local(path) => Some(path.clone()),
                 PlaylistItem::Url(_) => None,
             },
-            playlist: Playlist::from_items(
+            playlist: test_playlist(
                 vec![current.clone(), trashed.clone(), retained.clone()],
                 Some(&current),
                 false,
@@ -500,13 +491,19 @@ mod tests {
         {
             let state = state.borrow();
             assert_eq!(current_history_source(&state), Some(current.clone()));
-            assert_eq!(state.playlist.items(), &[current.clone(), retained.clone()]);
+            assert_eq!(
+                state.playlist.list().items(),
+                &[current.clone(), retained.clone()]
+            );
         }
 
         reconcile_player_after_trash(&state, &current, true);
         let state = state.borrow();
         assert!(current_history_source(&state).is_none());
-        assert_eq!(state.playlist.items(), std::slice::from_ref(&retained));
-        assert_eq!(state.playlist.current_index(), None);
+        assert_eq!(
+            state.playlist.list().items(),
+            std::slice::from_ref(&retained)
+        );
+        assert_eq!(state.playlist.list().current_index(), None);
     }
 }

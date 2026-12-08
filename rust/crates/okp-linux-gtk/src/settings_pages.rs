@@ -537,7 +537,7 @@ pub(crate) fn settings_auto_advance_row(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
-    let active = state.borrow().playlist.auto_advance();
+    let active = state.borrow().playlist.list().auto_advance();
     settings_playback_switch_row(
         "Auto-advance",
         "Continue to the next item in the folder or playlist when a file ends.",
@@ -556,7 +556,7 @@ pub(crate) fn settings_shuffle_row(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
-    let active = state.borrow().playlist.shuffle();
+    let active = state.borrow().playlist.list().shuffle();
     settings_playback_switch_row(
         "Shuffle default",
         "Start folders and playlists in shuffled order, without immediate repeats.",
@@ -740,7 +740,7 @@ pub(crate) fn settings_repeat_row(
     text.append(&detail);
     row.append(&text);
 
-    let current = state.borrow().playlist.repeat();
+    let current = state.borrow().playlist.list().repeat();
     let state_label = gtk::Label::new(Some(match current {
         RepeatMode::Off => "Off",
         RepeatMode::One => "One",
@@ -759,7 +759,7 @@ pub(crate) fn settings_repeat_row(
     button.connect_clicked(move |button| {
         let mode = {
             let mut state = repeat_state.borrow_mut();
-            let mode = state.playlist.repeat().cycle();
+            let mode = state.playlist.list().repeat().cycle();
             state.playlist.set_repeat(mode);
             state.settings.set_repeat_mode(mode.settings_value());
             save_settings_or_toast(&mut state, &repeat_toast);

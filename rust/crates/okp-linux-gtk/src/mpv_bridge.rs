@@ -1630,13 +1630,7 @@ pub(crate) fn load_launch_args(state: &Rc<RefCell<PlayerState>>, launch_args: &L
             .playlists
             .first()
             .is_some_and(|path| load_m3u_playlist_silent(state, path)),
-        items => {
-            let playlist = items.to_vec();
-            let Some(first_item) = playlist.first().cloned() else {
-                return false;
-            };
-            load_playlist_item_with_playlist(state, first_item, playlist, true)
-        }
+        items => play_list(state, items.to_vec()),
     }
 }
 
@@ -1692,8 +1686,7 @@ pub(crate) fn connect_state_poll(
         poll_replay_cache(&state, &status_toast);
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
-        apply_pending_folder_scan(&state);
-        if let Some(message) = apply_pending_open_scan(&state) {
+        if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }
         // Only a loaded source may size the window. libmpv can still publish a dimension

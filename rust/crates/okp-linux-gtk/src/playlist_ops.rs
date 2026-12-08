@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use super::*;
 use okp_session::history::OpenRestore;
 
@@ -162,24 +160,27 @@ fn apply_endfile_diagnostic(
     true
 }
 
+/// Return to idle: nothing is open and Up Next is empty.
 pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
+    retire_loaded_media(state);
+    state.borrow_mut().playlist.closed();
+}
+
+/// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
+/// listing is wanted any more, nor a chooser or drop open still being read.
+pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
     }
     state.current_file = None;
     state.current_url = None;
-    // Nothing is open, so no folder listing is wanted any more, nor a chooser or drop open
-    // still being read.
-    state.folder_scans.cancel();
-    state.open_scans.cancel();
-    state.pending_open = None;
+    state.playlist.stop_reading();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
     advance_source_generation(&mut state);
-    state.playlist.clear();
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
     state.hover_thumbnail_request_key = None;
@@ -389,69 +390,110 @@ pub(crate) fn load_media_path_internal(
 }
 
 /// Remember a fresh local open. Listing the file's folder can stall on a sleeping network mount
-/// or a folder of thousands of entries, so it never runs here on the UI thread: the file plays at
-/// once with itself as the only Up Next item, and [`apply_pending_folder_scan`] folds the rest of
-/// the folder in when the background listing finishes (#870).
+/// or a folder of thousands of entries, so it never runs here on the UI thread: the session
+/// playlist plays the file at once with itself as the only Up Next item and lists the folder on
+/// a thread of its own; [`poll_playlist`] folds the rest of the folder in when the listing
+/// finishes (#870).
 pub(crate) fn remember_loaded_media(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    remember_loaded_media_with_playlist(
-        state,
-        path.clone(),
-        vec![PlaylistItem::Local(path.clone())],
-    );
-    let mut state = state.borrow_mut();
-    state.folder_scan_generation = state.source_generation;
-    state.folder_scans.start(path);
+    remember_loaded_media_source(state, path.clone());
+    follow_open(state, PlaylistItem::Local(path));
 }
 
-/// Fold a finished folder listing into Up Next, keeping the current item where the user is and
-/// anything queued while the folder was listed. A listing for a source that has since been
-/// replaced or closed is dropped: the generation check is what guarantees that, whether or not
-/// the listing was cancelled.
-pub(crate) fn apply_pending_folder_scan(state: &Rc<RefCell<PlayerState>>) {
+/// An open the playlist did not plan (History, a link, the launch of one file) replaces Up Next.
+fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
     let mut state = state.borrow_mut();
-    let Some(scanned) = state.folder_scans.take_finished() else {
-        return;
-    };
-    if state.folder_scan_generation != state.source_generation
-        || state.current_file.as_deref() != Some(scanned.file.as_path())
-    {
-        return;
+    state.playlist.followed_open(item, OpenOutcome::Opened);
+    let state = &mut *state;
+    forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+}
+
+/// Fold finished reads into Up Next and play what they, or an end of file, call for: the
+/// session playlist decides, the shell loads. Returns whether an open was played, and the toast
+/// to show when a chooser or drop open found nothing playable.
+pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
+    let ended = current_history_source(&state.borrow());
+    let steps = state.borrow_mut().playlist.poll(ended.as_ref());
+    let mut outcome = PlaylistPoll::default();
+    for step in steps {
+        match step {
+            Background::Open(open) => outcome.played |= play_planned(state, open),
+            Background::NothingPlayable { subtitles } => {
+                if !load_selected_subtitles(state, subtitles) {
+                    outcome.toast = Some(state.borrow().open_nothing_message);
+                }
+            }
+            Background::NothingNext => {
+                // Repeat One without a cursor (its item left Up Next) still replays the file.
+                if state.borrow().playlist.list().repeat() == RepeatMode::One {
+                    outcome.played |= restart_current_file(state);
+                } else {
+                    // okp-core has resolved this end to no follow-up item (auto-advance is
+                    // disabled, or the queue ended without Repeat=All). Retire the ended source
+                    // so the shell projects the canonical idle/welcome surface.
+                    clear_loaded_media_state(state);
+                    if env::var_os("OKP_DEBUG_PLAYLIST_SMOKE").is_some() {
+                        eprintln!("playlist-smoke: eof-idle");
+                    }
+                }
+            }
+        }
     }
-    let items = playable_items(scanned.merged_with(state.playlist.items()));
-    let current = state
-        .playlist
-        .current()
-        .cloned()
-        .unwrap_or_else(|| PlaylistItem::Local(scanned.file.clone()));
-    state.playlist.reset(items, &current);
+    outcome
 }
 
-/// Tests that open a local file and then navigate its folder: let the background listing land
-/// in Up Next the way the shell's poll would.
+/// What a [`poll_playlist`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaylistPoll {
+    pub(crate) played: bool,
+    pub(crate) toast: Option<&'static str>,
+}
+
+/// Tests that open a local file and then navigate its folder, or open folders through the
+/// chooser path: let the background reads land the way the shell's poll would. Returns the
+/// toast the last poll asked for.
 #[cfg(test)]
-pub(crate) fn settle_folder_up_next(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'static str> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while state.borrow().folder_scans.is_scanning() && std::time::Instant::now() < deadline {
-        apply_pending_folder_scan(state);
+    let mut toast = None;
+    while state.borrow().playlist.is_reading() && std::time::Instant::now() < deadline {
+        toast = poll_playlist(state).toast.or(toast);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    apply_pending_folder_scan(state);
+    poll_playlist(state).toast.or(toast)
 }
 
-fn playable_items(playlist: Vec<PlaylistItem>) -> Vec<PlaylistItem> {
-    playlist
-        .into_iter()
-        .filter(|item| match item {
-            PlaylistItem::Local(path) => is_media_path(path),
-            PlaylistItem::Url(url) => is_media_url(url),
-        })
-        .collect()
+/// Carry out an open the session playlist planned: load its item the way the shell loads any
+/// source, then tell the playlist how it went so that the cursor moves only when it loaded.
+pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
+    let loaded = if open.replays_current() {
+        restart_current_file(state)
+    } else {
+        // An automatic advance does not save the previous item's progress as a user choice:
+        // EOF already finished it.
+        load_playlist_item(state, open.item().clone(), !open.is_automatic())
+    };
+    let subtitles = open.subtitles().to_vec();
+    {
+        let mut state = state.borrow_mut();
+        let outcome = if loaded {
+            OpenOutcome::Opened
+        } else {
+            OpenOutcome::Refused
+        };
+        state.playlist.opened(open, outcome);
+        let state = &mut *state;
+        forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    }
+    if loaded && !subtitles.is_empty() {
+        load_selected_subtitles(state, subtitles);
+    }
+    loaded
 }
 
-pub(crate) fn load_media_path_with_playlist(
+/// Load a local file the playlist chose; Up Next is the playlist's to update.
+fn load_media_path_source(
     state: &Rc<RefCell<PlayerState>>,
     path: PathBuf,
-    playlist: Vec<PlaylistItem>,
     save_previous: bool,
 ) -> bool {
     if !is_media_path(&path) {
@@ -468,7 +510,7 @@ pub(crate) fn load_media_path_with_playlist(
 
     match result {
         Some(Ok(())) => {
-            remember_loaded_media_with_playlist(state, path, playlist);
+            remember_loaded_media_source(state, path);
             true
         }
         Some(Err(error)) => {
@@ -477,24 +519,15 @@ pub(crate) fn load_media_path_with_playlist(
             false
         }
         None => {
-            remember_loaded_media_with_playlist(state, path, playlist);
+            remember_loaded_media_source(state, path);
             true
         }
     }
 }
 
-pub(crate) fn remember_loaded_media_with_playlist(
-    state: &Rc<RefCell<PlayerState>>,
-    path: PathBuf,
-    playlist: Vec<PlaylistItem>,
-) {
-    let mut playlist = playable_items(playlist);
-    if !playlist
-        .iter()
-        .any(|item| matches!(item, PlaylistItem::Local(item_path) if item_path == &path))
-    {
-        playlist.insert(0, PlaylistItem::Local(path.clone()));
-    }
+/// Make a local file the open source: what plays, what History restores, what Retry reloads.
+/// Up Next is the session playlist's.
+pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let preferences_source = PlaylistItem::Local(path.clone());
     let nfo_path = path.clone();
@@ -514,15 +547,12 @@ pub(crate) fn remember_loaded_media_with_playlist(
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(Some(path.clone()));
     }
-    let current = PlaylistItem::Local(path.clone());
     state.current_file = Some(path);
     state.current_url = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::Pending;
     state
         .nfo_title_jobs
         .resolve(state.source_generation, nfo_path);
-    forget_replay_on_reach_outside(&mut state.replay_on_reach, &playlist);
-    state.playlist.reset(playlist, &current);
     state.thumbnail_request_key = None;
     state.hover_thumbnail_request_key = None;
     state.pending_subtitles.clear();
@@ -546,14 +576,16 @@ pub(crate) fn remember_loaded_media_with_playlist(
     state.last_load_diagnostic = None;
 }
 
+/// Remember a fresh URL open: it plays alone in Up Next.
 pub(crate) fn remember_loaded_url(state: &Rc<RefCell<PlayerState>>, url: String) {
-    remember_loaded_url_with_playlist(state, url.clone(), vec![PlaylistItem::Url(url)]);
+    remember_loaded_url_source(state, url.clone());
+    follow_open(state, PlaylistItem::Url(url));
 }
 
-pub(crate) fn load_media_url_with_playlist(
+/// Load a URL the playlist chose; Up Next is the playlist's to update.
+fn load_media_url_source(
     state: &Rc<RefCell<PlayerState>>,
     url: String,
-    playlist: Vec<PlaylistItem>,
     save_previous: bool,
 ) -> bool {
     if !is_media_url(&url) {
@@ -570,7 +602,7 @@ pub(crate) fn load_media_url_with_playlist(
 
     match result {
         Some(Ok(())) => {
-            remember_loaded_url_with_playlist(state, url, playlist);
+            remember_loaded_url_source(state, url);
             true
         }
         Some(Err(error)) => {
@@ -579,7 +611,7 @@ pub(crate) fn load_media_url_with_playlist(
             false
         }
         None => {
-            remember_loaded_url_with_playlist(state, url, playlist);
+            remember_loaded_url_source(state, url);
             true
         }
     }
@@ -631,23 +663,10 @@ pub(crate) fn load_new_source_with_global_subtitle_scale(
     load(mpv)
 }
 
-pub(crate) fn remember_loaded_url_with_playlist(
-    state: &Rc<RefCell<PlayerState>>,
-    url: String,
-    playlist: Vec<PlaylistItem>,
-) {
-    let mut playlist = playable_items(playlist);
-    if !playlist
-        .iter()
-        .any(|item| matches!(item, PlaylistItem::Url(item_url) if item_url == &url))
-    {
-        playlist.insert(0, PlaylistItem::Url(url.clone()));
-    }
-
+/// Make a URL the open source. Up Next is the session playlist's.
+pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: String) {
     let source = PlaylistItem::Url(url.clone());
     let mut state = state.borrow_mut();
-    // A URL replaced the local file: its folder listing is moot.
-    state.folder_scans.cancel();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     let OpenRestore {
@@ -663,12 +682,9 @@ pub(crate) fn remember_loaded_url_with_playlist(
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
     }
-    let current = source.clone();
     state.current_file = None;
     state.current_url = Some(url);
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
-    forget_replay_on_reach_outside(&mut state.replay_on_reach, &playlist);
-    state.playlist.reset(playlist, &current);
     state.thumbnail_request_key = None;
     state.hover_thumbnail_request_key = None;
     state.chapters_snapshot.clear();
@@ -742,10 +758,11 @@ fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
         .offer_stream(url, generation, enabled, private_session, format_selector);
 }
 
-pub(crate) fn load_playlist_item_with_playlist(
+/// Load an item the playlist chose. `save_previous` marks a user's choice; an automatic advance
+/// passes false.
+pub(crate) fn load_playlist_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
-    playlist: Vec<PlaylistItem>,
     save_previous: bool,
 ) -> bool {
     // Saving the previous item marks a user-driven selection (see below), or a launch the queue
@@ -759,11 +776,9 @@ pub(crate) fn load_playlist_item_with_playlist(
     }
     let source = item.clone();
     let loaded = match item {
-        PlaylistItem::Local(path) => {
-            load_media_path_with_playlist(state, path, playlist, save_previous)
-        }
+        PlaylistItem::Local(path) => load_media_path_source(state, path, save_previous),
         PlaylistItem::Url(url) => {
-            let loaded = load_media_url_with_playlist(state, url.clone(), playlist, save_previous);
+            let loaded = load_media_url_source(state, url.clone(), save_previous);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             if loaded && state.borrow().replay_on_reach.contains(&url) {
@@ -788,26 +803,24 @@ pub(crate) fn load_m3u_playlist(
     path: &Path,
     status_toast: &StatusToast,
 ) -> bool {
-    let playlist = match read_m3u_playlist_items(path) {
+    let playlist = match okp_session::playlist::read_m3u(path) {
         Ok(playlist) => playlist,
-        Err(M3uPlaylistReadError::NotPlaylist) => {
+        Err(M3uReadError::NotPlaylist) => {
             status_toast.show("Choose an M3U playlist");
             return false;
         }
-        Err(M3uPlaylistReadError::ReadFailed) => {
+        Err(M3uReadError::ReadFailed) => {
             status_toast.show("Could not read playlist");
             return false;
         }
-        Err(M3uPlaylistReadError::Empty) => {
+        Err(M3uReadError::Empty) => {
             status_toast.show("Playlist has no playable media");
             return false;
         }
     };
 
     let count = playlist.len();
-    if let Some(first_item) = playlist.first().cloned()
-        && load_playlist_item_with_playlist(state, first_item, playlist, true)
-    {
+    if play_list(state, playlist) {
         status_toast.show(&format!("Playlist opened: {count} item{}", plural_s(count)));
         return true;
     }
@@ -817,31 +830,13 @@ pub(crate) fn load_m3u_playlist(
 }
 
 pub(crate) fn load_m3u_playlist_silent(state: &Rc<RefCell<PlayerState>>, path: &Path) -> bool {
-    let Ok(playlist) = read_m3u_playlist_items(path) else {
-        return false;
-    };
-
-    let Some(first_item) = playlist.first().cloned() else {
-        return false;
-    };
-    load_playlist_item_with_playlist(state, first_item, playlist, true)
+    okp_session::playlist::read_m3u(path).is_ok_and(|playlist| play_list(state, playlist))
 }
 
-pub(crate) fn read_m3u_playlist_items(
-    path: &Path,
-) -> Result<Vec<PlaylistItem>, M3uPlaylistReadError> {
-    if !is_playlist_path(path) {
-        return Err(M3uPlaylistReadError::NotPlaylist);
-    }
-
-    let text = fs::read_to_string(path).map_err(|_| M3uPlaylistReadError::ReadFailed)?;
-    let entries = m3u::parse(&text, path.parent());
-    let playlist = playlist_items_from_m3u_entries(&entries);
-    if playlist.is_empty() {
-        Err(M3uPlaylistReadError::Empty)
-    } else {
-        Ok(playlist)
-    }
+/// Play `items` as Up Next, in this order, from the first.
+pub(crate) fn play_list(state: &Rc<RefCell<PlayerState>>, items: Vec<PlaylistItem>) -> bool {
+    let open = state.borrow().playlist.open_list(items);
+    open.is_some_and(|open| play_planned(state, open))
 }
 
 pub(crate) fn save_m3u_playlist(
@@ -849,7 +844,7 @@ pub(crate) fn save_m3u_playlist(
     path: PathBuf,
     status_toast: &StatusToast,
 ) -> bool {
-    let items = state.borrow().playlist.items().to_vec();
+    let items = state.borrow().playlist.list().items().to_vec();
     match m3u::save_items(path.clone(), &items) {
         Ok(saved) => {
             status_toast.show(&format!(
@@ -871,57 +866,22 @@ pub(crate) fn save_m3u_playlist(
     }
 }
 
-/// What a queue request did, for the caller to put into words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueueRequestOutcome {
-    /// This many new entries are in Up Next.
-    Queued(usize),
-    /// None of the requested entries may join the queue (see [`PlaylistItem::is_queueable`]).
-    NothingQueueable,
-    /// No media is loaded, so there is no queue to insert into.
-    NothingLoaded,
-    /// Every requested entry is already playing or already queued.
-    AlreadyQueued,
-}
-
 /// Queue local media files and http(s) URLs around the loaded media per `mode`.
 ///
-/// Entries that are not [`PlaylistItem::is_queueable`] are dropped first, as are repeats
-/// within the request: a local path without a media extension (the local load path refuses
-/// it) and any URL that is not a credential-free http(s) URL with a host. Other schemes stay
-/// out even when the URL load path would hand them to the engine, so a queued `edl://`,
+/// The session playlist drops entries that are not [`PlaylistItem::is_queueable`] first, as well
+/// as repeats within the request: a local path without a media extension (the local load path
+/// refuses it) and any URL that is not a credential-free http(s) URL with a host. Other schemes
+/// stay out even when the URL load path would hand them to the engine, so a queued `edl://`,
 /// `lavfi://` or `ok-player://` string never reaches `loadfile` on advance. What remains plays
-/// through [`load_playlist_item_with_playlist`] when it is reached.
+/// through [`play_planned`] when it is reached.
 pub(crate) fn queue_playlist_items(
     state: &Rc<RefCell<PlayerState>>,
     items: Vec<PlaylistItem>,
     mode: QueueInsertMode,
-) -> QueueRequestOutcome {
-    let mut additions = Vec::new();
-    for item in items {
-        if item.is_queueable() && !additions.contains(&item) {
-            additions.push(item);
-        }
-    }
-    if additions.is_empty() {
-        return QueueRequestOutcome::NothingQueueable;
-    }
-
+) -> QueueOutcome {
     let mut state = state.borrow_mut();
-    let current_file = state.current_file.clone();
-    let current_url = state.current_url.clone();
-    if current_file.is_none() && current_url.is_none() {
-        return QueueRequestOutcome::NothingLoaded;
-    }
-    match state.playlist.queue_insert(
-        current_file.as_deref(),
-        current_url.as_deref(),
-        additions,
-        mode,
-    ) {
-        Some(count) => QueueRequestOutcome::Queued(count),
-        None => QueueRequestOutcome::AlreadyQueued,
-    }
+    let current = current_history_source(&state);
+    state.playlist.queue(items, mode, current.as_ref())
 }
 
 pub(crate) fn queue_media_paths(
@@ -932,16 +892,16 @@ pub(crate) fn queue_media_paths(
 ) -> bool {
     let items = paths.into_iter().map(PlaylistItem::Local).collect();
     let count = match queue_playlist_items(state, items, mode) {
-        QueueRequestOutcome::Queued(count) => count,
-        QueueRequestOutcome::NothingQueueable => {
+        QueueOutcome::Queued(count) => count,
+        QueueOutcome::NothingQueueable => {
             status_toast.show("Choose media files");
             return false;
         }
-        QueueRequestOutcome::NothingLoaded => {
+        QueueOutcome::NothingLoaded => {
             status_toast.show("Open local media first");
             return false;
         }
-        QueueRequestOutcome::AlreadyQueued => {
+        QueueOutcome::AlreadyQueued => {
             status_toast.show("Already in queue");
             return false;
         }
@@ -953,13 +913,6 @@ pub(crate) fn queue_media_paths(
     };
     status_toast.show(&format!("{action}: {count} item{}", plural_s(count)));
     true
-}
-
-pub(crate) fn playlist_items_from_m3u_entries(entries: &[String]) -> Vec<PlaylistItem> {
-    entries
-        .iter()
-        .filter_map(|entry| PlaylistItem::from_m3u_entry(entry))
-        .collect()
 }
 
 pub(crate) fn playlist_save_path(path: PathBuf) -> PathBuf {
@@ -981,78 +934,26 @@ pub(crate) fn unique_media_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
+/// Previous or next in play order, wrapping at both ends. A refused load leaves the cursor on
+/// the playing item.
 pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isize) -> bool {
-    let (index, item, playlist) = {
-        let state = state.borrow();
-        let Some(index) = state.playlist.peek_wrapping_index(direction) else {
-            return false;
-        };
-        let Some(item) = state.playlist.get(index).cloned() else {
-            return false;
-        };
-        (index, item, state.playlist.items().to_vec())
-    };
-
-    if !load_playlist_item_with_playlist(state, item, playlist, true) {
-        return false; // load rejected → the cursor stays on the playing item
-    }
-    state.borrow_mut().playlist.set_current_index(index);
-    true
+    let open = state.borrow().playlist.step(direction);
+    open.is_some_and(|open| play_planned(state, open))
 }
 
+/// Play the Up Next item at `index`. The cursor is committed by index, so a repeated entry is
+/// reached where it was picked.
 pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
-    let (item, playlist) = {
-        let state = state.borrow();
-        let Some(item) = state.playlist.get(index).cloned() else {
-            return false;
-        };
-        (item, state.playlist.items().to_vec())
-    };
-
-    if !load_playlist_item_with_playlist(state, item, playlist, true) {
-        return false; // load rejected → the cursor stays on the playing item
-    }
-    // Committed by index after the reset inside the load, which re-finds by equality and would
-    // otherwise leave the cursor on the first occurrence of a repeated entry.
-    state.borrow_mut().playlist.set_current_index(index);
-    true
+    let open = state.borrow().playlist.jump(index);
+    open.is_some_and(|open| play_planned(state, open))
 }
 
+/// The current file reached its end: the session playlist decides what follows. While a chooser
+/// or drop open, or the current file's folder, is being read, the decision waits for the read
+/// (#1031), and [`poll_playlist`] carries it out when it lands.
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
-    // A chooser or drop open is being read: it plays next, so the end of this file must not
-    // advance (which would supersede the open) or return to idle meanwhile (#1031).
-    if open_scan_pending(&state.borrow()) {
-        return false;
-    }
-    let (repeat_mode, target, playlist) = {
-        let state = state.borrow();
-        (
-            state.playlist.repeat(),
-            state.playlist.auto_advance_target_index(),
-            state.playlist.items().to_vec(),
-        )
-    };
-
-    if repeat_mode == RepeatMode::One {
-        return restart_current_file(state);
-    }
-
-    let Some(index) = target else {
-        // okp-core has resolved this EOF to no follow-up item (auto-advance is
-        // disabled, or the queue ended without Repeat=All). Retire the ended
-        // source so the shell projects the canonical idle/welcome surface.
-        clear_loaded_media_state(state);
-        return false;
-    };
-    let Some(next_item) = playlist.get(index).cloned() else {
-        return false;
-    };
-
-    if !load_playlist_item_with_playlist(state, next_item, playlist, false) {
-        return false; // load rejected → the cursor stays on the playing item
-    }
-    state.borrow_mut().playlist.set_current_index(index);
-    true
+    state.borrow_mut().playlist.end_of_file();
+    poll_playlist(state).played
 }
 
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {
@@ -1909,20 +1810,7 @@ pub(crate) fn is_subtitle_path(path: &Path) -> bool {
 }
 
 pub(crate) fn is_playlist_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| {
-            let extension = extension.to_ascii_lowercase();
-            extension == "m3u" || extension == "m3u8"
-        })
-        .unwrap_or(false)
-}
-
-pub(crate) fn shuffle_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+    okp_session::playlist::is_playlist_file(path)
 }
 
 #[cfg(test)]
@@ -1946,7 +1834,7 @@ mod queue_tests {
         let current = local("/media/current.mkv");
         Rc::new(RefCell::new(PlayerState {
             current_file: Some(PathBuf::from("/media/current.mkv")),
-            playlist: Playlist::from_items(items, Some(&current), false),
+            playlist: test_playlist(items, Some(&current), false),
             media_load_state: network_media::MediaLoadState::Playing,
             history,
             ..PlayerState::default()
@@ -1963,10 +1851,10 @@ mod queue_tests {
 
         assert_eq!(
             queue_playlist_items(&state, vec![clip()], QueueInsertMode::Append),
-            QueueRequestOutcome::Queued(1)
+            QueueOutcome::Queued(1)
         );
         assert_eq!(
-            state.borrow().playlist.items(),
+            state.borrow().playlist.list().items(),
             [local("/media/current.mkv"), clip()]
         );
         assert_eq!(
@@ -1981,9 +1869,9 @@ mod queue_tests {
             let state = state.borrow();
             assert_eq!(state.current_url.as_deref(), Some(CLIP));
             assert!(state.current_file.is_none());
-            assert_eq!(state.playlist.current(), Some(&clip()));
+            assert_eq!(state.playlist.list().current(), Some(&clip()));
             assert_eq!(
-                state.playlist.items(),
+                state.playlist.list().items(),
                 [local("/media/current.mkv"), clip()]
             );
             assert_eq!(
@@ -2105,7 +1993,7 @@ mod queue_tests {
             ..PlayerState::default()
         }));
 
-        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        remember_loaded_media_source(&state, path.clone());
         {
             let state = state.borrow();
             assert_eq!(
@@ -2119,7 +2007,7 @@ mod queue_tests {
         }
 
         state.borrow_mut().private_session = true;
-        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        remember_loaded_media_source(&state, path.clone());
         {
             let state = state.borrow();
             assert!(
@@ -2139,190 +2027,12 @@ mod queue_tests {
             Some(choices)
         );
     }
-
-    #[test]
-    fn play_next_url_is_next_and_opens_when_chosen_in_up_next() {
-        let root = tempfile::tempdir().expect("temporary history directory");
-        let state = playing_local(
-            history::HistoryStore::open_test(root.path().join("history.json")),
-            vec![local("/media/current.mkv"), local("/media/later.mkv")],
-        );
-
-        assert_eq!(
-            queue_playlist_items(&state, vec![clip()], QueueInsertMode::PlayNext),
-            QueueRequestOutcome::Queued(1)
-        );
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [
-                local("/media/current.mkv"),
-                clip(),
-                local("/media/later.mkv")
-            ]
-        );
-        assert_eq!(state.borrow().playlist.peek_next(), Some(&clip()));
-
-        assert!(jump_playlist_index(&state, 1));
-        let state = state.borrow();
-        assert_eq!(state.current_url.as_deref(), Some(CLIP));
-        assert!(state.current_file.is_none());
-        assert_eq!(state.playlist.current_index(), Some(1));
-    }
-
-    #[test]
-    fn queue_request_reports_why_nothing_was_queued() {
-        let root = tempfile::tempdir().expect("temporary history directory");
-        let history = || history::HistoryStore::open_test(root.path().join("history.json"));
-
-        let idle = Rc::new(RefCell::new(PlayerState {
-            history: history(),
-            ..PlayerState::default()
-        }));
-        assert_eq!(
-            queue_playlist_items(&idle, vec![clip()], QueueInsertMode::Append),
-            QueueRequestOutcome::NothingLoaded
-        );
-        assert!(idle.borrow().playlist.items().is_empty());
-
-        let state = playing_local(history(), vec![local("/media/current.mkv")]);
-        assert_eq!(
-            queue_playlist_items(
-                &state,
-                vec![
-                    local("/media/readme.txt"),
-                    PlaylistItem::Url("not a url".to_owned()),
-                ],
-                QueueInsertMode::Append,
-            ),
-            QueueRequestOutcome::NothingQueueable
-        );
-        // Repeats inside one request count once.
-        assert_eq!(
-            queue_playlist_items(&state, vec![clip(), clip()], QueueInsertMode::Append),
-            QueueRequestOutcome::Queued(1)
-        );
-        for mode in [QueueInsertMode::Append, QueueInsertMode::PlayNext] {
-            assert_eq!(
-                queue_playlist_items(&state, vec![local("/media/current.mkv")], mode),
-                QueueRequestOutcome::AlreadyQueued
-            );
-        }
-        assert_eq!(
-            queue_playlist_items(&state, vec![clip()], QueueInsertMode::Append),
-            QueueRequestOutcome::AlreadyQueued
-        );
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [local("/media/current.mkv"), clip()]
-        );
-    }
-
-    #[test]
-    fn only_http_urls_join_the_queue_never_engine_protocols_or_nested_requests() {
-        let root = tempfile::tempdir().expect("temporary history directory");
-        let state = playing_local(
-            history::HistoryStore::open_test(root.path().join("history.json")),
-            vec![local("/media/current.mkv")],
-        );
-        let hostile = [
-            "edl://clip.mp4,0,10;clip.mp4,20,10",
-            "lavfi://testsrc",
-            "memory://data",
-            "smb://nas/share/clip.mp4",
-            "rtsp://camera.example/stream",
-            "ok-player://open?url=https%3A%2F%2Fclips.example%2Fa.mp4",
-            "https://user@clips.example/clip.mp4",
-        ];
-
-        for mode in [QueueInsertMode::Append, QueueInsertMode::PlayNext] {
-            for url in hostile {
-                assert_eq!(
-                    queue_playlist_items(&state, vec![PlaylistItem::Url(url.to_owned())], mode),
-                    QueueRequestOutcome::NothingQueueable,
-                    "{url} must not be queued ({mode:?})"
-                );
-            }
-        }
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [local("/media/current.mkv")]
-        );
-
-        // A mixed request keeps the http(s) clip and drops the rest, so advancing can only
-        // ever reach the clip.
-        let mut request = hostile
-            .map(|url| PlaylistItem::Url(url.to_owned()))
-            .to_vec();
-        request.insert(3, clip());
-        assert_eq!(
-            queue_playlist_items(&state, request, QueueInsertMode::Append),
-            QueueRequestOutcome::Queued(1)
-        );
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [local("/media/current.mkv"), clip()]
-        );
-    }
-
-    #[test]
-    fn local_file_requests_keep_the_menu_action_semantics() {
-        let root = tempfile::tempdir().expect("temporary history directory");
-        let state = playing_local(
-            history::HistoryStore::open_test(root.path().join("history.json")),
-            vec![local("/media/current.mkv"), local("/media/queued.mkv")],
-        );
-
-        // Non-media entries and repeats are dropped before the queue sees them, as
-        // `unique_media_paths` did for the Add to Queue / Play Next dialogs.
-        assert_eq!(
-            queue_playlist_items(
-                &state,
-                vec![
-                    local("/media/notes.txt"),
-                    local("/media/new.mp4"),
-                    local("/media/new.mp4"),
-                    local("/media/queued.mkv"),
-                    local("/media/album.flac"),
-                ],
-                QueueInsertMode::Append,
-            ),
-            QueueRequestOutcome::Queued(2)
-        );
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [
-                local("/media/current.mkv"),
-                local("/media/queued.mkv"),
-                local("/media/new.mp4"),
-                local("/media/album.flac"),
-            ]
-        );
-
-        assert_eq!(
-            queue_playlist_items(
-                &state,
-                vec![local("/media/album.flac")],
-                QueueInsertMode::PlayNext
-            ),
-            QueueRequestOutcome::Queued(1)
-        );
-        assert_eq!(
-            state.borrow().playlist.items(),
-            [
-                local("/media/current.mkv"),
-                local("/media/album.flac"),
-                local("/media/queued.mkv"),
-                local("/media/new.mp4"),
-            ]
-        );
-        assert_eq!(state.borrow().playlist.current_index(), Some(0));
-    }
 }
 
 #[cfg(test)]
 mod folder_up_next_tests {
     use super::*;
-    use okp_session::folder_scan::{FolderReader, FolderScans, OpenScans};
+    use okp_session::playlist::FolderReader;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2386,8 +2096,7 @@ mod folder_up_next_tests {
     ) -> Rc<RefCell<PlayerState>> {
         Rc::new(RefCell::new(PlayerState {
             history: history::HistoryStore::open_test(history_root.join("history.json")),
-            folder_scans: FolderScans::with_reader(Arc::clone(&reader)),
-            open_scans: OpenScans::with_reader(reader),
+            playlist: SessionPlaylist::with_reader(Arc::new(|| {}), reader),
             ..PlayerState::default()
         }))
     }
@@ -2404,8 +2113,8 @@ mod folder_up_next_tests {
     fn poll_until_len(state: &Rc<RefCell<PlayerState>>, len: usize) -> Vec<PlaylistItem> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            apply_pending_folder_scan(state);
-            let items = state.borrow().playlist.items().to_vec();
+            poll_playlist(state);
+            let items = state.borrow().playlist.list().items().to_vec();
             if items.len() == len || Instant::now() >= deadline {
                 return items;
             }
@@ -2456,20 +2165,20 @@ mod folder_up_next_tests {
             let state = state.borrow();
             assert_eq!(state.current_file.as_deref(), Some(opened.as_path()));
             assert_eq!(
-                state.playlist.items(),
+                state.playlist.list().items(),
                 [PlaylistItem::Local(opened.clone())],
                 "until the folder is listed, Up Next holds only the opened file"
             );
-            assert_eq!(state.playlist.current_index(), Some(0));
+            assert_eq!(state.playlist.list().current_index(), Some(0));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while reader.entered() == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(reader.entered(), 1, "the listing runs in the background");
-        apply_pending_folder_scan(&state);
+        poll_playlist(&state);
         assert_eq!(
-            state.borrow().playlist.len(),
+            state.borrow().playlist.list().len(),
             1,
             "the listing is still held"
         );
@@ -2483,8 +2192,11 @@ mod folder_up_next_tests {
                 .map(|name| PlaylistItem::Local(folder.path().join(name)))
         );
         let state = state.borrow();
-        assert_eq!(state.playlist.current_index(), Some(1));
-        assert_eq!(state.playlist.current(), Some(&PlaylistItem::Local(opened)));
+        assert_eq!(state.playlist.list().current_index(), Some(1));
+        assert_eq!(
+            state.playlist.list().current(),
+            Some(&PlaylistItem::Local(opened))
+        );
     }
 
     #[test]
@@ -2504,10 +2216,13 @@ mod folder_up_next_tests {
         // The older listing finishes after all; nothing of it reaches Up Next.
         reader.release();
         std::thread::sleep(Duration::from_millis(100));
-        apply_pending_folder_scan(&state);
+        poll_playlist(&state);
         let state = state.borrow();
-        assert_eq!(state.playlist.items(), filled);
-        assert_eq!(state.playlist.current(), Some(&PlaylistItem::Local(newer)));
+        assert_eq!(state.playlist.list().items(), filled);
+        assert_eq!(
+            state.playlist.list().current(),
+            Some(&PlaylistItem::Local(newer))
+        );
     }
 
     #[test]
@@ -2532,7 +2247,7 @@ mod folder_up_next_tests {
         let filled = poll_until_len(&state, 3);
         assert_eq!(filled, build_folder_playlist(&latest));
         assert_eq!(
-            state.borrow().playlist.current(),
+            state.borrow().playlist.list().current(),
             Some(&PlaylistItem::Local(latest))
         );
     }
@@ -2548,8 +2263,8 @@ mod folder_up_next_tests {
         clear_loaded_media_state(&state);
         reader.release();
         std::thread::sleep(Duration::from_millis(100));
-        apply_pending_folder_scan(&state);
-        assert!(state.borrow().playlist.is_empty());
+        poll_playlist(&state);
+        assert!(state.borrow().playlist.list().is_empty());
     }
 
     #[test]
@@ -2572,7 +2287,7 @@ mod folder_up_next_tests {
         assert_eq!(expected.len(), 4_000, "the fixture's media count");
 
         open_while_held(&state, &reader, opened.clone());
-        assert_eq!(state.borrow().playlist.len(), 1);
+        assert_eq!(state.borrow().playlist.list().len(), 1);
 
         reader.release();
         let filled = poll_until_len(&state, expected.len());
@@ -2582,11 +2297,11 @@ mod folder_up_next_tests {
         );
         let state = state.borrow();
         assert_eq!(
-            state.playlist.current(),
+            state.playlist.list().current(),
             Some(&PlaylistItem::Local(opened.clone()))
         );
         assert_eq!(
-            state.playlist.current_index(),
+            state.playlist.list().current_index(),
             expected
                 .iter()
                 .position(|item| item == &PlaylistItem::Local(opened.clone()))
@@ -2599,8 +2314,8 @@ mod folder_up_next_tests {
     ) -> (Vec<PlaylistItem>, Option<usize>, Option<PathBuf>) {
         let state = state.borrow();
         (
-            state.playlist.items().to_vec(),
-            state.playlist.current_index(),
+            state.playlist.list().items().to_vec(),
+            state.playlist.list().current_index(),
             state.current_file.clone(),
         )
     }
@@ -2615,7 +2330,7 @@ mod folder_up_next_tests {
             ..PlayerState::default()
         }));
         assert!(load_selected_local_paths_synchronously(&state, paths));
-        settle_folder_up_next(&state);
+        settle_playlist(&state);
         played(&state)
     }
 
@@ -2674,16 +2389,16 @@ mod folder_up_next_tests {
 
         open_selection_while_held(&state, &reader, paths.clone());
         wait_until_entered(&reader, 1);
-        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(poll_playlist(&state).toast, None);
         assert_eq!(
             state.borrow().current_file,
             None,
             "nothing plays until the folder is read"
         );
-        assert!(state.borrow().playlist.is_empty());
+        assert!(state.borrow().playlist.list().is_empty());
 
         reader.release();
-        assert_eq!(settle_open(&state), None);
+        assert_eq!(settle_playlist(&state), None);
         let expected = played_synchronously(paths);
         assert_eq!(played(&state), expected);
         assert_eq!(
@@ -2720,7 +2435,7 @@ mod folder_up_next_tests {
         assert_eq!(state.borrow().current_file, None);
 
         reader.release();
-        assert_eq!(settle_open(&state), None);
+        assert_eq!(settle_playlist(&state), None);
         let expected = played_synchronously(paths);
         assert_eq!(expected.0.len(), 4_000, "the fixture's media count");
         assert_eq!(
@@ -2753,7 +2468,7 @@ mod folder_up_next_tests {
         assert_eq!(state.borrow().current_file.as_deref(), Some(a.as_path()));
 
         reader.release();
-        assert_eq!(settle_open(&state), None);
+        assert_eq!(settle_playlist(&state), None);
         assert_eq!(
             played(&state).0,
             ["x.mkv", "y.mkv"].map(|name| PlaylistItem::Local(opened.path().join(name)))
@@ -2776,13 +2491,13 @@ mod folder_up_next_tests {
             vec![newer.clone()],
             "nothing"
         ));
-        settle_folder_up_next(&state);
+        settle_playlist(&state);
         let after_newer = played(&state);
 
         // The older read finishes after all; nothing of it plays.
         reader.release();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(poll_playlist(&state).toast, None);
         assert_eq!(played(&state), after_newer);
         assert_eq!(after_newer.2, Some(newer));
     }
@@ -2801,9 +2516,9 @@ mod folder_up_next_tests {
         load_media_path(&state, film.clone());
         reader.release();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(poll_playlist(&state).toast, None);
         assert_eq!(played(&state).2, Some(film));
-        assert!(!state.borrow().open_scans.is_scanning());
+        assert!(!state.borrow().playlist.is_opening());
     }
 
     #[test]
@@ -2824,7 +2539,7 @@ mod folder_up_next_tests {
         );
 
         reader.release();
-        assert_eq!(settle_open(&state), None);
+        assert_eq!(settle_playlist(&state), None);
         assert_eq!(
             played(&state).0,
             ["a.mkv", "b.mkv"].map(|name| PlaylistItem::Local(folder.path().join(name)))
@@ -2842,9 +2557,9 @@ mod folder_up_next_tests {
         clear_loaded_media_state(&state);
         reader.release();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(poll_playlist(&state).toast, None);
         assert_eq!(state.borrow().current_file, None);
-        assert!(state.borrow().playlist.is_empty());
+        assert!(state.borrow().playlist.list().is_empty());
     }
 
     #[test]
@@ -2860,12 +2575,101 @@ mod folder_up_next_tests {
             "Folder has no playable media"
         ));
         reader.release();
-        assert_eq!(settle_open(&state), Some("Folder has no playable media"));
+        assert_eq!(
+            settle_playlist(&state),
+            Some("Folder has no playable media")
+        );
         assert_eq!(state.borrow().current_file, None);
         let synchronous = Rc::new(RefCell::new(PlayerState::default()));
         assert!(!load_selected_local_paths_synchronously(
             &synchronous,
             vec![folder.path().to_path_buf()]
         ));
+    }
+
+    fn current_name(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+        state
+            .borrow()
+            .current_file
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn three_files_of_a_folder_advance_in_natural_order_then_return_to_idle() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["Part 10.mkv", "Part 2.mkv", "Part 1.mkv", "notes.txt"]);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        load_media_path(&state, folder.path().join("Part 1.mkv"));
+        settle_playlist(&state);
+        assert_eq!(state.borrow().playlist.list().len(), 3);
+
+        for (expected, index) in [("Part 2.mkv", 1), ("Part 10.mkv", 2)] {
+            assert!(advance_playlist_on_eof(&state), "advances to {expected}");
+            assert_eq!(current_name(&state).as_deref(), Some(expected));
+            assert_eq!(state.borrow().playlist.list().current_index(), Some(index));
+            assert_eq!(state.borrow().playlist.list().len(), 3, "Up Next is kept");
+        }
+        assert!(
+            !advance_playlist_on_eof(&state),
+            "the last file ends the queue"
+        );
+        assert_eq!(current_name(&state), None, "back to idle");
+        assert!(state.borrow().playlist.list().is_empty());
+    }
+
+    #[test]
+    fn an_end_of_file_while_the_folder_is_listed_advances_once_it_is_listed() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["b.mkv", "a.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        open_while_held(&state, &reader, folder.path().join("a.mkv"));
+
+        assert!(
+            !advance_playlist_on_eof(&state),
+            "the end waits for the listing instead of ending a one-item Up Next"
+        );
+        assert_eq!(current_name(&state).as_deref(), Some("a.mkv"));
+
+        reader.release();
+        settle_playlist(&state);
+        assert_eq!(current_name(&state).as_deref(), Some("b.mkv"));
+        assert_eq!(state.borrow().playlist.list().current_index(), Some(1));
+    }
+
+    #[test]
+    fn what_is_queued_while_a_folder_open_is_read_follows_the_opened_items() {
+        let history = tempfile::tempdir().expect("history directory");
+        let playing = folder_with(&["a.mkv", "b.mkv"]);
+        let opened = folder_with(&["x.mkv", "y.mkv"]);
+        let reader = HeldReader::new(opened.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        assert!(open_selected_local_paths(
+            &state,
+            vec![playing.path().join("a.mkv"), playing.path().join("b.mkv")],
+            "nothing"
+        ));
+        open_selection_while_held(&state, &reader, vec![opened.path().to_path_buf()]);
+        let queued = PlaylistItem::Url("https://clips.example/q.mp4".to_owned());
+        assert_eq!(
+            queue_playlist_items(&state, vec![queued.clone()], QueueInsertMode::Append),
+            QueueOutcome::Queued(1)
+        );
+
+        reader.release();
+        settle_playlist(&state);
+        assert_eq!(
+            played(&state).0,
+            [
+                PlaylistItem::Local(opened.path().join("x.mkv")),
+                PlaylistItem::Local(opened.path().join("y.mkv")),
+                queued,
+            ]
+        );
     }
 }

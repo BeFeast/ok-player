@@ -13,10 +13,9 @@ pub(crate) fn apply_playback_settings_defaults(state: &Rc<RefCell<PlayerState>>)
     let repeat_mode = RepeatMode::from_settings_value(state.settings.repeat_mode());
     let auto_advance = state.settings.auto_advance_enabled();
     let shuffle = state.settings.shuffle_enabled();
-    state.playlist.reseed(shuffle_seed());
-    state.playlist.set_repeat(repeat_mode);
-    state.playlist.set_auto_advance(auto_advance);
-    state.playlist.set_shuffle(shuffle);
+    state
+        .playlist
+        .apply_defaults(repeat_mode, shuffle, auto_advance);
 }
 
 pub(crate) fn with_mpv(
@@ -938,7 +937,7 @@ pub(crate) fn reset_video_transform_for_new_media(state: &mut PlayerState) {
 }
 
 pub(crate) fn cycle_repeat_mode(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let repeat_mode = state.borrow().playlist.repeat().cycle();
+    let repeat_mode = state.borrow().playlist.list().repeat().cycle();
     set_repeat_mode_from_ui(state, status_toast, repeat_mode);
 }
 
@@ -954,7 +953,7 @@ pub(crate) fn set_repeat_mode_from_ui(
 }
 
 pub(crate) fn toggle_shuffle(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let enabled = !state.borrow().playlist.shuffle();
+    let enabled = !state.borrow().playlist.list().shuffle();
     set_shuffle_from_ui(state, status_toast, enabled);
 }
 
@@ -977,7 +976,7 @@ pub(crate) fn set_playback_speed_from_ui(state: &Rc<RefCell<PlayerState>>, speed
 
 pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let mut state = state.borrow_mut();
-    let enabled = !state.playlist.auto_advance();
+    let enabled = !state.playlist.list().auto_advance();
     state.playlist.set_auto_advance(enabled);
     state.settings.set_auto_advance_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);

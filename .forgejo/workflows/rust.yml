@@ -259,3 +259,8 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-resume-after-eof.sh
+      # Linux plays Up Next through the session playlist (#895): three files of one folder,
+      # opened from the command line, must play in natural order through the real engine and
+      # return to idle after the last.
+      - name: Auto-advance plays a folder in order and returns to idle
+        run: ./scripts/smoke-linux-auto-advance.sh
