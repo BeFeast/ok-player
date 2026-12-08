@@ -14,6 +14,22 @@ use std::time::Duration;
 use futures_lite::StreamExt;
 use gtk::prelude::FileExt;
 
+/// The interface the exact reveal calls, and the bus name that owns it.
+const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
+
+/// How long the exact reveal waits for a running file manager to answer `ShowItems`.
+///
+/// A running file manager that is slow to answer already has the request, so running out of
+/// this does not fall back to the portal: on GNOME and KDE the portal's `OpenDirectory` calls the
+/// same `FileManager1`, and asking again opens the window twice (#1033).
+const EXACT_REVEAL_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the exact reveal waits when the file manager has to be started for it.
+///
+/// A cold start under load can take several seconds. One that does not finish in this time is
+/// treated as a file manager that will not come, and the reveal falls back to the portal.
+const EXACT_REVEAL_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long the whole desktop-portal exchange may take.
 ///
 /// `OpenDirectory` answers asynchronously through the request's `Response` signal. Waiting for that
@@ -87,9 +103,21 @@ pub(crate) trait FileRevealLauncher {
 /// The bus is the user's session bus. Tests point it at a private bus whose file manager and
 /// portal record what the player asked for, so the exact D-Bus calls the shipped launcher makes
 /// are what the tests assert, without touching the desktop of the machine running them.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct DesktopFileRevealLauncher {
     bus_address: Option<String>,
+    answer_timeout: Duration,
+    activation_timeout: Duration,
+}
+
+impl Default for DesktopFileRevealLauncher {
+    fn default() -> Self {
+        Self {
+            bus_address: None,
+            answer_timeout: EXACT_REVEAL_ANSWER_TIMEOUT,
+            activation_timeout: EXACT_REVEAL_ACTIVATION_TIMEOUT,
+        }
+    }
 }
 
 impl DesktopFileRevealLauncher {
@@ -97,15 +125,64 @@ impl DesktopFileRevealLauncher {
     pub(crate) fn on_bus(address: impl Into<String>) -> Self {
         Self {
             bus_address: Some(address.into()),
+            ..Self::default()
         }
     }
 
-    fn blocking_connection(&self) -> zbus::Result<zbus::blocking::Connection> {
-        let builder = match &self.bus_address {
-            Some(address) => zbus::blocking::connection::Builder::address(address.as_str())?,
-            None => zbus::blocking::connection::Builder::session()?,
+    /// Shorter waits, so a test of a file manager that never starts does not take ten seconds.
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, answer: Duration, activation: Duration) -> Self {
+        self.answer_timeout = answer;
+        self.activation_timeout = activation;
+        self
+    }
+
+    /// `ShowItems` on the file manager. Running out of time counts as delivered when a file
+    /// manager was already running (it has the request and will show the file), and as a failure
+    /// when it had to be started and did not come up (the portal fallback runs).
+    async fn show_items(&self, uri: String) -> Result<(), String> {
+        let connection = self.connection().await.map_err(|error| error.to_string())?;
+        let running = match zbus::fdo::DBusProxy::new(&connection).await {
+            Ok(bus) => match zbus::names::BusName::try_from(FILE_MANAGER) {
+                Ok(name) => bus.name_has_owner(name).await.unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
         };
-        builder.method_timeout(Duration::from_secs(2)).build()
+        let proxy = zbus::Proxy::new(
+            &connection,
+            FILE_MANAGER,
+            "/org/freedesktop/FileManager1",
+            FILE_MANAGER,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let deadline = if running {
+            self.answer_timeout
+        } else {
+            self.activation_timeout
+        };
+        let answered = futures_lite::future::or(
+            async {
+                Some(
+                    proxy
+                        .call::<_, _, ()>("ShowItems", &(vec![uri], ""))
+                        .await
+                        .map_err(|error| error.to_string()),
+                )
+            },
+            async {
+                async_io::Timer::after(deadline).await;
+                None
+            },
+        )
+        .await;
+        match answered {
+            Some(result) => result,
+            // A running file manager has the request; asking the portal would ask it again.
+            None if running => Ok(()),
+            None => Err("the file manager did not start in time".to_owned()),
+        }
     }
 
     async fn connection(&self) -> zbus::Result<zbus::Connection> {
@@ -232,21 +309,7 @@ async fn portal_open_directory(connection: &zbus::Connection, file: &File) -> Re
 
 impl FileRevealLauncher for DesktopFileRevealLauncher {
     fn reveal_exact(&self, path: &Path) -> Result<(), String> {
-        let uri = file_uri(path);
-        let connection = self
-            .blocking_connection()
-            .map_err(|error| error.to_string())?;
-        let proxy = zbus::blocking::Proxy::new(
-            &connection,
-            "org.freedesktop.FileManager1",
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1",
-        )
-        .map_err(|error| error.to_string())?;
-        let _: () = proxy
-            .call("ShowItems", &(vec![uri], ""))
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        zbus::block_on(self.show_items(file_uri(path)))
     }
 
     fn reveal_via_portal(&self, path: &Path) -> Result<(), String> {
@@ -380,15 +443,51 @@ pub(crate) mod test_bus {
     use std::sync::{Arc, Mutex};
 
     /// A private session bus for the reveal tests, reaped when the test ends.
+    ///
+    /// Only what a test serves exists on it: the host's activatable services are not, so a
+    /// missing file manager fails at once instead of starting whatever this machine has installed.
     pub(crate) struct PrivateBus {
         daemon: std::process::Child,
         pub(crate) address: String,
+        _config: tempfile::TempDir,
     }
 
     impl PrivateBus {
         pub(crate) fn start() -> Self {
+            Self::with_activatable(&[])
+        }
+
+        /// A bus that can activate `name` by running `exec`.
+        pub(crate) fn with_activatable(services: &[(&str, &str)]) -> Self {
+            let config = tempfile::tempdir().expect("private bus configuration directory");
+            let services_dir = config.path().join("services");
+            std::fs::create_dir(&services_dir).expect("private bus service directory");
+            for (name, exec) in services {
+                std::fs::write(
+                    services_dir.join(format!("{name}.service")),
+                    format!("[D-BUS Service]\nName={name}\nExec={exec}\n"),
+                )
+                .expect("private bus service file");
+            }
+            let config_file = config.path().join("bus.conf");
+            std::fs::write(
+                &config_file,
+                format!(
+                    "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+                     \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+                     <busconfig><type>session</type>\
+                     <listen>unix:dir={}</listen>\
+                     <servicedir>{}</servicedir>\
+                     <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+                    config.path().display(),
+                    services_dir.display()
+                ),
+            )
+            .expect("private bus configuration");
             let mut daemon = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--print-address=1", "--nofork"])
+                .arg(format!("--config-file={}", config_file.display()))
+                .args(["--print-address=1", "--nofork"])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("the portal exchange tests need dbus-daemon");
@@ -400,6 +499,7 @@ pub(crate) mod test_bus {
             Self {
                 daemon,
                 address: address.trim().to_owned(),
+                _config: config,
             }
         }
 
@@ -520,9 +620,11 @@ pub(crate) mod test_bus {
     /// `(uris, startup_id)` of every `ShowItems` call the mock file manager received.
     pub(crate) type ShowItemsLog = Arc<Mutex<Vec<(Vec<String>, String)>>>;
 
-    /// A `org.freedesktop.FileManager1` that records every `ShowItems` call.
+    /// A `org.freedesktop.FileManager1` that records every `ShowItems` call and answers after
+    /// `delay` (a file manager that is busy).
     pub(crate) struct MockFileManager {
         calls: ShowItemsLog,
+        delay: std::time::Duration,
     }
 
     #[zbus::interface(name = "org.freedesktop.FileManager1")]
@@ -532,15 +634,27 @@ pub(crate) mod test_bus {
                 .lock()
                 .expect("mock file manager call log")
                 .push((uris, startup_id));
+            if !self.delay.is_zero() {
+                async_io::Timer::after(self.delay).await;
+            }
         }
     }
 
     /// Claims `org.freedesktop.FileManager1` on `bus`; keep the connection alive while the file
     /// manager should answer. The call log holds `(uris, startup_id)` per `ShowItems`.
     pub(crate) fn serve_mock_file_manager(bus: &PrivateBus) -> (zbus::Connection, ShowItemsLog) {
+        serve_slow_mock_file_manager(bus, std::time::Duration::ZERO)
+    }
+
+    /// [`serve_mock_file_manager`], answering each `ShowItems` only after `delay`.
+    pub(crate) fn serve_slow_mock_file_manager(
+        bus: &PrivateBus,
+        delay: std::time::Duration,
+    ) -> (zbus::Connection, ShowItemsLog) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let manager = MockFileManager {
             calls: Arc::clone(&calls),
+            delay,
         };
         let connection = zbus::block_on(async {
             zbus::connection::Builder::address(bus.address.as_str())?
@@ -853,6 +967,52 @@ mod tests {
             uris[0]
         );
         assert_eq!(startup_id, "");
+    }
+
+    #[test]
+    fn a_running_file_manager_that_answers_late_is_not_asked_again_through_the_portal() {
+        let bus = PrivateBus::start();
+        let answer = Duration::from_millis(300);
+        let (_file_manager, calls) =
+            serve_slow_mock_file_manager(&bus, answer + Duration::from_millis(700));
+        let (_portal, portal_calls) = serve_mock_portal(&bus, MockPortalAnswer::Respond(0));
+        let (_directory, path) = existing_file("slow file manager.png");
+
+        assert_eq!(
+            reveal_file_with(
+                &path,
+                &DesktopFileRevealLauncher::on_bus(bus.address.as_str())
+                    .with_timeouts(answer, Duration::from_secs(5))
+            ),
+            Ok(FileRevealOutcome::ExactFile),
+            "a running file manager that is slow to answer still has the request"
+        );
+        assert_eq!(calls.lock().expect("mock file manager call log").len(), 1);
+        assert!(
+            portal_calls
+                .lock()
+                .expect("mock portal call log")
+                .is_empty(),
+            "the portal would ask the same file manager again and open a second window"
+        );
+    }
+
+    #[test]
+    fn a_file_manager_that_never_starts_falls_back_to_the_portal() {
+        // Activation runs a process that never claims the name: a broken or hung file manager.
+        let bus = PrivateBus::with_activatable(&[(FILE_MANAGER, "/bin/sleep 5")]);
+        let (_portal, portal_calls) = serve_mock_portal(&bus, MockPortalAnswer::Respond(0));
+        let (_directory, path) = existing_file("cold start.png");
+
+        assert_eq!(
+            reveal_file_with(
+                &path,
+                &DesktopFileRevealLauncher::on_bus(bus.address.as_str())
+                    .with_timeouts(Duration::from_millis(300), Duration::from_millis(800))
+            ),
+            Ok(FileRevealOutcome::PortalDirectory)
+        );
+        assert_eq!(portal_calls.lock().expect("mock portal call log").len(), 1);
     }
 
     #[test]
