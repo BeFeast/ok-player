@@ -662,7 +662,13 @@ mod tests {
         });
         let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
 
-        for _ in 0..3 {
+        // The first read is stuck in the mount before the folder is opened again.
+        assert!(scans.start(vec![local("/nas")]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while folders.reads.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..2 {
             assert!(scans.start(vec![local("/nas")]));
         }
         std::thread::sleep(Duration::from_millis(50));
