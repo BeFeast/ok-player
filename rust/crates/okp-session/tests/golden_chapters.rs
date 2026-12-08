@@ -219,7 +219,7 @@ fn interval_markers_view_matches_its_fixture() {
                         "Evenly spaced preview points for media without chapter metadata."
                             .to_owned(),
                     ),
-                    marker_ticks: vec![30.0 / 95.0, 60.0 / 95.0, 90.0 / 95.0],
+                    marker_ticks: vec![0.25, 0.5, 0.75],
                     bookmarks: Vec::new(),
                     bookmarks_heading: Some("BOOKMARKS · 0".to_owned()),
                     bookmark_ticks: Vec::new(),
