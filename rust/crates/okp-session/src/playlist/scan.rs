@@ -127,7 +127,7 @@ pub(crate) fn m3u_items(text: &str, playlist_file: &Path) -> Vec<PlaylistItem> {
 
 /// What an open of several sources plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Resolution {
+pub enum Resolution {
     /// One local media file: play it, with its folder as the playlist.
     Folder(PathBuf),
     /// These items, in this order, starting with the first.

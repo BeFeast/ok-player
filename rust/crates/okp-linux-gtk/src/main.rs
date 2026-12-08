@@ -49,9 +49,9 @@ use okp_core::update_selection::{self, DebFeed, DebUpdate};
 use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use okp_core::{
     AppIdentity, aspect_resize, chapter_math, fullscreen_toggle, launch_args, lrc, m3u,
-    media_formats, natural_compare, network_media, ok_player_uri, online_subtitles,
-    progress_report, scribe_subtitles, seek_readout, subtitle_delay, subtitle_import,
-    subtitle_search, time_code, timeline_buffer, video_click, volume, window_fit, youtube_open,
+    media_formats, network_media, ok_player_uri, online_subtitles, progress_report,
+    scribe_subtitles, seek_readout, subtitle_delay, subtitle_import, subtitle_search, time_code,
+    timeline_buffer, video_click, volume, window_fit, youtube_open,
 };
 use okp_mpv::{
     AbLoopState, AudioDevice, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo,
@@ -262,6 +262,10 @@ struct PlayerState {
     folder_scans: okp_session::folder_scan::FolderScans,
     /// The source generation the folder listing in flight belongs to.
     folder_scan_generation: u64,
+    /// The chooser or drop open whose folders are being read (#1031).
+    open_scans: okp_session::folder_scan::OpenScans,
+    /// What to do with the open in flight once it is resolved.
+    pending_open: Option<dialogs::PendingOpen>,
     source_generation: u64,
     initial_window_fit: window_fit::InitialFitState,
     /// The idle geometry the running playback session took the window from, so

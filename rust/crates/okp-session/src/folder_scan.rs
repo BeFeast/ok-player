@@ -10,6 +10,12 @@
 //!
 //! The listing itself is the session's own (see `playlist::scan`): the same media
 //! filter, the same natural order by file name, the same entry limit.
+//!
+//! An open of a selection that may hold folders (a file chooser's selection, a
+//! drop) has the same problem one step earlier: the folders have to be listed
+//! before anything can play. [`resolve_by_name`] settles a selection that needs
+//! no filesystem access at once; any other goes to an [`OpenScans`] job, and the
+//! shell plays what [`OpenScans::take_finished`] hands back.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +23,11 @@ use std::sync::{Arc, Mutex};
 
 use okp_core::playlist::PlaylistItem;
 
-use crate::playlist::scan::{self, Finished, HostFilesystem, Inbox, Job, Outcome};
+use crate::playlist::scan::{self, Classified, Finished, HostFilesystem, Inbox, Job, Outcome};
 
-pub use crate::playlist::scan::{FOLDER_SCAN_LIMIT, Filesystem as FolderReader};
+pub use crate::playlist::scan::{
+    FOLDER_SCAN_LIMIT, Filesystem as FolderReader, Resolution as OpenResolution,
+};
 
 /// A finished listing of the folder of `file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +173,134 @@ impl FolderScans {
     }
 }
 
+/// What an open of `sources` plays, when their names alone settle it: media
+/// files and URLs play, subtitles are not media, and the only candidates being
+/// playlist files or a source that may be a folder leaves it to an
+/// [`OpenScans`] job (`None`). One local media file opens as a folder playlist,
+/// several as a list in the given order without repeats.
+pub fn resolve_by_name(sources: &[PlaylistItem]) -> Option<OpenResolution> {
+    match scan::classify(sources) {
+        Classified::Resolved(resolution) => Some(resolution),
+        Classified::NeedsFilesystem => None,
+    }
+}
+
+struct ActiveOpen {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    /// The selection being resolved; the same selection again reuses the job.
+    sources: Vec<PlaylistItem>,
+}
+
+/// At most one open resolution in flight; starting a new one supersedes it.
+///
+/// A resolution expands folders in natural order and in selection order, drops
+/// repeats, and reads the first playlist file only when no media was found (the
+/// session's `playlist::scan::resolve`).
+pub struct OpenScans {
+    reader: Arc<dyn FolderReader>,
+    inbox: Inbox,
+    next_job: u64,
+    active: Option<ActiveOpen>,
+}
+
+impl Default for OpenScans {
+    fn default() -> Self {
+        Self::with_reader(Arc::new(HostFilesystem))
+    }
+}
+
+impl std::fmt::Debug for OpenScans {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenScans")
+            .field("next_job", &self.next_job)
+            .field("scanning", &self.is_scanning())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenScans {
+    /// Resolutions read through `reader`; tests pass a slow or huge one.
+    pub fn with_reader(reader: Arc<dyn FolderReader>) -> Self {
+        Self {
+            reader,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            next_job: 0,
+            active: None,
+        }
+    }
+
+    /// Resolve `sources` on a thread of its own, superseding any resolution in
+    /// flight. Returns at once; false if no thread could be started.
+    ///
+    /// The same selection opened again while it is still being resolved keeps
+    /// the job in flight: a thread stuck in a read of a hung mount cannot be
+    /// stopped, so opening the same folder again must not pile up a stuck
+    /// thread per open.
+    pub fn start(&mut self, sources: Vec<PlaylistItem>) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.sources == sources)
+        {
+            return true;
+        }
+        self.cancel();
+        self.next_job = self.next_job.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = scan::spawn(
+            Arc::clone(&self.reader),
+            Job::Resolve(sources.clone()),
+            self.next_job,
+            Arc::clone(&cancel),
+            Arc::clone(&self.inbox),
+            Arc::new(|| {}),
+        );
+        if started {
+            self.active = Some(ActiveOpen {
+                id: self.next_job,
+                cancel,
+                sources,
+            });
+        }
+        started
+    }
+
+    /// Stop the resolution in flight; whatever it reports is dropped.
+    pub fn cancel(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a resolution is in flight.
+    pub fn is_scanning(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// The resolution in flight, once it has finished; a superseded or
+    /// cancelled job's result never comes back.
+    pub fn take_finished(&mut self) -> Option<OpenResolution> {
+        let finished = std::mem::take(
+            &mut *self
+                .inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut resolved = None;
+        for Finished { job, outcome } in finished {
+            if self.active.take_if(|active| active.id == job).is_none() {
+                continue;
+            }
+            if let Outcome::Resolved(resolution) = outcome {
+                resolved = Some(resolution);
+            }
+        }
+        resolved
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,8 +365,8 @@ mod tests {
             ))
         }
 
-        fn is_dir(&self, _: &Path) -> bool {
-            false
+        fn is_dir(&self, path: &Path) -> bool {
+            self.entries.iter().any(|(dir, _)| dir == path)
         }
 
         fn read_to_string(&self, _: &Path) -> io::Result<String> {
@@ -407,6 +543,172 @@ mod tests {
                 local("/m/b.mkv"),
                 queued
             ]
+        );
+    }
+
+    fn resolved_within(scans: &mut OpenScans, limit: Duration) -> Option<OpenResolution> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(resolved) = scans.take_finished() {
+                return Some(resolved);
+            }
+            if !scans.is_scanning() || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_selection_of_media_files_resolves_by_name_and_a_folder_does_not() {
+        assert_eq!(
+            resolve_by_name(&[local("/m/a.mkv")]),
+            Some(OpenResolution::Folder(PathBuf::from("/m/a.mkv")))
+        );
+        assert_eq!(
+            resolve_by_name(&[
+                local("/m/b.mkv"),
+                local("/m/a.srt"),
+                local("/m/b.mkv"),
+                local("/m/a.mkv")
+            ]),
+            Some(OpenResolution::List(vec![
+                local("/m/b.mkv"),
+                local("/m/a.mkv")
+            ]))
+        );
+        assert_eq!(
+            resolve_by_name(&[local("/m/a.srt")]),
+            Some(OpenResolution::Nothing)
+        );
+        assert_eq!(
+            resolve_by_name(&[local("/m/a.mkv"), local("/m/Season 1")]),
+            None
+        );
+        assert_eq!(resolve_by_name(&[local("/m/list.m3u")]), None);
+    }
+
+    #[test]
+    fn an_open_returns_while_its_folders_are_held_and_resolves_in_selection_order_after() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![
+                (
+                    PathBuf::from("/tv/S2"),
+                    vec!["E10.mkv", "E2.mkv", "cover.jpg"],
+                ),
+                (PathBuf::from("/tv/S1"), vec!["E1.mkv", ".E0.mkv"]),
+            ],
+            held: Some(PathBuf::from("/tv/S2")),
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        let started = Instant::now();
+        assert!(scans.start(vec![
+            local("/tv/S2"),
+            local("/tv/S1"),
+            local("/tv/S2/E2.mkv")
+        ]));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "start must not wait for the folders"
+        );
+        assert!(scans.is_scanning());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(scans.take_finished(), None, "the folder is still held");
+
+        folders.release();
+        assert_eq!(
+            resolved_within(&mut scans, Duration::from_secs(5)),
+            Some(OpenResolution::List(vec![
+                local("/tv/S2/E2.mkv"),
+                local("/tv/S2/E10.mkv"),
+                local("/tv/S1/E1.mkv"),
+            ]))
+        );
+        assert!(!scans.is_scanning());
+    }
+
+    #[test]
+    fn a_superseded_open_resolution_is_dropped() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![
+                (PathBuf::from("/slow"), vec!["a.mkv"]),
+                (PathBuf::from("/fast"), vec!["x.mkv"]),
+            ],
+            held: Some(PathBuf::from("/slow")),
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        assert!(scans.start(vec![local("/slow")]));
+        assert!(scans.start(vec![local("/fast")]));
+        assert_eq!(
+            resolved_within(&mut scans, Duration::from_secs(5)),
+            Some(OpenResolution::Folder(PathBuf::from("/fast/x.mkv")))
+        );
+
+        folders.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(scans.take_finished(), None);
+    }
+
+    #[test]
+    fn the_same_selection_opened_again_while_held_reuses_the_resolution() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/nas"), vec!["b.mkv", "a.mkv"])],
+            held: Some(PathBuf::from("/nas")),
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        for _ in 0..3 {
+            assert!(scans.start(vec![local("/nas")]));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            folders.reads.load(Ordering::SeqCst),
+            1,
+            "one stuck listing per selection, not one per open"
+        );
+
+        folders.release();
+        assert_eq!(
+            resolved_within(&mut scans, Duration::from_secs(5)),
+            Some(OpenResolution::List(vec![
+                local("/nas/a.mkv"),
+                local("/nas/b.mkv")
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_cancelled_open_resolution_is_dropped() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/a"), vec!["0.mkv", "1.mkv"])],
+            held: Some(PathBuf::from("/a")),
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+        assert!(scans.start(vec![local("/a")]));
+        scans.cancel();
+        folders.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!scans.is_scanning());
+        assert_eq!(scans.take_finished(), None);
+    }
+
+    #[test]
+    fn a_selection_without_media_resolves_to_nothing() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/docs"), vec!["a.txt", "b.pdf"])],
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+        assert!(scans.start(vec![local("/docs"), local("/missing")]));
+        assert_eq!(
+            resolved_within(&mut scans, Duration::from_secs(5)),
+            Some(OpenResolution::Nothing)
         );
     }
 }

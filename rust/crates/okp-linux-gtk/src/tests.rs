@@ -5445,6 +5445,7 @@ fn load_selected_local_paths_opens_folder_as_playlist() {
         &state,
         vec![root.path().to_owned()]
     ));
+    assert_eq!(settle_open(&state), None);
 
     let state_ref = state.borrow();
     assert_eq!(state_ref.current_file, Some(first.clone()));
