@@ -9649,12 +9649,18 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
                 queue_rows += 1;
                 &["okp-up-next-row"]
             };
-            let ours = row
+            // GTK lists a node's classes in interned-name order, which depends on which
+            // names the process met first (a loaded stylesheet, an earlier test): compare
+            // them as a set.
+            let mut ours = row
                 .css_classes()
                 .iter()
                 .map(|class| class.to_string())
                 .filter(|class| class.starts_with("okp-") || class.starts_with("is-"))
                 .collect::<Vec<_>>();
+            ours.sort();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
             assert_eq!(ours, expected, "row showing {labels:?}");
         }
         assert!(queue_rows > 10, "the rows around the end are queue rows");
@@ -10052,7 +10058,16 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
 
         let columns = up_next_rows(&list)
             .iter()
-            .filter(|row| row.has_css_class("okp-up-next-row") && row.allocated_height() > 0)
+            .filter(|row| row.has_css_class("okp-up-next-row"))
+            // Only rows fully inside the viewport: rows the list keeps just past its edge
+            // can be bound but not laid out yet.
+            .filter(|row| {
+                row.compute_bounds(&list.scroller).is_some_and(|bounds| {
+                    bounds.height() > 0.0
+                        && bounds.y() >= 0.0
+                        && bounds.y() + bounds.height() <= list.scroller.height() as f32
+                })
+            })
             .map(|row| {
                 let x_in_row = |class: &str| {
                     let widget = with_class(row, class)
