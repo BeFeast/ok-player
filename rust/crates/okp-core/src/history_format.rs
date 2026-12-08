@@ -20,6 +20,12 @@ pub enum HistoryBucket {
 
 /// The watch-state a history row renders: a finished chip, a "time left" countdown, or a
 /// "barely started" hint for files only a few minutes in.
+///
+/// An entry with no usable duration (a live stream, a source whose length was never read)
+/// is `Barely` with the label "Duration unknown": the quiet secondary label and no progress
+/// fill, because there is no fraction to show. The kind is presentation only. Nothing
+/// filters on it (shelf and History membership is recency, #776), and such an entry never
+/// resumes: [`crate::recents_shelf::is_resumable`] needs a finite positive duration (#796).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryStateKind {
     Finished,
@@ -138,7 +144,9 @@ pub fn when_label(last_opened_local: LocalDateTime, now_local: LocalDateTime) ->
 }
 
 /// Resume state for a row. Finished files show a chip; files under 5% watched show a
-/// "barely started" hint ("3m in · 4%"); everything else shows time remaining ("23m left").
+/// "barely started" hint ("3m in · 4%"); an unknown, zero, negative or non-finite duration
+/// shows "Duration unknown" under the same `Barely` kind (see [`HistoryStateKind`]);
+/// everything else shows time remaining ("23m left").
 /// Minutes are clamped to ≥ 1 so a just-started or nearly-done file never reads "0m".
 pub fn derive_state(position: f64, duration: f64, finished: bool) -> HistoryRowState {
     if finished {
@@ -274,6 +282,23 @@ mod tests {
     fn derive_state_nearly_done_clamps_time_left_to_one_minute() {
         let s = derive_state(595.0, 600.0, false);
         assert_eq!(s.label, "1m left");
+    }
+
+    #[test]
+    fn derive_state_any_unusable_duration_reads_duration_unknown_without_progress() {
+        for duration in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for position in [0.0, 42.0, 7200.0] {
+                let s = derive_state(position, duration, false);
+                assert_eq!(s.kind, HistoryStateKind::Barely, "{position}/{duration}");
+                assert_eq!(s.percent, 0.0, "{position}/{duration}");
+                assert_eq!(s.label, "Duration unknown", "{position}/{duration}");
+            }
+            // Finished still wins: a stream watched to its end reads Finished.
+            assert_eq!(
+                derive_state(0.0, duration, true).kind,
+                HistoryStateKind::Finished
+            );
+        }
     }
 
     #[test]
