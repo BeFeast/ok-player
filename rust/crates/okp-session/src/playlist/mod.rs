@@ -653,8 +653,17 @@ impl SessionPlaylist {
     /// sources play in the given order, folders expanded in natural order. An
     /// M3U file counts only when nothing else is media. `subtitles` are loaded
     /// onto the first opened media.
+    ///
+    /// A newer open supersedes an open still being read as soon as it is
+    /// asked for, whatever it turns out to play: the read's result never
+    /// comes back. A folder listing for the current file is left to
+    /// [`Self::opened`], which keeps it for a file of the same folder.
     pub fn open(&mut self, sources: &[PlaylistItem], subtitles: Vec<PathBuf>) -> Opening {
-        match scan::classify(sources) {
+        let classified = scan::classify(sources);
+        if matches!(classified, Classified::Resolved(_)) && self.is_opening() {
+            self.stop_reading();
+        }
+        match classified {
             Classified::Resolved(scan::Resolution::Nothing) => Opening::Nothing,
             Classified::Resolved(scan::Resolution::Folder(path)) => Opening::Play(PlannedOpen {
                 subtitles,

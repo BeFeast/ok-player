@@ -656,3 +656,34 @@ fn an_m3u_file_is_read_with_its_errors_told_apart() {
         Err(M3uReadError::NotPlaylist)
     );
 }
+
+#[test]
+fn a_newer_open_drops_an_open_being_read_before_it_is_carried_out() {
+    let mut playlist = reading(vec![("/season", vec!["1.mkv"])]);
+    assert_eq!(
+        playlist.open(&[local("/season")], Vec::new()),
+        Opening::Reading
+    );
+    let Opening::Play(newer) = playlist.open(&[local("/m/film.mkv")], Vec::new()) else {
+        panic!("a media file plays at once")
+    };
+    assert!(
+        !playlist.is_reading(),
+        "the read is dropped when the open is asked for"
+    );
+    // Even if the newer open is refused, the dropped read never comes back.
+    playlist.opened(newer, OpenOutcome::Refused);
+    assert!(settle(&mut playlist).is_empty());
+
+    assert_eq!(
+        playlist.open(&[local("/season")], Vec::new()),
+        Opening::Reading
+    );
+    // Only subtitles: nothing to play, and the read is dropped too.
+    assert_eq!(
+        playlist.open(&[local("/m/film.srt")], Vec::new()),
+        Opening::Nothing
+    );
+    assert!(!playlist.is_reading());
+    assert!(settle(&mut playlist).is_empty());
+}
