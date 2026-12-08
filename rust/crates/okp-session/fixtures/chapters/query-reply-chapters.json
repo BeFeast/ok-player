@@ -24,6 +24,9 @@
         "can_next": false,
         "chapters_heading": "CHAPTERS · 2",
         "empty_message": null,
+        "markers": [],
+        "markers_heading": null,
+        "markers_caption": null,
         "bookmarks": [
           {
             "time": 42.5,

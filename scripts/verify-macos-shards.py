@@ -128,6 +128,8 @@ MEASURED_TASK_SECONDS = {
     "chapters-panel-negative": 10.8,
     "about-identity-negative": 10.3,
     "chapters-panel": 10.1,
+    "chapters-interval-markers": 9.0,
+    "chapters-interval-markers-negative": 10.0,
     "about-identity": 9.6,
     "window-fit": 9.6,
     "open-files-folders-negative": 9.3,

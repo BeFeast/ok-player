@@ -98,6 +98,7 @@ HISTORY_RETENTION = "history-privacy-retention"
 HISTORY_RETENTION_PHASES = ("configure", "relaunch")
 CHAPTERS_CONTROLS = {
     "chapters-panel": ("chapter_arrows_disabled", {"chapters_panel:osc_chapter_arrows"}),
+    "chapters-interval-markers": ("interval_markers_disabled", {"interval_markers:rows"}),
     "chapter-thumbnails": ("seek_preview_stale_guard_disabled", {"chapter_thumbnails:stale_source_guard"}),
     "bookmarks": ("bookmark_private_guard_disabled", {"bookmarks:private_guard"}),
 }
@@ -291,7 +292,7 @@ def read_scenario(path):
                "audio_settings_edit", "audio_settings_reopen",
                "media_information_open", "media_information_tab", "media_information_resize",
                "media_information_copy", "media_information_switch",
-               "check_unity_reset", "check_companion_space", "check_queue_clear", "integration_media_modes"}
+               "check_unity_reset", "check_companion_space", "check_queue_clear", "integration_media_modes", "chapters_interval_markers"}
     if path.stem == SETTINGS:
         actions.update({"settings_shortcut", "settings_context", "settings_legacy", "settings_search",
                         "settings_resize", "settings_system", "settings_light", "settings_auto",
@@ -382,7 +383,7 @@ def read_scenario(path):
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
                                "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3", "karaoke-song.mp3",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
-                               "01-chaptered.mkv", "bookmarks-clip.mkv",
+                               "01-chaptered.mkv", "bookmarks-clip.mkv", "interval-markers.mp4",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
                                "subtitle-extended.mkv", "settings-subtitles.mkv",
                                "audio-settings.mkv", "video-settings.mp4", "media-information.mkv",
@@ -464,6 +465,14 @@ def fixture(ffmpeg, temporary, spec, receipt):
         audio_settings_fixtures(ffmpeg, video, receipt["fixture"])
     elif video.name == "media-information.mkv":
         media_information_fixtures(ffmpeg, video, receipt["fixture"])
+    elif video.name == "interval-markers.mp4":
+        # 95 s without chapter metadata: interval markers every 30 s (0, 30, 60, 90).
+        command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "smptebars=s=640x360:r=12:d=95",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "12",
+                "-threads", "1", "-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact",
+                "-flags", "+bitexact", "-movflags", "+faststart", str(video), timeout=120)
+        receipt["fixture"][video.name] = digest(video)
     elif video.name == "replay-cache.mp4":
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",

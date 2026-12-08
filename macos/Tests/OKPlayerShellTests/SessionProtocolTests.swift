@@ -210,7 +210,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(LyricsTests.fixtures)
             .union(KaraokeTests.fixtures)
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
-            .union(["chapters/query-reply-chapters.json"])
+            .union(["chapters/query-reply-chapters.json", "chapters/query-reply-chapters-markers.json"])
             .union(ReplayCacheProtocolTests.covered.map { "replay_cache/\($0)" })
             .union([
                 "seek_details/query-reply-seek-details.json",
