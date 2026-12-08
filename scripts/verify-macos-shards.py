@@ -26,6 +26,9 @@ ESTIMATED_TASK_SECONDS = {
     "media-information-negative": 40.0,
 }
 SINGLE_REF_PREFIX = "mac-ci/verify/"
+# A single-scenario ref may ask for back-to-back repeats on the same build
+# (mac-ci/verify/<scenario>/repeat-5/<tag>) to prove a flaky scenario stable.
+MAX_SINGLE_REPEATS = 10
 
 # Measured wall-clock durations (seconds) from GitHub-hosted macos-26 runs 45588777327
 # (de6bb4ee, 84 tasks = 2087.8 s), 45609589489 (9db8d416, M10 chapters/bookmarks),
@@ -169,6 +172,7 @@ class VerifyTask:
     output_name: str
     expected_exit: int
     estimated_seconds: float
+    repeats: int = 1
 
 
 def load_local_verifier(root=ROOT):
@@ -229,6 +233,13 @@ def parse_single_ref(ref_name, durations=None):
     if not scenario:
         raise ValueError(f"Malformed single-scenario verify ref: {ref_name!r}")
     negative = suffix.startswith("negative-")
+    repeats = 1
+    for segment in suffix.split("/"):
+        if segment.startswith("repeat-"):
+            count = segment.removeprefix("repeat-")
+            if not count.isdigit() or not 1 <= int(count) <= MAX_SINGLE_REPEATS:
+                raise ValueError(f"Single-scenario repeat must be 1..{MAX_SINGLE_REPEATS}: {ref_name!r}")
+            repeats = int(count)
     task_id = f"{scenario}-negative" if negative else scenario
     weights = {**ESTIMATED_TASK_SECONDS, **MEASURED_TASK_SECONDS} if durations is None else durations
     return VerifyTask(
@@ -237,7 +248,8 @@ def parse_single_ref(ref_name, durations=None):
         negative_control=negative,
         output_name="",
         expected_exit=0,
-        estimated_seconds=float(weights.get(task_id, DEFAULT_TASK_SECONDS)),
+        estimated_seconds=float(weights.get(task_id, DEFAULT_TASK_SECONDS)) * repeats,
+        repeats=repeats,
     )
 
 
@@ -419,10 +431,17 @@ def cmd_run_shard(args):
                   file=sys.stderr)
             return 2
         print(f"Running single-scenario verification: {single.task_id} "
-              f"(negative_control={single.negative_control})", flush=True)
-        actual_exit, elapsed, verdict_status = run_verifier_task(
-            verifier, single, args.source_sha, args.zip, verify_root,
-        )
+              f"(negative_control={single.negative_control}, repeats={single.repeats})", flush=True)
+        # Repeat 1 keeps the hosted layout (verify/result.json); later repeats sit beside it.
+        runs = []
+        for repeat in range(1, single.repeats + 1):
+            if single.repeats > 1:
+                print(f"\n==> repeat {repeat}/{single.repeats}", flush=True)
+            target = verify_root if repeat == 1 else verify_root / "repeats" / str(repeat)
+            runs.append(run_verifier_task(verifier, single, args.source_sha, args.zip, target))
+        actual_exit = next((code for code, _, _ in runs if code != 0), 0)
+        elapsed = round(sum(seconds for _, seconds, _ in runs), 2)
+        verdict_status = runs[0][2]
         manifest = {
             "schema_version": 1,
             "mode": "single",
@@ -439,6 +458,10 @@ def cmd_run_shard(args):
                 "verdict_status": verdict_status,
                 "elapsed_seconds": elapsed,
                 "ok": actual_exit == 0,
+                "repeat_results": [
+                    {"repeat": index, "actual_exit": code, "verdict_status": status, "elapsed_seconds": seconds}
+                    for index, (code, seconds, status) in enumerate(runs, start=1)
+                ],
             }],
         }
         (meta_root / "shard-1.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

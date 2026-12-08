@@ -523,6 +523,36 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "failed")
         self.assertTrue((merged / "ok-player-macos-arm64.zip").is_file())
 
+    def test_single_mode_repeats_on_one_build_and_keeps_the_hosted_layout(self):
+        task = shards_mod.parse_single_ref("mac-ci/verify/alpha/repeat-3/deadbeef")
+        self.assertEqual((task.scenario, task.negative_control, task.repeats), ("alpha", False, 3))
+        self.assertEqual(shards_mod.parse_single_ref("mac-ci/verify/alpha/negative-x").repeats, 1)
+        for bad in ("repeat-0", "repeat-11", "repeat-x"):
+            with self.assertRaises(ValueError):
+                shards_mod.parse_single_ref(f"mac-ci/verify/alpha/{bad}/deadbeef")
+
+        verifier = make_fake_verifier(self.root / "fake-verify-repeat")
+        shard_out = self.root / "repeat-shards" / f"macos-verify-shard-1-{SHA}-1"
+        code = shards_mod.main([
+            "run-shard",
+            "--root", str(self.repo),
+            "--shard", "1",
+            "--total", "1",
+            "--source-sha", SHA,
+            "--zip", str(self.archive),
+            "--output", str(shard_out),
+            "--ref-name", "mac-ci/verify/alpha/repeat-3/deadbeef",
+            "--verifier", str(verifier),
+        ])
+        self.assertEqual(code, 0)
+        self.assertTrue((shard_out / "verify" / "result.json").is_file())
+        for repeat in (2, 3):
+            self.assertTrue((shard_out / "verify" / "repeats" / str(repeat) / "result.json").is_file())
+        manifest = json.loads((shard_out / "shard-meta" / "shard-1.json").read_text())
+        results = manifest["tasks"][0]["repeat_results"]
+        self.assertEqual([r["repeat"] for r in results], [1, 2, 3])
+        self.assertTrue(all(r["actual_exit"] == 0 and r["verdict_status"] == "passed" for r in results))
+
     def test_aggregate_reports_build_failure_cleanly_when_verify_was_skipped(self):
         merged = self.root / "merged-build-fail"
         code = shards_mod.main([

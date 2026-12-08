@@ -695,14 +695,35 @@ extension VerifyRun {
         try await wait("Move to Trash confirmation sheet attached") {
             self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
         }
-        guard let alert = app.history.activeAlert,
-              alert.buttons.count == 2,
-              alert.buttons[0].title == "Cancel",
-              alert.buttons[0].keyEquivalent == "\r",
-              alert.buttons[1].title == "Move to Trash",
-              alert.buttons[1].hasDestructiveAction,
-              alert.buttons[1].keyEquivalent.isEmpty else {
-            throw VerifyError("Move to Trash sheet does not default to Cancel with a destructive secondary button")
+        try await expectCancelDefaultSheet(destructive: "Move to Trash")
+    }
+
+    /// The confirmation sheet defaults to Cancel (Return) with one destructive secondary button.
+    /// Right after `beginSheetModal` AppKit can report the default button's key equivalent as
+    /// empty until the sheet becomes key (hosted runs read `""` on Cancel about 1 in 5 times, then
+    /// `"\r"`), so the state is logged as first read and given a bounded window to settle; a
+    /// failure carries the real titles, key equivalents and key-window state.
+    private func expectCancelDefaultSheet(destructive title: String) async throws {
+        func describe(_ alert: NSAlert?) -> String {
+            guard let alert else { return "no active alert" }
+            let buttons = alert.buttons.map { button in
+                "\(button.title)[key=\(button.keyEquivalent.debugDescription) destructive=\(button.hasDestructiveAction)]"
+            }
+            let sheet = app.window.attachedSheet
+            return "sheet=\(sheet.map { "\(type(of: $0))" } ?? "nil") key=\(sheet?.isKeyWindow ?? false) "
+                + "default=\(sheet?.defaultButtonCell?.title ?? "nil") buttons=\(buttons)"
+        }
+        func matches(_ alert: NSAlert?) -> Bool {
+            guard let alert, alert.buttons.count == 2 else { return false }
+            return alert.buttons[0].title == "Cancel" && alert.buttons[0].keyEquivalent == "\r"
+                && alert.buttons[1].title == title && alert.buttons[1].hasDestructiveAction
+                && alert.buttons[1].keyEquivalent.isEmpty
+        }
+        print("OKP_VERIFY \(title) sheet as first read: \(describe(app.history.activeAlert))")
+        let settled = try await waitUntil(timeout: 2) { matches(self.app.history.activeAlert) }
+        guard settled else {
+            throw VerifyError("\(title) sheet does not default to Cancel with a destructive secondary button: "
+                              + describe(app.history.activeAlert))
         }
     }
 
@@ -763,15 +784,7 @@ extension VerifyRun {
         try await wait("Clear History confirmation sheet attached") {
             self.app.window.attachedSheet != nil && self.app.history.activeAlert != nil
         }
-        guard let alert = app.history.activeAlert,
-              alert.buttons.count == 2,
-              alert.buttons[0].title == "Cancel",
-              alert.buttons[0].keyEquivalent == "\r",
-              alert.buttons[1].title == "Clear History",
-              alert.buttons[1].hasDestructiveAction,
-              alert.buttons[1].keyEquivalent.isEmpty else {
-            throw VerifyError("Clear History sheet does not default to Cancel with a destructive secondary button")
-        }
+        try await expectCancelDefaultSheet(destructive: "Clear History")
     }
 
     private func runHistoryClearCancelAndConfirm() async throws {
