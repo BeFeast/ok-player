@@ -63,6 +63,10 @@ UPDATES_ROUTE = "settings-updates-route"
 ABOUT_CONTROLS = {
     "about-identity": ("about_copy_disabled", {"about-identity:copy_diagnostics"}),
     "about-geometry": ("about_owner_cleanup_disabled", {"about-geometry:owner_close"}),
+    "about-first-activation": (
+        "settings_screen_anchor_disabled",
+        {"about-first-activation:settings_on_player_screen", "about-first-activation:about_on_player_screen"},
+    ),
 }
 SETTINGS_PHASES = ("edit", "light-relaunch", "auto-relaunch")
 PLAYBACK_SETTINGS_PHASES = ("edit", "relaunch")
@@ -107,6 +111,7 @@ ACTION_CONTROLS = {
     **QUEUE_CONTROLS,
     **HISTORY_CONTROLS,
     **CHAPTERS_CONTROLS,
+    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window"}),
     "window-chrome": ("title_misaligned", {f"window_chrome:alignment:{checkpoint}"
                                          for checkpoint in ("welcome", "playing", "revealed")}),
     "welcome-return": ("inactive_video_visible", {f"welcome_return:canvas:{checkpoint}" for checkpoint in
@@ -312,7 +317,10 @@ def read_scenario(path):
                         "updates_skip", "updates_offline", "updates_about"})
     if path.stem in ABOUT_CONTROLS:
         actions.update({"about_playback", "about_menu", "about_rail", "about_copy",
-                        "about_resize", "about_footer", "about_close"})
+                        "about_resize", "about_footer", "about_close",
+                        "about_first_settings", "about_first_menu"})
+    if path.stem == "window-drag":
+        actions.update({"drag_video", "drag_scrubber"})
     if (spec["schema_version"] != 1 or spec["id"] != path.stem
             or spec["appearances"] != ["light", "dark"] or not spec["steps"]):
         raise ValueError("Unsupported scenario ID, schema or appearances")

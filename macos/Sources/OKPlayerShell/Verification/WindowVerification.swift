@@ -133,6 +133,33 @@ extension VerifyRun {
             try await wait("WindowServer mapped the overlapping normal-level window", blocked: true) {
                 self.frontWindowIndex(overlap) != nil && self.frontWindowIndex(window) != nil
             }
+        case .dragVideo:
+            // #1012: a press and drag on the video moves the window and is not a click.
+            controller.allowWindowDrag = options.control != "window_drag_disabled"
+            let before = window.frame
+            let playing = snapshot.status
+            let start = video.convert(NSPoint(x: video.bounds.midX, y: video.bounds.midY), to: nil)
+            let offset = CGVector(dx: 60, dy: -40)
+            try dragPointer(in: window, from: start, by: offset)
+            let moved = CGVector(dx: window.frame.minX - before.minX, dy: window.frame.minY - before.minY)
+            if abs(moved.dx - offset.dx) > 1 || abs(moved.dy - offset.dy) > 1 || window.frame.size != before.size {
+                failures.append("window_drag:video_moves_window")
+            }
+            // A held single click would pause after the double-click interval.
+            try await Task.sleep(nanoseconds: UInt64((NSEvent.doubleClickInterval + 0.3) * 1_000_000_000))
+            if snapshot.status != playing { failures.append("window_drag:no_click") }
+            interactionChecks.append(["name": "drag-video", "window_before": dimensions(before),
+                                 "window_after": dimensions(window.frame), "playback": snapshot.status.rawValue])
+        case .dragScrubber:
+            // The scrubber keeps its own drag: it seeks and the window stays.
+            let scrubber = app.osc.scrubber
+            guard viewVisible(scrubber) else { throw VerifyError("The scrubber is not visible for the drag") }
+            let before = window.frame
+            let start = scrubber.convert(NSPoint(x: scrubber.bounds.midX, y: scrubber.bounds.midY), to: nil)
+            try dragPointer(in: window, from: start, by: CGVector(dx: 60, dy: 0))
+            if !sameFrame(window.frame, before) { failures.append("window_drag:scrubber_keeps_window") }
+            interactionChecks.append(["name": "drag-scrubber", "window_before": dimensions(before),
+                                 "window_after": dimensions(window.frame)])
         case .capture:
             guard let name = step.name, let expected = step.expect else { throw VerifyError("Window checkpoint is missing fields") }
             try await captureWindow(name, expecting: expected, root: root, video: video, controller: controller)
@@ -328,6 +355,31 @@ extension VerifyRun {
         facts["png_pixels"] = [image.width, image.height]
         observations.append(facts)
         print("OKP_VERIFY captured \(name)")
+    }
+
+    /// Press at `start` (window coordinates), drag in steps to `offset` points
+    /// away on screen and release, as AppKit delivers a pointer drag to the window.
+    private func dragPointer(in window: NSWindow, from start: NSPoint, by offset: CGVector) throws {
+        let origin = window.convertPoint(toScreen: start)
+        let steps = 6
+        var events: [(NSEvent.EventType, CGPoint)] = [(.leftMouseDown, origin)]
+        for index in 1...steps {
+            let fraction = CGFloat(index) / CGFloat(steps)
+            events.append((.leftMouseDragged, CGPoint(x: origin.x + offset.dx * fraction,
+                                                      y: origin.y + offset.dy * fraction)))
+        }
+        events.append((.leftMouseUp, CGPoint(x: origin.x + offset.dx, y: origin.y + offset.dy)))
+        for (type, screenPoint) in events {
+            // Each event is placed against the window's current frame, as the
+            // window server does while the window follows the pointer.
+            guard let event = NSEvent.mouseEvent(with: type, location: window.convertPoint(fromScreen: screenPoint),
+                                                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+                throw VerifyError("Could not construct a pointer drag")
+            }
+            window.sendEvent(event)
+        }
     }
 
     private func viewVisible(_ view: NSView) -> Bool {

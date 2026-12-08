@@ -56,6 +56,8 @@ struct VerificationOptions {
         case "command-companion-space": "companion_space_disabled"
         case "about-identity": "about_copy_disabled"
         case "about-geometry": "about_owner_cleanup_disabled"
+        case "about-first-activation": "settings_screen_anchor_disabled"
+        case "window-drag": "window_drag_disabled"
         case "queue-show": "queue_pin_disabled"
         case "queue-edit": "queue_move_disabled"
         case "queue-single": "queue_add_disabled"
@@ -217,6 +219,8 @@ struct VerificationScenario: Decodable {
         case checkCompanionSpace = "check_companion_space"
         case aboutPlayback = "about_playback", aboutMenu = "about_menu", aboutRail = "about_rail", aboutCopy = "about_copy"
         case aboutResize = "about_resize", aboutFooter = "about_footer", aboutClose = "about_close"
+        case aboutFirstSettings = "about_first_settings", aboutFirstMenu = "about_first_menu"
+        case dragVideo = "drag_video", dragScrubber = "drag_scrubber"
         case openQueue = "open_queue", openQueueURL = "open_queue_url", showQueue = "show_queue"
         case checkQueueJump = "check_queue_jump", previewQueueMove = "preview_queue_move"
         case checkQueueEdit = "check_queue_edit", openQueueMenu = "open_queue_menu"
@@ -393,6 +397,9 @@ final class VerifyRun {
     var testWindow: NSWindow?
     var miniOriginal: (frame: CGRect, level: NSWindow.Level, id: Int, media: MediaSource?, client: SessionClient)?
     var miniChecks: [[String: Any]] = []
+    /// Measurements of checks that capture no PNG (#1011, #1012); kept out of
+    /// `checkpoints`, which mirror the scenario's capture steps.
+    var interactionChecks: [[String: Any]] = []
     var lyricsDeepScrollOffset: CGFloat = 0
     var videoRotationVerified = false
     private var visibleCueBottom: CGFloat?
@@ -532,6 +539,7 @@ final class VerifyRun {
         result["subtitle_menu"] = subtitleMenu
         result["track_checks"] = trackChecks.isEmpty ? nil : trackChecks
         result["mini_checks"] = miniChecks.isEmpty ? nil : miniChecks
+        result["interaction_checks"] = interactionChecks.isEmpty ? nil : interactionChecks
         result["copied_about_diagnostics"] = copiedAboutDiagnostics
         do {
             try options.write(result)

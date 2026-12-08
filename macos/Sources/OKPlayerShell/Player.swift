@@ -367,6 +367,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return probe
         }
+        settings.playerScreenFrame = { [weak self] in
+            guard let player = self?.window, player.isVisible, !player.isMiniaturized,
+                  let screen = player.screen else { return NSScreen.main?.visibleFrame }
+            return screen.visibleFrame
+        }
         handoffRouter.onPresentWindow = { [weak self] in self?.presentPlayerWindowForHandoff() }
         handoffRouter.bypassValidationForVerification = verification?.control == "ok_player_link_validation_disabled"
         settings.videoGeometryCommands = { [weak self] in

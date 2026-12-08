@@ -36,6 +36,15 @@ final class PlayerSettings {
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
+    /// The visible frame of the screen the player window is on: Settings and
+    /// About open there (#1011).
+    var playerScreenFrame: () -> CGRect? = { nil }
+    /// Verification negative control (`settings_screen_anchor_disabled`):
+    /// Settings keeps whatever frame it had, even on another display.
+    var anchorsToPlayerScreen = true
+    /// Hosted verification stands in a frame saved on another display for the
+    /// autosaved one when the window is created.
+    var verificationSavedFrame: CGRect?
     let updates: PlayerUpdates
 
     init(updateDefaults: UserDefaults? = .standard) {
@@ -254,6 +263,7 @@ final class PlayerSettings {
             }
             made.center()
             if rememberFrame { _ = made.setFrameAutosaveName("OKPlayerSettings") }
+            if let saved = verificationSavedFrame { made.setFrame(saved, display: false) }
             window = made
             refreshAdvancedSettings()
         } else {
@@ -273,7 +283,12 @@ final class PlayerSettings {
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         refreshAudio()
-        window?.makeKeyAndOrderFront(nil)
+        guard let window else { return }
+        if anchorsToPlayerScreen, let anchor = playerScreenFrame(),
+           let placed = SettingsPlacement.frame(for: window.frame, on: anchor) {
+            window.setFrame(placed, display: false)
+        }
+        window.makeKeyAndOrderFront(nil)
     }
 
     func refreshAudio() {

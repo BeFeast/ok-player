@@ -145,6 +145,15 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     var applyInitialFit = true
     var allowVideoFullscreen = true
     var applyFloatingLevel = true
+    /// A drag on the video moves the window (#1012). Hosted verification turns
+    /// it off for its negative control.
+    var allowWindowDrag = true
+    /// A press on the video may move the window: in a normal window only. The
+    /// Mini-Player moves itself, and a fullscreen window has nowhere to go.
+    var canDragWindow: Bool {
+        allowWindowDrag && !chrome.fullscreen && !fullscreenTransition && !window.isInFullscreen
+            && !window.isMiniPlayer && !window.isCompactMusic
+    }
     private var workArea: CGRect? { verificationWorkArea ?? window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame }
     /// Called when the window has entered (true) or left (false) fullscreen.
     var onFullscreenChanged: ((Bool) -> Void)?
@@ -223,8 +232,12 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             titleChrome.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             titleChrome.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         ])
-        (videoArea as? VideoView)?.onClick = { [weak self] clickCount in
-            self?.clicks?.released(clickCount: clickCount)
+        if let video = videoArea as? VideoView {
+            video.onClick = { [weak self] clickCount in
+                self?.clicks?.released(clickCount: clickCount)
+            }
+            video.canDragWindow = { [weak self] in self?.canDragWindow ?? false }
+            video.onWindowDragBegan = { [weak self] in self?.clicks?.cancel() }
         }
         applyChrome(animated: false)
     }

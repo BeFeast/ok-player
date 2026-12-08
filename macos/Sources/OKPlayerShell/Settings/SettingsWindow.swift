@@ -98,6 +98,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
                    backing: .buffered, defer: false)
         title = "Settings"
         isReleasedWhenClosed = false
+        // Opened over a fullscreen player, Settings joins the player's Space
+        // instead of switching the display back to the desktop (#1011).
+        collectionBehavior.formUnion([.moveToActiveSpace, .fullScreenAuxiliary])
         contentMinSize = NSSize(width: 620, height: 450)
         backgroundColor = PaletteRole.canvas.color
         build(sections: state.sections, about: state.about)

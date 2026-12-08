@@ -24,7 +24,10 @@ way the file was opened. While video shows, a resize keeps the video view at the
 video's aspect (`windowWillResize(_:to:)`). **F**, **Control-Command-F** and a double click on
 the video toggle native fullscreen; **Esc** leaves it. A single click on the video
 toggles pause once the double-click interval has passed, so a double click never
-pauses first. In a normal window the native traffic lights, title and pin float
+pauses first. Pressing and dragging anywhere on the video moves the window, as on
+Linux: a press that travels 6 points is a move, not a click, the controls keep their
+own drags, and in fullscreen nothing moves (the Mini-Player moves itself the same
+way). Settings and About open on the display the player window is on. In a normal window the native traffic lights, title and pin float
 over the full-size content. They are always visible on Welcome and hide and show
 with the transport controls during playback (`WindowChromeVisibility`).
 
