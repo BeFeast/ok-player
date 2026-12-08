@@ -293,9 +293,12 @@ impl OpenScans {
             if self.active.take_if(|active| active.id == job).is_none() {
                 continue;
             }
-            if let Outcome::Resolved(resolution) = outcome {
-                resolved = Some(resolution);
-            }
+            // A resolution job reports nothing else, but whatever ends the job in flight must end
+            // the open too: a shell waiting on it would otherwise wait for good.
+            resolved = Some(match outcome {
+                Outcome::Resolved(resolution) => resolution,
+                Outcome::Folder { .. } => OpenResolution::Nothing,
+            });
         }
         resolved
     }
@@ -716,5 +719,29 @@ mod tests {
             resolved_within(&mut scans, Duration::from_secs(5)),
             Some(OpenResolution::Nothing)
         );
+    }
+
+    #[test]
+    fn any_report_for_the_open_in_flight_ends_it() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/a"), vec!["0.mkv"])],
+            held: Some(PathBuf::from("/a")),
+            ..HeldFolders::default()
+        });
+        let mut scans = OpenScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+        assert!(scans.start(vec![local("/a")]));
+        let job = scans.active.as_ref().expect("a job in flight").id;
+        // Not something a resolution reports; it must still settle the open, not leave it pending.
+        scans.inbox.lock().unwrap().push(Finished {
+            job,
+            outcome: Outcome::Folder {
+                file: PathBuf::from("/a/0.mkv"),
+                siblings: None,
+            },
+        });
+        assert_eq!(scans.take_finished(), Some(OpenResolution::Nothing));
+        assert!(!scans.is_scanning());
+        scans.cancel();
+        folders.release();
     }
 }
