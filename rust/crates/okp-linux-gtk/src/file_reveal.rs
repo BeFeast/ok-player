@@ -81,8 +81,41 @@ pub(crate) trait FileRevealLauncher {
     fn open_folder(&self, path: &Path) -> Result<(), String>;
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct DesktopFileRevealLauncher;
+/// The real desktop launcher: `FileManager1` and the portal on a D-Bus bus, then the default
+/// directory handler.
+///
+/// The bus is the user's session bus. Tests point it at a private bus whose file manager and
+/// portal record what the player asked for, so the exact D-Bus calls the shipped launcher makes
+/// are what the tests assert, without touching the desktop of the machine running them.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DesktopFileRevealLauncher {
+    bus_address: Option<String>,
+}
+
+impl DesktopFileRevealLauncher {
+    #[cfg(test)]
+    pub(crate) fn on_bus(address: impl Into<String>) -> Self {
+        Self {
+            bus_address: Some(address.into()),
+        }
+    }
+
+    fn blocking_connection(&self) -> zbus::Result<zbus::blocking::Connection> {
+        let builder = match &self.bus_address {
+            Some(address) => zbus::blocking::connection::Builder::address(address.as_str())?,
+            None => zbus::blocking::connection::Builder::session()?,
+        };
+        builder.method_timeout(Duration::from_secs(2)).build()
+    }
+
+    async fn connection(&self) -> zbus::Result<zbus::Connection> {
+        let builder = match &self.bus_address {
+            Some(address) => zbus::connection::Builder::address(address.as_str())?,
+            None => zbus::connection::Builder::session()?,
+        };
+        builder.build().await
+    }
+}
 
 /// Percent-encoded `file://` URI for a local path.
 ///
@@ -200,10 +233,8 @@ async fn portal_open_directory(connection: &zbus::Connection, file: &File) -> Re
 impl FileRevealLauncher for DesktopFileRevealLauncher {
     fn reveal_exact(&self, path: &Path) -> Result<(), String> {
         let uri = file_uri(path);
-        let connection = zbus::blocking::connection::Builder::session()
-            .map_err(|error| error.to_string())?
-            .method_timeout(Duration::from_secs(2))
-            .build()
+        let connection = self
+            .blocking_connection()
             .map_err(|error| error.to_string())?;
         let proxy = zbus::blocking::Proxy::new(
             &connection,
@@ -224,11 +255,7 @@ impl FileRevealLauncher for DesktopFileRevealLauncher {
         // directory that contains it, highlighting the file where the backend supports it.
         let file = open_for_portal(path).map_err(|error| error.to_string())?;
         zbus::block_on(with_deadline(PORTAL_TIMEOUT, async {
-            let connection = zbus::connection::Builder::session()
-                .map_err(|error| error.to_string())?
-                .build()
-                .await
-                .map_err(|error| error.to_string())?;
+            let connection = self.connection().await.map_err(|error| error.to_string())?;
             portal_open_directory(&connection, &file).await
         }))
     }
@@ -273,23 +300,30 @@ pub(crate) struct FileRevealJobs {
     receiver: mpsc::Receiver<FileRevealJobResult>,
     next_id: Cell<u64>,
     awaited: Cell<Option<u64>>,
+    launcher: DesktopFileRevealLauncher,
 }
 
 impl Default for FileRevealJobs {
     fn default() -> Self {
+        Self::with_launcher(DesktopFileRevealLauncher::default())
+    }
+}
+
+impl FileRevealJobs {
+    /// Reveals requested through [`FileRevealJobs::request`] go through `launcher`.
+    pub(crate) fn with_launcher(launcher: DesktopFileRevealLauncher) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             sender,
             receiver,
             next_id: Cell::new(0),
             awaited: Cell::new(None),
+            launcher,
         }
     }
-}
 
-impl FileRevealJobs {
     pub(crate) fn request(&self, path: PathBuf, purpose: FileRevealPurpose) {
-        drop(self.request_with(path, purpose, DesktopFileRevealLauncher));
+        drop(self.request_with(path, purpose, self.launcher.clone()));
     }
 
     /// Starts a reveal on a worker thread and returns its join handle.
@@ -337,16 +371,198 @@ impl FileRevealJobs {
     }
 }
 
+/// A private D-Bus with a recording file manager and portal, for tests of the real launcher.
+#[cfg(test)]
+pub(crate) mod test_bus {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    use std::sync::{Arc, Mutex};
+
+    /// A private session bus for the reveal tests, reaped when the test ends.
+    pub(crate) struct PrivateBus {
+        daemon: std::process::Child,
+        pub(crate) address: String,
+    }
+
+    impl PrivateBus {
+        pub(crate) fn start() -> Self {
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--print-address=1", "--nofork"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("the portal exchange tests need dbus-daemon");
+            let stdout = daemon.stdout.take().expect("dbus-daemon address pipe");
+            let mut address = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .expect("dbus-daemon must print its address");
+            Self {
+                daemon,
+                address: address.trim().to_owned(),
+            }
+        }
+
+        pub(crate) fn connect(&self) -> zbus::Connection {
+            zbus::block_on(async {
+                zbus::connection::Builder::address(self.address.as_str())?
+                    .build()
+                    .await
+            })
+            .expect("private bus connection")
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum MockPortalAnswer {
+        /// Answer on the request path derived from the caller and its `handle_token`.
+        Respond(u32),
+        /// Return a handle the caller never subscribed to and stay silent, like a
+        /// portal that ignores `handle_token`.
+        AnswerElsewhere,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct SeenOpenDirectory {
+        pub(crate) parent_window: String,
+        pub(crate) fd_is_open: bool,
+        pub(crate) handle_token: Option<String>,
+    }
+
+    struct MockPortal {
+        answer: MockPortalAnswer,
+        calls: Arc<Mutex<Vec<SeenOpenDirectory>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
+    impl MockPortal {
+        async fn open_directory(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+            parent_window: String,
+            fd: zbus::zvariant::Fd<'_>,
+            options: HashMap<String, zbus::zvariant::OwnedValue>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            let sender = header
+                .sender()
+                .expect("portal method calls carry a sender")
+                .to_string();
+            let handle_token = options
+                .get("handle_token")
+                .and_then(|value| value.downcast_ref::<zbus::zvariant::Str<'_>>().ok())
+                .map(|token| token.to_string());
+            let fd_is_open = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } != -1;
+            self.calls
+                .lock()
+                .expect("mock portal call log")
+                .push(SeenOpenDirectory {
+                    parent_window,
+                    fd_is_open,
+                    handle_token: handle_token.clone(),
+                });
+
+            let request_path = match self.answer {
+                MockPortalAnswer::AnswerElsewhere => {
+                    "/org/freedesktop/portal/desktop/request/elsewhere/nothing".to_owned()
+                }
+                MockPortalAnswer::Respond(code) => {
+                    let path = portal_request_path(
+                        &sender,
+                        handle_token.as_deref().unwrap_or("missing-token"),
+                    );
+                    connection
+                        .emit_signal(
+                            Some(sender.as_str()),
+                            path.as_str(),
+                            "org.freedesktop.portal.Request",
+                            "Response",
+                            &(code, HashMap::<String, zbus::zvariant::Value<'_>>::new()),
+                        )
+                        .await
+                        .expect("the mock portal answers on the derived request path");
+                    path
+                }
+            };
+
+            Ok(zbus::zvariant::OwnedObjectPath::try_from(request_path)
+                .expect("request object path"))
+        }
+    }
+
+    pub(crate) fn serve_mock_portal(
+        bus: &PrivateBus,
+        answer: MockPortalAnswer,
+    ) -> (zbus::Connection, Arc<Mutex<Vec<SeenOpenDirectory>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let portal = MockPortal {
+            answer,
+            calls: Arc::clone(&calls),
+        };
+        let connection = zbus::block_on(async {
+            zbus::connection::Builder::address(bus.address.as_str())?
+                .name("org.freedesktop.portal.Desktop")?
+                .serve_at("/org/freedesktop/portal/desktop", portal)?
+                .build()
+                .await
+        })
+        .expect("mock portal connection");
+        (connection, calls)
+    }
+
+    /// `(uris, startup_id)` of every `ShowItems` call the mock file manager received.
+    pub(crate) type ShowItemsLog = Arc<Mutex<Vec<(Vec<String>, String)>>>;
+
+    /// A `org.freedesktop.FileManager1` that records every `ShowItems` call.
+    pub(crate) struct MockFileManager {
+        calls: ShowItemsLog,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.FileManager1")]
+    impl MockFileManager {
+        async fn show_items(&self, uris: Vec<String>, startup_id: String) {
+            self.calls
+                .lock()
+                .expect("mock file manager call log")
+                .push((uris, startup_id));
+        }
+    }
+
+    /// Claims `org.freedesktop.FileManager1` on `bus`; keep the connection alive while the file
+    /// manager should answer. The call log holds `(uris, startup_id)` per `ShowItems`.
+    pub(crate) fn serve_mock_file_manager(bus: &PrivateBus) -> (zbus::Connection, ShowItemsLog) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let manager = MockFileManager {
+            calls: Arc::clone(&calls),
+        };
+        let connection = zbus::block_on(async {
+            zbus::connection::Builder::address(bus.address.as_str())?
+                .name("org.freedesktop.FileManager1")?
+                .serve_at("/org/freedesktop/FileManager1", manager)?
+                .build()
+                .await
+        })
+        .expect("mock file manager connection");
+        (connection, calls)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_bus::*;
     use super::*;
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::BufRead;
-    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     #[derive(Debug)]
     struct FakeLauncher {
@@ -552,144 +768,6 @@ mod tests {
         );
     }
 
-    /// A private session bus for the portal exchange tests, reaped when the test ends.
-    struct PrivateBus {
-        daemon: std::process::Child,
-        address: String,
-    }
-
-    impl PrivateBus {
-        fn start() -> Self {
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--print-address=1", "--nofork"])
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .expect("the portal exchange tests need dbus-daemon");
-            let stdout = daemon.stdout.take().expect("dbus-daemon address pipe");
-            let mut address = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut address)
-                .expect("dbus-daemon must print its address");
-            Self {
-                daemon,
-                address: address.trim().to_owned(),
-            }
-        }
-
-        fn connect(&self) -> zbus::Connection {
-            zbus::block_on(async {
-                zbus::connection::Builder::address(self.address.as_str())?
-                    .build()
-                    .await
-            })
-            .expect("private bus connection")
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum MockPortalAnswer {
-        /// Answer on the request path derived from the caller and its `handle_token`.
-        Respond(u32),
-        /// Return a handle the caller never subscribed to and stay silent, like a
-        /// portal that ignores `handle_token`.
-        AnswerElsewhere,
-    }
-
-    #[derive(Debug)]
-    struct SeenOpenDirectory {
-        parent_window: String,
-        fd_is_open: bool,
-        handle_token: Option<String>,
-    }
-
-    struct MockPortal {
-        answer: MockPortalAnswer,
-        calls: Arc<Mutex<Vec<SeenOpenDirectory>>>,
-    }
-
-    #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
-    impl MockPortal {
-        async fn open_directory(
-            &self,
-            #[zbus(header)] header: zbus::message::Header<'_>,
-            #[zbus(connection)] connection: &zbus::Connection,
-            parent_window: String,
-            fd: zbus::zvariant::Fd<'_>,
-            options: HashMap<String, zbus::zvariant::OwnedValue>,
-        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
-            let sender = header
-                .sender()
-                .expect("portal method calls carry a sender")
-                .to_string();
-            let handle_token = options
-                .get("handle_token")
-                .and_then(|value| value.downcast_ref::<zbus::zvariant::Str<'_>>().ok())
-                .map(|token| token.to_string());
-            let fd_is_open = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } != -1;
-            self.calls
-                .lock()
-                .expect("mock portal call log")
-                .push(SeenOpenDirectory {
-                    parent_window,
-                    fd_is_open,
-                    handle_token: handle_token.clone(),
-                });
-
-            let request_path = match self.answer {
-                MockPortalAnswer::AnswerElsewhere => {
-                    "/org/freedesktop/portal/desktop/request/elsewhere/nothing".to_owned()
-                }
-                MockPortalAnswer::Respond(code) => {
-                    let path = portal_request_path(
-                        &sender,
-                        handle_token.as_deref().unwrap_or("missing-token"),
-                    );
-                    connection
-                        .emit_signal(
-                            Some(sender.as_str()),
-                            path.as_str(),
-                            "org.freedesktop.portal.Request",
-                            "Response",
-                            &(code, HashMap::<String, zbus::zvariant::Value<'_>>::new()),
-                        )
-                        .await
-                        .expect("the mock portal answers on the derived request path");
-                    path
-                }
-            };
-
-            Ok(zbus::zvariant::OwnedObjectPath::try_from(request_path)
-                .expect("request object path"))
-        }
-    }
-
-    fn serve_mock_portal(
-        bus: &PrivateBus,
-        answer: MockPortalAnswer,
-    ) -> (zbus::Connection, Arc<Mutex<Vec<SeenOpenDirectory>>>) {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let portal = MockPortal {
-            answer,
-            calls: Arc::clone(&calls),
-        };
-        let connection = zbus::block_on(async {
-            zbus::connection::Builder::address(bus.address.as_str())?
-                .name("org.freedesktop.portal.Desktop")?
-                .serve_at("/org/freedesktop/portal/desktop", portal)?
-                .build()
-                .await
-        })
-        .expect("mock portal connection");
-        (connection, calls)
-    }
-
     /// Runs the production exchange against the mock portal, bounded so a broken
     /// exchange fails the test instead of hanging it.
     fn exchange_with_mock(bus: &PrivateBus, path: &Path) -> Result<(), String> {
@@ -747,6 +825,53 @@ mod tests {
         assert!(
             error.contains("instead of the requested handle"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn the_desktop_launcher_selects_the_exact_file_through_the_file_manager() {
+        let bus = PrivateBus::start();
+        let (_file_manager, calls) = serve_mock_file_manager(&bus);
+        let (_directory, path) = existing_file("OK Player кадр #1.png");
+
+        assert_eq!(
+            reveal_file_with(
+                &path,
+                &DesktopFileRevealLauncher::on_bus(bus.address.as_str())
+            ),
+            Ok(FileRevealOutcome::ExactFile)
+        );
+
+        let calls = calls.lock().expect("mock file manager call log");
+        assert_eq!(calls.len(), 1, "ShowItems must be called exactly once");
+        let (uris, startup_id) = &calls[0];
+        assert_eq!(uris.len(), 1, "only the saved file is shown: {uris:?}");
+        assert_eq!(
+            gtk::gio::File::for_uri(&uris[0]).path().as_deref(),
+            Some(path.as_path()),
+            "ShowItems must name the saved file itself, not its folder: {}",
+            uris[0]
+        );
+        assert_eq!(startup_id, "");
+    }
+
+    #[test]
+    fn without_a_file_manager_the_desktop_launcher_falls_back_to_the_portal() {
+        let bus = PrivateBus::start();
+        let (_portal, portal_calls) = serve_mock_portal(&bus, MockPortalAnswer::Respond(0));
+        let (_directory, path) = existing_file("frame.png");
+
+        assert_eq!(
+            reveal_file_with(
+                &path,
+                &DesktopFileRevealLauncher::on_bus(bus.address.as_str())
+            ),
+            Ok(FileRevealOutcome::PortalDirectory)
+        );
+        assert_eq!(
+            portal_calls.lock().expect("mock portal call log").len(),
+            1,
+            "a bus without FileManager1 must reach the portal's OpenDirectory"
         );
     }
 

@@ -1643,6 +1643,12 @@ struct StatusToast {
 
 impl StatusToast {
     fn new() -> Self {
+        Self::with_reveal_jobs(FileRevealJobs::default())
+    }
+
+    /// `reveal_jobs` carries the launcher the saved-path button reveals through; the player uses
+    /// the desktop session, tests a private bus.
+    fn with_reveal_jobs(reveal_jobs: FileRevealJobs) -> Self {
         let thumbnail = gtk::Image::new();
         thumbnail.add_css_class("okp-status-toast-thumbnail");
         thumbnail.set_size_request(64, 36);
@@ -1698,7 +1704,7 @@ impl StatusToast {
         revealer.set_child(Some(&content));
 
         let reveal_path = Rc::new(RefCell::new(None::<PathBuf>));
-        let reveal_jobs = Rc::new(FileRevealJobs::default());
+        let reveal_jobs = Rc::new(reveal_jobs);
         let clicked_path = Rc::clone(&reveal_path);
         let clicked_jobs = Rc::clone(&reveal_jobs);
         path_button.connect_clicked(move |button| {
@@ -1708,6 +1714,17 @@ impl StatusToast {
             button.set_sensitive(false);
             clicked_jobs.request(path, FileRevealPurpose::Screenshot);
         });
+
+        // The thumbnail is the same target as the path: a click on it reveals the saved file.
+        // A clipboard-only toast hides the path button, so its thumbnail stays inert.
+        let thumbnail_click = gtk::GestureClick::new();
+        let thumbnail_target = path_button.clone();
+        thumbnail_click.connect_released(move |_, _, _, _| {
+            if thumbnail_target.is_visible() && thumbnail_target.is_sensitive() {
+                thumbnail_target.emit_clicked();
+            }
+        });
+        thumbnail.add_controller(thumbnail_click);
 
         Self {
             revealer,
