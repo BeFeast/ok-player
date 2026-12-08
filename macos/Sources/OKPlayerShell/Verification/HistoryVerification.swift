@@ -699,15 +699,19 @@ extension VerifyRun {
     }
 
     /// The confirmation sheet defaults to Cancel (Return) with one destructive secondary button.
-    /// The sheet's button state is logged as first read and then given a bounded window to settle,
-    /// so a failure carries the real titles and key equivalents instead of a bare message.
+    /// Right after `beginSheetModal` AppKit can report the default button's key equivalent as
+    /// empty until the sheet becomes key (hosted runs read `""` on Cancel about 1 in 5 times, then
+    /// `"\r"`), so the state is logged as first read and given a bounded window to settle; a
+    /// failure carries the real titles, key equivalents and key-window state.
     private func expectCancelDefaultSheet(destructive title: String) async throws {
         func describe(_ alert: NSAlert?) -> String {
             guard let alert else { return "no active alert" }
             let buttons = alert.buttons.map { button in
                 "\(button.title)[key=\(button.keyEquivalent.debugDescription) destructive=\(button.hasDestructiveAction)]"
             }
-            return "sheet=\(app.window.attachedSheet.map { "\(type(of: $0))" } ?? "nil") buttons=\(buttons)"
+            let sheet = app.window.attachedSheet
+            return "sheet=\(sheet.map { "\(type(of: $0))" } ?? "nil") key=\(sheet?.isKeyWindow ?? false) "
+                + "default=\(sheet?.defaultButtonCell?.title ?? "nil") buttons=\(buttons)"
         }
         func matches(_ alert: NSAlert?) -> Bool {
             guard let alert, alert.buttons.count == 2 else { return false }
