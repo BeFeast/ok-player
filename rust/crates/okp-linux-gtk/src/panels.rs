@@ -50,7 +50,7 @@ pub(crate) fn update_up_next_panel(
         let bookmarks = state
             .current_file
             .as_ref()
-            .map(|path| state.history.bookmarks(path))
+            .map(|path| state.history.bookmarks(&PlaylistItem::Local(path.clone())))
             .unwrap_or_default();
 
         let queue_current = state.playlist.current_index().filter(|_| {

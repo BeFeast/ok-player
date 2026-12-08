@@ -5139,10 +5139,14 @@ fn a_launch_whose_completion_never_arrives_is_given_up_after_the_deadline() {
 fn explicit_launch_resume_overrides_remembered_position_for_one_open_only() {
     let path = PathBuf::from("/media/resume-precedence.mkv");
     let state = Rc::new(RefCell::new(PlayerState::default()));
-    state
-        .borrow_mut()
-        .history
-        .record(&path, 240.0, 600.0, false);
+    state.borrow_mut().history.record_source_with_title(
+        &PlaylistItem::Local(path.clone()),
+        240.0,
+        600.0,
+        false,
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+    );
 
     state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
         resume_seconds: Some(90.0),
@@ -7446,8 +7450,18 @@ fn eof_without_a_history_row_still_reports_the_completion() {
     // Finishing must not start listing files that were never listed: the history
     // stays without a row for the clip.
     let mut state = state.borrow_mut();
-    assert!(state.history.resume_position(&path).is_none());
-    assert_eq!(state.history.mark_finished(&path, false), None);
+    assert!(
+        state
+            .history
+            .resume_position_for_source(&PlaylistItem::Local(path.clone()))
+            .is_none()
+    );
+    assert_eq!(
+        state
+            .history
+            .mark_source_finished(&PlaylistItem::Local(path.clone()), false),
+        None
+    );
 }
 
 #[test]
@@ -7470,7 +7484,13 @@ fn eof_without_a_history_row_or_a_usable_duration_stays_silent() {
         finish_current_progress(&state, Some("/media/short-clip.mkv"), ended_duration);
 
         assert!(events.borrow().is_empty());
-        assert!(state.borrow().history.resume_position(&path).is_none());
+        assert!(
+            state
+                .borrow()
+                .history
+                .resume_position_for_source(&PlaylistItem::Local(path.clone()))
+                .is_none()
+        );
     }
 }
 
