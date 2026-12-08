@@ -61,8 +61,8 @@ fn no_op() -> Step {
 /// what was opened.
 fn carry_out(playlist: &mut SessionPlaylist, step: Step) -> Option<PlaylistItem> {
     let Step::Open(open) = step else { return None };
-    let item = open.item.clone();
-    playlist.opened(open, &accepted());
+    let item = open.item().clone();
+    playlist.opened_with(open, &accepted());
     Some(item)
 }
 
@@ -93,7 +93,7 @@ fn appended_url_is_reached_by_auto_advance() {
     let [Background::Open(open)] = steps.as_slice() else {
         panic!("expected one open, got {steps:?}")
     };
-    assert_eq!(open.item, clip());
+    assert_eq!(open.item(), &clip());
     assert_eq!(
         open.command(),
         Command::Open {
@@ -103,7 +103,7 @@ fn appended_url_is_reached_by_auto_advance() {
             subtitle_track: None,
         }
     );
-    playlist.opened(open.clone(), &accepted());
+    playlist.opened_with(open.clone(), &accepted());
     assert_eq!(playlist.list.current(), Some(&clip()));
     assert_eq!(playlist.list.items(), [local("/media/current.mkv"), clip()]);
 }
@@ -299,13 +299,14 @@ fn an_end_without_an_auto_advance_target_plays_nothing() {
     let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
     playlist.list.set_auto_advance(false);
     playlist.end_of_file();
-    assert!(playlist.poll(Some(&current)).is_empty());
+    assert_eq!(playlist.poll(Some(&current)), [Background::NothingNext]);
 
     let (mut playlist, current) =
         playing_local(vec![local("/media/first.mkv"), local("/media/current.mkv")]);
     playlist.end_of_file();
-    assert!(
-        playlist.poll(Some(&current)).is_empty(),
+    assert_eq!(
+        playlist.poll(Some(&current)),
+        [Background::NothingNext],
         "the last item with repeat off"
     );
     // The flag is spent: a later poll does not advance either.
@@ -321,7 +322,9 @@ fn a_finished_job_that_is_no_longer_in_flight_is_ignored() {
         subtitles: Vec::new(),
         id: 4,
         cancel: Arc::new(AtomicBool::new(false)),
-        kind: JobKind::Folder,
+        kind: JobKind::Folder {
+            file: PathBuf::from("/media/current.mkv"),
+        },
     });
     let folder = |file: &str, siblings: &[&str]| Outcome::Folder {
         file: PathBuf::from(file),
@@ -421,5 +424,235 @@ fn every_change_a_shell_can_see_is_reported_once() {
     assert!(
         playlist.take_changed().is_none(),
         "a refused edit is silent"
+    );
+}
+
+/// Folders in memory: each lists its file names, read at once.
+struct MemoryFolders(Vec<(&'static str, Vec<&'static str>)>);
+
+impl Filesystem for MemoryFolders {
+    fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+        let (_, names) = self
+            .0
+            .iter()
+            .find(|(folder, _)| Path::new(folder) == dir)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let dir = dir.to_path_buf();
+        Ok(Box::new(names.iter().map(move |name| dir.join(name))))
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.0.iter().any(|(folder, _)| Path::new(folder) == path)
+    }
+
+    fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+fn reading(folders: Vec<(&'static str, Vec<&'static str>)>) -> SessionPlaylist {
+    SessionPlaylist::with_reader(Arc::new(|| {}), Arc::new(MemoryFolders(folders)))
+}
+
+/// Poll until no read is in flight, collecting what the reads hand back.
+fn settle(playlist: &mut SessionPlaylist) -> Vec<Background> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut steps = Vec::new();
+    while playlist.is_reading() && std::time::Instant::now() < deadline {
+        steps.extend(playlist.poll(None));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    steps.extend(playlist.poll(None));
+    steps
+}
+
+#[test]
+fn a_listing_in_flight_is_retargeted_by_an_open_in_the_same_folder() {
+    let mut playlist = reading(vec![
+        ("/m", vec!["c.mkv", "a.mkv", "b.mkv"]),
+        ("/n", vec!["x.mkv"]),
+    ]);
+    playlist.followed_open(local("/m/a.mkv"), OpenOutcome::Opened);
+    playlist.followed_open(local("/m/b.mkv"), OpenOutcome::Opened);
+    assert_eq!(playlist.next_job, 1, "one listing for both opens");
+    assert!(settle(&mut playlist).is_empty());
+    assert_eq!(
+        playlist.list.items(),
+        [local("/m/a.mkv"), local("/m/b.mkv"), local("/m/c.mkv")]
+    );
+    assert_eq!(playlist.list.current(), Some(&local("/m/b.mkv")));
+
+    // Another folder lists anew.
+    playlist.followed_open(local("/m/c.mkv"), OpenOutcome::Opened);
+    playlist.followed_open(local("/n/x.mkv"), OpenOutcome::Opened);
+    assert_eq!(playlist.next_job, 3);
+    assert!(settle(&mut playlist).is_empty());
+    assert_eq!(playlist.list.items(), [local("/n/x.mkv")]);
+}
+
+#[test]
+fn the_same_sources_opened_again_reuse_the_read_with_the_newer_subtitles() {
+    let mut playlist = reading(vec![("/season", vec!["2.mkv", "1.mkv"])]);
+    let sources = [local("/season")];
+    let first = vec![PathBuf::from("/subs/first.srt")];
+    let second = vec![PathBuf::from("/subs/second.srt")];
+    assert_eq!(playlist.open(&sources, first), Opening::Reading);
+    assert_eq!(playlist.open(&sources, second.clone()), Opening::Reading);
+    assert_eq!(playlist.next_job, 1, "one read for both opens");
+    assert!(playlist.is_opening());
+
+    let steps = settle(&mut playlist);
+    let [Background::Open(open)] = steps.as_slice() else {
+        panic!("expected one open, got {steps:?}")
+    };
+    assert_eq!(open.item(), &local("/season/1.mkv"));
+    assert_eq!(open.subtitles(), second.as_slice());
+    assert!(!open.is_automatic());
+}
+
+#[test]
+fn a_read_of_nothing_playable_hands_back_its_subtitles() {
+    let mut playlist = reading(vec![("/empty", vec!["notes.txt"])]);
+    let subtitles = vec![PathBuf::from("/subs/a.srt")];
+    assert_eq!(
+        playlist.open(&[local("/empty")], subtitles.clone()),
+        Opening::Reading
+    );
+    assert_eq!(
+        settle(&mut playlist),
+        [Background::NothingPlayable { subtitles }]
+    );
+}
+
+#[test]
+fn a_list_plays_in_its_order_with_repeats_and_without_what_cannot_play() {
+    let playlist = quiet();
+    let open = playlist
+        .open_list(vec![
+            local("/m/readme.txt"),
+            local("/m/b.mkv"),
+            clip(),
+            local("/m/b.mkv"),
+        ])
+        .expect("something plays");
+    assert_eq!(open.item(), &local("/m/b.mkv"));
+    let mut playlist = quiet();
+    playlist.opened(open, OpenOutcome::Opened);
+    assert_eq!(
+        playlist.list.items(),
+        [local("/m/b.mkv"), clip(), local("/m/b.mkv")]
+    );
+    assert!(!playlist.is_reading(), "a list is not listed");
+    assert!(quiet().open_list(vec![local("/m/readme.txt")]).is_none());
+}
+
+#[test]
+fn a_refused_open_keeps_the_cursor_and_a_failed_one_moves_it_without_a_listing() {
+    let (mut playlist, _) =
+        playing_local(vec![local("/media/current.mkv"), local("/media/next.mkv")]);
+    let next = playlist.step(1).expect("a next item");
+    assert_eq!(next.item(), &local("/media/next.mkv"));
+    playlist.opened(next, OpenOutcome::Refused);
+    assert_eq!(playlist.list.current_index(), Some(0));
+
+    let previous = playlist.step(-1).expect("wraps to the last item");
+    assert_eq!(previous.item(), &local("/media/next.mkv"));
+    playlist.opened(previous, OpenOutcome::Opened);
+    assert_eq!(playlist.list.current_index(), Some(1));
+
+    let mut playlist = reading(vec![("/m", vec!["a.mkv", "b.mkv"])]);
+    playlist.followed_open(local("/m/a.mkv"), OpenOutcome::Failed);
+    assert_eq!(playlist.list.items(), [local("/m/a.mkv")]);
+    assert!(!playlist.is_reading(), "a failed open lists no folder");
+}
+
+#[test]
+fn repeat_one_replays_the_current_item_and_says_so() {
+    let (mut playlist, current) =
+        playing_local(vec![local("/media/current.mkv"), local("/media/next.mkv")]);
+    assert!(playlist.set_repeat(CoreRepeatMode::One));
+    playlist.end_of_file();
+    let steps = playlist.poll(Some(&current));
+    let [Background::Open(open)] = steps.as_slice() else {
+        panic!("expected a replay, got {steps:?}")
+    };
+    assert!(open.replays_current());
+    assert_eq!(open.item(), &current);
+
+    assert!(playlist.set_repeat(CoreRepeatMode::Off));
+    playlist.end_of_file();
+    let steps = playlist.poll(Some(&current));
+    let [Background::Open(next)] = steps.as_slice() else {
+        panic!("expected an advance, got {steps:?}")
+    };
+    assert!(next.is_automatic() && !next.replays_current());
+    assert_eq!(next.item(), &local("/media/next.mkv"));
+}
+
+#[test]
+fn an_end_while_an_open_is_read_waits_for_what_it_plays() {
+    let mut playlist = reading(vec![("/season", vec!["1.mkv"])]);
+    playlist.followed_open(local("/media/current.mkv"), OpenOutcome::Opened);
+    let _ = settle(&mut playlist);
+    assert_eq!(
+        playlist.open(&[local("/season")], Vec::new()),
+        Opening::Reading
+    );
+    playlist.end_of_file();
+    let steps = settle(&mut playlist);
+    let [Background::Open(open)] = steps.as_slice() else {
+        panic!("expected the opened folder, got {steps:?}")
+    };
+    assert_eq!(open.item(), &local("/season/1.mkv"));
+    assert!(!open.is_automatic(), "the user's open, not an advance");
+}
+
+#[test]
+fn queue_outcomes_say_why_nothing_was_queued() {
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    assert_eq!(
+        quiet().queue(vec![clip()], QueueInsertMode::Append, None),
+        QueueOutcome::NothingLoaded
+    );
+    assert_eq!(
+        playlist.queue(
+            vec![local("/media/readme.txt")],
+            QueueInsertMode::Append,
+            Some(&current)
+        ),
+        QueueOutcome::NothingQueueable
+    );
+    assert_eq!(
+        playlist.queue(
+            vec![clip(), clip()],
+            QueueInsertMode::Append,
+            Some(&current)
+        ),
+        QueueOutcome::Queued(1)
+    );
+    assert_eq!(
+        playlist.queue(vec![clip()], QueueInsertMode::Append, Some(&current)),
+        QueueOutcome::AlreadyQueued
+    );
+}
+
+#[test]
+fn an_m3u_file_is_read_with_its_errors_told_apart() {
+    let root = okp_test_fixtures::unique_temp_dir("okp-session-read-m3u");
+    let list = root.path().join("list.m3u8");
+    std::fs::write(&list, "#EXTM3U\nb.mkv\nnotes.txt\na.mkv\n").unwrap();
+    let empty = root.path().join("empty.m3u");
+    std::fs::write(&empty, "#EXTM3U\nnotes.txt\n").unwrap();
+    let entry =
+        |name: &str| PlaylistItem::Local(std::path::absolute(root.path().join(name)).unwrap());
+    assert_eq!(read_m3u(&list), Ok(vec![entry("b.mkv"), entry("a.mkv")]));
+    assert_eq!(read_m3u(&empty), Err(M3uReadError::Empty));
+    assert_eq!(
+        read_m3u(&root.path().join("missing.m3u")),
+        Err(M3uReadError::ReadFailed)
+    );
+    assert_eq!(
+        read_m3u(&root.path().join("movie.mkv")),
+        Err(M3uReadError::NotPlaylist)
     );
 }

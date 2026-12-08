@@ -26,7 +26,7 @@ pub mod lyrics;
 pub mod machine;
 mod media_download;
 pub mod open_paths;
-mod playlist;
+pub mod playlist;
 mod presentation;
 pub mod protocol;
 pub mod queue;

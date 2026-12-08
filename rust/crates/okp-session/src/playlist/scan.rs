@@ -106,7 +106,7 @@ pub(crate) fn folder_playlist(file: &Path, siblings: Vec<PathBuf>) -> Vec<Playli
 pub(crate) const PLAYLIST_EXTENSIONS: [&str; 2] = ["m3u", "m3u8"];
 
 /// Whether `path` names an M3U playlist by its extension.
-pub(crate) fn is_playlist_file(path: &Path) -> bool {
+pub fn is_playlist_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -265,7 +265,7 @@ pub(crate) struct Finished {
 }
 
 /// Called from a scan thread when a job has finished.
-pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// Where scan threads leave their results.
 pub(crate) type Inbox = Arc<Mutex<Vec<Finished>>>;
