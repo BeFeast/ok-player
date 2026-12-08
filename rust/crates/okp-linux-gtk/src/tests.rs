@@ -9044,6 +9044,59 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn clear_history_from_settings_keeps_the_playing_file_out_until_reopened() {
+    // #1042: the Clear History confirmation runs `clear_history`; the progress save that
+    // follows 10 s later used to put the playing file straight back into History.
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let history_path = root.path().join("history.json");
+        let path = root.path().join("movie.mkv");
+        fs::write(&path, []).expect("test media should be written");
+        let source = PlaylistItem::Local(path.clone());
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history_path.clone()),
+            ..PlayerState::default()
+        }));
+        let toast = StatusToast::new();
+        let save_progress = |at: f64| {
+            record_progress_sample(
+                &mut state.borrow_mut(),
+                &source,
+                &PlaybackState {
+                    time_pos: Some(at),
+                    duration: Some(600.0),
+                    ..PlaybackState::default()
+                },
+                history::PlaybackPreferences::default(),
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+        };
+        load_media_path(&state, path.clone());
+        save_progress(120.0);
+        assert_eq!(state.borrow().history.entry_count(), 1);
+
+        clear_history(&state, &toast);
+        assert_eq!(toast.label.text().as_str(), "Watch history cleared");
+        save_progress(130.0);
+        assert_eq!(
+            history::HistoryStore::open_test(history_path.clone()).entry_count(),
+            0,
+            "the playing file must stay out of the cleared History"
+        );
+
+        load_media_path(&state, path.clone());
+        save_progress(140.0);
+        assert_eq!(
+            history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
+            Some(140.0),
+            "opening the file again records it as before"
+        );
+    });
+}
+
 /// A reveal launcher that succeeds only once the test releases it, so a toast change can be
 /// ordered between the start of a reveal and its completion.
 struct GatedRevealLauncher {

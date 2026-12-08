@@ -1006,14 +1006,8 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
 }
 
 pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let mut state = state.borrow_mut();
-    match state.history.clear_persisted(None) {
+    match clear_history_state(&mut state.borrow_mut()) {
         Ok(removed) => {
-            // The side panel and History/Continue Watching surfaces read directly from
-            // this store on their next UI poll. Clearing the pending restore state keeps
-            // the currently open file from re-applying data that no longer exists.
-            state.pending_resume = None;
-            state.pending_preferences = None;
             status_toast.show(if removed == 0 {
                 "History was already empty"
             } else {
@@ -1025,6 +1019,20 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
             status_toast.show("Could not clear history");
         }
     }
+}
+
+/// Clear the watch history and return how many entries went. The playing source
+/// is handed to the shared store, which keeps it out of History until the user
+/// opens it again, as on macOS (#1042).
+pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
+    let playing = current_history_source(state);
+    let removed = state.history.clear_persisted(playing.as_ref())?;
+    // The side panel and History/Continue Watching surfaces read directly from
+    // this store on their next UI poll. Clearing the pending restore state keeps
+    // the currently open file from re-applying data that no longer exists.
+    state.pending_resume = None;
+    state.pending_preferences = None;
+    Ok(removed)
 }
 
 pub(crate) fn close_current_media(
