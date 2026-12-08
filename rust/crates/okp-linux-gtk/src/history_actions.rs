@@ -185,10 +185,13 @@ fn apply_confirmed_trash(
     };
 
     match result {
-        TrashHistoryResult::Moved { unload_current, .. } => {
+        TrashHistoryResult::Moved {
+            unload_current,
+            history_removed,
+        } => {
             reconcile_player_after_trash(state, source, unload_current);
             surface.refresh(parent, state, Rc::clone(status_toast));
-            status_toast.show("Moved to Trash and removed from history");
+            status_toast.show(moved_to_trash_notice(history_removed));
         }
         TrashHistoryResult::MovedButHistorySaveFailed {
             unload_current,
@@ -207,6 +210,16 @@ fn apply_confirmed_trash(
         TrashHistoryResult::NotLocal => {
             status_toast.show("Only local files can be moved to Trash");
         }
+    }
+}
+
+/// Claim only the work this Trash did: a History record already gone before the confirmed
+/// move (removed meanwhile from another window or row) is not reported as removed now (#807).
+pub(crate) fn moved_to_trash_notice(history_removed: bool) -> &'static str {
+    if history_removed {
+        "Moved to Trash and removed from history"
+    } else {
+        "Moved to Trash"
     }
 }
 
@@ -297,6 +310,81 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(history.search("").len(), 1);
         assert!(!history.is_source_suppressed(&source));
+    }
+
+    #[test]
+    fn trash_notice_claims_history_removal_only_when_this_trash_removed_the_record() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let source = PlaylistItem::Local(root.path().join("movie.mkv"));
+        let calls = Cell::new(0);
+        let trash = FakeTrash {
+            calls: &calls,
+            result: Ok(()),
+        };
+
+        let mut recorded = seeded_store(root.path().join("history.json"), &source);
+        let removed_now = move_history_source_to_trash(&mut recorded, &source, None, true, &trash);
+        assert_eq!(
+            removed_now,
+            TrashHistoryResult::Moved {
+                unload_current: false,
+                history_removed: true,
+            }
+        );
+        assert_eq!(
+            moved_to_trash_notice(true),
+            "Moved to Trash and removed from history"
+        );
+
+        // The row was removed elsewhere between opening the menu and confirming.
+        let mut already_gone = seeded_store(root.path().join("history-2.json"), &source);
+        assert_eq!(
+            already_gone.remove_source_persisted(&source, false).ok(),
+            Some(true)
+        );
+        let TrashHistoryResult::Moved {
+            history_removed, ..
+        } = move_history_source_to_trash(&mut already_gone, &source, None, true, &trash)
+        else {
+            panic!("the file still goes to Trash");
+        };
+        assert!(!history_removed);
+        assert_eq!(moved_to_trash_notice(history_removed), "Moved to Trash");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn bookmark_after_removing_the_playing_source_explains_reopen_not_private_session() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let path = root.path().join("movie.mkv");
+        let source = PlaylistItem::Local(path.clone());
+        let mut history = seeded_store(root.path().join("history.json"), &source);
+        assert_eq!(
+            history.remove_source_persisted(&source, true).ok(),
+            Some(true)
+        );
+
+        let notice_for = |history: &mut history::HistoryStore, private_session: bool| match history
+            .add_bookmark_persisted(&path, 42.0, private_session)
+        {
+            Ok(okp_core::history::HistoryWriteResult::Suppressed) => {
+                okp_core::history::bookmark_suppressed_notice(
+                    private_session,
+                    okp_core::history::BookmarkWrite::Add,
+                )
+            }
+            other => panic!("bookmark must stay suppressed: {other:?}"),
+        };
+        assert_eq!(
+            notice_for(&mut history, false),
+            "Removed from history — reopen the file to save bookmarks"
+        );
+        assert_eq!(
+            notice_for(&mut history, true),
+            "Private session — bookmark not saved"
+        );
+        // Suppression did not resurrect the removed row.
+        assert!(history.search("").is_empty());
     }
 
     #[test]

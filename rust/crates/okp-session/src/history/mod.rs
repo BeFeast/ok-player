@@ -692,11 +692,11 @@ impl SessionHistory {
                 message: "Bookmark already here".to_owned(),
             },
             Ok(HistoryWriteResult::Suppressed) => ChaptersActionResult::Suppressed {
-                message: if self.private_session {
-                    "Private session — bookmark not saved".to_owned()
-                } else {
-                    "History recording paused for this file — bookmark not saved".to_owned()
-                },
+                message: okp_core::history::bookmark_suppressed_notice(
+                    self.private_session,
+                    okp_core::history::BookmarkWrite::Add,
+                )
+                .to_owned(),
             },
             Err(error) => {
                 self.store.mark_unsaved();
@@ -743,11 +743,11 @@ impl SessionHistory {
                 message: "Bookmark name unchanged".to_owned(),
             },
             Ok(HistoryWriteResult::Suppressed) => ChaptersActionResult::Suppressed {
-                message: if self.private_session {
-                    "Private session — bookmark not renamed".to_owned()
-                } else {
-                    "History recording paused for this file — bookmark not renamed".to_owned()
-                },
+                message: okp_core::history::bookmark_suppressed_notice(
+                    self.private_session,
+                    okp_core::history::BookmarkWrite::Rename,
+                )
+                .to_owned(),
             },
             Err(error) => {
                 self.store.mark_unsaved();

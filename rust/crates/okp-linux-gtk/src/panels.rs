@@ -820,13 +820,33 @@ pub(crate) fn clear_list_box(list: &gtk::ListBox) {
 }
 
 pub(crate) fn playlist_menu_action(icon_name: &str, label: &str, sensitive: bool) -> gtk::Button {
-    let button = gtk::Button::builder()
-        .icon_name(icon_name)
-        .label(label)
-        .build();
+    let button = menu_action_button(icon_name, label);
     button.add_css_class("okp-up-next-menu-action");
-    button.set_has_frame(false);
     button.set_sensitive(sensitive);
+    button
+}
+
+/// A flat popover-menu action: a leading icon and its text. GtkButton's `icon-name` and
+/// `label` each replace the button's single child, so setting both kept only the text; the
+/// pair needs an explicit child layout (#807).
+pub(crate) fn menu_action_button(icon_name: &str, label: &str) -> gtk::Button {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    content.add_css_class("okp-menu-action-content");
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.add_css_class("okp-menu-action-icon");
+    icon.set_pixel_size(16);
+    icon.set_valign(gtk::Align::Center);
+    let text = gtk::Label::new(Some(label));
+    text.add_css_class("okp-menu-action-label");
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    content.append(&icon);
+    content.append(&text);
+
+    let button = gtk::Button::new();
+    button.set_child(Some(&content));
+    button.set_has_frame(false);
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
     button
 }
 

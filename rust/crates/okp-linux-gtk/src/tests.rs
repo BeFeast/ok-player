@@ -9649,12 +9649,18 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
                 queue_rows += 1;
                 &["okp-up-next-row"]
             };
-            let ours = row
+            // GTK lists a node's classes in interned-name order, which depends on which
+            // names the process met first (a loaded stylesheet, an earlier test): compare
+            // them as a set.
+            let mut ours = row
                 .css_classes()
                 .iter()
                 .map(|class| class.to_string())
                 .filter(|class| class.starts_with("okp-") || class.starts_with("is-"))
                 .collect::<Vec<_>>();
+            ours.sort();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
             assert_eq!(ours, expected, "row showing {labels:?}");
         }
         assert!(queue_rows > 10, "the rows around the end are queue rows");
@@ -9857,10 +9863,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
                 .iter()
                 .map(|button| {
                     (
-                        button
-                            .label()
-                            .map(|label| label.to_string())
-                            .unwrap_or_default(),
+                        menu_action_parts(button).1.unwrap_or_default(),
                         button.is_sensitive(),
                     )
                 })
@@ -10055,7 +10058,16 @@ fn up_next_rows_keep_icon_and_title_in_one_column_whatever_the_lane_shows() {
 
         let columns = up_next_rows(&list)
             .iter()
-            .filter(|row| row.has_css_class("okp-up-next-row") && row.allocated_height() > 0)
+            .filter(|row| row.has_css_class("okp-up-next-row"))
+            // Only rows fully inside the viewport: rows the list keeps just past its edge
+            // can be bound but not laid out yet.
+            .filter(|row| {
+                row.compute_bounds(&list.scroller).is_some_and(|bounds| {
+                    bounds.height() > 0.0
+                        && bounds.y() >= 0.0
+                        && bounds.y() + bounds.height() <= list.scroller.height() as f32
+                })
+            })
             .map(|row| {
                 let x_in_row = |class: &str| {
                     let widget = with_class(row, class)
@@ -10152,6 +10164,115 @@ impl Drop for AppStylesheet {
             gtk::style_context_remove_provider_for_display(&display, &self.0);
         }
     }
+}
+
+/// The icon and text a flat menu action shows: (icon name, label text, icon drawn).
+fn menu_action_parts(button: &gtk::Button) -> (Option<String>, Option<String>, bool) {
+    let image = find_descendant::<gtk::Image>(button.upcast_ref());
+    let label = find_descendant::<gtk::Label>(button.upcast_ref());
+    (
+        image
+            .as_ref()
+            .and_then(|image| image.icon_name())
+            .map(|name| name.to_string()),
+        label.map(|label| label.text().to_string()),
+        image.is_some_and(|image| image.is_drawable() && image.allocated_width() > 0),
+    )
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn history_and_queue_menu_actions_show_their_icon_beside_readable_text() {
+    on_gtk_thread(|| {
+        chrome_icons::register_chrome_icons();
+        let css = AppStylesheet::install();
+        let shot_dir = env::var_os("OKP_MENU_ACTION_SHOT_DIR").map(PathBuf::from);
+        let settings = gtk::Settings::default().expect("GTK settings");
+        let prefer_dark = settings.is_gtk_application_prefer_dark_theme();
+        for theme in ["is-light", "is-dark"] {
+            settings.set_gtk_application_prefer_dark_theme(theme == "is-dark");
+            let actions = [
+                ("okp-go-down-symbolic", "Save video…"),
+                ("okp-list-remove-symbolic", "Remove from history"),
+                ("okp-edit-clear-symbolic", "Move to Trash…"),
+            ];
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            list.add_css_class("okp-history-actions-popover");
+            let buttons = actions
+                .iter()
+                .map(|(icon, label)| {
+                    let button = history_view::history_action_button(icon, label);
+                    list.append(&button);
+                    button
+                })
+                .collect::<Vec<_>>();
+            let queue_action = playlist_menu_action("okp-go-up-symbolic", "Move up", true);
+            list.append(&queue_action);
+
+            let window = gtk::Window::new();
+            window.add_css_class(theme);
+            window.set_default_size(240, 200);
+            window.set_child(Some(&list));
+            window.present();
+            settle_main_loop(20);
+
+            let theme_icons = gtk::IconTheme::for_display(&gdk::Display::default().unwrap());
+            for (button, (icon, label)) in buttons.iter().zip(actions) {
+                assert!(button.has_css_class("okp-history-menu-action"));
+                let parts = menu_action_parts(button);
+                println!("MENU {theme} {parts:?}");
+                assert_eq!(
+                    parts,
+                    (Some(icon.to_owned()), Some(label.to_owned()), true),
+                    "the History action shows its icon and its text"
+                );
+                assert!(theme_icons.has_icon(icon), "{icon} ships with the player");
+            }
+            let queue_parts = menu_action_parts(&queue_action);
+            println!("MENU {theme} {queue_parts:?}");
+            assert_eq!(
+                queue_parts,
+                (
+                    Some("okp-go-up-symbolic".to_owned()),
+                    Some("Move up".to_owned()),
+                    true
+                )
+            );
+            // The icon leads the text on one line.
+            let icon = find_descendant::<gtk::Image>(buttons[1].upcast_ref()).unwrap();
+            let text = find_descendant::<gtk::Label>(buttons[1].upcast_ref()).unwrap();
+            let icon_bounds = icon.compute_bounds(&buttons[1]).unwrap();
+            let text_bounds = text.compute_bounds(&buttons[1]).unwrap();
+            assert!(icon_bounds.x() + icon_bounds.width() <= text_bounds.x());
+            assert!(
+                (icon_bounds.y() + icon_bounds.height() / 2.0
+                    - (text_bounds.y() + text_bounds.height() / 2.0))
+                    .abs()
+                    <= 2.0
+            );
+
+            if let Some(dir) = &shot_dir {
+                let (width, height) = (list.width(), list.height());
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&window)).snapshot(
+                    &snapshot,
+                    f64::from(window.width()),
+                    f64::from(window.height()),
+                );
+                let node = snapshot.to_node().expect("a rendered menu");
+                let texture = window
+                    .renderer()
+                    .expect("a window renderer")
+                    .render_texture(&node, None);
+                let path = dir.join(format!("history-menu-{theme}.png"));
+                texture.save_to_png(&path).expect("write the menu baseline");
+                println!("MENU shot {} ({width}x{height})", path.display());
+            }
+            window.close();
+        }
+        settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+        drop(css);
+    });
 }
 
 #[test]

@@ -162,6 +162,29 @@ pub enum HistoryWriteResult {
     Suppressed,
 }
 
+/// Which bookmark write a [`bookmark_suppressed_notice`] is about.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BookmarkWrite {
+    Add,
+    Rename,
+}
+
+/// What a shell tells the user when a bookmark write came back
+/// [`HistoryWriteResult::Suppressed`]. In a private session that is the reason. Outside one,
+/// the only suppression is a source removed from History while it played
+/// ([`HistoryWriteMode::RemovedFromHistory`]), and its writes resume only after the file is
+/// opened again explicitly, so the notice says so rather than blaming a private session (#807).
+pub fn bookmark_suppressed_notice(private_session: bool, write: BookmarkWrite) -> &'static str {
+    match (private_session, write) {
+        (true, BookmarkWrite::Add) => "Private session — bookmark not saved",
+        (true, BookmarkWrite::Rename) => "Private session — bookmark not renamed",
+        (false, BookmarkWrite::Add) => "Removed from history — reopen the file to save bookmarks",
+        (false, BookmarkWrite::Rename) => {
+            "Removed from history — reopen the file to rename bookmarks"
+        }
+    }
+}
+
 /// Progress fields captured from the engine event snapshot. The shell supplies
 /// the clock and title projection; the shared core owns validation, completion,
 /// merge, and private-session behavior.
@@ -931,6 +954,26 @@ mod resume_journeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmark_suppressed_notice_names_the_private_session_or_the_reopen_rule() {
+        assert_eq!(
+            bookmark_suppressed_notice(true, BookmarkWrite::Add),
+            "Private session — bookmark not saved"
+        );
+        assert_eq!(
+            bookmark_suppressed_notice(true, BookmarkWrite::Rename),
+            "Private session — bookmark not renamed"
+        );
+        for write in [BookmarkWrite::Add, BookmarkWrite::Rename] {
+            let notice = bookmark_suppressed_notice(false, write);
+            assert!(
+                notice.starts_with("Removed from history — reopen the file"),
+                "{notice}"
+            );
+            assert!(!notice.contains("Private"), "{notice}");
+        }
+    }
 
     #[test]
     fn default_is_an_empty_current_version_document() {
