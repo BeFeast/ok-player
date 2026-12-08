@@ -164,11 +164,21 @@ mod tests {
     struct HeldFolders {
         entries: Vec<(PathBuf, Vec<&'static str>)>,
         held: Option<PathBuf>,
+        /// Hold `held` after its last entry instead of before the first: the listing has read
+        /// everything and no longer looks at its cancel flag.
+        hold_at_end: bool,
         released: Mutex<bool>,
         wake: Condvar,
     }
 
     impl HeldFolders {
+        fn wait_for_release(&self) {
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                released = self.wake.wait(released).unwrap();
+            }
+        }
+
         fn release(&self) {
             *self.released.lock().unwrap() = true;
             self.wake.notify_all();
@@ -177,11 +187,9 @@ mod tests {
 
     impl FolderReader for HeldFolders {
         fn read_dir(&self, dir: &Path) -> io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
-            if self.held.as_deref() == Some(dir) {
-                let mut released = self.released.lock().unwrap();
-                while !*released {
-                    released = self.wake.wait(released).unwrap();
-                }
+            let held = self.held.as_deref() == Some(dir);
+            if held && !self.hold_at_end {
+                self.wait_for_release();
             }
             let names = self
                 .entries
@@ -190,7 +198,15 @@ mod tests {
                 .map(|(_, names)| names.clone())
                 .ok_or(io::ErrorKind::NotFound)?;
             let dir = dir.to_path_buf();
-            Ok(Box::new(names.into_iter().map(move |name| dir.join(name))))
+            let end = std::iter::from_fn(move || {
+                if held && self.hold_at_end {
+                    self.wait_for_release();
+                }
+                None
+            });
+            Ok(Box::new(
+                names.into_iter().map(move |name| dir.join(name)).chain(end),
+            ))
         }
 
         fn is_dir(&self, _: &Path) -> bool {
@@ -275,6 +291,28 @@ mod tests {
         folders.release();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(scans.take_finished(), None);
+    }
+
+    #[test]
+    fn a_listing_that_read_everything_before_it_was_superseded_is_dropped() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/a"), vec!["0.mkv", "1.mkv"])],
+            held: Some(PathBuf::from("/a")),
+            hold_at_end: true,
+            ..HeldFolders::default()
+        });
+        let mut scans = FolderScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        scans.start(PathBuf::from("/a/1.mkv"));
+        std::thread::sleep(Duration::from_millis(50));
+        // The newer open's folder cannot be listed, so nothing it reports can mask the older one.
+        scans.start(PathBuf::from("/gone/y.mkv"));
+        std::thread::sleep(Duration::from_millis(50));
+        // The older listing is past its last cancel check: it reports, and must be ignored.
+        folders.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(scans.take_finished(), None);
+        assert!(!scans.is_scanning());
     }
 
     #[test]
