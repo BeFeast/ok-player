@@ -1087,22 +1087,29 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = {
-        let state = state.borrow();
-        state
-            .history
-            .restore_for_open(
-                &PlaylistItem::Local(path.clone()),
-                state.private_session,
-                false,
-            )
-            .choices
-    };
+    let preferences = restart_current_file_preferences(state, &path);
     let mut state = state.borrow_mut();
     state.pending_resume = None;
     state.pending_preferences =
         preferences.map(|preferences| (PlaylistItem::Local(path), preferences));
     true
+}
+
+/// The remembered choices a repeat of `path` re-applies: as for any open, none in a
+/// private session. A repeat starts at zero, so no position is restored.
+fn restart_current_file_preferences(
+    state: &Rc<RefCell<PlayerState>>,
+    path: &Path,
+) -> Option<history::PlaybackPreferences> {
+    let state = state.borrow();
+    state
+        .history
+        .restore_for_open(
+            &PlaylistItem::Local(path.to_path_buf()),
+            state.private_session,
+            false,
+        )
+        .choices
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an
@@ -1973,6 +1980,65 @@ mod queue_tests {
         let rows = state.borrow().history.search("");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source(), clip());
+    }
+
+    #[test]
+    fn an_open_restores_remembered_position_and_choices_except_in_a_private_session() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let path = root.path().join("movie.mkv");
+        let source = PlaylistItem::Local(path.clone());
+        let choices = history::PlaybackPreferences {
+            subtitle_delay: Some(0.25),
+            ..history::PlaybackPreferences::default()
+        };
+        let mut store = history::HistoryStore::open_test(root.path().join("history.json"));
+        store.record_source_with_title(
+            &source,
+            120.0,
+            600.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        store.record_source_preferences(&source, choices.clone(), false);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: store,
+            ..PlayerState::default()
+        }));
+
+        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        {
+            let state = state.borrow();
+            assert_eq!(
+                state.pending_resume.map(|pending| pending.target.seconds),
+                Some(120.0)
+            );
+            assert_eq!(
+                state.pending_preferences,
+                Some((source.clone(), choices.clone()))
+            );
+        }
+
+        state.borrow_mut().private_session = true;
+        remember_loaded_media_with_playlist(&state, path.clone(), Vec::new());
+        {
+            let state = state.borrow();
+            assert!(
+                state.pending_resume.is_none(),
+                "a private open starts at zero"
+            );
+            assert!(
+                state.pending_preferences.is_none(),
+                "a private open applies no remembered choices"
+            );
+        }
+        assert!(restart_current_file_preferences(&state, &path).is_none());
+
+        state.borrow_mut().private_session = false;
+        assert_eq!(
+            restart_current_file_preferences(&state, &path),
+            Some(choices)
+        );
     }
 
     #[test]

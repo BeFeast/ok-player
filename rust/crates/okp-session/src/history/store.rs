@@ -1423,9 +1423,9 @@ mod tests {
         let live = PlaylistItem::Url("https://example.test/live".to_owned());
         let title = || HistoryTitleUpdate::Preserve;
 
-        // A position past the end is held at the end.
-        history.record_sample(&movie, Some((700.0, 600.0)), false, title());
-        assert_eq!(history.data.files[&movie.history_key()].position, 600.0);
+        // A position before the start is held at the start.
+        history.record_sample(&movie, Some((-5.0, 600.0)), false, title());
+        assert_eq!(history.data.files[&movie.history_key()].position, 0.0);
         history.record_sample(&movie, Some((120.0, 600.0)), false, title());
         assert_eq!(history.resume_position_for_source(&movie), Some(120.0));
 
