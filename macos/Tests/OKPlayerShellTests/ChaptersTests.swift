@@ -180,6 +180,7 @@ final class ChaptersTests: XCTestCase {
         XCTAssertEqual(view.markers.map(\.title), ["Marker 1", "Marker 2", "Marker 3", "Marker 4"])
         XCTAssertEqual(view.markersHeading, "INTERVAL MARKERS · 4")
         XCTAssertEqual(view.markersCaption, "Evenly spaced preview points for media without chapter metadata.")
+        XCTAssertEqual(view.markerTicks, [30.0 / 95.0, 60.0 / 95.0, 90.0 / 95.0])
         XCTAssertNil(view.emptyMessage)
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
     }

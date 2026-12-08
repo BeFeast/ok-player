@@ -127,6 +127,9 @@ pub struct ChaptersView {
     pub markers_heading: Option<String>,
     /// [`INTERVAL_MARKERS_CAPTION`] when markers exist, `null` otherwise.
     pub markers_caption: Option<String>,
+    /// Interval marker positions as 0..1 fractions of duration for timeline ticks, as the
+    /// Linux timeline draws them: only inside the media (the marker at 0 has no tick).
+    pub marker_ticks: Vec<f64>,
     pub bookmarks: Vec<BookmarkRow>,
     /// `"BOOKMARKS · N"` when the active source supports persistent bookmarks.
     pub bookmarks_heading: Option<String>,
@@ -230,6 +233,12 @@ impl ChaptersView {
         let markers_heading =
             (!markers.is_empty()).then(|| format!("INTERVAL MARKERS · {}", markers.len()));
         let markers_caption = (!markers.is_empty()).then(|| INTERVAL_MARKERS_CAPTION.to_owned());
+        let marker_times: Vec<f64> = markers
+            .iter()
+            .map(|marker| marker.time)
+            .filter(|time| *time > 0.0 && *time < duration)
+            .collect();
+        let marker_ticks = chapter_math::fractions(&marker_times, duration);
         let empty_message = if !chapters.is_empty() || !markers.is_empty() || !has_media {
             None
         } else if bookmarks_supported {
@@ -281,6 +290,7 @@ impl ChaptersView {
             markers,
             markers_heading,
             markers_caption,
+            marker_ticks,
             bookmarks: bookmark_rows,
             bookmarks_heading,
             bookmark_ticks,
@@ -410,6 +420,10 @@ mod tests {
             Some(INTERVAL_MARKERS_CAPTION)
         );
         assert_eq!(view.empty_message, None, "markers replace the empty state");
+        // Timeline ticks at every marker inside the media, as the Linux timeline draws them
+        // (the marker at 0 coincides with the start and gets no tick).
+        let ticks: Vec<f64> = (1..10).map(|minute| f64::from(minute) * 60.0 / 600.0).collect();
+        assert_eq!(view.marker_ticks, ticks);
         assert!(view.bookmarks_supported);
         assert_eq!(view.bookmarks_heading.as_deref(), Some("BOOKMARKS · 0"));
         assert!(view.can_add_bookmark);
@@ -431,10 +445,12 @@ mod tests {
         );
         assert_eq!(view.markers_heading, None);
         assert_eq!(view.markers_caption, None);
+        assert!(view.marker_ticks.is_empty(), "no marker ticks next to chapters");
 
         for duration in [Some(8.0), Some(30.0), None] {
             let view = ChaptersView::project(&local_snapshot(Some(1.0), duration), &[], false);
             assert!(view.markers.is_empty(), "{duration:?}");
+            assert!(view.marker_ticks.is_empty(), "{duration:?}");
             assert_eq!(
                 view.empty_message.as_deref(),
                 Some(EMPTY_CHAPTERS_MESSAGE),

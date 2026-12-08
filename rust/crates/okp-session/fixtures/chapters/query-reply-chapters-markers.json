@@ -37,6 +37,11 @@
         ],
         "markers_heading": "INTERVAL MARKERS · 4",
         "markers_caption": "Evenly spaced preview points for media without chapter metadata.",
+        "marker_ticks": [
+          0.3157894736842105,
+          0.631578947368421,
+          0.9473684210526315
+        ],
         "bookmarks": [],
         "bookmarks_heading": "BOOKMARKS · 0",
         "bookmark_ticks": [],
