@@ -32,7 +32,7 @@ mod writer;
 
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
-pub use store::{HISTORY_FILE_NAME, HistoryStore};
+pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,
@@ -1040,16 +1040,20 @@ impl SessionHistory {
                 ..
             } => {
                 let now_local = local_datetime(now, *utc_offset_seconds);
-                let (items, has_more, include_missing) =
-                    if let HistoryQuery::PageWindow { limit, .. } = query {
-                        let limit = (*limit).max(1) as usize;
-                        let mut items = self.store.search_including_missing(search);
-                        let has_more = items.len() > limit;
-                        items.truncate(limit);
-                        (items, has_more, true)
-                    } else {
-                        (self.store.search(search), false, false)
-                    };
+                let (rows, has_more) = if let HistoryQuery::PageWindow { limit, .. } = query {
+                    self.store.page_rows(search, Some((*limit).max(1) as usize))
+                } else {
+                    let rows = self
+                        .store
+                        .search(search)
+                        .into_iter()
+                        .map(|item| HistoryPageRow {
+                            item,
+                            available: true,
+                        })
+                        .collect();
+                    (rows, false)
+                };
                 let sections = [
                     history_format::HistoryBucket::Today,
                     history_format::HistoryBucket::Yesterday,
@@ -1058,17 +1062,17 @@ impl SessionHistory {
                 ]
                 .into_iter()
                 .filter_map(|bucket| {
-                    let entries: Vec<HistoryEntry> = items
+                    let entries: Vec<HistoryEntry> = rows
                         .iter()
-                        .filter(|item| {
+                        .filter(|row| {
                             history_format::bucket_for(
-                                local_datetime(item.updated_at_unix, *utc_offset_seconds),
+                                local_datetime(row.item.updated_at_unix, *utc_offset_seconds),
                                 now_local,
                             ) == bucket
                         })
-                        .map(|item| {
-                            let mut entry = self.entry(item, now_local, *utc_offset_seconds);
-                            if include_missing && !store::is_history_path_listable(&item.path) {
+                        .map(|row| {
+                            let mut entry = self.entry(&row.item, now_local, *utc_offset_seconds);
+                            if !row.available {
                                 entry.available = Some(false);
                                 entry.resume_from = None;
                             }

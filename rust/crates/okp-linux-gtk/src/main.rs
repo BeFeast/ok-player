@@ -1114,7 +1114,7 @@ enum IdlePage {
 
 #[derive(Clone, Debug, PartialEq)]
 struct HistorySurfaceModel {
-    items: Vec<okp_core::recents_shelf::HistoryItem>,
+    items: Vec<okp_session::history::HistoryPageRow>,
     private_session: bool,
     retention: HistoryRetention,
     read_failed: bool,
