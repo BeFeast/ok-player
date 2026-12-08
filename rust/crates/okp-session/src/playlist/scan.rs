@@ -23,7 +23,7 @@ pub const FOLDER_SCAN_LIMIT: usize = 20_000;
 
 /// The filesystem as the playlist sees it; a seam so that tests can make a
 /// directory slow, huge or unreadable.
-pub(crate) trait Filesystem: Send + Sync {
+pub trait Filesystem: Send + Sync {
     /// The entries of `dir`, as full paths, read one at a time.
     fn read_dir(&self, dir: &Path) -> io::Result<Box<dyn Iterator<Item = PathBuf> + '_>>;
     fn is_dir(&self, path: &Path) -> bool;

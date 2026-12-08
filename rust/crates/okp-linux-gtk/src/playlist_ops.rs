@@ -168,6 +168,8 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
+    // Nothing is open, so no folder listing is wanted any more.
+    state.folder_scans.cancel();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -382,9 +384,64 @@ pub(crate) fn load_media_path_internal(
     }
 }
 
+/// Remember a fresh local open. Listing the file's folder can stall on a sleeping network mount
+/// or a folder of thousands of entries, so it never runs here on the UI thread: the file plays at
+/// once with itself as the only Up Next item, and [`apply_pending_folder_scan`] folds the rest of
+/// the folder in when the background listing finishes (#870).
 pub(crate) fn remember_loaded_media(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    let playlist = build_folder_playlist(&path);
-    remember_loaded_media_with_playlist(state, path, playlist);
+    remember_loaded_media_with_playlist(
+        state,
+        path.clone(),
+        vec![PlaylistItem::Local(path.clone())],
+    );
+    let mut state = state.borrow_mut();
+    state.folder_scan_generation = state.source_generation;
+    state.folder_scans.start(path);
+}
+
+/// Fold a finished folder listing into Up Next, keeping the current item where the user is and
+/// anything queued while the folder was listed. A listing for a source that has since been
+/// replaced or closed is dropped: the generation check is what guarantees that, whether or not
+/// the listing was cancelled.
+pub(crate) fn apply_pending_folder_scan(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    let Some(scanned) = state.folder_scans.take_finished() else {
+        return;
+    };
+    if state.folder_scan_generation != state.source_generation
+        || state.current_file.as_deref() != Some(scanned.file.as_path())
+    {
+        return;
+    }
+    let items = playable_items(scanned.merged_with(state.playlist.items()));
+    let current = state
+        .playlist
+        .current()
+        .cloned()
+        .unwrap_or_else(|| PlaylistItem::Local(scanned.file.clone()));
+    state.playlist.reset(items, &current);
+}
+
+/// Tests that open a local file and then navigate its folder: let the background listing land
+/// in Up Next the way the shell's poll would.
+#[cfg(test)]
+pub(crate) fn settle_folder_up_next(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.borrow().folder_scans.is_scanning() && std::time::Instant::now() < deadline {
+        apply_pending_folder_scan(state);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    apply_pending_folder_scan(state);
+}
+
+fn playable_items(playlist: Vec<PlaylistItem>) -> Vec<PlaylistItem> {
+    playlist
+        .into_iter()
+        .filter(|item| match item {
+            PlaylistItem::Local(path) => is_media_path(path),
+            PlaylistItem::Url(url) => is_media_url(url),
+        })
+        .collect()
 }
 
 pub(crate) fn load_media_path_with_playlist(
@@ -427,13 +484,7 @@ pub(crate) fn remember_loaded_media_with_playlist(
     path: PathBuf,
     playlist: Vec<PlaylistItem>,
 ) {
-    let mut playlist = playlist
-        .into_iter()
-        .filter(|item| match item {
-            PlaylistItem::Local(path) => is_media_path(path),
-            PlaylistItem::Url(url) => is_media_url(url),
-        })
-        .collect::<Vec<_>>();
+    let mut playlist = playable_items(playlist);
     if !playlist
         .iter()
         .any(|item| matches!(item, PlaylistItem::Local(item_path) if item_path == &path))
@@ -583,13 +634,7 @@ pub(crate) fn remember_loaded_url_with_playlist(
     url: String,
     playlist: Vec<PlaylistItem>,
 ) {
-    let mut playlist = playlist
-        .into_iter()
-        .filter(|item| match item {
-            PlaylistItem::Local(path) => is_media_path(path),
-            PlaylistItem::Url(url) => is_media_url(url),
-        })
-        .collect::<Vec<_>>();
+    let mut playlist = playable_items(playlist);
     if !playlist
         .iter()
         .any(|item| matches!(item, PlaylistItem::Url(item_url) if item_url == &url))
@@ -599,6 +644,8 @@ pub(crate) fn remember_loaded_url_with_playlist(
 
     let source = PlaylistItem::Url(url.clone());
     let mut state = state.borrow_mut();
+    // A URL replaced the local file: its folder listing is moot.
+    state.folder_scans.cancel();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
@@ -1707,6 +1754,9 @@ pub(crate) fn fallback_cached_replay_to_url(
     true
 }
 
+/// The folder Up Next the shell used to build synchronously; kept as the oracle the background
+/// listing is checked against.
+#[cfg(test)]
 pub(crate) fn build_folder_playlist(path: &Path) -> Vec<PlaylistItem> {
     let Some(parent) = path.parent() else {
         return vec![PlaylistItem::Local(path.to_path_buf())];
@@ -2091,5 +2141,279 @@ mod queue_tests {
             ]
         );
         assert_eq!(state.borrow().playlist.current_index(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod folder_up_next_tests {
+    use super::*;
+    use okp_session::folder_scan::{FolderReader, FolderScans};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The host filesystem, except that listing `held` waits until the test releases it: a
+    /// sleeping network mount, under the test's control.
+    struct HeldReader {
+        held: PathBuf,
+        released: Mutex<bool>,
+        wake: Condvar,
+        entered: Mutex<usize>,
+    }
+
+    impl HeldReader {
+        fn new(held: &Path) -> Arc<Self> {
+            Arc::new(Self {
+                held: held.to_path_buf(),
+                released: Mutex::new(false),
+                wake: Condvar::new(),
+                entered: Mutex::new(0),
+            })
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+
+        fn entered(&self) -> usize {
+            *self.entered.lock().unwrap()
+        }
+    }
+
+    impl FolderReader for HeldReader {
+        fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+            if dir == self.held {
+                *self.entered.lock().unwrap() += 1;
+                let mut released = self.released.lock().unwrap();
+                while !*released {
+                    released = self.wake.wait(released).unwrap();
+                }
+            }
+            Ok(Box::new(
+                std::fs::read_dir(dir)?
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path()),
+            ))
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            path.is_dir()
+        }
+
+        fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            std::fs::read_to_string(path)
+        }
+    }
+
+    fn state_reading_through(
+        history_root: &Path,
+        reader: Arc<dyn FolderReader>,
+    ) -> Rc<RefCell<PlayerState>> {
+        Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history_root.join("history.json")),
+            folder_scans: FolderScans::with_reader(reader),
+            ..PlayerState::default()
+        }))
+    }
+
+    fn folder_with(names: &[&str]) -> tempfile::TempDir {
+        let folder = tempfile::tempdir().expect("media folder");
+        for name in names {
+            std::fs::write(folder.path().join(name), []).expect("media file");
+        }
+        folder
+    }
+
+    /// Runs the shell's poll step until Up Next holds `len` items or the deadline passes.
+    fn poll_until_len(state: &Rc<RefCell<PlayerState>>, len: usize) -> Vec<PlaylistItem> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            apply_pending_folder_scan(state);
+            let items = state.borrow().playlist.items().to_vec();
+            if items.len() == len || Instant::now() >= deadline {
+                return items;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Opens `path` with the folder listing held, and fails instead of hanging if the open
+    /// waits for the listing.
+    fn open_while_held(state: &Rc<RefCell<PlayerState>>, reader: &Arc<HeldReader>, path: PathBuf) {
+        let watchdog_reader = Arc::clone(reader);
+        let opened = Arc::new(Mutex::new(false));
+        let watchdog_opened = Arc::clone(&opened);
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if !*watchdog_opened.lock().unwrap() {
+                // Unblock a stuck open so the assertion below can report it.
+                watchdog_reader.release();
+            }
+        });
+        let started = Instant::now();
+        load_media_path(state, path);
+        let took = started.elapsed();
+        *opened.lock().unwrap() = true;
+        assert!(
+            took < Duration::from_secs(2),
+            "the open waited {took:?} for the folder listing"
+        );
+        drop(watchdog);
+    }
+
+    #[test]
+    fn a_local_open_returns_before_a_slow_folder_listing_and_up_next_fills_after() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&[
+            "Episode 10.mkv",
+            "Episode 2.mkv",
+            "notes.txt",
+            "Episode 1.mkv",
+        ]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let opened = folder.path().join("Episode 2.mkv");
+
+        open_while_held(&state, &reader, opened.clone());
+
+        {
+            let state = state.borrow();
+            assert_eq!(state.current_file.as_deref(), Some(opened.as_path()));
+            assert_eq!(
+                state.playlist.items(),
+                [PlaylistItem::Local(opened.clone())],
+                "until the folder is listed, Up Next holds only the opened file"
+            );
+            assert_eq!(state.playlist.current_index(), Some(0));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.entered() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reader.entered(), 1, "the listing runs in the background");
+        apply_pending_folder_scan(&state);
+        assert_eq!(
+            state.borrow().playlist.len(),
+            1,
+            "the listing is still held"
+        );
+
+        reader.release();
+        let filled = poll_until_len(&state, 3);
+        assert_eq!(filled, build_folder_playlist(&opened));
+        assert_eq!(
+            filled,
+            ["Episode 1.mkv", "Episode 2.mkv", "Episode 10.mkv"]
+                .map(|name| PlaylistItem::Local(folder.path().join(name)))
+        );
+        let state = state.borrow();
+        assert_eq!(state.playlist.current_index(), Some(1));
+        assert_eq!(state.playlist.current(), Some(&PlaylistItem::Local(opened)));
+    }
+
+    #[test]
+    fn a_folder_listing_superseded_by_a_newer_open_is_dropped() {
+        let history = tempfile::tempdir().expect("history directory");
+        let slow = folder_with(&["0.mkv", "1.mkv", "2.mkv"]);
+        let fast = folder_with(&["y.mkv", "x.mkv"]);
+        let reader = HeldReader::new(slow.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        open_while_held(&state, &reader, slow.path().join("1.mkv"));
+        let newer = fast.path().join("y.mkv");
+        load_media_path(&state, newer.clone());
+        let filled = poll_until_len(&state, 2);
+        assert_eq!(filled, build_folder_playlist(&newer));
+
+        // The older listing finishes after all; nothing of it reaches Up Next.
+        reader.release();
+        std::thread::sleep(Duration::from_millis(100));
+        apply_pending_folder_scan(&state);
+        let state = state.borrow();
+        assert_eq!(state.playlist.items(), filled);
+        assert_eq!(state.playlist.current(), Some(&PlaylistItem::Local(newer)));
+    }
+
+    #[test]
+    fn opening_files_one_after_another_on_a_hung_folder_lists_it_once() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["a.mkv", "b.mkv", "c.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        for name in ["a.mkv", "b.mkv", "c.mkv"] {
+            open_while_held(&state, &reader, folder.path().join(name));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            reader.entered(),
+            1,
+            "a listing that cannot be stopped is reused, not stacked per open"
+        );
+
+        reader.release();
+        let latest = folder.path().join("c.mkv");
+        let filled = poll_until_len(&state, 3);
+        assert_eq!(filled, build_folder_playlist(&latest));
+        assert_eq!(
+            state.borrow().playlist.current(),
+            Some(&PlaylistItem::Local(latest))
+        );
+    }
+
+    #[test]
+    fn a_listing_for_a_closed_file_is_dropped() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["a.mkv", "b.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        open_while_held(&state, &reader, folder.path().join("a.mkv"));
+        clear_loaded_media_state(&state);
+        reader.release();
+        std::thread::sleep(Duration::from_millis(100));
+        apply_pending_folder_scan(&state);
+        assert!(state.borrow().playlist.is_empty());
+    }
+
+    #[test]
+    fn a_five_thousand_file_folder_fills_up_next_exactly_as_the_synchronous_listing_did() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = tempfile::tempdir().expect("large media folder");
+        for index in (0..5_000).rev() {
+            let name = match index % 10 {
+                0 => format!("Clip {index}.srt"),
+                1 => format!(".Clip {index}.mkv"),
+                2 => format!("clip {index}.MP4"),
+                _ => format!("Clip {index}.mkv"),
+            };
+            std::fs::write(folder.path().join(name), []).expect("media file");
+        }
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let opened = folder.path().join("Clip 2503.mkv");
+        let expected = build_folder_playlist(&opened);
+        assert_eq!(expected.len(), 4_000, "the fixture's media count");
+
+        open_while_held(&state, &reader, opened.clone());
+        assert_eq!(state.borrow().playlist.len(), 1);
+
+        reader.release();
+        let filled = poll_until_len(&state, expected.len());
+        assert_eq!(
+            filled, expected,
+            "ordering and content match the old listing"
+        );
+        let state = state.borrow();
+        assert_eq!(
+            state.playlist.current(),
+            Some(&PlaylistItem::Local(opened.clone()))
+        );
+        assert_eq!(
+            state.playlist.current_index(),
+            expected
+                .iter()
+                .position(|item| item == &PlaylistItem::Local(opened.clone()))
+        );
     }
 }
