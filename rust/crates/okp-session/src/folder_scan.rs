@@ -49,6 +49,8 @@ impl FolderScanned {
 struct ActiveScan {
     id: u64,
     cancel: Arc<AtomicBool>,
+    /// The file the listing is for; a newer open in the same folder retargets it.
+    file: PathBuf,
 }
 
 /// At most one folder listing in flight; starting a new one supersedes it.
@@ -88,13 +90,25 @@ impl FolderScans {
 
     /// List the folder of `file` on a thread of its own, superseding any listing
     /// in flight. Returns at once.
+    ///
+    /// A listing already in flight for the same folder is kept and retargeted at
+    /// `file` instead: a thread stuck in a read of a hung mount cannot be stopped,
+    /// so opening one file after another there must not pile up a stuck thread per
+    /// open.
     pub fn start(&mut self, file: PathBuf) {
+        if let Some(active) = self.active.as_mut()
+            && active.file.parent().is_some()
+            && active.file.parent() == file.parent()
+        {
+            active.file = file;
+            return;
+        }
         self.cancel();
         self.next_job = self.next_job.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let started = scan::spawn(
             Arc::clone(&self.reader),
-            Job::Folder(file),
+            Job::Folder(file.clone()),
             self.next_job,
             Arc::clone(&cancel),
             Arc::clone(&self.inbox),
@@ -104,6 +118,7 @@ impl FolderScans {
             self.active = Some(ActiveScan {
                 id: self.next_job,
                 cancel,
+                file,
             });
         }
     }
@@ -132,15 +147,18 @@ impl FolderScans {
         );
         let mut scanned = None;
         for Finished { job, outcome } in finished {
-            if self.active.take_if(|active| active.id == job).is_none() {
+            let Some(active) = self.active.take_if(|active| active.id == job) else {
                 continue;
-            }
+            };
             if let Outcome::Folder {
-                file,
                 siblings: Some(siblings),
+                ..
             } = outcome
             {
-                scanned = Some(FolderScanned { file, siblings });
+                scanned = Some(FolderScanned {
+                    file: active.file,
+                    siblings,
+                });
             }
         }
         scanned
@@ -167,6 +185,7 @@ mod tests {
         /// Hold `held` after its last entry instead of before the first: the listing has read
         /// everything and no longer looks at its cancel flag.
         hold_at_end: bool,
+        reads: std::sync::atomic::AtomicUsize,
         released: Mutex<bool>,
         wake: Condvar,
     }
@@ -187,6 +206,7 @@ mod tests {
 
     impl FolderReader for HeldFolders {
         fn read_dir(&self, dir: &Path) -> io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             let held = self.held.as_deref() == Some(dir);
             if held && !self.hold_at_end {
                 self.wait_for_release();
@@ -313,6 +333,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(scans.take_finished(), None);
         assert!(!scans.is_scanning());
+    }
+
+    #[test]
+    fn another_open_in_a_folder_being_listed_reuses_the_listing() {
+        let folders = Arc::new(HeldFolders {
+            entries: vec![(PathBuf::from("/nas"), vec!["b.mkv", "a.mkv", "c.mkv"])],
+            held: Some(PathBuf::from("/nas")),
+            ..HeldFolders::default()
+        });
+        let mut scans = FolderScans::with_reader(Arc::clone(&folders) as Arc<dyn FolderReader>);
+
+        // The mount hangs; the user opens one file after another from it.
+        for name in ["a.mkv", "b.mkv", "c.mkv"] {
+            scans.start(PathBuf::from("/nas").join(name));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            folders.reads.load(Ordering::SeqCst),
+            1,
+            "one stuck listing per folder, not one per open"
+        );
+
+        folders.release();
+        let scanned = finished_within(&mut scans, Duration::from_secs(5)).expect("listing");
+        assert_eq!(scanned.file, PathBuf::from("/nas/c.mkv"), "the latest open");
+        assert_eq!(
+            scanned.merged_with(&[local("/nas/c.mkv")]),
+            [
+                local("/nas/a.mkv"),
+                local("/nas/b.mkv"),
+                local("/nas/c.mkv")
+            ]
+        );
     }
 
     #[test]

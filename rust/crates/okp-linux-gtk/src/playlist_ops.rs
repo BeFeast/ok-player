@@ -168,6 +168,8 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
+    // Nothing is open, so no folder listing is wanted any more.
+    state.folder_scans.cancel();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -399,7 +401,8 @@ pub(crate) fn remember_loaded_media(state: &Rc<RefCell<PlayerState>>, path: Path
 
 /// Fold a finished folder listing into Up Next, keeping the current item where the user is and
 /// anything queued while the folder was listed. A listing for a source that has since been
-/// replaced or closed is dropped.
+/// replaced or closed is dropped: the generation check is what guarantees that, whether or not
+/// the listing was cancelled.
 pub(crate) fn apply_pending_folder_scan(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     let Some(scanned) = state.folder_scans.take_finished() else {
@@ -641,6 +644,8 @@ pub(crate) fn remember_loaded_url_with_playlist(
 
     let source = PlaylistItem::Url(url.clone());
     let mut state = state.borrow_mut();
+    // A URL replaced the local file: its folder listing is moot.
+    state.folder_scans.cancel();
     advance_source_generation(&mut state);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     let remembered_resume = if state.private_session || !state.settings.resume_enabled() {
@@ -1169,8 +1174,6 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
 }
 
 fn advance_source_generation(state: &mut PlayerState) {
-    // Whatever replaced the source owns Up Next now; a folder listing for the old one is moot.
-    state.folder_scans.cancel();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
@@ -2329,6 +2332,33 @@ mod folder_up_next_tests {
         let state = state.borrow();
         assert_eq!(state.playlist.items(), filled);
         assert_eq!(state.playlist.current(), Some(&PlaylistItem::Local(newer)));
+    }
+
+    #[test]
+    fn opening_files_one_after_another_on_a_hung_folder_lists_it_once() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["a.mkv", "b.mkv", "c.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        for name in ["a.mkv", "b.mkv", "c.mkv"] {
+            open_while_held(&state, &reader, folder.path().join(name));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            reader.entered(),
+            1,
+            "a listing that cannot be stopped is reused, not stacked per open"
+        );
+
+        reader.release();
+        let latest = folder.path().join("c.mkv");
+        let filled = poll_until_len(&state, 3);
+        assert_eq!(filled, build_folder_playlist(&latest));
+        assert_eq!(
+            state.borrow().playlist.current(),
+            Some(&PlaylistItem::Local(latest))
+        );
     }
 
     #[test]
