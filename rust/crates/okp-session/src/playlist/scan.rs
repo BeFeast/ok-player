@@ -127,7 +127,7 @@ pub(crate) fn m3u_items(text: &str, playlist_file: &Path) -> Vec<PlaylistItem> {
 
 /// What an open of several sources plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Resolution {
+pub enum Resolution {
     /// One local media file: play it, with its folder as the playlist.
     Folder(PathBuf),
     /// These items, in this order, starting with the first.
@@ -221,9 +221,12 @@ pub(crate) fn resolve(
 }
 
 fn resolution_of(media: Vec<PlaylistItem>) -> Resolution {
+    // A set, not a scan of what is kept so far: a folder of thousands of entries would make the
+    // dedupe quadratic and hold up the open for seconds.
+    let mut seen = std::collections::HashSet::with_capacity(media.len());
     let mut unique: Vec<PlaylistItem> = Vec::with_capacity(media.len());
     for item in media {
-        if !unique.contains(&item) {
+        if seen.insert(item.clone()) {
             unique.push(item);
         }
     }

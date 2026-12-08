@@ -1693,6 +1693,9 @@ pub(crate) fn connect_state_poll(
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
         apply_pending_folder_scan(&state);
+        if let Some(message) = apply_pending_open_scan(&state) {
+            status_toast.show(message);
+        }
         // Only a loaded source may size the window. libmpv can still publish a dimension
         // payload for a source that has just been retired, and taking it used to arm a fit
         // that fired after the return to idle - re-fitting the window to media that is no

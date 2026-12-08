@@ -168,8 +168,11 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
-    // Nothing is open, so no folder listing is wanted any more.
+    // Nothing is open, so no folder listing is wanted any more, nor a chooser or drop open
+    // still being read.
     state.folder_scans.cancel();
+    state.open_scans.cancel();
+    state.pending_open = None;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -970,6 +973,7 @@ pub(crate) fn plural_s(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+#[cfg(test)]
 pub(crate) fn unique_media_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut unique = Vec::new();
     for path in paths {
@@ -1018,6 +1022,11 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
 }
 
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
+    // A chooser or drop open is being read: it plays next, so the end of this file must not
+    // advance (which would supersede the open) or return to idle meanwhile (#1031).
+    if open_scan_pending(&state.borrow()) {
+        return false;
+    }
     let (repeat_mode, target, playlist) = {
         let state = state.borrow();
         (
@@ -1770,6 +1779,8 @@ pub(crate) fn build_folder_playlist(path: &Path) -> Vec<PlaylistItem> {
     files.into_iter().map(PlaylistItem::Local).collect()
 }
 
+/// The old synchronous folder listing (test oracle for #870 and #1031).
+#[cfg(test)]
 pub(crate) fn media_paths_in_directory(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
@@ -1783,7 +1794,7 @@ pub(crate) fn media_paths_in_directory(directory: &Path) -> Vec<PathBuf> {
     files.sort_by(|left, right| {
         let left = left.file_name().and_then(|name| name.to_str());
         let right = right.file_name().and_then(|name| name.to_str());
-        natural_compare::compare(left, right)
+        okp_core::natural_compare::compare(left, right)
     });
     files
 }
@@ -2147,7 +2158,7 @@ mod queue_tests {
 #[cfg(test)]
 mod folder_up_next_tests {
     use super::*;
-    use okp_session::folder_scan::{FolderReader, FolderScans};
+    use okp_session::folder_scan::{FolderReader, FolderScans, OpenScans};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -2211,7 +2222,8 @@ mod folder_up_next_tests {
     ) -> Rc<RefCell<PlayerState>> {
         Rc::new(RefCell::new(PlayerState {
             history: history::HistoryStore::open_test(history_root.join("history.json")),
-            folder_scans: FolderScans::with_reader(reader),
+            folder_scans: FolderScans::with_reader(Arc::clone(&reader)),
+            open_scans: OpenScans::with_reader(reader),
             ..PlayerState::default()
         }))
     }
@@ -2415,5 +2427,281 @@ mod folder_up_next_tests {
                 .iter()
                 .position(|item| item == &PlaylistItem::Local(opened.clone()))
         );
+    }
+
+    /// What an open left playing: Up Next, its cursor and the current file.
+    fn played(
+        state: &Rc<RefCell<PlayerState>>,
+    ) -> (Vec<PlaylistItem>, Option<usize>, Option<PathBuf>) {
+        let state = state.borrow();
+        (
+            state.playlist.items().to_vec(),
+            state.playlist.current_index(),
+            state.current_file.clone(),
+        )
+    }
+
+    /// What the synchronous chooser open played for `paths`, folder Up Next included.
+    fn played_synchronously(
+        paths: Vec<PathBuf>,
+    ) -> (Vec<PlaylistItem>, Option<usize>, Option<PathBuf>) {
+        let history = tempfile::tempdir().expect("history directory");
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        assert!(load_selected_local_paths_synchronously(&state, paths));
+        settle_folder_up_next(&state);
+        played(&state)
+    }
+
+    /// Opens `paths` the way the chooser does with a folder read held, and fails instead of
+    /// hanging if the open waits for the read.
+    fn open_selection_while_held(
+        state: &Rc<RefCell<PlayerState>>,
+        reader: &Arc<HeldReader>,
+        paths: Vec<PathBuf>,
+    ) {
+        let watchdog_reader = Arc::clone(reader);
+        let opened = Arc::new(Mutex::new(false));
+        let watchdog_opened = Arc::clone(&opened);
+        let _watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if !*watchdog_opened.lock().unwrap() {
+                watchdog_reader.release();
+            }
+        });
+        let started = Instant::now();
+        assert!(open_selected_local_paths(state, paths, "nothing"));
+        let took = started.elapsed();
+        *opened.lock().unwrap() = true;
+        assert!(
+            took < Duration::from_secs(2),
+            "the open waited {took:?} for the folder read"
+        );
+    }
+
+    fn wait_until_entered(reader: &HeldReader, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.entered() < count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            reader.entered(),
+            count,
+            "the folder read runs in the background"
+        );
+    }
+
+    #[test]
+    fn a_folder_open_returns_while_the_folder_is_read_and_plays_what_the_synchronous_open_did() {
+        let history = tempfile::tempdir().expect("history directory");
+        let season_two = folder_with(&["E10.mkv", "E2.mkv", "cover.jpg", ".E0.mkv"]);
+        let season_one = folder_with(&["E3.mkv", "E1.mkv"]);
+        let subtitle = season_one.path().join("E1.srt");
+        std::fs::write(&subtitle, []).expect("subtitle");
+        let reader = HeldReader::new(season_two.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let paths = vec![
+            season_two.path().to_path_buf(),
+            subtitle,
+            season_one.path().to_path_buf(),
+        ];
+
+        open_selection_while_held(&state, &reader, paths.clone());
+        wait_until_entered(&reader, 1);
+        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(
+            state.borrow().current_file,
+            None,
+            "nothing plays until the folder is read"
+        );
+        assert!(state.borrow().playlist.is_empty());
+
+        reader.release();
+        assert_eq!(settle_open(&state), None);
+        let expected = played_synchronously(paths);
+        assert_eq!(played(&state), expected);
+        assert_eq!(
+            expected.0,
+            [
+                season_two.path().join("E2.mkv"),
+                season_two.path().join("E10.mkv"),
+                season_one.path().join("E1.mkv"),
+                season_one.path().join("E3.mkv"),
+            ]
+            .map(PlaylistItem::Local)
+        );
+        assert_eq!(expected.1, Some(0));
+    }
+
+    #[test]
+    fn a_five_thousand_file_folder_open_matches_the_synchronous_open() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = tempfile::tempdir().expect("large media folder");
+        for index in (0..5_000).rev() {
+            let name = match index % 10 {
+                0 => format!("Clip {index}.srt"),
+                1 => format!(".Clip {index}.mkv"),
+                2 => format!("clip {index}.MP4"),
+                _ => format!("Clip {index}.mkv"),
+            };
+            std::fs::write(folder.path().join(name), []).expect("media file");
+        }
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let paths = vec![folder.path().to_path_buf()];
+
+        open_selection_while_held(&state, &reader, paths.clone());
+        assert_eq!(state.borrow().current_file, None);
+
+        reader.release();
+        assert_eq!(settle_open(&state), None);
+        let expected = played_synchronously(paths);
+        assert_eq!(expected.0.len(), 4_000, "the fixture's media count");
+        assert_eq!(
+            played(&state),
+            expected,
+            "ordering and content match the old open"
+        );
+    }
+
+    #[test]
+    fn a_folder_open_keeps_the_current_playback_and_the_end_of_file_waits_for_it() {
+        let history = tempfile::tempdir().expect("history directory");
+        let playing = folder_with(&["a.mkv", "b.mkv"]);
+        let opened = folder_with(&["x.mkv", "y.mkv"]);
+        let reader = HeldReader::new(opened.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let a = playing.path().join("a.mkv");
+        assert!(open_selected_local_paths(
+            &state,
+            vec![a.clone(), playing.path().join("b.mkv")],
+            "nothing"
+        ));
+
+        open_selection_while_held(&state, &reader, vec![opened.path().to_path_buf()]);
+        assert_eq!(state.borrow().current_file.as_deref(), Some(a.as_path()));
+        assert!(
+            !advance_playlist_on_eof(&state),
+            "the end of file waits for the open instead of advancing past it"
+        );
+        assert_eq!(state.borrow().current_file.as_deref(), Some(a.as_path()));
+
+        reader.release();
+        assert_eq!(settle_open(&state), None);
+        assert_eq!(
+            played(&state).0,
+            ["x.mkv", "y.mkv"].map(|name| PlaylistItem::Local(opened.path().join(name)))
+        );
+    }
+
+    #[test]
+    fn a_folder_open_superseded_by_a_newer_open_is_dropped() {
+        let history = tempfile::tempdir().expect("history directory");
+        let slow = folder_with(&["0.mkv", "1.mkv"]);
+        let fast = folder_with(&["y.mkv", "x.mkv"]);
+        let reader = HeldReader::new(slow.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        open_selection_while_held(&state, &reader, vec![slow.path().to_path_buf()]);
+        wait_until_entered(&reader, 1);
+        let newer = fast.path().join("y.mkv");
+        assert!(open_selected_local_paths(
+            &state,
+            vec![newer.clone()],
+            "nothing"
+        ));
+        settle_folder_up_next(&state);
+        let after_newer = played(&state);
+
+        // The older read finishes after all; nothing of it plays.
+        reader.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(played(&state), after_newer);
+        assert_eq!(after_newer.2, Some(newer));
+    }
+
+    #[test]
+    fn a_folder_open_superseded_by_another_kind_of_open_is_dropped() {
+        let history = tempfile::tempdir().expect("history directory");
+        let slow = folder_with(&["0.mkv", "1.mkv"]);
+        let other = folder_with(&["film.mkv"]);
+        let reader = HeldReader::new(slow.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        open_selection_while_held(&state, &reader, vec![slow.path().to_path_buf()]);
+        // A history entry, a recent file or a link opens a file directly.
+        let film = other.path().join("film.mkv");
+        load_media_path(&state, film.clone());
+        reader.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(played(&state).2, Some(film));
+        assert!(!state.borrow().open_scans.is_scanning());
+    }
+
+    #[test]
+    fn the_same_folder_opened_again_while_it_is_read_reads_it_once() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["b.mkv", "a.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        for _ in 0..3 {
+            open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            reader.entered(),
+            1,
+            "a read that cannot be stopped is reused, not stacked"
+        );
+
+        reader.release();
+        assert_eq!(settle_open(&state), None);
+        assert_eq!(
+            played(&state).0,
+            ["a.mkv", "b.mkv"].map(|name| PlaylistItem::Local(folder.path().join(name)))
+        );
+    }
+
+    #[test]
+    fn a_folder_open_is_dropped_when_playback_is_closed() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["a.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
+        clear_loaded_media_state(&state);
+        reader.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(apply_pending_open_scan(&state), None);
+        assert_eq!(state.borrow().current_file, None);
+        assert!(state.borrow().playlist.is_empty());
+    }
+
+    #[test]
+    fn a_folder_without_media_reports_its_message_once_read() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["notes.txt", "cover.jpg"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+
+        assert!(open_selected_local_paths(
+            &state,
+            vec![folder.path().to_path_buf()],
+            "Folder has no playable media"
+        ));
+        reader.release();
+        assert_eq!(settle_open(&state), Some("Folder has no playable media"));
+        assert_eq!(state.borrow().current_file, None);
+        let synchronous = Rc::new(RefCell::new(PlayerState::default()));
+        assert!(!load_selected_local_paths_synchronously(
+            &synchronous,
+            vec![folder.path().to_path_buf()]
+        ));
     }
 }
