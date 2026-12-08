@@ -10153,3 +10153,30 @@ impl Drop for AppStylesheet {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary media directory");
+        let path = root.path().join("Gone.mkv");
+        fs::write(&path, b"not really media").expect("fixture media file");
+        let mut item = recents_fixture_item("Gone", "Videos");
+        item.path = path.to_string_lossy().into_owned();
+
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let toast = Rc::new(StatusToast::new());
+        let card = recent_card(&item, Rc::clone(&state), Rc::clone(&toast));
+        // Listed while present, then deleted before the click (another app, a rename).
+        fs::remove_file(&path).expect("remove the fixture file");
+
+        card.emit_clicked();
+        settle_main_loop(2);
+        println!("RECENTS missing: toast {:?}", toast.label.text());
+        assert_eq!(toast.label.text(), "History file is no longer available");
+        assert!(toast.widget().reveals_child(), "the notice is shown");
+        let state = state.borrow();
+        assert!(state.current_file.is_none(), "nothing was loaded");
+        assert!(state.playlist.items().is_empty(), "nothing was queued");
+    });
+}
