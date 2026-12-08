@@ -344,6 +344,8 @@ impl UpNextList {
     }
 
     pub(crate) fn clear(&self) {
+        // A scroll asked for the old rows must not land on the next queue.
+        self.pending_scroll.set(None);
         self.store.remove_all();
         self.entries.borrow_mut().clear();
     }

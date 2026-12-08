@@ -9997,3 +9997,30 @@ fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() 
         window.close();
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_cleared_before_it_is_shown_drops_the_scroll_asked_for_the_old_queue() {
+    on_gtk_thread(|| {
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let list = UpNextList::new(&state);
+        // Asked while the panel is not on screen: the scroll waits for the first layout.
+        list.set_entries(up_next_entries(&folder_queue_snapshot(200, 150)));
+        list.scroll_to(list.current_position().expect("a playing row"));
+        list.clear();
+        list.set_entries(up_next_entries(&folder_queue_snapshot(200, 0)));
+
+        let window = gtk::Window::new();
+        window.set_default_size(SIDE_PANEL_WIDTH, 600);
+        window.set_child(Some(&list.scroller));
+        window.present();
+        settle_main_loop(30);
+
+        assert_eq!(
+            list.scroller.vadjustment().value(),
+            0.0,
+            "the new queue opens at its top, where its playing row is"
+        );
+        window.close();
+    });
+}
