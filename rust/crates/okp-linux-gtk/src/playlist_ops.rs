@@ -1545,21 +1545,41 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     };
 
     let (private_session, source, playback, preferences, title_update) = snapshot;
+    record_progress_sample(
+        &mut state.borrow_mut(),
+        &source,
+        &playback,
+        preferences,
+        private_session,
+        title_update,
+    );
+}
+
+/// The write half of [`save_current_progress`]: record what `playback` observed
+/// for `source` and save the history. Whether the write lands is the shared
+/// store's rule (private session, a source removed or cleared while it played).
+pub(crate) fn record_progress_sample(
+    state: &mut PlayerState,
+    source: &PlaylistItem,
+    playback: &okp_mpv::PlaybackState,
+    preferences: history::PlaybackPreferences,
+    private_session: bool,
+    title_update: okp_core::nfo_metadata::HistoryTitleUpdate,
+) {
     let position = playback.time_pos.unwrap_or(0.0);
     let duration = playback
         .duration
         .filter(|duration| duration.is_finite() && *duration > 0.0);
 
-    let mut state = state.borrow_mut();
     state.history.record_sample(
-        &source,
+        source,
         duration.map(|duration| (position, duration)),
         private_session,
         title_update,
     );
     state
         .history
-        .record_source_preferences(&source, preferences, private_session);
+        .record_source_preferences(source, preferences, private_session);
     if let Err(error) = state.history.save() {
         eprintln!("Failed to save history: {error}");
     }
@@ -1982,6 +2002,83 @@ mod queue_tests {
         let rows = state.borrow().history.search("");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source(), clip());
+    }
+
+    /// What the periodic progress save observes 10 s after the user cleared History.
+    fn progress_save(state: &Rc<RefCell<PlayerState>>, source: &PlaylistItem, at: f64) {
+        record_progress_sample(
+            &mut state.borrow_mut(),
+            source,
+            &okp_mpv::PlaybackState {
+                time_pos: Some(at),
+                duration: Some(600.0),
+                ..okp_mpv::PlaybackState::default()
+            },
+            history::PlaybackPreferences::default(),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+    }
+
+    #[test]
+    fn clearing_history_while_a_file_plays_keeps_it_out_until_it_is_opened_again() {
+        // #1042: the next progress save used to record the playing file again.
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let history_path = root.path().join("history.json");
+        let path = root.path().join("movie.mkv");
+        fs::write(&path, []).expect("test media should be written");
+        let source = PlaylistItem::Local(path.clone());
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(history_path.clone()),
+            ..PlayerState::default()
+        }));
+        load_media_path(&state, path.clone());
+        progress_save(&state, &source, 120.0);
+        assert_eq!(state.borrow().history.entry_count(), 1);
+
+        assert_eq!(
+            crate::playback::clear_history_state(&mut state.borrow_mut()).ok(),
+            Some(1)
+        );
+        progress_save(&state, &source, 130.0);
+        assert_eq!(
+            state.borrow().history.entry_count(),
+            0,
+            "a progress save after Clear must not bring the playing file back"
+        );
+        assert_eq!(
+            history::HistoryStore::open_test(history_path.clone()).entry_count(),
+            0
+        );
+
+        // Opening the file again is explicit: it records from then on.
+        load_media_path(&state, path.clone());
+        progress_save(&state, &source, 140.0);
+        assert_eq!(
+            history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
+            Some(140.0)
+        );
+    }
+
+    #[test]
+    fn clearing_an_empty_history_while_a_file_plays_keeps_it_out() {
+        // The file plays but its first progress save has not happened yet.
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let path = root.path().join("movie.mkv");
+        fs::write(&path, []).expect("test media should be written");
+        let source = PlaylistItem::Local(path.clone());
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        load_media_path(&state, path);
+
+        assert_eq!(
+            crate::playback::clear_history_state(&mut state.borrow_mut()).ok(),
+            Some(0)
+        );
+        progress_save(&state, &source, 15.0);
+        assert_eq!(state.borrow().history.entry_count(), 0);
     }
 
     #[test]

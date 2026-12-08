@@ -545,9 +545,13 @@ impl HistoryStore {
 
     /// Clear every entry and write the empty history to the file, returning how
     /// many entries went. Restores the full prior state if the write fails.
-    /// Suppresses incidental saves for `active_source` until an explicit reopen.
-    /// Clearing an empty history writes nothing, but still counts as a clear for
-    /// [`HistoryStore::was_cleared`].
+    ///
+    /// `active_source` is what plays while the user clears. Clear promises that
+    /// nothing playing comes back: its incidental saves (progress, end of file,
+    /// per-file choices, bookmarks) stay out of History until an explicit reopen.
+    /// Both shells pass their playing source, so the rule is the same on each
+    /// (#1042). Clearing an empty history writes nothing, but still suppresses the
+    /// playing source and counts as a clear for [`HistoryStore::was_cleared`].
     pub fn clear_persisted(&mut self, active_source: Option<&PlaylistItem>) -> io::Result<usize> {
         let removed = self.data.files.len();
         let Some(before) = self.clear_unsaved(active_source) else {
@@ -560,7 +564,8 @@ impl HistoryStore {
 
     /// Clear every entry in memory and persist the empty history through
     /// `write`. Restores the full prior state if `write` fails. Suppresses
-    /// incidental saves for `active_source` until an explicit reopen.
+    /// incidental saves for `active_source` until an explicit reopen, as
+    /// [`HistoryStore::clear_persisted`] does.
     pub(crate) fn clear_with(
         &mut self,
         active_source: Option<&PlaylistItem>,
@@ -578,6 +583,11 @@ impl HistoryStore {
         active_source: Option<&PlaylistItem>,
     ) -> Option<HistoryStoreSnapshot> {
         if self.data.files.is_empty() && !self.read_failed {
+            // Nothing to write, yet the playing source has not been recorded so
+            // far and must not appear right after the user cleared (#1042).
+            if let Some(source) = active_source {
+                self.recording_session.suppress(source);
+            }
             return None;
         }
         let before = self.snapshot();
@@ -1253,6 +1263,75 @@ mod tests {
         // Without an active source nothing is suppressed: the next sample records again.
         record(&mut history, "/media/movie.mkv", 130.0, 600.0, false);
         assert_eq!(history.resume_position_for_source(&source), Some(130.0));
+    }
+
+    #[test]
+    fn clearing_while_a_file_plays_keeps_it_out_until_an_explicit_reopen() {
+        // #1042: one rule for both shells. Clear promises an empty History, so the
+        // source that plays is not recorded again by its incidental saves.
+        let root = unique_temp_dir("okp-session-history-clear-active");
+        let history_path = root.path().join("history.json");
+        let playing = local("/media/movie.mkv");
+        let other = local("/media/other.mkv");
+        let mut history = HistoryStore::open_path(history_path.clone());
+        record(&mut history, "/media/movie.mkv", 120.0, 600.0, false);
+        record(&mut history, "/media/other.mkv", 60.0, 600.0, false);
+        history.save().expect("seed persisted history");
+
+        assert_eq!(history.clear_persisted(Some(&playing)).unwrap(), 2);
+        assert!(history.is_source_suppressed(&playing));
+        assert!(!history.is_source_suppressed(&other));
+
+        // The periodic progress save, the per-file choices, a bookmark and end of file.
+        let title = || HistoryTitleUpdate::Preserve;
+        history.record_sample(&playing, Some((130.0, 600.0)), false, title());
+        history.record_source_preferences(
+            &playing,
+            Preferences {
+                subtitle_delay: Some(0.5),
+                ..Preferences::default()
+            },
+            false,
+        );
+        history.add_bookmark_unsaved(&playing, 42.0, None, false);
+        history.mark_source_finished(&playing, false);
+        // An automatic reload (repeat, auto-advance) is not an explicit reopen.
+        history.begin_source_open(&playing, HistoryOpenIntent::Automatic);
+        history.record_sample(&playing, Some((10.0, 600.0)), false, title());
+        history.save().expect("save after clear");
+        assert_eq!(history.entry_count(), 0);
+        assert_eq!(HistoryStore::open_path(history_path.clone()).entry_count(), 0);
+
+        // Another file still records.
+        history.record_sample(&other, Some((30.0, 600.0)), false, title());
+        assert_eq!(history.resume_position_for_source(&other), Some(30.0));
+
+        // The user opens the cleared file again: it records from then on.
+        history.begin_source_open(&playing, HistoryOpenIntent::Explicit);
+        history.record_sample(&playing, Some((140.0, 600.0)), false, title());
+        history.save().expect("save after reopen");
+        assert_eq!(
+            HistoryStore::open_path(history_path).resume_position_for_source(&playing),
+            Some(140.0)
+        );
+    }
+
+    #[test]
+    fn clearing_an_empty_history_still_keeps_the_playing_file_out() {
+        // The file plays but has not been saved yet (the first progress save comes
+        // later): Clear reports nothing to remove and still keeps it out (#1042).
+        let mut history = unwritable_store();
+        let playing = local("/media/movie.mkv");
+
+        assert_eq!(history.clear_persisted(Some(&playing)).ok(), Some(0));
+        assert!(history.is_source_suppressed(&playing));
+        history.record_sample(
+            &playing,
+            Some((15.0, 600.0)),
+            false,
+            HistoryTitleUpdate::Preserve,
+        );
+        assert_eq!(history.entry_count(), 0);
     }
 
     #[test]
