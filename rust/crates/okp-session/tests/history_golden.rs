@@ -29,6 +29,7 @@ const CHECKED: &[&str] = &[
     "command-clear.json",
     "command-set-retention.json",
     "command-commit-trashed.json",
+    "command-open.json",
     "reply-done.json",
     "reply-unchanged.json",
     "reply-failed.json",
@@ -121,6 +122,17 @@ fn every_history_command_and_reply_matches_its_fixture() {
                 location: "/Users/example/Movies/film.mkv".to_owned(),
                 path_bytes: None,
             },
+        }),
+    );
+    golden(
+        "command-open.json",
+        command(HistoryAction::Open {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: "https://example.com/watch?v=talk".to_owned(),
+                path_bytes: None,
+            },
+            resume_from: Some(1325.5),
         }),
     );
     golden("reply-done.json", reply(HistoryActionResult::Done {}));

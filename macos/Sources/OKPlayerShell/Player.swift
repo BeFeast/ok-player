@@ -581,6 +581,16 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
+    /// A History or Continue watching reopen: like `play`, except that the session
+    /// plays a URL from its saved replay when one is valid (only this reopen does, as
+    /// on Linux).
+    func playFromHistory(_ source: MediaSource, resumeFrom: Double? = nil) {
+        guard let client else { return }
+        let result = client.dispatch(.history(action: .open(source: source, resumeFrom: resumeFrom)))
+        statusLayer.opened(result)
+        if case .rejected = result { return }
+        showOpening(OpenNotice.displayName(for: source))
+    }
     /// History's Open in Karaoke: the session opens `source` and starts karaoke for it once
     /// it has loaded, from the cache when the file's result is there.
     func playInKaraoke(_ source: MediaSource, resumeFrom: Double? = nil) {

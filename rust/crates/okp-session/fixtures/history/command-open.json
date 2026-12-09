@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "command": {
+    "history": {
+      "action": {
+        "open": {
+          "source": {
+            "kind": "url",
+            "location": "https://example.com/watch?v=talk"
+          },
+          "resume_from": 1325.5
+        }
+      }
+    }
+  }
+}
