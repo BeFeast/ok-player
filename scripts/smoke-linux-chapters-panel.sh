@@ -134,7 +134,8 @@ PY
 # 1. Embedded chapters, then their cached frames.
 "$BINARY" "$OUT_DIR/chaptered/Chaptered.mkv" >"$OUT_DIR/chaptered.log" 2>&1 &
 app_pid=$!
-wait_for_line "$OUT_DIR/chaptered.log" 40 'interaction: chapters-panel=' 'Gamma Scene' '"thumbnail":"/' || true
+# Frames arrive one by one; wait for the panel that carries the last chapter's.
+wait_for_line "$OUT_DIR/chaptered.log" 40 'interaction: chapters-panel=' 'Gamma Scene' '/chapter-0002-' || true
 stop_app
 
 # 2. No chapters: the empty state and Detect chapters, then the honest no-engine status.
