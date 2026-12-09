@@ -209,6 +209,10 @@ jobs:
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
         run: ./scripts/smoke-linux-auto-advance.sh
+      # Lyrics come from the session's lyrics coordinator (#993): a synced sidecar renders and
+      # its highlight walks the lines as the real engine plays; plain and missing sheets say so.
+      - name: Lyrics render the session view for real audio
+        run: ./scripts/smoke-linux-lyrics-session.sh
 
   deb-apt-provisioning:
     name: Debian APT provisioning gate

@@ -58,9 +58,13 @@ use okp_mpv::{
     Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+use okp_session::lyrics::{
+    LyricsLineView, LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
+};
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
+use okp_session::protocol::{AudioMetadata, MediaSource, SourceKind};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,

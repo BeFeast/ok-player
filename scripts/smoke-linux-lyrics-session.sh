@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Lyrics through the session's lyrics coordinator, end to end (#993).
+#
+# Plays three real audio files under a virtual display:
+#   1. one with a synced `.lrc` sidecar: the surface renders the session's synced view and
+#      the highlight walks the lines in order as the real engine plays;
+#   2. one with a plain (untimed) sidecar: the session's plain view, no active line;
+#   3. one without a sidecar: the session's honest empty-state message.
+# The app prints every rendered sheet as the session view's JSON and every highlight move
+# on stderr (`OKP_DEBUG_INTERACTIONS`), so the check reads what the surface rendered.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
+OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-lyrics-session-smoke}"
+if [[ "$BINARY" == */* ]]; then
+  BINARY="$(realpath -m "$BINARY")"
+fi
+OUT_DIR="$(realpath -m "$OUT_DIR")"
+
+for tool in xvfb-run dbus-run-session ffmpeg python3 realpath; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Missing required tool: $tool" >&2
+    exit 127
+  fi
+done
+
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR/music"
+
+for name in Synced Plain Missing; do
+  ffmpeg -hide_banner -loglevel error -y \
+    -f lavfi -i 'sine=frequency=440:duration=9' \
+    -metadata title="$name Song" -metadata artist="Smoke Band" \
+    -c:a flac "$OUT_DIR/music/$name.flac"
+done
+cat >"$OUT_DIR/music/Synced.lrc" <<'LRC'
+[00:00.00]First line at the start
+[00:02.50]Second line
+[00:05.00]Third line
+LRC
+printf 'Untimed one\nUntimed two\n' >"$OUT_DIR/music/Plain.lrc"
+
+if ! env xvfb-run -a --server-args='-screen 0 1280x900x24 -extension GLX -nolisten tcp' \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
+  >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+set -euo pipefail
+
+BINARY="$1"
+OUT_DIR="$2"
+
+export GDK_BACKEND=x11
+export GDK_DEBUG=no-portals
+export GSK_RENDERER=cairo
+export GIO_USE_PORTALS=0
+export GTK_USE_PORTAL=0
+export GTK_A11Y=none
+export NO_AT_BRIDGE=1
+export XDG_SESSION_TYPE=x11
+export LIBGL_ALWAYS_SOFTWARE=1
+export OKP_DISABLE_MPRIS=1
+export OKP_SKIP_UPDATE_CHECK=1
+export OKP_SKIP_OPEN_INSTALLER=1
+export OKP_SKIP_DEB_SELF_INSTALL=1
+export OKP_DEBUG_INTERACTIONS=1
+export XDG_CONFIG_HOME="$OUT_DIR/config"
+export XDG_STATE_HOME="$OUT_DIR/state"
+export XDG_CACHE_HOME="$OUT_DIR/cache"
+mkdir -p "$XDG_CONFIG_HOME/ok-player" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+cat >"$XDG_CONFIG_HOME/ok-player/settings.json" <<'JSON'
+{
+  "version": 2,
+  "playback": { "auto_advance": false, "repeat": "off", "shuffle": false },
+  "updates": { "auto_check": false }
+}
+JSON
+
+app_pid=""
+stop_app() {
+  [[ -n "$app_pid" ]] || return 0
+  kill -TERM "$app_pid" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -KILL "$app_pid" 2>/dev/null || true
+  wait "$app_pid" 2>/dev/null || true
+  app_pid=""
+}
+trap stop_app EXIT
+
+# Play one file and wait until the log holds a line containing `needle`.
+play() {
+  local name="$1" needle="$2" timeout="$3"
+  "$BINARY" "$OUT_DIR/music/$name.flac" >"$OUT_DIR/$name.log" 2>&1 &
+  app_pid=$!
+  local deadline=$((SECONDS + timeout))
+  while ((SECONDS < deadline)); do
+    grep -qF -- "$needle" "$OUT_DIR/$name.log" 2>/dev/null && break
+    kill -0 "$app_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  stop_app
+}
+
+play Synced 'interaction: lyrics-active=2' 40
+play Plain '"state":"plain"' 30
+play Missing '"state":"missing"' 30
+trap - EXIT
+
+python3 - "$OUT_DIR" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+
+
+def read(name):
+    views, active = [], []
+    for line in (out / f"{name}.log").read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("interaction: lyrics-view="):
+            views.append(json.loads(line.split("=", 1)[1]))
+        elif line.startswith("interaction: lyrics-active="):
+            active.append(int(line.split("=", 1)[1]))
+    return views, active
+
+
+failures = []
+views, active = read("Synced")
+synced = [view for view in views if view["state"] == "synced"]
+if not synced:
+    failures.append(f"the synced sheet never rendered: {[view['state'] for view in views]}")
+else:
+    view = synced[0]
+    texts = [line["text"] for line in view["lines"]]
+    if texts != ["First line at the start", "Second line", "Third line"]:
+        failures.append(f"synced lines: {texts}")
+    if view["header"] != "LYRICS" or not view["source"]["location"].endswith("/Synced.flac"):
+        failures.append(f"synced header/source: {view['header']!r} {view['source']}")
+    if active[:3] != [0, 1, 2]:
+        failures.append(f"the highlight did not walk the lines in order: {active}")
+if any(view["state"] not in ("loading", "synced") for view in views):
+    failures.append(f"unexpected states for the synced file: {[view['state'] for view in views]}")
+
+views, active = read("Plain")
+plain = [view for view in views if view["state"] == "plain"]
+if not plain:
+    failures.append("the plain sheet never rendered")
+else:
+    view = plain[0]
+    if [line["text"] for line in view["lines"]] != ["Untimed one", "Untimed two"]:
+        failures.append(f"plain lines: {view['lines']}")
+    if view["header"] != "LYRICS · NOT SYNCED":
+        failures.append(f"plain header: {view['header']!r}")
+    if active:
+        failures.append(f"a plain sheet got an active line: {active}")
+
+views, _ = read("Missing")
+missing = [view for view in views if view["state"] == "missing"]
+if not missing:
+    failures.append("the missing-sheet state never rendered")
+elif missing[0]["message"] != "No lyrics found for this track" or missing[0]["lines"]:
+    failures.append(f"missing state: {missing[0]}")
+
+(out / "results.txt").write_text("\n".join(failures) + "\n" if failures else "pass\n", encoding="utf-8")
+if failures:
+    print("\n".join(failures), file=sys.stderr)
+    raise SystemExit(1)
+print("lyrics session smoke: pass")
+PY
+SMOKE
+then
+  echo "--- session log ---" >&2
+  tail -60 "$OUT_DIR/session.log" >&2
+  for log in Synced Plain Missing; do
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'interaction: lyrics|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+  done
+  exit 1
+fi
+
+tail -5 "$OUT_DIR/session.log"
