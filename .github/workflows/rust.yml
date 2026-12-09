@@ -209,6 +209,10 @@ jobs:
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
         run: ./scripts/smoke-linux-auto-advance.sh
+      # Screenshots go through the session's screenshot coordinator (#993): C saves the paused
+      # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
+      - name: Screenshots save and copy through the session coordinator
+        run: ./scripts/smoke-linux-screenshots-session.sh
 
   deb-apt-provisioning:
     name: Debian APT provisioning gate

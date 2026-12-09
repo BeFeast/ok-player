@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
@@ -61,6 +62,7 @@ use okp_mpv::{
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
+use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -247,6 +249,29 @@ static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
 static MPRIS_APP_ICON_ART_URL: OnceLock<Option<String>> = OnceLock::new();
 static LINUX_RENDERER_MODE: OnceLock<LinuxRendererMode> = OnceLock::new();
 
+/// The session screenshot coordinator, polled on the shell's own tick (no wake-up needed).
+struct ShellScreenshots(SessionScreenshots);
+
+impl Default for ShellScreenshots {
+    fn default() -> Self {
+        Self(SessionScreenshots::new(Arc::new(|| {}), None))
+    }
+}
+
+impl Deref for ShellScreenshots {
+    type Target = SessionScreenshots;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ShellScreenshots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 #[derive(Default)]
 struct PlayerState {
     mpv: Option<Mpv>,
@@ -306,6 +331,9 @@ struct PlayerState {
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
     screenshot_jobs: screenshots::ScreenshotJobs,
+    // Saved and clipboard screenshots: okp-session's coordinator owns staging, freshness,
+    // encoding and publication; this shell only sends `screenshot-raw` and presents.
+    screenshots: ShellScreenshots,
     feedback_window: glib::WeakRef<gtk::Window>,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,

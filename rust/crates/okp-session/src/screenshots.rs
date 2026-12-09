@@ -1,5 +1,11 @@
 //! Portable screenshot capture lifecycle, staging/publication coordination,
 //! and persisted screenshot settings projection.
+//!
+//! [`SessionScreenshots`] is also the shell-facing coordinator for a shell that drives
+//! its own engine (Linux GTK): the shell starts a capture, drives [`SessionScreenshots::poll`]
+//! on its own tick with a closure that sends libmpv's `screenshot-raw`, routes the
+//! engine's replies back, and presents the [`ScreenshotEvent`]s (toast, clipboard). The
+//! session owns staging, freshness checks, encoding and the never-overwriting publication.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -139,7 +145,9 @@ pub enum ScreenshotEvent {
     SettingsChanged {},
 }
 
-pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
+/// Called from a worker thread when a background step finished and [`SessionScreenshots::poll`]
+/// has news. A shell that polls on its own tick can pass a no-op.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug)]
 struct ClipboardCaptureTarget {
@@ -179,7 +187,7 @@ enum WorkerResult {
 /// Coordinates off-thread screenshot preparation, stale-frame validation,
 /// libmpv async dispatch/reply correlation, atomic publication, and clipboard
 /// staging cleanup.
-pub(crate) struct SessionScreenshots {
+pub struct SessionScreenshots {
     waker: Waker,
     staging_root: Option<PathBuf>,
     next_id: AtomicU64,
@@ -190,7 +198,10 @@ pub(crate) struct SessionScreenshots {
 }
 
 impl SessionScreenshots {
-    pub(crate) fn new(waker: Waker, staging_root: Option<PathBuf>) -> Self {
+    /// A coordinator staging captures under `staging_root` (`None`: the runtime or
+    /// per-user temporary directory).
+    #[must_use]
+    pub fn new(waker: Waker, staging_root: Option<PathBuf>) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             waker,
@@ -207,7 +218,9 @@ impl SessionScreenshots {
         SCREENSHOT_REQUEST_ID_BASE + self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) fn start_saved(
+    /// Start a saved screenshot of the current frame into `directory`; the outcome arrives
+    /// through [`Self::poll`] as `Saved`, `Canceled` or `Failed` with the returned id.
+    pub fn start_saved(
         &self,
         directory: PathBuf,
         media_path: Option<PathBuf>,
@@ -236,7 +249,9 @@ impl SessionScreenshots {
         request_id
     }
 
-    pub(crate) fn start_clipboard(&self, request_context: SavedCaptureContext) -> u64 {
+    /// Start a clean frame capture for the clipboard; the outcome arrives through
+    /// [`Self::poll`] as `ClipboardReady`, `Canceled` or `Failed` with the returned id.
+    pub fn start_clipboard(&self, request_context: SavedCaptureContext) -> u64 {
         let request_id = self.allocate_request_id();
         let sender = self.sender.clone();
         let waker = Arc::clone(&self.waker);
@@ -257,6 +272,24 @@ impl SessionScreenshots {
     pub(crate) fn poll(
         &mut self,
         engine: &dyn Engine,
+        current_context: Option<SavedCaptureContext>,
+    ) -> Vec<ScreenshotEvent> {
+        self.poll_with(
+            &mut |include_subtitles, request_id| {
+                engine.screenshot_raw(include_subtitles, request_id)
+            },
+            current_context,
+        )
+    }
+
+    /// Apply finished background steps. A prepared capture that is still fresh against
+    /// `current_context` (`None`: nothing is loaded) is sent to the engine through
+    /// `screenshot_raw(include_subtitles, request_id)`, which must issue libmpv's
+    /// `screenshot-raw` with `request_id` as its reply userdata; its reply then goes to
+    /// [`Self::handle_raw_screenshot_reply`] or [`Self::handle_command_reply`].
+    pub fn poll_with(
+        &mut self,
+        screenshot_raw: &mut dyn FnMut(bool, u64) -> Result<(), String>,
         current_context: Option<SavedCaptureContext>,
     ) -> Vec<ScreenshotEvent> {
         let mut events = Vec::new();
@@ -281,7 +314,7 @@ impl SessionScreenshots {
                         continue;
                     }
                     let include_subtitles = target.mode.include_subtitles();
-                    match engine.screenshot_raw(include_subtitles, request_id) {
+                    match screenshot_raw(include_subtitles, request_id) {
                         Ok(()) => {
                             self.pending_engine
                                 .insert(request_id, PendingEngineCapture::Saved(target));
@@ -321,7 +354,7 @@ impl SessionScreenshots {
                         });
                         continue;
                     }
-                    match engine.screenshot_raw(false, request_id) {
+                    match screenshot_raw(false, request_id) {
                         Ok(()) => {
                             self.pending_engine
                                 .insert(request_id, PendingEngineCapture::Clipboard(target));
@@ -402,8 +435,9 @@ impl SessionScreenshots {
     /// screenshot. Successful `screenshot-raw` commands arrive as
     /// `MpvEvent::ScreenshotRawReply`; a plain `CommandReply` for a screenshot
     /// therefore indicates either a libmpv error (`error < 0`) or a missing pixel
-    /// payload and fails explicitly so no capture hangs.
-    pub(crate) fn handle_command_reply(
+    /// payload and fails explicitly so no capture hangs. `None` when the id is not a
+    /// screenshot of this coordinator.
+    pub fn handle_command_reply(
         &mut self,
         request_id: u64,
         error: i32,
@@ -435,7 +469,9 @@ impl SessionScreenshots {
     /// Consume a libmpv `ScreenshotRawReply` carrying `bgr0` pixels for an
     /// in-flight screenshot. Validates capture freshness on the session thread,
     /// then encodes and publishes (or stages for clipboard) on a worker thread.
-    pub(crate) fn handle_raw_screenshot_reply(
+    /// `None` when the id is not a screenshot of this coordinator; `Some(None)` when the
+    /// outcome follows through [`Self::poll_with`].
+    pub fn handle_raw_screenshot_reply(
         &mut self,
         request_id: u64,
         frame: RawScreenshot,
@@ -522,7 +558,7 @@ impl SessionScreenshots {
     }
 
     /// Remove the staged clipboard PNG once the shell has copied (or rejected) it.
-    pub(crate) fn consume_clipboard(&mut self, request_id: u64) -> bool {
+    pub fn consume_clipboard(&mut self, request_id: u64) -> bool {
         if let Some(path) = self.ready_clipboard.remove(&request_id) {
             remove_temporary_capture(&path);
             true
@@ -532,7 +568,7 @@ impl SessionScreenshots {
     }
 
     /// Clean up any in-flight or unconsumed staged temporary files on shutdown.
-    pub(crate) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         for (_, capture) in self.pending_engine.drain() {
             match capture {
                 PendingEngineCapture::Saved(target) => remove_temporary_capture(&target.temp_path),

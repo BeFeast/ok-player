@@ -2549,6 +2549,9 @@ pub(crate) fn drain_mpv_events(
             MpvEvent::CommandReply { request_id, error } => {
                 complete_screenshot_capture(state, status_toast, request_id, error);
             }
+            MpvEvent::ScreenshotRawReply { request_id, frame } => {
+                complete_raw_screenshot(state, status_toast, request_id, frame);
+            }
             _ => {}
         }
     }

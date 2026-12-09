@@ -418,7 +418,7 @@ pub(crate) fn settings_screenshot_section(
     let configured_directory = state.borrow().settings.screenshot_directory();
     let displayed_directory = configured_directory
         .clone()
-        .unwrap_or_else(screenshots::default_screenshot_dir);
+        .unwrap_or_else(okp_core::screenshot::default_screenshot_dir);
     let (directory_row, directory_label) =
         settings_value_row_with_label("Save folder", &displayed_directory.to_string_lossy());
 
@@ -448,7 +448,7 @@ pub(crate) fn settings_screenshot_section(
     let reset_toast = status_toast;
     let reset_label = directory_label;
     reset.connect_clicked(move |button| {
-        let default_directory = screenshots::default_screenshot_dir();
+        let default_directory = okp_core::screenshot::default_screenshot_dir();
         let saved = {
             let mut state = reset_state.borrow_mut();
             state.settings.set_screenshot_directory(None);
@@ -489,7 +489,7 @@ fn open_screenshot_folder_dialog(
         .borrow()
         .settings
         .screenshot_directory()
-        .unwrap_or_else(screenshots::default_screenshot_dir);
+        .unwrap_or_else(okp_core::screenshot::default_screenshot_dir);
     let _ = dialog.set_current_folder(Some(&gtk::gio::File::for_path(current)));
 
     dialog.connect_response(move |dialog, response| {
