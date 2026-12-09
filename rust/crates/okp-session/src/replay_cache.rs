@@ -1,27 +1,34 @@
-//! Portable replay-cache coordinator and background downloader for [`crate::Session`].
+//! Portable replay-cache coordinator and background downloader for [`crate::Session`]
+//! and for a shell that plays through its own engine (Linux GTK, #993).
 //!
-//! All eligibility, capacity enforcement, pin accounting, privacy suppression,
-//! direct HTTP(S) downloads, and safe `yt-dlp` process-group downloads live here
-//! and in [`okp_core::replay_cache`]. Native shells only render [`ReplayCacheView`]
-//! and dispatch [`ReplayCacheAction`].
+//! All eligibility, capacity enforcement, pin accounting, privacy suppression and
+//! safe `yt-dlp` process-group downloads live here and in [`okp_core::replay_cache`].
+//! The behaviour is the Linux player's: every public HTTP(S) video the user opens is
+//! saved through `yt-dlp`, and without `yt-dlp` nothing is saved and the status says
+//! so. The size limit is a safety bound only.
+//!
+//! A session shell renders [`ReplayCacheView`] and dispatches [`ReplayCacheAction`].
+//! A shell with its own engine keeps one [`SessionReplayCache`]: it offers each opened
+//! URL ([`SessionReplayCache::offer_stream`]), polls it with what its engine plays
+//! ([`SessionReplayCache::poll`]), shows [`SessionReplayCache::status_label`], and
+//! asks it for a cached copy when History reopens a URL ([`SessionReplayCache::acquire`]).
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, MediaDownloadEvent, MediaDownloadOutcome,
-    MediaDownloadRequest,
+    MediaDownloadRequest, is_public_http_url,
 };
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
-    self, AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES,
-    ReplayCache, ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, format_byte_size,
-    is_direct_replay_eligible, replay_cache_limit_options,
+    AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCache,
+    ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, format_byte_size,
+    replay_cache_limit_options,
 };
-use okp_core::url_resolver;
 use serde::{Deserialize, Serialize};
 
 use crate::media_download::{DownloadControl, Notify, push_event, run_yt_dlp_download};
@@ -134,7 +141,7 @@ impl InternalStatus {
 
     fn label(&self) -> String {
         match self {
-            Self::Idle => "Ready for eligible online videos".to_owned(),
+            Self::Idle => "Ready for eligible public videos".to_owned(),
             Self::Disabled => "Replay cache is off".to_owned(),
             Self::Private => "Paused for private session".to_owned(),
             Self::ToolUnavailable => "yt-dlp is not installed".to_owned(),
@@ -170,13 +177,15 @@ struct ActiveReplayDownload {
     worker: Option<JoinHandle<()>>,
 }
 
-/// Session-owned replay cache runtime: policy, lazy storage, background
-/// downloads, eviction, and view projection.
-pub(crate) struct SessionReplayCache {
+/// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
+/// eviction, and view projection.
+pub struct SessionReplayCache {
     root: Option<PathBuf>,
     enabled: bool,
     capacity_bytes: u64,
     private_session: bool,
+    /// The `yt-dlp` that saves replays. Without it nothing is saved.
+    yt_dlp: Option<PathBuf>,
     cache: Option<ReplayCache>,
     cache_open_attempted: bool,
     candidate: Option<StreamCandidate>,
@@ -197,32 +206,35 @@ pub(crate) struct SessionReplayCache {
     rejected: HashSet<(String, Option<String>)>,
 }
 
-pub(crate) struct PollOutcome {
-    pub(crate) changed: bool,
-    pub(crate) notices: Vec<String>,
+/// What one [`SessionReplayCache::poll`] did.
+pub struct PollOutcome {
+    /// Status, progress or storage changed: a shown status needs refreshing.
+    pub changed: bool,
+    /// Notices to show the user, in order.
+    pub notices: Vec<String>,
 }
 
 impl SessionReplayCache {
-    pub(crate) fn new(
+    /// A replay cache under `<cache_dir>/replay-cache`. `yt_dlp` is the executable that
+    /// saves replays (see [`Self::set_yt_dlp`]); `notify` is called from download
+    /// workers when an event is waiting for [`Self::poll`].
+    pub fn new(
         cache_dir: Option<PathBuf>,
         enabled: bool,
         capacity_bytes: u64,
+        yt_dlp: Option<PathBuf>,
         notify: Notify,
     ) -> Self {
         let capacity_bytes = capacity_bytes.clamp(
             MIN_REPLAY_CACHE_CAPACITY_BYTES,
             MAX_REPLAY_CACHE_CAPACITY_BYTES,
         );
-        let status = if enabled {
-            InternalStatus::Idle
-        } else {
-            InternalStatus::Disabled
-        };
-        Self {
+        let mut cache = Self {
             root: cache_dir.map(|dir| dir.join("replay-cache")),
             enabled,
             capacity_bytes,
             private_session: false,
+            yt_dlp,
             cache: None,
             cache_open_attempted: false,
             candidate: None,
@@ -231,32 +243,76 @@ impl SessionReplayCache {
             notify,
             staging_sequence: unix_now_u64(),
             next_job_id: 1,
-            status,
+            status: InternalStatus::Idle,
             ineligible_generation: None,
             last_notice: None,
             acquired: None,
             rejected: HashSet::new(),
-        }
+        };
+        cache.status = cache.resting_status();
+        cache
     }
 
     #[must_use]
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
     #[must_use]
-    pub(crate) fn capacity_bytes(&self) -> u64 {
+    pub fn capacity_bytes(&self) -> u64 {
         self.capacity_bytes
+    }
+
+    /// The status with nothing downloading: the policy that stops caching, a missing
+    /// `yt-dlp`, or ready.
+    fn resting_status(&self) -> InternalStatus {
+        if self.private_session {
+            InternalStatus::Private
+        } else if !self.enabled {
+            InternalStatus::Disabled
+        } else if self.yt_dlp.is_none() {
+            InternalStatus::ToolUnavailable
+        } else {
+            InternalStatus::Idle
+        }
+    }
+
+    /// Set the `yt-dlp` that saves replays, or `None` when it is not installed. Returns
+    /// true when the shown status changed.
+    pub fn set_yt_dlp(&mut self, executable: Option<PathBuf>) -> bool {
+        if self.yt_dlp == executable {
+            return false;
+        }
+        self.yt_dlp = executable;
+        if self.active.is_none()
+            && matches!(
+                self.status,
+                InternalStatus::Idle | InternalStatus::ToolUnavailable
+            )
+        {
+            let next = self.resting_status();
+            if next != self.status {
+                self.status = next;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `yt-dlp` that saves replays, if one is installed.
+    #[must_use]
+    pub fn yt_dlp(&self) -> Option<&Path> {
+        self.yt_dlp.as_deref()
     }
 
     /// Update the enabled flag. Turning off immediately cancels active downloads
     /// and disarms any pending candidate.
-    pub(crate) fn set_enabled(&mut self, enabled: bool) -> bool {
+    pub fn set_enabled(&mut self, enabled: bool) -> bool {
         let changed = self.enabled != enabled;
         self.enabled = enabled;
         if enabled {
-            if !self.private_session && matches!(self.status, InternalStatus::Disabled) {
-                self.status = InternalStatus::Idle;
+            if !self.private_session {
+                self.status = self.resting_status();
             }
             self.last_notice = Some("Replay cache on".to_owned());
         } else {
@@ -272,7 +328,7 @@ impl SessionReplayCache {
 
     /// Update the cache capacity and immediately evict oldest unpinned entries
     /// from existing on-disk storage when present.
-    pub(crate) fn set_capacity(&mut self, max_bytes: u64) -> Result<usize, String> {
+    pub fn set_capacity(&mut self, max_bytes: u64) -> Result<usize, String> {
         if !(MIN_REPLAY_CACHE_CAPACITY_BYTES..=MAX_REPLAY_CACHE_CAPACITY_BYTES).contains(&max_bytes)
         {
             return Err("Replay cache limit must be between 1 byte and 50 GiB.".to_owned());
@@ -306,7 +362,7 @@ impl SessionReplayCache {
 
     /// Pause or resume replay caching for Private Session. Never opens or writes
     /// to disk while Private Session is active.
-    pub(crate) fn set_private(&mut self, private: bool) -> bool {
+    pub fn set_private(&mut self, private: bool) -> bool {
         if self.private_session == private {
             return false;
         }
@@ -314,31 +370,30 @@ impl SessionReplayCache {
         if private {
             self.candidate = None;
             self.cancel_active();
-            self.status = InternalStatus::Private;
-        } else {
-            self.status = if self.enabled {
-                InternalStatus::Idle
-            } else {
-                InternalStatus::Disabled
-            };
         }
+        self.status = self.resting_status();
         true
     }
 
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.private_session
+    }
+
     /// Called when the active media source is replaced or closed.
-    pub(crate) fn source_changed(&mut self) {
+    pub fn source_changed(&mut self) {
         self.candidate = None;
         self.ineligible_generation = None;
     }
 
-    /// Arm an eligible online URL so `poll` can start a background download once
-    /// playback proves a finite on-demand duration.
-    pub(crate) fn offer_stream(
+    /// Arm a URL the user opened so `poll` can start a background download once
+    /// playback proves a finite on-demand duration. `yt-dlp` decides what it can save:
+    /// it rejects live streams and playlists before writing anything.
+    pub fn offer_stream(
         &mut self,
         url: String,
         source_generation: u64,
         format_selector: Option<String>,
-        yt_dlp_available: bool,
     ) {
         self.candidate = None;
         self.ineligible_generation = None;
@@ -350,21 +405,16 @@ impl SessionReplayCache {
             self.status = InternalStatus::Disabled;
             return;
         }
-        let needs_extractor = url_resolver::needs_yt_dlp(&url);
-        if needs_extractor {
-            if !yt_dlp_available {
-                self.status = InternalStatus::ToolUnavailable;
-                return;
-            }
-        } else if !is_direct_replay_eligible(&url) {
-            self.ineligible_generation = Some(source_generation);
-            if self.active.is_none() {
-                self.status = InternalStatus::Idle;
-            }
+        if self.yt_dlp.is_none() {
+            self.status = InternalStatus::ToolUnavailable;
             return;
         }
         if self.active.is_none() {
             self.status = InternalStatus::Idle;
+        }
+        if !is_public_http_url(&url) {
+            self.ineligible_generation = Some(source_generation);
+            return;
         }
         if self
             .rejected
@@ -380,14 +430,16 @@ impl SessionReplayCache {
     }
 
     /// Attempt to acquire a valid, pinned local replay for `source_url`.
-    /// Never opens or touches disk during Private Session or when disabled or
-    /// when the cache directory does not exist yet.
-    pub(crate) fn acquire(
+    /// Never opens or touches disk during Private Session or when the cache
+    /// directory does not exist yet. A copy saved earlier stays usable while
+    /// caching is off (Save video reuses it, as on Linux); a caller that only
+    /// plays from the cache while it is on checks [`Self::is_enabled`].
+    pub fn acquire(
         &mut self,
         source_url: &str,
         format_selector: Option<&str>,
     ) -> Option<AcquiredReplay> {
-        if self.private_session || !self.enabled {
+        if self.private_session {
             return None;
         }
         if self.cache.is_none() && self.root.as_ref().is_none_or(|root| !root.is_dir()) {
@@ -414,7 +466,7 @@ impl SessionReplayCache {
 
     /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
     /// re-caching the refused selection for the rest of the session.
-    pub(crate) fn invalidate(&mut self, source_url: &str) {
+    pub fn invalidate(&mut self, source_url: &str) {
         let selector = self
             .acquired
             .take()
@@ -434,7 +486,7 @@ impl SessionReplayCache {
     }
 
     /// Cancel an active background download, returning true if one was running.
-    pub(crate) fn cancel_active(&mut self) -> bool {
+    pub fn cancel_active(&mut self) -> bool {
         let Some(active) = self.active.as_ref() else {
             return false;
         };
@@ -446,10 +498,8 @@ impl SessionReplayCache {
     }
 
     /// Remove all unpinned owned replay files and abandoned partials without
-    /// touching pinned active files or non-owned files.
-    pub(crate) fn clear(&mut self) -> Result<String, String> {
-        self.candidate = None;
-        self.cancel_active();
+    /// touching pinned active files, a download in progress, or non-owned files.
+    pub fn clear(&mut self) -> Result<String, String> {
         if self.cache.is_none() && self.root.as_ref().is_none_or(|root| !root.is_dir()) {
             let notice = "Replay cache was already empty".to_owned();
             self.last_notice = Some(notice.clone());
@@ -475,22 +525,20 @@ impl SessionReplayCache {
                 if pinned == 1 { "" } else { "s" }
             ),
         };
-        if !self.private_session && self.enabled && self.active.is_none() {
-            self.status = InternalStatus::Idle;
-        }
         self.last_notice = Some(notice.clone());
         Ok(notice)
     }
 
-    /// Drive candidate admission and drain background worker events.
-    pub(crate) fn poll(
+    /// Drive candidate admission and drain background worker events. `current_url`
+    /// is the URL the engine plays for `source_generation`; `is_live` is true when the
+    /// source is already known to be live.
+    pub fn poll(
         &mut self,
         source_generation: u64,
         current_url: Option<&str>,
         duration: Option<f64>,
         playing: bool,
         is_live: bool,
-        yt_dlp_executable: Option<PathBuf>,
     ) -> PollOutcome {
         let before_status = self.status.clone();
         let before_active = self.active.is_some();
@@ -505,14 +553,7 @@ impl SessionReplayCache {
                 InternalStatus::Disabled
             };
         } else {
-            if self.try_start(
-                source_generation,
-                current_url,
-                duration,
-                playing,
-                is_live,
-                yt_dlp_executable,
-            ) {
+            if self.try_start(source_generation, current_url, duration, playing, is_live) {
                 changed = true;
             }
         }
@@ -533,10 +574,30 @@ impl SessionReplayCache {
         PollOutcome { changed, notices }
     }
 
+    /// The URL armed for a background save, if any.
+    #[must_use]
+    pub fn armed_url(&self) -> Option<&str> {
+        self.candidate
+            .as_ref()
+            .map(|candidate| candidate.url.as_str())
+    }
+
+    /// The status line Settings shows.
+    #[must_use]
+    pub fn status_label(&self) -> String {
+        self.status.label()
+    }
+
+    /// True while a replay is downloading (Cancel applies).
+    #[must_use]
+    pub fn is_downloading(&self) -> bool {
+        matches!(self.status, InternalStatus::Downloading { .. })
+    }
+
     /// Project current replay-cache status, coverage, and storage without
     /// creating directories or mutating on-disk state.
     #[must_use]
-    pub(crate) fn view(
+    pub fn view(
         &self,
         current_source: Option<&PlaylistItem>,
         current_generation: u64,
@@ -563,7 +624,7 @@ impl SessionReplayCache {
                     ReplayCacheSourceState::Caching
                 } else if self.has_cached_entry(url, current_format_selector) {
                     ReplayCacheSourceState::CachedReady
-                } else if !is_direct_replay_eligible(url) && !url_resolver::needs_yt_dlp(url) {
+                } else if !is_public_http_url(url) {
                     ReplayCacheSourceState::ExcludedIneligible
                 } else {
                     ReplayCacheSourceState::StreamingMiss
@@ -642,7 +703,7 @@ impl SessionReplayCache {
     }
 
     /// Cancel any active download, wait for the worker thread, and clean up staging.
-    pub(crate) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         self.candidate = None;
         if let Some(mut active) = self.active.take() {
             active.control.cancel();
@@ -712,7 +773,6 @@ impl SessionReplayCache {
         duration: Option<f64>,
         playing: bool,
         is_live: bool,
-        yt_dlp_executable: Option<PathBuf>,
     ) -> bool {
         if self.active.is_some() || !playing {
             return false;
@@ -738,23 +798,10 @@ impl SessionReplayCache {
             return false;
         }
 
-        let needs_extractor = url_resolver::needs_yt_dlp(&candidate.url);
-        let extractor_bin = if needs_extractor {
-            match yt_dlp_executable {
-                Some(path) => Some(path),
-                None => {
-                    self.candidate = None;
-                    self.status = InternalStatus::ToolUnavailable;
-                    return true;
-                }
-            }
-        } else {
-            if !is_direct_replay_eligible(&candidate.url) {
-                self.candidate = None;
-                self.ineligible_generation = Some(source_generation);
-                return true;
-            }
-            None
+        let Some(executable) = self.yt_dlp.clone() else {
+            self.candidate = None;
+            self.status = InternalStatus::ToolUnavailable;
+            return true;
         };
 
         if self.has_cached_entry(&candidate.url, candidate.format_selector.as_deref()) {
@@ -786,7 +833,7 @@ impl SessionReplayCache {
             Err(error) => {
                 eprintln!("Failed to prepare replay download: {error}");
                 self.status =
-                    InternalStatus::Error("Replay cache is full with active files".to_owned());
+                    InternalStatus::Error("Replay cache could not prepare a download".to_owned());
                 self.candidate = None;
                 return true;
             }
@@ -822,25 +869,14 @@ impl SessionReplayCache {
         let spawned = thread::Builder::new()
             .name(format!("okp-replay-dl-{}", job_id.0))
             .spawn(move || {
-                let outcome = if let Some(executable) = extractor_bin {
-                    run_yt_dlp_download(
-                        job_id,
-                        &request,
-                        &executable,
-                        &worker_control,
-                        &events,
-                        &notify,
-                    )
-                } else {
-                    replay_cache::download_direct_http_media(
-                        &request,
-                        job_id,
-                        &worker_control.cancelled,
-                        &mut |progress| {
-                            push_event(&events, &notify, MediaDownloadEvent::Progress(progress));
-                        },
-                    )
-                };
+                let outcome = run_yt_dlp_download(
+                    job_id,
+                    &request,
+                    &executable,
+                    &worker_control,
+                    &events,
+                    &notify,
+                );
                 push_event(
                     &events,
                     &notify,
@@ -922,20 +958,12 @@ impl SessionReplayCache {
                                     self.last_notice = Some("Replay ready for History".to_owned());
                                     notices.push("Replay ready for History".to_owned());
                                 }
-                                Some(Err(error)) => {
-                                    eprintln!("Failed to promote replay download: {error}");
-                                    let message = if error.to_string().contains("capacity")
-                                        || error.to_string().contains("size")
-                                    {
-                                        "Exceeds replay cache limit".to_owned()
-                                    } else {
-                                        "Downloaded replay could not be stored".to_owned()
-                                    };
-                                    self.last_notice = Some(message.clone());
-                                    self.status = InternalStatus::Error(message);
-                                }
-                                None => {
-                                    let message = "Replay cache storage is unavailable".to_owned();
+                                failed => {
+                                    if let Some(Err(error)) = failed {
+                                        eprintln!("Failed to promote replay download: {error}");
+                                    }
+                                    let message =
+                                        "Downloaded replay could not be stored".to_owned();
                                     self.last_notice = Some(message.clone());
                                     self.status = InternalStatus::Error(message);
                                 }
@@ -955,11 +983,7 @@ impl SessionReplayCache {
                         MediaDownloadOutcome::Failed { message } => {
                             self.abandon(active.staging);
                             eprintln!("Replay download failed: {message}");
-                            let display = if message.contains("limit") {
-                                "Exceeds replay cache limit".to_owned()
-                            } else {
-                                "Replay download did not complete".to_owned()
-                            };
+                            let display = "Replay download did not complete".to_owned();
                             self.last_notice = Some(display.clone());
                             self.status = InternalStatus::Error(display);
                         }
@@ -1023,28 +1047,234 @@ fn cache_owner_alive(_pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    fn cache_with(root: &Path, yt_dlp: Option<&str>) -> SessionReplayCache {
+        SessionReplayCache::new(
+            Some(root.to_path_buf()),
+            true,
+            1024 * 1024,
+            yt_dlp.map(PathBuf::from),
+            Arc::new(|| {}),
+        )
+    }
+
     #[test]
     fn a_refused_cached_selection_is_not_armed_again_this_session() {
         let root = tempfile::tempdir().expect("cache dir");
-        let mut cache = SessionReplayCache::new(
-            Some(root.path().to_path_buf()),
-            true,
-            MIN_REPLAY_CACHE_CAPACITY_BYTES,
-            Arc::new(|| {}),
-        );
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
         let url = "https://example.com/clip.mp4";
 
-        cache.offer_stream(url.to_owned(), 1, None, false);
+        cache.offer_stream(url.to_owned(), 1, None);
         assert!(cache.candidate.is_some(), "a direct clip is armed at first");
 
         cache.invalidate(url);
-        cache.offer_stream(url.to_owned(), 2, None, false);
+        cache.offer_stream(url.to_owned(), 2, None);
         assert!(
             cache.candidate.is_none(),
             "the refused selection must not re-cache"
         );
 
-        cache.offer_stream("https://example.com/other.mp4".to_owned(), 3, None, false);
+        cache.offer_stream("https://example.com/other.mp4".to_owned(), 3, None);
         assert!(cache.candidate.is_some(), "other URLs are unaffected");
+    }
+
+    /// The Linux player's scope: with `yt-dlp` every public HTTP(S) URL is a candidate,
+    /// pages and direct files alike, manifests included (`yt-dlp` rejects live ones).
+    #[test]
+    fn with_yt_dlp_every_public_url_is_armed() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
+        assert_eq!(cache.status_label(), "Ready for eligible public videos");
+        for url in [
+            "https://www.youtube.com/watch?v=okvod12345",
+            "https://cdn.example.test/clip.mp4",
+            "https://cdn.example.test/vod/index.m3u8",
+            "https://vimeo.com/123456",
+        ] {
+            cache.offer_stream(url.to_owned(), 1, None);
+            assert_eq!(
+                cache.candidate.as_ref().map(|c| c.url.as_str()),
+                Some(url),
+                "{url}"
+            );
+        }
+        for url in [
+            "file:///tmp/local.mp4",
+            "https://user:pass@cdn.example.test/clip.mp4",
+        ] {
+            cache.offer_stream(url.to_owned(), 2, None);
+            assert!(cache.candidate.is_none(), "{url}");
+        }
+        assert_eq!(cache.status_label(), "Ready for eligible public videos");
+    }
+
+    /// The Linux player's «yt-dlp is not installed» cases: from the start and for every
+    /// URL, page or direct file, while the cache is on and the session is not private.
+    #[test]
+    fn without_yt_dlp_nothing_is_armed_and_the_status_says_so() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), None);
+        assert_eq!(cache.status_label(), "yt-dlp is not installed");
+        for url in [
+            "https://www.youtube.com/watch?v=okvod12345",
+            "https://cdn.example.test/clip.mp4",
+        ] {
+            cache.offer_stream(url.to_owned(), 1, None);
+            assert!(cache.candidate.is_none(), "{url}");
+            assert_eq!(cache.status_label(), "yt-dlp is not installed");
+        }
+
+        cache.set_enabled(false);
+        assert_eq!(cache.status_label(), "Replay cache is off");
+        cache.set_enabled(true);
+        assert_eq!(cache.status_label(), "yt-dlp is not installed");
+        cache.set_private(true);
+        assert_eq!(cache.status_label(), "Paused for private session");
+        cache.set_private(false);
+        assert_eq!(cache.status_label(), "yt-dlp is not installed");
+
+        assert!(cache.set_yt_dlp(Some(PathBuf::from("/usr/bin/yt-dlp"))));
+        assert_eq!(cache.status_label(), "Ready for eligible public videos");
+        cache.offer_stream("https://cdn.example.test/clip.mp4".to_owned(), 2, None);
+        assert!(cache.candidate.is_some());
+        assert!(cache.set_yt_dlp(None));
+        assert_eq!(cache.status_label(), "yt-dlp is not installed");
+    }
+
+    #[test]
+    fn switched_stream_remains_eligible_when_previous_download_finishes() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let url = "https://example.com/current";
+        let previous = {
+            let store = cache.open_cache().expect("cache opens");
+            let completed = store.begin_download(url, DownloadJobId(1)).unwrap();
+            let file = completed
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            std::fs::write(&file, b"complete").unwrap();
+            store
+                .complete_download(
+                    completed,
+                    okp_core::media_download::DownloadedMedia::new(file, 8).unwrap(),
+                    1,
+                )
+                .unwrap();
+            store
+                .begin_download("https://example.com/previous", DownloadJobId(2))
+                .unwrap()
+        };
+        cache.active = Some(ActiveReplayDownload {
+            job_id: DownloadJobId(2),
+            url: "https://example.com/previous".to_owned(),
+            staging: previous,
+            control: Arc::new(DownloadControl::default()),
+            worker: None,
+        });
+        cache.source_changed();
+        cache.offer_stream(url.into(), 7, None);
+        cache.try_start(7, Some(url), Some(30.0), true, false);
+        assert_eq!(cache.active.as_ref().unwrap().job_id, DownloadJobId(2));
+        let previous = cache.active.take().unwrap();
+        cache.abandon(previous.staging);
+        cache.poll(7, Some(url), Some(30.0), true, false);
+        assert_eq!(cache.status_label(), "Replay ready for History");
+        assert!(cache.candidate.is_none());
+    }
+
+    #[test]
+    fn disabled_and_private_policy_survive_queued_download_terminal() {
+        for private in [false, true] {
+            let root = tempfile::tempdir().expect("cache dir");
+            let mut cache = cache_with(root.path(), Some("/bin/false"));
+            let url = "https://example.com/video";
+            cache.offer_stream(url.into(), 1, None);
+            cache.poll(1, Some(url), Some(30.0), true, false);
+            if private {
+                cache.set_private(true);
+            } else {
+                cache.set_enabled(false);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while cache.active.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                cache.poll(1, Some(url), Some(30.0), true, false);
+            }
+            assert!(cache.active.is_none());
+            assert_eq!(
+                cache.status_label(),
+                if private {
+                    "Paused for private session"
+                } else {
+                    "Replay cache is off"
+                }
+            );
+        }
+    }
+
+    /// Save video reuses a copy saved earlier even while caching is off, as on Linux;
+    /// a private session never reads the cache.
+    #[test]
+    fn a_saved_copy_is_handed_out_while_caching_is_off() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let url = "https://example.com/saved";
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
+        {
+            let store = cache.open_cache().expect("cache opens");
+            let staging = store.begin_download(url, DownloadJobId(1)).unwrap();
+            let file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            std::fs::write(&file, b"complete").unwrap();
+            store
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(file, 8).unwrap(),
+                    1,
+                )
+                .unwrap();
+        }
+        cache.set_enabled(false);
+        assert!(cache.acquire(url, None).is_some());
+        cache.set_private(true);
+        assert!(cache.acquire(url, None).is_none());
+    }
+
+    /// Clear leaves a download in progress alone, as on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn clear_keeps_a_running_download() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("cache dir");
+        let slow = root.path().join("slow-yt-dlp");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cache = SessionReplayCache::new(
+            Some(root.path().to_path_buf()),
+            true,
+            MAX_REPLAY_CACHE_CAPACITY_BYTES,
+            Some(slow),
+            Arc::new(|| {}),
+        );
+        let url = "https://cdn.example.test/clip.mp4";
+        cache.offer_stream(url.to_owned(), 1, None);
+        cache.poll(1, Some(url), Some(30.0), true, false);
+        assert!(cache.is_downloading());
+        assert_eq!(cache.status_label(), "Saving replay…");
+
+        assert_eq!(
+            cache.clear().as_deref(),
+            Ok("Replay cache was already empty")
+        );
+        // A cancelled download would end within these polls.
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cache.poll(1, Some(url), Some(30.0), true, false);
+        }
+        assert!(cache.is_downloading(), "Clear must not cancel the download");
+        assert_eq!(cache.status_label(), "Saving replay…");
+        cache.shutdown();
     }
 }

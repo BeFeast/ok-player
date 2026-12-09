@@ -1980,11 +1980,12 @@ pub(crate) fn settings_replay_cache_section(
     detail.set_wrap(true);
     section.append(&detail);
 
-    let (enabled, snapshot) = {
+    let (enabled, status, downloading) = {
         let state = state.borrow();
         (
             state.settings.replay_cache_enabled(),
-            state.replay_cache.status_snapshot(),
+            state.replay_cache.status_label(),
+            state.replay_cache.is_downloading(),
         )
     };
 
@@ -2036,7 +2037,7 @@ pub(crate) fn settings_replay_cache_section(
     status_name.set_width_chars(14);
     status_row.append(&status_name);
 
-    let status_label = gtk::Label::new(Some(&snapshot.label()));
+    let status_label = gtk::Label::new(Some(&status));
     status_label.add_css_class("okp-info-value");
     status_label.set_xalign(0.0);
     status_label.set_hexpand(true);
@@ -2046,7 +2047,7 @@ pub(crate) fn settings_replay_cache_section(
 
     let cancel_button = gtk::Button::with_label("Cancel");
     cancel_button.add_css_class("okp-settings-button");
-    cancel_button.set_sensitive(snapshot.is_downloading());
+    cancel_button.set_sensitive(downloading);
     let cancel_state = Rc::clone(&state);
     let cancel_toast = Rc::clone(&status_toast);
     cancel_button.connect_clicked(move |button| {
@@ -2075,9 +2076,15 @@ pub(crate) fn settings_replay_cache_section(
         ) else {
             return glib::ControlFlow::Break;
         };
-        let snapshot = state.borrow().replay_cache.status_snapshot();
-        status_label.set_text(&snapshot.label());
-        cancel_button.set_sensitive(snapshot.is_downloading());
+        let (status, downloading) = {
+            let state = state.borrow();
+            (
+                state.replay_cache.status_label(),
+                state.replay_cache.is_downloading(),
+            )
+        };
+        status_label.set_text(&status);
+        cancel_button.set_sensitive(downloading);
         glib::ControlFlow::Continue
     });
 

@@ -323,10 +323,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     };
     if matches!(result, Some(Err(_))) {
         drop(cached);
-        state
-            .borrow_mut()
-            .replay_cache
-            .reject(&url, selector.as_deref());
+        state.borrow_mut().replay_cache.reject(&url);
         load_media_url(state, url);
         return true;
     }
@@ -1678,10 +1675,7 @@ pub(crate) fn fallback_cached_replay_to_url(
         // Keep the physical identity until load_media_url saves outgoing progress;
         // cached media titles must not replace the original page title in History.
         state.replay_cache_pin = None;
-        let selector = configured_url_load_options(&state.settings, &url)
-            .ytdl_format()
-            .map(str::to_owned);
-        state.replay_cache.reject(&url, selector.as_deref());
+        state.replay_cache.reject(&url);
     }
     load_media_url_with_intent(
         state,
