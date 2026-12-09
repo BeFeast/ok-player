@@ -222,6 +222,10 @@ jobs:
       # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
       - name: Screenshots save and copy through the session coordinator
         run: ./scripts/smoke-linux-screenshots-session.sh
+      # Open URL asks the session's URL resolver (#993): without yt-dlp the dialog says so and
+      # a YouTube link gets the notice; with it the link is planned for resolution.
+      - name: Open URL follows the session resolver's plan
+        run: ./scripts/smoke-linux-open-url-session.sh
 
   deb-apt-provisioning:
     name: Debian APT provisioning gate

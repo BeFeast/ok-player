@@ -1,10 +1,15 @@
-//! Off-thread `yt-dlp` resolution for [`crate::Session`].
+//! Off-thread `yt-dlp` resolution for [`crate::Session`] and for a shell that
+//! plays through its own engine (Linux GTK, #993).
 //!
 //! Portable URL validation, discovery, format selection, JSON parsing, and
 //! error classification live in [`okp_core::url_resolver`]. This module owns
 //! the background worker, monotonic generation guard (so a late completion can
 //! never replace a newer source), and process-group cancellation on replacement,
 //! close, or session teardown.
+//!
+//! A shell with its own engine keeps one [`SessionUrlResolver`] and asks it what
+//! Open URL shows ([`SessionUrlResolver::open_url_state`]) and what a submitted
+//! text does ([`SessionUrlResolver::plan_open_url`]).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -16,15 +21,15 @@ use okp_core::url_resolver::{
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
 
-pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// Terminal result of one background `yt-dlp` resolution.
-pub(crate) struct ResolveCompletion {
-    pub(crate) generation: u64,
-    pub(crate) original_url: String,
-    pub(crate) resume_from: Option<f64>,
-    pub(crate) request_id: u64,
-    pub(crate) outcome: Result<ResolvedUrlStream, UrlResolveError>,
+pub struct ResolveCompletion {
+    pub generation: u64,
+    pub original_url: String,
+    pub resume_from: Option<f64>,
+    pub request_id: u64,
+    pub outcome: Result<ResolvedUrlStream, UrlResolveError>,
 }
 
 struct ActiveResolution {
@@ -33,7 +38,7 @@ struct ActiveResolution {
 }
 
 /// Manages `yt-dlp` configuration and at most one in-flight resolution job.
-pub(crate) struct SessionUrlResolver {
+pub struct SessionUrlResolver {
     config: UrlResolverConfig,
     mpv_options: Vec<(String, String)>,
     generation: u64,
@@ -43,7 +48,7 @@ pub(crate) struct SessionUrlResolver {
 }
 
 impl SessionUrlResolver {
-    pub(crate) fn new(notify: Notify, mpv_options: Vec<(String, String)>) -> Self {
+    pub fn new(notify: Notify, mpv_options: Vec<(String, String)>) -> Self {
         Self {
             config: UrlResolverConfig::default(),
             mpv_options,
@@ -55,7 +60,7 @@ impl SessionUrlResolver {
     }
 
     /// Update the resolver mode, executable override, and/or bounded timeout.
-    pub(crate) fn configure(
+    pub fn configure(
         &mut self,
         mode: UrlResolverMode,
         executable: Option<String>,
@@ -87,25 +92,25 @@ impl SessionUrlResolver {
 
     /// Discover `yt-dlp` using the current configuration.
     #[must_use]
-    pub(crate) fn discover(&self) -> Option<PathBuf> {
+    pub fn discover(&self) -> Option<PathBuf> {
         url_resolver::discover_yt_dlp(&self.config)
     }
 
     /// Current Open URL presentation state (tooling hint and availability).
     #[must_use]
-    pub(crate) fn open_url_state(&self) -> OpenUrlStateView {
+    pub fn open_url_state(&self) -> OpenUrlStateView {
         OpenUrlStateView::new(self.discover().is_some())
     }
 
     /// Validate and plan an Open URL / paste / drop string without touching playback.
     #[must_use]
-    pub(crate) fn plan_open_url(&self, text: &str) -> OpenUrlPlan {
+    pub fn plan_open_url(&self, text: &str) -> OpenUrlPlan {
         url_resolver::plan_open_url(text, self.discover().is_some())
     }
 
     /// Format selector chosen for `original_url` given this session's mpv options.
     #[must_use]
-    pub(crate) fn select_format_for(&self, original_url: &str) -> String {
+    pub fn select_format_for(&self, original_url: &str) -> String {
         url_resolver::select_ytdl_format(
             original_url,
             self.mpv_options
@@ -116,13 +121,13 @@ impl SessionUrlResolver {
 
     /// True while an off-thread `yt-dlp` job for the current source is still running.
     #[must_use]
-    pub(crate) fn is_resolving(&self) -> bool {
+    pub fn is_resolving(&self) -> bool {
         self.active.is_some()
     }
 
     /// Start resolving `original_url` on a dedicated worker thread. Cancels any
     /// previous in-flight resolution first.
-    pub(crate) fn start(
+    pub fn start(
         &mut self,
         executable: PathBuf,
         original_url: String,
@@ -195,7 +200,7 @@ impl SessionUrlResolver {
     }
 
     /// Cancel any in-flight resolution and invalidate late completions.
-    pub(crate) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(active) = self.active.take() {
             active.control.cancel();
@@ -208,7 +213,7 @@ impl SessionUrlResolver {
     }
 
     /// Collect the completed resolution if it still belongs to the active generation.
-    pub(crate) fn poll(&mut self) -> Option<ResolveCompletion> {
+    pub fn poll(&mut self) -> Option<ResolveCompletion> {
         let completion = {
             let mut slot = self
                 .inbox
