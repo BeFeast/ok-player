@@ -84,7 +84,7 @@ final class ChaptersTests: XCTestCase {
             canPrevious: false,
             canNext: false,
             chaptersHeading: nil,
-            emptyMessage: "No chapters. Add a bookmark to mark moments.",
+            emptyMessage: "No chapters in this media yet.",
             bookmarks: [],
             bookmarksHeading: "BOOKMARKS · 0",
             bookmarkTicks: [],
@@ -96,7 +96,7 @@ final class ChaptersTests: XCTestCase {
         pane.show(emptyPrivate, source: source, thumbnails: nil)
         XCTAssertTrue(pane.chapterRows.isEmpty)
         XCTAssertFalse(pane.emptyBox.isHidden)
-        XCTAssertEqual(pane.emptyLabel.stringValue, "No chapters. Add a bookmark to mark moments.")
+        XCTAssertEqual(pane.emptyLabel.stringValue, "No chapters in this media yet.")
         XCTAssertFalse(pane.privacyBanner.isHidden)
         XCTAssertEqual(pane.privacyBanner.text, "Private session is on — new bookmarks won’t be saved.")
 
@@ -182,7 +182,91 @@ final class ChaptersTests: XCTestCase {
         XCTAssertEqual(view.markersCaption, "Evenly spaced preview points for media without chapter metadata.")
         XCTAssertEqual(view.markerTicks, [0.25, 0.5, 0.75])
         XCTAssertNil(view.emptyMessage)
+        XCTAssertEqual(view.detection, DetectionRow(heading: "SCENE DETECTION", title: "Detect chapters",
+                                                    subtitle: "Scan for scene changes in the background",
+                                                    canDetect: true))
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
+    }
+
+    /// The Linux empty state: no chapters, no markers, and Detect chapters resolved to its
+    /// honest no-engine status.
+    func testEmptyChaptersReplyDecodesAndRoundTripsGoldenFixture() throws {
+        let name = "chapters/query-reply-chapters-empty.json"
+        let reply = try GoldenFixtures.decode(QueryReply.self, name)
+        guard case .chapters(let view) = reply.result else { return XCTFail("expected chapters query reply") }
+        XCTAssertEqual(view.emptyMessage, "No chapters in this media yet.")
+        XCTAssertEqual(view.detection?.title, "Scene detection isn't available yet")
+        XCTAssertEqual(view.detection?.canDetect, false)
+        XCTAssertNil(view.detection?.subtitle)
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
+    }
+
+    func testChaptersPaneShowsDetectChaptersAboveTheEmptyStateAndOnlyTheActionDispatches() throws {
+        _ = NSApplication.shared
+        let pane = ChaptersPane()
+        var dispatched: [Command] = []
+        pane.dispatch = { dispatched.append($0) }
+        let source = MediaSource(kind: .local, location: "/Users/example/Movies/clip.mp4")
+        let idle = ChaptersView(
+            detection: DetectionRow(heading: "SCENE DETECTION", title: "Detect chapters",
+                                    subtitle: "Scan for scene changes in the background", canDetect: true),
+            emptyMessage: "No chapters in this media yet.",
+            bookmarksHeading: "BOOKMARKS · 0", bookmarksSupported: true, canAddBookmark: true
+        )
+        pane.show(idle, source: source, thumbnails: nil)
+        XCTAssertFalse(pane.detectionHeadingLabel.isHidden)
+        XCTAssertEqual(pane.detectionHeadingLabel.stringValue, "SCENE DETECTION")
+        XCTAssertFalse(pane.detectionRow.isHidden)
+        XCTAssertEqual(pane.detectionRow.titleLabel.stringValue, "Detect chapters")
+        XCTAssertEqual(pane.detectionRow.subtitleLabel.stringValue, "Scan for scene changes in the background")
+        XCTAssertFalse(pane.emptyBox.isHidden)
+        XCTAssertEqual(pane.emptyLabel.stringValue, "No chapters in this media yet.")
+        pane.detectionRow.activate()
+        XCTAssertEqual(dispatched, [.chapters(action: .detectChapters)])
+
+        var unavailable = idle
+        unavailable.detection = DetectionRow(heading: "SCENE DETECTION",
+                                             title: "Scene detection isn't available yet",
+                                             subtitle: nil, canDetect: false)
+        pane.show(unavailable, source: source, thumbnails: nil)
+        XCTAssertEqual(pane.detectionRow.titleLabel.stringValue, "Scene detection isn't available yet")
+        XCTAssertTrue(pane.detectionRow.subtitleLabel.isHidden)
+        pane.detectionRow.activate()
+        XCTAssertEqual(dispatched.count, 1, "a status row is not an action")
+
+        // Negative control: a chaptered view has no detection section at all.
+        pane.show(ChaptersView(chapters: [ChapterRow(index: 0, time: 0, title: "Intro", timeLabel: "00:00",
+                                                     isCurrent: true)],
+                               chaptersHeading: "CHAPTERS · 1"),
+                  source: source, thumbnails: nil)
+        XCTAssertTrue(pane.detectionHeadingLabel.isHidden)
+        XCTAssertTrue(pane.detectionRow.isHidden)
+        XCTAssertTrue(pane.emptyBox.isHidden)
+    }
+
+    func testDetectChaptersFailureIsAToastNotABookmarkBanner() {
+        _ = NSApplication.shared
+        let controller = UpNextController()
+        var notices: [String] = []
+        var queries = 0
+        controller.dispatch = { command in
+            if case .chapters(action: .detectChapters) = command {
+                return .chapters(result: .failed(message: "Scene detection isn't available yet"))
+            }
+            return .accepted(requestId: 1)
+        }
+        controller.query = { query in
+            if case .chapters = query {
+                queries += 1
+                return .chapters(view: ChaptersView(emptyMessage: "No chapters in this media yet."))
+            }
+            return nil
+        }
+        controller.onQueueError = { notices.append($0) }
+        controller.panel.chaptersPane.dispatch?(.chapters(action: .detectChapters))
+        XCTAssertEqual(notices, ["Scene detection isn't available yet"])
+        XCTAssertTrue(controller.panel.chaptersPane.errorBanner.isHidden)
+        XCTAssertGreaterThan(queries, 0, "the pane refreshes to show the status")
     }
 
     func testChaptersPaneListsIntervalMarkersAndAClickSeeksToOne() throws {
@@ -209,7 +293,7 @@ final class ChaptersTests: XCTestCase {
     func testChaptersPaneWithoutMarkersKeepsTheEmptyState() {
         _ = NSApplication.shared
         let pane = ChaptersPane()
-        pane.show(ChaptersView(emptyMessage: "No chapters. Add a bookmark to mark moments."),
+        pane.show(ChaptersView(emptyMessage: "No chapters in this media yet."),
                   source: nil, thumbnails: nil)
         XCTAssertTrue(pane.markersHeadingLabel.isHidden)
         XCTAssertTrue(pane.markersCaptionLabel.isHidden)

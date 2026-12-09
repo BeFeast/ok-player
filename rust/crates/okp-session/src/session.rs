@@ -44,7 +44,9 @@ use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::advanced_settings::{self, AdvancedConfig};
 use crate::audio_settings::{self, AudioSettingsAction, AudioState};
-use crate::chapters::{self, ChaptersAction, ChaptersActionResult, ChaptersView};
+use crate::chapters::{
+    self, ChapterDetector, ChaptersAction, ChaptersActionResult, ChaptersView, DetectOutcome,
+};
 use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
@@ -197,6 +199,8 @@ struct State {
     container_fps: Option<f64>,
     /// Current A–B loop endpoints observed or set on the engine.
     ab_loop: AbLoopPoints,
+    /// Detect chapters state of the current media.
+    chapter_detector: ChapterDetector,
     /// Last A–B loop endpoints observed from the engine's async event pump.
     /// Updated optimistically on dispatch; only a change in the pump's report overrides it.
     observed_ab_loop: AbLoopPoints,
@@ -534,6 +538,7 @@ impl Session {
                 seek_generation: 0,
                 container_fps: None,
                 ab_loop: AbLoopPoints::default(),
+                chapter_detector: ChapterDetector::default(),
                 observed_ab_loop: AbLoopPoints::default(),
                 pending_nav: None,
                 preview_worker: SessionPreviewWorker::new(Arc::new(move || {
@@ -1122,8 +1127,19 @@ impl Session {
                     .filter(|source| source.kind == crate::protocol::SourceKind::Local)
                     .map(|source| state.history.bookmarks_for(&source.to_item()))
                     .unwrap_or_default();
+                let detection = state.chapter_detector.state_for(
+                    snapshot
+                        .source
+                        .as_ref()
+                        .map(|source| source.location.as_str()),
+                );
                 QueryResult::Chapters {
-                    view: ChaptersView::project(snapshot, &bookmarks, state.history.is_private()),
+                    view: ChaptersView::project(
+                        snapshot,
+                        &bookmarks,
+                        state.history.is_private(),
+                        detection,
+                    ),
                 }
             }),
             Query::SeekDetails {} => {
@@ -2629,6 +2645,28 @@ impl State {
                     }
                 };
                 DispatchResult::Chapters { result }
+            }
+            ChaptersAction::DetectChapters {} => {
+                self.chapter_detector.observe_source(
+                    snapshot
+                        .source
+                        .as_ref()
+                        .map(|source| source.location.as_str()),
+                );
+                match self.chapter_detector.begin() {
+                    DetectOutcome::NoMedia => rejected(RejectReason::NoActiveMedia),
+                    DetectOutcome::AlreadyRunning => DispatchResult::NoOp {},
+                    DetectOutcome::Started => DispatchResult::Chapters {
+                        result: ChaptersActionResult::Done {
+                            message: String::new(),
+                        },
+                    },
+                    DetectOutcome::Unavailable { message } => DispatchResult::Chapters {
+                        result: ChaptersActionResult::Failed {
+                            message: message.to_owned(),
+                        },
+                    },
+                }
             }
             ChaptersAction::RemoveBookmark { time } => {
                 let result = match &snapshot.source {

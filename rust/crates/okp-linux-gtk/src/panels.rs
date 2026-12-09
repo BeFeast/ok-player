@@ -18,19 +18,6 @@ pub(crate) fn update_up_next_panel(
         }
     }
 
-    // Detection state belongs to one media item. Reset it when the source identity changes so
-    // an unavailable/error result never leaks into the next file.
-    {
-        let state = state.borrow();
-        let previous = controls.side_panel_snapshot.borrow();
-        if previous.current_file != state.current_file || previous.current_url != state.current_url
-        {
-            controls
-                .chapter_detection
-                .set(chapter_math::ChapterDetection::default());
-        }
-    }
-
     let snapshot = {
         let state = state.borrow();
         let has_media = has_loaded_media_state(&state);
@@ -44,14 +31,37 @@ pub(crate) fn update_up_next_panel(
         let duration = playback
             .and_then(|playback| playback.duration)
             .filter(|value| value.is_finite() && *value > 0.0);
-        let current_chapter = current_chapter_index(&chapters, position);
+        // Detection state belongs to one media item: the shared detector resets it when
+        // the source identity changes, so an unavailable result never leaks into the next file.
+        let source_key = state
+            .current_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| state.current_url.clone());
+        controls
+            .chapter_detection
+            .borrow_mut()
+            .observe_source(has_media.then_some(source_key.as_deref()).flatten());
         // Only a local file carries persistent per-file bookmarks (streams are not
         // tracked, exactly as history keys off `current_file`).
         let bookmarks = state
             .current_file
             .as_ref()
-            .map(|path| state.history.bookmarks(&PlaylistItem::Local(path.clone())))
+            .map(|path| {
+                state
+                    .history
+                    .named_bookmarks(&PlaylistItem::Local(path.clone()))
+            })
             .unwrap_or_default();
+        let chapters_view = project_chapters_view(
+            has_media.then(|| media_source_kind(state.current_file.is_some())),
+            position,
+            duration,
+            &chapters,
+            &bookmarks,
+            state.private_session,
+            controls.chapter_detection.borrow().state(),
+        );
 
         let queue_current = state.playlist.list().current_index().filter(|_| {
             state.playlist.list().current().is_some_and(|item| {
@@ -72,11 +82,9 @@ pub(crate) fn update_up_next_panel(
             queue_current,
             queue_next,
             chapters,
-            current_chapter,
             duration,
-            bookmarks,
+            chapters_view,
             ab_loop: state.ab_loop,
-            detection: controls.chapter_detection.get(),
         }
     };
 
@@ -141,18 +149,7 @@ pub(crate) fn update_up_next_panel(
     }
 
     controls.side_panel_snapshot.replace(snapshot.clone());
-    let interval_times = snapshot_interval_chapters(&snapshot)
-        .into_iter()
-        .map(|chapter| chapter.time)
-        .collect::<Vec<_>>();
-    update_timeline_marks(
-        &controls.timeline_rail,
-        &snapshot.chapters,
-        &interval_times,
-        &snapshot.bookmarks,
-        snapshot.ab_loop,
-        media_duration,
-    );
+    update_snapshot_timeline_marks(controls, &snapshot, media_duration);
 
     let mode = controls.side_panel_mode.get();
     update_side_panel_tab_state(&controls.chapters_tab, &controls.up_next_tab, mode);
@@ -172,137 +169,168 @@ pub(crate) fn update_up_next_panel(
     controls.side_panel_actions.replace(actions);
 }
 
+/// The kind of the loaded media for the shared chapters projection.
+pub(crate) fn media_source_kind(local_file: bool) -> SourceKind {
+    if local_file {
+        SourceKind::Local
+    } else {
+        SourceKind::Url
+    }
+}
+
+/// The Chapters panel for what mpv reports, projected by okp-session (the shared rules and
+/// copy); the shell only renders the result.
+pub(crate) fn project_chapters_view(
+    source: Option<SourceKind>,
+    position: Option<f64>,
+    duration: Option<f64>,
+    chapters: &[Chapter],
+    bookmarks: &[(f64, Option<String>)],
+    private_session: bool,
+    detection: chapter_math::ChapterDetection,
+) -> ChaptersView {
+    let chapters = chapters
+        .iter()
+        .map(|chapter| SessionChapter {
+            index: chapter.index,
+            time: chapter.time,
+            title: chapter.title.clone(),
+        })
+        .collect::<Vec<_>>();
+    ChaptersView::from_input(&ChaptersInput {
+        source,
+        active: source.is_some(),
+        time_pos: position,
+        duration,
+        chapters: &chapters,
+        bookmarks,
+        private_session,
+        detection,
+    })
+}
+
+/// Chapter, interval and bookmark ticks on the timeline, from the projected view.
+pub(crate) fn update_snapshot_timeline_marks(
+    controls: &Controls,
+    snapshot: &SidePanelSnapshot,
+    duration: f64,
+) {
+    let view = &snapshot.chapters_view;
+    let chapters = view.chapters.iter().map(|row| row.time).collect::<Vec<_>>();
+    let intervals = view.markers.iter().map(|row| row.time).collect::<Vec<_>>();
+    let bookmarks = view
+        .bookmarks
+        .iter()
+        .map(|row| row.time)
+        .collect::<Vec<_>>();
+    update_timeline_marks(
+        &controls.timeline_rail,
+        &chapters,
+        &intervals,
+        &bookmarks,
+        snapshot.ab_loop,
+        duration,
+    );
+}
+
 pub(crate) fn render_chapters_panel(
     controls: &Controls,
     state: &Rc<RefCell<PlayerState>>,
     snapshot: &SidePanelSnapshot,
     actions: &mut Vec<SidePanelAction>,
 ) {
-    if !snapshot.chapters.is_empty() {
+    let mut view = snapshot.chapters_view.clone();
+    if let Some(path) = snapshot.current_file.as_ref() {
+        // The cached frame lookup is platform I/O; the session view only carries the result.
+        view.attach_thumbnails(|row| {
+            snapshot
+                .chapters
+                .get(row.index)
+                .and_then(|chapter| thumbnails::existing_thumbnail_path(path, chapter))
+                .map(|thumbnail| thumbnail.to_string_lossy().into_owned())
+        });
+    }
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
+        && let Ok(json) = serde_json::to_string(&view)
+    {
+        // What the panel renders, exactly as okp-session projected it, for Xvfb smokes.
+        eprintln!("interaction: chapters-panel={json}");
+    }
+    if let Some(heading) = view.chapters_heading.as_deref() {
         // Embedded metadata remains the authoritative, read-only chapter spine.
-        controls.up_next_list.append(&panel_heading_row(&format!(
-            "CHAPTERS · {}",
-            snapshot.chapters.len()
-        )));
+        controls.up_next_list.append(&panel_heading_row(heading));
         actions.push(SidePanelAction::None);
 
-        for (index, chapter) in snapshot.chapters.iter().enumerate() {
-            let thumbnail = snapshot
-                .current_file
-                .as_ref()
-                .and_then(|path| thumbnails::existing_thumbnail_path(path, chapter));
-            let is_current = snapshot.current_chapter == Some(index);
-            controls
-                .up_next_list
-                .append(&chapter_row(chapter, thumbnail, is_current));
-            actions.push(SidePanelAction::Chapter(chapter.time));
+        for row in &view.chapters {
+            controls.up_next_list.append(&chapter_row(row));
+            actions.push(SidePanelAction::Chapter(row.time));
         }
-    } else {
-        // Keep the explicit detection action above the interval list so it remains visible at
-        // the initial scroll position even when the fallback reaches its marker cap.
-        render_detect_chapters_section(controls, snapshot, actions);
-        render_interval_section(controls, snapshot, actions);
     }
+    // The explicit detection action sits above the interval list so it remains visible at
+    // the initial scroll position even when the fallback reaches its marker cap.
+    render_detect_chapters_section(controls, &view, actions);
+    render_interval_section(controls, &view, actions);
 
     // Bookmarks live alongside the file's own chapters but stay in their own section so
     // the read-only chapter spine (navigation, thumbnails, current-state) is untouched.
     // Only a local file can carry persistent bookmarks, so a stream shows no section.
-    if snapshot.current_file.is_some() {
-        render_bookmarks_section(controls, state, snapshot, actions);
+    if view.bookmarks_supported {
+        render_bookmarks_section(controls, state, &view, actions);
     }
 }
 
 pub(crate) fn snapshot_has_chapter_surface(snapshot: &SidePanelSnapshot) -> bool {
-    chapter_math::active_chapter_source(
-        !snapshot.chapters.is_empty(),
-        snapshot.duration.unwrap_or(0.0),
-    )
-    .is_some()
-}
-
-/// Interval markers for metadata-less media. Embedded chapters always win and are never
-/// mixed with synthesized fallback markers.
-pub(crate) fn snapshot_interval_chapters(
-    snapshot: &SidePanelSnapshot,
-) -> Vec<chapter_math::IntervalChapter> {
-    if matches!(
-        chapter_math::active_chapter_source(
-            !snapshot.chapters.is_empty(),
-            snapshot.duration.unwrap_or(0.0),
-        ),
-        Some(chapter_math::ChapterSource::Interval)
-    ) {
-        chapter_math::fallback_interval_chapters(snapshot.duration.unwrap_or(0.0))
-    } else {
-        Vec::new()
-    }
+    !snapshot.chapters_view.chapters.is_empty() || !snapshot.chapters_view.markers.is_empty()
 }
 
 pub(crate) fn render_interval_section(
     controls: &Controls,
-    snapshot: &SidePanelSnapshot,
+    view: &ChaptersView,
     actions: &mut Vec<SidePanelAction>,
 ) {
-    let intervals = snapshot_interval_chapters(snapshot);
-    if intervals.is_empty() {
-        controls
-            .up_next_list
-            .append(&panel_empty_row("No chapters in this media yet."));
+    if let Some(message) = view.empty_message.as_deref() {
+        controls.up_next_list.append(&panel_empty_row(message));
         actions.push(SidePanelAction::None);
+    }
+    let Some(heading) = view.markers_heading.as_deref() else {
         return;
+    };
+    controls.up_next_list.append(&panel_heading_row(heading));
+    actions.push(SidePanelAction::None);
+    if let Some(caption) = view.markers_caption.as_deref() {
+        controls.up_next_list.append(&panel_caption_row(caption));
+        actions.push(SidePanelAction::None);
     }
 
-    controls.up_next_list.append(&panel_heading_row(&format!(
-        "INTERVAL MARKERS · {}",
-        intervals.len()
-    )));
-    actions.push(SidePanelAction::None);
-    controls.up_next_list.append(&panel_caption_row(
-        "Evenly spaced preview points for media without chapter metadata.",
-    ));
-    actions.push(SidePanelAction::None);
-
-    for interval in intervals {
-        controls
-            .up_next_list
-            .append(&interval_row(interval.index, interval.time));
-        actions.push(SidePanelAction::Chapter(interval.time));
+    for marker in &view.markers {
+        controls.up_next_list.append(&interval_row(marker));
+        actions.push(SidePanelAction::Chapter(marker.time));
     }
 }
 
 pub(crate) fn render_detect_chapters_section(
     controls: &Controls,
-    snapshot: &SidePanelSnapshot,
+    view: &ChaptersView,
     actions: &mut Vec<SidePanelAction>,
 ) {
+    let Some(detection) = view.detection.as_ref() else {
+        return;
+    };
     controls
         .up_next_list
-        .append(&panel_heading_row("SCENE DETECTION"));
+        .append(&panel_heading_row(&detection.heading));
     actions.push(SidePanelAction::None);
 
-    match snapshot.detection {
-        chapter_math::ChapterDetection::Idle => {
-            controls.up_next_list.append(&detect_chapters_row());
-            actions.push(SidePanelAction::DetectChapters);
-        }
-        chapter_math::ChapterDetection::Detecting { percent } => {
-            controls.up_next_list.append(&detection_status_row(&format!(
-                "Detecting chapters… {percent}%"
-            )));
-            actions.push(SidePanelAction::None);
-        }
-        chapter_math::ChapterDetection::Done { count } => {
-            controls
-                .up_next_list
-                .append(&detection_status_row(&format!("Detected {count} chapters")));
-            actions.push(SidePanelAction::None);
-        }
-        chapter_math::ChapterDetection::Unavailable => {
-            controls
-                .up_next_list
-                .append(&detection_status_row(SCENE_DETECTION_UNAVAILABLE_MESSAGE));
-            actions.push(SidePanelAction::None);
-        }
+    if detection.can_detect {
+        controls
+            .up_next_list
+            .append(&detect_chapters_row(detection));
+        actions.push(SidePanelAction::DetectChapters);
+    } else {
+        controls
+            .up_next_list
+            .append(&detection_status_row(&detection.title));
+        actions.push(SidePanelAction::None);
     }
 }
 
@@ -311,23 +339,22 @@ pub(crate) fn render_detect_chapters_section(
 pub(crate) fn render_bookmarks_section(
     controls: &Controls,
     state: &Rc<RefCell<PlayerState>>,
-    snapshot: &SidePanelSnapshot,
+    view: &ChaptersView,
     actions: &mut Vec<SidePanelAction>,
 ) {
-    controls.up_next_list.append(&panel_heading_row(&format!(
-        "BOOKMARKS · {}",
-        snapshot.bookmarks.len()
-    )));
-    actions.push(SidePanelAction::None);
+    if let Some(heading) = view.bookmarks_heading.as_deref() {
+        controls.up_next_list.append(&panel_heading_row(heading));
+        actions.push(SidePanelAction::None);
+    }
 
-    for &time in &snapshot.bookmarks {
+    for row in &view.bookmarks {
         controls.up_next_list.append(&bookmark_row(
-            time,
+            row,
             Rc::clone(state),
             Rc::clone(&controls.status_toast),
         ));
         // A bookmark row seeks on activation, exactly like a chapter row.
-        actions.push(SidePanelAction::Chapter(time));
+        actions.push(SidePanelAction::Chapter(row.time));
     }
 
     controls.up_next_list.append(&add_bookmark_row());
@@ -365,7 +392,7 @@ pub(crate) fn add_bookmark_row() -> gtk::ListBoxRow {
 }
 
 pub(crate) fn bookmark_row(
-    time: f64,
+    bookmark: &BookmarkRow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::ListBoxRow {
@@ -387,11 +414,12 @@ pub(crate) fn bookmark_row(
     label_box.set_hexpand(true);
     label_box.set_valign(gtk::Align::Center);
 
-    let title = gtk::Label::new(Some("Bookmark"));
+    let title = gtk::Label::new(Some(&bookmark.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
+    title.set_ellipsize(pango::EllipsizeMode::End);
 
-    let marker = gtk::Label::new(Some(&time_code::format_clock(time)));
+    let marker = gtk::Label::new(Some(&bookmark.time_label));
     marker.add_css_class("okp-up-next-marker");
     marker.set_xalign(0.0);
 
@@ -399,6 +427,7 @@ pub(crate) fn bookmark_row(
     label_box.append(&marker);
 
     let remove = playlist_action_button("okp-list-remove-symbolic", "Remove bookmark", true);
+    let time = bookmark.time;
     remove.connect_clicked(move |_| {
         remove_bookmark_at(&state, &status_toast, time);
     });
@@ -408,18 +437,6 @@ pub(crate) fn bookmark_row(
     row_box.append(&remove);
     row.set_child(Some(&row_box));
     row
-}
-
-/// Index of the chapter the playhead sits in, resolved through the shared core
-/// [`chapter_math::current_index`] logic (last start at/before `position`, within
-/// its default epsilon). `None` before the first chapter or without a position.
-pub(crate) fn current_chapter_index(chapters: &[Chapter], position: Option<f64>) -> Option<usize> {
-    let position = position.filter(|value| value.is_finite())?;
-    let times = chapters
-        .iter()
-        .map(|chapter| chapter.time)
-        .collect::<Vec<_>>();
-    chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
@@ -489,7 +506,7 @@ pub(crate) fn request_chapter_thumbnail_warm(
 
 pub(crate) fn update_timeline_marks(
     rail: &TimelineRail,
-    chapters: &[Chapter],
+    chapters: &[f64],
     intervals: &[f64],
     bookmarks: &[f64],
     ab_loop: AbLoopState,
@@ -500,7 +517,7 @@ pub(crate) fn update_timeline_marks(
 }
 
 pub(crate) fn timeline_marks(
-    chapters: &[Chapter],
+    chapters: &[f64],
     intervals: &[f64],
     bookmarks: &[f64],
     ab_loop: AbLoopState,
@@ -508,8 +525,8 @@ pub(crate) fn timeline_marks(
 ) -> Vec<TimelineMark> {
     let mut marks = chapters
         .iter()
-        .map(|chapter| TimelineMark {
-            time: chapter.time,
+        .map(|&time| TimelineMark {
+            time,
             kind: TimelineMarkKind::Chapter,
         })
         .filter(|mark| timeline_mark_in_range(mark.time, duration))
@@ -624,7 +641,7 @@ pub(crate) fn panel_empty_row(text: &str) -> gtk::ListBoxRow {
     row
 }
 
-pub(crate) fn interval_row(index: usize, time: f64) -> gtk::ListBoxRow {
+pub(crate) fn interval_row(marker: &IntervalMarkerRow) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
     row.add_css_class("okp-interval-row");
@@ -643,27 +660,23 @@ pub(crate) fn interval_row(index: usize, time: f64) -> gtk::ListBoxRow {
     label_box.set_hexpand(true);
     label_box.set_valign(gtk::Align::Center);
 
-    let title = gtk::Label::new(Some(&format!(
-        "{} {}",
-        chapter_math::ChapterSource::Interval.label(),
-        index + 1
-    )));
+    let title = gtk::Label::new(Some(&marker.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
 
-    let marker = gtk::Label::new(Some(&time_code::format_clock(time)));
-    marker.add_css_class("okp-up-next-marker");
-    marker.set_xalign(0.0);
+    let time = gtk::Label::new(Some(&marker.time_label));
+    time.add_css_class("okp-up-next-marker");
+    time.set_xalign(0.0);
 
     label_box.append(&title);
-    label_box.append(&marker);
+    label_box.append(&time);
     row_box.append(&icon);
     row_box.append(&label_box);
     row.set_child(Some(&row_box));
     row
 }
 
-pub(crate) fn detect_chapters_row() -> gtk::ListBoxRow {
+pub(crate) fn detect_chapters_row(detection: &DetectionRow) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
     row.add_css_class("okp-detect-row");
@@ -682,16 +695,17 @@ pub(crate) fn detect_chapters_row() -> gtk::ListBoxRow {
     label_box.set_hexpand(true);
     label_box.set_valign(gtk::Align::Center);
 
-    let title = gtk::Label::new(Some("Detect chapters"));
+    let title = gtk::Label::new(Some(&detection.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
-
-    let subtitle = gtk::Label::new(Some("Scan for scene changes in the background"));
-    subtitle.add_css_class("okp-detect-subtitle");
-    subtitle.set_xalign(0.0);
-
     label_box.append(&title);
-    label_box.append(&subtitle);
+
+    if let Some(text) = detection.subtitle.as_deref() {
+        let subtitle = gtk::Label::new(Some(text));
+        subtitle.add_css_class("okp-detect-subtitle");
+        subtitle.set_xalign(0.0);
+        label_box.append(&subtitle);
+    }
     row_box.append(&icon);
     row_box.append(&label_box);
     row.set_child(Some(&row_box));
@@ -724,11 +738,8 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
     row
 }
 
-pub(crate) fn chapter_row(
-    chapter: &Chapter,
-    thumbnail: Option<PathBuf>,
-    is_current: bool,
-) -> gtk::ListBoxRow {
+pub(crate) fn chapter_row(chapter: &ChapterRow) -> gtk::ListBoxRow {
+    let is_current = chapter.is_current;
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
     row.add_css_class("okp-chapter-row");
@@ -752,7 +763,7 @@ pub(crate) fn chapter_row(
     thumbnail_box.add_css_class("okp-chapter-thumb");
     thumbnail_box.set_size_request(56, 32);
     thumbnail_box.set_valign(gtk::Align::Center);
-    if let Some(thumbnail) = thumbnail {
+    if let Some(thumbnail) = chapter.thumbnail.as_deref() {
         let picture = gtk::Picture::for_filename(thumbnail);
         picture.set_size_request(56, 32);
         picture.set_can_shrink(true);
@@ -772,20 +783,13 @@ pub(crate) fn chapter_row(
         thumbnail_box.append(&placeholder);
     }
 
-    let title_text = chapter
-        .title
-        .as_deref()
-        .filter(|title| !title.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Chapter {}", chapter.index + 1));
-
-    let title = gtk::Label::new(Some(&title_text));
+    let title = gtk::Label::new(Some(&chapter.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
 
-    let time = gtk::Label::new(Some(&time_code::format_clock(chapter.time)));
+    let time = gtk::Label::new(Some(&chapter.time_label));
     time.add_css_class("okp-up-next-marker");
     time.set_xalign(1.0);
     time.set_valign(gtk::Align::Center);
@@ -892,6 +896,34 @@ pub(crate) fn playlist_action_button(
     button
 }
 
+/// Project a fixture's Chapters panel the way the live poll does, with the playhead inside
+/// `current_chapter` when given.
+pub(crate) fn sample_chapters_view(
+    snapshot: &SidePanelSnapshot,
+    current_chapter: Option<usize>,
+    bookmarks: &[f64],
+    detection: chapter_math::ChapterDetection,
+) -> ChaptersView {
+    let bookmarks = bookmarks
+        .iter()
+        .map(|&time| (time, None))
+        .collect::<Vec<_>>();
+    let position = current_chapter
+        .and_then(|index| snapshot.chapters.get(index))
+        .map(|chapter| chapter.time + 1.0);
+    project_chapters_view(
+        snapshot
+            .has_media
+            .then(|| media_source_kind(snapshot.current_file.is_some())),
+        position,
+        snapshot.duration,
+        &snapshot.chapters,
+        &bookmarks,
+        false,
+        detection,
+    )
+}
+
 /// Representative Chapters/Up Next content used by the visual smoke hook
 /// (`OKP_OPEN_SIDE_PANEL_ON_STARTUP`). Fixture data only — the live panel always
 /// renders from `Mpv::observed_chapters` and the loaded playlist. It exercises the
@@ -927,7 +959,7 @@ pub(crate) fn side_panel_preview_sample() -> SidePanelSnapshot {
         )),
     ];
 
-    SidePanelSnapshot {
+    let mut sample = SidePanelSnapshot {
         has_media: true,
         current_file: Some(current_file),
         current_url: None,
@@ -936,27 +968,36 @@ pub(crate) fn side_panel_preview_sample() -> SidePanelSnapshot {
         queue_current: Some(1),
         queue_next: Some(2),
         chapters,
-        current_chapter: Some(2),
         duration: Some(2705.0),
-        // A couple of user bookmarks so the Bookmarks section (heading, the add row and
-        // saved marks) is exercised by the visual smoke shot.
-        bookmarks: vec![468.0, 1180.0],
+        chapters_view: ChaptersView::default(),
         ab_loop: AbLoopState::default(),
-        detection: chapter_math::ChapterDetection::default(),
-    }
+    };
+    // A couple of user bookmarks so the Bookmarks section (heading, the add row and
+    // saved marks) is exercised by the visual smoke shot.
+    sample.chapters_view = sample_chapters_view(
+        &sample,
+        Some(2),
+        &[468.0, 1180.0],
+        chapter_math::ChapterDetection::default(),
+    );
+    sample
 }
 
 pub(crate) fn side_panel_bookmarks_sample() -> SidePanelSnapshot {
     let mut sample = side_panel_preview_sample();
     sample.chapters.truncate(2);
-    sample.current_chapter = Some(1);
-    sample.bookmarks = vec![468.0, 1180.0, 2112.0];
+    sample.chapters_view = sample_chapters_view(
+        &sample,
+        Some(1),
+        &[468.0, 1180.0, 2112.0],
+        chapter_math::ChapterDetection::default(),
+    );
     sample
 }
 
 pub(crate) fn side_panel_empty_chapters_sample() -> SidePanelSnapshot {
     let current_file = PathBuf::from("/media/films/Unchaptered Feature.mkv");
-    SidePanelSnapshot {
+    let mut sample = SidePanelSnapshot {
         has_media: true,
         current_file: Some(current_file.clone()),
         current_url: None,
@@ -965,12 +1006,17 @@ pub(crate) fn side_panel_empty_chapters_sample() -> SidePanelSnapshot {
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),
-        current_chapter: None,
         duration: None,
-        bookmarks: Vec::new(),
+        chapters_view: ChaptersView::default(),
         ab_loop: AbLoopState::default(),
-        detection: chapter_math::ChapterDetection::default(),
-    }
+    };
+    sample.chapters_view = sample_chapters_view(
+        &sample,
+        None,
+        &[],
+        chapter_math::ChapterDetection::default(),
+    );
+    sample
 }
 
 /// Representative Up Next content for the short-queue / single-URL state used by
@@ -982,7 +1028,7 @@ pub(crate) fn side_panel_empty_chapters_sample() -> SidePanelSnapshot {
 /// now-playing item plus the "Add files to queue" affordance.
 pub(crate) fn side_panel_empty_up_next_sample() -> SidePanelSnapshot {
     let url = "https://stream.example.com/live/channel-one.m3u8".to_owned();
-    SidePanelSnapshot {
+    let mut sample = SidePanelSnapshot {
         has_media: true,
         current_file: None,
         current_url: Some(url.clone()),
@@ -991,19 +1037,24 @@ pub(crate) fn side_panel_empty_up_next_sample() -> SidePanelSnapshot {
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),
-        current_chapter: None,
         duration: None,
-        bookmarks: Vec::new(),
+        chapters_view: ChaptersView::default(),
         ab_loop: AbLoopState::default(),
-        detection: chapter_math::ChapterDetection::default(),
-    }
+    };
+    sample.chapters_view = sample_chapters_view(
+        &sample,
+        None,
+        &[],
+        chapter_math::ChapterDetection::default(),
+    );
+    sample
 }
 
 /// Metadata-less local media with a known duration, used by the interval-fallback visual
 /// smoke state. A bookmark is included so the three source types remain visibly separate.
 pub(crate) fn side_panel_interval_preview_sample() -> SidePanelSnapshot {
     let current_file = PathBuf::from("/media/home-video/Cabin Weekend.mp4");
-    SidePanelSnapshot {
+    let mut sample = SidePanelSnapshot {
         has_media: true,
         current_file: Some(current_file.clone()),
         current_url: None,
@@ -1012,12 +1063,17 @@ pub(crate) fn side_panel_interval_preview_sample() -> SidePanelSnapshot {
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),
-        current_chapter: None,
         duration: Some(3600.0),
-        bookmarks: vec![742.0],
+        chapters_view: ChaptersView::default(),
         ab_loop: AbLoopState::default(),
-        detection: chapter_math::ChapterDetection::default(),
-    }
+    };
+    sample.chapters_view = sample_chapters_view(
+        &sample,
+        None,
+        &[742.0],
+        chapter_math::ChapterDetection::default(),
+    );
+    sample
 }
 
 /// Freeze the live poll and render the side panel from fixture data so the
@@ -1064,17 +1120,16 @@ pub(crate) fn open_side_panel_preview(
     if duration > 0.0 {
         controls.seek.set_range(0.0, duration);
     }
-    let intervals = snapshot_interval_chapters(&snapshot)
-        .into_iter()
-        .map(|chapter| chapter.time)
-        .collect::<Vec<_>>();
-    update_timeline_marks(
-        &controls.timeline_rail,
-        &snapshot.chapters,
-        &intervals,
-        &snapshot.bookmarks,
-        snapshot.ab_loop,
-        duration,
-    );
+    update_snapshot_timeline_marks(controls, &snapshot, duration);
+    // The fixture's media is the detector's item, so Detect chapters resolves on it.
+    let source_key = snapshot
+        .current_file
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| snapshot.current_url.clone());
+    controls
+        .chapter_detection
+        .borrow_mut()
+        .observe_source(source_key.as_deref());
     controls.side_panel_snapshot.replace(snapshot);
 }
