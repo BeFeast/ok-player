@@ -300,4 +300,82 @@ final class ChaptersTests: XCTestCase {
         XCTAssertTrue(pane.markerRows.isEmpty)
         XCTAssertFalse(pane.emptyBox.isHidden)
     }
+
+    func testChapterRowsWrapToTwoLinesShowInstantPopoverWhenTruncatedAndAvoidSystemTooltip() {
+        _ = NSApplication.shared
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let pane = ChaptersPane()
+        pane.frame = NSRect(x: 484, y: 0, width: 316, height: 600)
+        host.addSubview(pane)
+
+        let shortTitle = "Intro"
+        let longTitle = "A very long chapter title that definitely exceeds two full lines inside the chapters side panel so it truncates and needs the instant hover popover"
+        let view = ChaptersView(
+            chapters: [
+                ChapterRow(index: 0, time: 0, title: shortTitle, timeLabel: "00:00", isCurrent: false),
+                ChapterRow(index: 1, time: 65, title: longTitle, timeLabel: "01:05", isCurrent: true),
+            ],
+            currentIndex: 1,
+            canPrevious: true,
+            canNext: false,
+            chaptersHeading: "CHAPTERS · 2",
+            markers: [
+                IntervalMarkerRow(index: 0, time: 120, title: "Marker 1", timeLabel: "02:00"),
+            ],
+            markersHeading: "INTERVAL MARKERS · 1"
+        )
+        pane.show(view, source: MediaSource(kind: .local, location: "/tmp/video.mp4"), thumbnails: nil)
+        host.layoutSubtreeIfNeeded()
+        pane.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(pane.chapterRows.count, 2)
+        let shortRow = pane.chapterRows[0]
+        let longRow = pane.chapterRows[1]
+
+        // 2-line wrapping and no delayed macOS system toolTip.
+        XCTAssertEqual(shortRow.titleLabel.maximumNumberOfLines, 2)
+        XCTAssertFalse(shortRow.titleLabel.usesSingleLineMode)
+        XCTAssertNil(shortRow.toolTip)
+        XCTAssertNil(longRow.toolTip)
+        XCTAssertNil(pane.markerRows.first?.toolTip)
+
+        // Short title does not trigger the hover popover.
+        XCTAssertFalse(shortRow.isTitleTruncated)
+        pane.handleRowHover(shortRow, hovered: true)
+        XCTAssertTrue(pane.titlePopover.isHidden)
+
+        // Truncated title immediately opens the custom popover with the full title, and exit hides it.
+        XCTAssertTrue(longRow.isTitleTruncated)
+        pane.handleRowHover(longRow, hovered: true)
+        XCTAssertFalse(pane.titlePopover.isHidden)
+        XCTAssertEqual(pane.titlePopover.titleLabel.stringValue, longTitle)
+        XCTAssertNil(pane.titlePopover.hitTest(NSPoint(x: 10, y: 10)))
+
+        pane.handleRowHover(longRow, hovered: false)
+        XCTAssertTrue(pane.titlePopover.isHidden)
+    }
+
+    func testSidePanelWidthClampsAndPersists() {
+        _ = NSApplication.shared
+        let suiteName = "uk.oklabs.ok-player.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(UpNextController.savedPanelWidth(defaults: defaults), UpNextController.defaultPanelWidth)
+
+        let controller = UpNextController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 600))
+        let bar = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 60))
+        root.addSubview(bar)
+        controller.install(in: root, above: bar)
+
+        controller.setPanelWidth(420, persist: true, defaults: defaults)
+        XCTAssertEqual(UpNextController.savedPanelWidth(defaults: defaults), 420)
+
+        controller.setPanelWidth(999, persist: true, defaults: defaults)
+        XCTAssertEqual(UpNextController.savedPanelWidth(defaults: defaults), UpNextController.maxPanelWidth)
+
+        controller.setPanelWidth(50, persist: true, defaults: defaults)
+        XCTAssertEqual(UpNextController.savedPanelWidth(defaults: defaults), UpNextController.minPanelWidth)
+    }
 }

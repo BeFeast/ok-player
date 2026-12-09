@@ -42,8 +42,14 @@ final class UpNextController: NSObject {
     var verifyIntervalMarkersDisabled = false
     var verifyBookmarkPrivateGuardDisabled = false
     private(set) var lastChaptersActionResult: ChaptersActionResult?
+    static let defaultPanelWidth: CGFloat = 316
+    static let minPanelWidth: CGFloat = 260
+    static let maxPanelWidth: CGFloat = 560
+    static let panelWidthDefaultsKey = "OKPlayerSidePanelWidth"
+
     private weak var standardRoot: NSView?
     private weak var standardBar: NSView?
+    private var panelWidthConstraint: NSLayoutConstraint?
     private var standardLayout: [NSLayoutConstraint] = []
     private var musicLayout: [NSLayoutConstraint] = []
     private var shownPlaylist = PlaylistState()
@@ -74,6 +80,9 @@ final class UpNextController: NSObject {
         panel.onSavePlaylist = { [weak self] in self?.presentSavePlaylist() }
         panel.onDragInvalidated = { [weak self] in self?.onQueueError?("Queue changed. Drag the item again.") }
         panel.onClose = { [weak self] in self?.hide() }
+        panel.onResizeWidth = { [weak self] width, finished in
+            self?.setPanelWidth(width, persist: finished)
+        }
         button.target = self
         button.action = #selector(toggleUpNext(_:))
     }
@@ -85,8 +94,10 @@ final class UpNextController: NSObject {
         panel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(panel)
         // Narrower than this only in a window too small to hold it.
-        let width = panel.widthAnchor.constraint(equalToConstant: 316)
+        let initialWidth = Self.savedPanelWidth()
+        let width = panel.widthAnchor.constraint(equalToConstant: initialWidth)
         width.priority = .defaultHigh
+        panelWidthConstraint = width
         standardRoot = root
         standardBar = bar
         standardLayout = [
@@ -99,10 +110,29 @@ final class UpNextController: NSObject {
         NSLayoutConstraint.activate(standardLayout)
     }
 
+    static func clampedPanelWidth(_ width: CGFloat) -> CGFloat {
+        min(maxPanelWidth, max(minPanelWidth, round(width)))
+    }
+
+    static func savedPanelWidth(defaults: UserDefaults = .standard) -> CGFloat {
+        let raw = defaults.double(forKey: panelWidthDefaultsKey)
+        guard raw > 0 else { return defaultPanelWidth }
+        return clampedPanelWidth(CGFloat(raw))
+    }
+
+    func setPanelWidth(_ width: CGFloat, persist: Bool, defaults: UserDefaults = .standard) {
+        let clamped = Self.clampedPanelWidth(width)
+        panelWidthConstraint?.constant = clamped
+        if persist {
+            defaults.set(Double(clamped), forKey: Self.panelWidthDefaultsKey)
+        }
+    }
+
     func useMusicLayout(_ host: NSView?) {
         NSLayoutConstraint.deactivate(standardLayout + musicLayout)
         panel.removeFromSuperview()
         musicLayout.removeAll()
+        panel.resizeHandle.isHidden = host != nil
         if let host {
             host.addSubview(panel)
             musicLayout = [
@@ -296,6 +326,7 @@ final class UpNextController: NSObject {
         if !shown {
             panel.returnFocus()
             panel.dismissRowMenu()
+            panel.chaptersPane.hideTitlePopover()
         }
         panel.isHidden = !shown
         if shown, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

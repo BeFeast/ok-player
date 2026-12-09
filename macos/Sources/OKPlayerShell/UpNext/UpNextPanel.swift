@@ -11,6 +11,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onAddFiles: (() -> Void)?
     var onSavePlaylist: (() -> Void)?
     var onDragInvalidated: (() -> Void)?
+    var onResizeWidth: ((CGFloat, Bool) -> Void)?
     weak var focusReturn: NSView? {
         didSet { chaptersPane.focusReturn = focusReturn }
     }
@@ -41,6 +42,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
     private let nowPlayingIcon = UpNextThumbnail()
     private let scrollView = NSScrollView()
+    let resizeHandle = SidePanelResizeHandle()
     private(set) var rowMenu: NSView?
     private var rowMenuItems: [NSMenuItem] = []
     var drag: (row: Int, list: UpNextList)?
@@ -97,6 +99,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     func select(_ tab: Tab) {
         guard tab != selectedTab else { refreshTabs(); return }
         dismissRowMenu()
+        chaptersPane.hideTitlePopover()
         if tab == .chapters, window?.firstResponder === tableView {
             window?.makeFirstResponder(chaptersButton)
         }
@@ -348,9 +351,14 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         addFilesButton.target = self
         addFilesButton.action = #selector(addFilesChosen)
 
-        for view in [tabs, closeButton, queue, chaptersPane] as [NSView] {
+        for view in [tabs, closeButton, queue, chaptersPane, resizeHandle] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
+        }
+        resizeHandle.onDrag = { [weak self] deltaX, finished in
+            guard let self else { return }
+            self.chaptersPane.hideTitlePopover()
+            self.onResizeWidth?(self.bounds.width - deltaX, finished)
         }
         for view in [nowPlayingCard, headingLabel, scrollView, emptyLabel, emptyDetail, addFilesButton, footerBar] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -391,6 +399,10 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             chaptersPane.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 6),
             chaptersPane.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -6),
             chaptersPane.bottomAnchor.constraint(equalTo: queue.bottomAnchor, constant: -6),
+            resizeHandle.topAnchor.constraint(equalTo: topAnchor),
+            resizeHandle.leadingAnchor.constraint(equalTo: leadingAnchor),
+            resizeHandle.bottomAnchor.constraint(equalTo: bottomAnchor),
+            resizeHandle.widthAnchor.constraint(equalToConstant: 8),
 
             nowPlayingCard.topAnchor.constraint(equalTo: queue.topAnchor),
             nowPlayingCard.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 14),
@@ -521,5 +533,36 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         insertionLine.layer?.cornerRadius = 1
         insertionLine.isHidden = true
         scrollView.contentView.addSubview(insertionLine, positioned: .above, relativeTo: tableView)
+    }
+}
+
+/// Invisible drag strip on the left edge of `UpNextPanel` for widening/narrowing the side panel.
+final class SidePanelResizeHandle: NSView {
+    var onDrag: ((CGFloat, Bool) -> Void)?
+    private var lastScreenX: CGFloat?
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        lastScreenX = NSEvent.mouseLocation.x
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let currentX = NSEvent.mouseLocation.x
+        let previousX = lastScreenX ?? currentX
+        lastScreenX = currentX
+        let delta = currentX - previousX
+        if abs(delta) > 0.1 {
+            onDrag?(delta, false)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if lastScreenX != nil {
+            lastScreenX = nil
+            onDrag?(0, true)
+        }
     }
 }

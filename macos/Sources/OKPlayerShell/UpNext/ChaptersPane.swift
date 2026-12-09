@@ -35,12 +35,19 @@ final class ChaptersPane: NSView {
     private let bookmarksContainer = NSStackView()
     private var activeSourcePath: String?
     private weak var thumbnails: BookmarkThumbnails?
+    let titlePopover = ChapterTitlePopover()
+    private weak var hoveredRow: ChapterRowView?
 
     init() {
         super.init(frame: .zero)
         setAccessibilityElement(false)
         build()
         apply()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        titlePopover.removeFromSuperview()
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
@@ -125,7 +132,69 @@ final class ChaptersPane: NSView {
             : "Save a bookmark at the current position"
     }
 
+    func hideTitlePopover() {
+        hoveredRow = nil
+        titlePopover.hide()
+    }
+
+    func handleRowHover(_ rowView: ChapterRowView, hovered: Bool) {
+        if !hovered {
+            if hoveredRow === rowView {
+                hideTitlePopover()
+            }
+            return
+        }
+        guard rowView.isTitleTruncated else {
+            if hoveredRow === rowView {
+                hideTitlePopover()
+            }
+            return
+        }
+        hoveredRow = rowView
+        showTitlePopover(for: rowView)
+    }
+
+    private func showTitlePopover(for rowView: ChapterRowView) {
+        let host: NSView = window?.contentView ?? superview ?? self
+        if titlePopover.superview !== host {
+            titlePopover.removeFromSuperview()
+            host.addSubview(titlePopover)
+        }
+        titlePopover.show(title: rowView.row.title)
+        let size = titlePopover.preferredSize(maxWidth: 360)
+        let rowRectInHost = rowView.convert(rowView.bounds, to: host)
+        let panelInHost = (superview ?? self).convert((superview ?? self).bounds, to: host)
+        let margin: CGFloat = 8
+
+        let x: CGFloat
+        let y: CGFloat
+        if panelInHost.minX - margin - size.width >= host.bounds.minX + margin {
+            // Place cleanly to the left of the side panel, aligned with the row.
+            x = panelInHost.minX - margin - size.width
+            y = min(max(host.bounds.minY + margin, rowRectInHost.midY - size.height / 2),
+                    max(host.bounds.minY + margin, host.bounds.maxY - size.height - margin))
+        } else {
+            // Fallback when there is no room to the left (e.g. narrow window or standalone pane).
+            x = min(max(host.bounds.minX + margin, rowRectInHost.minX + 6),
+                    max(host.bounds.minX + margin, host.bounds.maxX - size.width - margin))
+            let aboveY = host.isFlipped ? rowRectInHost.minY - size.height - 4 : rowRectInHost.maxY + 4
+            let belowY = host.isFlipped ? rowRectInHost.maxY + 4 : rowRectInHost.minY - size.height - 4
+            if aboveY >= host.bounds.minY + margin && aboveY + size.height <= host.bounds.maxY - margin {
+                y = aboveY
+            } else {
+                y = min(max(host.bounds.minY + margin, belowY),
+                        max(host.bounds.minY + margin, host.bounds.maxY - size.height - margin))
+            }
+        }
+        titlePopover.frame = NSRect(origin: NSPoint(x: round(x), y: round(y)), size: size)
+    }
+
+    @objc private func scrollBoundsDidChange(_ notification: Notification) {
+        hideTitlePopover()
+    }
+
     private func rebuildChapters() {
+        hideTitlePopover()
         for existing in chaptersContainer.arrangedSubviews {
             chaptersContainer.removeArrangedSubview(existing)
             existing.removeFromSuperview()
@@ -136,6 +205,9 @@ final class ChaptersPane: NSView {
             let rowView = ChapterRowView(row: row)
             rowView.onActivate = { [weak self] index in
                 self?.dispatch?(.chapters(action: .select(index: index)))
+            }
+            rowView.onHoverChange = { [weak self] view, hovered in
+                self?.handleRowHover(view, hovered: hovered)
             }
             if let path = activeSourcePath, let thumbnails {
                 if let cached = thumbnails.cachedImage(path: path, time: row.time) {
@@ -164,10 +236,12 @@ final class ChaptersPane: NSView {
                                  timeLabel: marker.timeLabel, isCurrent: false)
             let rowView = ChapterRowView(row: row)
             rowView.setAccessibilityIdentifier("interval-marker-row-\(marker.index)")
-            rowView.toolTip = "Jump to this interval marker"
             let time = marker.time
             rowView.onActivate = { [weak self] _ in
                 self?.dispatch?(.seek(seconds: time, mode: .absolute, precision: .exact))
+            }
+            rowView.onHoverChange = { [weak self] view, hovered in
+                self?.handleRowHover(view, hovered: hovered)
             }
             if let path = activeSourcePath, let thumbnails {
                 if let cached = thumbnails.cachedImage(path: path, time: time) {
@@ -241,6 +315,13 @@ final class ChaptersPane: NSView {
         scrollView.autohidesScrollers = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.setContentCompressionResistancePriority(.dragThatCannotResizeWindow, for: .vertical)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(scrollBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
         addSubview(scrollView)
 
         documentView.translatesAutoresizingMaskIntoConstraints = false
@@ -403,11 +484,13 @@ final class NoticeBannerView: NSView {
 final class ChapterRowView: NSView {
     let row: ChapterRow
     var onActivate: ((Int) -> Void)?
+    var onHoverChange: ((ChapterRowView, Bool) -> Void)?
 
     private let rail = NSView()
     private let thumbBox = ChapterThumbBox()
     let titleLabel: NSTextField
     let timeLabel: NSTextField
+    private var hoverTrackingArea: NSTrackingArea?
 
     init(row: ChapterRow) {
         self.row = row
@@ -415,6 +498,14 @@ final class ChapterRowView: NSView {
             row.title, size: 13, weight: row.isCurrent ? .semibold : .regular,
             color: row.isCurrent ? UpNextMaterial.link : UpNextMaterial.ink
         )
+        titleLabel.usesSingleLineMode = false
+        titleLabel.maximumNumberOfLines = 2
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.cell?.wraps = true
+        titleLabel.cell?.truncatesLastVisibleLine = true
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         timeLabel = UpNextMaterial.label(
             row.timeLabel, size: 11, weight: row.isCurrent ? .semibold : .medium,
             color: row.isCurrent ? UpNextMaterial.link : UpNextMaterial.muted
@@ -441,7 +532,7 @@ final class ChapterRowView: NSView {
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 44),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             rail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             rail.centerYAnchor.constraint(equalTo: centerYAnchor),
             rail.widthAnchor.constraint(equalToConstant: 3),
@@ -453,8 +544,10 @@ final class ChapterRowView: NSView {
             thumbBox.heightAnchor.constraint(equalToConstant: 32),
 
             titleLabel.leadingAnchor.constraint(equalTo: thumbBox.trailingAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -8),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -8),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 6),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
 
             timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -462,6 +555,58 @@ final class ChapterRowView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(row:)") }
+
+    override func layout() {
+        super.layout()
+        let availableWidth = titleLabel.bounds.width
+        if availableWidth > 0 && abs(titleLabel.preferredMaxLayoutWidth - availableWidth) > 0.5 {
+            titleLabel.preferredMaxLayoutWidth = availableWidth
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChange?(self, true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChange?(self, false)
+    }
+
+    /// True when the title does not fit within the 2-line budget of `titleLabel`.
+    var isTitleTruncated: Bool {
+        guard !row.title.isEmpty, let font = titleLabel.font else { return false }
+        let width = titleLabel.bounds.width > 1 ? titleLabel.bounds.width : titleLabel.preferredMaxLayoutWidth
+        guard width > 1 else { return false }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let fullHeight = NSAttributedString(string: row.title, attributes: attrs)
+            .boundingRect(
+                with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).height
+        let twoLineHeight = NSAttributedString(string: "Ag\nAg", attributes: attrs)
+            .boundingRect(
+                with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).height
+        return fullHeight > twoLineHeight + 1.0
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard row.isCurrent else { return }
@@ -489,6 +634,77 @@ final class ChapterRowView: NSView {
 
     func setThumbnail(_ image: NSImage?) {
         thumbBox.setImage(image)
+    }
+}
+
+/// Instant hover popover for truncated chapter titles, matching `SeekPreviewTooltip`.
+final class ChapterTitlePopover: NSView {
+    let card = PalettePanel(
+        fill: NSColor.fromSRGB(0x0E0F12).withAlphaComponent(0.94),
+        border: NSColor.white.withAlphaComponent(0.12),
+        radius: 9
+    )
+    let titleLabel = NSTextField(wrappingLabelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        appearance = NSAppearance(named: .darkAqua)
+        wantsLayer = true
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.42
+        layer?.shadowRadius = 12
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        card.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(card)
+
+        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.maximumNumberOfLines = 0
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: topAnchor),
+            card.bottomAnchor.constraint(equalTo: bottomAnchor),
+            card.leadingAnchor.constraint(equalTo: leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            titleLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+            titleLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init()") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(title: String) {
+        titleLabel.stringValue = title
+        isHidden = false
+    }
+
+    func hide() {
+        isHidden = true
+    }
+
+    func preferredSize(maxWidth: CGFloat) -> NSSize {
+        let paddingH: CGFloat = 20
+        let paddingV: CGFloat = 16
+        let textMaxW = max(80, maxWidth - paddingH)
+        let font = titleLabel.font ?? .systemFont(ofSize: 12, weight: .medium)
+        let rect = NSAttributedString(string: titleLabel.stringValue, attributes: [.font: font])
+            .boundingRect(
+                with: NSSize(width: textMaxW, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+        let width = ceil(min(maxWidth, max(120, rect.width + paddingH + 4)))
+        let height = ceil(max(28, rect.height + paddingV + 2))
+        return NSSize(width: width, height: height)
     }
 }
 
