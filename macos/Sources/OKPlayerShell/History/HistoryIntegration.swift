@@ -339,7 +339,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
 
 extension HistoryIntegration {
     /// The app's islands: the session behind `app.client`, and opens that go through
-    /// `app.play` and bring the player window forward.
+    /// `app.playFromHistory` and bring the player window forward.
     convenience init(app: PlayerApp) {
         let noSession = DispatchResult.rejected(reason: .noActiveMedia, message: "There is no playback session.")
         let config = app.verification?.config(shellCommands: []) ?? SessionConfig.forApp()
@@ -349,7 +349,7 @@ extension HistoryIntegration {
                                               dispatch: { [weak app] command in app?.client?.dispatch(command) ?? noSession }),
                   open: { [weak app] source, resumeFrom in
                       app?.history.hideHistory()
-                      app?.play(source, resumeFrom: resumeFrom)
+                      app?.playFromHistory(source, resumeFrom: resumeFrom)
                       app?.window?.makeKeyAndOrderFront(nil)
                   },
                   openFile: { [weak app] in app?.openFile() },
