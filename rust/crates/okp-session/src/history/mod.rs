@@ -889,6 +889,10 @@ impl SessionHistory {
                     .is_some_and(|current| current.source == item);
                 self.commit_trashed(&item, active, queue)
             }
+            // Carried out by the session: an open that may play the replay cache.
+            HistoryAction::Open { .. } => HistoryActionResult::Failed {
+                message: "History Open is handled by the session".to_owned(),
+            },
         }
     }
 

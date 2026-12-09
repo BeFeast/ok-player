@@ -226,17 +226,58 @@ extension VerifyRun {
             let statsAfterCache = try await fetchStats()
             let hitsAfterCache = statsAfterCache.counts["clip-a.mp4"] ?? 0
 
-            // Close and reopen clip-a: must play from local replay cache with ZERO new HTTP fetches.
+            // The negative control swaps the two reopens below (the plain one goes through
+            // History's open, the History one through Open URL), so both checks must fail.
+            let swapped = options.control == "replay_cache_history_scope_swapped"
+
+            // Reopen clip-a the ordinary way (Open URL): it streams, as on Linux, even though
+            // a saved copy exists; the copy is not downloaded again.
+            _ = app.client?.dispatch(.close)
+            try await wait("closed before plain reopen", timeout: 5) {
+                self.snapshot.source == nil
+            }
+            let beforePlainSwaps = swaps
+            if swapped {
+                app.playFromHistory(MediaSource(kind: .url, location: clipA))
+            } else {
+                app.openURL(clipA)
+            }
+            try await wait("clip-a playing on plain reopen", timeout: 12) {
+                self.snapshot.status == .playing
+                    && self.snapshot.source == MediaSource(kind: .url, location: clipA)
+                    && self.swaps > beforePlainSwaps
+            }
+            let plainView = queryReplayCache()
+            let statsAfterPlain = try await fetchStats()
+            let hitsAfterPlain = statsAfterPlain.counts["clip-a.mp4"] ?? 0
+            if plainView?.activeSourceState == .playingCached
+                || plainView?.pinnedCount != 0
+                || hitsAfterPlain <= hitsAfterCache {
+                failures.append("integration_replay_cache:plain_reopen_streams")
+            }
+
+            // Close and reopen clip-a from the History page: must play from the local replay
+            // cache with ZERO new HTTP fetches.
             _ = app.client?.dispatch(.close)
             try await wait("closed before cached replay reopen", timeout: 5) {
                 self.snapshot.source == nil
             }
-            if options.control == "replay_cache_hit_disabled" {
-                _ = app.client?.dispatch(.replayCache(action: .setEnabled(enabled: false)))
+            let statsBeforeHit = try await fetchStats()
+            let hitsBeforeHit = statsBeforeHit.counts["clip-a.mp4"] ?? 0
+            app.history.page.refresh()
+            guard case .sections(let sections) = app.history.page.content,
+                  let entry = sections.flatMap(\.entries).first(where: {
+                      $0.source == MediaSource(kind: .url, location: clipA)
+                  }) else {
+                throw VerifyError("clip-a is missing from the History page")
             }
             let beforeHitSwaps = swaps
-            app.openURL(clipA)
-            try await wait("clip-a playing on reopen", timeout: 12) {
+            if swapped {
+                app.openURL(clipA)
+            } else {
+                app.history.page.open(entry, .fromStart)
+            }
+            try await wait("clip-a playing on History reopen", timeout: 12) {
                 self.snapshot.status == .playing
                     && self.snapshot.source == MediaSource(kind: .url, location: clipA)
                     && self.swaps > beforeHitSwaps
@@ -247,12 +288,8 @@ extension VerifyRun {
             if hitView?.activeSourceState != .playingCached
                 || hitView?.status != .playingCached
                 || hitView?.pinnedCount != 1
-                || hitsAfterReopen != hitsAfterCache {
+                || hitsAfterReopen != hitsBeforeHit {
                 failures.append("integration_replay_cache:cached_hit_and_coverage")
-            }
-            if options.control == "replay_cache_hit_disabled" {
-                // Restore enabled state so the remaining steps finish with exit 1 instead of timing out.
-                _ = app.client?.dispatch(.replayCache(action: .setEnabled(enabled: true)))
             }
             app.settings.show(page: .integration, rememberFrame: false)
             try await wait("Settings → Integration showing active cached replay", timeout: 8) {
@@ -286,10 +323,11 @@ extension VerifyRun {
                     && view.usedBytes <= tinyBudget
             }
 
-            // 2. Reopen evicted clip-a -> cache miss falls back cleanly to streaming (HTTP count increases).
+            // 2. Reopen evicted clip-a from History -> cache miss falls back cleanly to streaming
+            //    (HTTP count increases).
             let clipA = endpoint("clip-a.mp4")
             let beforeMissSwaps = swaps
-            app.openURL(clipA)
+            app.playFromHistory(MediaSource(kind: .url, location: clipA))
             try await wait("evicted clip-a fell back to streaming", timeout: 12) {
                 self.snapshot.status == .playing
                     && self.snapshot.source == MediaSource(kind: .url, location: clipA)

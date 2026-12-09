@@ -185,6 +185,9 @@ struct State {
     user_open_serial: u64,
     /// Shared replay-cache policy, storage, background downloads, and coverage.
     replay_cache: SessionReplayCache,
+    /// The open being dispatched is a History reopen (`HistoryAction::Open`): only
+    /// such an open plays a URL from the replay cache, as on Linux.
+    open_from_history: bool,
     /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
     replay_engine_path: Option<PathBuf>,
     /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
@@ -525,6 +528,7 @@ impl Session {
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
                 user_open_serial: 0,
+                open_from_history: false,
                 replay_cache: SessionReplayCache::new(
                     cache_dir.clone(),
                     replay_cache_enabled,
@@ -891,6 +895,21 @@ impl Session {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
                 state.dispatch_playlist(engine, action)
+            }
+            Route::History(HistoryAction::Open {
+                source,
+                resume_from,
+            }) => {
+                let open = Command::Open {
+                    source: source.clone(),
+                    resume_from: *resume_from,
+                    audio_track: None,
+                    subtitle_track: None,
+                };
+                state.open_from_history = true;
+                let result = state.dispatch_player(engine, &open);
+                state.open_from_history = false;
+                result
             }
             Route::History(action) => {
                 let result = match action {
@@ -3611,6 +3630,7 @@ impl State {
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
         let mut replay_format_selector: Option<String> = None;
         let is_private = self.history.is_private();
+        let from_history = self.open_from_history;
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -3634,7 +3654,10 @@ impl State {
                     let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
-                    if !is_private
+                    // Only a History reopen plays the saved replay (Linux
+                    // `load_history_url`); any other open streams the URL.
+                    if from_history
+                        && !is_private
                         && replay_cache.is_enabled()
                         && let Some(cached) = replay_cache.acquire(location, selector.as_deref())
                     {
@@ -6807,6 +6830,31 @@ mod tests {
             }
         }
 
+        /// The History page's (or Continue watching shelf's) reopen of `url`.
+        fn history_open_url_cmd(url: &str) -> Command {
+            Command::History {
+                action: HistoryAction::Open {
+                    source: MediaSource {
+                        kind: SourceKind::Url,
+                        location: url.to_owned(),
+                        path_bytes: None,
+                    },
+                    resume_from: None,
+                },
+            }
+        }
+
+        /// The source of the first `Open` the engine received after `skip` commands.
+        fn forwarded_open_after(handle: &FakeState, skip: usize) -> Option<MediaSource> {
+            lock(&handle.forwarded)
+                .iter()
+                .skip(skip)
+                .find_map(|(cmd, _)| match cmd {
+                    Command::Open { source, .. } => Some(source.clone()),
+                    _ => None,
+                })
+        }
+
         fn spawn_media_server(
             clips: Vec<(&'static str, Vec<u8>)>,
         ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>, JoinHandle<()>) {
@@ -7234,21 +7282,39 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             );
             assert_eq!(downloads(&log), vec![url_a.clone()]);
 
-            // Close and reopen clip-a: must hit local cache without a new download,
-            // while keeping the canonical URL as the logical source.
+            // Opening clip-a again any other way than from History streams it, as on
+            // Linux: the saved copy is left alone and nothing is downloaded again.
             let _ = session.dispatch(&Command::Close {});
-            let forwarded_before = lock(&handle.forwarded).len();
+            let forwarded_before_plain = lock(&handle.forwarded).len();
             assert!(matches!(
                 session.dispatch(&open_url_cmd(&url_a)),
                 DispatchResult::Accepted { .. }
             ));
-            let opened_local = lock(&handle.forwarded)
-                .iter()
-                .skip(forwarded_before)
-                .find_map(|(cmd, _)| match cmd {
-                    Command::Open { source, .. } => Some(source.clone()),
-                    _ => None,
-                })
+            let opened_plain = forwarded_open_after(&handle, forwarded_before_plain)
+                .expect("a plain reopen reaches the engine");
+            assert_eq!(opened_plain.kind, SourceKind::Url);
+            assert_eq!(opened_plain.location, url_a);
+            let plain_view = replay_query(&session);
+            assert_ne!(
+                plain_view.active_source_state,
+                ReplayCacheSourceState::PlayingCached
+            );
+            assert_eq!(plain_view.pinned_count, 0);
+            play_loaded(&handle, 2);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            thread::sleep(Duration::from_millis(80));
+            assert_eq!(downloads(&log).len(), 1);
+            assert_eq!(replay_query(&session).entry_count, 1);
+
+            // Close and reopen clip-a from History: must hit local cache without a new
+            // download, while keeping the canonical URL as the logical source.
+            let _ = session.dispatch(&Command::Close {});
+            let forwarded_before = lock(&handle.forwarded).len();
+            assert!(matches!(
+                session.dispatch(&history_open_url_cmd(&url_a)),
+                DispatchResult::Accepted { .. }
+            ));
+            let opened_local = forwarded_open_after(&handle, forwarded_before)
                 .expect("cached replay open should reach engine as local file");
             assert_eq!(opened_local.kind, SourceKind::Local);
             let canonical_cache =
@@ -7289,26 +7355,20 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
                 session.dispatch(&open_url_cmd(&url_b)),
                 DispatchResult::Accepted { .. }
             ));
-            play_loaded(&handle, 3);
+            play_loaded(&handle, 4);
             assert!(wait_for(|| {
                 let v = replay_query(&session);
                 v.active_source_state == ReplayCacheSourceState::CachedReady && v.entry_count == 1
             }));
             assert_eq!(replay_query(&session).used_bytes, 1024);
 
-            // Reopening evicted clip-a falls back to streaming URL.
+            // Reopening evicted clip-a from History falls back to streaming URL.
             let forwarded_before_miss = lock(&handle.forwarded).len();
             assert!(matches!(
-                session.dispatch(&open_url_cmd(&url_a)),
+                session.dispatch(&history_open_url_cmd(&url_a)),
                 DispatchResult::Accepted { .. }
             ));
-            let opened_miss = lock(&handle.forwarded)
-                .iter()
-                .skip(forwarded_before_miss)
-                .find_map(|(cmd, _)| match cmd {
-                    Command::Open { source, .. } => Some(source.clone()),
-                    _ => None,
-                })
+            let opened_miss = forwarded_open_after(&handle, forwarded_before_miss)
                 .expect("cache miss should stream original URL");
             assert_eq!(opened_miss.kind, SourceKind::Url);
             assert_eq!(opened_miss.location, url_a);
@@ -7397,7 +7457,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             );
             let url = "http://127.0.0.1:9/private.mp4";
             assert!(matches!(
-                session.dispatch(&open_url_cmd(url)),
+                session.dispatch(&history_open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
             play_loaded(&handle, 1);
@@ -7456,7 +7516,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             );
 
             assert!(matches!(
-                session.dispatch(&open_url_cmd(url)),
+                session.dispatch(&history_open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
             assert_eq!(

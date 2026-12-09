@@ -77,7 +77,7 @@ CONTROLS = {
     "chapter-thumbnails": "seek_preview_stale_guard_disabled",
     "bookmarks": "bookmark_private_guard_disabled",
     "settings-integration": "replay_cache_limit_persistence_disabled",
-    "integration-replay-cache": "replay_cache_hit_disabled",
+    "integration-replay-cache": "replay_cache_history_scope_swapped",
     "osc-seek-and-ab": "ab_loop_disabled",
     "capture-export-clip": "clip_export_stream_guard_disabled",
 }
