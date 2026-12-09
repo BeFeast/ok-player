@@ -264,6 +264,11 @@ jobs:
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
         run: ./scripts/smoke-linux-auto-advance.sh
+      # The Chapters panel renders the session's chapters view (#993): a chaptered file lists
+      # its chapters with cached frames, a chapterless one the Linux empty state and Detect
+      # chapters, which resolves to the honest no-engine status.
+      - name: Chapters panel renders the session view for real media
+        run: ./scripts/smoke-linux-chapters-panel.sh
       # Lyrics come from the session's lyrics coordinator (#993): a synced sidecar renders and
       # its highlight walks the lines as the real engine plays; plain and missing sheets say so.
       - name: Lyrics render the session view for real audio

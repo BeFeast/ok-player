@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use okp_session::SCHEMA_VERSION;
 use okp_session::protocol::{
     BookmarkRow, ChapterRow, ChaptersAction, ChaptersActionResult, ChaptersView, Command,
-    CommandEnvelope, DispatchReply, DispatchResult, IntervalMarkerRow, Query, QueryEnvelope,
-    QueryReply, QueryResult,
+    CommandEnvelope, DetectionRow, DispatchReply, DispatchResult, IntervalMarkerRow, Query,
+    QueryEnvelope, QueryReply, QueryResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +29,7 @@ const CHECKED: &[&str] = &[
     "command-rename-bookmark.json",
     "command-remove-bookmark.json",
     "command-jump-bookmark.json",
+    "command-detect-chapters.json",
     "reply-done.json",
     "reply-unchanged.json",
     "reply-suppressed.json",
@@ -36,6 +37,7 @@ const CHECKED: &[&str] = &[
     "query-chapters.json",
     "query-reply-chapters.json",
     "query-reply-chapters-markers.json",
+    "query-reply-chapters-empty.json",
 ];
 
 fn golden<T>(name: &str, expected: T)
@@ -104,6 +106,10 @@ fn every_chapters_command_and_reply_matches_its_fixture() {
         "command-jump-bookmark.json",
         command(ChaptersAction::JumpBookmark { time: 42.5 }),
     );
+    golden(
+        "command-detect-chapters.json",
+        command(ChaptersAction::DetectChapters {}),
+    );
 
     golden(
         "reply-done.json",
@@ -153,6 +159,7 @@ fn chapters_query_and_reply_match_fixtures() {
                             title: "Cold Open".to_owned(),
                             time_label: "00:00".to_owned(),
                             is_current: false,
+                            thumbnail: None,
                         },
                         ChapterRow {
                             index: 1,
@@ -160,12 +167,14 @@ fn chapters_query_and_reply_match_fixtures() {
                             title: "Main Titles".to_owned(),
                             time_label: "01:00".to_owned(),
                             is_current: true,
+                            thumbnail: None,
                         },
                     ],
                     current_index: Some(1),
                     can_previous: true,
                     can_next: false,
                     chapters_heading: Some("CHAPTERS · 2".to_owned()),
+                    detection: None,
                     empty_message: None,
                     markers: Vec::new(),
                     markers_heading: None,
@@ -212,6 +221,12 @@ fn interval_markers_view_matches_its_fixture() {
                     can_previous: false,
                     can_next: false,
                     chapters_heading: None,
+                    detection: Some(DetectionRow {
+                        heading: "SCENE DETECTION".to_owned(),
+                        title: "Detect chapters".to_owned(),
+                        subtitle: Some("Scan for scene changes in the background".to_owned()),
+                        can_detect: true,
+                    }),
                     empty_message: None,
                     markers,
                     markers_heading: Some("INTERVAL MARKERS · 4".to_owned()),
@@ -227,6 +242,33 @@ fn interval_markers_view_matches_its_fixture() {
                     can_add_bookmark: true,
                     private_session: false,
                     privacy_notice: None,
+                },
+            },
+        },
+    );
+}
+
+/// The Linux empty state: no chapters, too short for interval markers, and Detect
+/// chapters already resolved to its honest no-engine status.
+#[test]
+fn empty_view_matches_its_fixture() {
+    golden(
+        "query-reply-chapters-empty.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::Chapters {
+                view: ChaptersView {
+                    detection: Some(DetectionRow {
+                        heading: "SCENE DETECTION".to_owned(),
+                        title: "Scene detection isn't available yet".to_owned(),
+                        subtitle: None,
+                        can_detect: false,
+                    }),
+                    empty_message: Some("No chapters in this media yet.".to_owned()),
+                    bookmarks_heading: Some("BOOKMARKS · 0".to_owned()),
+                    bookmarks_supported: true,
+                    can_add_bookmark: true,
+                    ..ChaptersView::default()
                 },
             },
         },

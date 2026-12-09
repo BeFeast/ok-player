@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "result": {
+    "chapters": {
+      "view": {
+        "chapters": [],
+        "current_index": null,
+        "can_previous": false,
+        "can_next": false,
+        "chapters_heading": null,
+        "detection": {
+          "heading": "SCENE DETECTION",
+          "title": "Scene detection isn't available yet",
+          "subtitle": null,
+          "can_detect": false
+        },
+        "empty_message": "No chapters in this media yet.",
+        "markers": [],
+        "markers_heading": null,
+        "markers_caption": null,
+        "marker_ticks": [],
+        "bookmarks": [],
+        "bookmarks_heading": "BOOKMARKS · 0",
+        "bookmark_ticks": [],
+        "bookmarks_supported": true,
+        "can_add_bookmark": true,
+        "private_session": false,
+        "privacy_notice": null
+      }
+    }
+  }
+}

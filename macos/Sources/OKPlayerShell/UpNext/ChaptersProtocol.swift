@@ -10,6 +10,7 @@ enum ChaptersAction: Codable, Equatable {
     case renameBookmark(time: Double, title: String)
     case removeBookmark(time: Double)
     case jumpBookmark(time: Double)
+    case detectChapters
 }
 
 enum ChaptersActionResult: Codable, Equatable {
@@ -32,6 +33,18 @@ struct ChapterRow: Codable, Equatable {
     var title: String
     var timeLabel: String
     var isCurrent: Bool
+    /// A cached frame a shell attached; this shell loads its own (`BookmarkThumbnails`).
+    var thumbnail: String? = nil
+}
+
+/// The Detect chapters section for media without embedded chapters (the Linux panel's).
+struct DetectionRow: Codable, Equatable {
+    var heading: String
+    /// The action title while idle, otherwise the detection status.
+    var title: String
+    var subtitle: String?
+    /// True while clicking the row starts detection.
+    var canDetect: Bool
 }
 
 struct BookmarkRow: Codable, Equatable {
@@ -55,6 +68,7 @@ struct ChaptersView: Codable, Equatable {
     var canPrevious = false
     var canNext = false
     var chaptersHeading: String?
+    var detection: DetectionRow?
     var emptyMessage: String?
     var markers: [IntervalMarkerRow] = []
     var markersHeading: String?

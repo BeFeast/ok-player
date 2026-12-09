@@ -9,20 +9,23 @@
             "time": 0.0,
             "title": "Cold Open",
             "time_label": "00:00",
-            "is_current": false
+            "is_current": false,
+            "thumbnail": null
           },
           {
             "index": 1,
             "time": 60.0,
             "title": "Main Titles",
             "time_label": "01:00",
-            "is_current": true
+            "is_current": true,
+            "thumbnail": null
           }
         ],
         "current_index": 1,
         "can_previous": true,
         "can_next": false,
         "chapters_heading": "CHAPTERS · 2",
+        "detection": null,
         "empty_message": null,
         "markers": [],
         "markers_heading": null,
