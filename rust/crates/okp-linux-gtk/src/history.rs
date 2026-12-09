@@ -1,20 +1,29 @@
-//! The GTK shell's watch history: the `okp-session` [`HistoryStore`] in the Linux XDG
+//! The GTK shell's watch history: the `okp-session` [`ShellHistory`] over the Linux XDG
 //! state directory.
 //!
-//! The store, its file format and every history rule live in `okp_session::history`,
-//! the same store the macOS session keeps; this module only says where the file is on
-//! Linux. The newtype exists so `PlayerState::default()` opens that file, as it always
-//! has; it dereferences to the session store for everything else.
+//! The store, its file format, every history rule, the writer thread and the history
+//! events live in `okp_session::history`, as on macOS; this module only says where the
+//! file is on Linux. Reads and recording go to the session store (`Deref`/`DerefMut`).
+//! Everything that writes the file is shadowed here, so no call can write it from the
+//! GTK main thread: [`HistoryStore::save`] hands the document to the writer thread, and
+//! the `*_persisted` calls wait for their own write on it, as macOS does.
+//!
+//! [`ShellHistory`]: okp_session::history::ShellHistory
 
 use std::ffi::OsString;
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
+use okp_core::history::HistoryWriteResult;
+use okp_core::playlist::PlaylistItem;
+use okp_session::history::{HistoryEvent, HistoryRetention, ShellHistory};
+
 pub use okp_core::history::Preferences as PlaybackPreferences;
 
-/// The session history store over `$XDG_STATE_HOME/ok-player/history.json`.
+/// The session history over `$XDG_STATE_HOME/ok-player/history.json`.
 #[derive(Debug)]
-pub struct HistoryStore(okp_session::history::HistoryStore);
+pub struct HistoryStore(ShellHistory);
 
 impl Default for HistoryStore {
     fn default() -> Self {
@@ -25,13 +34,92 @@ impl Default for HistoryStore {
 impl HistoryStore {
     /// Open the history file in the XDG state directory.
     pub fn open() -> Self {
-        Self(okp_session::history::HistoryStore::open_path(history_path()))
+        Self(ShellHistory::open_path(
+            history_path(),
+            HistoryRetention::Forever,
+        ))
     }
 
     /// Open the history document at `path`.
     #[cfg(test)]
     pub(crate) fn open_test(path: PathBuf) -> Self {
-        Self(okp_session::history::HistoryStore::open_path(path))
+        Self(ShellHistory::open_path(path, HistoryRetention::Forever))
+    }
+
+    /// Hand what changed to the writer thread. A failed write is reported by
+    /// [`HistoryStore::poll_events`].
+    pub fn save(&mut self) {
+        self.0.save();
+    }
+
+    /// The history events since the last call (`changed`, `save_failed`).
+    pub fn poll_events(&mut self) -> Vec<HistoryEvent> {
+        self.0.poll()
+    }
+
+    /// Save and wait until the file is written: the shell is closing.
+    pub fn finish(&mut self) -> Vec<HistoryEvent> {
+        self.0.finish()
+    }
+
+    /// Forget `source`, waiting for the write; see [`ShellHistory::remove_source`].
+    pub fn remove_source_persisted(
+        &mut self,
+        source: &PlaylistItem,
+        active: bool,
+    ) -> io::Result<bool> {
+        self.0.remove_source(source, active)
+    }
+
+    /// The history half of a confirmed move to Trash; see
+    /// [`ShellHistory::commit_trashed`].
+    pub fn commit_trashed(
+        &mut self,
+        source: &PlaylistItem,
+        unload_current: bool,
+    ) -> io::Result<bool> {
+        self.0.commit_trashed(source, unload_current)
+    }
+
+    /// Clear the history, waiting for the write.
+    pub fn clear_persisted(&mut self, active_source: Option<&PlaylistItem>) -> io::Result<usize> {
+        self.0.clear(active_source)
+    }
+
+    /// Prune entries older than `days`, waiting for the write.
+    pub fn prune_older_than_persisted(&mut self, days: i64) -> io::Result<usize> {
+        self.0.prune_older_than(days)
+    }
+
+    /// Add a bookmark, waiting for the write.
+    pub fn add_bookmark_persisted(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+        title: Option<&str>,
+        private_session: bool,
+    ) -> io::Result<HistoryWriteResult> {
+        self.0.add_bookmark(source, time, title, private_session)
+    }
+
+    /// Remove a bookmark, waiting for the write.
+    pub fn remove_bookmark_persisted(
+        &mut self,
+        source: &PlaylistItem,
+        time: f64,
+    ) -> io::Result<bool> {
+        self.0.remove_bookmark(source, time)
+    }
+
+    /// Read the file again after it could not be read (Try again).
+    pub fn retry_read(&mut self) {
+        self.0.retry_read();
+    }
+
+    /// Wait until every handed-over change is on disk (tests read the file).
+    #[cfg(test)]
+    pub(crate) fn written(&mut self) {
+        let _ = self.0.finish();
     }
 }
 
@@ -39,13 +127,24 @@ impl Deref for HistoryStore {
     type Target = okp_session::history::HistoryStore;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.store()
     }
 }
 
 impl DerefMut for HistoryStore {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        self.0.store_mut()
+    }
+}
+
+/// Log what the writer thread reported. A failed save is reported once until a save
+/// succeeds (the session's rule); the change stays and is written with the next save.
+/// Pages refresh after the user's own History actions, so `changed` needs nothing here.
+pub(crate) fn report_history_events(events: Vec<HistoryEvent>) {
+    for event in events {
+        if let HistoryEvent::SaveFailed { message } = event {
+            eprintln!("Failed to save history: {message}");
+        }
     }
 }
 
@@ -161,7 +260,7 @@ mod tests {
             false,
             HistoryTitleUpdate::Preserve,
         );
-        history.save().expect("progress save");
+        history.save();
         assert_eq!(
             history
                 .add_bookmark_persisted(&chapters, 90.0, None, false)
@@ -174,6 +273,7 @@ mod tests {
                 .expect("bookmark removal save")
         );
 
+        history.written();
         let written = fs::read_to_string(&path).expect("written history");
         let reloaded = History::load(&written).expect("the written document loads");
         let mut expected = original;

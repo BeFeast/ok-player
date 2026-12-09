@@ -24,6 +24,7 @@
 //! is held only to serialise the document.
 
 mod karaoke_badges;
+mod shell;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ mod writer;
 
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
+pub use shell::ShellHistory;
 pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
@@ -66,6 +68,8 @@ pub(crate) struct SessionHistory {
     store: HistoryStore,
     /// Writes the history file; `None` keeps the history in memory only.
     writer: Option<Writer>,
+    /// Called after each write; kept so a restarted writer calls it too.
+    waker: Option<Waker>,
     private_session: bool,
     retention: HistoryRetention,
     resume_enabled: bool,
@@ -151,6 +155,7 @@ impl SessionHistory {
         Self {
             store,
             writer,
+            waker: None,
             private_session: false,
             retention,
             resume_enabled: true,
@@ -172,10 +177,30 @@ impl SessionHistory {
 
     /// Have `waker` called after each write of the history file, so the
     /// session collects the outcome without waiting for other news.
-    pub(crate) fn set_waker(&self, waker: Waker) {
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
         if let Some(writer) = &self.writer {
-            writer.set_waker(waker);
+            writer.set_waker(Waker::clone(&waker));
         }
+        self.waker = Some(waker);
+    }
+
+    /// Read the history file again, as the History page's Try again does after
+    /// it could not be read. Whatever is queued is written first; changes not
+    /// yet handed to the writer are dropped with the old document.
+    pub(crate) fn retry_read(&mut self, queue: &mut Coalescer) {
+        if let Some(file) = self.writer.take().and_then(Writer::stop) {
+            self.store.put_file(file);
+        }
+        self.store.retry_read();
+        self.save_failing = false;
+        self.unsaved_since = None;
+        self.writer = self.store.take_file().map(Writer::start);
+        if let (Some(writer), Some(waker)) = (&self.writer, &self.waker) {
+            writer.set_waker(Waker::clone(waker));
+        }
+        queue.push_once(Event::History {
+            event: HistoryEvent::Changed {},
+        });
     }
 
     /// When the next timed save falls due, if a change is waiting for one.
@@ -957,6 +982,24 @@ impl SessionHistory {
         unload_current: bool,
         queue: &mut Coalescer,
     ) -> HistoryActionResult {
+        match self.commit_trashed_entry(source, unload_current, queue) {
+            Ok(true) => HistoryActionResult::Done {},
+            Ok(false) if unload_current => HistoryActionResult::Done {},
+            Ok(false) => HistoryActionResult::Unchanged {},
+            Err(error) => HistoryActionResult::Failed {
+                message: format!("Moved to Trash, but the history could not be saved: {error}"),
+            },
+        }
+    }
+
+    /// [`SessionHistory::commit_trashed`] that says whether the entry was still
+    /// listed (`Ok(true)`) and hands back a failed write.
+    pub(crate) fn commit_trashed_entry(
+        &mut self,
+        source: &PlaylistItem,
+        unload_current: bool,
+        queue: &mut Coalescer,
+    ) -> io::Result<bool> {
         self.collect(queue);
         let writer = self.writer.as_ref();
         match self
@@ -970,15 +1013,13 @@ impl SessionHistory {
                 queue.push_once(Event::History {
                     event: HistoryEvent::Changed {},
                 });
-                HistoryActionResult::Done {}
+                Ok(true)
             }
             Ok(false) => {
                 if unload_current {
                     self.store.suppress_source(source);
-                    HistoryActionResult::Done {}
-                } else {
-                    HistoryActionResult::Unchanged {}
                 }
+                Ok(false)
             }
             Err(error) => {
                 if unload_current {
@@ -986,15 +1027,11 @@ impl SessionHistory {
                 }
                 self.store.mark_unsaved();
                 self.unsaved_since.get_or_insert_with(Instant::now);
-                HistoryActionResult::Failed {
-                    message: format!("Moved to Trash, but the history could not be saved: {error}"),
-                }
+                Err(error)
             }
         }
     }
 
-    /// Drop tracking of the active media before unloading a trashed file so
-    /// closing the engine does not try to save progress for it.
     pub(crate) fn forget_current_if(&mut self, source: &PlaylistItem) {
         if self
             .current

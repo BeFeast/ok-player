@@ -19,7 +19,7 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) struct Writer {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<HistoryFile>>,
 }
 
 struct Shared {
@@ -142,21 +142,28 @@ impl Writer {
     pub(crate) fn probe(&self) -> Probe {
         Probe(Arc::clone(&self.shared))
     }
+
+    /// Write whatever is still queued, stop the thread and hand the file back.
+    pub(crate) fn stop(mut self) -> Option<HistoryFile> {
+        self.halt()
+    }
+
+    fn halt(&mut self) -> Option<HistoryFile> {
+        lock(&self.shared.state).stopping = true;
+        self.shared.work.notify_one();
+        self.thread.take().and_then(|thread| thread.join().ok())
+    }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        lock(&self.shared.state).stopping = true;
-        self.shared.work.notify_one();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.halt();
     }
 }
 
 /// The writer thread: write the newest queued document until told to stop,
-/// writing whatever is still queued first.
-fn run(shared: &Shared, mut file: HistoryFile) {
+/// writing whatever is still queued first. Hands the file back when it stops.
+fn run(shared: &Shared, mut file: HistoryFile) -> HistoryFile {
     loop {
         let (number, document) = {
             let mut state = lock(&shared.state);
@@ -165,7 +172,7 @@ fn run(shared: &Shared, mut file: HistoryFile) {
                     break (state.queued, document);
                 }
                 if state.stopping {
-                    return;
+                    return file;
                 }
                 state = shared
                     .work

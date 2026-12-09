@@ -578,6 +578,22 @@ impl HistoryStore {
         Ok(true)
     }
 
+    /// [`HistoryStore::clear_persisted`] that hands the empty document to
+    /// `write`: the same count, rollback and suppression.
+    pub(crate) fn clear_counted_with(
+        &mut self,
+        active_source: Option<&PlaylistItem>,
+        write: impl FnOnce(Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let removed = self.data.files.len();
+        let Some(before) = self.clear_unsaved(active_source) else {
+            self.cleared = true;
+            return Ok(0);
+        };
+        self.commit_with(before, write)?;
+        Ok(removed)
+    }
+
     fn clear_unsaved(
         &mut self,
         active_source: Option<&PlaylistItem>,
@@ -715,6 +731,11 @@ impl HistoryStore {
     /// the history in memory only.
     pub(crate) fn take_file(&mut self) -> Option<HistoryFile> {
         self.file.take()
+    }
+
+    /// Take back the file a stopped writer held.
+    pub(crate) fn put_file(&mut self, file: HistoryFile) {
+        self.file = Some(file);
     }
 
     fn write_mode(&self, source: &PlaylistItem, private_session: bool) -> HistoryWriteMode {
