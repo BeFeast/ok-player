@@ -267,7 +267,8 @@ private struct MediaInformationBody: View {
 
     private func trackCard(_ group: MediaInfoSheet.TrackGroup) -> some View {
         card(group.title) {
-            ForEach(group.tracks, id: \.idLabel) { track in
+            // External tracks share the `ext` label, so rows are identified by position.
+            ForEach(Array(group.tracks.enumerated()), id: \.offset) { _, track in
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
                     Text(track.idLabel).monospacedDigit()
                         .foregroundStyle(PaletteRole.textMuted.swiftUI)
