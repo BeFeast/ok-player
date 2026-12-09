@@ -18,10 +18,24 @@
 //!   repeat-one; while a folder or playlist file is being read, it waits for
 //!   the read, so that the advance sees the playlist the read produces.
 //!
-//! The module decides and the session carries out: a step that plays another
+//! The module decides and the caller carries out: a step that plays another
 //! item comes back as a [`PlannedOpen`], which the session opens through the
 //! same validated path as an `open` command and then reports back with
 //! [`SessionPlaylist::opened`].
+//!
+//! A shell that drives its own engine (the GTK shell) holds a
+//! [`SessionPlaylist`] directly and talks to it in [`PlaylistItem`]s, so that
+//! local paths that are not UTF-8 survive: it asks for a plan ([`open`],
+//! [`step`], [`jump`], [`open_list`], [`followed_open`]), loads the planned item
+//! itself, reports how the load went, and polls ([`poll`]) for finished reads
+//! and for what an end of file plays.
+//!
+//! [`open`]: SessionPlaylist::open
+//! [`step`]: SessionPlaylist::step
+//! [`jump`]: SessionPlaylist::jump
+//! [`open_list`]: SessionPlaylist::open_list
+//! [`followed_open`]: SessionPlaylist::followed_open
+//! [`poll`]: SessionPlaylist::poll
 
 pub(crate) mod scan;
 
@@ -35,9 +49,9 @@ use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Command, DispatchResult, MediaSource, RejectReason};
-use scan::{Classified, Filesystem, Finished, HostFilesystem, Inbox, Job, Notify, Outcome};
+use scan::{Classified, Filesystem, Finished, HostFilesystem, Inbox, Job, Outcome};
 
-pub use scan::FOLDER_SCAN_LIMIT;
+pub use scan::{FOLDER_SCAN_LIMIT, Filesystem as FolderReader, Notify, is_playlist_file};
 
 /// A playlist command, carried as `{"command":{"playlist":{"action":{...}}}}`.
 /// Indexes count from 0 in the order of [`PlaylistState::items`].
@@ -172,11 +186,12 @@ impl From<RepeatMode> for CoreRepeatMode {
     }
 }
 
-/// An item the session should open, and what the playlist does once it has.
+/// An item to open, and what the playlist does once it has been opened
+/// ([`SessionPlaylist::opened`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PlannedOpen {
-    pub(crate) subtitles: Vec<String>,
-    pub(crate) automatic: bool,
+pub struct PlannedOpen {
+    subtitles: Vec<PathBuf>,
+    automatic: bool,
     item: PlaylistItem,
     resume_from: Option<f64>,
     effect: Effect,
@@ -194,6 +209,32 @@ enum Effect {
 }
 
 impl PlannedOpen {
+    /// What to open.
+    pub fn item(&self) -> &PlaylistItem {
+        &self.item
+    }
+
+    /// Where to start playing, in seconds, when not where History would.
+    pub fn resume_from(&self) -> Option<f64> {
+        self.resume_from
+    }
+
+    /// Whether the end of the previous item chose this open rather than the
+    /// user (History records it as automatic).
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
+    }
+
+    /// Whether this plays the current item again from the start (Repeat One).
+    pub fn replays_current(&self) -> bool {
+        self.automatic && self.resume_from == Some(0.0)
+    }
+
+    /// External subtitles to load onto the item once it is open.
+    pub fn subtitles(&self) -> &[PathBuf] {
+        &self.subtitles
+    }
+
     /// The `open` command that plays the item.
     pub(crate) fn command(&self) -> Command {
         Command::Open {
@@ -213,34 +254,112 @@ pub(crate) enum Step {
     SavedM3u { count: usize },
 }
 
-/// Work that falls due on the session's event thread.
+/// Work that falls due on the session's event thread, or a shell's poll.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Background {
+pub enum Background {
     Open(PlannedOpen),
-    /// An open's folders and playlist files held nothing playable.
-    NothingPlayable,
+    /// An open's folders and playlist files held nothing playable. The
+    /// subtitles picked with it were not loaded.
+    NothingPlayable {
+        subtitles: Vec<PathBuf>,
+    },
+    /// The current item ended and nothing follows it: auto-advance is off, or
+    /// the last item ended with repeat off.
+    NothingNext,
+}
+
+/// What [`SessionPlaylist::open`] decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opening {
+    /// Open this now.
+    Play(PlannedOpen),
+    /// The sources' folders or playlist file are being read; [`SessionPlaylist::poll`]
+    /// hands back what they play. Until then the current playlist stays.
+    Reading,
+    /// Nothing among the sources can play.
+    Nothing,
+}
+
+/// How a planned open went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// The item is open: the playlist moves to it.
+    Opened,
+    /// The open was accepted but the engine could not load the item; the
+    /// playlist still moves to it (the failure is shown for that item), but its
+    /// folder is not listed.
+    Failed,
+    /// The item was not opened; the playlist stays where it was.
+    Refused,
+}
+
+/// What a queue request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueOutcome {
+    /// This many new entries are in Up Next.
+    Queued(usize),
+    /// None of the requested entries may join the queue
+    /// ([`PlaylistItem::is_queueable`]).
+    NothingQueueable,
+    /// No media is open, so there is no queue to insert into.
+    NothingLoaded,
+    /// Every requested entry is already playing or already queued.
+    AlreadyQueued,
+}
+
+/// Why an M3U file could not be opened ([`read_m3u`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3uReadError {
+    /// The file is not named as an M3U playlist.
+    NotPlaylist,
+    /// The file could not be read.
+    ReadFailed,
+    /// The file names nothing playable.
+    Empty,
+}
+
+/// The playable entries of the M3U file at `path`, in document order, relative
+/// entries resolved against its folder. This reads the file on the caller's
+/// thread; [`SessionPlaylist::open`] reads it off the thread instead.
+pub fn read_m3u(path: &Path) -> Result<Vec<PlaylistItem>, M3uReadError> {
+    if !scan::is_playlist_file(path) {
+        return Err(M3uReadError::NotPlaylist);
+    }
+    let text = HostFilesystem
+        .read_to_string(path)
+        .map_err(|_| M3uReadError::ReadFailed)?;
+    let items = scan::m3u_items(&text, path);
+    if items.is_empty() {
+        Err(M3uReadError::Empty)
+    } else {
+        Ok(items)
+    }
 }
 
 /// The job in flight: a folder listing or an open's resolution.
 struct ActiveJob {
     id: u64,
     cancel: Arc<AtomicBool>,
-    subtitles: Vec<String>,
+    subtitles: Vec<PathBuf>,
     kind: JobKind,
 }
 
 enum JobKind {
-    /// The current local file's folder is being listed; the current playlist
-    /// stays and fills in around it.
-    Folder,
-    /// An open's folders and playlist files are being read; the playlist they
-    /// replace stays until then. `queued` is what was queued meanwhile, which
-    /// follows the opened items.
-    Resolve { queued: Vec<PlaylistItem> },
+    /// The folder of `file`, the current local file, is being listed; the
+    /// current playlist stays and fills in around it. A newer open of a file
+    /// in the same folder retargets the listing instead of starting another.
+    Folder { file: PathBuf },
+    /// An open of `sources` is being read; the playlist it replaces stays
+    /// until then. `queued` is what was queued meanwhile, which follows the
+    /// opened items. The same sources opened again reuse the read.
+    Resolve {
+        sources: Vec<PlaylistItem>,
+        queued: Vec<PlaylistItem>,
+    },
 }
 
 /// The session's playlist, its folder jobs and its change tracking.
-pub(crate) struct SessionPlaylist {
+pub struct SessionPlaylist {
     list: Playlist,
     active: Option<ActiveJob>,
     next_job: u64,
@@ -255,9 +374,43 @@ pub(crate) struct SessionPlaylist {
     notify: Notify,
 }
 
+impl std::fmt::Debug for SessionPlaylist {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionPlaylist")
+            .field("list", &self.list)
+            .field("reading", &self.is_reading())
+            .field("advance_due", &self.advance_due)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SessionPlaylist {
+    /// An empty playlist for a shell that polls instead of being notified.
+    fn default() -> Self {
+        Self::new(Arc::new(|| {}))
+    }
+}
+
+impl From<Playlist> for SessionPlaylist {
+    /// Carry on from `list`, as it is: its items, cursor, modes and seed.
+    fn from(list: Playlist) -> Self {
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+}
+
 impl SessionPlaylist {
     /// An empty playlist whose jobs call `notify` when they finish.
-    pub(crate) fn new(notify: Notify) -> Self {
+    pub fn new(notify: Notify) -> Self {
+        Self::with_reader(notify, Arc::new(HostFilesystem))
+    }
+
+    /// An empty playlist that reads folders and playlist files through
+    /// `reader`; tests pass a slow or huge one.
+    pub fn with_reader(notify: Notify, reader: Arc<dyn FolderReader>) -> Self {
         let mut list = Playlist::default();
         list.reseed(clock_seed());
         Self {
@@ -267,7 +420,7 @@ impl SessionPlaylist {
             advance_due: false,
             revision: 0,
             published: 0,
-            fs: Arc::new(HostFilesystem),
+            fs: reader,
             inbox: Arc::new(Mutex::new(Vec::new())),
             notify,
         }
@@ -278,7 +431,27 @@ impl SessionPlaylist {
         self.fs = fs;
     }
 
-    pub(crate) fn state(&self) -> PlaylistState {
+    /// The playlist: its items, the current one and the play modes. Edits go
+    /// through the methods here, so that reads in flight and change tracking
+    /// follow them.
+    pub fn list(&self) -> &Playlist {
+        &self.list
+    }
+
+    /// Whether a folder or an open's sources are being read.
+    pub fn is_reading(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Whether an open's sources are being read (the playlist they replace is
+    /// still shown).
+    pub fn is_opening(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.kind, JobKind::Resolve { .. }))
+    }
+
+    pub fn state(&self) -> PlaylistState {
         PlaylistState {
             items: self
                 .list
@@ -296,7 +469,7 @@ impl SessionPlaylist {
         }
     }
 
-    pub(crate) fn queue_view(&self, media_title: Option<&str>) -> crate::queue::QueueView {
+    pub fn queue_view(&self, media_title: Option<&str>) -> crate::queue::QueueView {
         crate::queue::QueueView::project(
             self.list.items(),
             self.list.current_index(),
@@ -312,19 +485,14 @@ impl SessionPlaylist {
     }
 
     /// Apply persisted playback defaults when a session starts.
-    pub(crate) fn apply_defaults(
-        &mut self,
-        repeat: CoreRepeatMode,
-        shuffle: bool,
-        auto_advance: bool,
-    ) {
+    pub fn apply_defaults(&mut self, repeat: CoreRepeatMode, shuffle: bool, auto_advance: bool) {
         self.list.set_repeat(repeat);
         self.list.set_shuffle(shuffle);
         self.list.set_auto_advance(auto_advance);
     }
 
     /// Apply live playback settings changes and mark the playlist dirty if any mode changed.
-    pub(crate) fn apply_playback_settings(
+    pub fn apply_playback_settings(
         &mut self,
         repeat: Option<CoreRepeatMode>,
         shuffle: Option<bool>,
@@ -366,7 +534,7 @@ impl SessionPlaylist {
 
     /// Remove a source that became unavailable (such as a file moved to Trash).
     /// Returns whether the playlist changed.
-    pub(crate) fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
+    pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
         let removed = self.list.remove_unavailable_source(source) > 0;
         if removed {
             self.touch();
@@ -375,7 +543,7 @@ impl SessionPlaylist {
     }
 
     /// The state, if it changed since the last call.
-    pub(crate) fn take_changed(&mut self) -> Option<PlaylistState> {
+    pub fn take_changed(&mut self) -> Option<PlaylistState> {
         (self.revision != self.published).then(|| {
             self.published = self.revision;
             self.state()
@@ -389,60 +557,48 @@ impl SessionPlaylist {
         current: Option<&PlaylistItem>,
     ) -> Step {
         match action {
-            PlaylistAction::Open { sources, subtitles } => self.plan_open(sources, subtitles),
-            PlaylistAction::Next {} => self.plan_step(1),
-            PlaylistAction::Previous {} => self.plan_step(-1),
-            PlaylistAction::Jump { index } => match self.list.get(*index) {
-                Some(item) => Step::Open(PlannedOpen {
-                    subtitles: Vec::new(),
-                    automatic: false,
-                    item: item.clone(),
-                    resume_from: None,
-                    effect: Effect::Cursor(*index),
-                }),
-                None => Step::Reply(DispatchResult::NoOp {}),
-            },
+            PlaylistAction::Open { sources, subtitles } => {
+                let sources: Vec<PlaylistItem> = sources.iter().map(MediaSource::to_item).collect();
+                let subtitles = subtitles.iter().map(PathBuf::from).collect();
+                match self.open(&sources, subtitles) {
+                    Opening::Play(open) => Step::Open(open),
+                    Opening::Reading => Step::Reply(DispatchResult::Applied {}),
+                    Opening::Nothing => Step::Reply(DispatchResult::NoOp {}),
+                }
+            }
+            PlaylistAction::Next {} => Self::planned(self.step(1)),
+            PlaylistAction::Previous {} => Self::planned(self.step(-1)),
+            PlaylistAction::Jump { index } => Self::planned(self.jump(*index)),
             PlaylistAction::Queue { sources, mode } => {
-                Step::Reply(self.queue(sources, *mode, current))
-            }
-            PlaylistAction::PlayNext { index } => {
-                let changed = self.list.play_next(*index);
-                Step::Reply(self.edited(changed))
-            }
-            PlaylistAction::Move { from, to } => {
-                let changed = self.list.reorder(*from, *to);
-                Step::Reply(self.edited(changed))
-            }
-            PlaylistAction::Remove { index } => {
-                let changed = self.list.remove(*index);
-                Step::Reply(self.edited(changed))
-            }
-            PlaylistAction::ClearQueue {} => {
-                let changed = self.list.clear_queue();
-                Step::Reply(self.edited(changed))
-            }
-            PlaylistAction::SetRepeat { mode } => {
-                let mode = CoreRepeatMode::from(*mode);
-                let changed = self.list.repeat() != mode;
-                self.list.set_repeat(mode);
-                Step::Reply(self.edited(changed))
-            }
-            PlaylistAction::SetShuffle { enabled, seed } => {
-                let Some(seed) = seed else {
-                    let changed = self.list.shuffle() != *enabled;
-                    self.list.set_shuffle(*enabled);
-                    return Step::Reply(self.edited(changed));
+                let mode = match mode {
+                    QueueMode::Append => QueueInsertMode::Append,
+                    QueueMode::PlayNext => QueueInsertMode::PlayNext,
                 };
-                self.list.reseed(*seed);
-                // Rebuild the order from the new seed even if shuffle was on.
-                self.list.set_shuffle(false);
-                self.list.set_shuffle(*enabled);
-                Step::Reply(self.edited(true))
+                let items = sources.iter().map(MediaSource::to_item).collect();
+                Step::Reply(match self.queue(items, mode, current) {
+                    QueueOutcome::Queued(_) => DispatchResult::Applied {},
+                    QueueOutcome::NothingQueueable | QueueOutcome::AlreadyQueued => {
+                        DispatchResult::NoOp {}
+                    }
+                    QueueOutcome::NothingLoaded => DispatchResult::Rejected {
+                        reason: RejectReason::NoActiveMedia,
+                        message: RejectReason::NoActiveMedia.describe().to_owned(),
+                    },
+                })
             }
+            PlaylistAction::PlayNext { index } => Self::edited(self.play_next(*index)),
+            PlaylistAction::Move { from, to } => Self::edited(self.reorder(*from, *to)),
+            PlaylistAction::Remove { index } => Self::edited(self.remove(*index)),
+            PlaylistAction::ClearQueue {} => Self::edited(self.clear_queue()),
+            PlaylistAction::SetRepeat { mode } => {
+                Self::edited(self.set_repeat(CoreRepeatMode::from(*mode)))
+            }
+            PlaylistAction::SetShuffle { enabled, seed } => match seed {
+                Some(seed) => Self::edited(self.reshuffle(*enabled, *seed)),
+                None => Self::edited(self.set_shuffle(*enabled)),
+            },
             PlaylistAction::SetAutoAdvance { enabled } => {
-                let changed = self.list.auto_advance() != *enabled;
-                self.list.set_auto_advance(*enabled);
-                Step::Reply(self.edited(changed))
+                Self::edited(self.set_auto_advance(*enabled))
             }
             PlaylistAction::SavePlaylist { path } => {
                 let destination = PathBuf::from(path);
@@ -477,6 +633,168 @@ impl SessionPlaylist {
         }
     }
 
+    fn planned(open: Option<PlannedOpen>) -> Step {
+        match open {
+            Some(open) => Step::Open(open),
+            None => Step::Reply(DispatchResult::NoOp {}),
+        }
+    }
+
+    fn edited(changed: bool) -> Step {
+        Step::Reply(if changed {
+            DispatchResult::Applied {}
+        } else {
+            DispatchResult::NoOp {}
+        })
+    }
+
+    /// Open files, folders, M3U playlists or URLs, replacing the playlist. One
+    /// local media file plays at once with its folder as the playlist; several
+    /// sources play in the given order, folders expanded in natural order. An
+    /// M3U file counts only when nothing else is media. `subtitles` are loaded
+    /// onto the first opened media.
+    ///
+    /// A newer open supersedes an open still being read as soon as it is
+    /// asked for, whatever it turns out to play: the read's result never
+    /// comes back. A folder listing for the current file is left to
+    /// [`Self::opened`], which keeps it for a file of the same folder.
+    pub fn open(&mut self, sources: &[PlaylistItem], subtitles: Vec<PathBuf>) -> Opening {
+        let classified = scan::classify(sources);
+        if matches!(classified, Classified::Resolved(_)) && self.is_opening() {
+            self.stop_reading();
+        }
+        match classified {
+            Classified::Resolved(scan::Resolution::Nothing) => Opening::Nothing,
+            Classified::Resolved(scan::Resolution::Folder(path)) => Opening::Play(PlannedOpen {
+                subtitles,
+                automatic: false,
+                item: PlaylistItem::Local(path),
+                resume_from: None,
+                effect: Effect::Folder { queued: Vec::new() },
+            }),
+            Classified::Resolved(scan::Resolution::List(items)) => Opening::Play(PlannedOpen {
+                subtitles,
+                automatic: false,
+                item: items[0].clone(),
+                resume_from: None,
+                effect: Effect::List(items),
+            }),
+            Classified::NeedsFilesystem => {
+                // The same sources opened again while they are still being read
+                // keep that read: a thread stuck in a read of a hung mount cannot
+                // be stopped, so opening the same folder again must not pile up
+                // a stuck thread per open.
+                if let Some(ActiveJob {
+                    kind:
+                        JobKind::Resolve {
+                            sources: reading, ..
+                        },
+                    subtitles: pending,
+                    ..
+                }) = &mut self.active
+                    && reading.as_slice() == sources
+                {
+                    *pending = subtitles;
+                    return Opening::Reading;
+                }
+                self.supersede();
+                if !self.start(Job::Resolve(sources.to_vec())) {
+                    self.touch();
+                    return Opening::Nothing;
+                }
+                if let Some(active) = &mut self.active {
+                    active.subtitles = subtitles;
+                }
+                self.touch();
+                Opening::Reading
+            }
+        }
+    }
+
+    /// Play `items` in this order, starting with the first: a playlist file a
+    /// shell has read, or a launch's list. Unlike [`Self::open`] nothing is
+    /// expanded and repeats stay; entries that cannot play are dropped.
+    pub fn open_list(&self, items: Vec<PlaylistItem>) -> Option<PlannedOpen> {
+        let items: Vec<PlaylistItem> = items.into_iter().filter(is_playable).collect();
+        Some(PlannedOpen {
+            subtitles: Vec::new(),
+            automatic: false,
+            item: items.first()?.clone(),
+            resume_from: None,
+            effect: Effect::List(items),
+        })
+    }
+
+    /// The transport buttons: one step in play order, wrapping at both ends
+    /// whatever the repeat mode.
+    pub fn step(&self, direction: isize) -> Option<PlannedOpen> {
+        let index = self.list.peek_wrapping_index(direction)?;
+        self.jump(index)
+    }
+
+    /// Play the item at `index`.
+    pub fn jump(&self, index: usize) -> Option<PlannedOpen> {
+        Some(PlannedOpen {
+            subtitles: Vec::new(),
+            automatic: false,
+            item: self.list.get(index)?.clone(),
+            resume_from: None,
+            effect: Effect::Cursor(index),
+        })
+    }
+
+    /// Move the item at `index` to play right after the current one.
+    pub fn play_next(&mut self, index: usize) -> bool {
+        let changed = self.list.play_next(index);
+        self.changed(changed)
+    }
+
+    /// Move the item at `from` to `to` (a position after its removal).
+    pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        let changed = self.list.reorder(from, to);
+        self.changed(changed)
+    }
+
+    /// Remove the item at `index`; never the current item or the last one.
+    pub fn remove(&mut self, index: usize) -> bool {
+        let changed = self.list.remove(index);
+        self.changed(changed)
+    }
+
+    /// Remove every item except the current one.
+    pub fn clear_queue(&mut self) -> bool {
+        let changed = self.list.clear_queue();
+        self.changed(changed)
+    }
+
+    pub fn set_repeat(&mut self, mode: CoreRepeatMode) -> bool {
+        let changed = self.list.repeat() != mode;
+        self.list.set_repeat(mode);
+        self.changed(changed)
+    }
+
+    /// Shuffle the play order with the playlist's own seed (the current item
+    /// stays first), or restore the identity order.
+    pub fn set_shuffle(&mut self, enabled: bool) -> bool {
+        let changed = self.list.shuffle() != enabled;
+        self.list.set_shuffle(enabled);
+        self.changed(changed)
+    }
+
+    /// Rebuild the play order from `seed`, even if shuffle was already on.
+    pub fn reshuffle(&mut self, enabled: bool, seed: u64) -> bool {
+        self.list.reseed(seed);
+        self.list.set_shuffle(false);
+        self.list.set_shuffle(enabled);
+        self.changed(true)
+    }
+
+    pub fn set_auto_advance(&mut self, enabled: bool) -> bool {
+        let changed = self.list.auto_advance() != enabled;
+        self.list.set_auto_advance(enabled);
+        self.changed(changed)
+    }
+
     /// Follow a command the session forwarded to the engine: an open replaces
     /// the playlist, a close empties it.
     pub(crate) fn follow(&mut self, command: &Command, result: &DispatchResult) {
@@ -485,42 +803,65 @@ impl SessionPlaylist {
         }
         match command {
             Command::Open { source, .. } => {
-                let item = source.to_item();
-                let effect = match &item {
-                    PlaylistItem::Local(path) if media_formats::is_media(path) => {
-                        Effect::Folder { queued: Vec::new() }
-                    }
-                    _ => Effect::List(vec![item.clone()]),
-                };
-                self.opened(
-                    PlannedOpen {
-                        item,
-                        resume_from: None,
-                        effect,
-                        subtitles: Vec::new(),
-                        automatic: false,
-                    },
-                    result,
-                );
+                if let Some(outcome) = Self::outcome_of(result) {
+                    self.followed_open(source.to_item(), outcome);
+                }
             }
-            Command::Close {} => {
-                self.supersede();
-                self.list.clear();
-                self.advance_due = false;
-                self.touch();
-            }
+            Command::Close {} => self.closed(),
             _ => {}
         }
     }
 
-    /// Record how the session's open of `open` went. An open the core state
-    /// machine accepted owns the playlist whether or not the engine took it;
-    /// only an accepted local file has its folder listed. Whatever ended
-    /// before is followed by this open, not by the auto-advance.
-    pub(crate) fn opened(&mut self, open: PlannedOpen, result: &DispatchResult) {
-        let accepted = match result {
-            DispatchResult::Accepted { .. } => true,
-            DispatchResult::Failed { .. } => false,
+    /// Something other than the playlist opened `item` (History, a link, a
+    /// single dropped file): it replaces the playlist. A local media file plays
+    /// alone while its folder is listed; anything else plays alone.
+    pub fn followed_open(&mut self, item: PlaylistItem, outcome: OpenOutcome) {
+        let effect = match &item {
+            PlaylistItem::Local(path) if media_formats::is_media(path) => {
+                Effect::Folder { queued: Vec::new() }
+            }
+            _ => Effect::List(vec![item.clone()]),
+        };
+        self.opened(
+            PlannedOpen {
+                item,
+                resume_from: None,
+                effect,
+                subtitles: Vec::new(),
+                automatic: false,
+            },
+            outcome,
+        );
+    }
+
+    /// The media was closed: the playlist empties and any read stops.
+    pub fn closed(&mut self) {
+        self.stop_reading();
+        self.list.clear();
+        self.touch();
+    }
+
+    /// The media was retired without closing the playlist (its file went to
+    /// Trash): any read stops and nothing advances, but the items stay.
+    pub fn stop_reading(&mut self) {
+        if self.active.is_some() {
+            self.touch();
+        }
+        self.supersede();
+        self.advance_due = false;
+    }
+
+    /// Record how the session's open of `open` went.
+    pub(crate) fn opened_with(&mut self, open: PlannedOpen, result: &DispatchResult) {
+        if let Some(outcome) = Self::outcome_of(result) {
+            self.opened(open, outcome);
+        }
+    }
+
+    fn outcome_of(result: &DispatchResult) -> Option<OpenOutcome> {
+        match result {
+            DispatchResult::Accepted { .. } => Some(OpenOutcome::Opened),
+            DispatchResult::Failed { .. } => Some(OpenOutcome::Failed),
             // An open is answered with none of the others.
             DispatchResult::NoOp {}
             | DispatchResult::Rejected { .. }
@@ -532,7 +873,19 @@ impl SessionPlaylist {
             | DispatchResult::Screenshot { .. }
             | DispatchResult::Subtitles { .. }
             | DispatchResult::ClipExport { .. }
-            | DispatchResult::SaveVideo { .. } => return,
+            | DispatchResult::SaveVideo { .. } => None,
+        }
+    }
+
+    /// Record how the open of `open` went. An open the core state machine
+    /// accepted owns the playlist whether or not the engine took it; only an
+    /// opened local file has its folder listed. Whatever ended before is
+    /// followed by this open, not by the auto-advance.
+    pub fn opened(&mut self, open: PlannedOpen, outcome: OpenOutcome) {
+        let accepted = match outcome {
+            OpenOutcome::Opened => true,
+            OpenOutcome::Failed => false,
+            OpenOutcome::Refused => return,
         };
         self.advance_due = false;
         match open.effect {
@@ -549,7 +902,30 @@ impl SessionPlaylist {
                 self.list.set_current_index(index);
             }
             Effect::Folder { queued } => {
-                self.supersede();
+                let file = match &open.item {
+                    PlaylistItem::Local(path) if accepted => Some(path.clone()),
+                    _ => None,
+                };
+                // A listing in flight for the same folder is kept and retargeted
+                // at this file: a thread stuck in a read of a hung mount cannot be
+                // stopped, so opening one file after another there must not pile
+                // up a stuck thread per open.
+                let retargeted = match (&mut self.active, &file) {
+                    (
+                        Some(ActiveJob {
+                            kind: JobKind::Folder { file: listing },
+                            ..
+                        }),
+                        Some(file),
+                    ) if listing.parent().is_some() && listing.parent() == file.parent() => {
+                        *listing = file.clone();
+                        true
+                    }
+                    _ => false,
+                };
+                if !retargeted {
+                    self.supersede();
+                }
                 let mut items = vec![open.item.clone()];
                 for item in queued {
                     if !items.contains(&item) {
@@ -557,8 +933,8 @@ impl SessionPlaylist {
                     }
                 }
                 self.list.reset(items, &open.item);
-                if accepted && let PlaylistItem::Local(path) = &open.item {
-                    self.start(Job::Folder(path.clone()));
+                if !retargeted && let Some(file) = file {
+                    self.start(Job::Folder(file));
                 }
             }
             Effect::List(items) => {
@@ -569,14 +945,15 @@ impl SessionPlaylist {
         self.touch();
     }
 
-    /// The current item reached its end of file.
-    pub(crate) fn end_of_file(&mut self) {
+    /// The current item reached its end of file. [`Self::poll`] decides what
+    /// plays next.
+    pub fn end_of_file(&mut self) {
         self.advance_due = true;
     }
 
     /// Fold in finished jobs and decide what plays after an end of file.
-    /// `ended` is the media the session is at the end of, if it is.
-    pub(crate) fn poll(&mut self, ended: Option<&PlaylistItem>) -> Vec<Background> {
+    /// `ended` is the media the caller is at the end of, if it is.
+    pub fn poll(&mut self, ended: Option<&PlaylistItem>) -> Vec<Background> {
         let finished = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
         let mut steps = Vec::new();
         for Finished { job, outcome } in finished {
@@ -585,18 +962,22 @@ impl SessionPlaylist {
                 continue;
             };
             self.touch();
-            match outcome {
-                Outcome::Folder {
-                    file,
-                    siblings: Some(siblings),
-                } => self.merge_folder(&file, siblings),
-                Outcome::Folder { siblings: None, .. } => {}
-                Outcome::Resolved(resolution) => {
-                    let queued = match active.kind {
-                        JobKind::Resolve { queued } => queued,
-                        JobKind::Folder => Vec::new(),
+            match (outcome, active.kind) {
+                // The listing is for the file it was last retargeted at.
+                (
+                    Outcome::Folder {
+                        siblings: Some(siblings),
+                        ..
+                    },
+                    JobKind::Folder { file },
+                ) => self.merge_folder(&file, siblings),
+                (Outcome::Folder { .. }, _) => {}
+                (Outcome::Resolved(resolution), kind) => {
+                    let queued = match kind {
+                        JobKind::Resolve { queued, .. } => queued,
+                        JobKind::Folder { .. } => Vec::new(),
                     };
-                    steps.push(self.resolved(resolution, &queued, &active.subtitles));
+                    steps.push(self.resolved(resolution, &queued, active.subtitles));
                 }
             }
         }
@@ -608,20 +989,28 @@ impl SessionPlaylist {
         self.advance_due = false;
         // A newer open of the user's wins over advancing the old playlist, and
         // nothing advances once the session has left the item that ended.
-        if !steps.iter().any(|step| matches!(step, Background::Open(_)))
-            && ended.is_some_and(|ended| self.list.current() == Some(ended))
-            && let Some(index) = self.list.auto_advance_target_index()
-            && let Some(item) = self.list.get(index)
+        if steps.iter().any(|step| matches!(step, Background::Open(_)))
+            || !ended.is_some_and(|ended| self.list.current() == Some(ended))
         {
-            let replay_from_start = self.list.repeat() == CoreRepeatMode::One
-                && Some(index) == self.list.current_index();
-            steps.push(Background::Open(PlannedOpen {
-                subtitles: Vec::new(),
-                automatic: true,
-                item: item.clone(),
-                resume_from: replay_from_start.then_some(0.0),
-                effect: Effect::Cursor(index),
-            }));
+            return steps;
+        }
+        match self
+            .list
+            .auto_advance_target_index()
+            .and_then(|index| Some((index, self.list.get(index)?)))
+        {
+            Some((index, item)) => {
+                let replay_from_start = self.list.repeat() == CoreRepeatMode::One
+                    && Some(index) == self.list.current_index();
+                steps.push(Background::Open(PlannedOpen {
+                    subtitles: Vec::new(),
+                    automatic: true,
+                    item: item.clone(),
+                    resume_from: replay_from_start.then_some(0.0),
+                    effect: Effect::Cursor(index),
+                }));
+            }
+            None => steps.push(Background::NothingNext),
         }
         steps
     }
@@ -632,7 +1021,7 @@ impl SessionPlaylist {
         &self,
         resolution: scan::Resolution,
         queued: &[PlaylistItem],
-        subtitles: &[String],
+        subtitles: Vec<PathBuf>,
     ) -> Background {
         let queued = self
             .list
@@ -642,7 +1031,7 @@ impl SessionPlaylist {
             .cloned();
         match resolution {
             scan::Resolution::Folder(path) => Background::Open(PlannedOpen {
-                subtitles: subtitles.to_vec(),
+                subtitles,
                 automatic: false,
                 item: PlaylistItem::Local(path),
                 resume_from: None,
@@ -657,96 +1046,41 @@ impl SessionPlaylist {
                     }
                 }
                 Background::Open(PlannedOpen {
-                    subtitles: subtitles.to_vec(),
+                    subtitles,
                     automatic: false,
                     item: items[0].clone(),
                     resume_from: None,
                     effect: Effect::List(items),
                 })
             }
-            scan::Resolution::Nothing => Background::NothingPlayable,
+            scan::Resolution::Nothing => Background::NothingPlayable { subtitles },
         }
     }
 
-    fn plan_open(&mut self, sources: &[MediaSource], subtitles: &[String]) -> Step {
-        let items: Vec<PlaylistItem> = sources.iter().map(MediaSource::to_item).collect();
-        match scan::classify(&items) {
-            Classified::Resolved(scan::Resolution::Nothing) => Step::Reply(DispatchResult::NoOp {}),
-            Classified::Resolved(scan::Resolution::Folder(path)) => Step::Open(PlannedOpen {
-                subtitles: subtitles.to_vec(),
-                automatic: false,
-                item: PlaylistItem::Local(path),
-                resume_from: None,
-                effect: Effect::Folder { queued: Vec::new() },
-            }),
-            Classified::Resolved(scan::Resolution::List(items)) => Step::Open(PlannedOpen {
-                subtitles: subtitles.to_vec(),
-                automatic: false,
-                item: items[0].clone(),
-                resume_from: None,
-                effect: Effect::List(items),
-            }),
-            Classified::NeedsFilesystem => {
-                self.supersede();
-                self.start(Job::Resolve(items));
-                if let Some(active) = &mut self.active {
-                    active.subtitles = subtitles.to_vec();
-                }
-                self.touch();
-                Step::Reply(DispatchResult::Applied {})
-            }
-        }
-    }
-
-    /// The transport buttons: one step in play order, wrapping at both ends
-    /// whatever the repeat mode.
-    fn plan_step(&self, direction: isize) -> Step {
-        match self
-            .list
-            .peek_wrapping_index(direction)
-            .and_then(|index| Some((index, self.list.get(index)?.clone())))
-        {
-            Some((index, item)) => Step::Open(PlannedOpen {
-                subtitles: Vec::new(),
-                automatic: false,
-                item,
-                resume_from: None,
-                effect: Effect::Cursor(index),
-            }),
-            None => Step::Reply(DispatchResult::NoOp {}),
-        }
-    }
-
-    /// The GTK shell's `queue_playlist_items`: only queueable sources, each
-    /// once, around the current media.
-    fn queue(
+    /// Add `items` around `current`, the media open now. Only media files and
+    /// plain `http`/`https` URLs are queued, each once; the current item and,
+    /// when appending, items already queued are skipped.
+    pub fn queue(
         &mut self,
-        sources: &[MediaSource],
-        mode: QueueMode,
+        items: Vec<PlaylistItem>,
+        mode: QueueInsertMode,
         current: Option<&PlaylistItem>,
-    ) -> DispatchResult {
+    ) -> QueueOutcome {
         let mut additions = Vec::new();
-        for item in sources.iter().map(MediaSource::to_item) {
+        for item in items {
             if item.is_queueable() && !additions.contains(&item) {
                 additions.push(item);
             }
         }
         if additions.is_empty() {
-            return DispatchResult::NoOp {};
+            return QueueOutcome::NothingQueueable;
         }
         let Some(current) = current else {
-            return DispatchResult::Rejected {
-                reason: RejectReason::NoActiveMedia,
-                message: RejectReason::NoActiveMedia.describe().to_owned(),
-            };
+            return QueueOutcome::NothingLoaded;
         };
         let (current_file, current_url) = match current {
             PlaylistItem::Local(path) => (Some(path.as_path()), None),
             PlaylistItem::Url(url) => (None, Some(url.as_str())),
-        };
-        let mode = match mode {
-            QueueMode::Append => QueueInsertMode::Append,
-            QueueMode::PlayNext => QueueInsertMode::PlayNext,
         };
         let inserted = self
             .list
@@ -754,7 +1088,7 @@ impl SessionPlaylist {
         // While an open is read, what is queued is kept for the opened list.
         if inserted.is_some()
             && let Some(ActiveJob {
-                kind: JobKind::Resolve { queued },
+                kind: JobKind::Resolve { queued, .. },
                 ..
             }) = &mut self.active
         {
@@ -764,7 +1098,13 @@ impl SessionPlaylist {
                 }
             }
         }
-        self.edited(inserted.is_some())
+        match inserted {
+            Some(count) => {
+                self.touch();
+                QueueOutcome::Queued(count)
+            }
+            None => QueueOutcome::AlreadyQueued,
+        }
     }
 
     /// Fill in a finished folder listing: the folder's media in natural order,
@@ -784,25 +1124,27 @@ impl SessionPlaylist {
         self.list.reset(items, &current);
     }
 
-    fn edited(&mut self, changed: bool) -> DispatchResult {
+    fn changed(&mut self, changed: bool) -> bool {
         if changed {
             self.touch();
-            DispatchResult::Applied {}
-        } else {
-            DispatchResult::NoOp {}
         }
+        changed
     }
 
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Start `job` as the one in flight.
-    fn start(&mut self, job: Job) {
+    /// Start `job` as the one in flight. Returns false if no thread could be
+    /// started.
+    fn start(&mut self, job: Job) -> bool {
         self.next_job += 1;
-        let kind = match job {
-            Job::Folder(_) => JobKind::Folder,
-            Job::Resolve(_) => JobKind::Resolve { queued: Vec::new() },
+        let kind = match &job {
+            Job::Folder(file) => JobKind::Folder { file: file.clone() },
+            Job::Resolve(sources) => JobKind::Resolve {
+                sources: sources.clone(),
+                queued: Vec::new(),
+            },
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let started = scan::spawn(
@@ -821,6 +1163,7 @@ impl SessionPlaylist {
                 kind,
             });
         }
+        started
     }
 
     /// Stop the job in flight; whatever it reports is ignored.
@@ -828,6 +1171,14 @@ impl SessionPlaylist {
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Whether `item` can play: a media file, or a URL the engine can open.
+fn is_playable(item: &PlaylistItem) -> bool {
+    match item {
+        PlaylistItem::Local(path) => media_formats::is_media(path),
+        PlaylistItem::Url(url) => media_formats::is_playable_url(Some(url)),
     }
 }
 

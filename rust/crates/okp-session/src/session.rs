@@ -3845,7 +3845,7 @@ impl State {
 
     /// Open an item the playlist chose, as an `open` command would.
     fn open_planned(&mut self, engine: &dyn Engine, open: PlannedOpen) -> DispatchResult {
-        let intent = if open.automatic {
+        let intent = if open.is_automatic() {
             HistoryOpenIntent::Automatic
         } else {
             HistoryOpenIntent::Explicit
@@ -3853,16 +3853,17 @@ impl State {
         let result = self.forward_with_intent(engine, &open.command(), intent);
         if let DispatchResult::Accepted { request_id } = result {
             let mut paths = Vec::new();
-            for path in &open.subtitles {
-                if !paths.contains(path) {
-                    paths.push(path.clone());
+            for path in open.subtitles() {
+                let path = path.to_string_lossy().into_owned();
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
             if !paths.is_empty() {
                 self.pending_subtitles = Some(PendingSubtitles { request_id, paths });
             }
         }
-        self.playlist.opened(open, &result);
+        self.playlist.opened_with(open, &result);
         result
     }
 
@@ -3879,7 +3880,9 @@ impl State {
                     // An engine refusal is already queued as an error event.
                     let _ = self.open_planned(engine, open);
                 }
-                Background::NothingPlayable => {
+                // The core machine reports the end itself.
+                Background::NothingNext => {}
+                Background::NothingPlayable { .. } => {
                     self.queue.push(Event::Error {
                         kind: ErrorKind::NothingPlayable,
                         message: "nothing playable was found".to_owned(),
