@@ -270,7 +270,9 @@ pub struct SessionLyrics {
     config: LrcLibConfig,
     data: LoadedData,
     cancel: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Option<FinishedLoad>>>,
+    /// Finished loads in arrival order. A queue, not a slot: a superseded worker that
+    /// finishes after the current one must not overwrite the current result.
+    inbox: Arc<Mutex<Vec<FinishedLoad>>>,
     waker: Arc<dyn Fn() + Send + Sync>,
     loader: Arc<dyn LyricsLoader>,
     /// Lyrics a finished karaoke job brought for `.0`; shown unless a local sidecar sheet exists.
@@ -279,7 +281,8 @@ pub struct SessionLyrics {
 
 impl SessionLyrics {
     /// A coordinator whose background loads call `waker` when they finish. `cache_dir`
-    /// holds fetched LRCLIB lyrics (`None`: sidecars only, no cache).
+    /// holds fetched LRCLIB lyrics (`None`: no disk cache). `observe` never goes online;
+    /// only an explicit [`LyricsAction::Lookup`] through [`Self::dispatch`] contacts LRCLIB.
     pub fn new(
         waker: Arc<dyn Fn() + Send + Sync>,
         cache_dir: Option<PathBuf>,
@@ -318,7 +321,7 @@ impl SessionLyrics {
             },
             data: LoadedData::Unavailable,
             cancel: Arc::new(AtomicBool::new(false)),
-            inbox: Arc::new(Mutex::new(None)),
+            inbox: Arc::new(Mutex::new(Vec::new())),
             waker,
             loader,
             karaoke: None,
@@ -590,20 +593,19 @@ impl SessionLyrics {
     /// Apply a completed background load if it still matches the active
     /// generation, request_id, and source; drop stale completions silently.
     pub fn poll(&mut self) -> bool {
-        let finished = self
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        let Some(finished) = finished else {
+        let finished = std::mem::take(
+            &mut *self
+                .inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let Some(finished) = finished.into_iter().rev().find(|finished| {
+            finished.generation == self.generation
+                && finished.request_id == self.request_id
+                && self.requested_source.as_ref() == Some(&finished.source)
+        }) else {
             return false;
         };
-        if finished.generation != self.generation
-            || finished.request_id != self.request_id
-            || self.requested_source.as_ref() != Some(&finished.source)
-        {
-            return false;
-        }
         self.loaded_source = Some(finished.source);
         self.data = LoadedData::Ready(finished.lyrics);
         true
@@ -749,7 +751,7 @@ impl SessionLyrics {
         *self
             .inbox
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Vec::new();
     }
 
     fn spawn_local_load(&self, generation: u64, request_id: u64, source: MediaSource) -> bool {
@@ -772,14 +774,15 @@ impl SessionLyrics {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                *inbox
+                inbox
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FinishedLoad {
-                    generation,
-                    request_id,
-                    source,
-                    lyrics,
-                });
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(FinishedLoad {
+                        generation,
+                        request_id,
+                        source,
+                        lyrics,
+                    });
                 waker();
             })
             .is_ok()
@@ -818,14 +821,15 @@ impl SessionLyrics {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                *inbox
+                inbox
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FinishedLoad {
-                    generation,
-                    request_id,
-                    source,
-                    lyrics,
-                });
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(FinishedLoad {
+                        generation,
+                        request_id,
+                        source,
+                        lyrics,
+                    });
                 waker();
             })
             .is_ok()
@@ -1342,6 +1346,77 @@ mod tests {
             }
         ));
         assert_eq!(transport.calls.load(Ordering::SeqCst), calls_before_cache);
+    }
+
+    /// A superseded worker that finishes after the current one (it passed its last
+    /// cancellation check just before the switch) must not wipe the current result.
+    #[test]
+    fn a_late_stale_result_never_hides_the_current_tracks_result() {
+        struct Never;
+        impl LyricsLoader for Never {
+            fn load_local(
+                &self,
+                _path: Option<&Path>,
+                _metadata: &LyricsMetadata,
+                _cache_root: Option<&Path>,
+            ) -> ResolvedLyrics {
+                // The test delivers results itself; this worker's result arrives last
+                // and belongs to no current request.
+                ResolvedLyrics::missing()
+            }
+
+            fn load_online(
+                &self,
+                _path: Option<&Path>,
+                _metadata: &LyricsMetadata,
+                _cache_root: Option<&Path>,
+                _config: &LrcLibConfig,
+                _policy: LyricsLookupPolicy,
+                _cancel: &AtomicBool,
+            ) -> ResolvedLyrics {
+                ResolvedLyrics::missing()
+            }
+        }
+
+        let mut lyrics = SessionLyrics::with_loader(Arc::new(|| {}), None, None, Arc::new(Never));
+        let src_b = MediaSource {
+            kind: SourceKind::Local,
+            location: "/music/b.mp3".to_owned(),
+        };
+        let meta = untagged();
+        lyrics.observe(Some(&src_b), Some(&meta), Some(20.0), false);
+        // Let the real worker's own result land and drain it, so only the scripted
+        // arrivals below remain.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        lyrics.inbox.lock().unwrap().clear();
+        let current = FinishedLoad {
+            generation: lyrics.generation,
+            request_id: lyrics.request_id,
+            source: src_b.clone(),
+            lyrics: ResolvedLyrics::from_local(LocalLyrics::from_document(lrc::parse(Some(
+                "[00:01.00]Track B",
+            )))),
+        };
+        let stale = FinishedLoad {
+            generation: lyrics.generation.wrapping_sub(1),
+            request_id: lyrics.request_id.wrapping_sub(1),
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: "/music/a.mp3".to_owned(),
+            },
+            lyrics: ResolvedLyrics::from_local(LocalLyrics::from_document(lrc::parse(Some(
+                "[00:01.00]Track A",
+            )))),
+        };
+        {
+            let mut inbox = lyrics.inbox.lock().unwrap();
+            inbox.push(current);
+            inbox.push(stale);
+        }
+        assert!(lyrics.poll());
+        let view = lyrics.view(Some(2.0));
+        assert_eq!(view.state, LyricsState::Synced);
+        assert_eq!(view.lines[0].text, "Track B");
     }
 
     #[test]
