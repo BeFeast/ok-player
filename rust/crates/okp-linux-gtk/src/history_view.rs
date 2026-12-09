@@ -333,7 +333,7 @@ pub(crate) fn recent_card(
     let button = gtk::Button::new();
     button.add_css_class("okp-recent-card");
     button.set_has_frame(false);
-    button.set_tooltip_text(Some(&item.path));
+    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
     // A card is exactly this wide however wide its cell turns out to be, so the row stays
     // uniform even where the flow box has leftover width to hand out. This is the invariant
     // the shelf's grid rests on: `scripts/smoke-linux-recents-shelf.sh` asserts it.
@@ -864,7 +864,7 @@ fn history_row(
     button.set_has_frame(false);
     button.set_hexpand(true);
     button.set_size_request(-1, HISTORY_ROW_MIN_HEIGHT);
-    button.set_tooltip_text(Some(&item.path));
+    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
 
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 13);
     content.append(&if row.available {
@@ -887,7 +887,7 @@ fn history_row(
     location.set_xalign(0.0);
     location.set_width_chars(1);
     location.set_ellipsize(pango::EllipsizeMode::End);
-    location.set_tooltip_text(Some(&item.path));
+    location.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
     text.append(&location);
     content.append(&text);
 

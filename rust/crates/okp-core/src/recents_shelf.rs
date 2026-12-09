@@ -8,7 +8,7 @@
 
 use crate::history::{FileEntry, History};
 use crate::history_format::{self, HistoryStateKind};
-use crate::playlist::PlaylistItem;
+use crate::playlist::{PlaylistItem, history_key_display};
 
 /// A history row prepared for either the welcome shelf or the full History surface.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,19 +164,21 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
 
 fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     let state = history_format::derive_state(entry.position, entry.duration, entry.finished);
+    // A path that is not UTF-8 is keyed exactly; rows show its display string.
+    let shown = history_key_display(path);
     let title = entry
         .title
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| path_title(path));
-    let folder = history_format::folder_label(path);
+        .unwrap_or_else(|| path_title(&shown));
+    let folder = history_format::folder_label(&shown);
     HistoryItem {
         path: path.to_owned(),
         title,
         location: if folder.is_empty() {
-            path.to_owned()
+            shown.into_owned()
         } else {
             folder
         },
