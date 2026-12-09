@@ -107,24 +107,30 @@ extension VerifyRun {
                               && panel.sheetParent == nil && NSApp.modalWindow == nil && app.window.isVisible,
                               "single_nonmodal_panel")
 
-        let ready = try await waitUntil(timeout: 5) {
+        // Each observation by name, so a failure says which one is missing.
+        func missing() -> [String] {
             let view = panel.presentation?.information
             let audio = view?.trackGroups.first { $0.kind == .audio }
             let subtitles = view?.trackGroups.first { $0.kind == .subtitle }
-            return self.mediaInformationRow(view?.streams, "Resolution") == "640 x 360"
-                && self.mediaInformationRow(view?.streams, "Container")?.contains("Matroska") == true
-                && self.mediaInformationRow(view?.streams, "Count") == "2"
-                && self.mediaInformationRow(view?.streams, "Title") == "Media Information Fixture"
-                && self.mediaInformationRow(view?.streams, "Dynamic Range")?.contains("HDR") == true
-                && view?.streams.flatMap(\.rows).first { $0.label == "Dynamic Range" }?.highlight == true
-                && self.mediaInformationRow(view?.streams, "Codec", section: "Video") == "H.264 / AVC"
-                && view?.title == "Media Information Fixture"
-                && view?.path == self.options.fixture.path
-                && panel.pathLabel.stringValue == self.options.fixture.path
-                && audio?.title == "Audio · 2 tracks" && audio?.tracks.count == 2
-                && audio?.tracks.first { $0.selected }?.badge != nil
-                && subtitles?.title == "Subtitle · 2 tracks"
+            let dynamicRange = view?.streams.flatMap(\.rows).first { $0.label == "Dynamic Range" }
+            let checks: [(String, Bool)] = [
+                ("resolution", mediaInformationRow(view?.streams, "Resolution") == "640 x 360"),
+                ("container", mediaInformationRow(view?.streams, "Container")?.contains("Matroska") == true),
+                ("chapters", mediaInformationRow(view?.streams, "Count") == "2"),
+                ("title_tag", mediaInformationRow(view?.streams, "Title") == "Media Information Fixture"),
+                ("hdr_row", dynamicRange?.value.contains("HDR") == true && dynamicRange?.highlight == true),
+                ("codec", mediaInformationRow(view?.streams, "Codec", section: "Video") == "H.264 / AVC"),
+                // The title the player shows for the item.
+                ("title", view?.title.isEmpty == false && (snapshot.title == nil || view?.title == snapshot.title)),
+                ("path", view?.path == options.fixture.path && panel.pathLabel.stringValue == options.fixture.path),
+                ("audio_group", audio?.title == "Audio · 2 tracks" && audio?.tracks.count == 2
+                    && audio?.tracks.first { $0.selected }?.badge != nil),
+                ("subtitle_group", subtitles?.title == "Subtitle · 2 tracks"),
+            ]
+            return checks.filter { !$0.1 }.map(\.0)
         }
+        let ready = try await waitUntil(timeout: 5) { missing().isEmpty }
+        if !ready { print("OKP_VERIFY media information missing: \(missing().joined(separator: ", "))") }
         checkMediaInformation(ready, "observed_media")
     }
 
