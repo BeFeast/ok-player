@@ -76,14 +76,14 @@ fn a_resolved_page_plays_with_the_chapters_yt_dlp_reported() {
     );
 
     let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
-    assert!(matches!(
+    assert_eq!(
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
             executable: Some(tool),
             timeout_ms: None,
         }),
-        DispatchResult::Accepted { .. }
-    ));
+        DispatchResult::Applied {}
+    );
     assert!(matches!(
         session.dispatch(&Command::Open {
             source: MediaSource {
