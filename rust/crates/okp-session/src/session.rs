@@ -1021,7 +1021,10 @@ impl Session {
                     ),
                 })
             }
-            Query::MediaInformation {} => self.with_refreshed_state(|state, snapshot| {
+            Query::MediaInformation {
+                app_build,
+                platform,
+            } => self.with_refreshed_state(|state, snapshot| {
                 let information = snapshot.source.as_ref().and_then(|source| {
                     if !matches!(
                         snapshot.status,
@@ -1032,8 +1035,7 @@ impl Session {
                     }
                     let (entry, info) = self.shared.engine.inspect_media_info()?;
                     state.is_current_load(Some(entry)).then(|| {
-                        let local = source.local_path();
-                        okp_core::media_info::MediaInformation::project(&info, local.as_deref())
+                        media_info_sheet(state, snapshot, source, info, app_build, platform)
                     })
                 });
                 QueryResult::MediaInformation {
@@ -4448,6 +4450,44 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The Media Information sheet as the Linux window shows it (#993): the title the
+/// player shows for the item and the source the user opened as the path, so a
+/// resolved stream or a cached replay file never stands in for it.
+fn media_info_sheet(
+    state: &State,
+    snapshot: &SessionSnapshot,
+    source: &MediaSource,
+    mut info: okp_core::media_info::MediaInfo,
+    app_build: &str,
+    platform: &str,
+) -> crate::media_info::MediaInfoSheet {
+    let (item, path) = match source.local_path() {
+        Some(path) => {
+            let shown = path.to_string_lossy().into_owned();
+            (PlaylistItem::Local(path), shown)
+        }
+        None => (
+            PlaylistItem::Url(source.location.clone()),
+            source.location.clone(),
+        ),
+    };
+    info.path = Some(path);
+    let engine_title = state
+        .resolved_title
+        .as_deref()
+        .or(snapshot.title.as_deref())
+        .unwrap_or(&info.title);
+    let title =
+        okp_core::nfo_metadata::display_title(None, Some(engine_title), &item.display_name());
+    crate::media_info::MediaInfoSheet::from_input(&crate::media_info::MediaInfoInput {
+        info: &info,
+        display_title: Some(&title),
+        hdr_handling: None,
+        app_build,
+        platform,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5339,7 +5379,10 @@ mod tests {
                 },
             ));
         };
-        let query = || match session.query(&Query::MediaInformation {}) {
+        let query = || match session.query(&Query::MediaInformation {
+            app_build: String::new(),
+            platform: String::new(),
+        }) {
             QueryResult::MediaInformation {
                 source_generation,
                 information,
@@ -5368,7 +5411,8 @@ mod tests {
         store_info(2, "WAV");
         let second = query().1.unwrap();
         assert_eq!(second.title, "b.wav");
-        assert_eq!(second.summary[0].rows[0].value, "WAV");
+        assert_eq!(second.streams[0].rows[0].value, "WAV");
+        assert_eq!(second.path.as_deref(), Some("/media/b.wav"));
 
         let _ = session.dispatch(&Command::Close {});
         assert!(query().1.is_none());

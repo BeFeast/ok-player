@@ -18,10 +18,10 @@ extension VerifyRun {
             panel.tabs.selectedSegment = tab.rawValue
             let changed = NSApp.sendAction(action, to: panel.tabs.target, from: panel.tabs)
             checkMediaInformation(changed && panel.selectedTab == tab, "select_tab")
-            if tab == .statistics {
-                let before = mediaInformationRow(panel.presentation?.information?.statistics, "Position")
+            if tab == .stats {
+                let before = mediaInformationRow(panel.presentation?.information?.stats, "Position")
                 let changed = try await waitUntil {
-                    let next = self.mediaInformationRow(panel.presentation?.information?.statistics, "Position")
+                    let next = self.mediaInformationRow(panel.presentation?.information?.stats, "Position")
                     return next != nil && next != before
                 }
                 checkMediaInformation(changed, "live_statistics")
@@ -47,13 +47,20 @@ extension VerifyRun {
             // between the copy action and our read of the published text.
             let sent = NSApp.sendAction(action, to: panel.copyButton.target, from: panel.copyButton)
             let copied = pasteboard.string(forType: .string)
+            let identity = MediaInfoSheet.clipboardIdentity()
             checkMediaInformation(sent && pasteboard.changeCount != prior
                                   && copied == panel.presentation?.information?.clipboardText
                                   && copied?.contains("Matroska") == true
-                                  && copied?.contains("Resolution: 640 x 360") == true
-                                  && copied?.contains("media-info-private.invalid") == false
-                                  && copied?.contains(options.fixture.deletingLastPathComponent().path) == false,
-                                  "sanitized_clipboard")
+                                  && copied?.contains("Resolution: 640 x 360") == true,
+                                  "copied_sheet")
+            // As on Linux (#993): the header names the build and platform, and the path
+            // and the file's tags are copied too.
+            checkMediaInformation(copied?.hasPrefix("OK Player Media Information\nApp: OK Player "
+                                                    + "\(identity.appBuild)\nPlatform: macOS / libmpv\n") == true
+                                  && copied?.contains("Path: \(options.fixture.path)") == true
+                                  && copied?.contains("Title: Media Information Fixture") == true
+                                  && copied?.contains("media-info-private.invalid") == true,
+                                  "clipboard_path_and_tags")
         case .mediaInformationSwitch:
             try await verifyMediaInformationSwitch(panel)
         case .capture:
@@ -72,6 +79,7 @@ extension VerifyRun {
                 "tab": panel.selectedTab.title, "effective_appearance": appearance?.rawValue ?? "unknown",
                 "content_width": root.bounds.width, "content_height": root.bounds.height,
                 "source_generation": panel.presentation?.generation ?? 0,
+                "path": panel.pathLabel.stringValue,
                 "video_codec": mediaInformationRow(panel.presentation?.information?.streams, "Codec",
                                                    section: "Video") ?? "",
                 "pixel_format": mediaInformationRow(panel.presentation?.information?.streams,
@@ -101,15 +109,21 @@ extension VerifyRun {
 
         let ready = try await waitUntil(timeout: 5) {
             let view = panel.presentation?.information
+            let audio = view?.trackGroups.first { $0.kind == .audio }
+            let subtitles = view?.trackGroups.first { $0.kind == .subtitle }
             return self.mediaInformationRow(view?.streams, "Resolution") == "640 x 360"
-                && self.mediaInformationRow(view?.summary, "Container")?.contains("Matroska") == true
-                && self.mediaInformationRow(view?.summary, "Count") == "2"
-                && self.mediaInformationRow(view?.summary, "Title") == "Media Information Fixture"
-                && self.mediaInformationRow(view?.summary, "Average Bitrate") != nil
+                && self.mediaInformationRow(view?.streams, "Container")?.contains("Matroska") == true
+                && self.mediaInformationRow(view?.streams, "Count") == "2"
+                && self.mediaInformationRow(view?.streams, "Title") == "Media Information Fixture"
                 && self.mediaInformationRow(view?.streams, "Dynamic Range")?.contains("HDR") == true
+                && view?.streams.flatMap(\.rows).first { $0.label == "Dynamic Range" }?.highlight == true
                 && self.mediaInformationRow(view?.streams, "Codec", section: "Video") == "H.264 / AVC"
-                && view?.tracks.filter { $0.kind == .audio }.count == 2
-                && view?.tracks.filter { $0.kind == .subtitle }.count == 2
+                && view?.title == "Media Information Fixture"
+                && view?.path == self.options.fixture.path
+                && panel.pathLabel.stringValue == self.options.fixture.path
+                && audio?.title == "Audio · 2 tracks" && audio?.tracks.count == 2
+                && audio?.tracks.first { $0.selected }?.badge != nil
+                && subtitles?.title == "Subtitle · 2 tracks"
         }
         checkMediaInformation(ready, "observed_media")
     }
@@ -126,10 +140,11 @@ extension VerifyRun {
             self.app.mediaInformationPanel === panel && panel.isVisible
                 && panel.presentation?.generation != previous?.generation
                 && panel.presentation?.information?.title == fixture.lastPathComponent
-                && panel.presentation?.information?.tracks.isEmpty == true
+                && panel.presentation?.information?.trackGroups.isEmpty == true
+                && panel.presentation?.information?.path == fixture.path
                 && self.mediaInformationRow(panel.presentation?.information?.streams, "Resolution") == "320 x 180"
-                && self.mediaInformationRow(panel.presentation?.information?.summary, "Count") == nil
-                && self.mediaInformationRow(panel.presentation?.information?.summary, "Comment") == nil
+                && self.mediaInformationRow(panel.presentation?.information?.streams, "Count") == nil
+                && self.mediaInformationRow(panel.presentation?.information?.streams, "Comment") == nil
         }
         checkMediaInformation(updated, "source_refresh")
         panel.readInformation = read
@@ -147,7 +162,7 @@ extension VerifyRun {
         }
     }
 
-    private func mediaInformationRow(_ sections: [MediaInformation.Section]?, _ label: String,
+    private func mediaInformationRow(_ sections: [MediaInfoSheet.Section]?, _ label: String,
                                      section: String? = nil) -> String? {
         sections?.filter { section == nil || $0.title == section }
             .flatMap(\.rows).first { $0.label == label }?.value
@@ -155,9 +170,8 @@ extension VerifyRun {
 
     private func mediaInformationTab(_ expectation: VerificationScenario.Expectation?) -> MediaInformationTab? {
         switch expectation {
-        case .mediaInformationSummary: .summary
         case .mediaInformationStreams: .streams
-        case .mediaInformationStatistics: .statistics
+        case .mediaInformationStats: .stats
         default: nil
         }
     }

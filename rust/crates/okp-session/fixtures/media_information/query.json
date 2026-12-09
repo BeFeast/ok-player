@@ -1,4 +1,6 @@
 {
   "schema_version": 1,
-  "query": { "media_information": {} }
+  "query": {
+    "media_information": { "app_build": "1.4.0 (abc1234)", "platform": "macOS / libmpv" }
+  }
 }

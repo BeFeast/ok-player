@@ -1,14 +1,14 @@
 import AppKit
 import SwiftUI
 
+/// The Linux window's tabs (#993): streams and tracks, then playback diagnostics.
 enum MediaInformationTab: Int, CaseIterable {
-    case summary, streams, statistics
+    case streams, stats
 
     var title: String {
         switch self {
-        case .summary: "Summary"
         case .streams: "Streams"
-        case .statistics: "Statistics"
+        case .stats: "Stats"
         }
     }
 }
@@ -16,7 +16,7 @@ enum MediaInformationTab: Int, CaseIterable {
 struct MediaInformationPresentation: Equatable {
     let generation: UInt64
     let status: Status
-    let information: MediaInformation?
+    let information: MediaInfoSheet?
 }
 
 @MainActor
@@ -25,6 +25,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
                                   target: nil, action: nil)
     let copyButton = NSButton(title: "Copy All", target: nil, action: nil)
     private let sourceLabel = NSTextField(labelWithString: "")
+    /// The footer path, as the Linux window shows it.
+    let pathLabel = NSTextField(labelWithString: "")
     private let model = MediaInformationModel()
     private var timer: Timer?
     private(set) var presentation: MediaInformationPresentation?
@@ -71,6 +73,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         guard next != presentation else { return }
         presentation = next
         sourceLabel.stringValue = next?.information?.title ?? ""
+        pathLabel.stringValue = next?.information?.path ?? ""
+        pathLabel.toolTip = next?.information?.path
         copyButton.isEnabled = next?.information != nil
         updateContent()
     }
@@ -96,18 +100,22 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
 
     private func updateContent() {
         let info = presentation?.information
-        let sections: [MediaInformation.Section]
+        let sections: [MediaInfoSheet.Section]
+        let empty: String?
         switch model.tab {
-        case .summary: sections = info?.summary ?? []
-        case .streams: sections = info?.streams ?? []
-        case .statistics: sections = info?.statistics ?? []
+        case .streams:
+            sections = info?.streams ?? []
+            empty = info?.streamsEmpty
+        case .stats:
+            sections = info?.stats ?? []
+            empty = info?.statsEmpty
         }
-        let tracks = model.tab == .streams ? info?.tracks ?? [] : []
+        let tracks = model.tab == .streams ? info?.trackGroups ?? [] : []
         let placeholder: String
         switch presentation?.status {
         case .opening: placeholder = "Loading media information…"
         case nil, .idle: placeholder = "Open media to view its information."
-        default: placeholder = "No \(model.tab.title.lowercased()) available."
+        default: placeholder = empty ?? "No \(model.tab.title.lowercased()) available."
         }
         let content = MediaInformationContent(generation: presentation?.generation, sections: sections,
                                               tracks: tracks, placeholder: placeholder)
@@ -138,7 +146,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         header.alignment = .centerY
         header.spacing = 12
 
-        tabs.selectedSegment = MediaInformationTab.summary.rawValue
+        tabs.selectedSegment = MediaInformationTab.streams.rawValue
         tabs.segmentStyle = .rounded
         tabs.target = self
         tabs.action = #selector(changeTab)
@@ -149,11 +157,17 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         let done = NSButton(title: "Done", target: self, action: #selector(performClose(_:)))
         done.bezelStyle = .rounded
         done.keyEquivalent = "\u{1b}"
+        pathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        pathLabel.textColor = PaletteRole.textMuted.color
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.isSelectable = true
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.setAccessibilityLabel("Path")
         let footer = NSStackView(views: [copyButton, done])
         footer.alignment = .centerY
         footer.spacing = 8
 
-        [header, tabs, body, footer].forEach {
+        [header, tabs, body, pathLabel, footer].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -187,19 +201,22 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
             split.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
             footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            pathLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: footer.leadingAnchor, constant: -12),
+            pathLabel.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
         ])
     }
 }
 
 private struct MediaInformationContent: Equatable {
     var generation: UInt64?
-    var sections: [MediaInformation.Section] = []
-    var tracks: [MediaInformation.Stream] = []
+    var sections: [MediaInfoSheet.Section] = []
+    var tracks: [MediaInfoSheet.TrackGroup] = []
     var placeholder = "Open media to view its information."
 }
 
 private final class MediaInformationModel: ObservableObject {
-    @Published var tab = MediaInformationTab.summary
+    @Published var tab = MediaInformationTab.streams
     @Published var content = MediaInformationContent()
 }
 
@@ -221,15 +238,20 @@ private struct MediaInformationBody: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                                     Text(row.label).foregroundStyle(PaletteRole.textMuted.swiftUI)
                                         .frame(width: 106, alignment: .leading)
-                                    Text(row.value).frame(maxWidth: .infinity, alignment: .leading)
+                                    Text(row.value)
+                                        .fontWeight(row.highlight ? .semibold : .regular)
+                                        .foregroundStyle(row.highlight ? PaletteRole.accent.swiftUI
+                                                         : PaletteRole.text.swiftUI)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .accessibilityElement(children: .combine)
                             }
                         }
                     }
                 }
-                trackCard(.audio, name: "Audio Tracks")
-                trackCard(.subtitle, name: "Subtitle Tracks")
+                ForEach(model.content.tracks, id: \.title) { group in
+                    trackCard(group)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
@@ -243,26 +265,32 @@ private struct MediaInformationBody: View {
         let tab: MediaInformationTab
     }
 
-    @ViewBuilder private func trackCard(_ kind: TrackKind, name: String) -> some View {
-        let tracks = model.content.tracks.filter { $0.kind == kind }
-        if !tracks.isEmpty {
-            card(name) {
-                ForEach(tracks, id: \.id) { track in
-                    HStack(alignment: .firstTextBaseline, spacing: 14) {
-                        Text("#\(track.id)").monospacedDigit()
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                            .frame(width: 35, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(track.title).fontWeight(track.selected ? .semibold : .regular)
-                            if !track.detail.isEmpty {
-                                Text(track.detail).font(.caption)
-                                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                            }
+    private func trackCard(_ group: MediaInfoSheet.TrackGroup) -> some View {
+        card(group.title) {
+            ForEach(group.tracks, id: \.idLabel) { track in
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    Text(track.idLabel).monospacedDigit()
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .frame(width: 44, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(track.title).fontWeight(track.selected ? .semibold : .regular)
+                        if !track.detail.isEmpty {
+                            Text(track.detail).font(.caption)
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
                         }
                     }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(track.selected ? .isSelected : [])
+                    Spacer(minLength: 8)
+                    if let badge = track.badge {
+                        Text(badge).font(.caption2.weight(.semibold))
+                            .foregroundStyle(PaletteRole.accent.swiftUI)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4).strokeBorder(PaletteRole.accent.swiftUI)
+                            }
+                    }
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(track.selected ? .isSelected : [])
             }
         }
     }
@@ -289,8 +317,10 @@ extension PlayerApp {
     func showMediaInformation() {
         if mediaInformationPanel == nil {
             mediaInformationPanel = MediaInformationPanel { [weak self] in
+                let identity = MediaInfoSheet.clipboardIdentity()
                 guard case .mediaInformation(let generation, let status, let information)? =
-                        self?.client?.query(.mediaInformation) else { return nil }
+                        self?.client?.query(.mediaInformation(appBuild: identity.appBuild,
+                                                              platform: identity.platform)) else { return nil }
                 return MediaInformationPresentation(generation: generation, status: status, information: information)
             }
         }

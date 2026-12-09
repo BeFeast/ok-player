@@ -6,7 +6,7 @@ final class MediaInformationTests: XCTestCase {
     static let fixtures = ["media_information/query.json", "media_information/reply.json"]
 
     func testSharedMediaInformationDocuments() throws {
-        let query = QueryEnvelope(query: .mediaInformation)
+        let query = QueryEnvelope(query: .mediaInformation(appBuild: "1.4.0 (abc1234)", platform: "macOS / libmpv"))
         XCTAssertEqual(try GoldenFixtures.decode(QueryEnvelope.self, Self.fixtures[0]), query)
         XCTAssertEqual(try GoldenFixtures.encodedObject(query), try GoldenFixtures.object(Self.fixtures[0]))
 
@@ -16,13 +16,22 @@ final class MediaInformationTests: XCTestCase {
         }
         XCTAssertEqual(generation, 4)
         XCTAssertEqual(status, .paused)
-        XCTAssertEqual(info.summary.first?.rows.first?.value, "Matroska / WebM")
-        XCTAssertEqual(info.streams.first?.rows.first?.value, "640 x 360")
+        XCTAssertEqual(info.title, "Example")
+        XCTAssertEqual(info.path, "/media/example.mkv")
+        XCTAssertEqual(info.streams.first?.rows.first?.value, "Matroska / WebM")
         let video = try XCTUnwrap(info.streams.first { $0.title == "Video" })
         XCTAssertEqual(video.rows.first { $0.label == "Pixel Format" }?.value, "p010")
-        XCTAssertEqual(video.rows.first { $0.label == "Decoder Surface" }?.value, "VideoToolbox")
-        XCTAssertEqual(info.tracks.first?.kind, .audio)
-        XCTAssertEqual(info.statistics.first?.rows.first?.value, "1.0 s")
+        XCTAssertEqual(video.rows.first?.highlight, false)
+        let audio = try XCTUnwrap(info.trackGroups.first)
+        XCTAssertEqual(audio.kind, .audio)
+        XCTAssertEqual(audio.title, "Audio · 1 track")
+        XCTAssertEqual(audio.tracks.first?.idLabel, "#0:1")
+        XCTAssertEqual(audio.tracks.first?.badge, "DEFAULT")
+        XCTAssertNil(info.streamsEmpty)
+        XCTAssertEqual(info.stats.map(\.title), ["Live · Performance", "Display · Output"])
+        XCTAssertEqual(info.stats.last?.rows.first?.value, "1.0 s")
+        XCTAssertTrue(info.clipboardText.contains("Path: /media/example.mkv"))
+        XCTAssertTrue(info.clipboardText.contains("Title: Example"))
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(Self.fixtures[1]))
     }
 
@@ -55,17 +64,19 @@ final class MediaInformationTests: XCTestCase {
         let panel = MediaInformationPanel { next }
         defer { panel.close() }
         panel.refresh()
-        XCTAssertEqual(panel.selectedTab, .summary)
+        XCTAssertEqual(panel.selectedTab, .streams)
         XCTAssertTrue(panel.copyButton.isEnabled)
-        panel.tabs.selectedSegment = MediaInformationTab.statistics.rawValue
+        XCTAssertEqual(panel.pathLabel.stringValue, "/media/example.mkv")
+        panel.tabs.selectedSegment = MediaInformationTab.stats.rawValue
         let action = try XCTUnwrap(panel.tabs.action)
         XCTAssertTrue(NSApp.sendAction(action, to: panel.tabs.target, from: panel.tabs))
-        XCTAssertEqual(panel.selectedTab, .statistics)
+        XCTAssertEqual(panel.selectedTab, .stats)
 
         next = MediaInformationPresentation(generation: generation + 1, status: .opening, information: nil)
         panel.refresh()
         XCTAssertEqual(panel.presentation, next)
         XCTAssertFalse(panel.copyButton.isEnabled)
-        XCTAssertEqual(panel.selectedTab, .statistics)
+        XCTAssertEqual(panel.pathLabel.stringValue, "")
+        XCTAssertEqual(panel.selectedTab, .stats)
     }
 }
