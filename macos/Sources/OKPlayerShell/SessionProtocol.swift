@@ -253,7 +253,8 @@ enum Query: Codable, Equatable {
     case settings
     case playbackSettings
     case audioSettings
-    case mediaInformation
+    /// The Media Information sheet; `appBuild` and `platform` head its Copy all text.
+    case mediaInformation(appBuild: String, platform: String)
     case settingsSearch(text: String)
     case engineDiagnostics
     /// Cheap pre-validation inspection of a candidate URI string.
@@ -312,7 +313,7 @@ enum QueryResult: Codable, Equatable {
     case settings(settings: SettingsState)
     case playbackSettings(playback: PlaybackSettingsState)
     case audioSettings(audio: AudioSettingsView)
-    case mediaInformation(sourceGeneration: UInt64, status: Status, information: MediaInformation?)
+    case mediaInformation(sourceGeneration: UInt64, status: Status, information: MediaInfoSheet?)
     case settingsSearch(hits: [SettingsSearchHit])
     case engineDiagnostics(diagnostics: EngineDiagnostics)
     case linkInspection(inspection: LinkInspection)

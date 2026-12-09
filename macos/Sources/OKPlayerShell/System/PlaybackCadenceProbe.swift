@@ -86,8 +86,10 @@ final class PlaybackCadenceProbe {
         ]
         if let position = snapshot.timePos { line["time_pos"] = position }
         if let speed = snapshot.speed { line["speed"] = speed }
-        if case .mediaInformation(_, _, let information)? = client.query(.mediaInformation),
-           let rows = information?.statistics.flatMap(\.rows) {
+        let identity = MediaInfoSheet.clipboardIdentity()
+        if case .mediaInformation(_, _, let information)? =
+            client.query(.mediaInformation(appBuild: identity.appBuild, platform: identity.platform)),
+           let rows = information?.stats.flatMap(\.rows) {
             func row(_ label: String) -> String? { rows.first { $0.label == label }?.value }
             if let value = row("Dropped Frames").flatMap(Int.init) { line["vo_drops"] = value }
             if let value = row("Decoder Dropped Frames").flatMap(Int.init) { line["decoder_drops"] = value }
@@ -105,7 +107,7 @@ final class PlaybackCadenceProbe {
         statisticsShown = true
         app.showMediaInformation()
         guard let panel = app.mediaInformationPanel, let action = panel.tabs.action else { return }
-        panel.tabs.selectedSegment = MediaInformationTab.statistics.rawValue
+        panel.tabs.selectedSegment = MediaInformationTab.stats.rawValue
         NSApp.sendAction(action, to: panel.tabs.target, from: panel.tabs)
     }
 }

@@ -599,7 +599,15 @@ pub enum Query {
     /// The persisted playback settings and truthful gapless capability.
     PlaybackSettings {},
     AudioSettings {},
-    MediaInformation {},
+    /// The Media Information sheet of the current media (#993). `app_build` and
+    /// `platform` head the Copy all text, e.g. `1.4.0 (abc1234)` and
+    /// `macOS / libmpv`.
+    MediaInformation {
+        #[serde(default)]
+        app_build: String,
+        #[serde(default)]
+        platform: String,
+    },
     /// Match controls and section names in the Settings catalogue.
     SettingsSearch {
         text: String,
@@ -750,7 +758,7 @@ pub enum QueryResult {
     MediaInformation {
         source_generation: u64,
         status: Status,
-        information: Option<okp_core::media_info::MediaInformation>,
+        information: Option<crate::media_info::MediaInfoSheet>,
     },
     SettingsSearch {
         hits: Vec<SettingsSearchHit>,
