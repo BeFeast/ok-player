@@ -62,6 +62,7 @@ fn the_transport_query_reads_the_loaded_file() {
         source: MediaSource {
             kind: SourceKind::Local,
             location: media.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,

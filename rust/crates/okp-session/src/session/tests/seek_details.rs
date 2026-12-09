@@ -55,6 +55,7 @@ fn frame_step_relative_seek_go_to_time_and_copy_use_real_fps_and_accumulate() {
         MediaSource {
             kind: SourceKind::Local,
             location: "/media/film.mkv".to_owned(),
+            path_bytes: None,
         },
         5.0,
         Some(120.0),
@@ -201,6 +202,7 @@ fn ab_loop_cycles_sets_markers_region_registry_checked_and_clears_on_source_chan
         MediaSource {
             kind: SourceKind::Local,
             location: "/media/clip.mkv".to_owned(),
+            path_bytes: None,
         },
         4.0,
         Some(20.0),
@@ -290,6 +292,7 @@ fn ab_loop_cycles_sets_markers_region_registry_checked_and_clears_on_source_chan
         MediaSource {
             kind: SourceKind::Local,
             location: "/media/other.mkv".to_owned(),
+            path_bytes: None,
         },
         0.0,
         Some(10.0),
@@ -334,6 +337,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
         MediaSource {
             kind: SourceKind::Local,
             location: "/media/chaptered.mkv".to_owned(),
+            path_bytes: None,
         },
         1.0,
         Some(18.0),
@@ -427,6 +431,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
         MediaSource {
             kind: SourceKind::Url,
             location: "http://127.0.0.1:9999/stream.mp4".to_owned(),
+            path_bytes: None,
         },
         1.0,
         Some(18.0),
@@ -459,6 +464,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
         MediaSource {
             kind: SourceKind::Url,
             location: "http://127.0.0.1:9999/live.ts".to_owned(),
+            path_bytes: None,
         },
         4.0,
         None,

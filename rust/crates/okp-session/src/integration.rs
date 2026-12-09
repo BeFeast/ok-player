@@ -125,14 +125,8 @@ pub(crate) fn playback_summary(machine: &PlayerMachine, end_failed: bool) -> Pla
 #[must_use]
 pub(crate) fn target_to_media_source(target: &Target) -> MediaSource {
     match target {
-        Target::Path(path) => MediaSource {
-            kind: SourceKind::Local,
-            location: PathBuf::from(path).to_string_lossy().into_owned(),
-        },
-        Target::Url(url) => MediaSource {
-            kind: SourceKind::Url,
-            location: url.clone(),
-        },
+        Target::Path(path) => MediaSource::local(&PathBuf::from(path)),
+        Target::Url(url) => MediaSource::url(url.clone()),
     }
 }
 
@@ -152,11 +146,13 @@ pub(crate) fn classify_launch_target(token: &str) -> Option<MediaSource> {
                 Some(MediaSource {
                     kind: SourceKind::Url,
                     location: url,
+                    path_bytes: None,
                 })
             }
             OpenUrlPlan::ToolingMissing { url, .. } => Some(MediaSource {
                 kind: SourceKind::Url,
                 location: url,
+                path_bytes: None,
             }),
             OpenUrlPlan::Invalid { .. } => None,
         };
@@ -166,6 +162,7 @@ pub(crate) fn classify_launch_target(token: &str) -> Option<MediaSource> {
         return Some(MediaSource {
             kind: SourceKind::Local,
             location: token.to_owned(),
+            path_bytes: None,
         });
     }
     None

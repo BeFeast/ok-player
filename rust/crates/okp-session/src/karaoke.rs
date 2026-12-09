@@ -652,7 +652,9 @@ impl SessionKaraoke {
             return false;
         };
         let request_id = self.request_id;
-        let media = PathBuf::from(&source.location);
+        let media = source
+            .local_path()
+            .unwrap_or_else(|| PathBuf::from(&source.location));
         let title = self.title.clone().or_else(|| {
             media
                 .file_stem()
@@ -1160,6 +1162,7 @@ mod tests {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: media.to_string_lossy().into_owned(),
+                path_bytes: None,
             },
             _dir: dir,
             release,
@@ -1200,6 +1203,7 @@ mod tests {
         let url = MediaSource {
             kind: SourceKind::Url,
             location: "https://example.invalid/a.mp3".to_owned(),
+            path_bytes: None,
         };
         f.karaoke.observe(Some(&url), true, None, false);
         assert_eq!(f.karaoke.view().state, KaraokeState::Unavailable);

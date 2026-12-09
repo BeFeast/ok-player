@@ -23,6 +23,7 @@ fn open(session: &Session, path: &Path) {
         source: MediaSource {
             kind: SourceKind::Local,
             location: path.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,

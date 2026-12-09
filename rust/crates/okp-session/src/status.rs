@@ -383,6 +383,7 @@ mod tests {
             source: Some(MediaSource {
                 kind: SourceKind::Local,
                 location: location.to_owned(),
+                path_bytes: None,
             }),
             ..SessionSnapshot::default()
         }
@@ -402,6 +403,7 @@ mod tests {
             source: Some(MediaSource {
                 kind: SourceKind::Url,
                 location: "https://example.com/live.m3u8".to_owned(),
+                path_bytes: None,
             }),
             ..SessionSnapshot::default()
         };
@@ -484,7 +486,8 @@ mod tests {
             card.source,
             MediaSource {
                 kind: SourceKind::Local,
-                location: "/Movies/film.mkv".to_owned()
+                location: "/Movies/film.mkv".to_owned(),
+                path_bytes: None
             }
         );
         let actions: Vec<_> = card
@@ -672,6 +675,7 @@ mod tests {
         let source = MediaSource {
             kind: SourceKind::Local,
             location: "/Movies/next.mkv".to_owned(),
+            path_bytes: None,
         };
         let applied = DispatchResult::Applied {};
         let queue = |mode| PlaylistAction::Queue {

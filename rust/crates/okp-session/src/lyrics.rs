@@ -32,7 +32,7 @@ use okp_core::lrclib::{
 use okp_core::lyrics::{LYRICS_HEADER, LocalLyrics, LocalLyricsStatus, load_sidecar};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{AudioMetadata, DispatchResult, MediaSource, RejectReason, SourceKind};
+use crate::protocol::{AudioMetadata, DispatchResult, MediaSource, RejectReason};
 
 /// Resolution state of local lyrics for the current track (backward-compatible M25 query).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,8 +755,7 @@ impl SessionLyrics {
     }
 
     fn spawn_local_load(&self, generation: u64, request_id: u64, source: MediaSource) -> bool {
-        let local_path =
-            (source.kind == SourceKind::Local).then(|| PathBuf::from(&source.location));
+        let local_path = source.local_path();
         let metadata = self.metadata.clone();
         let cache_dir = self.cache_dir.clone();
         let cancel = Arc::clone(&self.cancel);
@@ -795,8 +794,7 @@ impl SessionLyrics {
         source: MediaSource,
         policy: LyricsLookupPolicy,
     ) -> bool {
-        let local_path =
-            (source.kind == SourceKind::Local).then(|| PathBuf::from(&source.location));
+        let local_path = source.local_path();
         let metadata = self.metadata.clone();
         let cache_dir = self.cache_dir.clone();
         let config = self.config.clone();
@@ -987,6 +985,7 @@ fn _keep_load_sidecar_import(path: &Path) -> LocalLyrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::SourceKind;
     use okp_core::lrc;
     use okp_core::lrclib::{
         HttpFetchError, HttpResponse, LYRICS_INSTRUMENTAL_MESSAGE, LYRICS_NOT_FOUND_MESSAGE,
@@ -1001,6 +1000,7 @@ mod tests {
         MediaSource {
             kind: SourceKind::Local,
             location: path.to_string_lossy().into_owned(),
+            path_bytes: None,
         }
     }
 
@@ -1382,6 +1382,7 @@ mod tests {
         let src_b = MediaSource {
             kind: SourceKind::Local,
             location: "/music/b.mp3".to_owned(),
+            path_bytes: None,
         };
         let meta = untagged();
         lyrics.observe(Some(&src_b), Some(&meta), Some(20.0), false);
@@ -1403,6 +1404,7 @@ mod tests {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: "/music/a.mp3".to_owned(),
+                path_bytes: None,
             },
             lyrics: ResolvedLyrics::from_local(LocalLyrics::from_document(lrc::parse(Some(
                 "[00:01.00]Track A",
@@ -1472,6 +1474,7 @@ mod tests {
         let src_a = MediaSource {
             kind: SourceKind::Local,
             location: "/music/slow-a.mp3".to_owned(),
+            path_bytes: None,
         };
         let meta = untagged();
         assert!(lyrics.observe(Some(&src_a), Some(&meta), Some(20.0), false));
@@ -1487,6 +1490,7 @@ mod tests {
         let src_b = MediaSource {
             kind: SourceKind::Local,
             location: "/music/fast-b.mp3".to_owned(),
+            path_bytes: None,
         };
         assert!(lyrics.observe(Some(&src_b), Some(&meta), Some(20.0), false));
         wait_for_poll(&mut lyrics);

@@ -9,7 +9,7 @@
 //! The golden fixtures under `fixtures/` pin every shape; see `docs/` for the
 //! threading and ownership rules of the C ABI that carries these documents.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use okp_core::app::AppIdentity;
 use okp_core::osc_overflow::{OscLayout, OscSlot};
@@ -127,11 +127,20 @@ pub struct MpvOption {
 
 /// A media source: a local path or a URL. URLs are handed to the engine as they
 /// are; nothing resolves them yet.
+///
+/// Build a local source with [`MediaSource::local`] and read its path back with
+/// [`MediaSource::local_path`]: a path that is not valid UTF-8 keeps its exact
+/// bytes in `path_bytes` ([`crate::wire_path`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaSource {
     pub kind: SourceKind,
+    /// The URL, or the local path as text (lossy when `path_bytes` is set).
     pub location: String,
+    /// Unix only: the exact bytes of a local path that is not valid UTF-8.
+    /// Absent for every other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1025,23 +1034,42 @@ pub struct VideoGeometry {
 }
 
 impl MediaSource {
+    /// A local file, carried losslessly even when its path is not valid UTF-8.
+    pub fn local(path: &Path) -> Self {
+        let (location, path_bytes) = crate::wire_path::encode(path);
+        Self {
+            kind: SourceKind::Local,
+            location,
+            path_bytes,
+        }
+    }
+
+    /// A URL, handed to the engine as it is.
+    pub fn url(url: impl Into<String>) -> Self {
+        Self {
+            kind: SourceKind::Url,
+            location: url.into(),
+            path_bytes: None,
+        }
+    }
+
+    /// The exact local path of a local source; `None` for a URL.
+    pub fn local_path(&self) -> Option<PathBuf> {
+        (self.kind == SourceKind::Local)
+            .then(|| crate::wire_path::decode(&self.location, self.path_bytes.as_deref()))
+    }
+
     pub(crate) fn from_item(item: &PlaylistItem) -> Self {
         match item {
-            PlaylistItem::Local(path) => Self {
-                kind: SourceKind::Local,
-                location: path.to_string_lossy().into_owned(),
-            },
-            PlaylistItem::Url(url) => Self {
-                kind: SourceKind::Url,
-                location: url.clone(),
-            },
+            PlaylistItem::Local(path) => Self::local(path),
+            PlaylistItem::Url(url) => Self::url(url.clone()),
         }
     }
 
     pub(crate) fn to_item(&self) -> PlaylistItem {
-        match self.kind {
-            SourceKind::Local => PlaylistItem::Local(PathBuf::from(&self.location)),
-            SourceKind::Url => PlaylistItem::Url(self.location.clone()),
+        match self.local_path() {
+            Some(path) => PlaylistItem::Local(path),
+            None => PlaylistItem::Url(self.location.clone()),
         }
     }
 }

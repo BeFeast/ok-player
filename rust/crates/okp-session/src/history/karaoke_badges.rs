@@ -154,6 +154,7 @@ mod tests {
             source: MediaSource {
                 kind,
                 location: location.to_owned(),
+                path_bytes: None,
             },
             title: "Song".to_owned(),
             location: String::new(),

@@ -68,6 +68,7 @@ pub(crate) trait Engine: Send + Sync {
                 source: MediaSource {
                     kind: crate::protocol::SourceKind::Url,
                     location: resolved.media_url.clone(),
+                    path_bytes: None,
                 },
                 resume_from,
                 audio_track: None,
@@ -89,10 +90,7 @@ pub(crate) trait Engine: Send + Sync {
     ) -> Result<Option<i64>, String> {
         self.forward(
             &Command::Open {
-                source: MediaSource {
-                    kind: crate::protocol::SourceKind::Local,
-                    location: local_path.to_string_lossy().into_owned(),
-                },
+                source: MediaSource::local(local_path),
                 resume_from,
                 audio_track: None,
                 subtitle_track: None,

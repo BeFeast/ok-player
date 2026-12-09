@@ -66,6 +66,7 @@ fn film(status: Status) -> SessionSnapshot {
         source: Some(MediaSource {
             kind: SourceKind::Local,
             location: FILM.to_owned(),
+            path_bytes: None,
         }),
         ..SessionSnapshot::default()
     }

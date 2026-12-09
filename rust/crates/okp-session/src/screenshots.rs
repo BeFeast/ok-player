@@ -127,22 +127,49 @@ pub enum ScreenshotEvent {
     /// render update so `vo=libmpv` completes paused captures promptly.
     CaptureDispatched { request_id: u64 },
     /// Saved screenshot validated and atomically published to `path` (never overwriting).
+    /// Read the exact file with [`ScreenshotEvent::file_path`]: a folder that is not
+    /// valid UTF-8 keeps its bytes in `path_bytes` ([`crate::wire_path`]).
     Saved {
         request_id: u64,
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_bytes: Option<Vec<u8>>,
         display_path: String,
         mode: ScreenshotMode,
         format: ScreenshotFormat,
     },
-    /// Clean clipboard frame captured and validated at staged `path`.
+    /// Clean clipboard frame captured and validated at staged `path`
+    /// ([`ScreenshotEvent::file_path`] gives the exact file).
     /// Shell must load into the system pasteboard and dispatch `ConsumeClipboard`.
-    ClipboardReady { request_id: u64, path: String },
+    ClipboardReady {
+        request_id: u64,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_bytes: Option<Vec<u8>>,
+    },
     /// Capture canceled because media changed, seeked, or drifted before dispatch.
     Canceled { request_id: u64, message: String },
     /// Preparation, capture, validation, or publication failed explicitly.
     Failed { request_id: u64, message: String },
     /// Persisted screenshot format or save folder changed.
     SettingsChanged {},
+}
+
+impl ScreenshotEvent {
+    /// The exact file a `Saved` or `ClipboardReady` event names, even when its path
+    /// is not valid UTF-8; `None` for every other event.
+    #[must_use]
+    pub fn file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Saved {
+                path, path_bytes, ..
+            }
+            | Self::ClipboardReady {
+                path, path_bytes, ..
+            } => Some(crate::wire_path::decode(path, path_bytes.as_deref())),
+            _ => None,
+        }
+    }
 }
 
 /// Called from a worker thread when a background step finished and [`SessionScreenshots::poll`]
@@ -385,9 +412,11 @@ impl SessionScreenshots {
                     result: Ok(path),
                 } => {
                     let display_path = toast_display_path(&path);
+                    let (path, path_bytes) = crate::wire_path::encode(&path);
                     events.push(ScreenshotEvent::Saved {
                         request_id,
-                        path: path.to_string_lossy().into_owned(),
+                        path,
+                        path_bytes,
                         display_path,
                         mode,
                         format,
@@ -408,11 +437,12 @@ impl SessionScreenshots {
                     path,
                     result: Ok(()),
                 } => {
-                    let path_string = path.to_string_lossy().into_owned();
+                    let (path_string, path_bytes) = crate::wire_path::encode(&path);
                     self.ready_clipboard.insert(request_id, path);
                     events.push(ScreenshotEvent::ClipboardReady {
                         request_id,
                         path: path_string,
+                        path_bytes,
                     });
                 }
                 WorkerResult::ClipboardValidated {

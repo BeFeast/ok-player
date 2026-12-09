@@ -203,6 +203,7 @@ fn screenshot_commands_queries_replies_and_events_match_golden_fixtures() {
                         request_id: 4_611_686_018_427_387_905,
                         path: "/Users/example/Pictures/OK Player/clip-00m04s-1700000000000.png"
                             .to_owned(),
+                        path_bytes: None,
                         display_path:
                             "/Users/example/Pictures/OK Player/clip-00m04s-1700000000000.png"
                                 .to_owned(),
@@ -215,6 +216,7 @@ fn screenshot_commands_queries_replies_and_events_match_golden_fixtures() {
                         request_id: 4_611_686_018_427_387_906,
                         path: "/Users/example/Library/Caches/uk.oklabs.ok-player/screenshots/.ok-player-clipboard-frame-1.png"
                             .to_owned(),
+                        path_bytes: None,
                     },
                 },
                 Event::Screenshot {

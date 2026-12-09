@@ -341,6 +341,7 @@ mod tests {
             source: Some(MediaSource {
                 kind,
                 location: location.to_owned(),
+                path_bytes: None,
             }),
             ..SessionSnapshot::default()
         }

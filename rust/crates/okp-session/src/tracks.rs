@@ -402,6 +402,7 @@ mod tests {
             source: Some(MediaSource {
                 kind: SourceKind::Local,
                 location: "/media/film.mkv".to_owned(),
+                path_bytes: None,
             }),
             tracks,
             ..SessionSnapshot::default()

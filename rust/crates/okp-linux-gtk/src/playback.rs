@@ -335,13 +335,14 @@ fn present_screenshot_event(
                 render_loop.render_for_screenshot();
             }
         }
-        ScreenshotEvent::Saved { path, .. } => {
-            let path = PathBuf::from(path);
+        ScreenshotEvent::Saved { .. } => {
+            let path = event.file_path().unwrap_or_default();
             eprintln!("Screenshot saved to {}", path.display());
             status_toast.show_saved_screenshot(&path);
         }
-        ScreenshotEvent::ClipboardReady { request_id, path } => {
-            finish_clipboard_capture(Path::new(&path), status_toast);
+        ScreenshotEvent::ClipboardReady { request_id, .. } => {
+            let path = event.file_path().unwrap_or_default();
+            finish_clipboard_capture(&path, status_toast);
             state.borrow_mut().screenshots.consume_clipboard(request_id);
         }
         ScreenshotEvent::Canceled { message, .. } => {

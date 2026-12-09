@@ -49,11 +49,13 @@ fn a_dropped_subtitle_is_planned_onto_media_only_once_it_has_loaded() {
             sources: vec![
                 MediaSource {
                     kind: SourceKind::Local,
-                    location: "/media/Show".to_owned()
+                    location: "/media/Show".to_owned(),
+                    path_bytes: None
                 },
                 MediaSource {
                     kind: SourceKind::Local,
-                    location: "/media/b.mkv".to_owned()
+                    location: "/media/b.mkv".to_owned(),
+                    path_bytes: None
                 },
             ]
         }
@@ -81,7 +83,8 @@ fn a_query_without_folders_takes_none_for_folders() {
                 subtitles: Vec::new(),
                 sources: vec![MediaSource {
                     kind: SourceKind::Local,
-                    location: "/media/a.mkv".to_owned()
+                    location: "/media/a.mkv".to_owned(),
+                    path_bytes: None
                 }]
             }
         })

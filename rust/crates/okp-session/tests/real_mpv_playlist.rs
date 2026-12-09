@@ -18,6 +18,7 @@ fn open(path: &Path) -> Command {
         source: MediaSource {
             kind: SourceKind::Local,
             location: path.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,
@@ -211,6 +212,7 @@ fn real_mpv_repeat_one_auto_advance_off_and_m3u_round_trip() {
                 sources: vec![MediaSource {
                     kind: SourceKind::Local,
                     location: m3u_file.to_string_lossy().into_owned(),
+                    path_bytes: None
                 }],
                 subtitles: Vec::new(),
             },

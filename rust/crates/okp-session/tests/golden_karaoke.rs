@@ -76,6 +76,7 @@ fn view(state: KaraokeState) -> KaraokeView {
         source: Some(MediaSource {
             kind: SourceKind::Local,
             location: "/Users/example/Music/Neon Skyline.mp3".to_owned(),
+            path_bytes: None,
         }),
         state,
         mode: KaraokeMode::Original,
@@ -134,6 +135,7 @@ fn karaoke_protocol_matches_the_golden_documents() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: "/Users/example/Music/Karaoke Fixture.mp3".to_owned(),
+                path_bytes: None,
             },
             resume_from: Some(42.0),
         }),

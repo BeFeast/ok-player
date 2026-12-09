@@ -505,6 +505,7 @@ mod tests {
             source: Some(MediaSource {
                 kind: SourceKind::Local,
                 location: "/Users/example/Movies/film.mkv".to_owned(),
+                path_bytes: None,
             }),
             time_pos,
             duration,
@@ -692,6 +693,7 @@ mod tests {
             source: Some(MediaSource {
                 kind: SourceKind::Url,
                 location: "https://example.com/live.m3u8".to_owned(),
+                path_bytes: None,
             }),
             time_pos: Some(12.0),
             ..SessionSnapshot::default()

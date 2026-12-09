@@ -12,10 +12,7 @@ use okp_session::protocol::{AudioMetadata, MediaSource, SourceKind};
 use okp_test_fixtures::unique_temp_dir;
 
 fn local(path: &Path) -> MediaSource {
-    MediaSource {
-        kind: SourceKind::Local,
-        location: path.to_string_lossy().into_owned(),
-    }
+    MediaSource::local(path)
 }
 
 fn tags() -> AudioMetadata {
@@ -122,4 +119,49 @@ fn a_track_switch_never_shows_the_previous_sheet_and_plain_or_missing_sheets_say
         Some("No lyrics found for this track")
     );
     assert!(view.lines.is_empty());
+}
+
+/// A track in a folder whose name is not valid UTF-8 (#1052): the shell plays it from
+/// its exact bytes, and the session finds the sidecar next to that same file.
+// Linux only: macOS file systems refuse a name that is not valid UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sidecar_next_to_a_non_utf8_path_is_found() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = unique_temp_dir("okp-lyrics-shell-non-utf8");
+    let folder = dir.path().join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&folder).unwrap();
+    let song = folder.join("song.flac");
+    fs::write(&song, b"audio").unwrap();
+    fs::write(
+        folder.join("song.lrc"),
+        "[00:01.00]Found next to the real file\n",
+    )
+    .unwrap();
+
+    let source = MediaSource::local(&song);
+    assert!(
+        source.path_bytes.is_some(),
+        "the exact bytes travel with the source"
+    );
+    assert_eq!(source.local_path().as_deref(), Some(song.as_path()));
+    let wire: MediaSource = serde_json::from_str(&serde_json::to_string(&source).unwrap()).unwrap();
+    assert_eq!(wire, source, "the exact path survives the JSON wire");
+
+    let mut lyrics = SessionLyrics::new(Arc::new(|| {}), None, None);
+    let view = settle(&mut lyrics, &source, 2.0);
+    assert_eq!(view.state, LyricsState::Synced);
+    assert_eq!(view.lines[0].text, "Found next to the real file");
+
+    // Negative control: the lossy string alone points next to a file that does not
+    // exist, which is what the shell used to hand over.
+    let lossy = MediaSource {
+        kind: SourceKind::Local,
+        location: song.to_string_lossy().into_owned(),
+        path_bytes: None,
+    };
+    let mut lyrics = SessionLyrics::new(Arc::new(|| {}), None, None);
+    assert_eq!(settle(&mut lyrics, &lossy, 2.0).state, LyricsState::Missing);
 }

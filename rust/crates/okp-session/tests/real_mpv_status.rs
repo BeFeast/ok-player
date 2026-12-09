@@ -24,6 +24,7 @@ fn open(session: &Session, location: &str) {
         source: MediaSource {
             kind: SourceKind::Local,
             location: location.to_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,
@@ -57,7 +58,8 @@ fn a_missing_file_shows_the_cores_failure_card_and_a_playable_one_clears_it() {
         card.source,
         MediaSource {
             kind: SourceKind::Local,
-            location: missing.clone()
+            location: missing.clone(),
+            path_bytes: None
         }
     );
     assert!(

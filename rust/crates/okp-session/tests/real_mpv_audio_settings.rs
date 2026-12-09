@@ -34,7 +34,8 @@ fn open(session: &Session, path: &Path) {
         session.dispatch(&Command::Open {
             source: MediaSource {
                 kind: SourceKind::Local,
-                location: location.clone()
+                location: location.clone(),
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,

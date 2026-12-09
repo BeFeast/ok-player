@@ -218,6 +218,7 @@ fn open(location: &str, resume_from: Option<f64>) -> Command {
                 SourceKind::Local
             },
             location: location.to_owned(),
+            path_bytes: None,
         },
         resume_from,
         audio_track: None,
@@ -942,6 +943,7 @@ fn an_opens_own_track_wins_over_the_remembered_one() {
         source: MediaSource {
             kind: SourceKind::Local,
             location: "/media/film.mkv".to_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: Some(1),
@@ -1057,6 +1059,7 @@ fn removing_an_entry_persists_and_stops_recording_the_playing_media() {
     let source = MediaSource {
         kind: SourceKind::Local,
         location: "/media/a.mkv".to_owned(),
+        path_bytes: None,
     };
 
     assert_eq!(
@@ -1704,6 +1707,7 @@ fn commit_trashed_rejects_url_prunes_queue_unloads_only_matching_playback_and_su
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: url.clone(),
+                path_bytes: None
             },
         }),
         HistoryActionResult::Failed { .. }
@@ -1717,14 +1721,17 @@ fn commit_trashed_rejects_url_prunes_queue_unloads_only_matching_playback_and_su
                 MediaSource {
                     kind: SourceKind::Local,
                     location: current_key.clone(),
+                    path_bytes: None,
                 },
                 MediaSource {
                     kind: SourceKind::Local,
                     location: queued_key.clone(),
+                    path_bytes: None,
                 },
                 MediaSource {
                     kind: SourceKind::Local,
                     location: retained_key.clone(),
+                    path_bytes: None,
                 },
             ],
             subtitles: vec![],
@@ -1738,6 +1745,7 @@ fn commit_trashed_rejects_url_prunes_queue_unloads_only_matching_playback_and_su
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: queued_key.clone(),
+                path_bytes: None
             },
         }),
         HistoryActionResult::Done {}
@@ -1774,8 +1782,7 @@ fn commit_trashed_rejects_url_prunes_queue_unloads_only_matching_playback_and_su
         harness.act(HistoryAction::CommitTrashed {
             source: MediaSource {
                 kind: SourceKind::Local,
-                location: current_key.clone(),
-            },
+                location: current_key.clone(), path_bytes: None },
         }),
         HistoryActionResult::Failed { message } if message.contains("Moved to Trash")
     ));
@@ -1818,6 +1825,7 @@ fn automatic_repeat_preserves_removal_guard_until_explicit_reopen() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: media_key.clone(),
+                path_bytes: None
             },
         }),
         HistoryActionResult::Done {}

@@ -25,7 +25,7 @@ use okp_core::clip_export::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 
-use crate::protocol::{SessionSnapshot, SourceKind, Status};
+use crate::protocol::{MediaSource, SessionSnapshot, SourceKind, Status};
 
 pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -420,12 +420,7 @@ impl SessionClipExport {
             };
         };
 
-        let Some(source_path) = snapshot
-            .source
-            .as_ref()
-            .filter(|source| source.kind == SourceKind::Local)
-            .map(|source| PathBuf::from(&source.location))
-        else {
+        let Some(source_path) = snapshot.source.as_ref().and_then(MediaSource::local_path) else {
             return ClipExportActionResult::Rejected {
                 reason: ClipExportSourceEligibility::UnsupportedNetworkSource
                     .reason()
@@ -705,7 +700,9 @@ fn source_display_title(snapshot: &SessionSnapshot) -> Option<String> {
         return Some(strip_extension(title));
     }
     snapshot.source.as_ref().map(|source| match source.kind {
-        SourceKind::Local => Path::new(&source.location)
+        SourceKind::Local => source
+            .local_path()
+            .unwrap_or_default()
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())

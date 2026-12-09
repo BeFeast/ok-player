@@ -1032,9 +1032,8 @@ impl Session {
                     }
                     let (entry, info) = self.shared.engine.inspect_media_info()?;
                     state.is_current_load(Some(entry)).then(|| {
-                        let local = (source.kind == SourceKind::Local)
-                            .then(|| std::path::Path::new(&source.location));
-                        okp_core::media_info::MediaInformation::project(&info, local)
+                        let local = source.local_path();
+                        okp_core::media_info::MediaInformation::project(&info, local.as_deref())
                     })
                 });
                 QueryResult::MediaInformation {
@@ -3093,7 +3092,7 @@ impl State {
             return Err("No video frame to capture".to_owned());
         }
         let media_path = match source.kind {
-            SourceKind::Local => Some(PathBuf::from(&source.location)),
+            SourceKind::Local => source.local_path(),
             SourceKind::Url => None,
         };
         Ok((
@@ -3271,6 +3270,7 @@ impl State {
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: url,
+                path_bytes: None,
             },
             resume_from: None,
             audio_track: None,
@@ -3620,6 +3620,7 @@ impl State {
                         MediaSource {
                             kind: SourceKind::Url,
                             location,
+                            path_bytes: None,
                         },
                     resume_from,
                     ..
@@ -3758,6 +3759,7 @@ impl State {
                         MediaSource {
                             kind: SourceKind::Url,
                             location,
+                            path_bytes: None,
                         },
                     ..
                 } = &*command
@@ -4779,6 +4781,7 @@ mod tests {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: path.to_owned(),
+                path_bytes: None,
             },
             resume_from: None,
             audio_track: None,
@@ -5434,6 +5437,7 @@ mod tests {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: "/media/film.mkv".to_owned(),
+                path_bytes: None,
             },
             resume_from: None,
             audio_track: Some(2),
@@ -5941,6 +5945,7 @@ mod tests {
                 source: MediaSource {
                     kind: SourceKind::Url,
                     location: url.to_owned(),
+                    path_bytes: None,
                 },
                 resume_from: None,
                 audio_track: None,
@@ -6054,6 +6059,7 @@ mod tests {
                 Some(MediaSource {
                     kind: SourceKind::Url,
                     location: original.to_owned(),
+                    path_bytes: None
                 })
             );
             assert_eq!(snap.title.as_deref(), Some("Fixture YouTube"));
@@ -6167,6 +6173,7 @@ mod tests {
                 Some(MediaSource {
                     kind: SourceKind::Local,
                     location: "/media/winner.mkv".to_owned(),
+                    path_bytes: None
                 })
             );
             assert!(lock(&engine.resolved_opens).is_empty());
@@ -6746,6 +6753,7 @@ mod tests {
                 source: MediaSource {
                     kind: SourceKind::Url,
                     location: url.to_owned(),
+                    path_bytes: None,
                 },
                 resume_from: None,
                 audio_track: None,
@@ -6870,6 +6878,7 @@ mod tests {
             let source = MediaSource {
                 kind: SourceKind::Local,
                 location: media.to_string_lossy().into_owned(),
+                path_bytes: None,
             };
             let mut store = crate::history::HistoryStore::in_memory();
             store.record_source_opened(
@@ -7137,6 +7146,7 @@ mod tests {
                 Some(MediaSource {
                     kind: SourceKind::Url,
                     location: url_a.clone(),
+                    path_bytes: None
                 })
             );
             let hit_view = replay_query(&session);
@@ -7342,8 +7352,7 @@ mod tests {
                         Command::Open {
                             source: MediaSource {
                                 kind: SourceKind::Url,
-                                location
-                            },
+                                location, path_bytes: None },
                             ..
                         } if location == url
                     )

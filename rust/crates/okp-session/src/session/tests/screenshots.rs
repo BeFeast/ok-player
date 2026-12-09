@@ -320,9 +320,9 @@ fn clipboard_capture_cleans_temp_file_on_consume_and_private_session_writes_no_h
     let temp_path = events
         .iter()
         .find_map(|e| match e {
-            ScreenshotEvent::ClipboardReady { request_id, path } if *request_id == clip_req => {
-                Some(PathBuf::from(path))
-            }
+            ScreenshotEvent::ClipboardReady {
+                request_id, path, ..
+            } if *request_id == clip_req => Some(PathBuf::from(path)),
             _ => None,
         })
         .expect("clipboard ready path");

@@ -81,6 +81,7 @@ fn open(path: &Path, resume_from: Option<f64>, audio_track: Option<i64>) -> Comm
         source: MediaSource {
             kind: SourceKind::Local,
             location: path.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from,
         audio_track,
@@ -126,6 +127,7 @@ fn tracks_and_chapters_from_a_real_file_appear_in_drained_events() {
         source: MediaSource {
             kind: SourceKind::Local,
             location: media.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,
@@ -207,6 +209,7 @@ fn a_missing_file_ends_with_a_load_error() {
         source: MediaSource {
             kind: SourceKind::Local,
             location: missing.to_string_lossy().into_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,

@@ -5,7 +5,9 @@
 #   1. one with a synced `.lrc` sidecar: the surface renders the session's synced view and
 #      the highlight walks the lines in order as the real engine plays;
 #   2. one with a plain (untimed) sidecar: the session's plain view, no active line;
-#   3. one without a sidecar: the session's honest empty-state message.
+#   3. one without a sidecar: the session's honest empty-state message;
+#   4. a synced track in a folder whose name is not valid UTF-8 (#1052): the session
+#      finds the sidecar next to the exact file the app plays.
 # The app prints every rendered sheet as the session view's JSON and every highlight move
 # on stderr (`OKP_DEBUG_INTERACTIONS`), so the check reads what the surface rendered.
 set -euo pipefail
@@ -47,6 +49,11 @@ cat >"$OUT_DIR/music/Synced.lrc" <<'LRC'
 [00:05.00]Third line
 LRC
 printf 'Untimed one\nUntimed two\n' >"$OUT_DIR/music/Plain.lrc"
+# Latin-1 "café": the byte 0xE9 alone is not valid UTF-8.
+ODD_DIR="$OUT_DIR/music/caf"$'\xe9'
+mkdir -p "$ODD_DIR"
+cp "$OUT_DIR/music/Synced.flac" "$ODD_DIR/Odd.flac"
+printf '[00:00.00]Found beside the exact file\n[00:02.50]Still here\n' >"$ODD_DIR/Odd.lrc"
 
 if ! env xvfb-run -a --server-args='-screen 0 1280x900x24 -extension GLX -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
@@ -100,8 +107,12 @@ trap stop_app EXIT
 
 # Play one file and wait until the log holds a line containing `needle`.
 play() {
-  local name="$1" needle="$2" timeout="$3"
-  "$BINARY" "$OUT_DIR/music/$name.flac" >"$OUT_DIR/$name.log" 2>&1 &
+  play_file "$1" "$OUT_DIR/music/$1.flac" "$2" "$3"
+}
+
+play_file() {
+  local name="$1" file="$2" needle="$3" timeout="$4"
+  "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
   local deadline=$((SECONDS + timeout))
   while ((SECONDS < deadline)); do
@@ -115,10 +126,12 @@ play() {
 play Synced 'interaction: lyrics-active=2' 40
 play Plain '"state":"plain"' 30
 play Missing '"state":"missing"' 30
+play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"' 30
 trap - EXIT
 
 python3 - "$OUT_DIR" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -172,6 +185,18 @@ if not missing:
 elif missing[0]["message"] != "No lyrics found for this track" or missing[0]["lines"]:
     failures.append(f"missing state: {missing[0]}")
 
+views, _ = read("NonUtf8")
+synced = [view for view in views if view["state"] == "synced"]
+expected = list(os.fsencode(str(out)) + b"/music/caf\xe9/Odd.flac")
+if not synced:
+    failures.append(f"non-UTF-8 path: the sidecar was not found: {[view['state'] for view in views]}")
+else:
+    view = synced[0]
+    if [line["text"] for line in view["lines"]] != ["Found beside the exact file", "Still here"]:
+        failures.append(f"non-UTF-8 path lines: {view['lines']}")
+    if view["source"].get("path_bytes") != expected:
+        failures.append(f"non-UTF-8 path source: {view['source']}")
+
 (out / "results.txt").write_text("\n".join(failures) + "\n" if failures else "pass\n", encoding="utf-8")
 if failures:
     print("\n".join(failures), file=sys.stderr)
@@ -182,7 +207,7 @@ SMOKE
 then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
-  for log in Synced Plain Missing; do
+  for log in Synced Plain Missing NonUtf8; do
     [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'interaction: lyrics|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
   done
   exit 1

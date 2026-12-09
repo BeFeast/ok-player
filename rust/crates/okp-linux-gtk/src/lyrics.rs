@@ -153,10 +153,7 @@ impl LyricsSurface {
                 state.private_session,
             )
         };
-        let source = path.as_ref().map(|path| MediaSource {
-            kind: SourceKind::Local,
-            location: path.to_string_lossy().into_owned(),
-        });
+        let source = path.as_deref().map(MediaSource::local);
         let view = {
             let mut coordinator = self.state.coordinator.borrow_mut();
             coordinator.poll();

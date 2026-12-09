@@ -146,6 +146,7 @@ fn real_mpv_clean_subtitled_jpeg_clipboard_and_unwritable_failure() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: video.to_string_lossy().into_owned(),
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,

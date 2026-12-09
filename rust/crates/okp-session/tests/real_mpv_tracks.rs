@@ -47,6 +47,7 @@ fn open(session: &Session, media: &Path) {
         source: MediaSource {
             kind: SourceKind::Local,
             location: target.clone(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,
