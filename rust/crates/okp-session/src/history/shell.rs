@@ -74,9 +74,18 @@ impl ShellHistory {
     }
 
     /// What happened since the last call: `changed` after every handed-over
-    /// change, `save_failed` once while writes keep failing.
+    /// change, `save_failed` once while writes keep failing. A change left
+    /// unsaved by a failed write is saved again once
+    /// [`super::PROGRESS_SAVE_INTERVAL`] has passed, as the session does.
     pub fn poll(&mut self) -> Vec<HistoryEvent> {
         self.history.collect(&mut self.queue);
+        if self
+            .history
+            .next_save()
+            .is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.history.flush(&mut self.queue);
+        }
         self.queue
             .drain()
             .into_iter()
@@ -187,7 +196,13 @@ impl ShellHistory {
                 self.history.save_failing = false;
                 self.history.unsaved_since = None;
             }
-            Err(_) => self.history.store.mark_unsaved(),
+            Err(_) => {
+                // Written again with the next timed save, as the session does.
+                self.history.store.mark_unsaved();
+                self.history
+                    .unsaved_since
+                    .get_or_insert_with(std::time::Instant::now);
+            }
         }
         result
     }
@@ -320,6 +335,22 @@ mod tests {
             "the failed removal rolls back"
         );
         assert!(failing.store().is_source_suppressed(&movie));
+    }
+
+    #[test]
+    fn a_failed_waited_write_is_saved_again_by_the_timed_save() {
+        let mut history = ShellHistory::open_path(
+            PathBuf::from("/dev/null/history.json"),
+            HistoryRetention::Forever,
+        );
+        let movie = local("/media/movie.mkv");
+        record(&mut history, &movie, 120.0);
+        assert!(history.history.next_save().is_none());
+        assert!(history.remove_source(&movie, false).is_err());
+        assert!(
+            history.history.next_save().is_some(),
+            "a failed write schedules the next timed save"
+        );
     }
 
     #[test]
