@@ -1383,7 +1383,8 @@ fn media_info_preview_sample_covers_the_polished_surfaces() {
         "media info preview should name a secondary subtitle"
     );
 
-    let stream_sections = media_info_stream_sections(&sample);
+    let sheet = media_info_sheet(&sample, None);
+    let stream_sections = &sheet.streams;
     let stream_titles: Vec<&str> = stream_sections
         .iter()
         .map(|section| section.title.as_str())
@@ -1404,7 +1405,7 @@ fn media_info_preview_sample_covers_the_polished_surfaces() {
         "Automatic · engine-managed"
     );
 
-    let stats_sections = media_info_stats_sections(&sample);
+    let stats_sections = &sheet.stats;
     let stats_titles: Vec<&str> = stats_sections
         .iter()
         .map(|section| section.title.as_str())
@@ -1441,11 +1442,17 @@ fn media_info_hdr_handling_is_reserved_only_for_hdr_sources() {
         .expect("dynamic range row");
     dynamic_range.value = "SDR".to_owned();
 
-    let video = media_info_stream_sections(&sample)
-        .into_iter()
+    let sheet = media_info_sheet(&sample, None);
+    let video = sheet
+        .streams
+        .iter()
         .find(|section| section.title == "Video")
         .expect("video stream section");
     assert!(!video.rows.iter().any(|row| row.label == "HDR Handling"));
+    assert!(
+        video.rows.iter().all(|row| !row.highlight),
+        "an SDR source has no accented row"
+    );
 }
 
 #[test]
@@ -1609,16 +1616,17 @@ fn command_confirmations_and_file_pickers_remain_modal() {
 }
 
 #[test]
-fn media_info_row_highlights_active_hdr_only() {
-    assert!(media_info_row_is_highlight(
-        "Dynamic Range",
-        "HDR (PQ / ST 2084, BT.2020)"
-    ));
-    assert!(media_info_row_is_highlight("dynamic range", "Dolby Vision"));
-    assert!(!media_info_row_is_highlight("Dynamic Range", "No"));
-    assert!(!media_info_row_is_highlight("Dynamic Range", "SDR"));
-    assert!(!media_info_row_is_highlight("Dynamic Range", "Unknown"));
-    assert!(!media_info_row_is_highlight("Codec", "HEVC (H.265)"));
+fn media_info_preview_accents_only_the_active_hdr_row() {
+    let sheet = media_info_sheet(&media_info_preview_sample(), None);
+    let accented: Vec<&str> = sheet
+        .streams
+        .iter()
+        .chain(&sheet.stats)
+        .flat_map(|section| &section.rows)
+        .filter(|row| row.highlight)
+        .map(|row| row.label.as_str())
+        .collect();
+    assert_eq!(accented, ["Dynamic Range"]);
 }
 
 #[test]
@@ -3148,11 +3156,14 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
 
 #[test]
 fn youtube_resolver_probe_mirrors_a_path_lookup() {
-    // The Open URL surface gates YouTube on this probe, so it must agree with a direct PATH
-    // lookup for the named resolver and never panic when the tool is absent.
+    // The Open URL surface gates page URLs on the session resolver's probe, so on Linux it must
+    // agree with a direct PATH lookup for the named resolver and never panic when it is absent.
+    let found = find_executable(youtube_open::YOUTUBE_RESOLVER).is_some();
+    let open_url = ShellUrlResolver::default().open_url_state();
+    assert_eq!(open_url.yt_dlp_available, found);
     assert_eq!(
-        youtube_resolver_available(),
-        find_executable(youtube_open::YOUTUBE_RESOLVER).is_some()
+        open_url.yt_dlp_hint,
+        youtube_open::youtube_support_hint(found)
     );
 }
 

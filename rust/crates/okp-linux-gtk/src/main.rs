@@ -47,6 +47,7 @@ use okp_core::update_lifecycle::{
     UpdatePresentation, UpdateState, UpdateTransitionError, detect_install_kind,
 };
 use okp_core::update_selection::{self, DebFeed, DebUpdate};
+use okp_core::url_resolver::OpenUrlPlan;
 use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use okp_core::{
     AppIdentity, aspect_resize, chapter_math, fullscreen_toggle, launch_args, lrc, m3u,
@@ -66,11 +67,13 @@ use okp_session::chapters::{
 use okp_session::lyrics::{
     LyricsLineView, LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
 };
+use okp_session::media_info::{MediaInfoInput, MediaInfoSheet, SheetSection, TrackGroup, TrackRow};
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
 use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSource, SourceKind};
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
+use okp_session::url_resolve::SessionUrlResolver;
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -280,6 +283,30 @@ impl DerefMut for ShellScreenshots {
     }
 }
 
+/// The session URL resolver: what Open URL shows and what a submitted text does (#993).
+/// URL playback itself still goes through libmpv's ytdl hook.
+struct ShellUrlResolver(SessionUrlResolver);
+
+impl Default for ShellUrlResolver {
+    fn default() -> Self {
+        Self(SessionUrlResolver::new(Arc::new(|| {}), Vec::new()))
+    }
+}
+
+impl Deref for ShellUrlResolver {
+    type Target = SessionUrlResolver;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ShellUrlResolver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 #[derive(Default)]
 struct PlayerState {
     mpv: Option<Mpv>,
@@ -342,6 +369,7 @@ struct PlayerState {
     // Saved and clipboard screenshots: okp-session's coordinator owns staging, freshness,
     // encoding and publication; this shell only sends `screenshot-raw` and presents.
     screenshots: ShellScreenshots,
+    url_resolver: ShellUrlResolver,
     feedback_window: glib::WeakRef<gtk::Window>,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,
