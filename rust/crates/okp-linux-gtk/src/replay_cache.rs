@@ -369,6 +369,7 @@ mod tests {
         assert!(fallback_cached_replay_to_url(&state, physical.to_str()));
         assert_eq!(state.borrow().current_url.as_deref(), Some(url));
         assert!(state.borrow().replay_engine_path.is_none());
+        state.borrow_mut().history.written();
         let persisted = fs::read_to_string(root.path().join("history.json")).unwrap();
         assert!(persisted.contains("Original episode title"));
     }
@@ -414,7 +415,8 @@ mod tests {
             false,
             okp_core::nfo_metadata::HistoryTitleUpdate::Set("Original episode".into()),
         );
-        history.save().unwrap();
+        history.save();
+        history.written();
         let mut settings = settings::SettingsStore::default();
         settings.set_replay_cache_enabled(true);
         let state = Rc::new(RefCell::new(PlayerState {
@@ -442,6 +444,7 @@ mod tests {
         assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
         record_ready_url_poster(&state, path.to_str());
         assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
+        state.borrow_mut().history.written();
         let history = fs::read_to_string(history_path).unwrap();
         assert!(history.contains(url));
         assert!(history.contains("Original episode"));

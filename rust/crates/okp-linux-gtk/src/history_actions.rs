@@ -56,23 +56,17 @@ pub(crate) fn move_history_source_to_trash(
     }
 
     let unload_current = trash_unloads_current_source(source, current_source);
-    match history.remove_source_persisted(source, unload_current) {
+    // The session's `commit_trashed` rule, as on macOS: even when the write fails, a playing
+    // source that left for the Trash stays out of the history while the shell unloads it.
+    match history.commit_trashed(source, unload_current) {
         Ok(history_removed) => TrashHistoryResult::Moved {
             unload_current,
             history_removed,
         },
-        Err(error) => {
-            // The media has already left its original location. Even though the transactional
-            // History removal rolled back, an active engine session must not repopulate it from
-            // a late save while the shell is stopping and unloading that source.
-            if unload_current {
-                history.suppress_source(source);
-            }
-            TrashHistoryResult::MovedButHistorySaveFailed {
-                unload_current,
-                error: error.to_string(),
-            }
-        }
+        Err(error) => TrashHistoryResult::MovedButHistorySaveFailed {
+            unload_current,
+            error: error.to_string(),
+        },
     }
 }
 
