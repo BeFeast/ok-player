@@ -18,7 +18,6 @@ pub mod clip_export;
 mod coalesce;
 pub mod commands;
 mod engine;
-pub mod folder_scan;
 pub mod history;
 pub mod integration;
 pub mod karaoke;

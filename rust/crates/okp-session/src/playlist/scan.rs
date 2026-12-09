@@ -62,8 +62,7 @@ pub(crate) enum ListingStopped {
     Unreadable,
 }
 
-/// The media files of `dir`, natural-sorted by file name (the GTK shell's
-/// `media_paths_in_directory`).
+/// The media files of `dir`, natural-sorted by file name.
 pub(crate) fn media_in_directory(
     fs: &dyn Filesystem,
     dir: &Path,
@@ -91,8 +90,7 @@ pub(crate) fn media_in_directory(
 }
 
 /// The folder playlist of `file`: the media of its directory in natural order,
-/// with `file` first if the listing does not include it (the GTK shell's
-/// `build_folder_playlist` and `remember_loaded_media_with_playlist`).
+/// with `file` first if the listing does not include it.
 pub(crate) fn folder_playlist(file: &Path, siblings: Vec<PathBuf>) -> Vec<PlaylistItem> {
     let mut items: Vec<PlaylistItem> = siblings.into_iter().map(PlaylistItem::Local).collect();
     let anchor = PlaylistItem::Local(file.to_path_buf());
@@ -169,8 +167,7 @@ pub(crate) fn classify(sources: &[PlaylistItem]) -> Classified {
     Classified::Resolved(resolution_of(media))
 }
 
-/// The resolution of an open's sources (the GTK shell's
-/// `load_selected_local_paths` with `selected_media_paths`): folders expand to
+/// The resolution of an open's sources: folders expand to
 /// their media in natural order, repeats are dropped and the given order is
 /// kept. One local media file opens as a folder playlist and several as a list.
 /// Only without any media does a playlist file count: the first one's entries.

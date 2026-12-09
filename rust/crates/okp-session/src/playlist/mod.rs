@@ -1,9 +1,9 @@
 //! The session playlist: what plays next, and the commands that edit it.
 //!
 //! The model is okp-core's [`Playlist`] (repeat, shuffle, queue insertion,
-//! moves, removal, wrap rules); this module is the orchestration the GTK shell
-//! keeps in `playlist_ops.rs`, lifted so that every shell gets the same
-//! behaviour from the session:
+//! moves, removal, wrap rules); this module is the orchestration around it,
+//! one implementation for every shell (macOS through the session engine, GTK
+//! directly):
 //!
 //! - opening one local file plays it at once, alone in Up Next, while its
 //!   folder is listed off the caller's thread; the folder's media fill in, in
@@ -1182,8 +1182,7 @@ fn is_playable(item: &PlaylistItem) -> bool {
     }
 }
 
-/// Entropy for shuffle when a shell gives no seed (the GTK shell's
-/// `shuffle_seed`).
+/// Entropy for shuffle when a shell gives no seed.
 fn clock_seed() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
