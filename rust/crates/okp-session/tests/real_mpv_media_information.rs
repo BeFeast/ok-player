@@ -4,15 +4,18 @@ use std::fs;
 use std::path::Path;
 
 use common::{engine_lock, headless_config, wait_for, write_media_fixture};
-use okp_core::media_info::MediaInformation;
 use okp_session::Session;
+use okp_session::media_info::MediaInfoSheet;
 use okp_session::protocol::{
     Command, DispatchResult, MediaSource, Query, QueryResult, SeekMode, SeekPrecision, SourceKind,
 };
 use okp_test_fixtures::unique_temp_dir;
 
-fn information(session: &Session) -> Option<MediaInformation> {
-    match session.query(&Query::MediaInformation {}) {
+fn information(session: &Session) -> Option<MediaInfoSheet> {
+    match session.query(&Query::MediaInformation {
+        app_build: "1.0.0 (test)".to_owned(),
+        platform: "macOS / libmpv".to_owned(),
+    }) {
         QueryResult::MediaInformation { information, .. } => information,
         other => panic!("expected media information: {other:?}"),
     }
@@ -35,12 +38,18 @@ fn open(session: &Session, path: &Path) {
     );
 }
 
-fn has_row(view: &MediaInformation, section: &str, label: &str) -> bool {
-    view.summary
+fn has_row(view: &MediaInfoSheet, section: &str, label: &str) -> bool {
+    view.streams
         .iter()
-        .chain(&view.streams)
-        .chain(&view.statistics)
         .any(|group| group.title == section && group.rows.iter().any(|row| row.label == label))
+}
+
+fn stat(view: &MediaInfoSheet, label: &str) -> Option<String> {
+    view.stats
+        .iter()
+        .flat_map(|section| &section.rows)
+        .find(|row| row.label == label)
+        .map(|row| row.value.clone())
 }
 
 #[test]
@@ -81,8 +90,8 @@ fn media_information_follows_real_libmpv_streams_and_replaces_statistics() {
     assert!(wait_for(|| {
         first = information(&session).filter(|view| {
             has_row(view, "Chapters", "Count")
-                && has_row(view, "Performance", "Position")
-                && !view.tracks.is_empty()
+                && stat(view, "Position").is_some()
+                && !view.track_groups.is_empty()
         });
         first.is_some()
     }));
@@ -93,7 +102,13 @@ fn media_information_follows_real_libmpv_streams_and_replaces_statistics() {
     );
     assert!(has_row(&first, "Audio", "Codec"));
     assert!(has_row(&first, "File", "Container"));
-    assert!(!first.clipboard_text.contains(root.path().to_str().unwrap()));
+    // As on Linux, the footer and Copy all carry the path the user opened.
+    let path = chaptered.to_string_lossy().into_owned();
+    assert_eq!(first.path.as_deref(), Some(path.as_str()));
+    assert!(first.clipboard_text.contains(&format!("Path: {path}")));
+    assert!(first.clipboard_text.starts_with(
+        "OK Player Media Information\nApp: OK Player 1.0.0 (test)\nPlatform: macOS / libmpv\n"
+    ));
 
     let reply = session.dispatch(&Command::Seek {
         seconds: 1.0,
@@ -101,11 +116,11 @@ fn media_information_follows_real_libmpv_streams_and_replaces_statistics() {
         precision: SeekPrecision::Exact,
     });
     assert!(matches!(reply, DispatchResult::Accepted { .. }));
-    assert!(wait_for(|| information(&session).is_some_and(|view| view
-        .statistics
-        .iter()
-        .flat_map(|section| &section.rows)
-        .any(|row| row.label == "Position" && row.value == "1.0 s"))));
+    assert!(wait_for(|| information(&session).is_some_and(|view| stat(
+        &view, "Position"
+    )
+    .as_deref()
+        == Some("1.0 s"))));
 
     open(&session, &audio);
     let mut second = None;

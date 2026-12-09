@@ -353,8 +353,8 @@ def read_scenario(path):
                                            "context_welcome", "context_video", "context_results", "context_empty",
                                            "keyboard_playback", "settings_light", "settings_auto", "settings_playback",
                                            "settings_audio", "updates_checking", "updates_current",
-                                           "updates_available", "updates_offline", "media_information_summary",
-                                           "media_information_streams", "media_information_statistics",
+                                           "updates_available", "updates_offline", "media_information_streams",
+                                           "media_information_stats",
                                            "track_panel", "chapters_panel", "seek_details", "clip_export",
                                            "open_evidence", "open_url_evidence", "about_identity", "about_footer", "queue_panel", "mini_hover",
                                            "mini_floor", "mini_hidden", "mini_accessible", "feedback_attached",
@@ -2244,8 +2244,32 @@ def replay_cache_fixture(video, folder):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
+        # The replay cache saves through yt-dlp (as on Linux): this stand-in answers the
+        # VOD probe and fetches the clip from the loopback server, so every save counts.
+        yt_dlp_path = folder / "fake-yt-dlp-replay"
+        yt_dlp_path.write_text(
+            """#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+args = sys.argv[1:]
+url = args[-1]
+if "--dump-single-json" in args:
+    print(json.dumps({"_type": "video", "title": "Loopback Replay Fixture", "duration": 6,
+                      "is_live": False, "url": url}))
+    raise SystemExit(0)
+staging = args[args.index("--paths") + 1]
+out = os.path.join(staging, "media.mp4")
+with urllib.request.urlopen(url, timeout=20) as response, open(out, "wb") as handle:
+    body = response.read()
+    handle.write(body)
+print("OKP-PROGRESS\\t%d\\t%d\\t%d" % (len(body), len(body), len(body)), flush=True)
+print("OKP-OUTPUT\\t" + json.dumps(out), flush=True)
+""",
+            encoding="utf-8",
+        )
+        yt_dlp_path.chmod(0o755)
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            yield (f"http://127.0.0.1:{server.server_port}", yt_dlp_path)
         finally:
             server.shutdown()
             thread.join()
@@ -2452,7 +2476,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                                                                  "chapter-thumbnails", "osc-seek-and-ab",
                                                                  "capture-export-clip"}))
     with fixture_server as fixture_info, (folder / "app.log").open("w") as log:
-        if is_open_url or is_save_video:
+        if is_open_url or is_save_video or is_replay_cache:
             url, yt_dlp_path = fixture_info
             argv.append(f"--verify-http-fixture={url}")
             if yt_dlp_path:

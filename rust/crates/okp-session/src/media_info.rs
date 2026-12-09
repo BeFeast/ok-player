@@ -1,14 +1,14 @@
-//! Media Information for a shell that inspects its own engine (Linux GTK, #993).
+//! Media Information sheet for every shell (#993).
 //!
-//! The shell reads libmpv's inspection ([`MediaInfo`]) and hands it here with the
-//! title it shows for the item; the session projects the sheet the window renders:
-//! the Streams tab (stream sections and track groups), the Stats tab (playback
-//! diagnostics grouped for reading), the footer path and the Copy all text.
-//! Reading the engine, the clipboard and the window itself stay in the shell.
+//! A shell that inspects its own engine (Linux GTK) reads libmpv's inspection
+//! ([`MediaInfo`]) and hands it here with the title it shows for the item; a
+//! session shell (macOS) gets the same sheet from `Query::MediaInformation`.
+//! The sheet is what the window renders: the Streams tab (stream sections and
+//! track groups), the Stats tab (playback diagnostics grouped for reading), the
+//! footer path and the Copy all text. Reading the engine, the clipboard and the
+//! window itself stay in the shell.
 //!
-//! The sheet follows the Linux window, the reference presentation. The macOS
-//! shell still renders [`okp_core::media_info::MediaInformation`] through
-//! `Query::MediaInformation`.
+//! The sheet follows the Linux window, the reference presentation.
 
 use okp_core::hdr::DynamicRangeState;
 use okp_core::media_info::{InfoRow, InfoSection, InfoTrack, MediaInfo};

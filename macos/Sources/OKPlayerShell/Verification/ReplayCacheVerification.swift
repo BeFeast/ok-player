@@ -27,10 +27,24 @@ extension VerifyRun {
             }
             return nil
         }
+        // Replays are saved through yt-dlp, as on Linux; the loopback fake fetches the clip.
+        func useFakeYtDlp() throws {
+            guard let ytDlp = options.ytDlpExecutable else {
+                throw VerifyError("Replay cache scenario requires --verify-yt-dlp")
+            }
+            guard app.client?.dispatch(.configureUrlResolver(
+                mode: .executable,
+                executable: ytDlp.path,
+                timeoutMs: 10_000
+            )) == .applied else {
+                throw VerifyError("Could not configure fake yt-dlp executable")
+            }
+        }
 
         switch step.action {
         // MARK: - Scenario 1: settings-integration
         case .settingsIntegrationPrepare:
+            try useFakeYtDlp()
             let clipA = endpoint("clip-a.mp4")
             let beforeSwaps = swaps
             app.openURL(clipA)
@@ -172,6 +186,21 @@ extension VerifyRun {
 
         // MARK: - Scenario 2: integration-replay-cache
         case .replayCacheCaptureAndHit:
+            // Without yt-dlp nothing is saved and the status says so from the start (Linux).
+            guard app.client?.dispatch(.configureUrlResolver(mode: .missing)) == .applied else {
+                throw VerifyError("Could not switch session url resolver to missing mode")
+            }
+            let missingView = queryReplayCache()
+            if missingView?.status != .toolUnavailable
+                || missingView?.statusLabel != "yt-dlp is not installed" {
+                failures.append("integration_replay_cache:missing_yt_dlp_status")
+            }
+            try useFakeYtDlp()
+            let readyView = queryReplayCache()
+            if readyView?.status != .idle
+                || readyView?.statusLabel != "Ready for eligible public videos" {
+                failures.append("integration_replay_cache:ready_status_label")
+            }
             let initialStats = try await fetchStats()
             let clipSize = initialStats.clipSize
             let tinyBudget = clipSize + max(1, clipSize / 2)
