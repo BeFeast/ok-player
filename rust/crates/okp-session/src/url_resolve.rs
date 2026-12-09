@@ -119,6 +119,23 @@ impl SessionUrlResolver {
         )
     }
 
+    /// Format selector a replay of `url` is saved with: the one playback resolves a
+    /// `yt-dlp` page with, otherwise the user's own `ytdl-format` option, if any.
+    #[must_use]
+    pub fn replay_format_for(&self, url: &str) -> Option<String> {
+        if url_resolver::needs_yt_dlp(url) {
+            return Some(self.select_format_for(url));
+        }
+        okp_core::network_media::url_load_options(
+            url,
+            self.mpv_options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+        .ytdl_format()
+        .map(str::to_owned)
+    }
+
     /// True while an off-thread `yt-dlp` job for the current source is still running.
     #[must_use]
     pub fn is_resolving(&self) -> bool {

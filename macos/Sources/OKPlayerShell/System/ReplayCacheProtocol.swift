@@ -68,7 +68,7 @@ struct ReplayCacheView: Codable, Equatable {
         enabled: true,
         privateSession: false,
         status: .idle,
-        statusLabel: "Ready for eligible online videos",
+        statusLabel: "Ready for eligible public videos",
         downloading: false,
         downloadPercent: nil,
         canCancel: false,

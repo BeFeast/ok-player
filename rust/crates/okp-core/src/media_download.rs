@@ -298,6 +298,13 @@ impl MediaDownloadLifecycle {
     }
 }
 
+/// True for an `http(s)://` URL with a host and no embedded credentials: the sources a
+/// background download may fetch.
+#[must_use]
+pub fn is_public_http_url(url: &str) -> bool {
+    validate_public_http_url(url).is_ok()
+}
+
 pub(crate) fn validate_public_http_url(url: &str) -> Result<(), DownloadRejection> {
     if url.is_empty() || url.trim() != url || url.chars().any(char::is_whitespace) {
         return Err(DownloadRejection::InvalidUrl);
