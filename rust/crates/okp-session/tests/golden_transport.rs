@@ -101,6 +101,7 @@ fn the_reply_fixture_is_the_projection_of_a_playing_snapshot() {
         source: Some(MediaSource {
             kind: SourceKind::Local,
             location: "/Users/example/Movies/film.mkv".to_owned(),
+            path_bytes: None,
         }),
         time_pos: Some(1000.0),
         duration: Some(4000.0),

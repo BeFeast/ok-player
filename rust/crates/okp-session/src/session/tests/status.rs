@@ -23,6 +23,7 @@ fn local(path: &str) -> MediaSource {
     MediaSource {
         kind: SourceKind::Local,
         location: path.to_owned(),
+        path_bytes: None,
     }
 }
 

@@ -158,7 +158,12 @@ fn a_clipboard_frame_is_staged_for_the_shell_and_removed_once_consumed() {
         Some(None)
     );
     let events = poll_until(&mut shots, &mut sent, Some(CONTEXT));
-    let [ScreenshotEvent::ClipboardReady { request_id, path }] = events.as_slice() else {
+    let [
+        ScreenshotEvent::ClipboardReady {
+            request_id, path, ..
+        },
+    ] = events.as_slice()
+    else {
         panic!("expected the clipboard frame, got {events:?}");
     };
     assert_eq!(*request_id, id);
@@ -213,4 +218,46 @@ fn an_engine_error_fails_explicitly_and_foreign_replies_are_left_to_the_shell() 
         matches!(events.as_slice(), [ScreenshotEvent::Failed { request_id, .. }] if *request_id == refused),
         "{events:?}"
     );
+}
+
+/// A save folder whose name is not valid UTF-8 (#1052): the event still names the exact
+/// published file, so the shell's reveal opens it; the lossy string alone names nothing.
+#[cfg(unix)]
+#[test]
+fn a_saved_capture_in_a_non_utf8_folder_keeps_its_exact_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = unique_temp_dir("okp-shots-shell-non-utf8");
+    let out = root.path().join(OsStr::from_bytes(b"Bilder-\xe9t\xe9"));
+    let mut shots = SessionScreenshots::new(Arc::new(|| {}), Some(root.path().join("staging")));
+    let mut sent = Vec::new();
+    let id = shots.start_saved(
+        out.clone(),
+        Some(PathBuf::from("/media/Film Night.mkv")),
+        CONTEXT,
+        ScreenshotFormat::Png,
+        ScreenshotMode::WithSubtitles,
+    );
+    let _ = poll_until(&mut shots, &mut sent, Some(CONTEXT));
+    assert_eq!(
+        shots.handle_raw_screenshot_reply(id, frame(), Some(CONTEXT)),
+        Some(None)
+    );
+    let events = poll_until(&mut shots, &mut sent, Some(CONTEXT));
+    let [event @ ScreenshotEvent::Saved { path, .. }] = events.as_slice() else {
+        panic!("expected one saved event, got {events:?}");
+    };
+    let published = files_in(&out);
+    assert_eq!(published.len(), 1, "exactly one published file");
+    assert_eq!(event.file_path().as_ref(), Some(&published[0]));
+    assert!(
+        !Path::new(path).exists(),
+        "the lossy display string names a file that does not exist"
+    );
+
+    // The exact path survives the JSON wire the macOS shell reads.
+    let wire: ScreenshotEvent =
+        serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap();
+    assert_eq!(wire.file_path().as_ref(), Some(&published[0]));
 }

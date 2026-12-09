@@ -107,6 +107,7 @@ fn local(location: &str) -> MediaSource {
     MediaSource {
         kind: SourceKind::Local,
         location: location.to_owned(),
+        path_bytes: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn every_command_matches_its_fixture() {
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: "https://example.com/stream.m3u8".to_owned(),
+                path_bytes: None,
             },
             resume_from: None,
             audio_track: None,
@@ -581,6 +583,7 @@ fn every_event_and_snapshot_change_matches_the_batch_fixture() {
             value: Some(MediaSource {
                 kind: SourceKind::Url,
                 location: "https://example.com/a.mp4".to_owned(),
+                path_bytes: None,
             }),
         },
         SnapshotChange::TimePos { value: None },

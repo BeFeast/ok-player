@@ -43,6 +43,7 @@ mod transport;
 pub mod url_resolve;
 mod video;
 pub mod window;
+pub mod wire_path;
 
 pub use coalesce::TIMELINE_INTERVAL;
 pub use commands::{CommandRegistry, WindowState};

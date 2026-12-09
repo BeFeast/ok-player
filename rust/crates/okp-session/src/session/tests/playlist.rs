@@ -152,6 +152,7 @@ fn source(path: &str) -> MediaSource {
     MediaSource {
         kind: SourceKind::Local,
         location: path.to_owned(),
+        path_bytes: None,
     }
 }
 
@@ -1190,6 +1191,7 @@ fn save_m3u_writes_ordered_local_and_url_sources_and_rejects_bad_paths() {
                     MediaSource {
                         kind: SourceKind::Url,
                         location: url.to_owned(),
+                        path_bytes: None
                     },
                     source(&second.to_string_lossy()),
                 ],

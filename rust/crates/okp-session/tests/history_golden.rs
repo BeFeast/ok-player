@@ -102,6 +102,7 @@ fn every_history_command_and_reply_matches_its_fixture() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: "/Users/example/Movies/film.mkv".to_owned(),
+                path_bytes: None,
             },
         }),
     );
@@ -118,6 +119,7 @@ fn every_history_command_and_reply_matches_its_fixture() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: "/Users/example/Movies/film.mkv".to_owned(),
+                path_bytes: None,
             },
         }),
     );
@@ -177,6 +179,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                     kind: SourceKind::Local,
                     location: "/Users/example/Movies/Severance/Season 02/Severance S02E03.mkv"
                         .to_owned(),
+                    path_bytes: None,
                 },
                 title: "Severance S02E03".to_owned(),
                 location: "Severance › Season 02".to_owned(),
@@ -201,6 +204,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                 source: MediaSource {
                     kind: SourceKind::Local,
                     location: "/Users/example/Music/Karaoke Fixture.mp3".to_owned(),
+                    path_bytes: None,
                 },
                 title: "Karaoke Fixture".to_owned(),
                 location: "Music".to_owned(),
@@ -232,6 +236,7 @@ fn every_history_query_and_its_answer_match_their_fixtures() {
                     source: MediaSource {
                         kind: SourceKind::Url,
                         location: "https://example.com/watch?v=abc123".to_owned(),
+                        path_bytes: None,
                     },
                     title: "Example talk".to_owned(),
                     location: "https://example.com/watch?v=abc123".to_owned(),

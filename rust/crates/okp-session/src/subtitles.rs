@@ -23,7 +23,7 @@ use okp_core::subtitle_tracks::{self, SubtitleTrackMetadata};
 use okp_core::time_code;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{SessionSnapshot, SourceKind, Status, TrackKind};
+use crate::protocol::{MediaSource, SessionSnapshot, Status, TrackKind};
 use crate::tracks::{SubtitleValue, TrackChoice, TrackState};
 
 /// Maximum external subtitle file size read for in-memory text search (8 MiB).
@@ -307,14 +307,12 @@ pub(crate) fn project_settings_view(
         message: search_source.message().to_owned(),
     };
 
-    let local_media_path = snapshot
-        .source
-        .as_ref()
-        .filter(|source| source.kind == SourceKind::Local)
-        .map(|source| Path::new(&source.location));
+    let local_media_path = snapshot.source.as_ref().and_then(MediaSource::local_path);
     let scribe_context = ScribeSubtitleContext {
         private_session,
-        request: local_media_path.and_then(ScribeSubtitleRequest::for_media_path),
+        request: local_media_path
+            .as_deref()
+            .and_then(ScribeSubtitleRequest::for_media_path),
     };
     let scribe_pres = ScribeSubtitleState::default().presentation(&scribe_context);
     let scribe = SubtitleServiceStatusView {
@@ -364,11 +362,7 @@ pub(crate) fn resolve_search_source(
     snapshot: &SessionSnapshot,
     secondary_id: Option<i64>,
 ) -> SubtitleSearchSource {
-    let current_file = snapshot
-        .source
-        .as_ref()
-        .filter(|source| source.kind == SourceKind::Local)
-        .map(|source| Path::new(&source.location));
+    let current_file = snapshot.source.as_ref().and_then(MediaSource::local_path);
     let search_tracks: Vec<SubtitleSearchTrack<'_>> = snapshot
         .tracks
         .iter()
@@ -380,7 +374,11 @@ pub(crate) fn resolve_search_source(
             external_filename: tracks.external_filename(track.id),
         })
         .collect();
-    subtitle_search::select_subtitle_search_source(search_tracks, secondary_id, current_file)
+    subtitle_search::select_subtitle_search_source(
+        search_tracks,
+        secondary_id,
+        current_file.as_deref(),
+    )
 }
 
 pub(crate) fn load_cue_index(path: &Path) -> Result<SubtitleCueIndex, String> {

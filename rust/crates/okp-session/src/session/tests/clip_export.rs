@@ -77,6 +77,7 @@ fn open_loaded_local(session: &Session, fake: &Arc<FakeState>, path: &Path, dura
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: path.to_string_lossy().into_owned(),
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,
@@ -118,6 +119,7 @@ fn ineligible_sources_and_missing_tooling_explain_why_and_refuse_start() {
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: "https://example.test/stream.mp4".to_owned(),
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,

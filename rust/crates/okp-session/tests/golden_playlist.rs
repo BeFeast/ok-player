@@ -79,6 +79,7 @@ fn local(location: &str) -> MediaSource {
     MediaSource {
         kind: SourceKind::Local,
         location: location.to_owned(),
+        path_bytes: None,
     }
 }
 
@@ -102,6 +103,7 @@ fn every_playlist_command_matches_its_fixture() {
                 MediaSource {
                     kind: SourceKind::Url,
                     location: "https://example.com/clip.mp4".to_owned(),
+                    path_bytes: None,
                 },
             ],
         }),
@@ -206,6 +208,7 @@ fn the_playlist_query_and_its_replies_match_their_fixtures() {
                             source: MediaSource {
                                 kind: SourceKind::Url,
                                 location: "https://example.com/clip.mp4?token=a".to_owned(),
+                                path_bytes: None,
                             },
                             title: "clip.mp4".to_owned(),
                         },

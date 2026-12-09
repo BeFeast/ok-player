@@ -2134,7 +2134,12 @@ fn main() -> glib::ExitCode {
     record_startup_install();
     await_replaced_instance_shutdown(APP_APPLICATION_ID);
     configure_linux_renderer_environment();
-    VelopackApp::build().set_auto_apply_on_startup(false).run();
+    // `VelopackApp::build` collects `std::env::args()`, which panics on an argument that is
+    // not valid UTF-8 (#1052). Velopack's hooks only run with the ASCII arguments Velopack
+    // passes itself, so a launch with such an argument is the user's own open.
+    if env::args_os().all(|arg| arg.to_str().is_some()) {
+        VelopackApp::build().set_auto_apply_on_startup(false).run();
+    }
 
     let app = gtk::Application::builder()
         .application_id(APP_APPLICATION_ID)
@@ -2157,7 +2162,36 @@ fn main() -> glib::ExitCode {
 
         glib::ExitCode::SUCCESS
     });
-    app.run()
+    run_with_os_args(&app)
+}
+
+/// Run `app` with the process's raw arguments. `ApplicationExtManual::run` collects
+/// `std::env::args()`, which panics on an argument that is not valid UTF-8 before the
+/// command-line handler, which keeps such paths, ever sees it (#1052).
+fn run_with_os_args(app: &gtk::Application) -> glib::ExitCode {
+    use glib::translate::ToGlibPtr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // An argument never contains a NUL byte.
+    let args: Vec<std::ffi::CString> = env::args_os()
+        .map(|arg| std::ffi::CString::new(arg.as_bytes()).unwrap_or_default())
+        .collect();
+    let mut argv: Vec<*mut std::os::raw::c_char> = args
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut())
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+    let application: &gtk::gio::Application = app.upcast_ref();
+    // SAFETY: `argv` holds `args.len()` valid NUL-terminated strings plus a final null,
+    // and `args` outlives the call; GLib only reads them (it may reorder the pointers).
+    let code = unsafe {
+        gtk::gio::ffi::g_application_run(
+            application.to_glib_none().0,
+            args.len() as i32,
+            argv.as_mut_ptr(),
+        )
+    };
+    glib::ExitCode::try_from(code).unwrap_or(glib::ExitCode::FAILURE)
 }
 
 #[derive(Clone, Copy)]

@@ -82,6 +82,7 @@ fn open(location: &str) -> Command {
         source: MediaSource {
             kind: SourceKind::Local,
             location: location.to_owned(),
+            path_bytes: None,
         },
         resume_from: None,
         audio_track: None,

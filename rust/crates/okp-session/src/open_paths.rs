@@ -93,6 +93,7 @@ pub fn plan(paths: &[String], folders: &[String], status: Status) -> OpenPlan {
         let source = MediaSource {
             kind: SourceKind::Local,
             location: path.clone(),
+            path_bytes: None,
         };
         if !sources.contains(&source) {
             sources.push(source);
@@ -119,6 +120,7 @@ mod tests {
         MediaSource {
             kind: SourceKind::Local,
             location: location.to_owned(),
+            path_bytes: None,
         }
     }
 

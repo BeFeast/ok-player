@@ -92,6 +92,7 @@ fn real_mpv_frame_step_go_to_time_ab_loop_and_seek_preview_frames() {
     let source_a = MediaSource {
         kind: SourceKind::Local,
         location: clip_a.to_string_lossy().into_owned(),
+        path_bytes: None,
     };
     assert!(matches!(
         session.dispatch(&Command::Open {
@@ -258,6 +259,7 @@ fn real_mpv_frame_step_go_to_time_ab_loop_and_seek_preview_frames() {
             source: MediaSource {
                 kind: SourceKind::Local,
                 location: clip_b.to_string_lossy().into_owned(),
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,
@@ -316,6 +318,7 @@ fn real_mpv_unseekable_live_http_stream_suppresses_duration_and_hover_preview() 
             source: MediaSource {
                 kind: SourceKind::Url,
                 location: live_url,
+                path_bytes: None
             },
             resume_from: None,
             audio_track: None,
