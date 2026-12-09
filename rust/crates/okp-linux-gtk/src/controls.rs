@@ -1514,6 +1514,7 @@ pub(crate) fn build_controls(
         side_panel_snapshot,
         side_panel_actions: up_next_actions,
         chapter_detection,
+        chapters_view_cache: RefCell::new(None),
         side_panel_preview_frozen: Rc::new(Cell::new(false)),
         seek_hover_preview,
         thumbnail_sender,

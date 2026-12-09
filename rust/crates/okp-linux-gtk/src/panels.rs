@@ -33,11 +33,8 @@ pub(crate) fn update_up_next_panel(
             .filter(|value| value.is_finite() && *value > 0.0);
         // Detection state belongs to one media item: the shared detector resets it when
         // the source identity changes, so an unavailable result never leaks into the next file.
-        let source_key = state
-            .current_file
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .or_else(|| state.current_url.clone());
+        let source_key =
+            media_identity(state.current_file.as_deref(), state.current_url.as_deref());
         controls
             .chapter_detection
             .borrow_mut()
@@ -53,15 +50,38 @@ pub(crate) fn update_up_next_panel(
                     .named_bookmarks(&PlaylistItem::Local(path.clone()))
             })
             .unwrap_or_default();
-        let chapters_view = project_chapters_view(
-            has_media.then(|| media_source_kind(state.current_file.is_some())),
-            position,
+        let source = has_media.then(|| media_source_kind(state.current_file.is_some()));
+        let detection = controls.chapter_detection.borrow().state();
+        // The poll runs every 200 ms: project again only when an input the view depends
+        // on changed (the playhead matters only through its chapter and its presence).
+        let key = ChaptersViewKey {
+            source,
+            current: current_chapter(&chapters, position),
+            has_position: position.is_some_and(|pos| pos.is_finite() && pos >= 0.0),
             duration,
-            &chapters,
-            &bookmarks,
-            state.private_session,
-            controls.chapter_detection.borrow().state(),
-        );
+            chapters: chapters.clone(),
+            bookmarks,
+            private_session: state.private_session,
+            detection,
+        };
+        let mut cache = controls.chapters_view_cache.borrow_mut();
+        let chapters_view = match cache.as_ref() {
+            Some((cached, view)) if *cached == key => view.clone(),
+            _ => {
+                let view = project_chapters_view(
+                    source,
+                    position,
+                    duration,
+                    &chapters,
+                    &key.bookmarks,
+                    key.private_session,
+                    detection,
+                );
+                *cache = Some((key, view.clone()));
+                view
+            }
+        };
+        drop(cache);
 
         let queue_current = state.playlist.list().current_index().filter(|_| {
             state.playlist.list().current().is_some_and(|item| {
@@ -167,6 +187,36 @@ pub(crate) fn update_up_next_panel(
     }
 
     controls.side_panel_actions.replace(actions);
+}
+
+/// Everything the projected Chapters view depends on, so the poll can skip an unchanged
+/// projection.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChaptersViewKey {
+    source: Option<SourceKind>,
+    current: Option<usize>,
+    has_position: bool,
+    duration: Option<f64>,
+    chapters: Vec<Chapter>,
+    bookmarks: Vec<(f64, Option<String>)>,
+    private_session: bool,
+    detection: chapter_math::ChapterDetection,
+}
+
+fn current_chapter(chapters: &[Chapter], position: Option<f64>) -> Option<usize> {
+    let position = position.filter(|value| value.is_finite())?;
+    let times = chapters
+        .iter()
+        .map(|chapter| chapter.time)
+        .collect::<Vec<_>>();
+    chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
+}
+
+/// A lossless identity for the loaded media (a path's bytes, not a lossy UTF-8 copy, so
+/// two files whose names differ only in invalid bytes stay distinct).
+pub(crate) fn media_identity(file: Option<&Path>, url: Option<&str>) -> Option<String> {
+    file.map(|path| format!("{:?}", path.as_os_str()))
+        .or_else(|| url.map(str::to_owned))
 }
 
 /// The kind of the loaded media for the shared chapters projection.
@@ -1122,11 +1172,10 @@ pub(crate) fn open_side_panel_preview(
     }
     update_snapshot_timeline_marks(controls, &snapshot, duration);
     // The fixture's media is the detector's item, so Detect chapters resolves on it.
-    let source_key = snapshot
-        .current_file
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| snapshot.current_url.clone());
+    let source_key = media_identity(
+        snapshot.current_file.as_deref(),
+        snapshot.current_url.as_deref(),
+    );
     controls
         .chapter_detection
         .borrow_mut()

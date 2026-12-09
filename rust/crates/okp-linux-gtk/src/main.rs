@@ -939,6 +939,8 @@ struct Controls {
     // The current media's Detect chapters state. Its rules (per-item reset, honest
     // no-engine outcome) live in okp-session; the shell only holds it.
     chapter_detection: Rc<RefCell<ChapterDetector>>,
+    // The last projected Chapters view and the inputs it was projected from.
+    chapters_view_cache: RefCell<Option<(ChaptersViewKey, ChaptersView)>>,
     // When set, the live poll leaves the side panel alone so the visual smoke
     // hook (`OKP_OPEN_SIDE_PANEL_ON_STARTUP`) can render fixture rows that would
     // otherwise be cleared the moment the poll sees there is no loaded media.

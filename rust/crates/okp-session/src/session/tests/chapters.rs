@@ -351,4 +351,14 @@ fn detect_chapters_resolves_honestly_per_media_item() {
         ("Detect chapters", true),
         "an unavailable result never leaks into the next file"
     );
+
+    // Back to the first file without detecting on the second: the result stayed with
+    // the earlier visit and does not come back.
+    open_local_playing(&session, &engine, "/media/clip.mkv", Vec::new(), 1.0, 8.0);
+    let back = chapters_view(&session).detection.expect("first item again");
+    assert_eq!(
+        (back.title.as_str(), back.can_detect),
+        ("Detect chapters", true),
+        "a reopened item starts with detection idle"
+    );
 }

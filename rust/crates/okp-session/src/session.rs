@@ -2413,6 +2413,14 @@ impl State {
         if current.source != self.last_observed_source {
             self.last_observed_source = current.source.clone();
             self.pending_nav = None;
+            // Detect chapters state belongs to one media item: follow every switch, so a
+            // result never comes back with an item reopened later.
+            self.chapter_detector.observe_source(
+                current
+                    .source
+                    .as_ref()
+                    .map(|source| source.location.as_str()),
+            );
             let local_path = current
                 .source
                 .as_ref()
