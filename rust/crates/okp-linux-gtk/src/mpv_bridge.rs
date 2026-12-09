@@ -1128,6 +1128,8 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            // The history writer thread has written everything before the process ends.
+            history::report_history_events(shutdown_state.borrow_mut().history.finish());
             shutdown_state.borrow_mut().presentation_recorder.take();
             // In-flight or unconsumed screenshot staging files go with the process.
             shutdown_state.borrow_mut().screenshots.shutdown();
@@ -1686,6 +1688,7 @@ pub(crate) fn connect_state_poll(
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
         poll_replay_cache(&state, &status_toast);
+        history::report_history_events(state.borrow_mut().history.poll_events());
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
         if let Some(message) = poll_playlist(&state).toast {

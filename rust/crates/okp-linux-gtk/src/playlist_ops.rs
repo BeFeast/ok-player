@@ -1288,9 +1288,7 @@ fn save_current_preferences_impl(
     state
         .history
         .record_source_preferences(&source, preferences, private_session);
-    if let Err(error) = state.history.save() {
-        eprintln!("Failed to save playback preferences: {error}");
-    }
+    state.history.save();
 }
 
 pub(crate) fn save_current_video_geometry(
@@ -1314,9 +1312,7 @@ pub(crate) fn save_current_video_geometry(
         },
         private_session,
     );
-    if let Err(error) = state.history.save() {
-        eprintln!("Failed to save video geometry: {error}");
-    }
+    state.history.save();
 }
 
 pub(crate) fn playback_preferences_with_overrides(
@@ -1478,9 +1474,7 @@ pub(crate) fn record_progress_sample(
     state
         .history
         .record_source_preferences(source, preferences, private_session);
-    if let Err(error) = state.history.save() {
-        eprintln!("Failed to save history: {error}");
-    }
+    state.history.save();
     if let Some(duration) = duration.filter(|_| position.is_finite()) {
         state.progress_reporter.observe(
             private_session,
@@ -1525,9 +1519,7 @@ pub(crate) fn record_successful_url_open(state: &Rc<RefCell<PlayerState>>) {
         private_session,
         title_update,
     );
-    if let Err(error) = state.history.save() {
-        eprintln!("Failed to save history: {error}");
-    }
+    state.history.save();
 }
 
 /// Capture only after the engine has presented the loaded source. FileLoaded can
@@ -1610,9 +1602,7 @@ pub(crate) fn finish_current_progress(
         }
         return;
     };
-    if let Err(error) = state.history.save() {
-        eprintln!("Failed to save history: {error}");
-    }
+    state.history.save();
     // Reported at the end of the file, not at the zero the history entry now holds:
     // those are different questions. Zero is where the next open should start; the end
     // is how far this viewing got, and every observation the reporter is handed also
@@ -1918,6 +1908,7 @@ mod queue_tests {
             0,
             "a progress save after Clear must not bring the playing file back"
         );
+        state.borrow_mut().history.written();
         assert_eq!(
             history::HistoryStore::open_test(history_path.clone()).entry_count(),
             0
@@ -1926,6 +1917,7 @@ mod queue_tests {
         // Opening the file again is explicit: it records from then on.
         load_media_path(&state, path.clone());
         progress_save(&state, &source, 140.0);
+        state.borrow_mut().history.written();
         assert_eq!(
             history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
             Some(140.0)
