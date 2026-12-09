@@ -10,6 +10,7 @@
 //! (and the stepping helpers built on them), so a caller can peek-then-open without desyncing.
 //! See `docs/core-compatibility.md` for the intentional divergences from the C# module.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::media_formats;
@@ -78,6 +79,9 @@ impl PlaylistItem {
     /// this deliberately does not require the path to exist because availability is a
     /// shell concern and removable media may be offline while history is loaded.
     pub fn from_history_key(key: &str) -> Self {
+        if let Some(path) = decode_path_key(key) {
+            return Self::Local(path);
+        }
         if media_formats::is_playable_url(Some(key)) {
             Self::Url(key.to_owned())
         } else {
@@ -85,11 +89,14 @@ impl PlaylistItem {
         }
     }
 
-    /// Stable key used by the shared history document. URLs are kept byte-for-byte; a local
-    /// path is stored as `to_string_lossy`, so a non-UTF-8 path is not round-tripped exactly.
+    /// Stable key used by the shared history document. URLs are kept byte-for-byte and a
+    /// local path that is valid UTF-8 is its own string, as History has always stored them.
+    /// A Unix path that is not valid UTF-8 is stored exactly (#1056): `file://` and the path
+    /// with each byte that is not UTF-8, and every `%`, written as `%XX`. Read it back with
+    /// [`Self::from_history_key`]; show it with [`history_key_display`].
     pub fn history_key(&self) -> String {
         match self {
-            Self::Local(path) => path.to_string_lossy().into_owned(),
+            Self::Local(path) => local_history_key(path),
             Self::Url(url) => url.clone(),
         }
     }
@@ -693,6 +700,84 @@ fn next_shuffle_value(seed: &mut u64) -> u64 {
     value
 }
 
+/// Prefix of the History key of a local path that is not valid UTF-8 (#1056).
+const ENCODED_PATH_KEY_PREFIX: &str = "file://";
+
+/// How History shows `key`: the key itself, or, for a path that is not valid UTF-8, the
+/// path's display string.
+#[must_use]
+pub fn history_key_display(key: &str) -> Cow<'_, str> {
+    match decode_path_key(key) {
+        Some(path) => Cow::Owned(path.to_string_lossy().into_owned()),
+        None => Cow::Borrowed(key),
+    }
+}
+
+fn local_history_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_owned(),
+        None => encode_path_key(path),
+    }
+}
+
+#[cfg(unix)]
+fn encode_path_key(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut key = String::from(ENCODED_PATH_KEY_PREFIX);
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '%' {
+                key.push_str("%25");
+            } else {
+                key.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(key, "%{byte:02X}");
+        }
+    }
+    key
+}
+
+#[cfg(not(unix))]
+fn encode_path_key(path: &Path) -> String {
+    // Only Unix paths carry bytes that are not UTF-8.
+    path.to_string_lossy().into_owned()
+}
+
+/// The path an [`encode_path_key`] key names. `None` for every other key, including a
+/// `file://` text this encoder would not have written.
+#[cfg(unix)]
+fn decode_path_key(key: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let encoded = key.strip_prefix(ENCODED_PATH_KEY_PREFIX)?.as_bytes();
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' {
+            let hex = std::str::from_utf8(encoded.get(index + 1..index + 3)?).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            bytes.push(encoded[index]);
+            index += 1;
+        }
+    }
+    if std::str::from_utf8(&bytes).is_ok() {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+    (encode_path_key(&path) == key).then_some(path)
+}
+
+#[cfg(not(unix))]
+fn decode_path_key(_key: &str) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -713,6 +798,52 @@ mod tests {
             PlaylistItem::Local(PathBuf::from("/media/archive/movie.mkv"))
         );
         assert_eq!(local.history_key(), "/media/archive/movie.mkv");
+    }
+
+    /// #1056: a path that is not UTF-8 is keyed exactly and readably; a UTF-8 path keeps
+    /// the key History has always written for it.
+    #[cfg(unix)]
+    #[test]
+    fn history_key_keeps_the_exact_bytes_of_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw: &[u8] = b"/media/caf\xe9/100% song\xff.flac";
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(raw));
+        let source = PlaylistItem::Local(path.clone());
+        let key = source.history_key();
+        assert_eq!(key, "file:///media/caf%E9/100%25 song%FF.flac");
+        assert_eq!(PlaylistItem::from_history_key(&key), source);
+        assert_eq!(
+            history_key_display(&key),
+            "/media/caf\u{fffd}/100% song\u{fffd}.flac"
+        );
+
+        // Names that differ only in such bytes keep apart.
+        let other = PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/media/caf\xe8/100% song\xff.flac",
+        ));
+        assert_ne!(PlaylistItem::Local(other).history_key(), key);
+
+        // UTF-8 paths, `%` included, keep their plain keys.
+        let plain = local("/media/Песни/100% track.flac");
+        assert_eq!(plain.history_key(), "/media/Песни/100% track.flac");
+        assert_eq!(
+            history_key_display("/media/Песни/100% track.flac"),
+            "/media/Песни/100% track.flac"
+        );
+
+        // Only a key this encoder writes names such a path; other `file://` text reads as before.
+        for written in [
+            "file:///media/movie.mkv",
+            "file:///media/caf%e9.mkv",
+            "file:///media/caf%E",
+        ] {
+            assert_eq!(
+                PlaylistItem::from_history_key(written),
+                PlaylistItem::Local(PathBuf::from(written)),
+                "{written}"
+            );
+        }
     }
 
     fn local(path: &str) -> PlaylistItem {

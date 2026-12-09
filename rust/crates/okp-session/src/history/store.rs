@@ -849,6 +849,12 @@ fn write_atomically(
 }
 
 pub(super) fn is_history_path_listable(path: &str) -> bool {
+    if let PlaylistItem::Local(local) = PlaylistItem::from_history_key(path)
+        && local.as_os_str().to_str().is_none()
+    {
+        // A path that is not UTF-8, keyed exactly (#1056).
+        return local.is_file();
+    }
     path.contains("://")
         || okp_core::network_path::is_network(path, |_| None)
         || Path::new(path).is_file()
@@ -1538,6 +1544,94 @@ mod tests {
         ));
         assert!(is_history_path_listable("https://example.com/movie.mkv"));
         assert!(is_history_path_listable(r"\\server\share\movie.mkv"));
+    }
+
+    /// #1056: a local path that is not UTF-8 (possible on Linux; APFS refuses such names)
+    /// keeps its exact bytes through a save and a reload, so History reopens the real file,
+    /// resumes it and lists it; two names that differ only in those bytes stay apart; and a
+    /// document written before, with the lossy key, still loads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_local_path_round_trips_through_the_history_file() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = unique_temp_dir("okp-session-history-non-utf8");
+        let history_path = root.path().join("history.json");
+        let folder = root.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        fs::create_dir_all(&folder).expect("non-UTF-8 folder");
+        let first = folder.join(std::ffi::OsStr::from_bytes(b"song\xe9.mkv"));
+        let second = folder.join(std::ffi::OsStr::from_bytes(b"song\xe8.mkv"));
+        for path in [&first, &second] {
+            fs::write(path, b"media").expect("non-UTF-8 media fixture");
+        }
+        let first_source = PlaylistItem::Local(first.clone());
+        let second_source = PlaylistItem::Local(second.clone());
+
+        let mut history = HistoryStore::open_path(history_path.clone());
+        for (source, position) in [(&first_source, 120.0), (&second_source, 240.0)] {
+            history.record_source_opened(source, Some(600.0), false, HistoryTitleUpdate::Preserve);
+            history.record_source_with_title(
+                source,
+                position,
+                600.0,
+                false,
+                false,
+                HistoryTitleUpdate::Preserve,
+            );
+        }
+        history.save().expect("history saves");
+
+        let raw = fs::read_to_string(&history_path).expect("history document");
+        assert!(raw.contains("%E9"), "{raw}");
+        let reloaded = HistoryStore::open_path(history_path.clone());
+        assert_eq!(
+            reloaded.resume_position_for_source(&first_source),
+            Some(120.0)
+        );
+        assert_eq!(
+            reloaded.resume_position_for_source(&second_source),
+            Some(240.0)
+        );
+        let (rows, _) = reloaded.page_rows("", None);
+        let listed: Vec<_> = rows
+            .iter()
+            .map(|row| (row.item.source(), row.available, row.item.title.clone()))
+            .collect();
+        assert_eq!(listed.len(), 2);
+        for source in [&first_source, &second_source] {
+            assert!(
+                listed.contains(&(source.clone(), true, "song\u{fffd}".to_owned())),
+                "{listed:?}"
+            );
+        }
+
+        // A deleted one is listed as missing, like any local file.
+        fs::remove_file(&second).expect("remove fixture");
+        let (rows, _) = reloaded.page_rows("", None);
+        let availability: Vec<_> = rows
+            .iter()
+            .map(|row| (row.item.source(), row.available))
+            .collect();
+        assert!(availability.contains(&(first_source.clone(), true)));
+        assert!(availability.contains(&(second_source.clone(), false)));
+
+        // A document from before #1056 keyed the same file by its lossy string: it loads,
+        // and that row names a file that is not there.
+        let lossy = first.to_string_lossy().into_owned();
+        fs::write(
+            &history_path,
+            format!(
+                r#"{{"version":2,"files":{{{}:{{"position":90.0,"duration":600.0,"finished":false,"updated_at_unix":1}}}}}}"#,
+                serde_json::to_string(&lossy).unwrap()
+            ),
+        )
+        .expect("old history document");
+        let old = HistoryStore::open_path(history_path);
+        assert!(!old.read_failed());
+        let (rows, _) = old.page_rows("", None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item.path, lossy);
+        assert!(!rows[0].available);
     }
 
     #[test]

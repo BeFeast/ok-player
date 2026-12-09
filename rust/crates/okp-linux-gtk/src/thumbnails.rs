@@ -618,10 +618,14 @@ impl PosterShelf {
             return None; // cache miss stays offline and is retried only after later playback
         }
 
-        if classify_source(&item.path) != PosterSource::LocalVideo {
+        // The exact path: History keys a path that is not UTF-8 losslessly (#1056).
+        let PlaylistItem::Local(media_path) = item.source() else {
+            return None;
+        };
+        if classify_source(&media_path.to_string_lossy()) != PosterSource::LocalVideo {
             return None; // audio-only / network path: honest non-video fallback, no decode
         }
-        let metadata = fs::metadata(&item.path).ok()?;
+        let metadata = fs::metadata(&media_path).ok()?;
         if !metadata.is_file() {
             return None; // missing/deleted since it was listed — placeholder, no retry loop
         }
@@ -643,7 +647,7 @@ impl PosterShelf {
 
         if allow_generation {
             self.enqueue(PosterJob {
-                media_path: PathBuf::from(&item.path),
+                media_path,
                 duration: item.duration,
                 poster,
                 sentinel,
