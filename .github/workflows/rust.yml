@@ -218,6 +218,10 @@ jobs:
       # its highlight walks the lines as the real engine plays; plain and missing sheets say so.
       - name: Lyrics render the session view for real audio
         run: ./scripts/smoke-linux-lyrics-session.sh
+      # Screenshots go through the session's screenshot coordinator (#993): C saves the paused
+      # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
+      - name: Screenshots save and copy through the session coordinator
+        run: ./scripts/smoke-linux-screenshots-session.sh
 
   deb-apt-provisioning:
     name: Debian APT provisioning gate

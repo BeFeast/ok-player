@@ -1129,6 +1129,8 @@ fn connect_gtk_mpv(
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
             shutdown_state.borrow_mut().presentation_recorder.take();
+            // In-flight or unconsumed screenshot staging files go with the process.
+            shutdown_state.borrow_mut().screenshots.shutdown();
         });
     }
     let unrealize_state = Rc::clone(&state);

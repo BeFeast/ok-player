@@ -215,22 +215,22 @@ pub(crate) fn save_screenshot(
         status_toast.show("Open media first");
         return;
     };
-    let (directory, format) = {
-        let state = state.borrow();
-        (
-            state
-                .settings
-                .screenshot_directory()
-                .unwrap_or_else(screenshots::default_screenshot_dir),
-            state.settings.screenshot_format(),
-        )
+    let state = state.borrow();
+    let directory = okp_core::screenshot::resolve_screenshot_dir(
+        state.settings.screenshot_directory().as_deref(),
+        &okp_core::screenshot::default_screenshot_dir(),
+    );
+    let mode = if include_subtitles {
+        okp_core::screenshot::ScreenshotMode::WithSubtitles
+    } else {
+        okp_core::screenshot::ScreenshotMode::Clean
     };
-    state.borrow().screenshot_jobs.prepare_saved(
+    state.screenshots.start_saved(
         directory,
         current_file,
         request_context,
-        format,
-        include_subtitles,
+        state.settings.screenshot_format(),
+        mode,
     );
 }
 
@@ -238,33 +238,39 @@ pub(crate) fn copy_frame_to_clipboard(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
 ) {
-    if screenshot_context(state).is_none() {
+    let Some((_, request_context)) = screenshot_context(state) else {
         status_toast.show("Open media first");
         return;
-    }
+    };
 
-    state.borrow().screenshot_jobs.prepare_clipboard();
+    state.borrow().screenshots.start_clipboard(request_context);
 }
 
 pub(crate) fn drain_screenshot_jobs(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     status_toast.drain_file_reveal_jobs();
+    let current_context = current_screenshot_context(state);
+    let events = {
+        let mut guard = state.borrow_mut();
+        let state = &mut *guard;
+        let mpv = state.mpv.as_ref();
+        state.screenshots.poll_with(
+            &mut |include_subtitles, request_id| {
+                mpv.ok_or_else(|| "media closed".to_owned())
+                    .and_then(|mpv| {
+                        mpv.screenshot_raw_async_with_userdata(include_subtitles, request_id)
+                            .map_err(|error| error.to_string())
+                    })
+            },
+            current_context,
+        )
+    };
+    for event in events {
+        present_screenshot_event(state, status_toast, event);
+    }
+
     let results = state.borrow().screenshot_jobs.drain();
     for result in results {
         match result {
-            screenshots::ScreenshotJobResult::SavedPrepared(Ok(target)) => {
-                dispatch_screenshot_capture(
-                    state,
-                    status_toast,
-                    screenshots::PendingCapture::Saved(target),
-                );
-            }
-            screenshots::ScreenshotJobResult::ClipboardPrepared(Ok(path)) => {
-                dispatch_screenshot_capture(
-                    state,
-                    status_toast,
-                    screenshots::PendingCapture::Clipboard(path),
-                );
-            }
             screenshots::ScreenshotJobResult::UrlPosterPrepared(Ok(Some(target))) => {
                 dispatch_screenshot_capture(
                     state,
@@ -273,84 +279,118 @@ pub(crate) fn drain_screenshot_jobs(state: &Rc<RefCell<PlayerState>>, status_toa
                 );
             }
             screenshots::ScreenshotJobResult::UrlPosterPrepared(Ok(None)) => {}
-            screenshots::ScreenshotJobResult::SavedPublished(Ok(path)) => {
-                eprintln!("Screenshot saved to {}", path.display());
-                status_toast.show_saved_screenshot(&path);
-            }
             screenshots::ScreenshotJobResult::UrlPosterPublished(Ok(path)) => {
                 eprintln!("History poster cached at {}", path.display());
-            }
-            screenshots::ScreenshotJobResult::SavedPrepared(Err(error))
-            | screenshots::ScreenshotJobResult::SavedPublished(Err(error)) => {
-                eprintln!("Failed to save screenshot: {error}");
-                status_toast.show(&error);
             }
             screenshots::ScreenshotJobResult::UrlPosterPrepared(Err(error))
             | screenshots::ScreenshotJobResult::UrlPosterPublished(Err(error)) => {
                 eprintln!("Failed to cache History poster: {error}");
             }
-            screenshots::ScreenshotJobResult::ClipboardPrepared(Err(error)) => {
-                eprintln!("Failed to prepare clipboard capture: {error}");
-                status_toast.show("Couldn't copy the frame");
+        }
+    }
+}
+
+/// What the screenshot coordinator checks a capture against: the loaded media's source and
+/// seek generations and the playhead, or `None` while nothing is loaded.
+fn current_screenshot_context(
+    state: &Rc<RefCell<PlayerState>>,
+) -> Option<okp_core::screenshot::SavedCaptureContext> {
+    let state = state.borrow();
+    if !has_loaded_media_state(&state) {
+        return None;
+    }
+    state
+        .mpv
+        .as_ref()
+        .map(|mpv| okp_core::screenshot::SavedCaptureContext {
+            source_generation: state.source_generation,
+            seek_generation: state.seek_generation,
+            position: mpv.observed_playback_state().time_pos,
+        })
+}
+
+/// Present one outcome of the session screenshot coordinator: the saved toast (its path
+/// reveals the file, #629), the clipboard copy, or the explicit cancel/failure.
+fn present_screenshot_event(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    event: ScreenshotEvent,
+) {
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        // Which coordinator outcome the shell presented, for Xvfb smokes.
+        let kind = match &event {
+            ScreenshotEvent::CaptureDispatched { .. } => "capture-dispatched",
+            ScreenshotEvent::Saved { .. } => "saved",
+            ScreenshotEvent::ClipboardReady { .. } => "clipboard-ready",
+            ScreenshotEvent::Canceled { .. } => "canceled",
+            ScreenshotEvent::Failed { .. } => "failed",
+            ScreenshotEvent::SettingsChanged {} => "settings-changed",
+        };
+        eprintln!("interaction: screenshot-event={kind}");
+    }
+    match event {
+        ScreenshotEvent::CaptureDispatched { .. } => {
+            // `vo=libmpv` completes a paused capture only once a frame is rendered.
+            if let Some(render_loop) = state.borrow().native_render_loop.as_ref() {
+                render_loop.render_for_screenshot();
             }
         }
+        ScreenshotEvent::Saved { path, .. } => {
+            let path = PathBuf::from(path);
+            eprintln!("Screenshot saved to {}", path.display());
+            status_toast.show_saved_screenshot(&path);
+        }
+        ScreenshotEvent::ClipboardReady { request_id, path } => {
+            finish_clipboard_capture(Path::new(&path), status_toast);
+            state.borrow_mut().screenshots.consume_clipboard(request_id);
+        }
+        ScreenshotEvent::Canceled { message, .. } => {
+            eprintln!("Canceled stale screenshot capture: {message}");
+            status_toast.show(&message);
+        }
+        ScreenshotEvent::Failed { message, .. } => {
+            eprintln!("Screenshot failed: {message}");
+            status_toast.show(&message);
+        }
+        ScreenshotEvent::SettingsChanged {} => {}
+    }
+}
+
+/// Route a libmpv `screenshot-raw` reply to the session coordinator.
+pub(crate) fn complete_raw_screenshot(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    request_id: u64,
+    frame: okp_mpv::RawScreenshot,
+) {
+    let context = current_screenshot_context(state);
+    let outcome = state
+        .borrow_mut()
+        .screenshots
+        .handle_raw_screenshot_reply(request_id, frame, context);
+    if let Some(Some(event)) = outcome {
+        present_screenshot_event(state, status_toast, event);
     }
 }
 
 fn dispatch_screenshot_capture(
     state: &Rc<RefCell<PlayerState>>,
-    status_toast: &StatusToast,
+    _status_toast: &StatusToast,
     capture: screenshots::PendingCapture,
 ) {
-    if let screenshots::PendingCapture::Saved(target) = &capture {
-        let current_context = {
-            let state = state.borrow();
-            if !has_loaded_media_state(&state) {
-                None
-            } else {
-                state
-                    .mpv
-                    .as_ref()
-                    .map(|mpv| okp_core::screenshot::SavedCaptureContext {
-                        source_generation: state.source_generation,
-                        seek_generation: state.seek_generation,
-                        position: mpv.observed_playback_state().time_pos,
-                    })
-            }
-        };
-        let stale = match current_context {
-            Some(current) => screenshots::cancel_saved_capture_if_stale(target, current),
-            None => {
-                screenshots::remove_temporary_capture(&target.temp_path);
-                Some(okp_core::screenshot::SavedCaptureValidity::SourceChanged)
-            }
-        };
-        if let Some(reason) = stale {
-            eprintln!("Canceled stale screenshot capture: {reason:?}");
-            status_toast.show("Screenshot canceled");
-            return;
-        }
-    }
-
-    if let screenshots::PendingCapture::UrlPoster(target) = &capture {
-        let is_current_successful_public_load = {
-            let state = state.borrow();
-            state.source_generation == target.source_generation
-                && !state.private_session
-                && state.media_load_state == network_media::MediaLoadState::Playing
-                && state.current_url.as_deref() == Some(target.original_url.as_str())
-        };
-        if !is_current_successful_public_load {
-            screenshots::remove_temporary_capture(&target.temp_path);
-            return;
-        }
-    }
-
-    let (path, include_subtitles) = match &capture {
-        screenshots::PendingCapture::Saved(target) => (&target.temp_path, target.include_subtitles),
-        screenshots::PendingCapture::Clipboard(path) => (path, false),
-        screenshots::PendingCapture::UrlPoster(target) => (&target.temp_path, false),
+    let screenshots::PendingCapture::UrlPoster(target) = &capture;
+    let is_current_successful_public_load = {
+        let state = state.borrow();
+        state.source_generation == target.source_generation
+            && !state.private_session
+            && state.media_load_state == network_media::MediaLoadState::Playing
+            && state.current_url.as_deref() == Some(target.original_url.as_str())
     };
+    if !is_current_successful_public_load {
+        screenshots::remove_temporary_capture(&target.temp_path);
+        return;
+    }
+
     let request = {
         let state = state.borrow();
         state
@@ -358,7 +398,7 @@ fn dispatch_screenshot_capture(
             .as_ref()
             .ok_or_else(|| "media closed".to_owned())
             .and_then(|mpv| {
-                mpv.screenshot_to_file_async(path, include_subtitles)
+                mpv.screenshot_to_file_async(&target.temp_path, false)
                     .map_err(|error| error.to_string())
             })
     };
@@ -372,66 +412,62 @@ fn dispatch_screenshot_capture(
             }
         }
         Err(error) => {
-            let user_initiated = !matches!(&capture, screenshots::PendingCapture::UrlPoster(_));
-            remove_pending_capture_temp(&capture);
-            eprintln!("Failed to start screenshot capture: {error}");
-            if user_initiated {
-                status_toast.show(capture_failure_message(&capture));
-            }
+            screenshots::remove_temporary_capture(&target.temp_path);
+            eprintln!("Failed to start History poster capture: {error}");
         }
     }
 }
 
+/// A libmpv command reply: a saved or clipboard screenshot that failed goes to the session
+/// coordinator; a History poster capture finishes here.
 pub(crate) fn complete_screenshot_capture(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
     request_id: u64,
     error: i32,
 ) {
+    let context = current_screenshot_context(state);
+    let session = state
+        .borrow_mut()
+        .screenshots
+        .handle_command_reply(request_id, error, context);
+    if let Some(event) = session {
+        if let Some(event) = event {
+            present_screenshot_event(state, status_toast, event);
+        }
+        return;
+    }
+
     let capture = state.borrow_mut().screenshot_jobs.take_pending(request_id);
-    let Some(capture) = capture else {
+    let Some(screenshots::PendingCapture::UrlPoster(target)) = capture else {
         return;
     };
 
     if error < 0 {
-        let user_initiated = !matches!(&capture, screenshots::PendingCapture::UrlPoster(_));
-        remove_pending_capture_temp(&capture);
+        screenshots::remove_temporary_capture(&target.temp_path);
         let detail = okp_mpv::error_description(error);
-        eprintln!("Screenshot command failed with code {error}: {detail}");
-        if user_initiated {
-            status_toast.show(&format!("{}: {detail}", capture_failure_message(&capture)));
-        }
+        eprintln!("History poster capture failed with code {error}: {detail}");
         return;
     }
 
-    match capture {
-        screenshots::PendingCapture::Saved(target) => {
-            state.borrow().screenshot_jobs.publish_saved(target);
-        }
-        screenshots::PendingCapture::Clipboard(path) => {
-            finish_clipboard_capture(path, status_toast)
-        }
-        screenshots::PendingCapture::UrlPoster(target) => {
-            let still_bound_to_source = {
-                let state = state.borrow();
-                state.source_generation == target.source_generation && !state.private_session
-            };
-            if still_bound_to_source {
-                state.borrow().screenshot_jobs.publish_url_poster(target);
-            } else {
-                screenshots::remove_temporary_capture(&target.temp_path);
-            }
-        }
+    let still_bound_to_source = {
+        let state = state.borrow();
+        state.source_generation == target.source_generation && !state.private_session
+    };
+    if still_bound_to_source {
+        state.borrow().screenshot_jobs.publish_url_poster(target);
+    } else {
+        screenshots::remove_temporary_capture(&target.temp_path);
     }
 }
 
-fn finish_clipboard_capture(path: PathBuf, status_toast: &StatusToast) {
-    match gdk::Texture::from_filename(&path) {
+fn finish_clipboard_capture(path: &Path, status_toast: &StatusToast) {
+    match gdk::Texture::from_filename(path) {
         Ok(texture) => {
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_texture(&texture);
                 eprintln!("Frame copied to clipboard from {}", path.display());
-                status_toast.show_screenshot("Frame copied", &path);
+                status_toast.show_screenshot("Frame copied", path);
             } else {
                 status_toast.show("Clipboard unavailable");
             }
@@ -440,27 +476,6 @@ fn finish_clipboard_capture(path: PathBuf, status_toast: &StatusToast) {
             eprintln!("Failed to load clipboard frame {}: {error}", path.display());
             status_toast.show("Couldn't copy the frame");
         }
-    }
-    screenshots::remove_temporary_capture(&path);
-}
-
-fn remove_pending_capture_temp(capture: &screenshots::PendingCapture) {
-    match capture {
-        screenshots::PendingCapture::Saved(target) => {
-            screenshots::remove_temporary_capture(&target.temp_path)
-        }
-        screenshots::PendingCapture::Clipboard(path) => screenshots::remove_temporary_capture(path),
-        screenshots::PendingCapture::UrlPoster(target) => {
-            screenshots::remove_temporary_capture(&target.temp_path)
-        }
-    }
-}
-
-fn capture_failure_message(capture: &screenshots::PendingCapture) -> &'static str {
-    match capture {
-        screenshots::PendingCapture::Saved(_) => "Screenshot failed",
-        screenshots::PendingCapture::Clipboard(_) => "Couldn't copy the frame",
-        screenshots::PendingCapture::UrlPoster(_) => "History poster capture failed",
     }
 }
 

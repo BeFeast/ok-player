@@ -1048,7 +1048,8 @@ fn screenshot_surfaces_share_the_same_capture_implementation() {
     assert!(popovers.contains("reach.screenshot.emit_clicked();"));
     assert!(popovers.contains("save_screenshot(state, status_toast, true);"));
     assert!(popovers.contains("copy_frame_to_clipboard(state, status_toast);"));
-    assert!(playback.contains("mpv.screenshot_to_file_async(path, include_subtitles)"));
+    // The capture itself (screenshot-raw through the session coordinator) is exercised end
+    // to end by scripts/smoke-linux-screenshots-session.sh.
     assert!(playback.contains("render_loop.render_for_screenshot();"));
 }
 
