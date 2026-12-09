@@ -852,8 +852,10 @@ pub(super) fn is_history_path_listable(path: &str) -> bool {
     if let PlaylistItem::Local(local) = PlaylistItem::from_history_key(path)
         && local.as_os_str().to_str().is_none()
     {
-        // A path that is not UTF-8, keyed exactly (#1056).
-        return local.is_file();
+        // A path that is not UTF-8, keyed exactly (#1056). A network share is listed
+        // without probing it, as for any other path.
+        return okp_core::network_path::is_network(&local.to_string_lossy(), |_| None)
+            || local.is_file();
     }
     path.contains("://")
         || okp_core::network_path::is_network(path, |_| None)
