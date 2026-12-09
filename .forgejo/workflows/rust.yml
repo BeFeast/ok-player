@@ -277,6 +277,10 @@ jobs:
       # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
       - name: Screenshots save and copy through the session coordinator
         run: ./scripts/smoke-linux-screenshots-session.sh
+      # Media Information renders the session's sheet (#993): the real engine's streams,
+      # counted track groups, grouped Stats and the Copy all text of a real file.
+      - name: Media Information renders the session sheet for real media
+        run: ./scripts/smoke-linux-media-info-session.sh
       # Open URL asks the session's URL resolver (#993): without yt-dlp the dialog says so and
       # a YouTube link gets the notice; with it the link is planned for resolution.
       - name: Open URL follows the session resolver's plan

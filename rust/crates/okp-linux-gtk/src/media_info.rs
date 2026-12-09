@@ -19,37 +19,56 @@ pub(crate) fn open_media_info_window(
         return;
     }
 
-    let media_info = {
+    let sheet = {
         let state = state.borrow();
         let Some(mpv) = state.mpv.as_ref() else {
             return;
         };
 
-        mpv.observed_media_info().map(|mut media_info| {
+        mpv.observed_media_info().map(|media_info| {
             let display_title = current_media_title(&state);
-            if !display_title.is_empty() {
-                media_info.title = display_title;
-            }
-            media_info
+            media_info_sheet(&media_info, Some(&display_title))
         })
     };
 
-    match media_info {
-        Some(media_info) => show_media_info_window(parent, state, &media_info, status_toast),
+    match sheet {
+        Some(sheet) => show_media_info_window(parent, state, &sheet, status_toast),
         None => {
             status_toast.show("Media information unavailable");
         }
     }
 }
 
+/// The session's projection of `media_info` for this window (#993): the shell only
+/// supplies what it knows about the item and the platform.
+pub(crate) fn media_info_sheet(
+    media_info: &MediaInfo,
+    display_title: Option<&str>,
+) -> MediaInfoSheet {
+    let app_build = format!("{APP_BUILD_VERSION} ({APP_BUILD_SHA})");
+    MediaInfoSheet::from_input(&MediaInfoInput {
+        info: media_info,
+        display_title,
+        hdr_handling: Some(LINUX_HDR_HANDLING.diagnostic_label()),
+        app_build: &app_build,
+        platform: "Linux GTK4 / libmpv",
+    })
+}
+
 pub(crate) fn show_media_info_window(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
-    media_info: &MediaInfo,
+    sheet: &MediaInfoSheet,
     status_toast: Rc<StatusToast>,
 ) {
     if present_existing_companion_window(state, CompanionWindowKind::MediaInfo) {
         return;
+    }
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        // The sheet the window renders, for Xvfb smokes.
+        if let Ok(json) = serde_json::to_string(sheet) {
+            eprintln!("interaction: media-info-sheet={json}");
+        }
     }
 
     let window = build_companion_window(
@@ -82,7 +101,7 @@ pub(crate) fn show_media_info_window(
     title.add_css_class("okp-media-info-title");
     title.set_xalign(0.0);
     heading.append(&title);
-    let subtitle = gtk::Label::new(Some(&media_info.title));
+    let subtitle = gtk::Label::new(Some(&sheet.title));
     subtitle.add_css_class("okp-media-info-subtitle");
     subtitle.set_xalign(0.0);
     subtitle.set_hexpand(true);
@@ -114,8 +133,8 @@ pub(crate) fn show_media_info_window(
     tab_row.append(&tab_strip);
     card.append(&tab_row);
 
-    let streams_scroller = media_info_scroller(&media_info_streams_content(media_info));
-    let stats_scroller = media_info_scroller(&media_info_stats_content(media_info));
+    let streams_scroller = media_info_scroller(&media_info_streams_content(sheet));
+    let stats_scroller = media_info_scroller(&media_info_stats_content(sheet));
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-media-info-stack");
     stack.set_hexpand(true);
@@ -129,7 +148,7 @@ pub(crate) fn show_media_info_window(
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("okp-media-info-footer");
-    let path_label = gtk::Label::new(media_info.path.as_deref());
+    let path_label = gtk::Label::new(sheet.path.as_deref());
     path_label.add_css_class("okp-media-info-path");
     path_label.set_xalign(0.0);
     path_label.set_hexpand(true);
@@ -139,7 +158,7 @@ pub(crate) fn show_media_info_window(
 
     let copy_button = media_info_action_button("Copy all", "okp-edit-copy-symbolic");
     copy_button.add_css_class("okp-media-info-copy");
-    let copy_text = Rc::new(media_info_copy_text(media_info));
+    let copy_text = Rc::new(sheet.clipboard_text.clone());
     let copy_toast = Rc::clone(&status_toast);
     copy_button.connect_clicked(move |_| {
         if let Some(display) = gdk::Display::default() {
@@ -348,29 +367,27 @@ fn media_info_scroller(content: &gtk::Box) -> gtk::ScrolledWindow {
     scroller
 }
 
-fn media_info_streams_content(media_info: &MediaInfo) -> gtk::Box {
+fn media_info_streams_content(sheet: &MediaInfoSheet) -> gtk::Box {
     let content = media_info_content_box();
-    for section in media_info_stream_sections(media_info) {
-        content.append(&media_info_section_widget(&section));
+    for section in &sheet.streams {
+        content.append(&media_info_section_widget(section));
     }
-    for kind in [TrackKind::Audio, TrackKind::Subtitle] {
-        if media_info.tracks.iter().any(|track| track.kind == kind) {
-            content.append(&media_info_tracks_section(&media_info.tracks, kind));
-        }
+    for group in &sheet.track_groups {
+        content.append(&media_info_tracks_section(group));
     }
-    if content.first_child().is_none() {
-        content.append(&media_info_empty_card("No stream information available"));
+    if let Some(message) = sheet.streams_empty.as_deref() {
+        content.append(&media_info_empty_card(message));
     }
     content
 }
 
-fn media_info_stats_content(media_info: &MediaInfo) -> gtk::Box {
+fn media_info_stats_content(sheet: &MediaInfoSheet) -> gtk::Box {
     let content = media_info_content_box();
-    for section in media_info_stats_sections(media_info) {
-        content.append(&media_info_section_widget(&section));
+    for section in &sheet.stats {
+        content.append(&media_info_section_widget(section));
     }
-    if content.first_child().is_none() {
-        content.append(&media_info_empty_card("No playback diagnostics available"));
+    if let Some(message) = sheet.stats_empty.as_deref() {
+        content.append(&media_info_empty_card(message));
     }
     content
 }
@@ -389,99 +406,6 @@ fn media_info_empty_card(message: &str) -> gtk::Box {
     label.set_xalign(0.0);
     card.append(&label);
     card
-}
-
-pub(crate) fn media_info_stream_sections(media_info: &MediaInfo) -> Vec<InfoSection> {
-    media_info
-        .sections
-        .iter()
-        .filter(|section| !section.title.eq_ignore_ascii_case("Playback"))
-        .filter_map(|section| media_info_display_section(section, true))
-        .collect()
-}
-
-pub(crate) fn media_info_stats_sections(media_info: &MediaInfo) -> Vec<InfoSection> {
-    let Some(playback) = media_info
-        .sections
-        .iter()
-        .find(|section| section.title.eq_ignore_ascii_case("Playback"))
-    else {
-        return Vec::new();
-    };
-
-    let mut decode = InfoSection {
-        title: "Decode · Render".to_owned(),
-        rows: Vec::new(),
-    };
-    let mut live = InfoSection {
-        title: "Live · Performance".to_owned(),
-        rows: Vec::new(),
-    };
-    let mut display = InfoSection {
-        title: "Display · Output".to_owned(),
-        rows: Vec::new(),
-    };
-    let Some(playback) = media_info_display_section(playback, false) else {
-        return Vec::new();
-    };
-    for row in playback.rows {
-        let target = match row.label.as_str() {
-            "Hardware Decode" | "Video Output" | "Scaler" | "Engine Tone Mapping" => &mut decode,
-            "A/V Sync" | "Dropped Frames" | "Delayed Frames" | "Cache" => &mut live,
-            _ => &mut display,
-        };
-        target.rows.push(row);
-    }
-    [decode, live, display]
-        .into_iter()
-        .filter(|section| !section.rows.is_empty())
-        .collect()
-}
-
-fn media_info_display_section(section: &InfoSection, exclude_path: bool) -> Option<InfoSection> {
-    let mut rows: Vec<InfoRow> = section
-        .rows
-        .iter()
-        .filter(|row| !exclude_path || !row.label.eq_ignore_ascii_case("Path"))
-        .cloned()
-        .collect();
-
-    if section.title.eq_ignore_ascii_case("Video") {
-        let hdr_row = rows
-            .iter()
-            .position(|row| row.label.eq_ignore_ascii_case("Dynamic Range"))
-            .filter(|index| {
-                okp_core::hdr::DynamicRangeState::from_media_info_value(Some(
-                    rows[*index].value.as_str(),
-                )) == okp_core::hdr::DynamicRangeState::Hdr
-            });
-        if let Some(index) = hdr_row
-            && !rows
-                .iter()
-                .any(|row| row.label.eq_ignore_ascii_case("HDR Handling"))
-        {
-            rows.insert(
-                index + 1,
-                InfoRow {
-                    label: "HDR Handling".to_owned(),
-                    value: LINUX_HDR_HANDLING.diagnostic_label().to_owned(),
-                },
-            );
-        }
-    }
-
-    if section.title.eq_ignore_ascii_case("Playback") {
-        for row in &mut rows {
-            if row.label.eq_ignore_ascii_case("Tone Mapping") {
-                row.label = "Engine Tone Mapping".to_owned();
-            }
-        }
-    }
-
-    (!rows.is_empty()).then(|| InfoSection {
-        title: section.title.clone(),
-        rows,
-    })
 }
 
 /// Representative Media Information used by the visual smoke hook
@@ -648,7 +572,7 @@ pub(crate) fn media_info_action_button(label: &str, icon_name: &str) -> gtk::But
     button
 }
 
-pub(crate) fn media_info_section_widget(section: &InfoSection) -> gtk::Box {
+pub(crate) fn media_info_section_widget(section: &SheetSection) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("okp-info-section");
 
@@ -665,7 +589,7 @@ pub(crate) fn media_info_section_widget(section: &InfoSection) -> gtk::Box {
     grid.set_row_spacing(9);
     for (index, row) in section.rows.iter().enumerate() {
         let row_widget = media_info_row(&row.label, &row.value);
-        if media_info_row_is_highlight(&row.label, &row.value) {
+        if row.highlight {
             row_widget.add_css_class("is-highlight");
         }
         grid.attach(&row_widget, (index % 2) as i32, (index / 2) as i32, 1, 1);
@@ -673,14 +597,6 @@ pub(crate) fn media_info_section_widget(section: &InfoSection) -> gtk::Box {
     content.append(&grid);
 
     content
-}
-
-/// Rows that carry a headline diagnostic (currently active HDR) get an accent
-/// value so the most consequential capabilities stand out from the dense list.
-pub(crate) fn media_info_row_is_highlight(label: &str, value: &str) -> bool {
-    label.eq_ignore_ascii_case("Dynamic Range")
-        && okp_core::hdr::DynamicRangeState::from_media_info_value(Some(value))
-            == okp_core::hdr::DynamicRangeState::Hdr
 }
 
 pub(crate) fn media_info_row(label: &str, value: &str) -> gtk::Box {
@@ -704,42 +620,30 @@ pub(crate) fn media_info_row(label: &str, value: &str) -> gtk::Box {
     row
 }
 
-pub(crate) fn media_info_tracks_section(tracks: &[InfoTrack], kind: TrackKind) -> gtk::Box {
+pub(crate) fn media_info_tracks_section(group: &TrackGroup) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 9);
     content.add_css_class("okp-info-section");
 
-    let count = tracks.iter().filter(|track| track.kind == kind).count();
-    let title_text = format!(
-        "{} · {} TRACK{}",
-        media_info_track_kind_label(kind).to_uppercase(),
-        count,
-        if count == 1 { "" } else { "S" }
-    );
-    let title = gtk::Label::new(Some(&title_text));
+    let title = gtk::Label::new(Some(&group.title.to_uppercase()));
     title.add_css_class("okp-info-section-title");
     title.set_xalign(0.0);
     content.append(&title);
 
-    for track in tracks.iter().filter(|track| track.kind == kind) {
+    for track in &group.tracks {
         content.append(&media_info_track_row(track));
     }
 
     content
 }
 
-pub(crate) fn media_info_track_row(track: &InfoTrack) -> gtk::Box {
+pub(crate) fn media_info_track_row(track: &TrackRow) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.add_css_class("okp-info-track-row");
     if track.selected {
         row.add_css_class("is-selected");
     }
 
-    let id_text = if track.external {
-        "ext".to_owned()
-    } else {
-        format!("#0:{}", track.id)
-    };
-    let id = gtk::Label::new(Some(&id_text));
+    let id = gtk::Label::new(Some(&track.id_label));
     id.add_css_class("okp-info-track-kind");
     id.set_xalign(0.0);
     row.append(&id);
@@ -757,14 +661,8 @@ pub(crate) fn media_info_track_row(track: &InfoTrack) -> gtk::Box {
     title.set_hexpand(true);
     title_row.append(&title);
 
-    if track.selected {
-        let current = gtk::Label::new(Some(if track.external {
-            "EXT"
-        } else if track.default {
-            "DEFAULT"
-        } else {
-            "ON"
-        }));
+    if let Some(badge) = track.badge.as_deref() {
+        let current = gtk::Label::new(Some(badge));
         current.add_css_class("okp-info-track-current");
         title_row.append(&current);
     }
@@ -781,57 +679,4 @@ pub(crate) fn media_info_track_row(track: &InfoTrack) -> gtk::Box {
 
     row.append(&body);
     row
-}
-
-pub(crate) fn media_info_track_kind_label(kind: TrackKind) -> &'static str {
-    match kind {
-        TrackKind::Audio => "Audio",
-        TrackKind::Subtitle => "Subtitle",
-    }
-}
-
-pub(crate) fn media_info_copy_text(media_info: &MediaInfo) -> String {
-    let mut lines = vec![
-        "OK Player Media Information".to_owned(),
-        format!("App: OK Player {APP_BUILD_VERSION} ({APP_BUILD_SHA})"),
-        "Platform: Linux GTK4 / libmpv".to_owned(),
-        String::new(),
-        media_info.title.clone(),
-    ];
-    if let Some(path) = media_info.path.as_deref() {
-        lines.push(format!("Path: {path}"));
-    }
-
-    for section in media_info
-        .sections
-        .iter()
-        .filter_map(|section| media_info_display_section(section, false))
-    {
-        lines.push(String::new());
-        lines.push(section.title);
-        for row in section.rows {
-            lines.push(format!("{}: {}", row.label, row.value));
-        }
-    }
-
-    if !media_info.tracks.is_empty() {
-        lines.push(String::new());
-        lines.push("Tracks".to_owned());
-        for track in &media_info.tracks {
-            let detail = if track.detail.is_empty() {
-                String::new()
-            } else {
-                format!(" - {}", track.detail)
-            };
-            lines.push(format!(
-                "{} #{}: {}{}",
-                media_info_track_kind_label(track.kind),
-                track.id,
-                track.title,
-                detail
-            ));
-        }
-    }
-
-    lines.join("\n")
 }

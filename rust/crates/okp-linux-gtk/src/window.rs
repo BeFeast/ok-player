@@ -725,7 +725,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             show_media_info_window(
                 &info_parent,
                 &info_state,
-                &media_info_preview_from_env(),
+                &media_info_sheet(&media_info_preview_from_env(), None),
                 info_toast,
             );
         });
