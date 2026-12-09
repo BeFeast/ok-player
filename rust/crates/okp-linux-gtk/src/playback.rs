@@ -316,6 +316,18 @@ fn present_screenshot_event(
     status_toast: &StatusToast,
     event: ScreenshotEvent,
 ) {
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        // Which coordinator outcome the shell presented, for Xvfb smokes.
+        let kind = match &event {
+            ScreenshotEvent::CaptureDispatched { .. } => "capture-dispatched",
+            ScreenshotEvent::Saved { .. } => "saved",
+            ScreenshotEvent::ClipboardReady { .. } => "clipboard-ready",
+            ScreenshotEvent::Canceled { .. } => "canceled",
+            ScreenshotEvent::Failed { .. } => "failed",
+            ScreenshotEvent::SettingsChanged {} => "settings-changed",
+        };
+        eprintln!("interaction: screenshot-event={kind}");
+    }
     match event {
         ScreenshotEvent::CaptureDispatched { .. } => {
             // `vo=libmpv` completes a paused capture only once a frame is rendered.

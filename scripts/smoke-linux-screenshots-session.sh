@@ -6,7 +6,9 @@
 #            into the Pictures folder without overwriting; the app logs the saved path;
 #   Shift+C  copies the frame: the session stages a PNG, the shell puts it on the
 #            clipboard, and the staged file is gone once consumed.
-# A second save of the same paused frame must land next to the first, never over it.
+# A second save of the same paused frame must land next to the first, never over it, with
+# the same pixels (the frame is paused). Each step must come from the session coordinator's
+# events, which the app logs under `OKP_DEBUG_INTERACTIONS`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,7 +26,14 @@ for tool in xvfb-run dbus-run-session ffmpeg python3 realpath xdotool; do
   fi
 done
 
+# Only an empty directory or an earlier output of this smoke is ever cleared.
+if [[ -n "$(ls -A "$OUT_DIR" 2>/dev/null)" && ! -f "$OUT_DIR/.okp-smoke-output" ]]; then
+  echo "Refusing to clear $OUT_DIR: it is neither empty nor an earlier output of this smoke" >&2
+  exit 2
+fi
 rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+touch "$OUT_DIR/.okp-smoke-output"
 mkdir -p "$OUT_DIR/media"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc=s=320x180:r=24:d=30' \
@@ -55,6 +64,7 @@ export OKP_SKIP_UPDATE_CHECK=1
 export OKP_SKIP_OPEN_INSTALLER=1
 export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_PICTURES_DIR="$OUT_DIR/pictures"
+export OKP_DEBUG_INTERACTIONS=1
 export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
@@ -149,6 +159,11 @@ else:
     on_disk = sorted(p.name for p in folder.glob("*")) if folder.is_dir() else []
     if len(on_disk) != 2:
         failures.append(f"the Pictures folder holds {on_disk}")
+    elif paths[0].is_file() and paths[1].is_file() and paths[0].read_bytes() != paths[1].read_bytes():
+        failures.append("the two saves of the paused frame differ: playback was not paused")
+events = [line.split("=", 1)[1] for line in log if line.startswith("interaction: screenshot-event=")]
+if events.count("capture-dispatched") != 3 or events.count("saved") != 2 or events.count("clipboard-ready") != 1:
+    failures.append(f"the session coordinator did not carry the captures: {events}")
 copied = [line.split("Frame copied to clipboard from ", 1)[1] for line in log if "Frame copied to clipboard from " in line]
 if len(copied) != 1:
     failures.append(f"expected one copied frame, the app logged {copied}")
