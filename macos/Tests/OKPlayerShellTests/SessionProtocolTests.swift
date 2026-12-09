@@ -69,6 +69,7 @@ final class SessionProtocolTests: XCTestCase {
         "history/command-clear.json": .history(action: .clear),
         "history/command-set-retention.json": .history(action: .setRetention(retention: .days30)),
         "history/command-commit-trashed.json": .history(action: .commitTrashed(source: MediaSource(kind: .local, location: "/Users/example/Movies/film.mkv"))),
+        "history/command-open.json": .history(action: .open(source: MediaSource(kind: .url, location: "https://example.com/watch?v=talk"), resumeFrom: 1325.5)),
         "playlist-command-open.json": .playlist(action: .open(sources: [
             MediaSource(kind: .local, location: "/Users/example/Movies/Show/Episode 1.mkv"),
             MediaSource(kind: .local, location: "/Users/example/Movies/Extras"),

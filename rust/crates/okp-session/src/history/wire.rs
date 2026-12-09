@@ -34,6 +34,15 @@ pub enum HistoryAction {
     /// persisted history row, prunes the source from the playlist and unloads
     /// matching active playback. URL sources are rejected.
     CommitTrashed { source: MediaSource },
+    /// Reopen an entry from the History page or the Continue watching shelf. It
+    /// opens like `open` and answers like it. A URL plays its saved replay when a
+    /// valid one exists: only a History reopen plays from the replay cache, as on
+    /// Linux; opening the same URL any other way streams it.
+    Open {
+        source: MediaSource,
+        #[serde(default)]
+        resume_from: Option<f64>,
+    },
 }
 
 /// The answer to a history action, in `{"result":{"history":{"result":{...}}}}`.

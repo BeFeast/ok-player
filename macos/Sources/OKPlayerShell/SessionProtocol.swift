@@ -654,6 +654,9 @@ enum HistoryAction: Codable, Equatable {
     case setRetention(retention: HistoryRetention)
     /// Commit a confirmed native Trash of a local file.
     case commitTrashed(source: MediaSource)
+    /// Reopen an entry from History or the Continue watching shelf. Answers like
+    /// `open`; only this reopen plays a URL from the replay cache, as on Linux.
+    case open(source: MediaSource, resumeFrom: Double? = nil)
 }
 
 enum HistoryActionResult: Codable, Equatable {
