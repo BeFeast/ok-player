@@ -66,6 +66,7 @@ use okp_session::chapters::{
 use okp_session::lyrics::{
     LyricsLineView, LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
 };
+use okp_session::media_info::{MediaInfoInput, MediaInfoSheet, SheetSection, TrackGroup, TrackRow};
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
