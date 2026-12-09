@@ -222,7 +222,8 @@ fn an_engine_error_fails_explicitly_and_foreign_replies_are_left_to_the_shell() 
 
 /// A save folder whose name is not valid UTF-8 (#1052): the event still names the exact
 /// published file, so the shell's reveal opens it; the lossy string alone names nothing.
-#[cfg(unix)]
+// Linux only: macOS file systems refuse a name that is not valid UTF-8.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_saved_capture_in_a_non_utf8_folder_keeps_its_exact_path() {
     use std::ffi::OsStr;

@@ -123,7 +123,8 @@ fn a_track_switch_never_shows_the_previous_sheet_and_plain_or_missing_sheets_say
 
 /// A track in a folder whose name is not valid UTF-8 (#1052): the shell plays it from
 /// its exact bytes, and the session finds the sidecar next to that same file.
-#[cfg(unix)]
+// Linux only: macOS file systems refuse a name that is not valid UTF-8.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_sidecar_next_to_a_non_utf8_path_is_found() {
     use std::ffi::OsStr;
