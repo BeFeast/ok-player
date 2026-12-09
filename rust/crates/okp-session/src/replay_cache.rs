@@ -212,6 +212,8 @@ pub struct PollOutcome {
     pub changed: bool,
     /// Notices to show the user, in order.
     pub notices: Vec<String>,
+    /// Canonical URL whose background download just finished and was promoted to the cache.
+    pub completed_url: Option<String>,
 }
 
 impl SessionReplayCache {
@@ -559,7 +561,8 @@ impl SessionReplayCache {
             }
         }
 
-        let (drained_changed, notices) = self.drain_events(self.enabled && !self.private_session);
+        let (drained_changed, notices, completed_url) =
+            self.drain_events(self.enabled && !self.private_session);
         changed |= drained_changed;
 
         // Policy remains authoritative after queued progress/terminal events.
@@ -572,7 +575,11 @@ impl SessionReplayCache {
         if self.status != before_status || self.active.is_some() != before_active {
             changed = true;
         }
-        PollOutcome { changed, notices }
+        PollOutcome {
+            changed,
+            notices,
+            completed_url,
+        }
     }
 
     /// The URL armed for a background save, if any.
@@ -909,7 +916,7 @@ impl SessionReplayCache {
         }
     }
 
-    fn drain_events(&mut self, allow_promotion: bool) -> (bool, Vec<String>) {
+    fn drain_events(&mut self, allow_promotion: bool) -> (bool, Vec<String>, Option<String>) {
         let drained: Vec<MediaDownloadEvent> = {
             let mut queue = self
                 .events
@@ -919,6 +926,7 @@ impl SessionReplayCache {
         };
         let mut changed = false;
         let mut notices = Vec::new();
+        let mut completed_url = None;
         for event in drained {
             match event {
                 MediaDownloadEvent::Started { .. } => {}
@@ -958,6 +966,7 @@ impl SessionReplayCache {
                                     self.status = InternalStatus::Ready;
                                     self.last_notice = Some("Replay ready for History".to_owned());
                                     notices.push("Replay ready for History".to_owned());
+                                    completed_url = Some(active.url.clone());
                                 }
                                 failed => {
                                     if let Some(Err(error)) = failed {
@@ -993,7 +1002,7 @@ impl SessionReplayCache {
                 MediaDownloadEvent::Terminal { .. } => {}
             }
         }
-        (changed, notices)
+        (changed, notices, completed_url)
     }
 
     fn abandon(&mut self, staging: ReplayCacheStaging) {

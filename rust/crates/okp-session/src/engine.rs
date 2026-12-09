@@ -87,6 +87,8 @@ pub(crate) trait Engine: Send + Sync {
         &self,
         local_path: &std::path::Path,
         resume_from: Option<f64>,
+        _title: Option<&str>,
+        _chapters_ffmetadata: Option<&str>,
     ) -> Result<Option<i64>, String> {
         self.forward(
             &Command::Open {
@@ -557,6 +559,29 @@ impl Engine for MpvEngine {
 
     fn stop_for_resolution(&self) {
         let _ = self.mpv.stop_sync();
+    }
+
+    fn forward_cached_replay(
+        &self,
+        local_path: &std::path::Path,
+        resume_from: Option<f64>,
+        title: Option<&str>,
+        chapters_ffmetadata: Option<&str>,
+    ) -> Result<Option<i64>, String> {
+        let mut options: Vec<(&str, String)> = Vec::new();
+        if let Some(seconds) = resume_from {
+            options.push(("start", media_position(seconds).to_string()));
+        }
+        if let Some(title) = title {
+            options.push(("force-media-title", title.to_owned()));
+        }
+        if let Some(chapters) = chapters_ffmetadata {
+            options.push(("chapters-file", format!("memory://{chapters}")));
+        }
+        self.mpv.set_media_source(None);
+        self.mpv
+            .load_with_file_options(&local_path.to_string_lossy(), &options)
+            .map_err(|error| error.to_string())
     }
 
     fn add_external_audio(&self, path: &str, title: &str, select: bool) -> Result<(), String> {

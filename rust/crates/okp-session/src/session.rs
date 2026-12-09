@@ -174,6 +174,9 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by `yt-dlp` for the current resolved URL.
     resolved_title: Option<String>,
+    /// FFMETADATA chapters reported by `yt-dlp` for the current resolved URL, kept so a
+    /// seamless switch to the local replay-cache file preserves the page's chapters.
+    resolved_chapters_ffmetadata: Option<String>,
     /// True when `yt-dlp` marked the current resolved URL as a live stream.
     resolved_is_live: bool,
     /// Ordered off-thread `ok-player://` link validator and sanitized handoff tracker.
@@ -524,6 +527,7 @@ impl Session {
                 url_resolver,
                 resolved_engine_url: None,
                 resolved_title: None,
+                resolved_chapters_ffmetadata: None,
                 resolved_is_live: false,
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
@@ -2330,7 +2334,7 @@ impl State {
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
-        self.poll_replay_cache();
+        self.poll_replay_cache(engine);
         self.poll_screenshots(engine);
         self.poll_clip_export();
         self.poll_save_video();
@@ -3018,6 +3022,7 @@ impl State {
     fn clear_resolved_url(&mut self) {
         self.resolved_engine_url = None;
         self.resolved_title = None;
+        self.resolved_chapters_ffmetadata = None;
         self.resolved_is_live = false;
     }
 
@@ -3041,6 +3046,7 @@ impl State {
                 self.status.end_resolving();
                 self.resolved_engine_url = Some(resolved.media_url.clone());
                 self.resolved_title = resolved.title.clone();
+                self.resolved_chapters_ffmetadata = resolved.chapters_ffmetadata();
                 self.resolved_is_live = resolved.is_live;
                 match engine.forward_resolved_url(&resolved, completion.resume_from) {
                     Ok(entry) => {
@@ -3262,13 +3268,14 @@ impl State {
         )
     }
 
-    fn poll_replay_cache(&mut self) {
+    fn poll_replay_cache(&mut self, engine: &dyn Engine) {
         let snapshot = self.machine.machine().snapshot();
         let current_url = match snapshot.source.as_ref() {
             Some(PlaylistItem::Url(url)) => Some(url.clone()),
             _ => None,
         };
-        let playing = self.machine.machine().status() == PlaybackStatus::Playing
+        let status = self.machine.machine().status();
+        let playing = status == PlaybackStatus::Playing
             && !self.end_failed
             && !self.url_resolver.is_resolving()
             && self.replay_engine_path.is_none();
@@ -3279,11 +3286,82 @@ impl State {
             playing,
             self.resolved_is_live,
         );
+        let switched = outcome.completed_url.as_deref().is_some_and(|completed| {
+            current_url.as_deref() == Some(completed)
+                && matches!(status, PlaybackStatus::Playing | PlaybackStatus::Paused)
+                && !self.end_failed
+                && !self.url_resolver.is_resolving()
+                && self.replay_engine_path.is_none()
+                && self.switch_active_stream_to_replay_cache(engine, completed)
+        });
         for notice in outcome.notices {
+            if switched && notice == "Replay ready for History" {
+                continue;
+            }
             self.queue.push(Event::Notice { text: notice });
         }
-        if outcome.changed {
+        if switched {
+            self.queue.push(Event::Notice {
+                text: "Switched to local replay copy".to_owned(),
+            });
             self.queue.push_once(Event::ReplayCacheChanged {});
+        } else if outcome.changed {
+            self.queue.push_once(Event::ReplayCacheChanged {});
+        }
+    }
+
+    fn switch_active_stream_to_replay_cache(&mut self, engine: &dyn Engine, url: &str) -> bool {
+        let selector = self.url_resolver.replay_format_for(url);
+        let Some(cached) = self.replay_cache.acquire(url, selector.as_deref()) else {
+            return false;
+        };
+        let snapshot = self.machine.machine().snapshot();
+        let resume_from = snapshot
+            .time_pos
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+        let mut preserved_tracks: Vec<(TrackKind, Option<i64>)> = Vec::new();
+        let has_audio = snapshot
+            .tracks
+            .iter()
+            .any(|track| track.kind == CoreTrackKind::Audio);
+        if has_audio {
+            let selected_audio = snapshot
+                .tracks
+                .iter()
+                .find(|track| track.kind == CoreTrackKind::Audio && track.selected)
+                .map(|track| track.id);
+            preserved_tracks.push((TrackKind::Audio, selected_audio));
+        }
+        let has_sub = snapshot
+            .tracks
+            .iter()
+            .any(|track| track.kind == CoreTrackKind::Subtitle);
+        if has_sub {
+            let selected_sub = snapshot
+                .tracks
+                .iter()
+                .find(|track| track.kind == CoreTrackKind::Subtitle && track.selected)
+                .map(|track| track.id);
+            preserved_tracks.push((TrackKind::Subtitle, selected_sub));
+        }
+        match engine.forward_cached_replay(
+            &cached.path,
+            resume_from,
+            self.resolved_title.as_deref(),
+            self.resolved_chapters_ffmetadata.as_deref(),
+        ) {
+            Ok(entry) => {
+                self.load = entry;
+                self.replay_engine_path = Some(cached.path);
+                self.replay_cache_pin = Some(cached.pin);
+                self.pending_tracks = preserved_tracks;
+                true
+            }
+            Err(_) => {
+                drop(cached);
+                self.replay_cache.invalidate(url);
+                false
+            }
         }
     }
 
@@ -3667,7 +3745,7 @@ impl State {
                         && let Some(cached) = replay_cache.acquire(location, selector.as_deref())
                     {
                         url_resolver.cancel();
-                        match engine.forward_cached_replay(&cached.path, *resume_from) {
+                        match engine.forward_cached_replay(&cached.path, *resume_from, None, None) {
                             Ok(entry) => {
                                 load = entry;
                                 acquired_replay = Some(cached);
@@ -7299,14 +7377,15 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             play_loaded(&handle, 1);
             assert!(wait_for(|| {
                 let v = replay_query(&session);
-                v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
+                v.status == ReplayCacheStatusKind::PlayingCached && v.entry_count == 1
             }));
             let ready_view = replay_query(&session);
             assert_eq!(ready_view.used_bytes, 1024);
             assert_eq!(
                 ready_view.active_source_state,
-                ReplayCacheSourceState::CachedReady
+                ReplayCacheSourceState::PlayingCached
             );
+            assert_eq!(ready_view.pinned_count, 1);
             assert_eq!(downloads(&log), vec![url_a.clone()]);
 
             // Opening clip-a again any other way than from History streams it, as on
@@ -7327,7 +7406,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
                 ReplayCacheSourceState::PlayingCached
             );
             assert_eq!(plain_view.pinned_count, 0);
-            play_loaded(&handle, 2);
+            play_loaded(&handle, 3);
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
             thread::sleep(Duration::from_millis(80));
             assert_eq!(downloads(&log).len(), 1);
@@ -7382,12 +7461,15 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
                 session.dispatch(&open_url_cmd(&url_b)),
                 DispatchResult::Accepted { .. }
             ));
-            play_loaded(&handle, 4);
+            play_loaded(&handle, 5);
             assert!(wait_for(|| {
                 let v = replay_query(&session);
-                v.active_source_state == ReplayCacheSourceState::CachedReady && v.entry_count == 1
+                v.active_source_state == ReplayCacheSourceState::PlayingCached && v.entry_count == 1
             }));
             assert_eq!(replay_query(&session).used_bytes, 1024);
+
+            // Release clip-b's pin before reopening evicted clip-a from History.
+            let _ = session.dispatch(&Command::Close {});
 
             // Reopening evicted clip-a from History falls back to streaming URL.
             let forwarded_before_miss = lock(&handle.forwarded).len();
@@ -7665,7 +7747,7 @@ exit 1
                 );
                 assert!(wait_for(|| {
                     let v = replay_query(&session);
-                    v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
+                    v.status == ReplayCacheStatusKind::PlayingCached && v.entry_count == 1
                 }));
 
                 // 2. Live YouTube stream is never cached.
