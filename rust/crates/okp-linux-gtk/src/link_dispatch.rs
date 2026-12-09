@@ -731,6 +731,12 @@ mod tests {
                 ),
                 ..PlayerState::default()
             }));
+            // Open URL answers as on a host without yt-dlp, whatever this host has.
+            state
+                .borrow_mut()
+                .url_resolver
+                .configure(okp_core::url_resolver::UrlResolverMode::Missing, None, None)
+                .expect("the missing mode needs no executable");
             let delivery: LaunchDeliveryGate = Rc::new(RefCell::new(
                 launch_args::LaunchDelivery::with_startup(startup),
             ));
@@ -1247,10 +1253,7 @@ mod tests {
             }),
             ("Open URL", |player, _, _| {
                 let stream = "http://127.0.0.1:9/clips/film.mp4";
-                assert_eq!(
-                    route_open_url_text(&player.state, stream.to_owned(), false),
-                    None
-                );
+                assert_eq!(route_open_url_text(&player.state, stream.to_owned()), None);
                 url(stream)
             }),
             ("History", |player, _, film| {
@@ -1588,7 +1591,7 @@ mod tests {
         route_mpris_open_uri(&player.state, path_link("open", &a, ""));
         settle(&context, &player.delivery);
         assert_eq!(
-            route_open_url_text(&player.state, path_link("add", &a, ""), false),
+            route_open_url_text(&player.state, path_link("add", &a, "")),
             None
         );
         settle(&context, &player.delivery);
@@ -1645,7 +1648,7 @@ mod tests {
         // A link pasted into Open URL is checked. Meanwhile MPRIS opens a stream, then a file,
         // then sends a link of its own, each through the handlers' own routing.
         assert_eq!(
-            route_open_url_text(&player.state, path_link("open", &a, ""), false),
+            route_open_url_text(&player.state, path_link("open", &a, "")),
             None
         );
         route_mpris_open_uri(&player.state, d.to_owned());
@@ -1676,17 +1679,17 @@ mod tests {
 
         // Text that is not a link gets the dialog's own answers, without the queue.
         assert_eq!(
-            route_open_url_text(&player.state, "https://youtu.be/abc123".to_owned(), false),
+            route_open_url_text(&player.state, "https://youtu.be/abc123".to_owned()),
             Some(youtube_open::tooling_missing_notice())
         );
         assert_eq!(
-            route_open_url_text(&player.state, "not a stream".to_owned(), false),
+            route_open_url_text(&player.state, "not a stream".to_owned()),
             Some("Enter a valid stream URL".to_owned())
         );
         // A link is never read as a YouTube or stream URL: it waits behind the add link.
         let youtube = "https://youtu.be/abc123";
         assert_eq!(
-            route_open_url_text(&player.state, url_link("next", youtube), false),
+            route_open_url_text(&player.state, url_link("next", youtube)),
             None
         );
         assert_eq!(player.current_file(), Some(playing.clone()));
@@ -1702,10 +1705,7 @@ mod tests {
 
         // A stream URL is the user's own open: it plays at once.
         let stream = "http://127.0.0.1:9/clips/E.mp4";
-        assert_eq!(
-            route_open_url_text(&player.state, stream.to_owned(), false),
-            None
-        );
+        assert_eq!(route_open_url_text(&player.state, stream.to_owned()), None);
         assert_eq!(current_item(&player), Some(url(stream)));
     }
 
