@@ -4674,6 +4674,28 @@ fn lyrics_preview_sample_is_a_synced_sheet_with_a_mid_active_line() {
     assert_eq!(document.lines[active].text, "A neon skyline out of sight");
 }
 
+/// The surface renders the session's projection: the fixture goes through the same
+/// `project_local` the coordinator uses for a real sidecar.
+#[test]
+fn lyrics_preview_views_project_through_the_session() {
+    let synced = lyrics_preview_view(LyricsPreviewMode::Synced);
+    assert_eq!(synced.state, LyricsState::Synced);
+    assert_eq!(synced.header, "LYRICS");
+    assert_eq!(synced.lines.len(), 8);
+    let active = synced.active_index.expect("the fixture lands on a line");
+    assert_eq!(synced.lines[active].text, "A neon skyline out of sight");
+    assert!(synced.message.is_none());
+
+    let plain = lyrics_preview_view(LyricsPreviewMode::Plain);
+    assert_eq!(plain.state, LyricsState::Plain);
+    assert_eq!(plain.header, "LYRICS · NOT SYNCED");
+    assert_eq!(plain.active_index, None);
+
+    let empty = lyrics_preview_view(LyricsPreviewMode::Empty);
+    assert!(empty.lines.is_empty());
+    assert!(empty.message.is_some(), "the empty state explains itself");
+}
+
 #[test]
 fn lyrics_surface_gates_on_local_audio_only() {
     // The overlay reveals for a local audio file, and never for video, a stream, or no media — so

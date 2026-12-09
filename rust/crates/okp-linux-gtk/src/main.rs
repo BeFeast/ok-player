@@ -62,10 +62,13 @@ use okp_session::chapters::{
     BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
     DetectionRow, IntervalMarkerRow,
 };
+use okp_session::lyrics::{
+    LyricsLineView, LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
+};
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
-use okp_session::protocol::{Chapter as SessionChapter, SourceKind};
+use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSource, SourceKind};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,

@@ -7,6 +7,12 @@
 //! strict source-generation and request-id stale-result guards, and the typed
 //! [`LyricsView`] / [`LyricsLookupView`] query projections so shells never read
 //! `.lrc` files, hit LRCLIB, manage caches, or parse timestamps themselves.
+//!
+//! [`SessionLyrics`] is also the shell-facing coordinator for a shell that drives its
+//! own engine (Linux GTK): the shell reports what it plays through
+//! [`SessionLyrics::observe`], drains finished loads with [`SessionLyrics::poll`] on its
+//! own tick, and renders [`SessionLyrics::view`]; the session engine does the same for
+//! its clients.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,7 +258,7 @@ enum LoadedData {
 
 /// Session-owned local + on-demand LRCLIB lyrics state with background workers
 /// and strict source-generation + request-id rejection of stale results.
-pub(crate) struct SessionLyrics {
+pub struct SessionLyrics {
     generation: u64,
     request_id: u64,
     requested_source: Option<MediaSource>,
@@ -264,7 +270,9 @@ pub(crate) struct SessionLyrics {
     config: LrcLibConfig,
     data: LoadedData,
     cancel: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Option<FinishedLoad>>>,
+    /// Finished loads in arrival order. A queue, not a slot: a superseded worker that
+    /// finishes after the current one must not overwrite the current result.
+    inbox: Arc<Mutex<Vec<FinishedLoad>>>,
     waker: Arc<dyn Fn() + Send + Sync>,
     loader: Arc<dyn LyricsLoader>,
     /// Lyrics a finished karaoke job brought for `.0`; shown unless a local sidecar sheet exists.
@@ -272,7 +280,10 @@ pub(crate) struct SessionLyrics {
 }
 
 impl SessionLyrics {
-    pub(crate) fn new(
+    /// A coordinator whose background loads call `waker` when they finish. `cache_dir`
+    /// holds fetched LRCLIB lyrics (`None`: no disk cache). `observe` never goes online;
+    /// only an explicit [`LyricsAction::Lookup`] through [`Self::dispatch`] contacts LRCLIB.
+    pub fn new(
         waker: Arc<dyn Fn() + Send + Sync>,
         cache_dir: Option<PathBuf>,
         configured_base_url: Option<String>,
@@ -310,7 +321,7 @@ impl SessionLyrics {
             },
             data: LoadedData::Unavailable,
             cancel: Arc::new(AtomicBool::new(false)),
-            inbox: Arc::new(Mutex::new(None)),
+            inbox: Arc::new(Mutex::new(Vec::new())),
             waker,
             loader,
             karaoke: None,
@@ -320,7 +331,7 @@ impl SessionLyrics {
     /// Start a new media generation on every accepted `open` or `close`.
     /// Cancels any in-flight local or online load and immediately discards the
     /// previous track's lyrics so stale data can never follow a track switch.
-    pub(crate) fn begin_source(&mut self) -> bool {
+    pub fn begin_source(&mut self) -> bool {
         let changed = self.requested_source.is_some()
             || self.loaded_source.is_some()
             || !matches!(self.data, LoadedData::Unavailable);
@@ -368,7 +379,7 @@ impl SessionLyrics {
 
     /// Update privacy state immediately when Private Session toggles.
     /// Turning Private Session on cancels any in-flight online lookup at once.
-    pub(crate) fn set_private(&mut self, private_session: bool) -> bool {
+    pub fn set_private(&mut self, private_session: bool) -> bool {
         if self.private_session == private_session {
             return false;
         }
@@ -385,7 +396,7 @@ impl SessionLyrics {
 
     /// Reconcile against the current loaded media, audio tags, duration, and
     /// privacy mode. Never initiates network traffic on its own.
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         source: Option<&MediaSource>,
         audio_metadata: Option<&AudioMetadata>,
@@ -456,7 +467,7 @@ impl SessionLyrics {
     }
 
     /// Handle an explicit `Command::Lyrics` action. Returns `(reply, state_changed)`.
-    pub(crate) fn dispatch(&mut self, action: &LyricsAction) -> (DispatchResult, bool) {
+    pub fn dispatch(&mut self, action: &LyricsAction) -> (DispatchResult, bool) {
         match action {
             LyricsAction::Configure {
                 base_url,
@@ -581,21 +592,20 @@ impl SessionLyrics {
 
     /// Apply a completed background load if it still matches the active
     /// generation, request_id, and source; drop stale completions silently.
-    pub(crate) fn poll(&mut self) -> bool {
-        let finished = self
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        let Some(finished) = finished else {
+    pub fn poll(&mut self) -> bool {
+        let finished = std::mem::take(
+            &mut *self
+                .inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let Some(finished) = finished.into_iter().rev().find(|finished| {
+            finished.generation == self.generation
+                && finished.request_id == self.request_id
+                && self.requested_source.as_ref() == Some(&finished.source)
+        }) else {
             return false;
         };
-        if finished.generation != self.generation
-            || finished.request_id != self.request_id
-            || self.requested_source.as_ref() != Some(&finished.source)
-        {
-            return false;
-        }
         self.loaded_source = Some(finished.source);
         self.data = LoadedData::Ready(finished.lyrics);
         true
@@ -603,7 +613,7 @@ impl SessionLyrics {
 
     /// Project the backward-compatible M25 `LyricsView` at `position_seconds`.
     #[must_use]
-    pub(crate) fn view(&self, position_seconds: Option<f64>) -> LyricsView {
+    pub fn view(&self, position_seconds: Option<f64>) -> LyricsView {
         if let Some(karaoke) = self.karaoke_override() {
             return project_local(
                 self.requested_source.clone(),
@@ -645,7 +655,7 @@ impl SessionLyrics {
 
     /// Project the rich M26 `LyricsLookupView` at `position_seconds`.
     #[must_use]
-    pub(crate) fn lookup_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
+    pub fn lookup_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
         let can_offer_online = !self.private_session && self.metadata.has_lookup_metadata();
         if let Some(karaoke) = self.karaoke_override() {
             return project_lookup(
@@ -741,7 +751,7 @@ impl SessionLyrics {
         *self
             .inbox
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Vec::new();
     }
 
     fn spawn_local_load(&self, generation: u64, request_id: u64, source: MediaSource) -> bool {
@@ -764,14 +774,15 @@ impl SessionLyrics {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                *inbox
+                inbox
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FinishedLoad {
-                    generation,
-                    request_id,
-                    source,
-                    lyrics,
-                });
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(FinishedLoad {
+                        generation,
+                        request_id,
+                        source,
+                        lyrics,
+                    });
                 waker();
             })
             .is_ok()
@@ -810,21 +821,25 @@ impl SessionLyrics {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                *inbox
+                inbox
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FinishedLoad {
-                    generation,
-                    request_id,
-                    source,
-                    lyrics,
-                });
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(FinishedLoad {
+                        generation,
+                        request_id,
+                        source,
+                        lyrics,
+                    });
                 waker();
             })
             .is_ok()
     }
 }
 
-pub(crate) fn project_local(
+/// Project local lyrics into the [`LyricsView`] a shell renders, the active line at
+/// `position_seconds`.
+#[must_use]
+pub fn project_local(
     source: Option<MediaSource>,
     generation: u64,
     local: &LocalLyrics,
@@ -1331,6 +1346,77 @@ mod tests {
             }
         ));
         assert_eq!(transport.calls.load(Ordering::SeqCst), calls_before_cache);
+    }
+
+    /// A superseded worker that finishes after the current one (it passed its last
+    /// cancellation check just before the switch) must not wipe the current result.
+    #[test]
+    fn a_late_stale_result_never_hides_the_current_tracks_result() {
+        struct Never;
+        impl LyricsLoader for Never {
+            fn load_local(
+                &self,
+                _path: Option<&Path>,
+                _metadata: &LyricsMetadata,
+                _cache_root: Option<&Path>,
+            ) -> ResolvedLyrics {
+                // The test delivers results itself; this worker's result arrives last
+                // and belongs to no current request.
+                ResolvedLyrics::missing()
+            }
+
+            fn load_online(
+                &self,
+                _path: Option<&Path>,
+                _metadata: &LyricsMetadata,
+                _cache_root: Option<&Path>,
+                _config: &LrcLibConfig,
+                _policy: LyricsLookupPolicy,
+                _cancel: &AtomicBool,
+            ) -> ResolvedLyrics {
+                ResolvedLyrics::missing()
+            }
+        }
+
+        let mut lyrics = SessionLyrics::with_loader(Arc::new(|| {}), None, None, Arc::new(Never));
+        let src_b = MediaSource {
+            kind: SourceKind::Local,
+            location: "/music/b.mp3".to_owned(),
+        };
+        let meta = untagged();
+        lyrics.observe(Some(&src_b), Some(&meta), Some(20.0), false);
+        // Let the real worker's own result land and drain it, so only the scripted
+        // arrivals below remain.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        lyrics.inbox.lock().unwrap().clear();
+        let current = FinishedLoad {
+            generation: lyrics.generation,
+            request_id: lyrics.request_id,
+            source: src_b.clone(),
+            lyrics: ResolvedLyrics::from_local(LocalLyrics::from_document(lrc::parse(Some(
+                "[00:01.00]Track B",
+            )))),
+        };
+        let stale = FinishedLoad {
+            generation: lyrics.generation.wrapping_sub(1),
+            request_id: lyrics.request_id.wrapping_sub(1),
+            source: MediaSource {
+                kind: SourceKind::Local,
+                location: "/music/a.mp3".to_owned(),
+            },
+            lyrics: ResolvedLyrics::from_local(LocalLyrics::from_document(lrc::parse(Some(
+                "[00:01.00]Track A",
+            )))),
+        };
+        {
+            let mut inbox = lyrics.inbox.lock().unwrap();
+            inbox.push(current);
+            inbox.push(stale);
+        }
+        assert!(lyrics.poll());
+        let view = lyrics.view(Some(2.0));
+        assert_eq!(view.state, LyricsState::Synced);
+        assert_eq!(view.lines[0].text, "Track B");
     }
 
     #[test]
