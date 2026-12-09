@@ -415,7 +415,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             (SidePanelMode::Chapters, side_panel_empty_chapters_sample())
         } else if value.eq_ignore_ascii_case("intervals-unavailable") {
             let mut snapshot = side_panel_interval_preview_sample();
-            snapshot.detection = chapter_math::ChapterDetection::Unavailable;
+            snapshot.chapters_view = sample_chapters_view(
+                &snapshot,
+                None,
+                &[742.0],
+                chapter_math::ChapterDetection::Unavailable,
+            );
             (SidePanelMode::Chapters, snapshot)
         } else if value.eq_ignore_ascii_case("intervals") {
             (

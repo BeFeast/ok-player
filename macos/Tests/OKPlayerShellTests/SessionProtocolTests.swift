@@ -96,6 +96,7 @@ final class SessionProtocolTests: XCTestCase {
         "chapters/command-rename-bookmark.json": .chapters(action: .renameBookmark(time: 42.5, title: "Climax")),
         "chapters/command-remove-bookmark.json": .chapters(action: .removeBookmark(time: 42.5)),
         "chapters/command-jump-bookmark.json": .chapters(action: .jumpBookmark(time: 42.5)),
+        "chapters/command-detect-chapters.json": .chapters(action: .detectChapters),
         "seek_details/command-frame-step.json": .seekDetails(action: .frameStep(forward: true)),
         "seek_details/command-go-to-time.json": .seekDetails(action: .goToTime(text: "1:30")),
         "seek_details/command-toggle-ab-loop.json": .seekDetails(action: .toggleAbLoop),
@@ -210,7 +211,8 @@ final class SessionProtocolTests: XCTestCase {
             .union(LyricsTests.fixtures)
             .union(KaraokeTests.fixtures)
             .union(IntegrationProtocolTests.covered.map { "integration/\($0)" })
-            .union(["chapters/query-reply-chapters.json", "chapters/query-reply-chapters-markers.json"])
+            .union(["chapters/query-reply-chapters.json", "chapters/query-reply-chapters-markers.json",
+                    "chapters/query-reply-chapters-empty.json"])
             .union(ReplayCacheProtocolTests.covered.map { "replay_cache/\($0)" })
             .union([
                 "seek_details/query-reply-seek-details.json",

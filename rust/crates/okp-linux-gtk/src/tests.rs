@@ -3261,7 +3261,7 @@ fn timeline_marks_include_ab_loop_points() {
 
     assert_eq!(
         timeline_marks(
-            &chapters,
+            &chapter_times(&chapters),
             &[],
             &[],
             AbLoopState {
@@ -3331,7 +3331,7 @@ fn timeline_marks_drop_chapters_and_bookmarks_at_or_past_duration() {
 
     assert_eq!(
         timeline_marks(
-            &chapters,
+            &chapter_times(&chapters),
             &[],
             &[90.0, 120.0, 200.0],
             AbLoopState::default(),
@@ -3361,7 +3361,13 @@ fn timeline_marks_keep_all_when_duration_unknown() {
     }];
 
     assert_eq!(
-        timeline_marks(&chapters, &[], &[900.0], AbLoopState::default(), 0.0),
+        timeline_marks(
+            &chapter_times(&chapters),
+            &[],
+            &[900.0],
+            AbLoopState::default(),
+            0.0
+        ),
         vec![
             TimelineMark {
                 time: 500.0,
@@ -3424,48 +3430,141 @@ fn timeline_marks_keep_interval_ticks_distinct_and_in_range() {
     );
 }
 
+fn chapter_times(chapters: &[Chapter]) -> Vec<f64> {
+    chapters.iter().map(|chapter| chapter.time).collect()
+}
+
+fn live_view(
+    position: Option<f64>,
+    duration: Option<f64>,
+    chapters: &[Chapter],
+    detection: chapter_math::ChapterDetection,
+) -> ChaptersView {
+    project_chapters_view(
+        Some(SourceKind::Local),
+        position,
+        duration,
+        chapters,
+        &[],
+        false,
+        detection,
+    )
+}
+
 #[test]
 fn snapshot_interval_fallback_never_mixes_with_embedded_chapters() {
     let fallback = SidePanelSnapshot {
         duration: Some(3600.0),
+        chapters_view: live_view(
+            None,
+            Some(3600.0),
+            &[],
+            chapter_math::ChapterDetection::Idle,
+        ),
         ..Default::default()
     };
     assert!(snapshot_has_chapter_surface(&fallback));
-    assert_eq!(snapshot_interval_chapters(&fallback).len(), 12);
+    assert_eq!(fallback.chapters_view.markers.len(), 12);
 
+    let chapters = vec![Chapter {
+        index: 0,
+        time: 0.0,
+        title: Some("Intro".to_owned()),
+    }];
     let embedded = SidePanelSnapshot {
-        chapters: vec![Chapter {
-            index: 0,
-            time: 0.0,
-            title: Some("Intro".to_owned()),
-        }],
+        chapters_view: live_view(
+            None,
+            Some(3600.0),
+            &chapters,
+            chapter_math::ChapterDetection::Idle,
+        ),
+        chapters,
         duration: Some(3600.0),
         ..Default::default()
     };
     assert!(snapshot_has_chapter_surface(&embedded));
-    assert!(snapshot_interval_chapters(&embedded).is_empty());
+    assert!(embedded.chapters_view.markers.is_empty());
 
-    let unknown_duration = SidePanelSnapshot::default();
+    let unknown_duration = SidePanelSnapshot {
+        chapters_view: live_view(None, None, &[], chapter_math::ChapterDetection::Idle),
+        ..Default::default()
+    };
     assert!(!snapshot_has_chapter_surface(&unknown_duration));
-    assert!(snapshot_interval_chapters(&unknown_duration).is_empty());
+    assert!(unknown_duration.chapters_view.markers.is_empty());
 }
 
+/// The panel's copy comes from okp-session, which follows this shell: the empty state, the
+/// Detect chapters row, and its honest no-engine outcome.
 #[test]
-fn detect_chapters_is_honestly_unavailable_without_an_engine() {
-    assert_eq!(
-        chapter_math::ChapterDetection::begin(SCENE_DETECTION_ENGINE_AVAILABLE),
-        chapter_math::ChapterDetection::Unavailable
+fn chapters_panel_projects_the_linux_reference_copy_from_the_session() {
+    let short = live_view(
+        Some(1.0),
+        Some(8.0),
+        &[],
+        chapter_math::ChapterDetection::Idle,
     );
+    assert_eq!(
+        short.empty_message.as_deref(),
+        Some("No chapters in this media yet.")
+    );
+    let detect = short.detection.expect("chapterless media offers detection");
+    assert_eq!(
+        (
+            detect.heading.as_str(),
+            detect.title.as_str(),
+            detect.subtitle.as_deref()
+        ),
+        (
+            "SCENE DETECTION",
+            "Detect chapters",
+            Some("Scan for scene changes in the background")
+        )
+    );
+    assert!(detect.can_detect);
+
+    let mut detector = ChapterDetector::default();
+    detector.observe_source(Some("/media/clip.mkv"));
+    assert_eq!(
+        detector.begin(),
+        DetectOutcome::Unavailable {
+            message: "Scene detection isn't available yet"
+        }
+    );
+    let unavailable = live_view(Some(1.0), Some(8.0), &[], detector.state());
+    let status = unavailable.detection.expect("status stays in the section");
+    assert_eq!(status.title, "Scene detection isn't available yet");
+    assert!(!status.can_detect);
+
+    let stream = project_chapters_view(
+        Some(SourceKind::Url),
+        Some(1.0),
+        None,
+        &[],
+        &[(5.0, Some("ignored".to_owned()))],
+        false,
+        chapter_math::ChapterDetection::Idle,
+    );
+    assert_eq!(
+        stream.empty_message.as_deref(),
+        Some("No chapters in this media yet.")
+    );
+    assert!(!stream.bookmarks_supported, "a stream shows no bookmarks");
 }
 
 #[test]
 fn interval_preview_covers_interval_detection_and_bookmark_sources() {
     let sample = side_panel_interval_preview_sample();
     assert!(sample.chapters.is_empty());
-    assert_eq!(snapshot_interval_chapters(&sample).len(), 12);
-    assert_eq!(sample.detection, chapter_math::ChapterDetection::Idle);
+    assert_eq!(sample.chapters_view.markers.len(), 12);
+    assert!(
+        sample
+            .chapters_view
+            .detection
+            .as_ref()
+            .is_some_and(|row| row.can_detect)
+    );
     assert!(sample.current_file.is_some());
-    assert!(!sample.bookmarks.is_empty());
+    assert!(!sample.chapters_view.bookmarks.is_empty());
 }
 
 #[test]
@@ -3521,7 +3620,7 @@ fn chapter_at_time_maps_the_hover_time_to_the_last_started_chapter() {
 }
 
 #[test]
-fn current_chapter_index_follows_the_playhead_through_core() {
+fn current_chapter_follows_the_playhead_through_the_session_view() {
     let chapters = vec![
         Chapter {
             index: 0,
@@ -3539,14 +3638,32 @@ fn current_chapter_index_follows_the_playhead_through_core() {
             title: None,
         },
     ];
+    let current = |position| {
+        live_view(
+            position,
+            Some(300.0),
+            &chapters,
+            chapter_math::ChapterDetection::Idle,
+        )
+        .current_index
+    };
 
-    assert_eq!(current_chapter_index(&chapters, Some(150.0)), Some(1));
-    assert_eq!(current_chapter_index(&chapters, Some(250.0)), Some(2));
+    assert_eq!(current(Some(150.0)), Some(1));
+    assert_eq!(current(Some(250.0)), Some(2));
     // Before the first chapter, on a missing position, and on a non-finite
     // position there is no current chapter to highlight.
-    assert_eq!(current_chapter_index(&chapters, Some(-5.0)), None);
-    assert_eq!(current_chapter_index(&chapters, None), None);
-    assert_eq!(current_chapter_index(&chapters, Some(f64::NAN)), None);
+    assert_eq!(current(Some(-5.0)), None);
+    assert_eq!(current(None), None);
+    assert_eq!(current(Some(f64::NAN)), None);
+    let view = live_view(
+        Some(150.0),
+        Some(300.0),
+        &chapters,
+        chapter_math::ChapterDetection::Idle,
+    );
+    assert!(view.chapters[1].is_current);
+    assert_eq!(view.chapters[1].title, "Chapter 2");
+    assert_eq!(view.chapters[1].time_label, "01:40");
 }
 
 #[test]
@@ -4434,7 +4551,8 @@ fn side_panel_preview_sample_covers_chapters_and_queue() {
     // The Chapters surface must exercise the current-chapter state and a long
     // title that has to ellipsize inside the panel.
     let current = sample
-        .current_chapter
+        .chapters_view
+        .current_index
         .expect("preview marks a current chapter");
     assert!(current < sample.chapters.len());
     assert!(
@@ -4507,10 +4625,10 @@ fn side_panel_empty_up_next_sample_covers_the_short_queue_state() {
         "short-queue fixture has no chapters"
     );
     assert!(
-        sample.bookmarks.is_empty(),
+        sample.chapters_view.bookmarks.is_empty(),
         "short-queue fixture has no bookmarks"
     );
-    assert!(sample.current_chapter.is_none());
+    assert!(sample.chapters_view.current_index.is_none());
 }
 
 #[test]
@@ -4518,8 +4636,8 @@ fn side_panel_bookmarks_sample_keeps_bookmarks_in_the_first_viewport() {
     let sample = side_panel_bookmarks_sample();
 
     assert_eq!(sample.chapters.len(), 2);
-    assert_eq!(sample.current_chapter, Some(1));
-    assert_eq!(sample.bookmarks.len(), 3);
+    assert_eq!(sample.chapters_view.current_index, Some(1));
+    assert_eq!(sample.chapters_view.bookmarks.len(), 3);
     assert!(sample.current_file.is_some());
 }
 
@@ -4530,7 +4648,7 @@ fn side_panel_empty_chapters_sample_supports_the_bookmark_affordance() {
     assert!(sample.has_media);
     assert!(sample.current_file.is_some());
     assert!(sample.chapters.is_empty());
-    assert!(sample.bookmarks.is_empty());
+    assert!(sample.chapters_view.bookmarks.is_empty());
     assert_eq!(sample.playlist.len(), 1);
 }
 

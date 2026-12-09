@@ -228,6 +228,12 @@ final class UpNextController: NSObject {
             onQueueError?(message)
         case .chapters(let result):
             lastChaptersActionResult = result
+            if case .chapters(action: .detectChapters) = command {
+                // Detection reports in its own row and a toast, never the bookmark banner.
+                if !result.message.isEmpty { onQueueError?(result.message) }
+                refreshChapters()
+                return
+            }
             switch result {
             case .done(let message):
                 panel.showBookmarkError(nil)
