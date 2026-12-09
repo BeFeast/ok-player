@@ -194,7 +194,7 @@ pub(crate) fn handle_mpris_command(
                 mpris_tracklist_target_for_id(&state, &track_id)
             };
             if let Some((index, item)) = target {
-                if state.borrow().playlist.is_empty() {
+                if state.borrow().playlist.list().is_empty() {
                     match item {
                         PlaylistItem::Local(path) => load_media_path(state, path),
                         PlaylistItem::Url(url) => load_media_url(state, url),
@@ -437,10 +437,10 @@ pub(crate) fn mpris_snapshot_from_state(
         duration_us,
         volume: playback.volume.unwrap_or(100.0).max(0.0) / 100.0,
         rate: playback.speed.unwrap_or(1.0).clamp(0.25, 4.0),
-        repeat_mode: state.playlist.repeat(),
-        shuffle: state.playlist.shuffle(),
-        can_go_next: state.playlist.len() > 1,
-        can_go_previous: state.playlist.len() > 1,
+        repeat_mode: state.playlist.list().repeat(),
+        shuffle: state.playlist.list().shuffle(),
+        can_go_next: state.playlist.list().len() > 1,
+        can_go_previous: state.playlist.list().len() > 1,
         track_id,
         title,
         uri,
@@ -482,8 +482,8 @@ pub(crate) fn mpris_tracklist_from_state(
 }
 
 pub(crate) fn mpris_tracklist_items_from_state(state: &PlayerState) -> Vec<PlaylistItem> {
-    if !state.playlist.is_empty() {
-        return state.playlist.items().to_vec();
+    if !state.playlist.list().is_empty() {
+        return state.playlist.list().items().to_vec();
     }
 
     if let Some(path) = state.current_file.as_ref() {

@@ -496,7 +496,7 @@ fn execute_link(
             mode,
             start_ignored,
         } => match queue_link_item(state, item.clone(), mode) {
-            QueueRequestOutcome::Queued(_) => {
+            QueueOutcome::Queued(_) => {
                 let message = match mode {
                     QueueMode::Append => ADDED_TO_UP_NEXT_MESSAGE,
                     QueueMode::AfterCurrent => PLAYS_NEXT_MESSAGE,
@@ -512,17 +512,17 @@ fn execute_link(
                 };
                 (ran, Some(format!("{message}{suffix}")))
             }
-            QueueRequestOutcome::AlreadyQueued => (
+            QueueOutcome::AlreadyQueued => (
                 "queue (already queued)",
                 Some(ALREADY_IN_UP_NEXT_MESSAGE.to_owned()),
             ),
             // The plan saw something loaded on this same turn, so these two only guard the
             // contract: nothing loaded falls back to opening, as an idle `add` does.
-            QueueRequestOutcome::NothingLoaded => {
+            QueueOutcome::NothingLoaded => {
                 open_link_target(state, item, validated.start());
                 ("open", None)
             }
-            QueueRequestOutcome::NothingQueueable => {
+            QueueOutcome::NothingQueueable => {
                 let reason = match item {
                     Target::Path(_) => Reason::NotMediaFile,
                     Target::Url(_) => Reason::InvalidUrl,
@@ -572,7 +572,7 @@ fn queue_link_item(
     state: &Rc<RefCell<PlayerState>>,
     item: Target,
     mode: QueueMode,
-) -> QueueRequestOutcome {
+) -> QueueOutcome {
     let mode = match mode {
         QueueMode::Append => QueueInsertMode::Append,
         QueueMode::AfterCurrent => QueueInsertMode::PlayNext,
@@ -582,7 +582,7 @@ fn queue_link_item(
         Target::Url(url) => PlaylistItem::Url(url),
     };
     let outcome = queue_playlist_items(state, vec![item.clone()], mode);
-    if let (QueueRequestOutcome::Queued(_), PlaylistItem::Url(url)) = (outcome, item)
+    if let (QueueOutcome::Queued(_), PlaylistItem::Url(url)) = (outcome, item)
         && !ok_player_uri::is_direct_media_url(&url)
     {
         state.borrow_mut().replay_on_reach.insert(url);
@@ -797,7 +797,7 @@ mod tests {
         }
 
         fn playlist(&self) -> Vec<PlaylistItem> {
-            self.state.borrow().playlist.items().to_vec()
+            self.state.borrow().playlist.list().items().to_vec()
         }
 
         fn current_file(&self) -> Option<PathBuf> {
@@ -1025,7 +1025,7 @@ mod tests {
             let y = playing.clip("show", "Y.mkv");
             let target = playing.clip("elsewhere", "T.mkv");
             load_media_path(&playing.state, x.clone());
-            settle_folder_up_next(&playing.state);
+            settle_playlist(&playing.state);
             assert_eq!(playing.playlist(), [local(&x), local(&y)]);
             playing.forward_link(&path_link(action, &target, ""));
             settle(&context, &playing.delivery);
@@ -1069,11 +1069,11 @@ mod tests {
         let b = player.clip("show", "B.mkv");
         player.forward_link(&path_link("open", &b, "&t=1:30"));
         settle(&context, &player.delivery);
-        settle_folder_up_next(&player.state);
+        settle_playlist(&player.state);
 
         let state = player.state.borrow();
         assert_eq!(state.current_file.as_deref(), Some(b.as_path()));
-        assert_eq!(state.playlist.items(), [local(&a), local(&b)]);
+        assert_eq!(state.playlist.list().items(), [local(&a), local(&b)]);
         assert_eq!(
             state.pending_resume.map(|pending| pending.target),
             Some(launch_args::ResumeTarget {
@@ -1206,6 +1206,9 @@ mod tests {
                 let x = player.clip("show", "X.mkv");
                 let target = player.clip("elsewhere", "T.mkv");
                 load_media_path(&player.state, x.clone());
+                // The folder is listed long before a real file ends; an end while it is still
+                // listed waits for the listing (#895).
+                settle_playlist(&player.state);
                 end(&player.state, &x);
 
                 player.forward_link(&path_link(action, &target, ""));
@@ -1272,7 +1275,7 @@ mod tests {
                 let film = player.clip("films", "film.mkv");
                 let abandoned = player.clip("nas", "clip.mkv");
                 load_media_path(&player.state, x.clone());
-                settle_folder_up_next(&player.state);
+                settle_playlist(&player.state);
 
                 // A link to a disk that is spinning up; the user gives up and opens something.
                 player.forward_link(&path_link("open", &abandoned, link_extra));

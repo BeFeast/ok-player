@@ -1892,7 +1892,7 @@ fn source_changes_reset_nfo_state_before_async_resolution() {
     }));
 
     let path = PathBuf::from("/media/Movie.mkv");
-    remember_loaded_media_with_playlist(&state, path.clone(), vec![PlaylistItem::Local(path)]);
+    remember_loaded_media_source(&state, path.clone());
     assert_eq!(
         state.borrow().current_nfo_title,
         okp_core::nfo_metadata::NfoTitleState::Pending
@@ -1933,7 +1933,7 @@ fn mpris_tracklist_metadata_uses_current_track_id() {
         current_nfo_title: okp_core::nfo_metadata::NfoTitleState::Resolved(Some(
             "Episode Two Curated".to_owned(),
         )),
-        playlist: Playlist::from_items(
+        playlist: test_playlist(
             vec![
                 PlaylistItem::Local(first.clone()),
                 PlaylistItem::Local(second.clone()),
@@ -4731,28 +4731,6 @@ fn playlist_path_detects_m3u_variants() {
 }
 
 #[test]
-fn m3u_playlist_items_keep_urls_and_skip_subtitles_unknown_entries() {
-    let entries = vec![
-        "/media/ep2.mkv".to_owned(),
-        "https://example.test/ep3.mp4".to_owned(),
-        "/media/captions.srt".to_owned(),
-        "/media/readme.txt".to_owned(),
-        "/media/ep1.mp4".to_owned(),
-    ];
-
-    let items = playlist_items_from_m3u_entries(&entries);
-
-    assert_eq!(
-        items,
-        vec![
-            local_item("/media/ep2.mkv"),
-            url_item("https://example.test/ep3.mp4"),
-            local_item("/media/ep1.mp4")
-        ]
-    );
-}
-
-#[test]
 fn launch_args_keep_ordered_media_urls_and_subtitles() {
     let launch = parse_launch_args_from(
         [
@@ -4882,7 +4860,7 @@ fn load_launch_args_uses_explicit_playlist_for_multiple_items() {
     let state = state.borrow();
     assert_eq!(state.current_file, Some(PathBuf::from("/media/a.mkv")));
     assert_eq!(state.current_url, None);
-    assert_eq!(state.playlist.items(), launch.items.as_slice());
+    assert_eq!(state.playlist.list().items(), launch.items.as_slice());
 }
 
 fn forwarded_launch(path: &Path) -> LaunchRequest {
@@ -5152,11 +5130,7 @@ fn explicit_launch_resume_overrides_remembered_position_for_one_open_only() {
         resume_seconds: Some(90.0),
         ..LaunchDirectives::default()
     });
-    remember_loaded_media_with_playlist(
-        &state,
-        path.clone(),
-        vec![PlaylistItem::Local(path.clone())],
-    );
+    remember_loaded_media_source(&state, path.clone());
     let explicit = state.borrow().pending_resume.expect("explicit resume");
     assert_eq!(
         explicit.target.origin,
@@ -5165,7 +5139,7 @@ fn explicit_launch_resume_overrides_remembered_position_for_one_open_only() {
     assert_eq!(explicit.target.seconds, 90.0);
 
     // A later ordinary open has no leftover launch directive and resolves the unchanged history.
-    remember_loaded_media_with_playlist(&state, path.clone(), vec![PlaylistItem::Local(path)]);
+    remember_loaded_media_source(&state, path.clone());
     let remembered = state.borrow().pending_resume.expect("remembered resume");
     assert_eq!(
         remembered.target.origin,
@@ -5199,7 +5173,7 @@ fn reopening_a_url_restores_eligible_progress_and_preferences_by_original_identi
         );
     }
 
-    remember_loaded_url_with_playlist(&state, url.to_owned(), vec![source.clone()]);
+    remember_loaded_url_source(&state, url.to_owned());
 
     let state = state.borrow();
     let resume = state.pending_resume.expect("remembered URL resume");
@@ -5401,7 +5375,7 @@ fn load_selected_local_paths_uses_explicit_playlist_for_multiple_media() {
     let state = state.borrow();
     assert_eq!(state.current_file, Some(PathBuf::from("/media/b.mkv")));
     assert_eq!(
-        state.playlist.items(),
+        state.playlist.list().items(),
         [local_item("/media/b.mkv"), local_item("/media/a.mp4")]
     );
 }
@@ -5419,12 +5393,12 @@ fn load_selected_local_paths_preserves_folder_playlist_for_single_media() {
     let state = Rc::new(RefCell::new(PlayerState::default()));
 
     assert!(load_selected_local_paths(&state, vec![second.clone()]));
-    settle_folder_up_next(&state);
+    settle_playlist(&state);
 
     let state_ref = state.borrow();
     assert_eq!(state_ref.current_file, Some(second.clone()));
     assert_eq!(
-        state_ref.playlist.items(),
+        state_ref.playlist.list().items(),
         [
             PlaylistItem::Local(first.clone()),
             PlaylistItem::Local(second.clone())
@@ -5449,12 +5423,12 @@ fn load_selected_local_paths_opens_folder_as_playlist() {
         &state,
         vec![root.path().to_owned()]
     ));
-    assert_eq!(settle_open(&state), None);
+    assert_eq!(settle_playlist(&state), None);
 
     let state_ref = state.borrow();
     assert_eq!(state_ref.current_file, Some(first.clone()));
     assert_eq!(
-        state_ref.playlist.items(),
+        state_ref.playlist.list().items(),
         [
             PlaylistItem::Local(first.clone()),
             PlaylistItem::Local(second.clone())
@@ -6980,11 +6954,7 @@ fn load_url_transitions_to_loading_and_records_retry_url() {
     // Handing a URL to the engine flips the surface to Loading and remembers the URL
     // for the in-canvas failure card's Retry action.
     let state = Rc::new(RefCell::new(PlayerState::default()));
-    remember_loaded_url_with_playlist(
-        &state,
-        "https://example.com/live.m3u8".to_owned(),
-        vec![url_item("https://example.com/live.m3u8")],
-    );
+    remember_loaded_url_source(&state, "https://example.com/live.m3u8".to_owned());
 
     let state = state.borrow();
     assert_eq!(
@@ -7006,11 +6976,7 @@ fn load_path_transitions_to_loading_and_records_retry_path() {
     // the path for the in-canvas failure card's Retry action.
     let state = Rc::new(RefCell::new(PlayerState::default()));
     let path = PathBuf::from("/media/movie.mkv");
-    remember_loaded_media_with_playlist(
-        &state,
-        path.clone(),
-        vec![PlaylistItem::Local(path.clone())],
-    );
+    remember_loaded_media_source(&state, path.clone());
 
     let state = state.borrow();
     assert_eq!(
@@ -7390,7 +7356,7 @@ fn eof_without_an_auto_advance_target_returns_to_idle() {
     playlist.set_auto_advance(false);
     let state = Rc::new(RefCell::new(PlayerState {
         current_file: Some(path),
-        playlist,
+        playlist: playlist.into(),
         media_load_state: network_media::MediaLoadState::Playing,
         ..PlayerState::default()
     }));
@@ -7399,7 +7365,7 @@ fn eof_without_an_auto_advance_target_returns_to_idle() {
 
     let state = state.borrow();
     assert!(state.current_file.is_none());
-    assert!(state.playlist.items().is_empty());
+    assert!(state.playlist.list().items().is_empty());
     assert_eq!(state.media_load_state, network_media::MediaLoadState::Idle);
 }
 
@@ -8885,7 +8851,7 @@ fn x_load_keeps_the_original_page_url_as_history_identity() {
         let mut state = state.borrow_mut();
         assert_eq!(state.current_url.as_deref(), Some(original_url));
         assert_eq!(
-            state.playlist.items(),
+            state.playlist.list().items(),
             &[PlaylistItem::Url(original_url.to_owned())]
         );
         assert_eq!(
@@ -9891,7 +9857,7 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
             .map(|index| local_item(&format!("/media/folder/Clip {index:04}.mkv")))
             .collect::<Vec<_>>();
         let state = Rc::new(RefCell::new(PlayerState::default()));
-        state.borrow_mut().playlist = Playlist::from_items(items.clone(), Some(&items[0]), false);
+        state.borrow_mut().playlist = test_playlist(items.clone(), Some(&items[0]), false);
         let snapshot = SidePanelSnapshot {
             queue_current: Some(0),
             queue_next: Some(1),
@@ -9968,10 +9934,10 @@ fn up_next_row_menu_builds_on_open_and_runs_queue_actions() {
 
         // "Play next" moves the last item behind the playing one.
         last[1].emit_clicked();
-        assert_eq!(state.borrow().playlist.items()[1], items[3]);
+        assert_eq!(state.borrow().playlist.list().items()[1], items[3]);
         // "Clear queue" keeps only the playing item.
         playing[4].emit_clicked();
-        assert_eq!(state.borrow().playlist.items(), &items[..1]);
+        assert_eq!(state.borrow().playlist.list().items(), &items[..1]);
         window.close();
     });
 }
@@ -10371,7 +10337,10 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
         assert!(toast.widget().reveals_child(), "the notice is shown");
         let state = state.borrow();
         assert!(state.current_file.is_none(), "nothing was loaded");
-        assert!(state.playlist.items().is_empty(), "nothing was queued");
+        assert!(
+            state.playlist.list().items().is_empty(),
+            "nothing was queued"
+        );
     });
 }
 

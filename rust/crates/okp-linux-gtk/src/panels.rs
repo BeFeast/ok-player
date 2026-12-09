@@ -53,12 +53,13 @@ pub(crate) fn update_up_next_panel(
             .map(|path| state.history.bookmarks(&PlaylistItem::Local(path.clone())))
             .unwrap_or_default();
 
-        let queue_current = state.playlist.current_index().filter(|_| {
-            state.playlist.current().is_some_and(|item| {
+        let queue_current = state.playlist.list().current_index().filter(|_| {
+            state.playlist.list().current().is_some_and(|item| {
                 item.is_current(state.current_file.as_deref(), state.current_url.as_deref())
             })
         });
-        let queue_next = queue_current.and_then(|_| state.playlist.auto_advance_target_index());
+        let queue_next =
+            queue_current.and_then(|_| state.playlist.list().auto_advance_target_index());
 
         SidePanelSnapshot {
             has_media,
@@ -67,7 +68,7 @@ pub(crate) fn update_up_next_panel(
             current_title: has_media
                 .then(|| current_media_title(&state))
                 .filter(|title| !title.is_empty()),
-            playlist: state.playlist.items().to_vec(),
+            playlist: state.playlist.list().items().to_vec(),
             queue_current,
             queue_next,
             chapters,

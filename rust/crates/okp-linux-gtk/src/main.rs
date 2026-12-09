@@ -58,6 +58,9 @@ use okp_mpv::{
     Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+use okp_session::playlist::{
+    Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
+};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -260,14 +263,9 @@ struct PlayerState {
     replay_cache: replay_cache::ReplayCacheRuntime,
     current_nfo_title: okp_core::nfo_metadata::NfoTitleState,
     nfo_title_jobs: NfoTitleJobs,
-    /// The folder listing that fills Up Next after a local open (#870).
-    folder_scans: okp_session::folder_scan::FolderScans,
-    /// The source generation the folder listing in flight belongs to.
-    folder_scan_generation: u64,
-    /// The chooser or drop open whose folders are being read (#1031).
-    open_scans: okp_session::folder_scan::OpenScans,
-    /// What to do with the open in flight once it is resolved.
-    pending_open: Option<dialogs::PendingOpen>,
+    /// What the toast says if the chooser or drop open being read (#1031) finds nothing
+    /// playable.
+    open_nothing_message: &'static str,
     source_generation: u64,
     initial_window_fit: window_fit::InitialFitState,
     /// The idle geometry the running playback session took the window from, so
@@ -276,7 +274,9 @@ struct PlayerState {
     pre_playback_geometry: window_fit::PrePlaybackGeometry,
     current_video_dimensions: Option<VideoDimensions>,
     seek_generation: u64,
-    playlist: Playlist,
+    /// Up Next: the session playlist, which also lists a local file's folder (#870) and reads
+    /// a chooser or drop open's folders (#1031) off the UI thread (#895).
+    playlist: SessionPlaylist,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,
@@ -2458,11 +2458,14 @@ impl shortcuts::KeyNames for GdkKeyNames {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum M3uPlaylistReadError {
-    NotPlaylist,
-    ReadFailed,
-    Empty,
+/// Up Next as `items` with `current` playing, for tests that start mid-playlist.
+#[cfg(test)]
+fn test_playlist(
+    items: Vec<PlaylistItem>,
+    current: Option<&PlaylistItem>,
+    shuffle: bool,
+) -> SessionPlaylist {
+    Playlist::from_items(items, current, shuffle).into()
 }
 
 #[cfg(test)]

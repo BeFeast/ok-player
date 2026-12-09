@@ -588,17 +588,6 @@ pub(crate) fn dropped_file_list_paths(files: &gdk::FileList) -> Vec<PathBuf> {
         .collect()
 }
 
-/// An open from the file chooser or a drop whose folders are being read off the UI thread.
-#[derive(Debug)]
-pub(crate) struct PendingOpen {
-    /// The source generation when the open was made; any source change since supersedes it.
-    generation: u64,
-    /// Subtitles picked with the media, loaded once it plays.
-    subtitles: Vec<PathBuf>,
-    /// What the toast says if nothing in the selection turns out to be playable.
-    nothing_message: &'static str,
-}
-
 /// Open a file chooser selection or a drop. See [`open_selected_local_paths`].
 pub(crate) fn load_selected_local_paths(
     state: &Rc<RefCell<PlayerState>>,
@@ -610,11 +599,11 @@ pub(crate) fn load_selected_local_paths(
 /// Open a file chooser selection or a drop: media in the given order, folders expanded to their
 /// media in natural order, an M3U file when nothing else plays, subtitles on top.
 ///
-/// A selection of media files is settled by name and plays at once. Anything that may be a
-/// folder has to be read first, and a folder on a sleeping network mount or with thousands of
-/// entries must not freeze the window, so the selection is resolved on a thread of its own
-/// (#1031) and [`apply_pending_open_scan`] plays it from the shell's poll. Until then the current
-/// playback continues; a newer open, a pick from Up Next or a close supersedes the read.
+/// The session playlist decides. A selection of media files is settled by name and plays at
+/// once. Anything that may be a folder has to be read first, and a folder on a sleeping network
+/// mount or with thousands of entries must not freeze the window, so the playlist reads it on a
+/// thread of its own (#1031) and [`poll_playlist`] plays it from the shell's poll. Until then the
+/// current playback continues; a newer open, a pick from Up Next or a close supersedes the read.
 ///
 /// Returns false when the selection is known to have nothing to play; a read in flight counts
 /// as opened, and `nothing_message` is shown if it finds nothing.
@@ -628,90 +617,18 @@ pub(crate) fn open_selected_local_paths(
         .into_iter()
         .map(PlaylistItem::Local)
         .collect::<Vec<_>>();
-    if let Some(resolution) = okp_session::folder_scan::resolve_by_name(&sources) {
-        {
-            let mut state = state.borrow_mut();
-            state.open_scans.cancel();
-            state.pending_open = None;
-        }
-        return play_open_resolution(state, resolution, subtitles);
-    }
-    let mut state = state.borrow_mut();
-    if !state.open_scans.start(sources) {
-        state.pending_open = None;
-        return false;
-    }
-    state.pending_open = Some(PendingOpen {
-        generation: state.source_generation,
-        subtitles,
-        nothing_message,
-    });
-    true
-}
-
-/// Play a resolved selection the way the synchronous open did: one local media file with its
-/// folder as Up Next, several as a list from the first, otherwise only the subtitles.
-fn play_open_resolution(
-    state: &Rc<RefCell<PlayerState>>,
-    resolution: okp_session::folder_scan::OpenResolution,
-    subtitles: Vec<PathBuf>,
-) -> bool {
-    use okp_session::folder_scan::OpenResolution;
-    match resolution {
-        OpenResolution::Folder(path) => {
-            load_media_path(state, path);
-            load_selected_subtitles(state, subtitles);
+    let opening = state
+        .borrow_mut()
+        .playlist
+        .open(&sources, subtitles.clone());
+    match opening {
+        Opening::Play(open) => play_planned(state, open),
+        Opening::Reading => {
+            state.borrow_mut().open_nothing_message = nothing_message;
             true
         }
-        OpenResolution::List(playlist) => {
-            let Some(first_item) = playlist.first().cloned() else {
-                return false;
-            };
-            let loaded = load_playlist_item_with_playlist(state, first_item, playlist, true);
-            if loaded {
-                load_selected_subtitles(state, subtitles);
-            }
-            loaded
-        }
-        OpenResolution::Nothing => load_selected_subtitles(state, subtitles),
+        Opening::Nothing => load_selected_subtitles(state, subtitles),
     }
-}
-
-/// Play the chooser or drop open whose folders have been read, unless the source changed since
-/// it was made. Returns the toast to show when it found nothing playable.
-pub(crate) fn apply_pending_open_scan(state: &Rc<RefCell<PlayerState>>) -> Option<&'static str> {
-    let (resolution, pending) = {
-        let mut state = state.borrow_mut();
-        let pending = state.pending_open.as_ref()?;
-        if pending.generation != state.source_generation {
-            state.pending_open = None;
-            state.open_scans.cancel();
-            return None;
-        }
-        let resolution = state.open_scans.take_finished()?;
-        let pending = state.pending_open.take()?;
-        (resolution, pending)
-    };
-    (!play_open_resolution(state, resolution, pending.subtitles)).then_some(pending.nothing_message)
-}
-
-/// Whether a chooser or drop open is still being read.
-pub(crate) fn open_scan_pending(state: &PlayerState) -> bool {
-    state.pending_open.is_some()
-}
-
-/// Tests that open folders through the chooser path: let the background read land the way the
-/// shell's poll would.
-#[cfg(test)]
-pub(crate) fn settle_open(state: &Rc<RefCell<PlayerState>>) -> Option<&'static str> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while state.borrow().open_scans.is_scanning() && std::time::Instant::now() < deadline {
-        if let Some(message) = apply_pending_open_scan(state) {
-            return Some(message);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    apply_pending_open_scan(state)
 }
 
 /// The synchronous expansion the chooser and drop used before #1031; kept as the oracle the
@@ -734,10 +651,7 @@ pub(crate) fn load_selected_local_paths_synchronously(
                 .into_iter()
                 .map(PlaylistItem::Local)
                 .collect::<Vec<_>>();
-            let Some(first_item) = playlist.first().cloned() else {
-                return false;
-            };
-            let loaded = load_playlist_item_with_playlist(state, first_item, playlist, true);
+            let loaded = play_list(state, playlist);
             if loaded {
                 load_selected_subtitles(state, selected_subtitle_paths(&paths));
             }

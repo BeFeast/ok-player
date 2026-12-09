@@ -283,10 +283,10 @@ pub(crate) fn resolved_player_commands(
                     Some(PlaylistItem::Url(_))
                 ),
                 has_video_geometry: state.current_video_dimensions.is_some(),
-                playlist_count: state.playlist.len(),
-                repeat_mode: state.playlist.repeat(),
-                shuffle_enabled: state.playlist.shuffle(),
-                auto_advance_enabled: state.playlist.auto_advance(),
+                playlist_count: state.playlist.list().len(),
+                repeat_mode: state.playlist.list().repeat(),
+                shuffle_enabled: state.playlist.list().shuffle(),
+                auto_advance_enabled: state.playlist.list().auto_advance(),
                 private_session: state.private_session,
                 ab_loop_active: state.ab_loop.is_active(),
                 compact_mode: window_compact_mode_active(parent),
@@ -2482,6 +2482,22 @@ pub(crate) fn drain_mpv_events(
                 if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some() {
                     eprintln!("idle-return-smoke: file-loaded");
                 }
+                if env::var_os("OKP_DEBUG_PLAYLIST_SMOKE").is_some() {
+                    let state = state.borrow();
+                    let list = state.playlist.list();
+                    eprintln!(
+                        "playlist-smoke: file-loaded {} index={} count={}",
+                        state
+                            .current_file
+                            .as_deref()
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default(),
+                        list.current_index()
+                            .map_or_else(|| "none".to_owned(), |index| index.to_string()),
+                        list.len()
+                    );
+                }
             }
             MpvEvent::PlaybackRestart { path } => {
                 record_ready_url_poster(state, path.as_deref());
@@ -2500,7 +2516,7 @@ pub(crate) fn drain_mpv_events(
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
                 } else if !failed {
-                    if state.borrow().playlist.repeat() != RepeatMode::One {
+                    if state.borrow().playlist.list().repeat() != RepeatMode::One {
                         finish_current_progress(state, path.as_deref(), last_duration);
                     }
                     let advanced = advance_playlist_on_eof(state);
