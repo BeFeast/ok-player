@@ -138,10 +138,11 @@ impl SeekDetailsView {
         source_generation: u64,
     ) -> Self {
         let has_media = snapshot.source.is_some();
-        let is_local = snapshot
-            .source
-            .as_ref()
-            .is_some_and(|source| source.kind == SourceKind::Local);
+        let has_frame_source = snapshot.frame_source.is_some()
+            || snapshot
+                .source
+                .as_ref()
+                .is_some_and(|source| source.kind == SourceKind::Local);
         let is_url = snapshot
             .source
             .as_ref()
@@ -169,7 +170,8 @@ impl SeekDetailsView {
             Some(dur) => format!("Duration {}", time_code::format(dur)),
             None => "Duration unknown".to_owned(),
         };
-        let preview_capability = seek_preview::capability(has_media && loaded, is_local, duration);
+        let preview_capability =
+            seek_preview::capability(has_media && loaded, has_frame_source, duration);
 
         Self {
             has_media,
@@ -219,10 +221,11 @@ impl SeekPreviewView {
             Status::Playing | Status::Paused | Status::Ended
         );
         let has_media = snapshot.source.is_some() && loaded;
-        let is_local = snapshot
-            .source
-            .as_ref()
-            .is_some_and(|source| source.kind == SourceKind::Local);
+        let has_frame_source = snapshot.frame_source.is_some()
+            || snapshot
+                .source
+                .as_ref()
+                .is_some_and(|source| source.kind == SourceKind::Local);
         let duration = snapshot
             .duration
             .filter(|value| value.is_finite() && *value > 0.0);
@@ -236,7 +239,8 @@ impl SeekPreviewView {
                 title: chapter.title.as_deref(),
             })
             .collect();
-        let hover = seek_preview::project_hover(has_media, is_local, duration, &chapters, fraction);
+        let hover =
+            seek_preview::project_hover(has_media, has_frame_source, duration, &chapters, fraction);
         let generation = worker.generation();
 
         if !hover.visible {

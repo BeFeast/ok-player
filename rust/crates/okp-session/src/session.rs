@@ -2451,17 +2451,22 @@ impl State {
                     .as_ref()
                     .map(|source| source.location.as_str()),
             );
-            let local_path = current
-                .source
-                .as_ref()
-                .filter(|source| source.kind == SourceKind::Local)
-                .map(|source| source.location.as_str());
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self
+                .preview_worker
+                .set_source(current.frame_source.as_deref());
             self.preview_source_generation = generation;
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
             }
             seek_details_changed = true;
+        } else {
+            let (generation, changed) = self
+                .preview_worker
+                .set_source(current.frame_source.as_deref());
+            if changed {
+                self.preview_source_generation = generation;
+                seek_details_changed = true;
+            }
         }
         let next_fps = if is_loaded(self.machine.machine().status()) && !self.end_failed {
             observation
@@ -4406,6 +4411,28 @@ impl State {
                 }),
             buffering: !idle && observation.buffering,
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
+            frame_source: self.current_frame_source(core.source.as_ref(), idle),
+        }
+    }
+
+    fn current_frame_source(&self, source: Option<&PlaylistItem>, idle: bool) -> Option<String> {
+        if idle {
+            return None;
+        }
+        match source? {
+            PlaylistItem::Local(path) => Some(path.to_string_lossy().into_owned()),
+            PlaylistItem::Url(_) => {
+                if let Some(cached) = self.replay_engine_path.as_deref() {
+                    return Some(cached.to_string_lossy().into_owned());
+                }
+                if self.resolved_is_live || self.url_resolver.is_resolving() {
+                    return None;
+                }
+                if let Some(resolved) = self.resolved_engine_url.as_deref() {
+                    return Some(resolved.to_owned());
+                }
+                None
+            }
         }
     }
 }

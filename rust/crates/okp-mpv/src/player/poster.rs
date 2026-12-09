@@ -34,8 +34,12 @@ pub fn history_poster_key(path: &str) -> Option<String> {
     ))
 }
 
-fn create_headless_decoder() -> Option<Mpv> {
-    let options = [
+fn is_http_url(path: &str) -> bool {
+    path.starts_with("http://") || path.starts_with("https://")
+}
+
+fn create_headless_decoder(allow_network: bool) -> Option<Mpv> {
+    let mut options = vec![
         ("aid", "no"),
         ("sid", "no"),
         ("pause", "yes"),
@@ -52,9 +56,21 @@ fn create_headless_decoder() -> Option<Mpv> {
         ("osd-level", "0"),
         ("autoload-files", "no"),
         ("access-references", "no"),
-        ("demuxer-lavf-o", "protocol_whitelist=file"),
-    ]
-    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    ];
+    if allow_network {
+        options.push((
+            "demuxer-lavf-o",
+            "protocol_whitelist=file,http,https,tcp,tls,crypto,data",
+        ));
+        options.push(("network-timeout", "8"));
+        options.push(("cache", "no"));
+    } else {
+        options.push(("demuxer-lavf-o", "protocol_whitelist=file"));
+    }
+    let options: Vec<(String, String)> = options
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
     // A poster job runs after the primary engine has set LC_NUMERIC.
     // Creating a worker decoder must avoid mutating the process locale.
     let mut decoder = Mpv::create_uninitialized_handle().ok()?;
@@ -74,7 +90,7 @@ fn create_headless_decoder() -> Option<Mpv> {
 /// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
 pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     history_poster_key(path)?;
-    let mut decoder = create_headless_decoder()?;
+    let mut decoder = create_headless_decoder(false)?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut best = Vec::new();
     let mut scorer = PosterFrameScorer::new();
@@ -120,9 +136,12 @@ pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
     if !time.is_finite() || time < 0.0 {
         return None;
     }
-    history_poster_key(path)?;
-    let mut decoder = create_headless_decoder()?;
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let network = is_http_url(path);
+    if !network {
+        history_poster_key(path)?;
+    }
+    let mut decoder = create_headless_decoder(network)?;
+    let deadline = Instant::now() + Duration::from_secs(if network { 10 } else { 6 });
     if decoder
         .load_with_file_options(path, &[("start", format!("{time:.3}"))])
         .is_err()

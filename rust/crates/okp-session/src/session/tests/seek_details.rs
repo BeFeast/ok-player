@@ -478,6 +478,40 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
     assert!(live_details.live_unknown_duration);
     assert!(!live_details.seekable);
     assert_eq!(live_details.go_to_time_hint, "Duration unknown");
+
+    // A URL snapshot that carries a resolved/cached frame_source enables thumbnail preview.
+    let mut url_with_frame = SessionSnapshot {
+        status: Status::Playing,
+        source: Some(MediaSource {
+            kind: SourceKind::Url,
+            location: "https://www.youtube.com/watch?v=demo123".to_owned(),
+            path_bytes: None,
+        }),
+        duration: Some(120.0),
+        frame_source: Some("https://cdn.example.test/video.mp4".to_owned()),
+        ..SessionSnapshot::default()
+    };
+    let details_with_frame = SeekDetailsView::project(
+        &url_with_frame,
+        Some(24.0),
+        AbLoopPoints::default(),
+        1,
+    );
+    assert_eq!(
+        details_with_frame.preview_capability,
+        PreviewCapability::LocalThumbnail
+    );
+    url_with_frame.frame_source = None;
+    let details_without_frame = SeekDetailsView::project(
+        &url_with_frame,
+        Some(24.0),
+        AbLoopPoints::default(),
+        1,
+    );
+    assert_eq!(
+        details_without_frame.preview_capability,
+        PreviewCapability::TimeOnly
+    );
     assert_eq!(
         live_details.preview_capability,
         PreviewCapability::Unavailable

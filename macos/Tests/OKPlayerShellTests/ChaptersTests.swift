@@ -378,4 +378,21 @@ final class ChaptersTests: XCTestCase {
         controller.setPanelWidth(50, persist: true, defaults: defaults)
         XCTAssertEqual(UpNextController.savedPanelWidth(defaults: defaults), UpNextController.minPanelWidth)
     }
+
+    func testChaptersPaneUsesFrameSourceForURLSources() {
+        _ = NSApplication.shared
+        let pane = ChaptersPane()
+        let thumbs = BookmarkThumbnails()
+        let urlSource = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=demo123")
+        let streamURL = "https://cdn.example.test/video.mp4"
+        let view = ChaptersView(
+            chapters: [
+                ChapterRow(index: 0, time: 0, title: "Intro", timeLabel: "00:00", isCurrent: true),
+            ],
+            currentIndex: 0,
+            chaptersHeading: "CHAPTERS · 1"
+        )
+        pane.show(view, source: urlSource, frameSource: streamURL, thumbnails: thumbs)
+        XCTAssertEqual(pane.activeFrameSourceForTesting, streamURL)
+    }
 }

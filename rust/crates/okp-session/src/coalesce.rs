@@ -35,10 +35,11 @@ enum Field {
     Video,
     Buffering,
     CacheAhead,
+    FrameSource,
 }
 
 impl Field {
-    const ALL: [Field; 15] = [
+    const ALL: [Field; 16] = [
         Field::Status,
         Field::Source,
         Field::TimePos,
@@ -54,6 +55,7 @@ impl Field {
         Field::Video,
         Field::Buffering,
         Field::CacheAhead,
+        Field::FrameSource,
     ];
 
     fn is_timeline(self) -> bool {
@@ -77,6 +79,7 @@ impl Field {
             Field::Video => a.video != b.video,
             Field::Buffering => a.buffering != b.buffering,
             Field::CacheAhead => a.cache_ahead != b.cache_ahead,
+            Field::FrameSource => a.frame_source != b.frame_source,
         }
     }
 
@@ -97,6 +100,7 @@ impl Field {
             Field::Video => to.video.clone_from(&from.video),
             Field::Buffering => to.buffering = from.buffering,
             Field::CacheAhead => to.cache_ahead = from.cache_ahead,
+            Field::FrameSource => to.frame_source.clone_from(&from.frame_source),
         }
     }
 
@@ -146,6 +150,9 @@ impl Field {
             },
             Field::CacheAhead => SnapshotChange::CacheAhead {
                 value: snapshot.cache_ahead,
+            },
+            Field::FrameSource => SnapshotChange::FrameSource {
+                value: snapshot.frame_source.clone(),
             },
         }
     }

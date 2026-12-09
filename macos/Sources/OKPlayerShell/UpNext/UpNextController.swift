@@ -55,6 +55,7 @@ final class UpNextController: NSObject {
     private var shownPlaylist = PlaylistState()
     private var shownTitle: String?
     private var shownSource: MediaSource?
+    private var shownFrameSource: String?
 
     override init() {
         super.init()
@@ -190,7 +191,8 @@ final class UpNextController: NSObject {
     /// after it.
     func sessionChanged(playlist: PlaylistState, snapshot: SessionSnapshot, playlistChanged: Bool = false) {
         shownSource = snapshot.source
-        refreshChapters(source: snapshot.source)
+        shownFrameSource = snapshot.frameSource
+        refreshChapters(source: snapshot.source, frameSource: snapshot.frameSource)
         guard playlistChanged || playlist != shownPlaylist || snapshot.title != shownTitle else { return }
         if case .queueView(let view)? = query?(.queueView) {
             shownPlaylist = playlist
@@ -199,7 +201,7 @@ final class UpNextController: NSObject {
         }
     }
 
-    func refreshChapters(source: MediaSource? = nil) {
+    func refreshChapters(source: MediaSource? = nil, frameSource: String? = nil) {
         guard case .chapters(var view)? = query?(.chapters) else { return }
         if verifyIntervalMarkersDisabled {
             view.markers = []
@@ -208,7 +210,8 @@ final class UpNextController: NSObject {
             view.markerTicks = []
         }
         let resolvedSource = source ?? shownSource
-        panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails)
+        let resolvedFrameSource = frameSource ?? shownFrameSource
+        panel.showChapters(view, source: resolvedSource, frameSource: resolvedFrameSource, thumbnails: bookmarkThumbnails)
         onChaptersChange?(view)
     }
 

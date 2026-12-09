@@ -913,6 +913,9 @@ pub struct SessionSnapshot {
     pub buffering: bool,
     /// Seconds of media cached ahead of the playhead.
     pub cache_ahead: Option<f64>,
+    /// Local path or direct stream URL usable by headless thumbnail/frame decoders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_source: Option<String>,
 }
 
 impl Default for SessionSnapshot {
@@ -933,6 +936,7 @@ impl Default for SessionSnapshot {
             video: None,
             buffering: false,
             cache_ahead: None,
+            frame_source: None,
         }
     }
 }
@@ -958,6 +962,7 @@ impl SessionSnapshot {
             SnapshotChange::Video { value } => self.video.clone_from(value),
             SnapshotChange::Buffering { value } => self.buffering = *value,
             SnapshotChange::CacheAhead { value } => self.cache_ahead = *value,
+            SnapshotChange::FrameSource { value } => self.frame_source.clone_from(value),
         }
     }
 }
@@ -981,6 +986,7 @@ pub enum SnapshotChange {
     Video { value: Option<VideoGeometry> },
     Buffering { value: bool },
     CacheAhead { value: Option<f64> },
+    FrameSource { value: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

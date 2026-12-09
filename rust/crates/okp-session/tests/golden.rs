@@ -334,6 +334,7 @@ fn the_snapshot_query_and_its_replies_match_their_fixtures() {
                     }),
                     buffering: false,
                     cache_ahead: Some(20.0),
+                    frame_source: None,
                 },
             },
         },
@@ -570,6 +571,7 @@ fn change_name(change: &SnapshotChange) -> &'static str {
         SnapshotChange::Video { .. } => "video",
         SnapshotChange::Buffering { .. } => "buffering",
         SnapshotChange::CacheAhead { .. } => "cache_ahead",
+        SnapshotChange::FrameSource { .. } => "frame_source",
     }
 }
 

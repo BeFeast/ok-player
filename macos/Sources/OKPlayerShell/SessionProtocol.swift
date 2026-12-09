@@ -477,6 +477,7 @@ struct SessionSnapshot: Codable, Equatable {
     var video: VideoGeometry?
     var buffering = false
     var cacheAhead: Double?
+    var frameSource: String?
 
     /// Apply one change of a `snapshot_changed` event, as the Rust
     /// `SessionSnapshot::apply` does.
@@ -497,6 +498,7 @@ struct SessionSnapshot: Codable, Equatable {
         case .video(let value): video = value
         case .buffering(let value): buffering = value
         case .cacheAhead(let value): cacheAhead = value
+        case .frameSource(let value): frameSource = value
         }
     }
 }
@@ -518,6 +520,7 @@ enum SnapshotChange: Codable, Equatable {
     case video(value: VideoGeometry?)
     case buffering(value: Bool)
     case cacheAhead(value: Double?)
+    case frameSource(value: String?)
 }
 
 /// One entry of a drained batch: at most one `snapshotChanged`, first; then at

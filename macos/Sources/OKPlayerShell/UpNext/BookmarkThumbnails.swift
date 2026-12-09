@@ -69,11 +69,24 @@ final class BookmarkThumbnails: @unchecked Sendable {
         }
     }
 
+    private static func isNetworkURL(_ path: String) -> Bool {
+        path.hasPrefix("http://") || path.hasPrefix("https://")
+    }
+
     private func fingerprint(_ path: String) -> String? {
         var key = [CChar](repeating: 0, count: 17)
         let length = UInt(key.count)
-        guard path.withCString({ okp_history_poster_key($0, &key, length) }) else { return nil }
-        return String(cString: key)
+        if path.withCString({ okp_history_poster_key($0, &key, length) }) {
+            return String(cString: key)
+        }
+        guard Self.isNetworkURL(path) else { return nil }
+        // Stable FNV-1a 64-bit hex fingerprint for in-memory caching of stream URL thumbnails.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in path.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return String(format: "u%016llx", hash)
     }
 
     private func cacheKey(path: String, time: Double) -> String? {
@@ -90,7 +103,8 @@ final class BookmarkThumbnails: @unchecked Sendable {
         let (cacheDir, privateNow, currentGen) = lock.withLock { (directory, isPrivate, generation) }
         guard currentGen == expectedGeneration else { return nil }
 
-        let fileURL = cacheDir?.appendingPathComponent("bookmark-\(key).png")
+        let isNetwork = Self.isNetworkURL(path)
+        let fileURL = isNetwork ? nil : cacheDir?.appendingPathComponent("bookmark-\(key).png")
         if let fileURL, let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
             let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
@@ -100,7 +114,7 @@ final class BookmarkThumbnails: @unchecked Sendable {
 
         guard let cgImage = decode(path: path, time: time) else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
-        let canPersist = lock.withLock { !isPrivate && generation == expectedGeneration }
+        let canPersist = !isNetwork && lock.withLock { !isPrivate && generation == expectedGeneration }
         if !privateNow && canPersist, let cacheDir, let fileURL, let png = pngData(cgImage) {
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             try? png.write(to: fileURL, options: .atomic)

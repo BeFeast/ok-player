@@ -117,4 +117,10 @@ fn a_resolved_page_plays_with_the_chapters_yt_dlp_reported() {
         view.markers.is_empty(),
         "chapters replace the interval markers"
     );
+    let snap = session.snapshot();
+    assert_eq!(
+        snap.frame_source.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/talk.wav").as_str()),
+        "resolved URL playback exposes the stream URL as frame_source"
+    );
 }

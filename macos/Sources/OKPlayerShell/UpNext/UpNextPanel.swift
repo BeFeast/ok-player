@@ -88,8 +88,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil) {
-        chaptersPane.show(view, source: source, thumbnails: thumbnails)
+    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, frameSource: String? = nil,
+                      thumbnails: BookmarkThumbnails? = nil) {
+        chaptersPane.show(view, source: source, frameSource: frameSource, thumbnails: thumbnails)
     }
 
     func showBookmarkError(_ message: String?) {

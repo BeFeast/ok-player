@@ -34,6 +34,7 @@ final class ChaptersPane: NSView {
     private let markersContainer = NSStackView()
     private let bookmarksContainer = NSStackView()
     private var activeSourcePath: String?
+    var activeFrameSourceForTesting: String? { activeSourcePath }
     private weak var thumbnails: BookmarkThumbnails?
     let titlePopover = ChapterTitlePopover()
     private weak var hoveredRow: ChapterRowView?
@@ -52,8 +53,8 @@ final class ChaptersPane: NSView {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func show(_ next: ChaptersView, source: MediaSource?, thumbnails: BookmarkThumbnails?) {
-        let sourcePath = source?.kind == .local ? source?.location : nil
+    func show(_ next: ChaptersView, source: MediaSource?, frameSource: String? = nil, thumbnails: BookmarkThumbnails?) {
+        let sourcePath = frameSource ?? (source?.kind == .local ? source?.location : nil)
         let sourceChanged = sourcePath != activeSourcePath
         activeSourcePath = sourcePath
         self.thumbnails = thumbnails
