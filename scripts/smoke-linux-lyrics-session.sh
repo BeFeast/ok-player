@@ -25,7 +25,14 @@ for tool in xvfb-run dbus-run-session ffmpeg python3 realpath; do
   fi
 done
 
+# Only an empty directory or an earlier output of this smoke is ever cleared.
+if [[ -n "$(ls -A "$OUT_DIR" 2>/dev/null)" && ! -f "$OUT_DIR/.okp-smoke-output" ]]; then
+  echo "Refusing to clear $OUT_DIR: it is neither empty nor an earlier output of this smoke" >&2
+  exit 2
+fi
 rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+touch "$OUT_DIR/.okp-smoke-output"
 mkdir -p "$OUT_DIR/music"
 
 for name in Synced Plain Missing; do
