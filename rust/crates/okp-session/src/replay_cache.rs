@@ -311,7 +311,8 @@ impl SessionReplayCache {
         let changed = self.enabled != enabled;
         self.enabled = enabled;
         if enabled {
-            if !self.private_session {
+            // Re-applying "on" leaves a running download and its status alone.
+            if changed && !self.private_session {
                 self.status = self.resting_status();
             }
             self.last_notice = Some("Replay cache on".to_owned());
@@ -1274,6 +1275,10 @@ mod tests {
             cache.poll(1, Some(url), Some(30.0), true, false);
         }
         assert!(cache.is_downloading(), "Clear must not cancel the download");
+        // Turning caching on while it is on leaves the download shown.
+        cache.set_enabled(true);
+        assert!(cache.is_downloading());
+        assert_eq!(cache.status_label(), "Saving replay…");
         assert_eq!(cache.status_label(), "Saving replay…");
         cache.shutdown();
     }
