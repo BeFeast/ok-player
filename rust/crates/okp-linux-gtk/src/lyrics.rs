@@ -1,14 +1,15 @@
 use super::*;
 
 /// The audio lyrics surface: an Apple-Music-style overlay that fills the (video-less) plane while an
-/// audio file plays. It discovers a sidecar `.lrc` through [`okp_core::lyrics`], parses it with the
-/// shared [`okp_core::lrc`] core, and renders the whole sheet — the active line brightened, the rest
-/// dimmed. Synced sheets scroll the active line toward centre and each line seeks on click; a plain
-/// (untimed) sheet reads as a static scroll; a missing sheet shows a calm empty state.
+/// audio file plays. The shared [`SessionLyrics`] coordinator (okp-session) finds and parses the
+/// sidecar `.lrc` off this thread, drops stale results on a track switch, and projects the
+/// [`LyricsView`] this surface renders — the active line brightened, the rest dimmed. Synced sheets
+/// scroll the active line toward centre and each line seeks on click; a plain (untimed) sheet reads
+/// as a static scroll; a missing sheet shows a calm empty state.
 ///
 /// It is audio-only by design: [`current_audio_path`] gates on [`media_formats::is_audio`], so a
-/// video file never reveals it and the video-first player stays untouched. The parsing and the
-/// active-line selection live in the core; this module is UI and orchestration only.
+/// video file never reveals it and the video-first player stays untouched. The rules live in the
+/// session; this module is UI and orchestration only.
 pub(crate) struct LyricsSurface {
     revealer: gtk::Revealer,
     header: gtk::Label,
@@ -17,14 +18,14 @@ pub(crate) struct LyricsSurface {
     state: LyricsRenderState,
 }
 
-/// Cached render state so the 200 ms poll rebuilds the row widgets only when the track changes and
-/// otherwise just moves the highlight. `rows` is aligned 1:1 with `lines` for a synced sheet (the
-/// widget each `is-active` toggle lands on); it is empty for plain lyrics and the empty state, where
-/// there is no per-line highlight to drive.
-#[derive(Default)]
+/// Cached render state so the 200 ms poll rebuilds the row widgets only when the projected sheet
+/// changes and otherwise just moves the highlight. `rows` is aligned 1:1 with the view's lines for a
+/// synced sheet (the widget each `is-active` toggle lands on); it is empty for plain lyrics and the
+/// empty state, where there is no per-line highlight to drive.
 struct LyricsRenderState {
-    loaded_key: RefCell<Option<String>>,
-    lyrics: RefCell<okp_core::lyrics::LocalLyrics>,
+    coordinator: RefCell<SessionLyrics>,
+    /// The last rendered view without its active line, so a highlight move rebuilds nothing.
+    rendered: RefCell<Option<LyricsView>>,
     rows: RefCell<Vec<gtk::Widget>>,
     active: Cell<Option<usize>>,
     // The visual smoke hook (`OKP_OPEN_LYRICS_ON_STARTUP`) freezes the poll on fixture lyrics; the
@@ -33,7 +34,19 @@ struct LyricsRenderState {
     preview_frozen: Cell<bool>,
 }
 
-const LYRICS_PREVIEW_KEY: &str = "__okp_lyrics_preview__";
+impl Default for LyricsRenderState {
+    fn default() -> Self {
+        Self {
+            // The surface polls on its own tick, so finished loads need no wake-up. No cache
+            // directory: sidecar lyrics only, nothing fetched.
+            coordinator: RefCell::new(SessionLyrics::new(Arc::new(|| {}), None, None)),
+            rendered: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
+            active: Cell::new(None),
+            preview_frozen: Cell::new(false),
+        }
+    }
+}
 
 /// Which fixture the visual smoke hook renders (`OKP_OPEN_LYRICS_ON_STARTUP`): a synced sheet with a
 /// live highlight, a plain (untimed) sheet, or the empty state.
@@ -109,8 +122,9 @@ impl LyricsSurface {
         self.state.preview_frozen.get()
     }
 
-    /// Reconcile the surface against the current media: hide it for video / no media, reveal it for
-    /// audio, (re)build the sheet on a track change, and move the highlight to the current position.
+    /// Reconcile the surface against the current media: report it to the session coordinator,
+    /// hide the surface for video / no media, reveal it for audio, (re)build the sheet when the
+    /// projected view changes, and move the highlight to the current position.
     pub(crate) fn update(&self, state: &Rc<RefCell<PlayerState>>) {
         if self.state.preview_frozen.get() {
             if current_audio_path(state).is_some() {
@@ -120,20 +134,48 @@ impl LyricsSurface {
             }
         }
 
-        let Some(path) = current_audio_path(state) else {
-            self.hide();
-            return;
+        let path = current_audio_path(state);
+        let (metadata, duration, private_session) = {
+            let state = state.borrow();
+            let playback = state.mpv.as_ref().map(|mpv| mpv.observed_playback_state());
+            let tags = state
+                .mpv
+                .as_ref()
+                .and_then(|mpv| mpv.observed_audio_metadata());
+            (
+                // An audio file shows its sheet before (or without) tags.
+                AudioMetadata {
+                    title: tags.as_ref().and_then(|tags| tags.title.clone()),
+                    artist: tags.as_ref().and_then(|tags| tags.artist.clone()),
+                    album: tags.as_ref().and_then(|tags| tags.album.clone()),
+                },
+                playback.and_then(|playback| playback.duration),
+                state.private_session,
+            )
+        };
+        let source = path.as_ref().map(|path| MediaSource {
+            kind: SourceKind::Local,
+            location: path.to_string_lossy().into_owned(),
+        });
+        let view = {
+            let mut coordinator = self.state.coordinator.borrow_mut();
+            coordinator.poll();
+            coordinator.observe(
+                source.as_ref(),
+                source.as_ref().map(|_| &metadata),
+                duration,
+                private_session,
+            );
+            coordinator.view(Some(observed_position(state)))
         };
 
-        self.reveal();
-        let key = path.to_string_lossy().into_owned();
-        if self.state.loaded_key.borrow().as_deref() != Some(key.as_str()) {
-            let lyrics = okp_core::lyrics::load_sidecar(&path);
-            self.rebuild(lyrics, state);
-            self.state.loaded_key.replace(Some(key));
+        if source.is_none() {
+            self.hide();
+            return;
         }
 
-        self.update_highlight(observed_position(state));
+        self.reveal();
+        self.render(view, state);
     }
 
     fn reveal(&self) {
@@ -146,52 +188,69 @@ impl LyricsSurface {
         self.revealer.set_reveal_child(false);
         self.revealer.set_can_target(false);
         self.revealer.set_visible(false);
-        if self.state.loaded_key.borrow().is_none() {
+        if self.state.rendered.borrow().is_none() {
             return;
         }
-        self.state.loaded_key.replace(None);
-        self.state
-            .lyrics
-            .replace(okp_core::lyrics::LocalLyrics::missing());
-        self.state.active.set(None);
-    }
-
-    /// Replace the rendered sheet from a freshly parsed document. Clears the old rows, resets the
-    /// highlight, and picks the header/body for the synced / plain / fallback case.
-    fn rebuild(&self, lyrics: okp_core::lyrics::LocalLyrics, state: &Rc<RefCell<PlayerState>>) {
+        self.state.rendered.replace(None);
         clear_list_box_children(&self.list);
         self.state.rows.borrow_mut().clear();
         self.state.active.set(None);
-        self.header.set_text(lyrics.header());
+    }
 
-        if let Some(message) = lyrics.fallback_message() {
+    /// Render `view`: rebuild the rows only when the sheet itself changed, then move the
+    /// highlight to its active line.
+    fn render(&self, view: LyricsView, state: &Rc<RefCell<PlayerState>>) {
+        let active = view.active_index;
+        let sheet = LyricsView {
+            active_index: None,
+            ..view
+        };
+        if self.state.rendered.borrow().as_ref() != Some(&sheet) {
+            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
+                && let Ok(json) = serde_json::to_string(&sheet)
+            {
+                // What the surface renders, exactly as okp-session projected it, for Xvfb smokes.
+                eprintln!("interaction: lyrics-view={json}");
+            }
+            self.rebuild(&sheet, state);
+            self.state.rendered.replace(Some(sheet));
+        }
+        self.update_highlight(active);
+    }
+
+    /// Replace the rendered sheet from the projected view. Clears the old rows, resets the
+    /// highlight, and picks the header/body for the synced / plain / fallback case.
+    fn rebuild(&self, view: &LyricsView, state: &Rc<RefCell<PlayerState>>) {
+        clear_list_box_children(&self.list);
+        self.state.rows.borrow_mut().clear();
+        self.state.active.set(None);
+        self.header.set_text(&view.header);
+
+        if let Some(message) = view.message.as_deref() {
             self.list.set_valign(gtk::Align::Center);
             self.list.append(&lyrics_empty_row(message));
-            self.state.lyrics.replace(lyrics);
             return;
         }
 
         self.list.set_valign(gtk::Align::Start);
-        if lyrics.status == okp_core::lyrics::LocalLyricsStatus::Synced {
-            let mut rows = Vec::with_capacity(lyrics.document.lines.len());
-            for line in &lyrics.document.lines {
+        if view.state == LyricsState::Synced {
+            let mut rows = Vec::with_capacity(view.lines.len());
+            for line in &view.lines {
                 let row = synced_lyric_row(line, state);
                 self.list.append(&row);
                 rows.push(row);
             }
             self.state.rows.replace(rows);
         } else {
-            for line in &lyrics.document.lines {
+            for line in &view.lines {
                 self.list.append(&plain_lyric_row(&line.text));
             }
         }
-        self.state.lyrics.replace(lyrics);
     }
 
-    /// Move the active-line highlight to the line at `position` (synced sheets only). No-op for
-    /// plain lyrics and the empty state, which carry no per-line highlight.
-    fn update_highlight(&self, position: f64) {
-        let index = self.state.lyrics.borrow().active_index(position);
+    /// Move the active-line highlight to `index` (synced sheets only). No-op for plain lyrics and
+    /// the empty state, which carry no per-line highlight.
+    fn update_highlight(&self, index: Option<usize>) {
         if index == self.state.active.get() {
             return;
         }
@@ -201,6 +260,11 @@ impl LyricsSurface {
             previous.remove_css_class("is-active");
         }
         self.state.active.set(index);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
+            && let Some(index) = index
+        {
+            eprintln!("interaction: lyrics-active={index}");
+        }
         if let Some(active) = index.and_then(|i| rows.get(i)) {
             active.add_css_class("is-active");
             scroll_row_into_view(&self.scroller, &self.list, active);
@@ -211,21 +275,24 @@ impl LyricsSurface {
     /// screenshot-tested without loaded media. Presentational only; production never calls this.
     pub(crate) fn open_preview(&self, state: &Rc<RefCell<PlayerState>>, mode: LyricsPreviewMode) {
         self.state.preview_frozen.set(true);
-        let (document, position) = match mode {
-            LyricsPreviewMode::Synced => lyrics_preview_sample(),
-            LyricsPreviewMode::Plain => (lrc::parse(Some(LYRICS_PREVIEW_PLAIN)), 0.0),
-            LyricsPreviewMode::Empty => (lrc::LrcDocument::default(), 0.0),
-        };
         self.reveal();
-        self.rebuild(
-            okp_core::lyrics::LocalLyrics::from_document(document),
-            state,
-        );
-        self.state
-            .loaded_key
-            .replace(Some(LYRICS_PREVIEW_KEY.to_owned()));
-        self.update_highlight(position);
+        self.render(lyrics_preview_view(mode), state);
     }
+}
+
+/// The fixture view the visual smoke hook renders, projected through the session like a real sheet.
+pub(crate) fn lyrics_preview_view(mode: LyricsPreviewMode) -> LyricsView {
+    let (document, position) = match mode {
+        LyricsPreviewMode::Synced => lyrics_preview_sample(),
+        LyricsPreviewMode::Plain => (lrc::parse(Some(LYRICS_PREVIEW_PLAIN)), 0.0),
+        LyricsPreviewMode::Empty => (lrc::LrcDocument::default(), 0.0),
+    };
+    project_local_lyrics(
+        None,
+        0,
+        &okp_core::lyrics::LocalLyrics::from_document(document),
+        Some(position),
+    )
 }
 
 /// The local audio path whose lyrics should show, or `None` for video / a stream / no media. The
@@ -250,16 +317,15 @@ fn observed_position(state: &Rc<RefCell<PlayerState>>) -> f64 {
 /// One synced line: a flat button so a click seeks to its timestamp (Apple-Music-style tap-to-jump).
 /// An empty line is a carried instrumental gap — render a quiet rest glyph rather than a blank,
 /// clickable-looking row.
-fn synced_lyric_row(line: &lrc::LrcLine, state: &Rc<RefCell<PlayerState>>) -> gtk::Widget {
-    let (display_text, is_gap) = okp_core::lyrics::LocalLyrics::display_line_text(line);
-    let label = gtk::Label::new(Some(display_text));
+fn synced_lyric_row(line: &LyricsLineView, state: &Rc<RefCell<PlayerState>>) -> gtk::Widget {
+    let label = gtk::Label::new(Some(&line.text));
     label.set_wrap(true);
     label.set_justify(gtk::Justification::Center);
     label.set_max_width_chars(48);
 
     let button = gtk::Button::new();
     button.add_css_class("okp-lyrics-line");
-    if is_gap {
+    if line.is_gap {
         button.add_css_class("is-gap");
     }
     button.set_has_frame(false);
