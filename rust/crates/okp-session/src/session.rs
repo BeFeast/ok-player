@@ -476,6 +476,9 @@ impl Session {
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         let audio = AudioState::new(settings.as_ref(), &*engine);
+        let url_resolver =
+            SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
+        let replay_yt_dlp = url_resolver.discover();
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
             engine,
@@ -515,10 +518,7 @@ impl Session {
                     cache_dir.clone(),
                     Arc::new(move || badges_signal.notify()),
                 ),
-                url_resolver: SessionUrlResolver::new(
-                    Arc::new(move || url_signal.notify()),
-                    mpv_options,
-                ),
+                url_resolver,
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_is_live: false,
@@ -529,6 +529,7 @@ impl Session {
                     cache_dir.clone(),
                     replay_cache_enabled,
                     replay_cache_capacity,
+                    replay_yt_dlp,
                     Arc::new(move || replay_signal.notify()),
                 ),
                 replay_engine_path: None,
@@ -664,6 +665,8 @@ impl Session {
                     };
                     let live_changed = {
                         let mut state = lock(&self.shared.state);
+                        let yt_dlp = state.url_resolver.discover();
+                        state.replay_cache.set_yt_dlp(yt_dlp);
                         let changed = state.replay_cache.set_enabled(*enabled);
                         if changed || saved_changed {
                             state.queue.push(Event::Notice {
@@ -954,7 +957,14 @@ impl Session {
                         .url_resolver
                         .configure(*mode, executable.clone(), *timeout_ms)
                     {
-                        Ok(()) => DispatchResult::Applied {},
+                        Ok(()) => {
+                            // The replay cache saves through the same `yt-dlp`.
+                            let yt_dlp = state.url_resolver.discover();
+                            if state.replay_cache.set_yt_dlp(yt_dlp) {
+                                state.queue.push_once(Event::ReplayCacheChanged {});
+                            }
+                            DispatchResult::Applied {}
+                        }
                         Err(message) => DispatchResult::Rejected {
                             reason: RejectReason::InvalidArgument,
                             message,
@@ -3215,9 +3225,7 @@ impl State {
     fn replay_cache_view(&self) -> ReplayCacheView {
         let current_source = self.machine.machine().snapshot().source.as_ref();
         let format_selector = match current_source {
-            Some(PlaylistItem::Url(url)) if url_resolver::needs_yt_dlp(url) => {
-                Some(self.url_resolver.select_format_for(url))
-            }
+            Some(PlaylistItem::Url(url)) => self.url_resolver.replay_format_for(url),
             _ => None,
         };
         self.replay_cache.view(
@@ -3238,17 +3246,12 @@ impl State {
             && !self.end_failed
             && !self.url_resolver.is_resolving()
             && self.replay_engine_path.is_none();
-        let yt_dlp = current_url
-            .as_deref()
-            .filter(|url| url_resolver::needs_yt_dlp(url))
-            .and_then(|_| self.url_resolver.discover());
         let outcome = self.replay_cache.poll(
             self.source_generation,
             current_url.as_deref(),
             snapshot.duration,
             playing,
             self.resolved_is_live,
-            yt_dlp,
         );
         for notice in outcome.notices {
             self.queue.push(Event::Notice { text: notice });
@@ -3626,8 +3629,7 @@ impl State {
                     ..
                 } => {
                     let needs_extractor = url_resolver::needs_yt_dlp(location);
-                    let selector =
-                        needs_extractor.then(|| url_resolver.select_format_for(location));
+                    let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
                     if !is_private
@@ -3764,12 +3766,12 @@ impl State {
                     ..
                 } = &*command
                 {
-                    let yt_dlp_available = self.url_resolver.discover().is_some();
+                    let yt_dlp = self.url_resolver.discover();
+                    self.replay_cache.set_yt_dlp(yt_dlp);
                     self.replay_cache.offer_stream(
                         location.clone(),
                         self.source_generation,
                         replay_format_selector,
-                        yt_dlp_available,
                     );
                 }
             }
@@ -7061,39 +7063,70 @@ mod tests {
             server.join().unwrap();
         }
 
-        #[test]
-        fn direct_http_replay_caches_hits_without_refetch_evicts_on_limit_and_falls_back_on_miss() {
-            let root = TestDir::new();
-            let cache_dir = root.path().join("cache");
-            let settings_path = root.path().join("settings.json");
-            let store = SettingsStore::open_at(settings_path.clone());
-            let (base, hits, stop, server) = spawn_media_server(vec![
-                ("/clip-a.mp4", vec![0xAA; 1024]),
-                ("/clip-b.mp4", vec![0xBB; 1024]),
-            ]);
+        /// A `yt-dlp` stand-in: the probe answers a VOD (or live / playlist when the URL
+        /// says so) and a download writes 1024 bytes. Every download is logged.
+        #[cfg(unix)]
+        fn fake_yt_dlp(dir: &Path) -> (PathBuf, PathBuf) {
+            use std::os::unix::fs::PermissionsExt;
 
-            let (engine, handle) = make_fake_engine();
-            let session = Session::start_with_cache(
-                engine,
-                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
-                Some(store),
-                Some(cache_dir.clone()),
+            let executable = dir.join("fake-yt-dlp");
+            let log = dir.join("fake-yt-dlp.log");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+set -eu
+url="${{@: -1}}"
+paths=""
+for ((i=1; i<=$#; i++)); do
+  if [[ "${{!i}}" == "--dump-single-json" ]]; then
+    if [[ "$url" == *"playlist"* ]]; then echo '{{"_type":"playlist","entries":[{{"id":"1"}}]}}'; exit 0; fi
+    if [[ "$url" == *"live"* ]]; then echo '{{"id":"live","is_live":true,"live_status":"is_live"}}'; exit 0; fi
+    echo '{{"id":"vod","title":"Fixture VOD","is_live":false}}'
+    exit 0
+  fi
+  if [[ "${{!i}}" == "--paths" ]]; then next=$((i+1)); paths="${{!next}}"; fi
+done
+[[ -n "$paths" ]] || exit 1
+echo "$url" >> '{log}'
+out="$paths/media.mp4"
+head -c 1024 /dev/zero > "$out"
+printf 'OKP-PROGRESS\t1024\t1024\t1024\n'
+printf 'OKP-OUTPUT\t"%s"\n' "$out"
+"#,
+                log = log.display()
             );
+            fs::write(&executable, script).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            (executable, log)
+        }
 
-            // Configure a tight 1536-byte limit: holds 1 clip (1024 B), evicts on 2nd.
-            assert_eq!(
-                session.dispatch(&Command::ReplayCache {
-                    action: ReplayCacheAction::SetLimit { max_bytes: 1536 },
-                }),
-                DispatchResult::Applied {}
-            );
-            let url_a = format!("{base}/clip-a.mp4");
-            let url_b = format!("{base}/clip-b.mp4");
+        #[cfg(unix)]
+        fn downloads(log: &Path) -> Vec<String> {
+            fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
 
-            assert!(matches!(
-                session.dispatch(&open_url_cmd(&url_a)),
-                DispatchResult::Accepted { .. }
-            ));
+        #[cfg(unix)]
+        fn use_yt_dlp(session: &Session, executable: Option<&Path>) {
+            let command = match executable {
+                Some(path) => Command::ConfigureUrlResolver {
+                    mode: okp_core::url_resolver::UrlResolverMode::Executable,
+                    executable: Some(path.to_string_lossy().into_owned()),
+                    timeout_ms: Some(5_000),
+                },
+                None => Command::ConfigureUrlResolver {
+                    mode: okp_core::url_resolver::UrlResolverMode::Missing,
+                    executable: None,
+                    timeout_ms: None,
+                },
+            };
+            assert_eq!(session.dispatch(&command), DispatchResult::Applied {});
+        }
+
+        #[cfg(unix)]
+        fn play_loaded(handle: &FakeState, request_id: i64) {
             handle.publish_for_loads(
                 |obs| {
                     obs.playback.duration = Some(12.0);
@@ -7103,9 +7136,48 @@ mod tests {
                     MpvEvent::FileLoaded {
                         video_dimensions: None,
                     },
-                    Some(1),
+                    Some(request_id),
                 )],
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn direct_url_replay_saves_through_yt_dlp_hits_without_refetch_evicts_and_falls_back() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let settings_path = root.path().join("settings.json");
+            let store = SettingsStore::open_at(settings_path.clone());
+            let (yt_dlp, log) = fake_yt_dlp(root.path());
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(store),
+                Some(cache_dir.clone()),
+            );
+            use_yt_dlp(&session, Some(&yt_dlp));
+            assert_eq!(
+                replay_query(&session).status_label,
+                "Ready for eligible public videos"
+            );
+
+            // Configure a tight 1536-byte limit: holds 1 clip (1024 B), evicts on 2nd.
+            assert_eq!(
+                session.dispatch(&Command::ReplayCache {
+                    action: ReplayCacheAction::SetLimit { max_bytes: 1536 },
+                }),
+                DispatchResult::Applied {}
+            );
+            let url_a = "http://127.0.0.1:9/clip-a.mp4".to_owned();
+            let url_b = "http://127.0.0.1:9/clip-b.mp4".to_owned();
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(&url_a)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
             assert!(wait_for(|| {
                 let v = replay_query(&session);
                 v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1
@@ -7116,10 +7188,9 @@ mod tests {
                 ready_view.active_source_state,
                 ReplayCacheSourceState::CachedReady
             );
-            let hits_after_cache = hits.load(Ordering::Acquire);
-            assert!(hits_after_cache >= 1);
+            assert_eq!(downloads(&log), vec![url_a.clone()]);
 
-            // Close and reopen clip-a: must hit local cache without a new HTTP request,
+            // Close and reopen clip-a: must hit local cache without a new download,
             // while keeping the canonical URL as the logical source.
             let _ = session.dispatch(&Command::Close {});
             let forwarded_before = lock(&handle.forwarded).len();
@@ -7155,7 +7226,7 @@ mod tests {
                 ReplayCacheSourceState::PlayingCached
             );
             assert_eq!(hit_view.pinned_count, 1);
-            assert_eq!(hits.load(Ordering::Acquire), hits_after_cache);
+            assert_eq!(downloads(&log).len(), 1);
 
             // Clear while pinned retains the active cached replay and never deletes unowned files.
             let unowned = cache_dir.join("replay-cache/files/user-note.txt");
@@ -7174,18 +7245,7 @@ mod tests {
                 session.dispatch(&open_url_cmd(&url_b)),
                 DispatchResult::Accepted { .. }
             ));
-            handle.publish_for_loads(
-                |obs| {
-                    obs.playback.duration = Some(12.0);
-                    obs.playback.paused = false;
-                },
-                vec![(
-                    MpvEvent::FileLoaded {
-                        video_dimensions: None,
-                    },
-                    Some(3),
-                )],
-            );
+            play_loaded(&handle, 3);
             assert!(wait_for(|| {
                 let v = replay_query(&session);
                 v.active_source_state == ReplayCacheSourceState::CachedReady && v.entry_count == 1
@@ -7219,18 +7279,60 @@ mod tests {
             assert_eq!(replay_query(&session).entry_count, 0);
             assert_eq!(replay_query(&session).used_bytes, 0);
             assert!(unowned.exists());
-
-            stop.store(true, Ordering::Release);
-            server.join().unwrap();
         }
 
+        /// As on Linux: without `yt-dlp` nothing is saved, whatever the URL, and the status
+        /// says why from the start; installing it makes the cache ready.
+        #[cfg(unix)]
+        #[test]
+        fn without_yt_dlp_no_url_is_cached_and_the_status_says_so() {
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let (yt_dlp, log) = fake_yt_dlp(root.path());
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache_dir.clone()),
+            );
+            use_yt_dlp(&session, None);
+            let idle = replay_query(&session);
+            assert_eq!(idle.status, ReplayCacheStatusKind::ToolUnavailable);
+            assert_eq!(idle.status_label, "yt-dlp is not installed");
+
+            let url = "http://127.0.0.1:9/direct.mp4";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+            thread::sleep(Duration::from_millis(80));
+            let view = replay_query(&session);
+            assert_eq!(view.status_label, "yt-dlp is not installed");
+            assert_eq!(
+                view.active_source_state,
+                ReplayCacheSourceState::StreamingMiss
+            );
+            assert_eq!(view.entry_count, 0);
+            assert!(downloads(&log).is_empty());
+            assert!(!cache_dir.join("replay-cache").exists());
+
+            use_yt_dlp(&session, Some(&yt_dlp));
+            assert_eq!(
+                replay_query(&session).status_label,
+                "Ready for eligible public videos"
+            );
+        }
+
+        #[cfg(unix)]
         #[test]
         fn private_session_never_creates_or_writes_replay_cache() {
             let root = TestDir::new();
             let cache_dir = root.path().join("cache");
             let replay_dir = cache_dir.join("replay-cache");
-            let (base, hits, stop, server) =
-                spawn_media_server(vec![("/private.mp4", vec![0xCC; 512])]);
+            let (yt_dlp, log) = fake_yt_dlp(root.path());
 
             let (engine, handle) = make_fake_engine();
             let session = Session::start_with_cache(
@@ -7239,6 +7341,7 @@ mod tests {
                 None,
                 Some(cache_dir),
             );
+            use_yt_dlp(&session, Some(&yt_dlp));
 
             assert_eq!(
                 session.dispatch(&Command::History {
@@ -7248,23 +7351,12 @@ mod tests {
                     result: HistoryActionResult::Done {},
                 }
             );
-            let url = format!("{base}/private.mp4");
+            let url = "http://127.0.0.1:9/private.mp4";
             assert!(matches!(
-                session.dispatch(&open_url_cmd(&url)),
+                session.dispatch(&open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
-            handle.publish_for_loads(
-                |obs| {
-                    obs.playback.duration = Some(10.0);
-                    obs.playback.paused = false;
-                },
-                vec![(
-                    MpvEvent::FileLoaded {
-                        video_dimensions: None,
-                    },
-                    Some(1),
-                )],
-            );
+            play_loaded(&handle, 1);
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
             thread::sleep(Duration::from_millis(80));
 
@@ -7276,14 +7368,11 @@ mod tests {
                 ReplayCacheSourceState::ExcludedPrivate
             );
             assert_eq!(view.entry_count, 0);
-            assert_eq!(hits.load(Ordering::Acquire), 0);
+            assert!(downloads(&log).is_empty());
             assert!(
                 !replay_dir.exists(),
                 "Private Session must never create or write the replay cache directory"
             );
-
-            stop.store(true, Ordering::Release);
-            server.join().unwrap();
         }
 
         #[test]
