@@ -74,11 +74,13 @@ export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
 export XDG_CACHE_HOME="$OUT_DIR/cache"
 mkdir -p "$XDG_CONFIG_HOME/ok-player" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+# CI runners have no sound card: the null audio output plays in real time without one.
 cat >"$XDG_CONFIG_HOME/ok-player/settings.json" <<'JSON'
 {
   "version": 2,
   "playback": { "auto_advance": false, "repeat": "off", "shuffle": false },
-  "updates": { "auto_check": false }
+  "updates": { "auto_check": false },
+  "advanced": { "mpv_conf": "ao=null\n" }
 }
 JSON
 
