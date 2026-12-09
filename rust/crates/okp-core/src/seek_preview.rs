@@ -337,6 +337,18 @@ impl PreviewScheduler {
         self.pending = None;
     }
 
+    /// The worker dropped `job` before it started decoding it (the pointer left the
+    /// scrubber). Nothing is in flight any more, so the next hover decodes at once;
+    /// without this the scheduler would wait for a completion that never comes and
+    /// queue every later hover behind it until the source changed (#1060).
+    pub fn abandon(&mut self, job: &PreviewJob) {
+        if self.in_flight.as_ref().is_some_and(|in_flight| {
+            in_flight.generation == job.generation && in_flight.key == job.key
+        }) {
+            self.in_flight = None;
+        }
+    }
+
     /// Request a preview frame at quantized `time` seconds for the active local source.
     pub fn request(&mut self, time: f64) -> Option<PreviewScheduleDecision> {
         let source_path = self.source_path.as_ref()?.clone();
@@ -492,6 +504,31 @@ mod tests {
         assert!(!live.visible);
         assert_eq!(live.capability, PreviewCapability::Unavailable);
         assert_eq!(live.thumbnail_time, None);
+    }
+
+    #[test]
+    fn a_job_dropped_before_it_started_does_not_hold_back_later_hovers() {
+        let mut scheduler = PreviewScheduler::new(8);
+        scheduler.set_source(Some("/media/clip.mkv"));
+        let Some(PreviewScheduleDecision::DecodeNow(job)) = scheduler.request(3.0) else {
+            panic!("the first hover decodes at once");
+        };
+        // The pointer leaves before the worker picked the job up.
+        scheduler.clear_hover();
+        scheduler.abandon(&job);
+        assert!(
+            matches!(
+                scheduler.request(15.0),
+                Some(PreviewScheduleDecision::DecodeNow(_))
+            ),
+            "the next hover decodes at once instead of waiting for the dropped job"
+        );
+        // A job that is not the one in flight changes nothing.
+        scheduler.abandon(&job);
+        assert!(matches!(
+            scheduler.request(9.0),
+            Some(PreviewScheduleDecision::Queued { .. })
+        ));
     }
 
     #[test]
