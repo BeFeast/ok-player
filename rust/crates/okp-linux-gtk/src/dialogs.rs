@@ -142,21 +142,26 @@ pub(crate) fn open_url_dialog(
     content.set_margin_start(12);
     content.append(&command_dialog_title("Open URL"));
 
+    let open_url = state.borrow().url_resolver.open_url_state();
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
+        && let Ok(json) = serde_json::to_string(&open_url)
+    {
+        // What the dialog shows, for Xvfb smokes.
+        eprintln!("interaction: open-url-state={json}");
+    }
     let entry = gtk::Entry::new();
-    entry.set_placeholder_text(Some("https://example.com/video.mkv"));
+    entry.set_placeholder_text(Some(&open_url.placeholder));
     entry.set_activates_default(true);
     entry.set_width_chars(52);
     content.append(&entry);
 
-    // Probe the host for the YouTube resolver and show what it means up front. This reserves
-    // the YouTube slot honestly (PRD §10.2) without any search/browse widget — the surface
-    // takes a link, it is not a browser. The hint is a snapshot for guidance only; the submit
-    // handler re-probes so installing yt-dlp while the dialog is open takes effect on the next
-    // Open without a reopen (the two can only disagree in the user's favor — tool now present).
-    let resolver_available = youtube_resolver_available();
-    let youtube_hint = gtk::Label::new(Some(&youtube_open::youtube_support_hint(
-        resolver_available,
-    )));
+    // The session's resolver probes the host for yt-dlp and says what it means up front. This
+    // reserves the YouTube slot honestly (PRD §10.2) without any search/browse widget — the
+    // surface takes a link, it is not a browser. The hint is a snapshot for guidance only; the
+    // submit plan probes again, so installing yt-dlp while the dialog is open takes effect on
+    // the next Open without a reopen (the two can only disagree in the user's favor).
+    let resolver_available = open_url.yt_dlp_available;
+    let youtube_hint = gtk::Label::new(Some(&open_url.yt_dlp_hint));
     youtube_hint.add_css_class("okp-info-label");
     youtube_hint.set_xalign(0.0);
     youtube_hint.set_wrap(true);
@@ -169,7 +174,10 @@ pub(crate) fn open_url_dialog(
     dialog.connect_response(move |dialog, response| {
         if response == gtk::ResponseType::Accept {
             let text = entry.text().trim().to_owned();
-            if let Some(notice) = route_open_url_text(&state, text, youtube_resolver_available()) {
+            if let Some(notice) = route_open_url_text(&state, text) {
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: open-url-notice={notice}");
+                }
                 status_toast.show(&notice);
             }
         }
@@ -182,26 +190,32 @@ pub(crate) fn open_url_dialog(
 /// What Open URL does with the text the user accepted; returns the notice to show, if any.
 ///
 /// An `ok-player:` link is checked first and runs exactly as if a page had launched it, in turn
-/// in the launch queue, so it never reaches the YouTube or engine routing. A stream URL opens at
-/// once as the user's own open.
+/// in the launch queue, so it never reaches the YouTube or engine routing. Anything else goes
+/// by the session resolver's plan: a stream URL, or a page URL yt-dlp can resolve, opens at
+/// once as the user's own open; a page URL without yt-dlp or text that is no URL gets the
+/// plan's notice.
 pub(crate) fn route_open_url_text(
     state: &Rc<RefCell<PlayerState>>,
     text: String,
-    youtube_resolver_available: bool,
 ) -> Option<String> {
     if ok_player_uri::is_link(std::ffi::OsStr::new(&text)) {
         dispatch_link_text(state, &text, LinkOrigin::OpenUrl);
         return None;
     }
-    match youtube_open::resolve_open_url(&text, youtube_resolver_available) {
-        youtube_open::OpenUrlOutcome::PlayDirect | youtube_open::OpenUrlOutcome::PlayYouTube => {
-            load_media_url(state, text);
+    let plan = state.borrow().url_resolver.plan_open_url(&text);
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
+        && let Ok(json) = serde_json::to_string(&plan)
+    {
+        eprintln!("interaction: open-url-plan={json}");
+    }
+    match plan {
+        OpenUrlPlan::PlayDirect { url } | OpenUrlPlan::PlayResolved { url } => {
+            load_media_url(state, url);
             None
         }
-        youtube_open::OpenUrlOutcome::YouTubeToolingMissing => {
-            Some(youtube_open::tooling_missing_notice())
+        OpenUrlPlan::ToolingMissing { message, .. } | OpenUrlPlan::Invalid { message } => {
+            Some(message)
         }
-        youtube_open::OpenUrlOutcome::Invalid => Some("Enter a valid stream URL".to_owned()),
     }
 }
 

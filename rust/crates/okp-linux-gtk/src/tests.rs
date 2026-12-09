@@ -3156,11 +3156,14 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
 
 #[test]
 fn youtube_resolver_probe_mirrors_a_path_lookup() {
-    // The Open URL surface gates YouTube on this probe, so it must agree with a direct PATH
-    // lookup for the named resolver and never panic when the tool is absent.
+    // The Open URL surface gates page URLs on the session resolver's probe, so on Linux it must
+    // agree with a direct PATH lookup for the named resolver and never panic when it is absent.
+    let found = find_executable(youtube_open::YOUTUBE_RESOLVER).is_some();
+    let open_url = ShellUrlResolver::default().open_url_state();
+    assert_eq!(open_url.yt_dlp_available, found);
     assert_eq!(
-        youtube_resolver_available(),
-        find_executable(youtube_open::YOUTUBE_RESOLVER).is_some()
+        open_url.yt_dlp_hint,
+        youtube_open::youtube_support_hint(found)
     );
 }
 
