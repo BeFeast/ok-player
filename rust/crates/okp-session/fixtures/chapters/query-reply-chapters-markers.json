@@ -8,6 +8,12 @@
         "can_previous": false,
         "can_next": false,
         "chapters_heading": null,
+        "detection": {
+          "heading": "SCENE DETECTION",
+          "title": "Detect chapters",
+          "subtitle": "Scan for scene changes in the background",
+          "can_detect": true
+        },
         "empty_message": null,
         "markers": [
           {

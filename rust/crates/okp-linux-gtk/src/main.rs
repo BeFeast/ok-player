@@ -58,9 +58,14 @@ use okp_mpv::{
     Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+use okp_session::chapters::{
+    BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
+    DetectionRow, IntervalMarkerRow,
+};
 use okp_session::playlist::{
     Background, M3uReadError, OpenOutcome, Opening, PlannedOpen, QueueOutcome, SessionPlaylist,
 };
+use okp_session::protocol::{Chapter as SessionChapter, SourceKind};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -931,9 +936,11 @@ struct Controls {
     side_panel_manual_mode: Rc<Cell<bool>>,
     side_panel_snapshot: Rc<RefCell<SidePanelSnapshot>>,
     side_panel_actions: Rc<RefCell<Vec<SidePanelAction>>>,
-    // State for the explicit scene-detection action. The portable transition model lives in
-    // okp-core; this cell only mirrors the current media's UI state.
-    chapter_detection: Rc<Cell<chapter_math::ChapterDetection>>,
+    // The current media's Detect chapters state. Its rules (per-item reset, honest
+    // no-engine outcome) live in okp-session; the shell only holds it.
+    chapter_detection: Rc<RefCell<ChapterDetector>>,
+    // The last projected Chapters view and the inputs it was projected from.
+    chapters_view_cache: RefCell<Option<(ChaptersViewKey, ChaptersView)>>,
     // When set, the live poll leaves the side panel alone so the visual smoke
     // hook (`OKP_OPEN_SIDE_PANEL_ON_STARTUP`) can render fixture rows that would
     // otherwise be cleared the moment the poll sees there is no loaded media.
@@ -2041,20 +2048,15 @@ struct SidePanelSnapshot {
     playlist: Vec<PlaylistItem>,
     queue_current: Option<usize>,
     queue_next: Option<usize>,
+    // Embedded chapters as mpv reports them, for the thumbnail cache warm-up.
     chapters: Vec<Chapter>,
-    // Index of the chapter the playhead currently sits in (via
-    // `chapter_math::current_index`). Kept as the resolved index rather than the
-    // raw position so the panel only re-renders when the playhead crosses a
-    // chapter boundary, not on every poll tick.
-    current_chapter: Option<usize>,
-    // Known media duration, used by the core model to synthesize interval fallback markers.
+    // Known media duration, the length timeline marks are clamped to.
     duration: Option<f64>,
-    // The user's saved position bookmarks for the current local file (empty for streams
-    // and unbookmarked media). Carried in the snapshot so the panel re-renders the
-    // Bookmarks section the moment a mark is added or removed.
-    bookmarks: Vec<f64>,
+    // The Chapters panel as okp-session projects it. It carries the resolved current
+    // chapter rather than the raw position, so the panel only re-renders when the
+    // playhead crosses a chapter boundary, not on every poll tick.
+    chapters_view: ChaptersView,
     ab_loop: AbLoopState,
-    detection: chapter_math::ChapterDetection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1247,7 +1247,7 @@ pub(crate) fn build_controls(
 
     let up_next_state = Rc::clone(&state);
     let up_next_actions = Rc::new(RefCell::new(Vec::<SidePanelAction>::new()));
-    let chapter_detection = Rc::new(Cell::new(chapter_math::ChapterDetection::default()));
+    let chapter_detection = Rc::new(RefCell::new(ChapterDetector::default()));
     let row_actions = Rc::clone(&up_next_actions);
     let row_toast = Rc::clone(&status_toast);
     let row_parent = window.clone();
@@ -1514,6 +1514,7 @@ pub(crate) fn build_controls(
         side_panel_snapshot,
         side_panel_actions: up_next_actions,
         chapter_detection,
+        chapters_view_cache: RefCell::new(None),
         side_panel_preview_frozen: Rc::new(Cell::new(false)),
         seek_hover_preview,
         thumbnail_sender,

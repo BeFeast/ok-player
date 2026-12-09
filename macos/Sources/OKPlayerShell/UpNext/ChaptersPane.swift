@@ -1,9 +1,9 @@
 import AppKit
 
 /// The Chapters & Bookmarks tab inside the side panel. Renders the session's projected
-/// `ChaptersView` verbatim: embedded chapters with current-chapter highlight, the
-/// session's interval markers for media without chapters (a click seeks there), the
-/// empty state, and persistent named bookmarks with thumbnails.
+/// `ChaptersView` verbatim: embedded chapters with current-chapter highlight, the Detect
+/// chapters section for media without chapters, the session's interval markers (a click
+/// seeks there), the empty state, and persistent named bookmarks with thumbnails.
 final class ChaptersPane: NSView {
     var dispatch: ((Command) -> Void)?
     weak var focusReturn: NSView?
@@ -17,6 +17,8 @@ final class ChaptersPane: NSView {
 
     let scrollView = NSScrollView()
     let chaptersHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
+    let detectionHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
+    let detectionRow = DetectChaptersRowView()
     let markersHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
     let markersCaptionLabel = NSTextField(wrappingLabelWithString: "")
     let emptyBox = EmptyChaptersCardView()
@@ -88,6 +90,10 @@ final class ChaptersPane: NSView {
     private func apply() {
         chaptersHeadingLabel.stringValue = view.chaptersHeading ?? ""
         chaptersHeadingLabel.isHidden = view.chaptersHeading == nil
+
+        detectionHeadingLabel.stringValue = view.detection?.heading ?? ""
+        detectionHeadingLabel.isHidden = view.detection == nil
+        detectionRow.show(view.detection)
 
         emptyLabel.stringValue = view.emptyMessage ?? ""
         emptyBox.isHidden = view.emptyMessage == nil
@@ -277,14 +283,20 @@ final class ChaptersPane: NSView {
 
         addBookmarkButton.target = self
         addBookmarkButton.action = #selector(addBookmarkChosen)
+        detectionRow.onActivate = { [weak self] in
+            self?.dispatch?(.chapters(action: .detectChapters))
+        }
 
+        // The Linux order: chapters, Detect chapters, then the empty state or the markers.
         let views: [NSView] = [
             chaptersHeadingLabel,
             chaptersContainer,
+            detectionHeadingLabel,
+            detectionRow,
+            emptyBox,
             markersHeadingLabel,
             markersCaptionLabel,
             markersContainer,
-            emptyBox,
             bookmarksHeadingLabel,
             privacyBanner,
             errorBanner,
@@ -294,11 +306,14 @@ final class ChaptersPane: NSView {
         for subview in views {
             subview.translatesAutoresizingMaskIntoConstraints = false
             stack.addArrangedSubview(subview)
-            if subview !== chaptersHeadingLabel && subview !== bookmarksHeadingLabel && subview !== markersHeadingLabel {
+            if subview !== chaptersHeadingLabel && subview !== bookmarksHeadingLabel && subview !== markersHeadingLabel
+                && subview !== detectionHeadingLabel {
                 subview.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
         stack.setCustomSpacing(12, after: chaptersContainer)
+        stack.setCustomSpacing(4, after: detectionHeadingLabel)
+        stack.setCustomSpacing(12, after: detectionRow)
         stack.setCustomSpacing(4, after: markersHeadingLabel)
         stack.setCustomSpacing(12, after: markersContainer)
         stack.setCustomSpacing(12, after: emptyBox)
@@ -740,6 +755,95 @@ final class BookmarkThumbView: NSView {
         path.fill()
         UpNextMaterial.tint(0.28).setStroke()
         path.stroke()
+    }
+}
+
+/// The Detect chapters row: the action (title and subtitle) while idle, otherwise the
+/// detection status, which is not clickable.
+final class DetectChaptersRowView: NSView {
+    var onActivate: (() -> Void)?
+    private(set) var row: DetectionRow?
+
+    private let icon = NSImageView()
+    let titleLabel = UpNextMaterial.label(size: 13, weight: .regular, color: UpNextMaterial.ink)
+    let subtitleLabel = UpNextMaterial.label(size: 11, weight: .regular, color: UpNextMaterial.muted)
+    private let labels = NSStackView()
+
+    var canDetect: Bool { row?.canDetect == true }
+
+    init() {
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityIdentifier("detect-chapters-row")
+        icon.contentTintColor = UpNextMaterial.muted
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.maximumNumberOfLines = 2
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 2
+        labels.addArrangedSubview(titleLabel)
+        labels.addArrangedSubview(subtitleLabel)
+        for view in [icon, labels] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            labels.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            labels.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            labels.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            labels.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+        ])
+        show(nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init()") }
+
+    func show(_ next: DetectionRow?) {
+        row = next
+        isHidden = next == nil
+        guard let next else { return }
+        titleLabel.stringValue = next.title
+        subtitleLabel.stringValue = next.subtitle ?? ""
+        subtitleLabel.isHidden = next.subtitle == nil
+        icon.image = UpNextMaterial.symbol(next.canDetect ? "sparkle.magnifyingglass" : "info.circle", size: 13)
+        titleLabel.textColor = next.canDetect ? UpNextMaterial.ink : UpNextMaterial.muted
+        toolTip = next.canDetect ? "Scan the video for scene changes" : nil
+        setAccessibilityRole(next.canDetect ? .button : .staticText)
+        setAccessibilityLabel(next.title)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard canDetect else { return }
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        NSColor.black.withAlphaComponent(0.04).setFill()
+        path.fill()
+        NSColor.black.withAlphaComponent(0.10).setStroke()
+        path.stroke()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if bounds.contains(local) {
+            activate()
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard canDetect else { return false }
+        activate()
+        return true
+    }
+
+    func activate() {
+        guard canDetect else { return }
+        onActivate?()
     }
 }
 

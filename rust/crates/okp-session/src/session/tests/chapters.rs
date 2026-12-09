@@ -298,3 +298,67 @@ fn bookmarks_add_rename_jump_remove_and_honor_private_session() {
     ));
     assert!(chapters_view(&session).bookmarks.is_empty());
 }
+
+#[test]
+fn detect_chapters_resolves_honestly_per_media_item() {
+    let (session, engine) = fake_session();
+    assert!(matches!(
+        session.dispatch(&Command::Chapters {
+            action: ChaptersAction::DetectChapters {},
+        }),
+        DispatchResult::Rejected {
+            reason: RejectReason::NoActiveMedia,
+            ..
+        }
+    ));
+
+    open_local_playing(&session, &engine, "/media/clip.mkv", Vec::new(), 1.0, 8.0);
+    let idle = chapters_view(&session);
+    let row = idle
+        .detection
+        .expect("chapterless media offers Detect chapters");
+    assert_eq!(row.title, "Detect chapters");
+    assert!(row.can_detect);
+    assert_eq!(
+        idle.empty_message.as_deref(),
+        Some("No chapters in this media yet.")
+    );
+
+    assert_eq!(
+        session.dispatch(&Command::Chapters {
+            action: ChaptersAction::DetectChapters {},
+        }),
+        DispatchResult::Chapters {
+            result: ChaptersActionResult::Failed {
+                message: "Scene detection isn't available yet".to_owned(),
+            },
+        }
+    );
+    assert!(
+        take_forwarded(&engine).is_empty(),
+        "detection never touches playback"
+    );
+    let unavailable = chapters_view(&session)
+        .detection
+        .expect("the section stays with its status");
+    assert_eq!(unavailable.title, "Scene detection isn't available yet");
+    assert!(!unavailable.can_detect);
+
+    open_local_playing(&session, &engine, "/media/next.mkv", Vec::new(), 1.0, 8.0);
+    let next = chapters_view(&session).detection.expect("next item");
+    assert_eq!(
+        (next.title.as_str(), next.can_detect),
+        ("Detect chapters", true),
+        "an unavailable result never leaks into the next file"
+    );
+
+    // Back to the first file without detecting on the second: the result stayed with
+    // the earlier visit and does not come back.
+    open_local_playing(&session, &engine, "/media/clip.mkv", Vec::new(), 1.0, 8.0);
+    let back = chapters_view(&session).detection.expect("first item again");
+    assert_eq!(
+        (back.title.as_str(), back.can_detect),
+        ("Detect chapters", true),
+        "a reopened item starts with detection idle"
+    );
+}

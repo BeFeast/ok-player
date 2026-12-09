@@ -201,15 +201,35 @@ extension VerifyRun {
         }
         app.window.contentView?.layoutSubtreeIfNeeded()
 
+        // The Linux empty state (#993): its copy, with Detect chapters above it.
         if !chaptersPane.view.chapters.isEmpty ||
             !chaptersPane.chapterRows.isEmpty ||
             chaptersPane.emptyBox.isHidden ||
-            chaptersPane.emptyLabel.stringValue != "No chapters. Add a bookmark to mark moments." ||
+            chaptersPane.emptyLabel.stringValue != "No chapters in this media yet." ||
+            chaptersPane.detectionHeadingLabel.isHidden ||
+            chaptersPane.detectionHeadingLabel.stringValue != "SCENE DETECTION" ||
+            chaptersPane.detectionRow.isHidden || !chaptersPane.detectionRow.canDetect ||
+            chaptersPane.detectionRow.titleLabel.stringValue != "Detect chapters" ||
+            chaptersPane.detectionRow.subtitleLabel.stringValue != "Scan for scene changes in the background" ||
             chaptersPane.bookmarksHeadingLabel.stringValue != "BOOKMARKS · 0" ||
             chaptersPane.addBookmarkButton.isHidden ||
             app.osc.previousButton.isEnabled ||
             app.osc.nextButton.isEnabled {
             failures.append("chapters_panel:empty_state")
+        }
+
+        // Detect chapters resolves at once to the honest no-engine status, in its row and a
+        // toast, without the bookmark error banner and without touching playback.
+        let pausedAt = snapshot.timePos
+        chaptersPane.detectionRow.activate()
+        let resolved = try await waitUntil(timeout: 3) {
+            self.chaptersPane.detectionRow.titleLabel.stringValue == "Scene detection isn't available yet" &&
+                !self.chaptersPane.detectionRow.canDetect
+        }
+        if !resolved || !chaptersPane.errorBanner.isHidden || snapshot.status != .paused ||
+            abs((snapshot.timePos ?? -1) - (pausedAt ?? -2)) > 0.25 ||
+            chaptersPane.emptyLabel.stringValue != "No chapters in this media yet." {
+            failures.append("chapters_panel:detect_chapters")
         }
     }
 
@@ -452,6 +472,7 @@ extension VerifyRun {
             "bookmarks": chaptersPane.view.bookmarks.map(\.title),
             "bookmark_thumbnails_loaded": chaptersPane.bookmarkRows.filter(\.hasDecodedThumbnail).count,
             "empty_message": chaptersPane.view.emptyMessage as Any,
+            "detection": chaptersPane.view.detection?.title as Any,
             "error_banner": chaptersPane.errorBanner.isHidden ? "" : chaptersPane.errorBanner.text,
         ])
     }
