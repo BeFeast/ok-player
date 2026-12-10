@@ -70,6 +70,17 @@ ln -s "$appdir/AppRun" "$work/okp"
 out="$(env -i PATH="$work/empty:/usr/bin:/bin" HOME="$work" "$work/okp" --open-url "a b's \"c\"" 2>&1)" || true
 expect_launch "symlinked AppRun" "$out"
 
+# 6. An AppRun outside its tree says what it misses instead of failing on an empty exec.
+mkdir -p "$work/stray"
+install -m755 "$APPRUN" "$work/stray/AppRun"
+if out="$(env -i PATH="$work/empty" HOME="$work" "$work/stray/AppRun" 2>&1)"; then
+  fail "stray AppRun exited 0: $out"
+elif [[ "$out" == *"no usr/bin/ok-player in $work/stray"* ]]; then
+  pass "stray AppRun names the missing payload"
+else
+  fail "stray AppRun: $out"
+fi
+
 # Negative control: the generic Velopack AppRun under the same empty PATH.
 cat >"$appdir/AppRun.velopack" <<'GENERIC'
 #!/bin/sh

@@ -148,6 +148,7 @@ warmup=0
 while (( SECONDS - warmup_started < deadline_s )); do
   kill -0 "$app_pid"
   warmup="$(surface_frames "$playing_since")"
+  [[ "$warmup" =~ ^[0-9]+$ ]] || warmup=0
   (( warmup >= 3 )) && break
   sleep 0.25
 done
@@ -167,6 +168,7 @@ window_end="$(monotonic_ns)"
 # Renders inside the window reach the log within the writer's 1 s cadence.
 sleep 1.5
 steady="$(surface_frames "$window_start" "$window_end")"
+[[ "$steady" =~ ^[0-9]+$ ]] || steady=0
 keep_presentation_log
 printf 'position_us_start=%s\nposition_us_end=%s\nwarmup_frames=%s\nwarmup_s=%s\nsteady_frames=%s\n' \
   "$start_position" "$end_position" "$warmup" "$warmup_s" "$steady" | tee "$evidence/playback.txt"

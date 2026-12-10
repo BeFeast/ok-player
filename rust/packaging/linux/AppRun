@@ -11,8 +11,9 @@ else
     self=$0
     if [ -L "$self" ]; then
         for tool in readlink /usr/bin/readlink /bin/readlink; do
-            if command -v "$tool" >/dev/null 2>&1; then
-                resolved=$("$tool" -f -- "$self" 2>/dev/null) && [ -n "$resolved" ] && self=$resolved
+            command -v "$tool" >/dev/null 2>&1 || continue
+            if resolved=$("$tool" -f -- "$self" 2>/dev/null) && [ -n "$resolved" ]; then
+                self=$resolved
                 break
             fi
         done
@@ -22,6 +23,10 @@ else
         *) HERE=. ;;
     esac
     HERE=$(cd -P -- "${HERE:-/}" && pwd -P) || exit 127
+fi
+if [ ! -x "${HERE}/usr/bin/ok-player" ]; then
+    printf 'OK Player: no usr/bin/ok-player in %s (started as %s)\n' "$HERE" "$0" >&2
+    exit 127
 fi
 
 # File-manager thumbnail of the AppImage file itself. Best effort: it needs
