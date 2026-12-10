@@ -366,19 +366,14 @@ pub(crate) fn load_media_path_internal(
                 start,
                 okp_core::history::HistoryOpenIntent::Explicit,
             );
+            // Listing the file's folder can stall on a sleeping network mount or a folder of
+            // thousands of entries, so it never runs here on the UI thread: the session
+            // playlist plays the file at once with itself as the only Up Next item and lists
+            // the folder on a thread of its own; [`poll_playlist`] folds the rest of the
+            // folder in when the listing finishes (#870).
             follow_open(state, PlaylistItem::Local(path));
         }
     }
-}
-
-/// Remember a fresh local open. Listing the file's folder can stall on a sleeping network mount
-/// or a folder of thousands of entries, so it never runs here on the UI thread: the session
-/// playlist plays the file at once with itself as the only Up Next item and lists the folder on
-/// a thread of its own; [`poll_playlist`] folds the rest of the folder in when the listing
-/// finishes (#870).
-pub(crate) fn remember_loaded_media(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    remember_loaded_media_source(state, path.clone());
-    follow_open(state, PlaylistItem::Local(path));
 }
 
 /// Ask the session history before opening `source`: the progress of the media it replaces is
@@ -541,6 +536,7 @@ fn open_intent(chosen: bool) -> okp_core::history::HistoryOpenIntent {
 /// Make a local file the open source: what plays, what History restores, what Retry reloads.
 /// Up Next is the session playlist's. The file was opened without asking the history first
 /// (tests); [`remember_opened_media_source`] is the open path's.
+#[cfg(test)]
 pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
     let start = prepare_history_open(state, &PlaylistItem::Local(path.clone()));
     remember_opened_media_source(
@@ -602,7 +598,9 @@ fn remember_opened_media_source(
     state.last_load_diagnostic = None;
 }
 
-/// Remember a fresh URL open: it plays alone in Up Next.
+/// Remember a fresh URL open the history was not asked about first (tests): it plays alone in
+/// Up Next.
+#[cfg(test)]
 pub(crate) fn remember_loaded_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     remember_loaded_url_source(state, url.clone());
     follow_open(state, PlaylistItem::Url(url));
@@ -698,6 +696,7 @@ pub(crate) fn load_new_source_with_global_subtitle_scale(
 
 /// Make a URL the open source. Up Next is the session playlist's. The URL was opened without
 /// asking the history first (tests); [`remember_opened_url_source`] is the open path's.
+#[cfg(test)]
 pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: String) {
     let start = prepare_history_open(state, &PlaylistItem::Url(url.clone()));
     remember_opened_url_source(
