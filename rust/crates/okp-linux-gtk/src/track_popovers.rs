@@ -277,6 +277,7 @@ pub(crate) fn resolved_player_commands(
         (
             PlayerCommandContext {
                 has_media: has_loaded_media_state(&state),
+                clip_export_available: true,
                 has_local_media: state.current_file.is_some(),
                 has_online_media: matches!(
                     current_history_source(&state),
@@ -631,11 +632,6 @@ fn append_player_command_button(
     surface: PlayerCommandSurface,
 ) {
     let button = player_command_button(command);
-    if command.id == PlayerCommandId::ExportClip {
-        button.set_tooltip_text(Some(&clip_export_placeholder_reason(
-            current_clip_export_eligibility(&state),
-        )));
-    }
     let activate_popover = popover.clone();
     let activate_parent = parent.clone();
     let activate_reach = reach.clone();
@@ -949,7 +945,10 @@ pub(crate) fn dispatch_player_command_action(
             popover.popdown();
             copy_frame_to_clipboard(state, status_toast);
         }
-        Id::ExportClip => {}
+        Id::ExportClip => {
+            popover.popdown();
+            open_clip_export_dialog(parent, Rc::clone(state), Rc::clone(status_toast));
+        }
         Id::PrivateSession => {
             popover.popdown();
             toggle_private_session(state, status_toast);
@@ -981,82 +980,6 @@ pub(crate) fn dispatch_player_command_action(
         | Id::FillScreen
         | Id::Deinterlace
         | Id::ResetVideo => unreachable!("video geometry commands dispatch above"),
-    }
-}
-
-pub(crate) fn current_clip_export_eligibility(
-    state: &Rc<RefCell<PlayerState>>,
-) -> ClipExportEligibility {
-    if let Some(preview) = clip_export_preview_eligibility() {
-        return preview;
-    }
-
-    let ab_loop = state.borrow().ab_loop;
-    let tooling = if find_executable("ffmpeg").is_some() {
-        ClipExportTooling::Available
-    } else {
-        ClipExportTooling::MissingFfmpeg
-    };
-    clip_export::clip_export_eligibility(ab_loop.a, ab_loop.b, tooling, ClipExportLimits::default())
-}
-
-pub(crate) fn clip_export_preview_eligibility() -> Option<ClipExportEligibility> {
-    let state = env::var("OKP_CLIP_EXPORT_PREVIEW_STATE").ok()?;
-    let limits = ClipExportLimits::default();
-    match state.as_str() {
-        "no-selection" => Some(ClipExportEligibility::NoSelection),
-        "invalid-range" => Some(ClipExportEligibility::InvalidRange),
-        "too-short" => Some(ClipExportEligibility::SelectionTooShort {
-            duration_seconds: limits.min_seconds / 2.0,
-            min_seconds: limits.min_seconds,
-        }),
-        "too-long" => Some(ClipExportEligibility::SelectionTooLong {
-            duration_seconds: limits.max_seconds + 1.0,
-            max_seconds: limits.max_seconds,
-        }),
-        "missing-tooling" => Some(ClipExportEligibility::MissingTooling),
-        "ready" => Some(ClipExportEligibility::Ready(
-            okp_core::clip_export::ClipExportSelection {
-                start_seconds: 12.0,
-                end_seconds: 42.0,
-            },
-        )),
-        _ => None,
-    }
-}
-
-pub(crate) fn clip_export_placeholder_reason(eligibility: ClipExportEligibility) -> String {
-    match eligibility {
-        ClipExportEligibility::NoSelection => "Set both A and B to prepare export".to_owned(),
-        ClipExportEligibility::InvalidRange => "Set B after A".to_owned(),
-        ClipExportEligibility::SelectionTooShort { min_seconds, .. } => {
-            format!("Select at least {}", export_limit_label(min_seconds))
-        }
-        ClipExportEligibility::SelectionTooLong { max_seconds, .. } => {
-            format!("Select {} or less", export_limit_label(max_seconds))
-        }
-        ClipExportEligibility::MissingTooling => "Install FFmpeg to export".to_owned(),
-        ClipExportEligibility::Ready(selection) => format!(
-            "Selection ready ({}); encoder not enabled",
-            time_code::format_clock(selection.duration_seconds())
-        ),
-    }
-}
-
-pub(crate) fn export_limit_label(seconds: f64) -> String {
-    if seconds >= 60.0 && seconds % 60.0 == 0.0 {
-        let minutes = seconds / 60.0;
-        format!(
-            "{} {}",
-            minutes as u64,
-            if minutes == 1.0 { "minute" } else { "minutes" }
-        )
-    } else {
-        format!(
-            "{} {}",
-            seconds as u64,
-            if seconds == 1.0 { "second" } else { "seconds" }
-        )
     }
 }
 

@@ -346,6 +346,8 @@ pub struct PlayerCommandContext {
     pub compact_mode: bool,
     pub fullscreen: bool,
     pub video_geometry: VideoGeometry,
+    /// The shell can export clips (it has the Export Clip window).
+    pub clip_export_available: bool,
 }
 
 impl Default for PlayerCommandContext {
@@ -364,6 +366,7 @@ impl Default for PlayerCommandContext {
             compact_mode: false,
             fullscreen: false,
             video_geometry: VideoGeometry::default(),
+            clip_export_available: false,
         }
     }
 }
@@ -832,7 +835,7 @@ fn resolve_command(
         Id::SaveVideo => context.has_online_media,
         Id::SavePlaylist => context.playlist_count > 0,
         Id::FitWindowToMedia => context.has_video_geometry,
-        Id::ExportClip => false,
+        Id::ExportClip => context.clip_export_available && context.has_media,
         _ if geometry.is_some() => geometry.is_some_and(|action| {
             context
                 .video_geometry
@@ -989,6 +992,39 @@ mod tests {
     }
 
     #[test]
+    fn export_clip_is_enabled_only_where_the_shell_can_export_and_media_is_loaded() {
+        let resolve = |context: PlayerCommandContext| {
+            resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
+                .into_iter()
+                .find(|command| command.id == PlayerCommandId::ExportClip)
+                .unwrap()
+                .enabled
+        };
+        assert!(!resolve(PlayerCommandContext {
+            has_media: true,
+            has_local_media: true,
+            ..PlayerCommandContext::default()
+        }));
+        assert!(!resolve(PlayerCommandContext {
+            clip_export_available: true,
+            ..PlayerCommandContext::default()
+        }));
+        assert!(resolve(PlayerCommandContext {
+            has_media: true,
+            has_local_media: true,
+            clip_export_available: true,
+            ..PlayerCommandContext::default()
+        }));
+        // Online media keeps the row: the window explains why it cannot be exported.
+        assert!(resolve(PlayerCommandContext {
+            has_media: true,
+            has_online_media: true,
+            clip_export_available: true,
+            ..PlayerCommandContext::default()
+        }));
+    }
+
+    #[test]
     fn more_and_context_resolve_to_exact_registry_parity() {
         let context = PlayerCommandContext {
             has_media: true,
@@ -1008,6 +1044,7 @@ mod tests {
                 fill_screen: true,
                 ..VideoGeometry::default()
             },
+            clip_export_available: true,
         };
         let resolve = |surface| {
             resolve_player_commands(surface, context, |action| {

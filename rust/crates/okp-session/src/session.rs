@@ -47,7 +47,9 @@ use crate::audio_settings::{self, AudioSettingsAction, AudioState};
 use crate::chapters::{
     self, ChapterDetector, ChaptersAction, ChaptersActionResult, ChaptersView, DetectOutcome,
 };
-use crate::clip_export::{ClipExportAction, ClipExportActionResult, SessionClipExport};
+use crate::clip_export::{
+    ClipExportAction, ClipExportActionResult, ClipExportSource, SessionClipExport,
+};
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation};
@@ -1193,7 +1195,7 @@ impl Session {
                 format,
             } => self.with_refreshed_state(|state, snapshot| QueryResult::ClipExport {
                 view: state.clip_export.view(
-                    snapshot,
+                    &ClipExportSource::from_snapshot(snapshot),
                     state.ab_loop,
                     start_text.as_deref(),
                     end_text.as_deref(),
@@ -2926,7 +2928,7 @@ impl State {
                 destination,
             } => {
                 let res = self.clip_export.start(
-                    &snapshot,
+                    &ClipExportSource::from_snapshot(&snapshot),
                     *start_seconds,
                     *end_seconds,
                     *format,

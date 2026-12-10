@@ -4857,45 +4857,6 @@ fn ab_loop_message_describes_cycle_state() {
 }
 
 #[test]
-fn clip_export_placeholder_explains_every_eligibility_state() {
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::NoSelection),
-        "Set both A and B to prepare export"
-    );
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::InvalidRange),
-        "Set B after A"
-    );
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::SelectionTooShort {
-            duration_seconds: 0.5,
-            min_seconds: 1.0,
-        }),
-        "Select at least 1 second"
-    );
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::SelectionTooLong {
-            duration_seconds: 301.0,
-            max_seconds: 300.0,
-        }),
-        "Select 5 minutes or less"
-    );
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::MissingTooling),
-        "Install FFmpeg to export"
-    );
-    assert_eq!(
-        clip_export_placeholder_reason(ClipExportEligibility::Ready(
-            okp_core::clip_export::ClipExportSelection {
-                start_seconds: 12.0,
-                end_seconds: 42.0,
-            }
-        )),
-        "Selection ready (00:30); encoder not enabled"
-    );
-}
-
-#[test]
 fn audio_device_restore_skips_auto_or_blank_devices() {
     assert!(!should_restore_audio_device(""));
     assert!(!should_restore_audio_device("  "));
