@@ -830,9 +830,10 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         let frame = NSRect(x: x, y: panel.frame.maxY + 10, width: width, height: 36)
         volumeCapsule.frame = convert(frame, to: volumeCapsule.superview)
         volumeSlider.frame = NSRect(x: 8, y: 3, width: 136, height: 30)
-        // The number ends where the `%` starts, so the unit sits right beside it.
-        volumeReadout.frame = NSRect(x: 144, y: 8, width: 44, height: 20)
-        volumeReadout.unit.frame = NSRect(x: 186, y: 8, width: 14, height: 20)
+        // The number ends where the `%` starts, so the unit sits right beside it;
+        // the two cells' text insets keep the gap. 42 points still fit `130.0`.
+        volumeReadout.frame = NSRect(x: 144, y: 8, width: 42, height: 20)
+        volumeReadout.unit.frame = NSRect(x: 186, y: 8, width: 16, height: 20)
     }
 
     private static func symbol(_ name: String, _ label: String) -> NSImage? {

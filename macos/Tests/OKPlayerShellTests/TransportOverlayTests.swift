@@ -297,7 +297,9 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertFalse(field.stringValue.hasSuffix("%"))
         XCTAssertEqual(field.unit.stringValue, shown.unit)
         XCTAssertTrue(field.unit.isDescendant(of: overlay.volumeCapsule))
-        XCTAssertEqual(field.frame.maxX, field.unit.frame.minX, accuracy: 3, "the unit is right beside the number")
+        XCTAssertEqual(field.frame.maxX, field.unit.frame.minX, "the unit starts where the number ends")
+        let widest = ("130.0" as NSString).size(withAttributes: [.font: field.font!]).width
+        XCTAssertLessThanOrEqual(widest, field.frame.width - 4, "the widest value fits beside the unit")
     }
 
     func testEnteringTheExactVolumeSelectsItAndTypingIsFilteredToANumber() throws {
