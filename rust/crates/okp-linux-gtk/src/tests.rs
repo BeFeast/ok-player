@@ -4737,6 +4737,50 @@ fn lyrics_surface_gates_on_local_audio_only() {
 }
 
 #[test]
+fn a_fetched_sheet_names_where_it_came_from_and_local_or_status_views_do_not() {
+    // The badge beside LYRICS says LRCLIB for a sheet the lookup fetched and CACHED for one an
+    // earlier lookup stored, as macOS does; a sidecar sheet and every status view carry none.
+    let view = |state, origin| LyricsLookupView {
+        source: None,
+        generation: 1,
+        header: "LYRICS".to_owned(),
+        state,
+        origin,
+        message: None,
+        detail: None,
+        lines: Vec::new(),
+        active_index: None,
+        lookup_in_flight: false,
+        can_lookup_online: false,
+        private_session: false,
+    };
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::Synced, LyricsSourceKind::LrclibExact)),
+        Some("LRCLIB")
+    );
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::Plain, LyricsSourceKind::LrclibSearch)),
+        Some("LRCLIB")
+    );
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::Synced, LyricsSourceKind::Cache)),
+        Some("CACHED")
+    );
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::Synced, LyricsSourceKind::Sidecar)),
+        None
+    );
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::NotFound, LyricsSourceKind::None)),
+        None
+    );
+    assert_eq!(
+        lyrics_origin_badge(&view(LyricsLookupState::Loading, LyricsSourceKind::LrclibExact)),
+        None
+    );
+}
+
+#[test]
 fn sidecar_lyrics_next_to_audio_parse_as_a_synced_sheet() {
     // A local audio file with a matching `.lrc` resolves to synchronized lyrics (the shell's
     // discover → parse expression, end to end on disk).

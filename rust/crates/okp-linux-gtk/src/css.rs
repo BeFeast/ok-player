@@ -1414,6 +1414,48 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 500;
         }
 
+        .okp-lyrics-empty-detail {
+            color: rgba(255, 255, 255, 0.40);
+            font-size: 12.5px;
+        }
+
+        .okp-lyrics-origin {
+            margin-bottom: 6px;
+            padding: 1px 7px;
+            border-radius: 6px;
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.56);
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 1px;
+        }
+
+        button.okp-lyrics-action {
+            min-height: 32px;
+            margin-top: 8px;
+            padding: 6px 16px;
+            border-radius: 7px;
+            box-shadow: none;
+            font-size: 12px;
+            font-weight: 650;
+        }
+
+        button.okp-lyrics-action.is-primary {
+            background: @okp_dark_accent;
+            border: 1px solid @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        button.okp-lyrics-action.is-primary:hover {
+            background: @okp_dark_accent_hover;
+        }
+
+        button.okp-lyrics-action.is-secondary {
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            color: rgba(255, 255, 255, 0.88);
+        }
+
         .okp-chrome-revealer {
             opacity: 1;
             transform: translate(0, 0);

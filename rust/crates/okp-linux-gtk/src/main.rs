@@ -65,7 +65,8 @@ use okp_session::chapters::{
     DetectionRow, IntervalMarkerRow,
 };
 use okp_session::lyrics::{
-    LyricsLineView, LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
+    LyricsAction, LyricsLineView, LyricsLookupState, LyricsLookupView, LyricsSourceKind,
+    LyricsState, LyricsView, SessionLyrics, project_local as project_local_lyrics,
 };
 use okp_session::media_info::{MediaInfoInput, MediaInfoSheet, SheetSection, TrackGroup, TrackRow};
 use okp_session::playlist::{
