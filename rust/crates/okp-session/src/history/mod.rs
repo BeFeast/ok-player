@@ -93,6 +93,36 @@ pub(crate) struct Report<'a> {
     pub(crate) title: Option<&'a str>,
 }
 
+/// What the engine reports about the current media, in the terms the history
+/// rules use: one shape for the session (read from its state machine) and for a
+/// shell that drives its own engine ([`ShellHistory::refresh`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EngineReport {
+    /// The current media has just finished loading.
+    pub loaded: bool,
+    pub status: PlaybackStatus,
+    pub time_pos: Option<f64>,
+    pub duration: Option<f64>,
+    /// Why the current media ended, once it has (`status` is `Ended`).
+    pub end_reason: Option<EndReason>,
+    /// The end of file that ended the current media carried an error.
+    pub end_failed: bool,
+    /// The title progress writes carry for the current media, when known; the
+    /// last one given stands until another is.
+    pub title: Option<HistoryTitleUpdate>,
+}
+
+/// What following the current media asks of the caller.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Followed {
+    /// The media has just loaded: apply these remembered choices to it.
+    pub apply: Option<Preferences>,
+    /// It was watched to the end and is now marked finished. Holds the duration
+    /// its entry keeps, or `None` when no entry changed (a private session, a
+    /// source never listed).
+    pub finished: Option<Option<f64>>,
+}
+
 /// The media the history follows: the one the last accepted open named.
 struct Current {
     source: PlaylistItem,
@@ -104,23 +134,21 @@ struct Current {
     file_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
-    /// The engine's title for it.
-    title: Option<String>,
+    /// The title a progress write carries.
+    title: HistoryTitleUpdate,
     last_saved: Instant,
     /// Its end has been recorded; nothing more is saved for it.
     ended: bool,
 }
 
-impl Current {
-    /// The title a progress write carries: the engine's title for a URL; a
-    /// local file keeps whatever the history already holds.
-    fn title_update(&self) -> HistoryTitleUpdate {
-        match (&self.source, &self.title) {
-            (PlaylistItem::Url(url), Some(title)) if !title.trim().is_empty() && title != url => {
-                HistoryTitleUpdate::Set(title.clone())
-            }
-            _ => HistoryTitleUpdate::Preserve,
+/// The title a progress write carries for the engine's `title`: the engine's
+/// title for a URL; a local file keeps whatever the history already holds.
+fn engine_title_update(source: &PlaylistItem, title: &str) -> HistoryTitleUpdate {
+    match source {
+        PlaylistItem::Url(url) if !title.trim().is_empty() && title != url => {
+            HistoryTitleUpdate::Set(title.to_owned())
         }
+        _ => HistoryTitleUpdate::Preserve,
     }
 }
 
@@ -220,33 +248,94 @@ impl SessionHistory {
         command: &'c Command,
         queue: &mut Coalescer,
     ) -> Cow<'c, Command> {
-        self.prepared_resume = None;
-        if matches!(command, Command::Open { .. }) {
-            self.save_progress(queue, Instant::now());
-        }
         let Command::Open {
             source,
-            resume_from: None,
+            resume_from,
             audio_track,
             subtitle_track,
         } = command
         else {
+            self.prepared_resume = None;
             return Cow::Borrowed(command);
         };
-        let Some(position) = self
-            .store
-            .restore_for_open(&source.to_item(), self.private_session, self.resume_enabled)
-            .resume_from
-        else {
+        let Some(position) = self.prepare_open(&source.to_item(), *resume_from, queue) else {
             return Cow::Borrowed(command);
         };
-        self.prepared_resume = Some(position);
         Cow::Owned(Command::Open {
             source: source.clone(),
             resume_from: Some(position),
             audio_track: *audio_track,
             subtitle_track: *subtitle_track,
         })
+    }
+
+    /// Get ready to open `source`: save the progress of the media it replaces,
+    /// and say where it starts when `start` names no position. That is the
+    /// remembered position, if the resume rule allows it and the private session
+    /// is off; it is announced (`resumed`) once the media has loaded.
+    pub(crate) fn prepare_open(
+        &mut self,
+        source: &PlaylistItem,
+        start: Option<f64>,
+        queue: &mut Coalescer,
+    ) -> Option<f64> {
+        self.prepared_resume = None;
+        self.save_progress(queue, Instant::now());
+        if start.is_some() {
+            return None;
+        }
+        let position = self
+            .store
+            .restore_for_open(source, self.private_session, self.resume_enabled)
+            .resume_from?;
+        self.prepared_resume = Some(position);
+        Some(position)
+    }
+
+    /// Follow an open of `source` the engine was handed (`accepted`) or that
+    /// failed: the history now follows `source`, or nothing. Returns the choices
+    /// remembered for it; the rest of them are applied once it has loaded.
+    pub(crate) fn open_dispatched(
+        &mut self,
+        source: PlaylistItem,
+        accepted: bool,
+        intent: HistoryOpenIntent,
+    ) -> Option<Preferences> {
+        let resumed_at = self.prepared_resume.take();
+        // `prepare_open` saved the progress of the media this replaces.
+        self.current = None;
+        if !accepted {
+            return None;
+        }
+        self.store.begin_source_open(&source, intent);
+        let remembered = self
+            .store
+            .restore_for_open(&source, self.private_session, self.resume_enabled)
+            .choices;
+        self.current = Some(Current {
+            source,
+            loaded: false,
+            resumed_at,
+            file_choices: remembered.clone(),
+            sample: None,
+            title: HistoryTitleUpdate::Preserve,
+            last_saved: Instant::now(),
+            ended: false,
+        });
+        remembered
+    }
+
+    /// Record a choice the user made for the media the history follows (a
+    /// track, a delay, the speed). It is written with the next save, not now: a
+    /// slider or a held key sends many.
+    pub(crate) fn record_choice(&mut self, choice: Preferences, now: Instant) {
+        if let Some(current) = &self.current {
+            self.store
+                .record_source_preferences(&current.source, choice, self.private_session);
+            if self.store.is_dirty() {
+                self.unsaved_since.get_or_insert(now);
+            }
+        }
     }
 
     /// Follow up a command the state machine accepted. `forwarded` says whether
@@ -260,17 +349,24 @@ impl SessionHistory {
         engine: &dyn Engine,
         queue: &mut Coalescer,
     ) {
-        let resumed_at = self.prepared_resume.take();
+        if let Command::Open { source, .. } = command {
+            let remembered = self.open_dispatched(source.to_item(), forwarded, intent);
+            // Volume and speed are engine-global, so they can be set before the
+            // media loads and it starts with them.
+            if let Some(remembered) = remembered {
+                if let Some(volume) = remembered.volume.filter(|volume| volume.is_finite()) {
+                    forward(engine, &Command::SetVolume { volume }, queue);
+                }
+                if let Some(speed) = remembered.speed.filter(|speed| speed.is_finite()) {
+                    forward(engine, &Command::SetSpeed { speed }, queue);
+                }
+            }
+            return;
+        }
+        self.prepared_resume = None;
         let now = Instant::now();
         let choice = match command {
-            Command::Open { source, .. } => {
-                // `prepare` saved the progress of the media this replaces.
-                self.current = None;
-                if forwarded {
-                    self.opened(source.to_item(), resumed_at, intent, engine, queue, now);
-                }
-                return;
-            }
+            Command::Open { .. } => return,
             Command::Close {} => {
                 self.save_progress(queue, now);
                 self.current = None;
@@ -356,12 +452,8 @@ impl SessionHistory {
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next
         // save, not now: a slider or a held key sends many.
-        if forwarded && let Some(current) = &self.current {
-            self.store
-                .record_source_preferences(&current.source, choice, self.private_session);
-            if self.store.is_dirty() {
-                self.unsaved_since.get_or_insert(now);
-            }
+        if forwarded {
+            self.record_choice(choice, now);
         }
     }
 
@@ -410,42 +502,6 @@ impl SessionHistory {
         }
     }
 
-    fn opened(
-        &mut self,
-        source: PlaylistItem,
-        resumed_at: Option<f64>,
-        intent: HistoryOpenIntent,
-        engine: &dyn Engine,
-        queue: &mut Coalescer,
-        now: Instant,
-    ) {
-        self.store.begin_source_open(&source, intent);
-        let remembered = self
-            .store
-            .restore_for_open(&source, self.private_session, self.resume_enabled)
-            .choices;
-        if let Some(remembered) = &remembered {
-            // Volume and speed are engine-global, so they can be set before the
-            // media loads and it starts with them.
-            if let Some(volume) = remembered.volume.filter(|volume| volume.is_finite()) {
-                forward(engine, &Command::SetVolume { volume }, queue);
-            }
-            if let Some(speed) = remembered.speed.filter(|speed| speed.is_finite()) {
-                forward(engine, &Command::SetSpeed { speed }, queue);
-            }
-        }
-        self.current = Some(Current {
-            source,
-            loaded: false,
-            resumed_at,
-            file_choices: remembered,
-            sample: None,
-            title: None,
-            last_saved: now,
-            ended: false,
-        });
-    }
-
     /// Fold in the session state after the engine's latest report, collect
     /// what the writer did, and save if a change has waited long enough.
     pub(crate) fn refresh(
@@ -456,37 +512,67 @@ impl SessionHistory {
         queue: &mut Coalescer,
         now: Instant,
     ) {
+        let snapshot = machine.snapshot();
+        let title = match (&self.current, report.title) {
+            (Some(current), Some(title)) => Some(engine_title_update(&current.source, title)),
+            _ => None,
+        };
+        let observed = EngineReport {
+            loaded: report.loaded,
+            status: snapshot.status,
+            time_pos: snapshot.time_pos,
+            duration: snapshot.duration,
+            end_reason: snapshot.end_reason,
+            end_failed: report.end_failed,
+            title,
+        };
+        let followed = self.observe(observed, queue, now);
+        if let Some(choices) = followed.apply {
+            apply_file_choices(&choices, &snapshot.tracks, engine, queue);
+        }
+    }
+
+    /// Collect what the writer did, follow the current media through what the
+    /// engine reports, and save if a change has waited long enough. The shared
+    /// half of [`SessionHistory::refresh`] and [`ShellHistory::refresh`].
+    pub(crate) fn observe(
+        &mut self,
+        observed: EngineReport,
+        queue: &mut Coalescer,
+        now: Instant,
+    ) -> Followed {
         self.collect(queue);
-        self.follow_current(report, machine, engine, queue, now);
+        let followed = self.follow_current(observed, queue, now);
         if self.next_save().is_some_and(|due| now >= due) {
             self.flush(queue);
         }
+        followed
     }
 
     fn follow_current(
         &mut self,
-        report: Report<'_>,
-        machine: &PlayerMachine,
-        engine: &dyn Engine,
+        observed: EngineReport,
         queue: &mut Coalescer,
         now: Instant,
-    ) {
-        let Report {
+    ) -> Followed {
+        let EngineReport {
             loaded,
+            status,
+            time_pos,
+            duration,
+            end_reason,
             end_failed,
             title,
-        } = report;
+        } = observed;
+        let mut followed = Followed::default();
         let private_session = self.private_session;
         let Some(current) = self.current.as_mut() else {
-            return;
+            return followed;
         };
-        let snapshot = machine.snapshot();
         if loaded && !current.loaded {
             current.loaded = true;
             current.last_saved = now;
-            if let Some(choices) = current.file_choices.take() {
-                apply_file_choices(&choices, &snapshot.tracks, engine, queue);
-            }
+            followed.apply = current.file_choices.take();
             if let Some(position) = current.resumed_at.take() {
                 queue.push(Event::History {
                     event: HistoryEvent::Resumed { position },
@@ -495,37 +581,33 @@ impl SessionHistory {
                     text: crate::status::resumed_notice(position),
                 });
             }
-            current.title = title.map(str::to_owned);
+            current.title = title.unwrap_or(HistoryTitleUpdate::Preserve);
             if matches!(current.source, PlaylistItem::Url(_)) {
                 // A live stream may never report a duration, so a URL is recorded
                 // as soon as it opens rather than at its first progress save.
-                let update = current.title_update();
-                self.store.record_source_opened(
-                    &current.source,
-                    snapshot.duration,
-                    private_session,
-                    update,
-                );
+                let update = current.title.clone();
+                self.store
+                    .record_source_opened(&current.source, duration, private_session, update);
                 self.flush(queue);
             }
-            return;
+            return followed;
         }
         if !current.loaded || current.ended {
-            return;
+            return followed;
         }
-        if title.is_some() {
-            current.title = title.map(str::to_owned);
+        if let Some(title) = title {
+            current.title = title;
         }
-        match snapshot.status {
+        match status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
-                if let (Some(position), Some(duration)) = (snapshot.time_pos, snapshot.duration)
+                if let (Some(position), Some(duration)) = (time_pos, duration)
                     && position.is_finite()
                     && duration.is_finite()
                     && duration > 0.0
                 {
                     current.sample = Some((position, duration));
                 }
-                if snapshot.status == PlaybackStatus::Playing
+                if status == PlaybackStatus::Playing
                     && now >= current.last_saved + PROGRESS_SAVE_INTERVAL
                 {
                     self.save_progress(queue, now);
@@ -534,11 +616,12 @@ impl SessionHistory {
             PlaybackStatus::Ended => {
                 // Judged by the end of file itself: the machine's last error may
                 // be any earlier failure, such as a refused seek.
-                let watched_to_the_end = snapshot.end_reason == Some(EndReason::Eof) && !end_failed;
+                let watched_to_the_end = end_reason == Some(EndReason::Eof) && !end_failed;
                 if watched_to_the_end {
                     current.ended = true;
                     let source = current.source.clone();
-                    self.store.mark_source_finished(&source, private_session);
+                    followed.finished =
+                        Some(self.store.mark_source_finished(&source, private_session));
                     self.flush(queue);
                 } else {
                     self.save_progress(queue, now);
@@ -549,6 +632,7 @@ impl SessionHistory {
             }
             PlaybackStatus::Idle | PlaybackStatus::Opening => {}
         }
+        followed
     }
 
     /// Save the current media's progress and everything else unsaved because
@@ -566,7 +650,7 @@ impl SessionHistory {
         if let Some(current) = self.current.as_mut() {
             current.last_saved = now;
             if current.loaded && !current.ended {
-                let title = current.title_update();
+                let title = current.title.clone();
                 self.store.record_sample(
                     &current.source,
                     current.sample,

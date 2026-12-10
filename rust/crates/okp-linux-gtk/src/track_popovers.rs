@@ -2455,10 +2455,6 @@ pub(crate) fn drain_mpv_events(
             }
             MpvEvent::FileLoaded { video_dimensions } => {
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
-                try_pending_audio_device_restore(state);
-                try_pending_playback_preferences(state);
-                // Companion launch hints win over remembered track preferences for this open only.
-                try_pending_launch_tracks(state);
                 // The source is loaded; its first frame can arrive later at PlaybackRestart.
                 // `Failed` here can only come from a failure libmpv confirmed
                 // (an `EndFile` error, or EOF carrying a codec diagnostic):
@@ -2466,19 +2462,25 @@ pub(crate) fn drain_mpv_events(
                 // and a decoder log message no longer fails a source at all. So
                 // leave a confirmed failure standing rather than letting a late
                 // `FileLoaded` erase its diagnostic.
-                let record_url_open = {
+                let loaded = {
                     let mut state = state.borrow_mut();
                     if state.media_load_state != network_media::MediaLoadState::Failed {
                         state.media_load_state = network_media::MediaLoadState::Playing;
                         state.last_load_diagnostic = None;
-                        state.current_url.is_some()
+                        true
                     } else {
                         false
                     }
                 };
-                if record_url_open {
-                    record_successful_url_open(state);
+                if loaded {
+                    // The session history follows the loaded media and hands back the
+                    // choices remembered for it.
+                    history_media_loaded(state);
                 }
+                try_pending_audio_device_restore(state);
+                try_pending_playback_preferences(state);
+                // Companion launch hints win over remembered track preferences for this open only.
+                try_pending_launch_tracks(state);
                 if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some() {
                     eprintln!("idle-return-smoke: file-loaded");
                 }

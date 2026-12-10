@@ -1,5 +1,5 @@
 use super::*;
-use okp_session::history::OpenRestore;
+use okp_session::history::EngineReport;
 
 pub(crate) const fn select_codec_environment(
     native_fedora_rpm: bool,
@@ -170,6 +170,8 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
 /// listing is wanted any more, nor a chooser or drop open still being read.
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
+    // The history saves where it was and follows nothing.
+    state.history.close();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
     }
@@ -251,7 +253,8 @@ fn load_media_url_with_intent(
         return;
     }
 
-    save_current_progress(state);
+    let source = PlaylistItem::Url(url.clone());
+    let start = prepare_history_open(state, &source);
 
     let result = {
         let state = state.borrow();
@@ -259,28 +262,13 @@ fn load_media_url_with_intent(
     };
 
     match result {
-        Some(Ok(())) => {
-            let source = PlaylistItem::Url(url.clone());
-            remember_loaded_url(state, url.clone());
-            state
-                .borrow_mut()
-                .history
-                .begin_source_open(&source, intent);
-            if arm_replay {
-                arm_replay_cache_candidate(state, url);
-            }
-        }
         Some(Err(error)) => {
+            history_open_refused(state, source);
             eprintln!("Failed to load URL '{url}': {error}");
             set_load_failure(state, url, format!("libmpv error {error}"));
         }
-        None => {
-            let source = PlaylistItem::Url(url.clone());
-            remember_loaded_url(state, url.clone());
-            state
-                .borrow_mut()
-                .history
-                .begin_source_open(&source, intent);
+        Some(Ok(())) | None => {
+            remember_opened_url(state, url.clone(), start, intent);
             if arm_replay {
                 arm_replay_cache_candidate(state, url);
             }
@@ -315,7 +303,8 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return true;
     };
 
-    save_current_progress(state);
+    let source = PlaylistItem::Url(url.clone());
+    let start = prepare_history_open(state, &source);
     let path = cached.path.clone();
     let result = {
         let state = state.borrow();
@@ -328,8 +317,12 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return true;
     }
 
-    let source = PlaylistItem::Url(url.clone());
-    remember_loaded_url(state, url.clone());
+    remember_opened_url(
+        state,
+        url,
+        start,
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
     {
         let mut state = state.borrow_mut();
         if let Some(mpv) = state.mpv.as_ref() {
@@ -337,9 +330,6 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         }
         state.replay_engine_path = Some(path);
         state.replay_cache_pin = Some(cached.pin);
-        state
-            .history
-            .begin_source_open(&source, okp_core::history::HistoryOpenIntent::Explicit);
     }
     true
 }
@@ -354,8 +344,9 @@ pub(crate) fn load_media_path_internal(
     }
     if save_previous {
         note_window_open(state);
-        save_current_progress(state);
     }
+    let source = PlaylistItem::Local(path.clone());
+    let start = prepare_history_open(state, &source);
 
     let result = {
         let state = state.borrow();
@@ -363,37 +354,52 @@ pub(crate) fn load_media_path_internal(
     };
 
     match result {
-        Some(Ok(())) => {
-            let source = PlaylistItem::Local(path.clone());
-            remember_loaded_media(state, path);
-            state
-                .borrow_mut()
-                .history
-                .begin_source_open(&source, okp_core::history::HistoryOpenIntent::Explicit);
-        }
         Some(Err(error)) => {
+            history_open_refused(state, source);
             eprintln!("Failed to load media '{}': {error}", path.display());
             set_local_load_failure(state, path, format!("libmpv error {error}"));
         }
-        None => {
-            let source = PlaylistItem::Local(path.clone());
-            remember_loaded_media(state, path);
-            state
-                .borrow_mut()
-                .history
-                .begin_source_open(&source, okp_core::history::HistoryOpenIntent::Explicit);
+        Some(Ok(())) | None => {
+            remember_opened_media_source(
+                state,
+                path.clone(),
+                start,
+                okp_core::history::HistoryOpenIntent::Explicit,
+            );
+            // Listing the file's folder can stall on a sleeping network mount or a folder of
+            // thousands of entries, so it never runs here on the UI thread: the session
+            // playlist plays the file at once with itself as the only Up Next item and lists
+            // the folder on a thread of its own; [`poll_playlist`] folds the rest of the
+            // folder in when the listing finishes (#870).
+            follow_open(state, PlaylistItem::Local(path));
         }
     }
 }
 
-/// Remember a fresh local open. Listing the file's folder can stall on a sleeping network mount
-/// or a folder of thousands of entries, so it never runs here on the UI thread: the session
-/// playlist plays the file at once with itself as the only Up Next item and lists the folder on
-/// a thread of its own; [`poll_playlist`] folds the rest of the folder in when the listing
-/// finishes (#870).
-pub(crate) fn remember_loaded_media(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    remember_loaded_media_source(state, path.clone());
-    follow_open(state, PlaylistItem::Local(path));
+/// Ask the session history before opening `source`: the progress of the media it replaces is
+/// saved, and the position it starts at comes back (the remembered one, unless a launch names
+/// its own start).
+pub(crate) fn prepare_history_open(
+    state: &Rc<RefCell<PlayerState>>,
+    source: &PlaylistItem,
+) -> Option<f64> {
+    let mut state = state.borrow_mut();
+    let start = state
+        .next_launch_directives
+        .as_ref()
+        .and_then(|directives| directives.resume_seconds)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+    let resume_enabled = state.settings.resume_enabled();
+    state.history.prepare(source, start, resume_enabled)
+}
+
+/// The engine refused `source`: the history follows nothing now.
+fn history_open_refused(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) {
+    state.borrow_mut().history.dispatched(
+        source,
+        false,
+        okp_core::history::HistoryOpenIntent::Automatic,
+    );
 }
 
 /// An open the playlist did not plan (History, a link, the launch of one file) replaces Up Next.
@@ -496,9 +502,8 @@ fn load_media_path_source(
     if !is_media_path(&path) {
         return false;
     }
-    if save_previous {
-        save_current_progress(state);
-    }
+    let source = PlaylistItem::Local(path.clone());
+    let start = prepare_history_open(state, &source);
 
     let result = {
         let state = state.borrow();
@@ -506,39 +511,59 @@ fn load_media_path_source(
     };
 
     match result {
-        Some(Ok(())) => {
-            remember_loaded_media_source(state, path);
-            true
-        }
         Some(Err(error)) => {
+            history_open_refused(state, source);
             eprintln!("Failed to load media '{}': {error}", path.display());
             set_local_load_failure(state, path, format!("libmpv error {error}"));
             false
         }
-        None => {
-            remember_loaded_media_source(state, path);
+        Some(Ok(())) | None => {
+            remember_opened_media_source(state, path, start, open_intent(save_previous));
             true
         }
     }
 }
 
+/// A user's choice reopens a source History hid; an automatic advance does not.
+fn open_intent(chosen: bool) -> okp_core::history::HistoryOpenIntent {
+    if chosen {
+        okp_core::history::HistoryOpenIntent::Explicit
+    } else {
+        okp_core::history::HistoryOpenIntent::Automatic
+    }
+}
+
 /// Make a local file the open source: what plays, what History restores, what Retry reloads.
-/// Up Next is the session playlist's.
+/// Up Next is the session playlist's. The file was opened without asking the history first
+/// (tests); [`remember_opened_media_source`] is the open path's.
+#[cfg(test)]
 pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
+    let start = prepare_history_open(state, &PlaylistItem::Local(path.clone()));
+    remember_opened_media_source(
+        state,
+        path,
+        start,
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
+}
+
+/// Make a local file the engine took the open source. `remembered_resume` is where the
+/// session history said it starts ([`prepare_history_open`]); its remembered choices come
+/// back from the history once it has loaded.
+fn remember_opened_media_source(
+    state: &Rc<RefCell<PlayerState>>,
+    path: PathBuf,
+    remembered_resume: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+) {
     let retry_source = network_media::LoadFailureSource::local(path.clone());
-    let preferences_source = PlaylistItem::Local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state);
+    state
+        .history
+        .dispatched(PlaylistItem::Local(path.clone()), true, intent);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let OpenRestore {
-        resume_from: remembered_resume,
-        choices: preferences,
-    } = state.history.restore_for_open(
-        &preferences_source,
-        state.private_session,
-        state.settings.resume_enabled(),
-    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -565,7 +590,7 @@ pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, pat
         subtitle: directives.subtitle,
         audio: directives.audio,
     });
-    state.pending_preferences = preferences.map(|preferences| (preferences_source, preferences));
+    state.pending_preferences = None;
     // A local file is also loading until `FileLoaded` fires (near-instant on a local
     // disk, but the surface is shared with network sources for consistency).
     state.media_load_state = network_media::MediaLoadState::Loading;
@@ -573,9 +598,22 @@ pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, pat
     state.last_load_diagnostic = None;
 }
 
-/// Remember a fresh URL open: it plays alone in Up Next.
+/// Remember a fresh URL open the history was not asked about first (tests): it plays alone in
+/// Up Next.
+#[cfg(test)]
 pub(crate) fn remember_loaded_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     remember_loaded_url_source(state, url.clone());
+    follow_open(state, PlaylistItem::Url(url));
+}
+
+/// Remember a URL open the history was asked about first: it plays alone in Up Next.
+fn remember_opened_url(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+) {
+    remember_opened_url_source(state, url.clone(), remembered_resume, intent);
     follow_open(state, PlaylistItem::Url(url));
 }
 
@@ -588,9 +626,8 @@ fn load_media_url_source(
     if !is_media_url(&url) {
         return false;
     }
-    if save_previous {
-        save_current_progress(state);
-    }
+    let source = PlaylistItem::Url(url.clone());
+    let start = prepare_history_open(state, &source);
 
     let result = {
         let state = state.borrow();
@@ -598,17 +635,14 @@ fn load_media_url_source(
     };
 
     match result {
-        Some(Ok(())) => {
-            remember_loaded_url_source(state, url);
-            true
-        }
         Some(Err(error)) => {
+            history_open_refused(state, source);
             eprintln!("Failed to load URL '{url}': {error}");
             set_load_failure(state, url, format!("libmpv error {error}"));
             false
         }
-        None => {
-            remember_loaded_url_source(state, url);
+        Some(Ok(())) | None => {
+            remember_opened_url_source(state, url, start, open_intent(save_previous));
             true
         }
     }
@@ -660,20 +694,32 @@ pub(crate) fn load_new_source_with_global_subtitle_scale(
     load(mpv)
 }
 
-/// Make a URL the open source. Up Next is the session playlist's.
+/// Make a URL the open source. Up Next is the session playlist's. The URL was opened without
+/// asking the history first (tests); [`remember_opened_url_source`] is the open path's.
+#[cfg(test)]
 pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: String) {
-    let source = PlaylistItem::Url(url.clone());
+    let start = prepare_history_open(state, &PlaylistItem::Url(url.clone()));
+    remember_opened_url_source(
+        state,
+        url,
+        start,
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
+}
+
+/// Make a URL the engine took the open source; see [`remember_opened_media_source`].
+fn remember_opened_url_source(
+    state: &Rc<RefCell<PlayerState>>,
+    url: String,
+    remembered_resume: Option<f64>,
+    intent: okp_core::history::HistoryOpenIntent,
+) {
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state);
+    state
+        .history
+        .dispatched(PlaylistItem::Url(url.clone()), true, intent);
     let directives = state.next_launch_directives.take().unwrap_or_default();
-    let OpenRestore {
-        resume_from: remembered_resume,
-        choices: preferences,
-    } = state.history.restore_for_open(
-        &source,
-        state.private_session,
-        state.settings.resume_enabled(),
-    );
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
     if let Some(mpv) = state.mpv.as_ref() {
@@ -698,7 +744,7 @@ pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: 
         subtitle: directives.subtitle,
         audio: directives.audio,
     });
-    state.pending_preferences = preferences.map(|preferences| (source, preferences));
+    state.pending_preferences = None;
     // A network source is now handed to the engine — show the loading surface until
     // the `FileLoaded` lifecycle event fires (or a failure is reported).
     state.media_load_state = network_media::MediaLoadState::Loading;
@@ -771,7 +817,6 @@ pub(crate) fn load_playlist_item(
     if save_previous && playable {
         note_window_open(state);
     }
-    let source = item.clone();
     let loaded = match item {
         PlaylistItem::Local(path) => load_media_path_source(state, path, save_previous),
         PlaylistItem::Url(url) => {
@@ -784,14 +829,9 @@ pub(crate) fn load_playlist_item(
             loaded
         }
     };
-    // All current callers that save the previous item are user-driven selections. EOF passes
-    // `false`, so repeat/auto-advance never releases a per-session History removal guard.
-    if loaded && save_previous {
-        state
-            .borrow_mut()
-            .history
-            .begin_source_open(&source, okp_core::history::HistoryOpenIntent::Explicit);
-    }
+    // All current callers that save the previous item are user-driven selections: the open
+    // tells the history so (`open_intent`). EOF passes `false`, so repeat/auto-advance never
+    // releases a per-session History removal guard.
     loaded
 }
 
@@ -1267,52 +1307,38 @@ fn save_current_preferences_impl(
 ) {
     let snapshot = {
         let state = state.borrow();
-        let Some(source) = current_history_source(&state) else {
+        if current_history_source(&state).is_none() {
             return;
-        };
+        }
         let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
             return;
         };
-        let preferences = playback_preferences_with_overrides(
+        playback_preferences_with_overrides(
             preferences,
             subtitle_delay_override,
             subtitle_scale_override,
             audio_delay_override,
-        );
-
-        (source, preferences, state.private_session)
+        )
     };
 
-    let (source, preferences, private_session) = snapshot;
-    let mut state = state.borrow_mut();
-    state
-        .history
-        .record_source_preferences(&source, preferences, private_session);
-    state.history.save();
+    // Written with the history's next save, as on macOS: a slider or a held key sends many.
+    state.borrow_mut().history.choose(snapshot);
 }
 
 pub(crate) fn save_current_video_geometry(
     state: &Rc<RefCell<PlayerState>>,
     geometry: VideoGeometry,
 ) {
-    let (source, private_session) = {
-        let state = state.borrow();
-        let Some(source) = current_history_source(&state) else {
-            return;
-        };
-        (source, state.private_session)
-    };
-
-    let mut state = state.borrow_mut();
-    state.history.record_source_preferences(
-        &source,
-        history::PlaybackPreferences {
+    if current_history_source(&state.borrow()).is_none() {
+        return;
+    }
+    state
+        .borrow_mut()
+        .history
+        .choose(history::PlaybackPreferences {
             video_geometry: Some(geometry.normalized()),
             ..history::PlaybackPreferences::default()
-        },
-        private_session,
-    );
-    state.history.save();
+        });
 }
 
 pub(crate) fn playback_preferences_with_overrides(
@@ -1389,69 +1415,117 @@ pub(crate) fn speed_matches(left: f64, right: f64) -> bool {
     (left - right).abs() < 0.005
 }
 
-/// Save where the current media is, with its per-file choices. A sample never marks the
-/// media finished: end of file is recorded by [`finish_current_progress`] alone (#766).
+/// Save where the current media is now: the window closes, the media closes, or the shell is
+/// about to restart. The session history keeps its own cadence otherwise (every 10 s while
+/// playing, on pause, when other media opens). A save never marks the media finished: end of
+/// file is recorded by [`finish_current_progress`] alone (#766).
 pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
+    refresh_history(state);
+    record_observed_progress(state);
+    state.borrow_mut().history.save_progress();
+}
+
+/// What the engine shows of the open media, for the session history: its status, position
+/// and title. Runs on every engine poll; the history decides when to save.
+pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
+    let report = {
+        let state = state.borrow();
+        let source = current_history_source(&state);
+        let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
+        let status = match (source.is_some(), state.media_load_state, &playback) {
+            (false, _, _) => okp_core::player::PlaybackStatus::Idle,
+            (true, network_media::MediaLoadState::Loading, _) => {
+                okp_core::player::PlaybackStatus::Opening
+            }
+            (true, network_media::MediaLoadState::Playing, Some(playback)) if playback.paused => {
+                okp_core::player::PlaybackStatus::Paused
+            }
+            (true, network_media::MediaLoadState::Playing, Some(_)) => {
+                okp_core::player::PlaybackStatus::Playing
+            }
+            _ => okp_core::player::PlaybackStatus::Idle,
+        };
+        EngineReport {
+            status,
+            time_pos: playback.as_ref().and_then(|playback| playback.time_pos),
+            duration: playback.as_ref().and_then(|playback| playback.duration),
+            title: source
+                .as_ref()
+                .map(|source| history_title_update(&state, source)),
+            ..EngineReport::default()
+        }
+    };
+    let _ = state.borrow_mut().history.refresh(report);
+}
+
+/// The title the history keeps for `source`: the page title for a URL (a cached replay keeps
+/// the one recorded when it streamed), the NFO title for a local file.
+fn history_title_update(
+    state: &PlayerState,
+    source: &PlaylistItem,
+) -> okp_core::nfo_metadata::HistoryTitleUpdate {
+    match source {
+        PlaylistItem::Url(_) if state.replay_engine_path.is_some() => {
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
+        }
+        PlaylistItem::Url(_) => {
+            let title = current_media_title(state);
+            if title.trim().is_empty() {
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
+            } else {
+                okp_core::nfo_metadata::HistoryTitleUpdate::Set(title)
+            }
+        }
+        PlaylistItem::Local(_) => state
+            .current_nfo_title
+            .history_update(state.private_session),
+    }
+}
+
+/// Every 10 s: the tracks, delays and speed the engine shows for the loaded media go to the
+/// history, which remembers them for its next open (a change only, written with its next
+/// save), and its progress goes to the companion reporter.
+pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
     let snapshot = {
         let state = state.borrow();
         let Some(source) = current_history_source(&state) else {
             return;
         };
-        if !network_media::history_progress_is_eligible(
-            matches!(source, PlaylistItem::Url(_)),
-            state.url_history_load_confirmed,
-        ) {
+        if !state.history.follows_loaded() {
             return;
         }
-        let Some(playback) = state.mpv.as_ref().map(|mpv| mpv.observed_playback_state()) else {
+        let Some(mpv) = state.mpv.as_ref() else {
             return;
         };
-        let preferences = state
-            .mpv
-            .as_ref()
-            .map(read_current_playback_preferences)
-            .unwrap_or_default();
-
-        let title_update = match &source {
-            PlaylistItem::Url(_) if state.replay_engine_path.is_some() => {
-                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
-            }
-            PlaylistItem::Url(_) => {
-                let title = current_media_title(&state);
-                if title.trim().is_empty() {
-                    okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
-                } else {
-                    okp_core::nfo_metadata::HistoryTitleUpdate::Set(title)
-                }
-            }
-            PlaylistItem::Local(_) => state
-                .current_nfo_title
-                .history_update(state.private_session),
-        };
-
         (
-            state.private_session,
             source,
-            playback,
-            preferences,
-            title_update,
+            mpv.observed_playback_state(),
+            read_current_playback_preferences(mpv),
+            state.private_session,
         )
     };
-
-    let (private_session, source, playback, preferences, title_update) = snapshot;
-    record_progress_sample(
-        &mut state.borrow_mut(),
-        &source,
-        &playback,
-        preferences,
-        private_session,
-        title_update,
-    );
+    let (source, playback, preferences, private_session) = snapshot;
+    let mut state = state.borrow_mut();
+    state.history.observe_choices(preferences);
+    let position = playback.time_pos.unwrap_or(0.0);
+    if let Some(duration) = playback
+        .duration
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        && position.is_finite()
+    {
+        state.progress_reporter.observe(
+            private_session,
+            &source.history_key(),
+            position,
+            duration,
+            false,
+        );
+    }
 }
 
-/// The write half of [`save_current_progress`]: record what `playback` observed
-/// for `source` and save the history. Whether the write lands is the shared
-/// store's rule (private session, a source removed or cleared while it played).
+/// The write half of a progress save, for tests that record a sample for `source` without an
+/// engine: record what `playback` observed and save the history.
+#[cfg(test)]
 pub(crate) fn record_progress_sample(
     state: &mut PlayerState,
     source: &PlaylistItem,
@@ -1486,40 +1560,40 @@ pub(crate) fn record_progress_sample(
     }
 }
 
-/// Persist the successful `FileLoaded` edge for a URL. This is separate from the
-/// periodic progress sample because a live source may never expose a finite duration.
-pub(crate) fn record_successful_url_open(state: &Rc<RefCell<PlayerState>>) {
-    let snapshot = {
+/// The engine loaded the open source (`FileLoaded`): the session history follows it from here,
+/// records a URL at once (a live stream may never report a duration), and hands back the
+/// choices remembered for it, which [`try_pending_playback_preferences`] applies.
+pub(crate) fn history_media_loaded(state: &Rc<RefCell<PlayerState>>) {
+    let (source, report) = {
         let state = state.borrow();
         if state.media_load_state != network_media::MediaLoadState::Playing {
             return;
         }
-        let Some(url) = state.current_url.clone() else {
+        let Some(source) = current_history_source(&state) else {
             return;
         };
-        let duration = state
-            .mpv
-            .as_ref()
-            .and_then(|mpv| mpv.observed_playback_state().duration);
-        let title = current_media_title(&state);
-        let title_update = if state.replay_engine_path.is_some() || title.trim().is_empty() {
-            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
-        } else {
-            okp_core::nfo_metadata::HistoryTitleUpdate::Set(title)
+        let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
+        let report = EngineReport {
+            loaded: true,
+            status: if playback.as_ref().is_some_and(|playback| playback.paused) {
+                okp_core::player::PlaybackStatus::Paused
+            } else {
+                okp_core::player::PlaybackStatus::Playing
+            },
+            time_pos: playback.as_ref().and_then(|playback| playback.time_pos),
+            duration: playback.as_ref().and_then(|playback| playback.duration),
+            title: Some(history_title_update(&state, &source)),
+            ..EngineReport::default()
         };
-        (url, duration, state.private_session, title_update)
+        (source, report)
     };
-
-    let (url, duration, private_session, title_update) = snapshot;
     let mut state = state.borrow_mut();
-    state.url_history_load_confirmed = true;
-    state.history.record_source_opened(
-        &PlaylistItem::Url(url.clone()),
-        duration,
-        private_session,
-        title_update,
-    );
-    state.history.save();
+    if matches!(source, PlaylistItem::Url(_)) {
+        state.url_history_load_confirmed = true;
+    }
+    if let Some(choices) = state.history.refresh(report).apply {
+        state.pending_preferences = Some((source, choices));
+    }
 }
 
 /// Capture only after the engine has presented the loaded source. FileLoaded can
@@ -1583,32 +1657,34 @@ pub(crate) fn finish_current_progress(
     };
 
     let mut state = state.borrow_mut();
-    let Some(duration) = state.history.mark_source_finished(&source, private_session) else {
-        // No history row: a clip shorter than the persistence interval, or an open
-        // that went straight to the end. Finishing must not start listing files that
-        // were never listed, so the history stays untouched — but reporting progress
-        // and listing a file in History are independent concerns, and the reporter's
-        // end-of-file contract still owes the sink its completion. The engine has
-        // already unloaded and observes no duration, so report from the last one the
-        // pump observed for the ended source, carried on the `EndFile` event (#768).
-        if let Some(duration) = ended_duration.filter(|value| value.is_finite() && *value > 0.0) {
-            state.progress_reporter.observe(
-                private_session,
-                &source.history_key(),
-                duration,
-                duration,
-                true,
-            );
-        }
-        return;
-    };
-    state.history.save();
+    // The session history marks the media it follows finished and saves.
+    let followed = state.history.refresh(EngineReport {
+        status: okp_core::player::PlaybackStatus::Ended,
+        end_reason: Some(okp_core::player::EndReason::Eof),
+        ..EngineReport::default()
+    });
+    // With no history row changed (a clip shorter than the persistence interval, an open that
+    // went straight to the end, a private session) finishing must not start listing files
+    // that were never listed, so the history stays untouched — but reporting progress and
+    // listing a file in History are independent concerns, and the reporter's end-of-file
+    // contract still owes the sink its completion. The engine has already unloaded and
+    // observes no duration, so report from the last one the pump observed for the ended
+    // source, carried on the `EndFile` event (#768).
+    //
     // Reported at the end of the file, not at the zero the history entry now holds:
     // those are different questions. Zero is where the next open should start; the end
     // is how far this viewing got, and every observation the reporter is handed also
     // emits a progress fraction. Reporting zero here would hand a sink a completed file
     // sitting at 0%, and would say so even when the `Watched` event is suppressed
     // because an earlier sample already crossed the threshold.
+    let Some(duration) = followed
+        .finished
+        .flatten()
+        .or(ended_duration)
+        .filter(|value| value.is_finite() && *value > 0.0)
+    else {
+        return;
+    };
     state.progress_reporter.observe(
         private_session,
         &source.history_key(),
@@ -1860,26 +1936,32 @@ mod queue_tests {
 
         // The engine reports FileLoaded; the URL open is recorded like any other.
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-        record_successful_url_open(&state);
+        history_media_loaded(&state);
         let rows = state.borrow().history.search("");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source(), clip());
     }
 
-    /// What the periodic progress save observes 10 s after the user cleared History.
-    fn progress_save(state: &Rc<RefCell<PlayerState>>, source: &PlaylistItem, at: f64) {
-        record_progress_sample(
-            &mut state.borrow_mut(),
-            source,
-            &okp_mpv::PlaybackState {
-                time_pos: Some(at),
-                duration: Some(600.0),
-                ..okp_mpv::PlaybackState::default()
-            },
-            history::PlaybackPreferences::default(),
-            false,
-            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
-        );
+    /// The engine reports `FileLoaded` for the open source.
+    fn engine_loaded(state: &Rc<RefCell<PlayerState>>) {
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        history_media_loaded(state);
+    }
+
+    /// What the session history saves when the engine shows the open media playing at `at`
+    /// (the periodic progress save).
+    fn progress_save(state: &Rc<RefCell<PlayerState>>, at: f64) {
+        if !state.borrow().history.follows_loaded() {
+            engine_loaded(state);
+        }
+        let mut state = state.borrow_mut();
+        let _ = state.history.refresh(EngineReport {
+            status: okp_core::player::PlaybackStatus::Playing,
+            time_pos: Some(at),
+            duration: Some(600.0),
+            ..EngineReport::default()
+        });
+        state.history.save_progress();
     }
 
     #[test]
@@ -1895,14 +1977,14 @@ mod queue_tests {
             ..PlayerState::default()
         }));
         load_media_path(&state, path.clone());
-        progress_save(&state, &source, 120.0);
+        progress_save(&state, 120.0);
         assert_eq!(state.borrow().history.entry_count(), 1);
 
         assert_eq!(
             crate::playback::clear_history_state(&mut state.borrow_mut()).ok(),
             Some(1)
         );
-        progress_save(&state, &source, 130.0);
+        progress_save(&state, 130.0);
         assert_eq!(
             state.borrow().history.entry_count(),
             0,
@@ -1916,7 +1998,7 @@ mod queue_tests {
 
         // Opening the file again is explicit: it records from then on.
         load_media_path(&state, path.clone());
-        progress_save(&state, &source, 140.0);
+        progress_save(&state, 140.0);
         state.borrow_mut().history.written();
         assert_eq!(
             history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
@@ -1930,7 +2012,6 @@ mod queue_tests {
         let root = tempfile::tempdir().expect("temporary history directory");
         let path = root.path().join("movie.mkv");
         fs::write(&path, []).expect("test media should be written");
-        let source = PlaylistItem::Local(path.clone());
         let state = Rc::new(RefCell::new(PlayerState {
             history: history::HistoryStore::open_test(root.path().join("history.json")),
             ..PlayerState::default()
@@ -1941,7 +2022,7 @@ mod queue_tests {
             crate::playback::clear_history_state(&mut state.borrow_mut()).ok(),
             Some(0)
         );
-        progress_save(&state, &source, 15.0);
+        progress_save(&state, 15.0);
         assert_eq!(state.borrow().history.entry_count(), 0);
     }
 
@@ -1970,6 +2051,11 @@ mod queue_tests {
         }));
 
         remember_loaded_media_source(&state, path.clone());
+        assert!(
+            state.borrow().pending_preferences.is_none(),
+            "remembered choices wait for the media to load"
+        );
+        engine_loaded(&state);
         {
             let state = state.borrow();
             assert_eq!(
@@ -1982,8 +2068,9 @@ mod queue_tests {
             );
         }
 
-        state.borrow_mut().private_session = true;
+        crate::playback::set_private_session(&mut state.borrow_mut(), true);
         remember_loaded_media_source(&state, path.clone());
+        engine_loaded(&state);
         {
             let state = state.borrow();
             assert!(
@@ -1997,7 +2084,7 @@ mod queue_tests {
         }
         assert!(restart_current_file_preferences(&state, &path).is_none());
 
-        state.borrow_mut().private_session = false;
+        crate::playback::set_private_session(&mut state.borrow_mut(), false);
         assert_eq!(
             restart_current_file_preferences(&state, &path),
             Some(choices)

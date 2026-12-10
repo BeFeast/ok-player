@@ -176,7 +176,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // Visual smoke hook for the private welcome state. Private session is transient by
     // design, so this changes only the in-memory session and never writes a setting.
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
-        state.borrow_mut().private_session = true;
+        set_private_session(&mut state.borrow_mut(), true);
     }
     apply_playback_settings_defaults(&state);
     let auto_check_updates = state.borrow().settings.auto_check_updates()

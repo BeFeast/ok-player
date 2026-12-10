@@ -397,7 +397,7 @@ mod tests {
         }));
         assert!(fallback_cached_replay_to_url(&state, physical.to_str()));
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-        record_successful_url_open(&state);
+        history_media_loaded(&state);
         assert!(state.borrow().history.is_source_suppressed(&source));
         assert!(state.borrow().history.search("").is_empty());
     }
@@ -439,7 +439,7 @@ mod tests {
         ));
         assert!(current_engine_path_matches(&state, path.to_str().unwrap()));
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-        record_successful_url_open(&state);
+        history_media_loaded(&state);
         record_ready_url_poster(&state, Some("https://example.com/previous"));
         assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
         record_ready_url_poster(&state, path.to_str());

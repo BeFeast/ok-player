@@ -3,7 +3,10 @@
 //!
 //! The store, its file format, every history rule, the writer thread and the history
 //! events live in `okp_session::history`, as on macOS; this module only says where the
-//! file is on Linux. Reads and recording go to the session store (`Deref`/`DerefMut`).
+//! file is on Linux. Opens, progress, pauses, the end of file and per-file choices go
+//! through the session's rules ([`HistoryStore::prepare`], [`HistoryStore::dispatched`],
+//! [`HistoryStore::refresh`], [`HistoryStore::choose`]); reads go to the session store
+//! (`Deref`/`DerefMut`).
 //! Everything that writes the file is shadowed here, so no call can write it from the
 //! GTK main thread: [`HistoryStore::save`] hands the document to the writer thread, and
 //! the `*_persisted` calls wait for their own write on it, as macOS does.
@@ -15,9 +18,9 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
-use okp_core::history::HistoryWriteResult;
+use okp_core::history::{HistoryOpenIntent, HistoryWriteResult};
 use okp_core::playlist::PlaylistItem;
-use okp_session::history::{HistoryEvent, HistoryRetention, ShellHistory};
+use okp_session::history::{EngineReport, Followed, HistoryEvent, HistoryRetention, ShellHistory};
 
 pub use okp_core::history::Preferences as PlaybackPreferences;
 
@@ -46,15 +49,68 @@ impl HistoryStore {
         Self(ShellHistory::open_path(path, HistoryRetention::Forever))
     }
 
-    /// Hand what changed to the writer thread. A failed write is reported by
-    /// [`HistoryStore::poll_events`].
+    /// Hand what changed to the writer thread (tests that record into the store directly).
+    /// A failed write is reported by [`HistoryStore::poll_events`].
+    #[cfg(test)]
     pub fn save(&mut self) {
         self.0.save();
     }
 
-    /// The history events since the last call (`changed`, `save_failed`).
+    /// The history events since the last call (`changed`, `save_failed`, `resumed`).
     pub fn poll_events(&mut self) -> Vec<HistoryEvent> {
         self.0.poll()
+    }
+
+    /// Turn the private session on or off; see [`ShellHistory::set_private`].
+    pub fn set_private(&mut self, enabled: bool) {
+        self.0.set_private(enabled);
+    }
+
+    /// Get ready to open `source`; see [`ShellHistory::prepare`].
+    pub fn prepare(
+        &mut self,
+        source: &PlaylistItem,
+        start: Option<f64>,
+        resume_enabled: bool,
+    ) -> Option<f64> {
+        self.0.set_resume_enabled(resume_enabled);
+        self.0.prepare(source, start)
+    }
+
+    /// Say how the load of `source` went; see [`ShellHistory::dispatched`].
+    pub fn dispatched(&mut self, source: PlaylistItem, loaded: bool, intent: HistoryOpenIntent) {
+        self.0.dispatched(source, loaded, intent);
+    }
+
+    /// Report what the engine shows; see [`ShellHistory::refresh`].
+    pub fn refresh(&mut self, report: EngineReport) -> Followed {
+        self.0.refresh(report)
+    }
+
+    /// Record a choice the user made; see [`ShellHistory::choose`].
+    pub fn choose(&mut self, choice: PlaybackPreferences) {
+        self.0.choose(choice);
+    }
+
+    /// Record the choices the engine shows; see [`ShellHistory::observe_choices`].
+    pub fn observe_choices(&mut self, choices: PlaybackPreferences) {
+        self.0.observe_choices(choices);
+    }
+
+    /// Save the progress of the open media now; see [`ShellHistory::save_progress`].
+    pub fn save_progress(&mut self) {
+        self.0.save_progress();
+    }
+
+    /// The open media closed; see [`ShellHistory::close`].
+    pub fn close(&mut self) {
+        self.0.close();
+    }
+
+    /// Whether the open media has loaded and not ended; see
+    /// [`ShellHistory::follows_loaded`].
+    pub fn follows_loaded(&self) -> bool {
+        self.0.follows_loaded()
     }
 
     /// Save and wait until the file is written: the shell is closing.

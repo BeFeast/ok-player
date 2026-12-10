@@ -1688,6 +1688,7 @@ pub(crate) fn connect_state_poll(
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
         poll_replay_cache(&state, &status_toast);
+        refresh_history(&state);
         if history::report_history_events(state.borrow_mut().history.poll_events()) {
             // The session history changed what Welcome and History list.
             empty_surface.mark_stale();
