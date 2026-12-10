@@ -7,6 +7,8 @@ use okp_mpv::{
 };
 
 const POSTER_KEY_BUFFER_LEN: usize = 17;
+/// `continue-watching-posters/url-<64 hex>.jpg` and its terminating NUL.
+const URL_POSTER_PATH_BUFFER_LEN: usize = 99;
 
 /// Write the local video's current 16-digit ASCII fingerprint, including a terminating NUL.
 /// Returns false when the source is ineligible, unavailable, or the buffer is not 17 bytes.
@@ -36,6 +38,41 @@ pub unsafe extern "C" fn okp_history_poster_key(
     unsafe {
         ptr::copy_nonoverlapping(key.as_ptr().cast(), output, key.len());
         *output.add(key.len()) = 0;
+    }
+    true
+}
+
+/// Write where the poster of the online History entry `url` is cached, relative to the
+/// application cache directory, including a terminating NUL: the page thumbnail the session
+/// stored after resolving it, or a frame captured while it played. Lookup only: nothing is
+/// fetched. Returns false for an empty or non-UTF-8 URL or a buffer that is not 99 bytes.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated C string and `output` must point to
+/// `output_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_history_url_poster_path(
+    url: *const c_char,
+    output: *mut c_char,
+    output_len: usize,
+) -> bool {
+    if url.is_null() || output.is_null() || output_len != URL_POSTER_PATH_BUFFER_LEN {
+        return false;
+    }
+    let Some(url) = (unsafe { CStr::from_ptr(url) })
+        .to_str()
+        .ok()
+        .filter(|url| !url.is_empty())
+    else {
+        return false;
+    };
+    let path = okp_core::url_poster::url_poster_relative_path(url);
+    if path.len() != output_len - 1 {
+        return false;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(path.as_ptr().cast(), output, path.len());
+        *output.add(path.len()) = 0;
     }
     true
 }
@@ -117,6 +154,30 @@ mod tests {
         let short_len = bytes.len() - 1;
         assert!(!unsafe { okp_history_poster_key(path.as_ptr(), bytes.as_mut_ptr(), short_len) });
         assert_eq!(bytes, [1 as c_char; POSTER_KEY_BUFFER_LEN]);
+    }
+
+    #[test]
+    fn url_poster_path_is_the_shared_cache_entry_of_the_url() {
+        let url = std::ffi::CString::new("https://youtu.be/abc123").unwrap();
+        let mut bytes = [1 as c_char; URL_POSTER_PATH_BUFFER_LEN];
+        assert!(unsafe {
+            okp_history_url_poster_path(url.as_ptr(), bytes.as_mut_ptr(), bytes.len())
+        });
+        let written = unsafe { CStr::from_ptr(bytes.as_ptr()) }.to_str().unwrap();
+        assert_eq!(
+            written,
+            okp_core::url_poster::url_poster_relative_path("https://youtu.be/abc123")
+        );
+
+        let mut short = [1 as c_char; URL_POSTER_PATH_BUFFER_LEN - 1];
+        assert!(!unsafe {
+            okp_history_url_poster_path(url.as_ptr(), short.as_mut_ptr(), short.len())
+        });
+        assert_eq!(short, [1 as c_char; URL_POSTER_PATH_BUFFER_LEN - 1]);
+        let empty = std::ffi::CString::new("").unwrap();
+        assert!(!unsafe {
+            okp_history_url_poster_path(empty.as_ptr(), bytes.as_mut_ptr(), bytes.len())
+        });
     }
 
     #[test]

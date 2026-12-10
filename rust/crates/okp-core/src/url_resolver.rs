@@ -126,6 +126,9 @@ pub struct ResolvedUrlStream {
     /// start. The resolved media URL carries none, so the engine hands these
     /// to libmpv alongside it.
     pub chapters: Vec<ResolvedChapter>,
+    /// The page's poster image (`thumbnail`, else the best of `thumbnails`):
+    /// an `http(s)` address the session may download for History.
+    pub thumbnail_url: Option<String>,
 }
 
 /// One chapter the extractor reported for a page.
@@ -683,6 +686,8 @@ pub fn parse_yt_dlp_json(
         extract_chapters(entry.get("chapters"))
     };
 
+    // A playlist page's entry may carry no picture of its own; the page's then stands in.
+    let thumbnail_url = extract_thumbnail(entry).or_else(|| extract_thumbnail(&root));
     let (media_url, audio_url, format_headers) = extract_streams(entry)?;
     let top_headers = entry.get("http_headers");
     let user_agent = header_value(format_headers, "User-Agent")
@@ -700,7 +705,33 @@ pub fn parse_yt_dlp_json(
         user_agent,
         referrer,
         chapters,
+        thumbnail_url,
     })
+}
+
+/// The poster yt-dlp reports for a page: its `thumbnail`, or else the
+/// `thumbnails` entry it prefers (highest `preference`, then the largest, then
+/// the later one, as yt-dlp sorts best last).
+fn extract_thumbnail(entry: &Value) -> Option<String> {
+    if let Some(url) = playable_network_stream_url(entry.get("thumbnail")) {
+        return Some(url);
+    }
+    let thumbnails = entry.get("thumbnails")?.as_array()?;
+    thumbnails
+        .iter()
+        .enumerate()
+        .filter_map(|(index, thumbnail)| {
+            let url = playable_network_stream_url(thumbnail.get("url"))?;
+            let preference = thumbnail
+                .get("preference")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let dimension = |key: &str| thumbnail.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let area = dimension("width").saturating_mul(dimension("height"));
+            Some(((preference, area, index), url))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, url)| url)
 }
 
 /// Read yt-dlp's `chapters` array: entries with a finite, non-negative
@@ -1314,6 +1345,70 @@ mod tests {
             ),
             Err(UrlResolveError::NotPlayableMedia { .. })
         ));
+    }
+
+    #[test]
+    fn page_thumbnail_comes_from_thumbnail_or_the_best_of_thumbnails() {
+        let original = "https://www.facebook.com/watch/?v=1";
+        let explicit = parse_yt_dlp_json(
+            r#"{"url": "https://cdn.example/v.mp4",
+                "thumbnail": "https://img.example/best.jpg",
+                "thumbnails": [{"url": "https://img.example/other.jpg", "preference": 9}]}"#,
+            original,
+        )
+        .expect("parses");
+        assert_eq!(
+            explicit.thumbnail_url.as_deref(),
+            Some("https://img.example/best.jpg")
+        );
+
+        let listed = parse_yt_dlp_json(
+            r#"{"url": "https://cdn.example/v.mp4",
+                "thumbnail": "file:///etc/passwd",
+                "thumbnails": [
+                    {"url": "https://img.example/small.jpg", "width": 120, "height": 90},
+                    {"url": "https://img.example/large.webp", "width": 1280, "height": 720},
+                    {"url": "https://img.example/medium.jpg", "width": 640, "height": 360},
+                    {"url": "file:///tmp/huge.png", "width": 9000, "height": 9000},
+                    {"url": "https://img.example/unsized.jpg"}
+                ]}"#,
+            original,
+        )
+        .expect("parses");
+        assert_eq!(
+            listed.thumbnail_url.as_deref(),
+            Some("https://img.example/large.webp")
+        );
+
+        let preferred = parse_yt_dlp_json(
+            r#"{"url": "https://cdn.example/v.mp4",
+                "thumbnails": [
+                    {"url": "https://img.example/a.jpg", "preference": -5, "width": 1920, "height": 1080},
+                    {"url": "https://img.example/b.jpg", "preference": 1},
+                    {"url": "https://img.example/c.jpg", "preference": 1}
+                ]}"#,
+            original,
+        )
+        .expect("parses");
+        assert_eq!(
+            preferred.thumbnail_url.as_deref(),
+            Some("https://img.example/c.jpg")
+        );
+
+        let playlist = parse_yt_dlp_json(
+            r#"{"_type": "playlist", "thumbnail": "https://img.example/page.jpg",
+                "entries": [{"url": "https://cdn.example/first.mp4"}]}"#,
+            original,
+        )
+        .expect("parses");
+        assert_eq!(
+            playlist.thumbnail_url.as_deref(),
+            Some("https://img.example/page.jpg")
+        );
+
+        let none =
+            parse_yt_dlp_json(r#"{"url": "https://cdn.example/v.mp4"}"#, original).expect("parses");
+        assert_eq!(none.thumbnail_url, None);
     }
 
     #[test]

@@ -171,6 +171,7 @@ struct State {
     karaoke_badges: KaraokeBadges,
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
+    url_posters: crate::url_poster::SessionUrlPosters,
     /// Resolved media stream URL handed to libmpv while `machine.source` keeps
     /// the canonical original page URL.
     resolved_engine_url: Option<String>,
@@ -531,6 +532,7 @@ impl Session {
                     Arc::new(move || badges_signal.notify()),
                 ),
                 url_resolver,
+                url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_is_live: false,
@@ -937,6 +939,7 @@ impl Session {
                 if state.replay_cache.set_private(private) {
                     state.queue.push_once(Event::ReplayCacheChanged {});
                 }
+                state.url_posters.set_private(private);
                 DispatchResult::History { result }
             }
             Route::Lyrics(action) => {
@@ -3043,6 +3046,9 @@ impl State {
         match completion.outcome {
             Ok(resolved) => {
                 self.status.end_resolving();
+                self.url_posters.set_private(self.history.is_private());
+                self.url_posters
+                    .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                 self.resolved_engine_url = Some(resolved.media_url.clone());
                 self.resolved_title = resolved.title.clone();
                 self.resolved_is_live = resolved.is_live;
@@ -6410,6 +6416,107 @@ exit 1"#,
             assert_eq!(card.source.location, login);
             assert!(card.detail.contains("log in"), "{card:?}");
             assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+        }
+
+        /// Serve `body` as `image/png` to every request until the test ends.
+        fn serve_png(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+            use std::io::{Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&hits);
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            (format!("http://{address}/thumb.png"), hits)
+        }
+
+        fn png_bytes() -> Vec<u8> {
+            let picture = image::RgbImage::from_pixel(320, 180, image::Rgb([200, 40, 40]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(picture)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .expect("encode png");
+            bytes.into_inner()
+        }
+
+        fn session_with_cache(cache: &Path) -> (Session, Arc<FakeState>) {
+            let state = Arc::new(FakeState::default());
+            let session = Session::start_with_cache(
+                Box::new(FakeEngine(Arc::clone(&state))),
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache.to_path_buf()),
+            );
+            (session, state)
+        }
+
+        #[test]
+        fn resolved_page_thumbnail_becomes_the_url_history_poster() {
+            let tmp = TestDir::new();
+            let (thumbnail, _hits) = serve_png(png_bytes());
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"printf '{{"title":"Poster","duration":30,"url":"http://127.0.0.1:9007/v.mp4","thumbnail":"{thumbnail}"}}'"#
+                ),
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            configure_fake(&session, fake);
+            let original = "https://vimeo.com/123456";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let poster = okp_core::url_poster::url_poster_path(&cache, original);
+            assert!(wait_for(|| poster.is_file()), "{}", poster.display());
+            let bytes = fs::read(&poster).expect("poster");
+            let decoded = image::load_from_memory(&bytes).expect("poster decodes");
+            assert_eq!(
+                image::guess_format(&bytes).ok(),
+                Some(image::ImageFormat::Jpeg)
+            );
+            assert_eq!((decoded.width(), decoded.height()), (320, 180));
+        }
+
+        #[test]
+        fn private_session_fetches_no_url_poster() {
+            let tmp = TestDir::new();
+            let (thumbnail, hits) = serve_png(png_bytes());
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"printf '{{"title":"Hidden","duration":30,"url":"http://127.0.0.1:9008/v.mp4","thumbnail":"{thumbnail}"}}'"#
+                ),
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            configure_fake(&session, fake);
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            let original = "https://vimeo.com/654321";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
         }
 
         #[test]
