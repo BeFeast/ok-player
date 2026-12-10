@@ -39,7 +39,7 @@ extension VerifyRun {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func configureFakeYtDlpForSave() throws {
+    private func configureFakeYtDlpForSave() async throws {
         guard let ytDlp = options.ytDlpExecutable else {
             throw VerifyError("save-online-video requires --verify-yt-dlp")
         }
@@ -55,7 +55,17 @@ extension VerifyRun {
             throw VerifyError("Failed to configure fake yt-dlp for save-online-video")
         }
         // Keep background replay-cache downloads off so fake yt-dlp runs only for explicit Save Video.
-        _ = client.dispatch(.replayCache(action: .setEnabled(enabled: false)))
+        // Turning it off posts a "Replay cache off" notice that reaches the toast with a later
+        // batch. On a slow runner that batch could be drained after the fixture opened and still
+        // be on screen when Save Video was prepared, which reads as an early save (#1071). Wait
+        // for the setup's own notice and dismiss it before anything is opened.
+        let replayCacheOff = client.dispatch(.replayCache(action: .setEnabled(enabled: false)))
+        if case .applied = replayCacheOff {
+            try await wait("save-online-video setup replay cache off notice", timeout: 10) {
+                self.app.statusLayer.toast.text == "Replay cache off"
+            }
+            app.statusLayer.toast.dismiss()
+        }
     }
 
     private func openOnlineFixtureURL(_ urlString: String, expectedTitle: String) async throws {
@@ -70,7 +80,7 @@ extension VerifyRun {
     }
 
     private func verifySaveVideoPrepareAndProgress() async throws {
-        try configureFakeYtDlpForSave()
+        try await configureFakeYtDlpForSave()
         let destDir = saveDestDirectory()
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
 
