@@ -286,18 +286,19 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     }
     note_window_open(state);
 
-    if state.borrow().private_session || !state.borrow().settings.replay_cache_enabled() {
-        load_media_url(state, url);
-        return true;
-    }
-
-    let selector = configured_url_load_options(&state.borrow().settings, &url)
-        .ytdl_format()
-        .map(str::to_owned);
-    let cached = state
-        .borrow_mut()
-        .replay_cache
-        .acquire(&url, selector.as_deref());
+    // The session's History reopen rule: only this open plays a saved copy, never in a
+    // private session or while caching is off.
+    let cached = {
+        let mut state = state.borrow_mut();
+        let selector = configured_url_load_options(&state.settings, &url)
+            .ytdl_format()
+            .map(str::to_owned);
+        let enabled = state.settings.replay_cache_enabled();
+        let private_session = state.private_session;
+        state
+            .replay_cache
+            .history_replay(&url, selector.as_deref(), enabled, private_session)
+    };
     let Some(cached) = cached else {
         load_media_url(state, url);
         return true;

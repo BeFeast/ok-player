@@ -3658,8 +3658,8 @@ impl State {
                     // `load_history_url`); any other open streams the URL.
                     if from_history
                         && !is_private
-                        && replay_cache.is_enabled()
-                        && let Some(cached) = replay_cache.acquire(location, selector.as_deref())
+                        && let Some(cached) =
+                            replay_cache.history_replay(location, selector.as_deref())
                     {
                         url_resolver.cancel();
                         match engine.forward_cached_replay(&cached.path, *resume_from) {

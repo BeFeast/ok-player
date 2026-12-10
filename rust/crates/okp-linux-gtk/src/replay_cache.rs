@@ -97,6 +97,20 @@ impl ReplayCacheRuntime {
         self.cache.acquire(source_url, format_selector)
     }
 
+    /// The saved copy a History reopen of `source_url` plays; see
+    /// [`SessionReplayCache::history_replay`]. The setting and the private session are the
+    /// shell's as of now, not of the last poll.
+    pub(crate) fn history_replay(
+        &mut self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        enabled: bool,
+        private_session: bool,
+    ) -> Option<AcquiredReplay> {
+        self.sync(enabled, private_session);
+        self.cache.history_replay(source_url, format_selector)
+    }
+
     /// Drop the cached file the engine refused and stop re-caching that selection for the
     /// rest of the session.
     pub(crate) fn reject(&mut self, source_url: &str) {
@@ -453,6 +467,38 @@ mod tests {
         assert!(load_history_url(&state, url.into()));
         assert!(state.borrow().replay_engine_path.is_none());
         assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn a_history_reopen_plays_the_saved_copy_only_while_caching_is_on() {
+        // #993: the session's History reopen rule. The setting counts as of the reopen, not as
+        // of the last poll that synced it into the cache.
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.com/episode";
+        let path = complete(&root.path().join("replay-cache"), url, None);
+        let mut settings = settings::SettingsStore::default();
+        settings.set_replay_cache_enabled(false);
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: HistoryStore::open_test(root.path().join("history.json")),
+            settings,
+            replay_cache: ReplayCacheRuntime::without_tool_for_tests(root.path().to_path_buf()),
+            ..PlayerState::default()
+        }));
+
+        assert!(load_history_url(&state, url.into()));
+        assert_eq!(state.borrow().current_url.as_deref(), Some(url));
+        assert!(
+            state.borrow().replay_engine_path.is_none(),
+            "caching off: the reopen streams"
+        );
+
+        state.borrow_mut().settings.set_replay_cache_enabled(true);
+        assert!(load_history_url(&state, url.into()));
+        assert_eq!(state.borrow().replay_engine_path.as_ref(), Some(&path));
+
+        // Any other open of the same URL streams.
+        load_media_url(&state, url.into());
+        assert!(state.borrow().replay_engine_path.is_none());
     }
 
     #[test]

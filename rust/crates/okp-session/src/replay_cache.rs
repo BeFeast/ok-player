@@ -465,6 +465,21 @@ impl SessionReplayCache {
         }
     }
 
+    /// The saved copy a History reopen of `source_url` plays, by the rule both shells follow
+    /// (Linux's from the start): only a History reopen plays a saved copy, never in a private
+    /// session or while caching is off; every other open of the URL streams it. A copy the
+    /// engine then refuses goes to [`Self::invalidate`] and the URL streams.
+    pub fn history_replay(
+        &mut self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> Option<AcquiredReplay> {
+        if self.private_session || !self.enabled {
+            return None;
+        }
+        self.acquire(source_url, format_selector)
+    }
+
     /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
     /// re-caching the refused selection for the rest of the session.
     pub fn invalidate(&mut self, source_url: &str) {
@@ -1240,6 +1255,57 @@ mod tests {
         assert!(cache.acquire(url, None).is_some());
         cache.set_private(true);
         assert!(cache.acquire(url, None).is_none());
+    }
+
+    /// A History reopen plays the saved copy only while caching is on and the private
+    /// session is off (#993: the rule Linux's History reopen and macOS share). Save video
+    /// still gets the copy while caching is off.
+    #[test]
+    fn a_history_reopen_plays_the_saved_copy_only_while_caching_is_on_and_not_private() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let url = "https://example.com/saved";
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
+        {
+            let store = cache.open_cache().expect("cache opens");
+            let staging = store.begin_download(url, DownloadJobId(1)).unwrap();
+            let file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            std::fs::write(&file, b"complete").unwrap();
+            store
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(file, 8).unwrap(),
+                    1,
+                )
+                .unwrap();
+        }
+        assert!(cache.history_replay(url, None).is_some());
+        assert!(
+            cache
+                .history_replay("https://example.com/other", None)
+                .is_none()
+        );
+
+        cache.set_enabled(false);
+        assert!(
+            cache.history_replay(url, None).is_none(),
+            "caching off: the reopen streams"
+        );
+        assert!(
+            cache.acquire(url, None).is_some(),
+            "Save video still reuses it"
+        );
+
+        cache.set_enabled(true);
+        cache.set_private(true);
+        assert!(
+            cache.history_replay(url, None).is_none(),
+            "private session: the reopen streams"
+        );
+        cache.set_private(false);
+        assert!(cache.history_replay(url, None).is_some());
     }
 
     /// Clear leaves a download in progress alone, as on Linux.
