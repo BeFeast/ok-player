@@ -490,36 +490,14 @@ pub(crate) fn bookmark_row(
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
-    let mut changed = false;
-    while let Ok(event) = controls.thumbnail_events.borrow().try_recv() {
-        match event {
-            thumbnails::ThumbnailEvent::ChapterReady => {
-                changed = true;
-            }
-            thumbnails::ThumbnailEvent::HoverReady { request_key, path } => {
-                clear_hover_thumbnail_request(state, &request_key);
-                controls
-                    .seek_hover_preview
-                    .show_thumbnail_if_current(&request_key, &path);
-            }
-            thumbnails::ThumbnailEvent::HoverFailed { request_key } => {
-                clear_hover_thumbnail_request(state, &request_key);
-            }
-        }
-    }
-
-    if changed {
+    if controls.thumbnail_events.borrow().try_iter().count() > 0 {
         controls
             .side_panel_snapshot
             .replace(SidePanelSnapshot::default());
     }
-}
-
-fn clear_hover_thumbnail_request(state: &Rc<RefCell<PlayerState>>, request_key: &str) {
-    let mut state = state.borrow_mut();
-    if state.hover_thumbnail_request_key.as_deref() == Some(request_key) {
-        state.hover_thumbnail_request_key = None;
-    }
+    controls
+        .seek_hover_preview
+        .sync_frames(state.borrow().current_file.as_deref());
 }
 
 pub(crate) fn request_chapter_thumbnail_warm(
