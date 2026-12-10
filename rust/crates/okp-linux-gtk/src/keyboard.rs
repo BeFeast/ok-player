@@ -403,7 +403,7 @@ pub(crate) fn connect_progress_persistence(
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
         // The last progress is on disk before the window goes (writer thread).
-        history::report_history_events(close_state.borrow_mut().history.finish());
+        let _ = history::report_history_events(close_state.borrow_mut().history.finish());
         shutdown_replay_cache(&close_state);
         let save_worker = shutdown_save_video(&close_state);
         // Unmap before any destroy-path libmpv work. After minimize + secondary

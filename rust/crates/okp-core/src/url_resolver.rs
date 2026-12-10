@@ -118,6 +118,64 @@ pub struct ResolvedUrlStream {
     pub is_live: bool,
     pub user_agent: Option<String>,
     pub referrer: Option<String>,
+    /// The page's own chapters (YouTube's "In this video" sections), sorted by
+    /// start. The resolved media URL carries none, so the engine hands these
+    /// to libmpv alongside it.
+    pub chapters: Vec<ResolvedChapter>,
+}
+
+/// One chapter the extractor reported for a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedChapter {
+    pub start: f64,
+    pub title: Option<String>,
+}
+
+impl ResolvedUrlStream {
+    /// The chapters as an FFmpeg metadata document, the format libmpv's
+    /// `chapters-file` option reads; `None` without chapters.
+    pub fn chapters_ffmetadata(&self) -> Option<String> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let mut text = String::from(";FFMETADATA1\n");
+        for (index, chapter) in self.chapters.iter().enumerate() {
+            let start = (chapter.start * 1000.0).round() as u64;
+            let end = self
+                .chapters
+                .get(index + 1)
+                .map(|next| next.start)
+                .or(self.duration)
+                .map(|end| (end * 1000.0).round() as u64)
+                .filter(|end| *end > start)
+                .unwrap_or(start + 1);
+            text.push_str(&format!(
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n"
+            ));
+            if let Some(title) = chapter.title.as_deref() {
+                text.push_str("title=");
+                text.push_str(&escape_ffmetadata(title));
+                text.push('\n');
+            }
+        }
+        Some(text)
+    }
+}
+
+/// Escape the characters FFmpeg's metadata format treats as syntax.
+fn escape_ffmetadata(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '=' | ';' | '#' | '\\' | '\n' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            '\r' => {}
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 /// Portable error categories produced during `yt-dlp` discovery or resolution.
@@ -548,6 +606,12 @@ pub fn parse_yt_dlp_json(
             .filter(|value| value.is_finite() && *value > 0.0)
     };
 
+    let chapters = if is_live {
+        Vec::new()
+    } else {
+        extract_chapters(entry.get("chapters"))
+    };
+
     let (media_url, audio_url, format_headers) = extract_streams(entry)?;
     let top_headers = entry.get("http_headers");
     let user_agent = header_value(format_headers, "User-Agent")
@@ -564,7 +628,28 @@ pub fn parse_yt_dlp_json(
         is_live,
         user_agent,
         referrer,
+        chapters,
     })
+}
+
+/// Read yt-dlp's `chapters` array: entries with a finite, non-negative
+/// `start_time`, sorted, at most one per start.
+fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
+    let mut chapters: Vec<ResolvedChapter> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            let start = chapter.get("start_time").and_then(Value::as_f64)?;
+            (start.is_finite() && start >= 0.0).then(|| ResolvedChapter {
+                start,
+                title: non_empty_string(chapter.get("title")),
+            })
+        })
+        .collect();
+    chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
+    chapters.dedup_by(|later, earlier| later.start == earlier.start);
+    chapters
 }
 
 fn select_playable_entry(root: &Value) -> Option<&Value> {
@@ -1041,6 +1126,69 @@ mod tests {
             ),
             Err(UrlResolveError::NotPlayableMedia { .. })
         ));
+    }
+
+    #[test]
+    fn page_chapters_parse_sorted_and_become_an_ffmetadata_document() {
+        let original = "https://www.youtube.com/watch?v=abc123";
+        let resolved = parse_yt_dlp_json(
+            r#"{
+                "title": "Talk",
+                "duration": 600,
+                "url": "https://cdn.example/video.mp4",
+                "chapters": [
+                    {"start_time": 175.0, "end_time": 438.0, "title": "Second; a=b #2"},
+                    {"start_time": 0.0, "end_time": 175.0, "title": "Бумажуля"},
+                    {"start_time": 438.5, "title": "  "},
+                    {"start_time": -1, "title": "Bad"},
+                    {"title": "No start"}
+                ]
+            }"#,
+            original,
+        )
+        .expect("stream with chapters parses");
+        assert_eq!(
+            resolved.chapters,
+            vec![
+                ResolvedChapter {
+                    start: 0.0,
+                    title: Some("Бумажуля".to_owned())
+                },
+                ResolvedChapter {
+                    start: 175.0,
+                    title: Some("Second; a=b #2".to_owned())
+                },
+                ResolvedChapter {
+                    start: 438.5,
+                    title: None
+                },
+            ]
+        );
+        assert_eq!(
+            resolved.chapters_ffmetadata().as_deref(),
+            Some(
+                ";FFMETADATA1\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=175000\ntitle=Бумажуля\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=175000\nEND=438500\ntitle=Second\\; a\\=b \\#2\n\
+                 [CHAPTER]\nTIMEBASE=1/1000\nSTART=438500\nEND=600000\n"
+            )
+        );
+
+        let plain = parse_yt_dlp_json(
+            r#"{"title": "No chapters", "duration": 60, "url": "https://cdn.example/v.mp4"}"#,
+            original,
+        )
+        .expect("stream without chapters parses");
+        assert!(plain.chapters.is_empty());
+        assert_eq!(plain.chapters_ffmetadata(), None);
+
+        let live = parse_yt_dlp_json(
+            r#"{"is_live": true, "url": "https://cdn.example/live.m3u8",
+                "chapters": [{"start_time": 0, "title": "Live"}]}"#,
+            original,
+        )
+        .expect("live stream parses");
+        assert!(live.chapters.is_empty());
     }
 
     #[test]

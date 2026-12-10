@@ -136,7 +136,15 @@ final class VideoLayer: CAOpenGLLayer {
         renderQueue.setSpecific(key: VideoLayer.renderQueueKey, value: true)
         isAsynchronous = false
         needsDisplayOnBoundsChange = false
+        colorspace = VideoLayer.contentColorSpace
     }
+
+    /// What libmpv's frames are encoded in. libmpv writes gamma-encoded BT.709
+    /// values (sRGB primaries). Without a colorspace, Core Animation takes a float
+    /// buffer as linear light and encodes it a second time, so 128 grey shows as
+    /// 188 and the picture looks washed out. Naming sRGB also color-matches the
+    /// frame to a wide-gamut display instead of stretching it to that gamut.
+    static let contentColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
     /// Core Animation's copy for presentation. It shares the surface and never draws.
     override init(layer: Any) {

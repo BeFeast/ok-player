@@ -2699,6 +2699,8 @@ pub(crate) fn build_empty_surface(
         history_model: Rc::new(RefCell::new(None)),
         welcome_history_button: Rc::new(RefCell::new(None)),
         is_preview_substrate: Rc::new(Cell::new(false)),
+        stale: Rc::new(Cell::new(true)),
+        inputs: Rc::new(Cell::new(None)),
     };
     // FlowBox can paint the margin-sized arrow column beyond its pointer allocation. Keep the
     // native button for keyboard/accessibility activation, and route pointer presses through the

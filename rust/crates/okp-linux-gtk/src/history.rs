@@ -193,15 +193,24 @@ impl DerefMut for HistoryStore {
     }
 }
 
-/// Log what the writer thread reported. A failed save is reported once until a save
-/// succeeds (the session's rule); the change stays and is written with the next save.
-/// Pages refresh after the user's own History actions, so `changed` needs nothing here.
-pub(crate) fn report_history_events(events: Vec<HistoryEvent>) {
+/// Log what the writer thread reported and say whether the History page, the Recents shelf
+/// and Continue watching should be rebuilt: after `changed` (anything that changed what they
+/// list, including the user's own History actions), a failed save and the private session
+/// turning on or off. A failed save is reported once until a save succeeds (the session's
+/// rule); the change stays and is written with the next save.
+pub(crate) fn report_history_events(events: Vec<HistoryEvent>) -> bool {
+    let mut changed = false;
     for event in events {
-        if let HistoryEvent::SaveFailed { message } = event {
-            eprintln!("Failed to save history: {message}");
+        match event {
+            HistoryEvent::SaveFailed { message } => {
+                eprintln!("Failed to save history: {message}");
+                changed = true;
+            }
+            HistoryEvent::Resumed { .. } => {}
+            _ => changed = true,
         }
     }
+    changed
 }
 
 fn history_path() -> PathBuf {
@@ -242,6 +251,21 @@ mod tests {
             "/tests/data/history-before-session-store.json"
         ))
         .expect("the pre-change Linux history fixture")
+    }
+
+    #[test]
+    fn welcome_and_history_rebuild_after_changed_a_failed_save_and_the_private_session() {
+        assert!(!report_history_events(Vec::new()));
+        assert!(!report_history_events(vec![HistoryEvent::Resumed {
+            position: 120.0
+        }]));
+        assert!(report_history_events(vec![HistoryEvent::Changed {}]));
+        assert!(report_history_events(vec![HistoryEvent::SaveFailed {
+            message: "disk full".to_owned()
+        }]));
+        assert!(report_history_events(vec![HistoryEvent::PrivateSession {
+            enabled: true
+        }]));
     }
 
     #[test]

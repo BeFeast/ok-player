@@ -72,7 +72,6 @@ pub(crate) fn move_history_source_to_trash(
 
 pub(crate) fn remove_history_source(
     surface: &EmptySurface,
-    parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
     source: &PlaylistItem,
@@ -89,12 +88,11 @@ pub(crate) fn remove_history_source(
     };
 
     match outcome {
-        Ok(true) => {
-            surface.refresh(parent, state, Rc::clone(status_toast));
-            status_toast.show("Removed from history");
-        }
+        // The session history's `changed` event rebuilds the pages.
+        Ok(true) => status_toast.show("Removed from history"),
         Ok(false) => {
-            surface.refresh(parent, state, Rc::clone(status_toast));
+            // Nothing changed now: the page still listed what was already gone.
+            surface.mark_stale();
             status_toast.show("Already removed from history");
         }
         Err(error) => {
@@ -147,17 +145,9 @@ pub(crate) fn open_move_to_trash_dialog(
     message.set_wrap(true);
     content.append(&message);
 
-    let parent = parent.clone();
     dialog.connect_response(move |dialog, response| {
         if response == gtk::ResponseType::Accept {
-            apply_confirmed_trash(
-                &surface,
-                &parent,
-                &state,
-                &status_toast,
-                &source,
-                &GioNativeTrash,
-            );
+            apply_confirmed_trash(&surface, &state, &status_toast, &source, &GioNativeTrash);
         }
         dialog.close();
     });
@@ -166,7 +156,6 @@ pub(crate) fn open_move_to_trash_dialog(
 
 fn apply_confirmed_trash(
     surface: &EmptySurface,
-    parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
     source: &PlaylistItem,
@@ -184,7 +173,9 @@ fn apply_confirmed_trash(
             history_removed,
         } => {
             reconcile_player_after_trash(state, source, unload_current);
-            surface.refresh(parent, state, Rc::clone(status_toast));
+            // A removed entry comes back as the history's `changed` event; a file that left
+            // for the Trash without one is shown missing on the next rebuild.
+            surface.mark_stale();
             status_toast.show(moved_to_trash_notice(history_removed));
         }
         TrashHistoryResult::MovedButHistorySaveFailed {
@@ -192,7 +183,7 @@ fn apply_confirmed_trash(
             error,
         } => {
             reconcile_player_after_trash(state, source, unload_current);
-            surface.refresh(parent, state, Rc::clone(status_toast));
+            surface.mark_stale();
             eprintln!("File moved to Trash, but History persistence failed: {error}");
             status_toast.show("Moved to Trash, but could not save History");
         }
