@@ -294,6 +294,8 @@ jobs:
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator
         run: ./scripts/smoke-linux-replay-cache-session.sh
+      - name: Seek hover updates a stationary GTK card with a decoded session frame
+        run: ./scripts/smoke-linux-seek-preview.sh "$PWD/rust/target/debug/okp-linux-gtk"
       # Export Clip goes through the session's clip export coordinator (#993): a typed range
       # of a real file is encoded by FFmpeg and verified; Escape cancels a running export and
       # its partial file is removed.

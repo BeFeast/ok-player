@@ -351,14 +351,14 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_preview_decoder(
         &self,
-        decoder: crate::seek_details::FrameDecoder,
+        decoder: impl Fn(&str, f64) -> Option<Vec<u8>> + Send + Sync + 'static,
         capacity: usize,
     ) {
         let signal = Arc::clone(&self.shared.signal);
         let mut state = lock(&self.shared.state);
         state.preview_worker = crate::seek_details::SessionPreviewWorker::with_decoder(
             Arc::new(move || signal.notify()),
-            decoder,
+            move |path, time| decoder(path.to_str()?, time),
             capacity,
         );
     }
@@ -2458,7 +2458,7 @@ impl State {
                 .as_ref()
                 .filter(|source| source.kind == SourceKind::Local)
                 .map(|source| source.location.as_str());
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
@@ -3819,7 +3819,7 @@ impl State {
                 }
                 _ => None,
             };
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             self.queue.push_once(Event::SeekDetailsChanged {});
         }

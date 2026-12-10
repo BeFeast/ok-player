@@ -2,6 +2,7 @@
 //! Copy current time, and single-worker seek-preview thumbnail scheduling/caching.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -236,7 +237,19 @@ impl SeekPreviewView {
                 title: chapter.title.as_deref(),
             })
             .collect();
-        let hover = seek_preview::project_hover(has_media, is_local, duration, &chapters, fraction);
+        Self::project_hover(has_media, is_local, duration, &chapters, fraction, worker)
+    }
+
+    /// Project the time, chapter and thumbnail request from a native shell's playback state.
+    pub fn project_hover<F: Send + 'static>(
+        has_media: bool,
+        is_local: bool,
+        duration: Option<f64>,
+        chapters: &[PreviewChapter<'_>],
+        fraction: f64,
+        worker: &SessionPreviewWorker<F>,
+    ) -> Self {
+        let hover = seek_preview::project_hover(has_media, is_local, duration, chapters, fraction);
         let generation = worker.generation();
 
         if !hover.visible {
@@ -280,12 +293,9 @@ impl SeekPreviewView {
     }
 }
 
-/// Pluggable frame decoder for [`SessionPreviewWorker`].
-pub(crate) type FrameDecoder = Arc<dyn Fn(&str, f64) -> Option<Vec<u8>> + Send + Sync>;
-
-struct PreviewWorkerState {
+struct PreviewWorkerState<F> {
     scheduler: PreviewScheduler,
-    frames: HashMap<String, Vec<u8>>,
+    frames: HashMap<String, F>,
     next_job: Option<PreviewJob>,
     ready_events: Vec<(String, u64)>,
     shutdown: bool,
@@ -294,19 +304,18 @@ struct PreviewWorkerState {
     held: bool,
 }
 
-struct PreviewWorkerShared {
-    state: Mutex<PreviewWorkerState>,
+struct PreviewWorkerShared<F> {
+    state: Mutex<PreviewWorkerState<F>>,
     wake: Condvar,
     notify_session: Arc<dyn Fn() + Send + Sync>,
-    decoder: FrameDecoder,
 }
 
 /// Single-thread background preview frame decoder + bounded in-memory cache
 /// driven by [`okp_core::seek_preview::PreviewScheduler`].
 ///
 /// Never writes seek-hover thumbnails to disk (Private Session safe by construction).
-pub struct SessionPreviewWorker {
-    shared: Arc<PreviewWorkerShared>,
+pub struct SessionPreviewWorker<F = Vec<u8>> {
+    shared: Arc<PreviewWorkerShared<F>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -314,14 +323,37 @@ impl SessionPreviewWorker {
     pub(crate) fn new(notify_session: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self::with_decoder(
             notify_session,
-            Arc::new(okp_mpv::decode_frame_at),
+            |path, time| {
+                okp_mpv::decode_frame_at(path.to_str()?, time)
+                    .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES)
+            },
             DEFAULT_CACHE_CAPACITY,
         )
     }
 
-    pub(crate) fn with_decoder(
+    /// Copy one cached 160×90 BGRx preview frame into `output`.
+    pub fn copy_frame(&self, key: &str, output: &mut [u8]) -> bool {
+        if output.len() != PREVIEW_FRAME_BYTES {
+            return false;
+        }
+        let state = lock(&self.shared.state);
+        let Some(pixels) = state.frames.get(key) else {
+            return false;
+        };
+        if pixels.len() != PREVIEW_FRAME_BYTES {
+            return false;
+        }
+        output.copy_from_slice(pixels);
+        true
+    }
+}
+
+impl<F: Send + 'static> SessionPreviewWorker<F> {
+    /// Run a native decoder off-thread with the same coalescing and stale-source
+    /// rules as the default frame decoder. Frame handles are cached per source.
+    pub fn with_decoder(
         notify_session: Arc<dyn Fn() + Send + Sync>,
-        decoder: FrameDecoder,
+        decoder: impl Fn(&Path, f64) -> Option<F> + Send + 'static,
         capacity: usize,
     ) -> Self {
         let shared = Arc::new(PreviewWorkerShared {
@@ -336,12 +368,11 @@ impl SessionPreviewWorker {
             }),
             wake: Condvar::new(),
             notify_session,
-            decoder,
         });
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("okp-seek-preview".to_owned())
-            .spawn(move || preview_worker_loop(&worker_shared))
+            .spawn(move || preview_worker_loop(&worker_shared, decoder))
             .ok();
         Self { shared, thread }
     }
@@ -352,7 +383,7 @@ impl SessionPreviewWorker {
 
     /// Update the active local source path (`None` for idle or streams).
     /// Returns `(generation, changed)`.
-    pub fn set_source(&self, source_path: Option<&str>) -> (u64, bool) {
+    pub fn set_source(&self, source_path: Option<&Path>) -> (u64, bool) {
         let mut state = lock(&self.shared.state);
         let before = state.scheduler.generation();
         let after = state.scheduler.set_source(source_path);
@@ -407,23 +438,28 @@ impl SessionPreviewWorker {
         std::mem::take(&mut state.ready_events)
     }
 
-    /// Copy one cached 160×90 BGRx preview frame into `output`.
-    pub fn copy_frame(&self, key: &str, output: &mut [u8]) -> bool {
-        if output.len() != PREVIEW_FRAME_BYTES {
-            return false;
-        }
-        let state = lock(&self.shared.state);
-        let Some(pixels) = state.frames.get(key) else {
-            return false;
-        };
-        if pixels.len() != PREVIEW_FRAME_BYTES {
-            return false;
-        }
-        output.copy_from_slice(pixels);
-        true
+    /// Fetch a cached native frame handle.
+    pub fn frame(&self, key: &str) -> Option<F>
+    where
+        F: Clone,
+    {
+        lock(&self.shared.state).frames.get(key).cloned()
+    }
+
+    /// Stop scheduling jobs when a native window closes, without waiting for its
+    /// in-flight decoder on the UI thread.
+    pub fn shutdown_detached(&mut self) {
+        self.stop();
+        self.thread.take();
     }
 
     pub fn shutdown(&self) {
+        self.stop();
+    }
+}
+
+impl<F> SessionPreviewWorker<F> {
+    fn stop(&self) {
         let mut state = lock(&self.shared.state);
         state.shutdown = true;
         state.next_job = None;
@@ -431,16 +467,19 @@ impl SessionPreviewWorker {
     }
 }
 
-impl Drop for SessionPreviewWorker {
+impl<F> Drop for SessionPreviewWorker<F> {
     fn drop(&mut self) {
-        self.shutdown();
+        self.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
+fn preview_worker_loop<F>(
+    shared: &PreviewWorkerShared<F>,
+    decoder: impl Fn(&Path, f64) -> Option<F>,
+) {
     loop {
         let job = {
             let mut state = lock(&shared.state);
@@ -459,8 +498,7 @@ fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
             continue;
         };
 
-        let decoded = (shared.decoder)(&job.source_path, job.time)
-            .filter(|bytes| bytes.len() == PREVIEW_FRAME_BYTES);
+        let decoded = decoder(&job.source_path, job.time);
         let succeeded = decoded.is_some();
 
         let should_notify = {
@@ -501,12 +539,12 @@ fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
 }
 
 #[cfg(test)]
-fn worker_held(state: &PreviewWorkerState) -> bool {
+fn worker_held<F>(state: &PreviewWorkerState<F>) -> bool {
     state.held
 }
 
 #[cfg(not(test))]
-fn worker_held(_state: &PreviewWorkerState) -> bool {
+fn worker_held<F>(_state: &PreviewWorkerState<F>) -> bool {
     false
 }
 
@@ -543,10 +581,10 @@ mod tests {
     fn a_hover_after_one_dropped_before_it_started_still_gets_its_frame() {
         let worker = SessionPreviewWorker::with_decoder(
             Arc::new(|| {}),
-            Arc::new(|_, _| Some(vec![0; PREVIEW_FRAME_BYTES])),
+            |_, _| Some(vec![0; PREVIEW_FRAME_BYTES]),
             8,
         );
-        worker.set_source(Some("/media/clip.mkv"));
+        worker.set_source(Some(Path::new("/media/clip.mkv")));
         hold(&worker, true);
         let (first, _) = worker.request_frame(2.0);
         assert!(first.is_some());

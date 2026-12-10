@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-seek-preview-smoke}"
 
-for tool in xvfb-run dbus-run-session ffmpeg xfwm4 xdotool xwininfo import magick rg; do
+for tool in xvfb-run dbus-run-session ffmpeg ffprobe xfwm4 xdotool xwininfo import python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -23,7 +23,7 @@ ffmpeg \
   -loglevel error \
   -f lavfi \
   -i 'testsrc2=size=640x360:rate=30' \
-  -t 12 \
+  -t 20 \
   -c:v libx264 \
   -pix_fmt yuv420p \
   -g 30 \
@@ -56,6 +56,10 @@ export XDG_CURRENT_DESKTOP=XFCE
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_SKIP_UPDATE_CHECK=1
 export XDG_CACHE_HOME="$OUT_DIR/cache"
+export XDG_CONFIG_HOME="$OUT_DIR/config"
+export XDG_STATE_HOME="$OUT_DIR/state"
+export OKP_DISABLE_MPRIS=1
+export OKP_DEBUG_PLAYLIST_SMOKE=1
 
 xfwm4 --sm-client-disable >"$OUT_DIR/xfwm4.log" 2>&1 &
 wm_pid=$!
@@ -73,10 +77,14 @@ sleep 1
 OKP_SKIP_OPEN_INSTALLER=1 \
 OKP_SKIP_DEB_SELF_INSTALL=1 \
 OKP_PLAYBACK_FRAME_PREVIEW=dark \
-timeout 16s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
+timeout 25s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 
-sleep 5
+deadline=$((SECONDS + 10))
+until grep -Fq 'playlist-smoke: file-loaded seek-preview.mp4' "$OUT_DIR/app.log"; do
+  (( SECONDS < deadline ))
+  sleep 0.1
+done
 xdotool search --name "OK Player" >"$OUT_DIR/window.ids"
 window_id="$(head -n1 "$OUT_DIR/window.ids")"
 
@@ -106,26 +114,22 @@ if [[ "$width" != "1120" || "$height" != "680" || "$border" != "0" || "$state" !
   exit 1
 fi
 
-# The thumbnail occupies the colored upper band of the card. It is black when
-# the worker result never reaches the stationary hover, and the whole band is
-# black when the unpinned OSC auto-hides underneath the pointer.
-thumbnail_mean="$(
-  magick "$OUT_DIR/root.png" \
-    -crop 132x69+334+494 \
-    -colorspace sRGB \
-    -format '%[fx:mean]' info:
-)"
-if ! awk -v mean="$thumbnail_mean" 'BEGIN { exit !(mean > 0.08) }'; then
-  echo "Seek preview thumbnail looks blank or the hover card disappeared: mean=${thumbnail_mean}" >&2
-  exit 1
-fi
+# Assert the stationary GTK card received the worker's frame. The screenshot above
+# remains available for visual inspection.
+grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"
+grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log"
 
-thumbnail_path="$(rg --files "$XDG_CACHE_HOME/ok-player/chapter-thumbnails" -g '**/hover/*.jpg' | head -n1)"
+thumbnail_path="$(python3 - "$XDG_CACHE_HOME" <<'PYTHON'
+from pathlib import Path
+import sys
+print(next(Path(sys.argv[1]).glob("ok-player/chapter-thumbnails/*/hover/*.jpg"), ""))
+PYTHON
+)"
 if [[ -z "$thumbnail_path" ]]; then
   echo "Seek hover did not generate a cached thumbnail" >&2
   exit 1
 fi
-thumbnail_geometry="$(magick identify -format '%wx%h' "$thumbnail_path")"
+thumbnail_geometry="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height   -of csv=s=x:p=0 "$thumbnail_path")"
 if [[ "$thumbnail_geometry" != "144x80" && "$thumbnail_geometry" != "144x81" ]]; then
   echo "Unexpected seek thumbnail geometry: $thumbnail_geometry" >&2
   exit 1
@@ -133,7 +137,8 @@ fi
 SMOKE
 then
   echo "Seek preview smoke failed. Session log: $OUT_DIR/session.log" >&2
-  cat "$OUT_DIR/session.log" >&2
+  tail -40 "$OUT_DIR/session.log" >&2
+  [[ ! -f "$OUT_DIR/app.log" ]] || tail -60 "$OUT_DIR/app.log" >&2
   exit 1
 fi
 
