@@ -870,6 +870,7 @@ mod tests {
         names
     }
 
+    #[cfg(target_os = "linux")]
     fn process_exists(pid: libc::pid_t) -> bool {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat
@@ -1078,6 +1079,8 @@ exit 9
         );
     }
 
+    // Reads `/proc` to see the descendant die.
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancellation_kills_the_process_group_and_leaves_siblings_alone() {
         let root = TempDir::new().expect("temp root");
