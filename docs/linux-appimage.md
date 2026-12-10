@@ -60,17 +60,18 @@ It needs Docker or Podman and takes about 10 minutes. Run it on a builder throug
 queue rather than on a desktop that is in use. The gate starts a clean Debian 13 container,
 pinned by digest, and runs four steps:
 
-1. **Payload.** The AppImage has its type 2 magic. It carries `ok-player`, the bundled
+1. **Libraries.** `ldd` of the player and of the bundled libmpv finds every library. This is
+   checked twice: first with only the `Depends` of `scripts/package-linux-deb.sh` installed and
+   nothing else, then with the test tools added. Debian's `mpv` and `libmpv` are never installed.
+2. **Payload.** The AppImage has its type 2 magic. It carries `ok-player`, the bundled
    `libmpv.so.2`, `okp-updater` and the licence documents. Its `AppRun` is
    `rust/packaging/linux/AppRun`.
-2. **Libraries.** `ldd` of the player and of the bundled libmpv finds every library. This is
-   checked twice: with only the `Depends` of `scripts/package-linux-deb.sh` installed, and with
-   the test tools added. Debian's `mpv` and `libmpv` are never installed.
 3. **Session smokes.** The CI Linux smokes run through the extracted AppImage's own `AppRun`.
    Open URL, replay cache and Save video give the player a `PATH` of one folder.
 4. **Launch.** `scripts/smoke-linux-appimage.sh` runs the AppImage file itself ten times. It
    uses headless sway and its own D-Bus session. Every run must show MPRIS playback advancing
-   and the video surface following it.
+   and the video surface rendering new positions as it plays. A paused run is the negative
+   control and has to fail.
 
 Every step writes one line to `summary.txt` in the evidence directory. Each smoke also leaves its
 log and artifacts there. The gate exits 0 only when every line passed. To change what it runs,

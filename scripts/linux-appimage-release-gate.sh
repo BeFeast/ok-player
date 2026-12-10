@@ -6,10 +6,10 @@
 #   scripts/linux-appimage-release-gate.sh <AppImage> <evidence-dir>
 #
 # What it proves, in order (each step's verdict is a line in <evidence-dir>/summary.txt):
-#   1. payload: the file is an AppImage whose payload carries the bundled libmpv, the updater,
+#   1. ldd: with only the .deb `Depends` installed (nothing else yet), neither the player nor
+#      the bundled libmpv misses a library; again with the test tools; no distro mpv/libmpv;
+#   2. payload: the file is an AppImage whose payload carries the bundled libmpv, the updater,
 #      the licence documents and the PATH-independent AppRun (#1084);
-#   2. ldd: with only the .deb `Depends` installed, neither the player nor the bundled libmpv
-#      misses a library, and no distro mpv/libmpv is installed at any point;
 #   3. session smokes: the CI Linux smokes, each launched through the extracted AppImage's
 #      own AppRun, so the release binary, the bundled libmpv and the entry point are what run.
 #      Open URL, replay cache and Save video run the player with a PATH of a single folder;
@@ -51,7 +51,8 @@ if [[ "${1:-}" == --inner ]]; then
   depends="$(sed -n 's/^Depends: //p' /src/scripts/package-linux-deb.sh)"
   [[ -n "$depends" ]] || { verdict "setup FAIL: no Depends line in package-linux-deb.sh"; exit 1; }
   apt-get satisfy -y -qq --no-install-recommends "$depends" >/dev/null
-  apt-get install -y -qq --no-install-recommends file binutils ca-certificates squashfs-tools >/dev/null
+  # Nothing else is installed until the depends-only ldd check below has run.
+  dpkg-query -W -f '${Package} ${Version}\n' >"$out/packages-depends-only.txt"
   groupadd -g "$HOST_GID" okp 2>/dev/null || true
   useradd -m -u "$HOST_UID" -g "$HOST_GID" -s /bin/bash okp
   chown okp "$out"
@@ -63,7 +64,25 @@ if [[ "${1:-}" == --inner ]]; then
   (cd "$work" && as_okp ./ok-player.AppImage --appimage-extract >/dev/null)
   root=$work/squashfs-root
 
-  # 1. Payload.
+  # 1. Libraries, first with the package's Depends only (nothing else installed yet), then
+  #    again with the test tools.
+  ldd_check() {
+    local label=$1 report="$out/ldd-$1.txt"
+    : >"$report"
+    for bin in "$root/usr/bin/ok-player" "$root/usr/bin/libmpv.so.2"; do
+      echo "== ${bin#"$root"/}" >>"$report"
+      (cd "$root/usr/bin" && LD_LIBRARY_PATH="$root/usr/bin" ldd "$bin") >>"$report" 2>&1 || true
+    done
+    if grep -q 'not found' "$report"; then
+      verdict "ldd-$label FAIL: $(grep 'not found' "$report" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+    else
+      verdict "ldd-$label PASS"
+    fi
+  }
+  ldd_check depends-only
+
+  # 2. Payload.
+  apt-get install -y -qq --no-install-recommends file >/dev/null
   payload_ok=PASS
   {
     file "/image/$image_name"
@@ -81,21 +100,6 @@ if [[ "${1:-}" == --inner ]]; then
     { echo "AppRun is not rust/packaging/linux/AppRun" >>"$out/payload.txt"; payload_ok=FAIL; }
   verdict "payload $payload_ok"
 
-  # 2. Libraries, first with the package's Depends only, then with the test tools.
-  ldd_check() {
-    local label=$1 report="$out/ldd-$1.txt"
-    : >"$report"
-    for bin in "$root/usr/bin/ok-player" "$root/usr/bin/libmpv.so.2"; do
-      echo "== ${bin#"$root"/}" >>"$report"
-      (cd "$root/usr/bin" && LD_LIBRARY_PATH="$root/usr/bin" ldd "$bin") >>"$report" 2>&1 || true
-    done
-    if grep -q 'not found' "$report"; then
-      verdict "ldd-$label FAIL: $(grep 'not found' "$report" | awk '{print $1}' | sort -u | tr '\n' ' ')"
-    else
-      verdict "ldd-$label PASS"
-    fi
-  }
-  ldd_check depends-only
   # Test tools only: no mpv or libmpv from Debian, the bundled engine has to be the one used.
   apt-get install -y -qq --no-install-recommends libadwaita-1-0 libgl1-mesa-dri libegl-mesa0 \
     libglx-mesa0 python3 gcc libc6-dev ffmpeg imagemagick procps dbus dbus-x11 xvfb xauth xfwm4 \
