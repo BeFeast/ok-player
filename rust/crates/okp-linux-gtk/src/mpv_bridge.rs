@@ -1129,7 +1129,7 @@ fn connect_gtk_mpv(
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
             // The history writer thread has written everything before the process ends.
-            history::report_history_events(shutdown_state.borrow_mut().history.finish());
+            let _ = history::report_history_events(shutdown_state.borrow_mut().history.finish());
             shutdown_state.borrow_mut().presentation_recorder.take();
             // In-flight or unconsumed screenshot staging files go with the process.
             shutdown_state.borrow_mut().screenshots.shutdown();
@@ -1688,7 +1688,10 @@ pub(crate) fn connect_state_poll(
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
         poll_replay_cache(&state, &status_toast);
-        history::report_history_events(state.borrow_mut().history.poll_events());
+        if history::report_history_events(state.borrow_mut().history.poll_events()) {
+            // The session history changed what Welcome and History list.
+            empty_surface.mark_stale();
+        }
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
         if let Some(message) = poll_playlist(&state).toast {
@@ -1822,8 +1825,10 @@ pub(crate) fn connect_state_poll(
         // through a local open and the following EOF transition.
         if idle_surface_hidden {
             thumbnails::suspend_poster_generation();
+            // Rebuilt when it owns the window again: poster work restarts from there.
+            empty_surface.mark_stale();
         } else {
-            empty_surface.refresh(&window, &state, Rc::clone(&status_toast));
+            empty_surface.refresh_when_stale(&window, &state, Rc::clone(&status_toast));
         }
         // Hide the welcome surface behind an active lyrics preview so the fixture reads cleanly;
         // in production the loaded audio already hides it (`is_preview_frozen` stays false).

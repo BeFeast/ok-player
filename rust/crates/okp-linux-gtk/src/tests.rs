@@ -10521,6 +10521,68 @@ fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
+    // #993: Welcome (the Recents shelf and Continue watching) and History used to re-read the
+    // history on every 200 ms engine poll. They rebuild on the session history's `changed`
+    // event now, and a change the history has not announced yet does not show.
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let media = root.path().join("Episode.mkv");
+        fs::write(&media, b"media").expect("media fixture");
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        let window = gtk::ApplicationWindow::builder().build();
+        window.set_default_size(900, 600);
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(20);
+        let shelf = || surface.model.borrow().clone();
+        assert_eq!(shelf(), Some(okp_core::recents_shelf::WelcomeShelf::Empty));
+
+        // Recorded, not yet handed to the writer: no event, so the poll leaves Welcome alone.
+        state.borrow_mut().history.record_source_with_title(
+            &PlaylistItem::Local(media.clone()),
+            120.0,
+            600.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        assert!(!history::report_history_events(
+            state.borrow_mut().history.poll_events()
+        ));
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        assert_eq!(
+            shelf(),
+            Some(okp_core::recents_shelf::WelcomeShelf::Empty),
+            "an engine poll without a history event does not re-read the history"
+        );
+
+        // The save announces `changed`: the next poll rebuilds Continue watching.
+        state.borrow_mut().history.save();
+        if history::report_history_events(state.borrow_mut().history.poll_events()) {
+            surface.mark_stale();
+        }
+        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        settle_main_loop(20);
+        match shelf() {
+            Some(okp_core::recents_shelf::WelcomeShelf::Items(items)) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].source(), PlaylistItem::Local(media));
+            }
+            other => panic!("Continue watching after `changed`: {other:?}"),
+        }
+        window.close();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
     on_gtk_thread(|| {
         chrome_icons::register_chrome_icons();
