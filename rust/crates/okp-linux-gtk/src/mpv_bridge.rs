@@ -1685,7 +1685,16 @@ pub(crate) fn connect_state_poll(
     // Whether the previous poll had media, so the return to idle can be recognised as an
     // edge instead of a state.
     let playing_media = Cell::new(false);
+    let last_poll_started = Cell::new(None);
     glib::timeout_add_local(Duration::from_millis(200), move || {
+        let recorder = state.borrow().presentation_recorder.clone();
+        let started_ns = recorder.as_ref().map(|recorder| {
+            let now = monotonic_ns();
+            if let Some(previous) = last_poll_started.replace(Some(now)) {
+                recorder.record_slow_gtk_section("state-poll-gap", previous);
+            }
+            now
+        });
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
         poll_replay_cache(&state, &status_toast);
         refresh_history(&state);
@@ -1804,9 +1813,14 @@ pub(crate) fn connect_state_poll(
             let position_key = (subtitle_position * 1000.0).round() as i64;
             if subtitle_position_snapshot.replace(Some(position_key)) != Some(position_key)
                 && let Some(mpv) = state.borrow().mpv.as_ref()
-                && let Err(error) = mpv.set_subtitle_position(subtitle_position)
             {
-                eprintln!("Failed to position subtitles above playback chrome: {error}");
+                let subtitle_started_ns = recorder.as_ref().map(|_| monotonic_ns());
+                if let Err(error) = mpv.set_subtitle_position(subtitle_position) {
+                    eprintln!("Failed to position subtitles above playback chrome: {error}");
+                }
+                if let (Some(recorder), Some(started_ns)) = (&recorder, subtitle_started_ns) {
+                    recorder.record_slow_gtk_section("set-subtitle-position", started_ns);
+                }
             }
         } else {
             subtitle_position_snapshot.set(None);
@@ -1952,6 +1966,10 @@ pub(crate) fn connect_state_poll(
 
         update_media_state_surface(&state, playback, has_media, &media_state_overlay);
         compact_mode.sync_surface_visibility();
+
+        if let (Some(recorder), Some(started_ns)) = (&recorder, started_ns) {
+            recorder.record_slow_gtk_section("state-poll", started_ns);
+        }
 
         glib::ControlFlow::Continue
     });
