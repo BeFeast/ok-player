@@ -604,39 +604,19 @@ pub(crate) fn timeline_marks(
             }),
     );
 
-    let ab_start = ab_loop.a.filter(|time| time.is_finite() && *time >= 0.0);
-    let ab_end = ab_loop.b.filter(|time| time.is_finite() && *time >= 0.0);
-    match (ab_start, ab_end) {
-        (Some(a), Some(b)) if should_combine_ab_loop_marks(a, b) => marks.push(TimelineMark {
-            time: a + ((b - a) / 2.0),
-            kind: TimelineMarkKind::AbLoop,
-        }),
-        (Some(a), Some(b)) => {
-            marks.push(TimelineMark {
-                time: a,
-                kind: TimelineMarkKind::AbStart,
-            });
-            marks.push(TimelineMark {
-                time: b,
-                kind: TimelineMarkKind::AbEnd,
-            });
-        }
-        (Some(time), None) => marks.push(TimelineMark {
-            time,
-            kind: TimelineMarkKind::AbStart,
-        }),
-        (None, Some(time)) => marks.push(TimelineMark {
-            time,
-            kind: TimelineMarkKind::AbEnd,
-        }),
-        (None, None) => {}
-    }
+    use okp_core::ab_loop::{AbLoopMarkKind, AbLoopPoints};
+    use okp_session::seek_details::AbLoopView;
 
+    let view = AbLoopView::project(AbLoopPoints::new(ab_loop.a, ab_loop.b), Some(duration));
+    marks.extend(view.markers.into_iter().map(|marker| TimelineMark {
+        time: marker.time,
+        kind: match marker.kind {
+            AbLoopMarkKind::Start => TimelineMarkKind::AbStart,
+            AbLoopMarkKind::End => TimelineMarkKind::AbEnd,
+            AbLoopMarkKind::Combined => TimelineMarkKind::AbLoop,
+        },
+    }));
     marks
-}
-
-pub(crate) fn should_combine_ab_loop_marks(a: f64, b: f64) -> bool {
-    (a - b).abs() <= AB_LOOP_COMBINED_MARK_EPSILON_SECS
 }
 
 /// Whether a chapter or bookmark tick belongs on the timeline: it must be finite and

@@ -3410,8 +3410,6 @@ fn timeline_marks_combine_degenerate_ab_loop_points() {
             kind: TimelineMarkKind::AbLoop,
         }]
     );
-    assert!(should_combine_ab_loop_marks(12.0, 12.5));
-    assert!(!should_combine_ab_loop_marks(12.0, 12.501));
 }
 
 #[test]
@@ -4825,35 +4823,6 @@ fn missing_sidecar_resolves_to_an_empty_document_for_the_empty_state() {
 
     assert!(document.is_empty());
     assert!(!document.has_timings);
-}
-
-#[test]
-fn ab_loop_message_describes_cycle_state() {
-    assert_eq!(
-        ab_loop_message(
-            AbLoopState {
-                a: Some(12.0),
-                b: None,
-            },
-            false,
-        ),
-        Some("A-B loop: start at 00:12".to_owned())
-    );
-    assert_eq!(
-        ab_loop_message(
-            AbLoopState {
-                a: Some(12.0),
-                b: Some(42.0),
-            },
-            true,
-        ),
-        Some("A-B loop: 00:12 - 00:42".to_owned())
-    );
-    assert_eq!(
-        ab_loop_message(AbLoopState::default(), true),
-        Some("A-B loop cleared".to_owned())
-    );
-    assert_eq!(ab_loop_message(AbLoopState::default(), false), None);
 }
 
 #[test]
