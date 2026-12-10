@@ -3643,6 +3643,12 @@ impl State {
         command: &Command,
         intent: HistoryOpenIntent,
     ) -> DispatchResult {
+        // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
+        // the source is the URL without it, so History, posters and yt-dlp see one
+        // video. A start the open itself carries (a History resume, a link's `t`)
+        // wins over the URL's, which wins over the remembered position.
+        let split_open = split_url_start(command);
+        let command = split_open.as_ref().unwrap_or(command);
         // A volume nudge or a mute toggle becomes the level (or mute flag) it
         // stands for before anything else sees it.
         let (observed_volume, muted) = {
@@ -4549,6 +4555,36 @@ fn media_info_sheet(
         hdr_handling: None,
         app_build,
         platform,
+    })
+}
+
+/// `command` with the start time split off its URL source, when it names one.
+fn split_url_start(command: &Command) -> Option<Command> {
+    let Command::Open {
+        source:
+            MediaSource {
+                kind: SourceKind::Url,
+                location,
+                path_bytes: None,
+            },
+        resume_from,
+        audio_track,
+        subtitle_track,
+    } = command
+    else {
+        return None;
+    };
+    let split = okp_core::url_start::split_start_time(location);
+    let start = split.start?;
+    Some(Command::Open {
+        source: MediaSource {
+            kind: SourceKind::Url,
+            location: split.url,
+            path_bytes: None,
+        },
+        resume_from: resume_from.or(Some(start)),
+        audio_track: *audio_track,
+        subtitle_track: *subtitle_track,
     })
 }
 
@@ -6517,6 +6553,119 @@ exit 1"#,
             thread::sleep(Duration::from_millis(300));
             assert_eq!(hits.load(Ordering::SeqCst), 0);
             assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
+        }
+
+        fn open_url_at(url: &str, resume_from: Option<f64>) -> Command {
+            let Command::Open {
+                source,
+                audio_track,
+                subtitle_track,
+                ..
+            } = open_url_cmd(url)
+            else {
+                unreachable!()
+            };
+            Command::Open {
+                source,
+                resume_from,
+                audio_track,
+                subtitle_track,
+            }
+        }
+
+        fn play_resolved(session: &Session, engine: &FakeState, count: usize) {
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == count));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(4000.0);
+                    obs.playback.time_pos = Some(130.0);
+                    obs.title = Some("Timed".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(i64::try_from(count).unwrap()),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        }
+
+        #[test]
+        fn a_url_start_time_opens_the_same_video_at_that_second() {
+            let tmp = TestDir::new();
+            let log = tmp.path().join("args.log");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"for last; do :; done; echo "$last" >> '{}'
+printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'"#,
+                    log.display()
+                ),
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let video = "https://youtu.be/ID0000001";
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(video)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 1);
+            assert!(matches!(
+                session.dispatch(&open_url_cmd("https://youtu.be/ID0000001?t=1h2m3s")),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 2);
+            assert!(matches!(
+                session.dispatch(&open_url_at(
+                    "https://youtu.be/ID0000001#t=1:30",
+                    Some(10.0)
+                )),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 3);
+
+            let opens = lock(&engine.resolved_opens).clone();
+            assert!(
+                opens
+                    .iter()
+                    .all(|(resolved, _)| resolved.original_url == video)
+            );
+            assert_eq!(
+                opens[1].1,
+                Some(3723.0),
+                "the URL's time wins over the saved position"
+            );
+            assert_eq!(
+                opens[2].1,
+                Some(10.0),
+                "the open's own start wins over the URL's"
+            );
+            assert_eq!(
+                fs::read_to_string(&log).expect("yt-dlp log"),
+                format!("{video}\n{video}\n{video}\n"),
+                "yt-dlp resolves the whole video"
+            );
+            assert_eq!(
+                session.snapshot().source.map(|source| source.location),
+                Some(video.to_owned())
+            );
+
+            let QueryResult::History {
+                result: HistoryQueryResult::WelcomeShelf { entries, .. },
+            } = session.query(&Query::History {
+                query: HistoryQuery::WelcomeShelf {
+                    limit: 5,
+                    utc_offset_seconds: 0,
+                },
+            })
+            else {
+                panic!("expected WelcomeShelf");
+            };
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].source.location, video);
         }
 
         #[test]

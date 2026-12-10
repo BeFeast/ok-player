@@ -90,6 +90,7 @@ pub mod update_lifecycle;
 pub mod update_selection;
 pub mod url_poster;
 pub mod url_resolver;
+pub mod url_start;
 pub mod velopack_artifacts;
 pub mod video_click;
 pub mod video_geometry;
