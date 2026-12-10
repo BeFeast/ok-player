@@ -91,6 +91,9 @@ jobs:
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh
 
+      - name: AppImage entry point runs under any PATH
+        run: ./scripts/tests/appimage-apprun.Tests.sh
+
       - name: Debian APT provisioning tests
         run: ./scripts/tests/deb-apt-provisioning.Tests.sh
 
@@ -237,6 +240,8 @@ jobs:
       # a YouTube link gets the notice; with it the link is planned for resolution.
       - name: Open URL follows the session resolver's plan
         run: ./scripts/smoke-linux-open-url-session.sh
+      - name: Integration links open media and queue through the session policy
+        run: ./scripts/smoke-linux-integration-links.sh
       # The replay cache is the session's coordinator (#993): without yt-dlp Settings says so
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator

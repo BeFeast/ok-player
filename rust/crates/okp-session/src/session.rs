@@ -3455,10 +3455,11 @@ impl State {
                 continue;
             }
             let playback = self.link_playback_summary();
-            let plan = ok_player_uri::plan(&validated, &playback);
-            if self.user_open_serial != evaluated.user_open_serial
-                && matches!(plan, Plan::Open { .. } | Plan::Seek { .. })
-            {
+            let Some(plan) = integration::plan_link(
+                &validated,
+                &playback,
+                self.user_open_serial != evaluated.user_open_serial,
+            ) else {
                 self.link_dispatcher
                     .record_summary(integration::format_handoff_summary(
                         Some(validated.action()),
@@ -3466,7 +3467,7 @@ impl State {
                         "dropped (superseded)",
                     ));
                 continue;
-            }
+            };
             match plan {
                 Plan::Open { target, start } => {
                     let command = Command::Open {
@@ -3527,17 +3528,12 @@ impl State {
                             if let Some(playlist) = self.playlist.take_changed() {
                                 self.queue.set_playlist(playlist);
                             }
-                            let base = match mode {
-                                LinkQueueMode::Append => integration::ADDED_TO_UP_NEXT_MESSAGE,
-                                LinkQueueMode::AfterCurrent => integration::PLAYS_NEXT_MESSAGE,
-                            };
-                            let suffix = if start_ignored || validated.start_dropped() {
-                                integration::START_IGNORED_SUFFIX
-                            } else {
-                                ""
-                            };
                             self.queue.push(Event::Notice {
-                                text: format!("{base}{suffix}"),
+                                text: integration::queued_link_notice(
+                                    mode,
+                                    start_ignored,
+                                    &validated,
+                                ),
                             });
                             self.link_dispatcher.record_summary(
                                 integration::format_handoff_summary(
