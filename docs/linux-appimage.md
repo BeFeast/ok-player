@@ -47,6 +47,51 @@ The signed channel descriptions are at
 [Stable](https://updates.befeast.com/ok-player/linux/stable/latest.json). Each description names
 the exact versioned AppImage and its source, size and SHA-256.
 
+## Release gate
+
+Before a Beta or Stable move, run the whole Linux smoke set against the AppImage that will be
+published, from a checkout of the AppImage's source SHA:
+
+```sh
+scripts/linux-appimage-release-gate.sh path/to/OK-Player-<version>-x86_64.AppImage path/to/new-evidence-dir
+```
+
+It needs Docker or Podman and takes about 10 minutes. Run it on a builder through the build
+queue rather than on a desktop that is in use. The gate starts a clean Debian 13 container,
+pinned by digest, and runs four steps:
+
+1. **Libraries.** `ldd` of the player and of the bundled libmpv finds every library. This is
+   checked twice: first with only the `Depends` of `scripts/package-linux-deb.sh` installed and
+   nothing else, then with the test tools added. Debian's `mpv` and `libmpv` are never installed.
+2. **Payload.** The AppImage has its type 2 magic. It carries `ok-player`, the bundled
+   `libmpv.so.2`, `okp-updater` and the licence documents. Its `AppRun` is
+   `rust/packaging/linux/AppRun`.
+3. **Session smokes.** The CI Linux smokes run through the extracted AppImage's own `AppRun`.
+   Open URL, replay cache and Save video give the player a `PATH` of one folder.
+4. **Launch.** `scripts/smoke-linux-appimage.sh` runs the AppImage file itself ten times. It
+   uses headless sway and its own D-Bus session. Every run must show MPRIS playback advancing
+   and the video surface rendering new positions as it plays. A paused run is the negative
+   control and has to fail.
+
+Every step writes one line to `summary.txt` in the evidence directory. Each smoke also leaves its
+log and artifacts there. The gate exits 0 only when every line passed. To change what it runs,
+set these variables:
+
+- `OKP_GATE_SMOKES`: the smoke names, separated by spaces;
+- `OKP_GATE_LAUNCH_RUNS`: how many launch runs;
+- `OKP_GATE_DEBIAN_IMAGE`: a different Debian 13 digest.
+
+A release verdict uses the defaults.
+
+## AppImage entry point
+
+The AppImage's `AppRun` is `rust/packaging/linux/AppRun`, not the generic Velopack one.
+`scripts/package-linux-velopack.sh` hands Velopack a finished `*.AppDir`. The entry point uses
+shell built-ins only, so the player starts under any `PATH`, even one with no coreutils. It
+finds the payload from `APPDIR`, which the AppImage runtime sets, or from its own path in an
+extracted tree. It calls `readlink` only when it was started through a symlink.
+`scripts/tests/appimage-apprun.Tests.sh` covers these cases.
+
 ## Historical packages
 
 The Fedora RPM/COPR, Flatpak, GitHub Linux Release and Linux Candidate workflows are retired.

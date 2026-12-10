@@ -91,6 +91,9 @@ jobs:
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh
 
+      - name: AppImage entry point runs under any PATH
+        run: ./scripts/tests/appimage-apprun.Tests.sh
+
       - name: Debian APT provisioning tests
         run: ./scripts/tests/deb-apt-provisioning.Tests.sh
 
