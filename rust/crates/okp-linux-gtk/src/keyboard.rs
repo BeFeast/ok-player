@@ -452,4 +452,31 @@ pub(crate) fn connect_progress_persistence(
         });
         glib::Propagation::Proceed
     });
+
+    connect_termination_signals(window);
+}
+
+/// A termination signal closes the window the way the user does (#1069). Session logout,
+/// `kill` and Ctrl+C in a terminal end the process with `SIGTERM`, `SIGHUP` or `SIGINT`;
+/// left to their default action they ended it at once, and the history write the writer
+/// thread was still flushing (the end of file, the last progress) never reached the disk,
+/// so a file watched to its end reopened near the end. Closing the window runs the close
+/// path above, which waits for every handed-over write and then quits within the shutdown
+/// deadline. A second signal while that runs ends the process at once.
+fn connect_termination_signals(window: &gtk::ApplicationWindow) {
+    let received = Rc::new(Cell::new(false));
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let window = window.downgrade();
+        let received = Rc::clone(&received);
+        glib::unix_signal_add_local(signal, move || {
+            match window.upgrade() {
+                Some(window) if !received.replace(true) => {
+                    eprintln!("signal {signal}: closing the window");
+                    window.close();
+                }
+                _ => exit_without_destructors(128 + signal),
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 }
