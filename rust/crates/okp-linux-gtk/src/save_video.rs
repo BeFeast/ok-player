@@ -15,6 +15,7 @@ use okp_core::save_export::{
     SavePickerDecision, SavePickerOutcome, SaveVideoSnapshot, SavedVideo, SavedVideoIndex,
     decide_after_picker, export_saved_video, should_persist_saved_mapping,
 };
+use okp_session::media_download::MediaDownloadJob;
 
 const SAVE_JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 // An explicit destination, rather than the replay cache, owns capacity. Keep a
@@ -209,8 +210,7 @@ struct BeginSaveError {
 
 enum SaveJobWork {
     Downloading {
-        downloader: media_download::MediaDownloader,
-        job_id: DownloadJobId,
+        download: MediaDownloadJob,
     },
     Copying {
         cancellation: SaveExportCancellation,
@@ -334,12 +334,19 @@ impl SaveVideoJob {
             }
         };
         request.format_selector = prepared.snapshot.format_selector.clone();
-        let mut downloader = media_download::MediaDownloader::new();
-        let job_id = match downloader.request(request) {
-            Ok(job_id) => job_id,
+        // The session's yt-dlp worker; the bare name is looked up on PATH, as URL
+        // playback does. The shell polls it on its own timer.
+        let download = match MediaDownloadJob::start(
+            DownloadJobId(1),
+            request,
+            PathBuf::from(okp_core::youtube_open::YOUTUBE_RESOLVER),
+            Arc::new(|| {}),
+        ) {
+            Ok(download) => download,
             Err(error) => {
+                eprintln!("Could not start the media download worker: {error}");
                 return Err(BeginSaveError {
-                    message: format!("Another Save download is active: {error}"),
+                    message: "The media download worker could not be started.".to_owned(),
                     prepared,
                     choose_again: false,
                 });
@@ -353,7 +360,7 @@ impl SaveVideoJob {
             snapshot: prepared.snapshot,
             source_guard: prepared.source_guard,
             target,
-            work: SaveJobWork::Downloading { downloader, job_id },
+            work: SaveJobWork::Downloading { download },
             progress,
             finalizing: false,
             cancel_requested: false,
@@ -416,7 +423,7 @@ impl SaveVideoJob {
     fn cancel(&mut self) {
         self.cancel_requested = true;
         let requested = match &mut self.work {
-            SaveJobWork::Downloading { downloader, job_id } => downloader.cancel(*job_id),
+            SaveJobWork::Downloading { download } => download.cancel(),
             SaveJobWork::Copying { cancellation, .. } => {
                 cancellation.cancel();
                 true
@@ -432,12 +439,10 @@ impl SaveVideoJob {
     fn poll(&mut self) -> SaveJobPoll {
         let work = std::mem::replace(&mut self.work, SaveJobWork::Idle);
         match work {
-            SaveJobWork::Downloading {
-                mut downloader,
-                job_id,
-            } => {
+            SaveJobWork::Downloading { mut download } => {
+                let job_id = download.job_id();
                 let mut terminal = None;
-                for event in downloader.drain_events() {
+                for event in download.drain_events() {
                     match event {
                         MediaDownloadEvent::Started { .. } => {}
                         MediaDownloadEvent::Progress(progress) if progress.job_id == job_id => {
@@ -461,10 +466,10 @@ impl SaveVideoJob {
                     if self.finalizing {
                         self.progress.update(SaveProgressStage::Finalizing);
                     }
-                    self.work = SaveJobWork::Downloading { downloader, job_id };
+                    self.work = SaveJobWork::Downloading { download };
                     return SaveJobPoll::Pending;
                 };
-                downloader.shutdown();
+                download.shutdown();
                 match outcome {
                     MediaDownloadOutcome::Completed(media) => {
                         if self.cancel_requested {
@@ -572,12 +577,9 @@ impl SaveVideoJob {
 impl Drop for SaveVideoJob {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.work, SaveJobWork::Idle) {
-            SaveJobWork::Downloading {
-                mut downloader,
-                job_id,
-            } => {
-                downloader.cancel(job_id);
-                downloader.shutdown();
+            SaveJobWork::Downloading { mut download } => {
+                download.cancel();
+                download.shutdown();
             }
             SaveJobWork::Copying {
                 cancellation,

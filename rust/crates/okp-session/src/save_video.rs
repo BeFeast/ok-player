@@ -7,11 +7,10 @@
 //! present the destination chooser (`NSSavePanel`), live progress/cancel UI,
 //! and interactive saved toast / Finder reveal.
 
-use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +28,7 @@ use okp_core::screenshot::toast_display_path;
 use okp_core::url_resolver;
 use serde::{Deserialize, Serialize};
 
-use crate::media_download::{DownloadControl, Notify, push_event, run_yt_dlp_download};
+use crate::media_download::{MediaDownloadJob, Notify};
 
 const EXPLICIT_SAVE_MAX_BYTES: u64 = u64::MAX;
 const COPY_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -189,9 +188,7 @@ struct ActiveDownloadJob {
     snapshot: Box<SaveVideoSnapshot>,
     source_guard: Option<Arc<SaveSourceGuard>>,
     target: PathBuf,
-    control: Arc<DownloadControl>,
-    events: Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
-    worker: Option<JoinHandle<()>>,
+    download: MediaDownloadJob,
     phase: SaveVideoPhase,
     stage_label: String,
     progress_fraction: Option<f64>,
@@ -560,7 +557,7 @@ impl SessionSaveVideo {
             }
             SaveJobState::Downloading(active) => {
                 active.cancel_requested = true;
-                let changed = active.control.cancel();
+                let changed = active.download.cancel();
                 if changed || active.phase != SaveVideoPhase::Canceling {
                     active.phase = SaveVideoPhase::Canceling;
                     active.stage_label = SaveProgressStage::Canceling.label();
@@ -594,13 +591,7 @@ impl SessionSaveVideo {
                 Vec::new()
             }
             SaveJobState::Downloading(mut active) => {
-                let drained: Vec<MediaDownloadEvent> = {
-                    let mut queue = active
-                        .events
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    queue.drain(..).collect()
-                };
+                let drained = active.download.drain_events();
                 let mut out = Vec::new();
                 let mut terminal = None;
                 let mut progress_dirty = false;
@@ -662,11 +653,7 @@ impl SessionSaveVideo {
                     return out;
                 };
 
-                if let Some(worker) = active.worker.take()
-                    && worker.thread().id() != thread::current().id()
-                {
-                    let _ = worker.join();
-                }
+                active.download.shutdown();
 
                 let job_id = active.job_id;
                 match outcome {
@@ -1020,12 +1007,8 @@ impl SessionSaveVideo {
         match std::mem::replace(&mut self.state, SaveJobState::Idle) {
             SaveJobState::Idle | SaveJobState::AwaitingDestination(_) => {}
             SaveJobState::Downloading(mut active) => {
-                active.control.cancel();
-                if let Some(worker) = active.worker.take()
-                    && worker.thread().id() != thread::current().id()
-                {
-                    let _ = worker.join();
-                }
+                active.download.cancel();
+                active.download.shutdown();
                 drop(active);
             }
             SaveJobState::Copying(mut active) => {
@@ -1091,34 +1074,13 @@ impl SessionSaveVideo {
         request.format_selector = prepared.snapshot.format_selector.clone();
 
         let job_id = prepared.job_id;
-        let dl_job_id = DownloadJobId(job_id);
-        let control = Arc::new(DownloadControl::default());
-        let worker_control = Arc::clone(&control);
-        let events = Arc::new(Mutex::new(VecDeque::new()));
-        let worker_events = Arc::clone(&events);
-        let notify = Arc::clone(&self.notify);
-
-        let worker = thread::Builder::new()
-            .name(format!("okp-save-video-dl-{job_id}"))
-            .spawn(move || {
-                let outcome = run_yt_dlp_download(
-                    dl_job_id,
-                    &request,
-                    &executable,
-                    &worker_control,
-                    &worker_events,
-                    &notify,
-                );
-                push_event(
-                    &worker_events,
-                    &notify,
-                    MediaDownloadEvent::Terminal {
-                        job_id: dl_job_id,
-                        outcome,
-                    },
-                );
-            })
-            .map_err(|error| format!("Could not start the video download worker: {error}"))?;
+        let download = MediaDownloadJob::start(
+            DownloadJobId(job_id),
+            request,
+            executable,
+            Arc::clone(&self.notify),
+        )
+        .map_err(|error| format!("Could not start the video download worker: {error}"))?;
 
         let stage_label = SaveProgressStage::Downloading { percent: None }.label();
         let active = ActiveDownloadJob {
@@ -1128,9 +1090,7 @@ impl SessionSaveVideo {
                 _directory: staging,
             })),
             target,
-            control,
-            events,
-            worker: Some(worker),
+            download,
             phase: SaveVideoPhase::Downloading,
             stage_label,
             progress_fraction: None,

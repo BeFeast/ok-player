@@ -101,7 +101,6 @@ mod integration;
 mod keyboard;
 mod link_dispatch;
 mod lyrics;
-mod media_download;
 mod media_info;
 mod mimeapps;
 mod mpris;

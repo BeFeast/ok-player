@@ -1,5 +1,9 @@
 //! Shared portable `yt-dlp` subprocess downloader for [`crate::replay_cache`]
-//! and [`crate::save_video`].
+//! and [`crate::save_video`], and for shells that drive their own engine
+//! ([`MediaDownloadJob`]).
+//!
+//! The caller owns the staging directory: the worker writes into it, keeps only
+//! the completed file there, and never removes it.
 //!
 //! Uses Unix process groups (`setpgid(0, 0)`) so cancellation and session
 //! teardown terminate both `yt-dlp` and any `ffmpeg` child processes cleanly
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::media_download::{
@@ -22,7 +26,8 @@ use okp_core::media_download::{
     MediaDownloadEvent, MediaDownloadOutcome, MediaDownloadProgress, MediaDownloadRequest,
 };
 
-pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+/// Called from a download worker whenever it has queued an event.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(300);
@@ -30,6 +35,8 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const PROGRESS_PREFIX: &str = "OKP-PROGRESS\t";
 const OUTPUT_PREFIX: &str = "OKP-OUTPUT\t";
+const TOOL_UNAVAILABLE: &str =
+    "yt-dlp could not be started; install it and ensure it is executable.";
 
 #[derive(Default)]
 pub(crate) struct DownloadControl {
@@ -152,22 +159,23 @@ pub(crate) fn run_yt_dlp_download(
         Err(ProcessFailure::Cancelled) => return MediaDownloadOutcome::Cancelled,
         Err(ProcessFailure::ToolUnavailable) => {
             return MediaDownloadOutcome::Failed {
-                message: "yt-dlp could not be started".to_owned(),
+                message: TOOL_UNAVAILABLE.to_owned(),
             };
         }
         Err(ProcessFailure::OutputLimit) => {
             return MediaDownloadOutcome::Failed {
-                message: "yt-dlp metadata exceeded limit".to_owned(),
+                message: "yt-dlp returned more metadata than the downloader can safely inspect."
+                    .to_owned(),
             };
         }
         Err(ProcessFailure::Io) => {
             return MediaDownloadOutcome::Failed {
-                message: "The media metadata probe failed".to_owned(),
+                message: "The media metadata probe failed.".to_owned(),
             };
         }
         Err(ProcessFailure::Exit(status)) => {
             return MediaDownloadOutcome::Failed {
-                message: format!("yt-dlp metadata probe failed with {status}"),
+                message: format!("yt-dlp metadata probe failed with {status}."),
             };
         }
     };
@@ -194,7 +202,7 @@ pub(crate) fn run_yt_dlp_download(
         Err(ProcessFailure::Cancelled) => return MediaDownloadOutcome::Cancelled,
         Err(ProcessFailure::ToolUnavailable) => {
             return MediaDownloadOutcome::Failed {
-                message: "yt-dlp could not be started".to_owned(),
+                message: TOOL_UNAVAILABLE.to_owned(),
             };
         }
         Err(ProcessFailure::OutputLimit) => {
@@ -204,12 +212,12 @@ pub(crate) fn run_yt_dlp_download(
         }
         Err(ProcessFailure::Io) => {
             return MediaDownloadOutcome::Failed {
-                message: "The media download failed".to_owned(),
+                message: "The media download failed.".to_owned(),
             };
         }
         Err(ProcessFailure::Exit(status)) => {
             return MediaDownloadOutcome::Failed {
-                message: format!("yt-dlp download failed with {status}"),
+                message: format!("yt-dlp download failed with {status}."),
             };
         }
     };
@@ -228,7 +236,7 @@ pub(crate) fn run_yt_dlp_download(
         }
         Err(CompletedOutputError::Invalid) => {
             return MediaDownloadOutcome::Failed {
-                message: "yt-dlp did not produce one safe completed media file".to_owned(),
+                message: "yt-dlp did not produce one safe completed media file.".to_owned(),
             };
         }
     };
@@ -238,10 +246,110 @@ pub(crate) fn run_yt_dlp_download(
     if let Err(error) = retain_only(&request.target.staging_directory, &media.path) {
         eprintln!("Failed to clean yt-dlp staging intermediates: {error}");
         return MediaDownloadOutcome::Failed {
-            message: "The completed download could not be finalized safely".to_owned(),
+            message: "The completed download could not be finalized safely.".to_owned(),
         };
     }
+    if control.is_cancelled() {
+        return MediaDownloadOutcome::Cancelled;
+    }
     MediaDownloadOutcome::Completed(media)
+}
+
+/// One `yt-dlp` download on its own thread: [`MediaDownloadEvent::Started`] first,
+/// then progress, then exactly one terminal outcome. Dropping it cancels the
+/// download and waits for the worker.
+pub struct MediaDownloadJob {
+    job_id: DownloadJobId,
+    control: Arc<DownloadControl>,
+    events: Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MediaDownloadJob {
+    /// Start downloading `request` with `executable` (a path, or a bare name looked
+    /// up on `PATH`). `notify` runs on the worker thread after each queued event.
+    pub fn start(
+        job_id: DownloadJobId,
+        request: MediaDownloadRequest,
+        executable: PathBuf,
+        notify: Notify,
+    ) -> io::Result<Self> {
+        let control = Arc::new(DownloadControl::default());
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(MediaDownloadEvent::Started { job_id });
+        let worker_control = Arc::clone(&control);
+        let worker_events = Arc::clone(&events);
+        let worker = thread::Builder::new()
+            .name(format!("okp-media-download-{}", job_id.0))
+            .spawn(move || {
+                let outcome = run_yt_dlp_download(
+                    job_id,
+                    &request,
+                    &executable,
+                    &worker_control,
+                    &worker_events,
+                    &notify,
+                );
+                push_event(
+                    &worker_events,
+                    &notify,
+                    MediaDownloadEvent::Terminal { job_id, outcome },
+                );
+            })?;
+        Ok(Self {
+            job_id,
+            control,
+            events,
+            worker: Some(worker),
+        })
+    }
+
+    #[must_use]
+    pub fn job_id(&self) -> DownloadJobId {
+        self.job_id
+    }
+
+    /// Ask the worker to stop; `yt-dlp` and its `ffmpeg` children get SIGTERM.
+    /// Returns false when the job was already canceled.
+    pub fn cancel(&self) -> bool {
+        self.control.cancel()
+    }
+
+    /// The events queued since the last drain, oldest first.
+    pub fn drain_events(&self) -> Vec<MediaDownloadEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// The worker has returned (its terminal event is queued).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Cancel the download if it still runs and wait for the worker.
+    pub fn shutdown(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            if !worker.is_finished() {
+                self.control.cancel();
+            }
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+impl Drop for MediaDownloadJob {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn base_yt_dlp_command(executable: &Path) -> Command {
@@ -677,4 +785,446 @@ fn retain_only(staging: &Path, retained: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use okp_core::media_download::{DownloadPurpose, DownloadTarget};
+    use tempfile::TempDir;
+
+    fn executable(root: &Path, body: &str) -> PathBuf {
+        let path = root.join("fake-yt-dlp");
+        fs::write(&path, format!("#!/usr/bin/env bash\nset -eu\n{body}\n"))
+            .expect("fake yt-dlp should be written");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("fake yt-dlp should be executable");
+        path
+    }
+
+    /// A request into `root/staging`, which the caller (this test) creates and owns.
+    fn request(root: &Path, container: DownloadContainer, max_bytes: u64) -> MediaDownloadRequest {
+        let staging = root.join("staging");
+        fs::create_dir(&staging).expect("staging directory");
+        MediaDownloadRequest::public_vod(
+            "https://video.example.test/watch?v=public",
+            DownloadTarget::new(&staging, "media").expect("safe staging target"),
+            DownloadPurpose::UserSave,
+            container,
+            max_bytes,
+        )
+        .expect("public VOD request")
+    }
+
+    fn start(request: MediaDownloadRequest, program: PathBuf) -> MediaDownloadJob {
+        MediaDownloadJob::start(DownloadJobId(7), request, program, Arc::new(|| {}))
+            .expect("worker should start")
+    }
+
+    fn wait_for_terminal(job: &MediaDownloadJob) -> Vec<MediaDownloadEvent> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        loop {
+            received.extend(job.drain_events());
+            if received
+                .iter()
+                .any(|event| matches!(event, MediaDownloadEvent::Terminal { .. }))
+            {
+                return received;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the job: {received:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn terminal_outcome(events: &[MediaDownloadEvent]) -> &MediaDownloadOutcome {
+        events
+            .iter()
+            .find_map(|event| match event {
+                MediaDownloadEvent::Terminal { job_id, outcome } => {
+                    assert_eq!(*job_id, DownloadJobId(7));
+                    Some(outcome)
+                }
+                _ => None,
+            })
+            .expect("terminal outcome")
+    }
+
+    fn entries(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .expect("directory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn process_exists(pid: libc::pid_t) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .and_then(|(_, suffix)| suffix.chars().next())
+                .is_some_and(|state| state != 'Z'),
+            Err(_) => false,
+        }
+    }
+
+    const STAGE_FROM_ARGS: &str = r#"
+stage=''
+previous=''
+for argument in "$@"; do
+  if [ "$previous" = "--paths" ]; then stage="$argument"; fi
+  previous="$argument"
+done"#;
+
+    #[test]
+    fn completed_job_reports_progress_and_real_suffix_under_isolated_policy() {
+        let root = TempDir::new().expect("temp root");
+        let arguments = root.path().join("arguments.txt");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+printf '%s\n' "$@" >> '{}'
+for argument in "$@"; do
+  if [ "$argument" = "--no-netrc" ]; then exit 2; fi
+  if [ "$argument" = "--dump-single-json" ]; then
+    printf '%s\n' '{{"_type":"video","is_live":false,"live_status":"not_live"}}'
+    exit 0
+  fi
+done
+{STAGE_FROM_ARGS}
+printf 'complete-media' > "$stage/media.mp4"
+printf 'temporary' > "$stage/media.f137.mp4"
+printf 'OKP-PROGRESS\t7\t14\tNA\n'
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mp4"
+"#,
+                arguments.display()
+            ),
+        );
+        let mut selected = request(root.path(), DownloadContainer::Preserve, 1024);
+        selected.format_selector = Some("best[height<=1080]".into());
+        let job = start(selected, program);
+        let events = wait_for_terminal(&job);
+
+        assert!(matches!(
+            events.first(),
+            Some(MediaDownloadEvent::Started { job_id }) if *job_id == DownloadJobId(7)
+        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            MediaDownloadEvent::Progress(MediaDownloadProgress {
+                job_id: DownloadJobId(7),
+                downloaded_bytes: 7,
+                total_bytes: Some(14),
+            })
+        )));
+        let MediaDownloadOutcome::Completed(media) = terminal_outcome(&events) else {
+            panic!("job did not complete: {events:?}");
+        };
+        assert_eq!(media.extension, "mp4");
+        assert_eq!(media.byte_len, 14);
+        assert_eq!(
+            fs::read(&media.path).expect("completed bytes"),
+            b"complete-media"
+        );
+        assert_eq!(
+            entries(&root.path().join("staging")),
+            ["media.mp4"],
+            "finalization keeps only the completed file"
+        );
+
+        let arguments = fs::read_to_string(arguments).expect("recorded arguments");
+        let lines: Vec<&str> = arguments.lines().collect();
+        for required in [
+            "--ignore-config",
+            "--no-config-locations",
+            "--no-playlist",
+            "--no-cookies",
+            "--no-cookies-from-browser",
+            "--no-cache-dir",
+            "--match-filters",
+            "!is_live",
+            "--max-filesize",
+            "1024",
+            "best[height<=1080]",
+            "--progress-template",
+            "--print",
+        ] {
+            assert!(lines.contains(&required), "missing argument {required:?}");
+        }
+        assert!(!lines.contains(&"--cookies"));
+        assert!(!lines.contains(&"--cookies-from-browser"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|argument| **argument == "https://video.example.test/watch?v=public")
+                .count(),
+            2,
+            "the probe and the download each get exactly one source"
+        );
+    }
+
+    #[test]
+    fn matroska_request_is_truthful_about_the_post_move_file() {
+        let root = TempDir::new().expect("temp root");
+        let arguments = root.path().join("arguments.txt");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+printf '%s\n' "$@" >> '{}'
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+esac
+{STAGE_FROM_ARGS}
+printf 'mkv' > "$stage/media.mkv"
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mkv"
+"#,
+                arguments.display()
+            ),
+        );
+        let job = start(
+            request(root.path(), DownloadContainer::Matroska, 1024),
+            program,
+        );
+        let events = wait_for_terminal(&job);
+        let MediaDownloadOutcome::Completed(media) = terminal_outcome(&events) else {
+            panic!("job did not complete: {events:?}");
+        };
+        assert_eq!(
+            media.path.file_name().and_then(|name| name.to_str()),
+            Some("media.mkv")
+        );
+        assert_eq!(media.extension, "mkv");
+        let arguments = fs::read_to_string(arguments).expect("recorded arguments");
+        let lines: Vec<&str> = arguments.lines().collect();
+        assert!(lines.contains(&"--merge-output-format"));
+        assert!(lines.contains(&"--remux-video"));
+        assert!(lines.iter().filter(|value| **value == "mkv").count() >= 2);
+    }
+
+    #[test]
+    fn playlist_and_live_probe_results_are_terminal_rejections_without_download() {
+        for (name, metadata, expected) in [
+            (
+                "playlist",
+                r#"{"_type":"playlist","entries":[{"id":"one"}]}"#,
+                DownloadRejection::Playlist,
+            ),
+            (
+                "live",
+                r#"{"_type":"video","is_live":true,"live_status":"is_live"}"#,
+                DownloadRejection::LiveStream,
+            ),
+        ] {
+            let root = TempDir::new().expect("temp root");
+            let downloaded = root.path().join("download-ran");
+            let program = executable(
+                root.path(),
+                &format!(
+                    r#"
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{}'; exit 0 ;;
+esac
+touch '{}'
+exit 9
+"#,
+                    metadata,
+                    downloaded.display()
+                ),
+            );
+            let job = start(
+                request(root.path(), DownloadContainer::Preserve, 1024),
+                program,
+            );
+            let events = wait_for_terminal(&job);
+
+            assert_eq!(
+                terminal_outcome(&events),
+                &MediaDownloadOutcome::Rejected(expected),
+                "wrong rejection for {name}"
+            );
+            assert!(!downloaded.exists(), "download ran for rejected {name}");
+            assert!(entries(&root.path().join("staging")).is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_tool_fails_with_the_install_hint() {
+        let root = TempDir::new().expect("temp root");
+        let job = start(
+            request(root.path(), DownloadContainer::Preserve, 1024),
+            root.path().join("no-such-yt-dlp"),
+        );
+        let events = wait_for_terminal(&job);
+        assert_eq!(
+            terminal_outcome(&events),
+            &MediaDownloadOutcome::Failed {
+                message: "yt-dlp could not be started; install it and ensure it is executable."
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn cancellation_kills_the_process_group_and_leaves_siblings_alone() {
+        let root = TempDir::new().expect("temp root");
+        let unrelated = root.path().join("keep.txt");
+        let descendant_pid = root.path().join("descendant.pid");
+        fs::write(&unrelated, b"keep").expect("unrelated fixture");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+esac
+{STAGE_FROM_ARGS}
+printf 'partial' > "$stage/media.mp4.part"
+(trap '' TERM; exec sleep 30) &
+printf '%s\n' "$!" > '{}'
+trap '' TERM
+while :; do sleep 1; done
+"#,
+                descendant_pid.display()
+            ),
+        );
+        let job = start(
+            request(root.path(), DownloadContainer::Preserve, 1024),
+            program,
+        );
+
+        // The shell creates the pid file before it writes the pid: wait for a number.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid: libc::pid_t = loop {
+            if let Some(pid) = fs::read_to_string(&descendant_pid)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "fake descendant never started");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(process_exists(pid));
+
+        assert!(job.cancel());
+        assert!(!job.cancel(), "cancel is idempotent");
+        let events = wait_for_terminal(&job);
+        assert_eq!(terminal_outcome(&events), &MediaDownloadOutcome::Cancelled);
+        assert_eq!(fs::read(&unrelated).expect("unrelated file"), b"keep");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_exists(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process_exists(pid),
+            "ffmpeg-like descendant survived cancel"
+        );
+    }
+
+    #[test]
+    fn size_failure_and_process_failure_fail_and_leave_siblings_alone() {
+        for (name, body, limit, message) in [
+            (
+                "size",
+                r#"dd if=/dev/zero of="$stage/media.mp4.part" bs=64 count=1 2>/dev/null
+trap '' TERM
+while :; do sleep 1; done"#,
+                16,
+                "The download exceeded its staged byte limit.",
+            ),
+            (
+                "exit",
+                r#"printf 'partial' > "$stage/media.mp4.part"
+exit 7"#,
+                1024,
+                "yt-dlp download failed with exit status: 7.",
+            ),
+        ] {
+            let root = TempDir::new().expect("temp root");
+            let unrelated = root.path().join("keep.txt");
+            fs::write(&unrelated, b"keep").expect("unrelated fixture");
+            let program = executable(
+                root.path(),
+                &format!(
+                    r#"
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+esac
+{STAGE_FROM_ARGS}
+{body}
+"#
+                ),
+            );
+            let job = start(
+                request(root.path(), DownloadContainer::Preserve, limit),
+                program,
+            );
+            let events = wait_for_terminal(&job);
+
+            assert_eq!(
+                terminal_outcome(&events),
+                &MediaDownloadOutcome::Failed {
+                    message: message.to_owned()
+                },
+                "{name}"
+            );
+            assert_eq!(fs::read(&unrelated).expect("unrelated file"), b"keep");
+        }
+    }
+
+    #[test]
+    fn shutdown_cancels_and_reaps_the_running_job_before_returning() {
+        let root = TempDir::new().expect("temp root");
+        let started = root.path().join("started");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+esac
+touch '{}'
+trap '' TERM
+while :; do sleep 1; done
+"#,
+                started.display()
+            ),
+        );
+        let mut job = start(
+            request(root.path(), DownloadContainer::Preserve, 1024),
+            program,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "fake download never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        job.shutdown();
+
+        assert!(job.is_finished());
+        let events = job.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            MediaDownloadEvent::Terminal {
+                outcome: MediaDownloadOutcome::Cancelled,
+                ..
+            }
+        )));
+    }
 }
