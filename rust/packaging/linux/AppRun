@@ -1,0 +1,40 @@
+#!/bin/sh
+# OK Player AppImage entry point.
+#
+# Launchers, sandboxes and test harnesses may start the AppImage with a PATH
+# that has no coreutils, so finding the payload uses shell built-ins only. The
+# AppImage runtime exports APPDIR; an extracted tree (squashfs-root/AppRun) is
+# found from $0. `readlink` is consulted only when $0 is itself a symlink.
+if [ -n "${APPDIR:-}" ] && [ -x "${APPDIR}/usr/bin/ok-player" ]; then
+    HERE=$APPDIR
+else
+    self=$0
+    if [ -L "$self" ]; then
+        for tool in readlink /usr/bin/readlink /bin/readlink; do
+            if command -v "$tool" >/dev/null 2>&1; then
+                resolved=$("$tool" -f -- "$self" 2>/dev/null) && [ -n "$resolved" ] && self=$resolved
+                break
+            fi
+        done
+    fi
+    case $self in
+        */*) HERE=${self%/*} ;;
+        *) HERE=. ;;
+    esac
+    HERE=$(cd -P -- "${HERE:-/}" && pwd -P) || exit 127
+fi
+
+# File-manager thumbnail of the AppImage file itself. Best effort: it needs
+# md5sum, and nothing it prints or fails at reaches the player.
+if [ -n "${APPIMAGE:-}" ] && [ -n "${APPDIR:-}" ] && command -v md5sum >/dev/null 2>&1; then
+    (
+        MD5=$(printf '%s' "file://$APPIMAGE" | md5sum)
+        MD5=${MD5%% *}
+        cp "$APPDIR/com.befeast.okplayer.svg" "$HOME/.cache/thumbnails/normal/$MD5.png"
+        cp "$APPDIR/com.befeast.okplayer.svg" "$HOME/.cache/thumbnails/large/$MD5.png"
+        xdg-icon-resource forceupdate
+    ) >/dev/null 2>&1
+fi
+
+export PATH="${HERE}/usr/bin/${PATH:+:${PATH}}"
+exec "${HERE}/usr/bin/ok-player" "$@"

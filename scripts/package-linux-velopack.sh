@@ -15,7 +15,12 @@ TITLE="OK Player"
 AUTHORS="BeFeast"
 CHANNEL="${OKP_LINUX_CHANNEL:-linux}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/rust/target}"
-PACK_DIR="$ROOT/artifacts/linux/velopack-packdir"
+# Velopack takes a pack directory named *.AppDir as the finished AppDir (#1084): it keeps
+# our AppRun instead of writing its generic one, which needs coreutils on PATH. The
+# payload still lives in usr/bin, as in the AppDir Velopack would have built.
+APP_DIR="$ROOT/artifacts/linux/velopack-packdir.AppDir"
+PACK_DIR="$APP_DIR/usr/bin"
+APPRUN="$ROOT/rust/packaging/linux/AppRun"
 OUTPUT_DIR="$ROOT/artifacts/linux/velopack"
 ICON="$ROOT/rust/packaging/linux/com.befeast.okplayer.svg"
 FIXED_ICONS="$ROOT/rust/packaging/linux/icons/hicolor"
@@ -45,8 +50,23 @@ OKP_BUILD_VERSION="$VERSION" OKP_PACKAGE_KIND=appimage \
   --bin okp-updater \
   --bin okp-candidate
 
-rm -rf "$PACK_DIR" "$OUTPUT_DIR"
+rm -rf "$ROOT/artifacts/linux/velopack-packdir" "$APP_DIR" "$OUTPUT_DIR"
 mkdir -p "$PACK_DIR" "$OUTPUT_DIR"
+# The AppDir top level, laid out exactly as Velopack 1.2.0 lays it out itself.
+install -Dm755 "$APPRUN" "$APP_DIR/AppRun"
+install -Dm644 "$ICON" "$APP_DIR/$PACK_ID.svg"
+install -Dm644 "$ICON" "$APP_DIR/.DirIcon"
+install -Dm644 "$ICON" "$APP_DIR/usr/share/icons/hicolor/scalable/apps/$PACK_ID.svg"
+printf '%s\n' \
+  '[Desktop Entry]' \
+  'Type=Application' \
+  "Name=$TITLE" \
+  "X-AppImage-Version=$VERSION" \
+  "Comment=$TITLE $VERSION" \
+  "Icon=$PACK_ID" \
+  'Exec=ok-player' \
+  "StartupWMClass=$PACK_ID" \
+  'Categories=AudioVideo;Player;' >"$APP_DIR/$PACK_ID.desktop"
 install -Dm755 "$TARGET_DIR/release/okp-linux-gtk" "$PACK_DIR/ok-player"
 install -Dm755 "$TARGET_DIR/release/okp-updater" "$PACK_DIR/okp-updater"
 cp -a "$OKP_BUNDLED_MPV_RUNTIME_DIR/." "$PACK_DIR/"
@@ -74,7 +94,7 @@ done
 "$VPK" pack \
   --packId "$PACK_ID" \
   --packVersion "$VERSION" \
-  --packDir "$PACK_DIR" \
+  --packDir "$APP_DIR" \
   --mainExe ok-player \
   --outputDir "$OUTPUT_DIR" \
   --channel "$CHANNEL" \
@@ -98,6 +118,11 @@ trap 'rm -rf "$APPIMAGE_INSPECT"' EXIT
   "$ROOT/scripts/verify-linux-bundled-mpv.sh" \
     squashfs-root/usr/bin/ok-player \
     squashfs-root/usr/bin
+  # The entry point that shipped is ours, not the generic one (#1084).
+  [[ -x squashfs-root/AppRun && "$(<squashfs-root/AppRun)" == "$(<"$APPRUN")" ]] || {
+    echo "AppImage AppRun is not rust/packaging/linux/AppRun" >&2
+    exit 1
+  }
   # Asked of the image that was produced, not of the directory it was packed
   # from: this is the only step that proves a user unpacking the AppImage finds
   # the licence documents in it (issue #743).
