@@ -61,7 +61,55 @@ pub(crate) fn reflowing_copy(label: &gtk::Label) {
     label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
 }
 
+/// What Welcome and History show besides the history itself: the private session, the
+/// retention setting, the posters generated so far, and the minute (dates, and media deleted
+/// outside the player, are read when the pages are built).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdleInputs {
+    private_session: bool,
+    retention: okp_core::settings::HistoryRetention,
+    posters: u64,
+    minute: u64,
+}
+
+impl IdleInputs {
+    fn now(state: &PlayerState) -> Self {
+        Self {
+            private_session: state.private_session,
+            retention: state.settings.history_retention(),
+            posters: crate::thumbnails::posters_finished(),
+            minute: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() / 60),
+        }
+    }
+}
+
 impl EmptySurface {
+    /// The session history changed what Welcome and History list (its `changed` event), or
+    /// they were hidden: rebuild them the next time they own the window.
+    pub(crate) fn mark_stale(&self) {
+        self.stale.set(true);
+    }
+
+    /// Rebuild Welcome and History only when what they show changed: a history event
+    /// ([`EmptySurface::mark_stale`]), a poster finished, the private session or retention
+    /// setting, and the minute. They no longer re-read the history on every engine poll.
+    pub(crate) fn refresh_when_stale(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+    ) {
+        let inputs = IdleInputs::now(&state.borrow());
+        let stale = self.stale.replace(false);
+        if !stale && self.inputs.get() == Some(inputs) {
+            return;
+        }
+        self.inputs.set(Some(inputs));
+        self.refresh(parent, state, status_toast);
+    }
+
     pub(crate) fn refresh(
         &self,
         parent: &gtk::ApplicationWindow,
@@ -1000,7 +1048,6 @@ fn history_row(
     if commands.contains(&okp_core::history::HistoryRowCommand::RemoveFromHistory) {
         let remove = history_action_button("okp-list-remove-symbolic", "Remove from history");
         let remove_surface = surface.clone();
-        let remove_parent = parent.clone();
         let remove_state = Rc::clone(&state);
         let remove_toast = Rc::clone(&status_toast);
         let remove_source = item.source();
@@ -1009,7 +1056,6 @@ fn history_row(
             remove_popover.popdown();
             remove_history_source(
                 &remove_surface,
-                &remove_parent,
                 &remove_state,
                 &remove_toast,
                 &remove_source,

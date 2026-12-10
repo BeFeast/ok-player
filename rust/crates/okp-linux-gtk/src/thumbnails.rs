@@ -534,6 +534,8 @@ impl PosterShelf {
                 state.in_flight = None;
                 if !cancelled {
                     state.done.insert(poster_key_of(&job));
+                    // Welcome and History rebuild to show it.
+                    POSTERS_FINISHED.fetch_add(1, Ordering::Release);
                 }
             }
         });
@@ -689,6 +691,14 @@ impl Drop for PosterShelf {
         state.pending.clear();
         self.shared.wake.notify_all();
     }
+}
+
+/// How many poster generations have finished, with a poster or a durable "no frame" verdict:
+/// Welcome and History rebuild when it moves.
+static POSTERS_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn posters_finished() -> u64 {
+    POSTERS_FINISHED.load(Ordering::Acquire)
 }
 
 /// The process-wide shelf. Lazily started on first idle projection, so the worker thread and

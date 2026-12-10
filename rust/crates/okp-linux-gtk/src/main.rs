@@ -1169,6 +1169,10 @@ struct EmptySurface {
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
     welcome_history_button: Rc<RefCell<Option<gtk::Button>>>,
     is_preview_substrate: Rc<Cell<bool>>,
+    /// Something Welcome and History show has changed since they were built.
+    stale: Rc<Cell<bool>>,
+    /// What else they were built from; see [`EmptySurface::refresh_when_stale`].
+    inputs: Rc<Cell<Option<IdleInputs>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
