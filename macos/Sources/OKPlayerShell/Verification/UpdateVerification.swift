@@ -14,20 +14,33 @@ extension VerifyRun {
 
         let check = try updateButton("Check for Updates", in: window)
         guard check.isEnabled else { throw VerifyError("The packaged updater is unavailable.") }
+        guard updates.view.preferences.mode == .background else {
+            throw VerifyError("The update fixture did not start in Background mode.")
+        }
         check.performClick(nil)
-        try await wait("signed update response") { updates.view.lastCheck != nil && updates.view.canCheck }
+        // Background mode downloads and verifies the offer on its own, then waits for Restart Now.
+        try await wait("signed update response", timeout: 85) {
+            updates.view.lastCheck != nil && updates.view.canCheck
+        }
         try await captureUpdateWindow(window, name: name)
+        let installActions = ["Restart Now", "Download Update"]
         if options.negativeControl {
             guard updates.view.offer == nil,
                   updates.view.problem?.contains("Update signature could not be verified") == true,
-                  updateControl(NSButton.self, in: window.contentView, where: { $0.title == "Install & Relaunch" }) == nil else {
+                  updateControl(NSButton.self, in: window.contentView, where: { installActions.contains($0.title) }) == nil else {
                 throw VerifyError("A bad manifest signature was not refused.")
             }
             return
         }
+        if ProcessInfo.processInfo.environment["OKP_VERIFY_UPDATE_WRONG_CERTIFICATE"] == "1",
+           updates.view.phase == .installFailed,
+           updates.view.problem?.contains("does not satisfy the installed code-signing requirement") == true {
+            return
+        }
         guard let offer = updates.view.offer, offer.build != updates.view.build,
-              let install = try? updateButton("Install & Relaunch", in: window), install.isEnabled else {
-            throw VerifyError(updates.view.problem ?? "No newer signed build was actionable.")
+              updates.view.phase == .ready,
+              let install = try? updateButton("Restart Now", in: window), install.isEnabled else {
+            throw VerifyError(updates.view.problem ?? "No newer signed build was staged for restart.")
         }
         updates.willRelaunch = { [self] in
             try? options.write([
@@ -40,10 +53,6 @@ extension VerifyRun {
         install.performClick(nil)
         try await wait("signed ZIP installer", timeout: 85) {
             updates.view.phase == .installFailed
-        }
-        if ProcessInfo.processInfo.environment["OKP_VERIFY_UPDATE_WRONG_CERTIFICATE"] == "1",
-           updates.view.problem?.contains("does not satisfy the installed code-signing requirement") == true {
-            return
         }
         throw VerifyError(updates.view.problem ?? "The staged build did not relaunch.")
     }
@@ -110,7 +119,9 @@ extension VerifyRun {
             guard let offer = updates.view.offer, offer.build != updates.view.build,
                   opened.host == "127.0.0.1", opened.port == updates.view.feedUrl?.port,
                   opened.path == "/ok-player/macos/builds/\(offer.build)/ok-player-macos-arm64.zip",
-                  updateControl(NSButton.self, in: window.contentView, where: { $0.title == "Install & Relaunch" }) == nil
+                  updateControl(NSButton.self, in: window.contentView, where: {
+                      $0.title == "Download Update" || $0.title == "Restart Now"
+                  }) == nil
             else { throw VerifyError("The relocated ZIP advertised the wrong delivery action.") }
         case .updatesSkip:
             try updateButton("Skip This Build", in: window).performClick(nil)

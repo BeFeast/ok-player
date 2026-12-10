@@ -7,6 +7,13 @@ enum ZipUpdateChannel: String, Codable {
     var title: String { rawValue.capitalized }
 }
 
+/// The app-wide update mode; okp-core decides what each one does.
+enum ZipUpdateMode: String, Codable, CaseIterable {
+    case background, ask, off
+
+    var title: String { rawValue.capitalized }
+}
+
 struct ZipUpdateOffer: Codable, Equatable {
     let build: String
     let version: String
@@ -16,6 +23,8 @@ struct ZipUpdateOffer: Codable, Equatable {
 
 struct ZipUpdatePreferences: Codable {
     var channel: ZipUpdateChannel = .beta
+    var mode: ZipUpdateMode?
+    /// The earlier automatic-check switch, sent once so okp-core can choose a mode.
     var automatic: Bool?
     var skippedBeta: String?
     var skippedStable: String?
@@ -41,7 +50,7 @@ struct ZipUpdateConfiguration: Encodable {
 
 struct ZipUpdateView: Decodable {
     enum Phase: String, Decodable {
-        case idle, checking, current, available, skipped, installing, unavailable
+        case idle, checking, current, available, skipped, downloading, ready, unavailable
         case checkFailed = "check_failed"
         case installFailed = "install_failed"
         case restartPending = "restart_pending"
@@ -61,19 +70,25 @@ struct ZipUpdateView: Decodable {
     let problem: String?
     let offer: ZipUpdateOffer?
     let canCheck: Bool
-    let canInstall: Bool
+    let modeDescription: String
+    let canDownload: Bool
+    let canRestart: Bool
     let canSkip: Bool
     let canConfigure: Bool
     let skipped: Bool
-    let notify: Bool
+    let checkInterval: [Double]?
+    let discardStage: Bool
+    let startDownload: Bool
+    let notice: String?
 
     static func unavailable(_ configuration: ZipUpdateConfiguration) -> Self {
         Self(version: configuration.version, build: configuration.build, preferences: configuration.preferences,
              installKind: configuration.install.packaged ? "Unavailable" : "Development build",
              installGuidance: nil, feedUrl: nil, releasesUrl: nil, downloadUrl: nil, lastCheck: nil,
              phase: .unavailable, message: "Update checks are unavailable for this build.", problem: nil,
-             offer: nil, canCheck: false, canInstall: false, canSkip: false, canConfigure: false,
-             skipped: false, notify: false)
+             offer: nil, modeDescription: "", canCheck: false, canDownload: false, canRestart: false, canSkip: false,
+             canConfigure: false, skipped: false, checkInterval: nil, discardStage: false,
+             startDownload: false, notice: nil)
     }
 }
 

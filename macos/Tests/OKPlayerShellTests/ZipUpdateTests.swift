@@ -3,13 +3,20 @@ import XCTest
 @testable import OKPlayerShell
 
 final class ZipUpdateTests: XCTestCase {
-    private func bridge(path: String, preferences: ZipUpdatePreferences = .init()) throws -> ZipUpdatesBridge {
+    private func bridge(path: String, preferences: ZipUpdatePreferences = .init(),
+                        installs: Bool = false) throws -> ZipUpdatesBridge {
         try XCTUnwrap(ZipUpdatesBridge(configuration: .init(
             version: "0.11.0", build: "42.7",
             install: .init(bundle: path, home: "/Users/test", packaged: true,
-                           persistentIdentity: true, readOnly: false, updaterPresent: true, fixturePort: 43123),
+                           persistentIdentity: true, readOnly: false, updaterPresent: true, fixturePort: 43123,
+                           fixtureInstall: installs),
             preferences: preferences)))
     }
+
+    private let offer: [String: Any] = [
+        "version": "0.11.0", "build": "42.8", "sha256": String(repeating: "a", count: 64),
+        "key": "ok-player/macos/builds/42.8/ok-player-macos-arm64.zip",
+    ]
 
     func testOfflineRefreshProjectsFailureAndKeepsTheSameRunningBuildInAbout() throws {
         let lifecycle = try bridge(path: "/Users/test/Downloads/OK Player.app")
@@ -25,8 +32,8 @@ final class ZipUpdateTests: XCTestCase {
         let available = try XCTUnwrap(lifecycle.view())
         XCTAssertEqual(available.downloadUrl?.host, "127.0.0.1")
         XCTAssertEqual(available.downloadUrl?.path, "/ok-player/macos/builds/42.8/ok-player-macos-arm64.zip")
-        XCTAssertFalse(available.canInstall)
-        XCTAssertFalse(lifecycle.apply("install", [:]))
+        XCTAssertFalse(available.canDownload)
+        XCTAssertFalse(lifecycle.apply("download", [:]))
 
         XCTAssertTrue(lifecycle.apply("check", ["now": 102.0, "automatic": false]))
         XCTAssertTrue(lifecycle.apply("check_failed", ["now": 103.0, "detail": "Offline"]))
@@ -87,7 +94,62 @@ final class ZipUpdateTests: XCTestCase {
         updates.finishCheck(.success(Data("null".utf8)))
         XCTAssertEqual(updates.view.phase, .unavailable)
         XCTAssertFalse(updates.view.canCheck)
-        XCTAssertFalse(updates.view.canInstall)
+        XCTAssertFalse(updates.view.canDownload)
+        XCTAssertFalse(updates.view.canRestart)
+    }
+
+    func testBackgroundModeStagesTheOfferAndWaitsForRestartAcrossTheBridge() throws {
+        let lifecycle = try bridge(path: "/Users/test/Applications/OK Player.app", installs: true)
+        let initial = try XCTUnwrap(lifecycle.view())
+        XCTAssertEqual(initial.preferences.mode, .background)
+        XCTAssertEqual(initial.checkInterval, [28 * 60, 30 * 60])
+        XCTAssertFalse(initial.modeDescription.isEmpty)
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": true]))
+        XCTAssertTrue(lifecycle.apply("checked", ["now": 101.0, "offer": offer]))
+        let downloading = try XCTUnwrap(lifecycle.view())
+        XCTAssertEqual(downloading.phase, .downloading)
+        XCTAssertTrue(downloading.startDownload)
+        XCTAssertFalse(downloading.canRestart)
+        XCTAssertTrue(lifecycle.apply("staged", [:]))
+        let ready = try XCTUnwrap(lifecycle.view())
+        XCTAssertEqual(ready.phase, .ready)
+        XCTAssertTrue(ready.canRestart)
+        XCTAssertEqual(ready.build, "42.7")
+        XCTAssertEqual(ready.notice, "OK Player build 42.8 is ready. Restart it from Settings → Updates.")
+        XCTAssertTrue(lifecycle.apply("restart", [:]))
+        XCTAssertEqual(lifecycle.view()?.phase, .restartPending)
+    }
+
+    func testLegacyAutomaticSwitchBecomesAModeAndTheModeIsStored() throws {
+        let suite = "okp-update-mode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "signedUpdateAutoCheck")
+        let updates = PlayerUpdates(defaults: defaults, makeState: { configuration in
+            var configuration = configuration
+            configuration.install.updaterPresent = true
+            return ZipUpdatesBridge(configuration: configuration)
+        })
+        XCTAssertEqual(updates.view.preferences.mode, .off)
+        XCTAssertNil(updates.view.checkInterval)
+        updates.setMode(.ask)
+        XCTAssertEqual(defaults.string(forKey: "signedUpdateMode"), "ask")
+        XCTAssertEqual(updates.view.checkInterval, [28 * 60, 30 * 60])
+    }
+
+    func testShellStartsTheDownloadOkpCoreAsksForAndReportsAnUpdaterThatCannotRun() throws {
+        let lifecycle = try bridge(path: "/Users/test/Applications/OK Player.app", installs: true)
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        let updates = PlayerUpdates(defaults: nil, makeState: { _ in lifecycle })
+        var notices: [String] = []
+        updates.notice = { notices.append($0) }
+        // The test bundle has no okp-updater, so starting the download fails at once.
+        updates.finishCheck(.success(try JSONSerialization.data(withJSONObject: offer)))
+        XCTAssertEqual(updates.view.phase, .installFailed)
+        XCTAssertTrue(updates.view.problem?.hasPrefix("Could not download the update.") == true)
+        XCTAssertTrue(updates.view.canDownload)
+        XCTAssertFalse(updates.view.canRestart)
+        XCTAssertEqual(notices, [])
     }
 
     func testZipDeliveryMarkerAndBuildChannelAreIndependentOfSelectedChannel() throws {

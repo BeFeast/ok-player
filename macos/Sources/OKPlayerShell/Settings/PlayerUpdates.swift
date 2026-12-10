@@ -1,11 +1,29 @@
 import AppKit
 
 /// Runs the bundled updater and renders the Rust lifecycle's decisions.
+///
+/// A download runs the updater's install operation up to its `ready` line: the
+/// verified bundle is staged next to the app and the updater waits on stdin.
+/// Restart Now sends `relaunch`; anything else (quitting, a crash, a superseded
+/// offer) closes stdin, and the updater exits without touching the app.
 final class PlayerUpdates {
     struct Fixture {
         let port: UInt16
         let key: String
         let allowsInstall: Bool
+    }
+
+    /// A running updater and the pipe that tells it to relaunch.
+    private final class Helper {
+        let process: Process
+        let input: FileHandle
+
+        init(process: Process, input: FileHandle) {
+            self.process = process
+            self.input = input
+        }
+
+        func discard() { try? input.close() }
     }
 
     private let source: String
@@ -17,9 +35,12 @@ final class PlayerUpdates {
     private var fixture: Fixture?
     private var timer: Timer?
     private var started = false
+    private var downloading: Helper?
+    private var staged: Helper?
     private(set) var view: ZipUpdateView
     var changed: (() -> Void)?
-    var available: ((ZipUpdateOffer) -> Void)?
+    /// A one-shot message from okp-core for outside Settings, e.g. an update is ready.
+    var notice: ((String) -> Void)?
     var willRelaunch: (() -> Void)?
 
     init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
@@ -47,6 +68,7 @@ final class PlayerUpdates {
             preferences: .init(
                 channel: defaults?.string(forKey: "signedUpdateChannel")
                     .flatMap(ZipUpdateChannel.init(rawValue:)) ?? .beta,
+                mode: defaults?.string(forKey: "signedUpdateMode").flatMap(ZipUpdateMode.init(rawValue:)),
                 automatic: defaults?.object(forKey: "signedUpdateAutoCheck") as? Bool,
                 skippedBeta: defaults?.string(forKey: "signedUpdateSkipped.beta"),
                 skippedStable: defaults?.string(forKey: "signedUpdateSkipped.stable")))
@@ -61,7 +83,11 @@ final class PlayerUpdates {
         }
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        downloading?.discard()
+        staged?.discard()
+    }
 
     func configureFixture(_ fixture: Fixture) {
         guard !started, view.phase == .idle || view.phase == .unavailable else { return }
@@ -80,9 +106,12 @@ final class PlayerUpdates {
         schedule()
     }
 
+    /// okp-core gives the timer's bounds, or none when the mode makes no automatic checks.
     private func schedule() {
-        guard view.canConfigure else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: Double.random(in: 28 * 60...30 * 60), repeats: false) {
+        timer?.invalidate()
+        timer = nil
+        guard started, let bounds = view.checkInterval, bounds.count == 2, bounds[0] <= bounds[1] else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: Double.random(in: bounds[0]...bounds[1]), repeats: false) {
             [weak self] _ in
             self?.automaticallyCheck()
             self?.schedule()
@@ -96,7 +125,12 @@ final class PlayerUpdates {
     @discardableResult
     private func dispatch(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
         guard bridge?.apply(action, fields) == true, refreshView() else { return false }
-        if view.notify, let offer = view.offer { available?(offer) }
+        if view.discardStage {
+            staged?.discard()
+            staged = nil
+        }
+        if view.startDownload { download(view.offer) }
+        if let text = view.notice { notice?(text) }
         return true
     }
 
@@ -116,9 +150,10 @@ final class PlayerUpdates {
         return false
     }
 
-    func setAutomatic(_ enabled: Bool) {
-        guard dispatch("automatic", ["enabled": enabled]) else { return }
-        if fixture == nil { defaults?.set(view.preferences.automatic, forKey: "signedUpdateAutoCheck") }
+    func setMode(_ mode: ZipUpdateMode) {
+        guard dispatch("mode", ["mode": mode.rawValue]) else { return }
+        if fixture == nil { defaults?.set(view.preferences.mode?.rawValue, forKey: "signedUpdateMode") }
+        schedule()
         automaticallyCheck()
     }
 
@@ -151,27 +186,75 @@ final class PlayerUpdates {
         }
     }
 
-    func install() {
-        guard let offer = view.offer, dispatch("install") else { return }
-        run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) { [weak self] result in
-            guard let self else { return }
+    /// The user's Download Update; in Background mode okp-core starts the download itself.
+    func download() { dispatch("download") }
+
+    private func download(_ offer: ZipUpdateOffer?) {
+        guard let offer else { return }
+        var launched: Helper?
+        var launchFailure: Error?
+        launched = run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) {
+            [weak self] result in
+            guard let current = launched else {
+                // The updater did not start; run reports that before it returns.
+                if case .failure(let error) = result { launchFailure = error }
+                return
+            }
+            guard let self, self.downloading === current else { return }
+            self.downloading = nil
             switch result {
             case .success:
-                self.dispatch("ready_to_relaunch")
-                self.willRelaunch?()
-                NSApp.terminate(nil)
+                current.process.terminationHandler = { [weak self, weak current] _ in
+                    DispatchQueue.main.async { self?.stagedUpdaterExited(current) }
+                }
+                self.staged = current
+                if !self.dispatch("staged") { self.discardStaged() }
             case .failure(let error):
                 self.dispatch("install_failed", ["detail": error.localizedDescription])
             }
         }
+        guard let launched else {
+            dispatch("install_failed", ["detail": launchFailure?.localizedDescription ?? ""])
+            return
+        }
+        downloading = launched
+    }
+
+    private func discardStaged() {
+        staged?.discard()
+        staged = nil
+    }
+
+    private func stagedUpdaterExited(_ helper: Helper?) {
+        guard let helper, staged === helper else { return }
+        staged = nil
+        dispatch("install_failed", ["detail": "The updater stopped before the restart."])
+    }
+
+    /// Restart Now: the only path that replaces the installed app.
+    func restart() {
+        guard view.canRestart, let helper = staged else { return }
+        do {
+            try helper.input.write(contentsOf: Data("relaunch\n".utf8))
+            try helper.input.close()
+        } catch {
+            staged = nil
+            dispatch("install_failed", ["detail": error.localizedDescription])
+            return
+        }
+        staged = nil
+        dispatch("restart")
+        willRelaunch?()
+        NSApp.terminate(nil)
     }
 
     func relaunchFailed(_ error: String) {
         dispatch("relaunch_failed", ["detail": error, "now": Date().timeIntervalSince1970])
     }
 
+    @discardableResult
     private func run(_ action: String, extra: [String] = [],
-                     finish: @escaping (Result<Data, Error>) -> Void) {
+                     finish: @escaping (Result<Data, Error>) -> Void) -> Helper? {
         let process = Process()
         let output = Pipe()
         let input = Pipe()
@@ -187,7 +270,7 @@ final class PlayerUpdates {
         process.standardInput = input
         do {
             try process.run()
-        } catch { finish(.failure(error)); return }
+        } catch { finish(.failure(error)); return nil }
         DispatchQueue.global(qos: .utility).async {
             let result = Result<Data, Error> {
                 let reader = output.fileHandleForReading
@@ -197,11 +280,8 @@ final class PlayerUpdates {
                         line.append(byte)
                         if byte == Data([10]) { break }
                     }
-                    if line == Data("ready\n".utf8) {
-                        try input.fileHandleForWriting.write(contentsOf: Data("relaunch\n".utf8))
-                        try input.fileHandleForWriting.close()
-                        return line
-                    }
+                    // The updater now holds the verified bundle and waits for `relaunch`.
+                    if line == Data("ready\n".utf8) { return line }
                     line.append(try reader.readToEnd() ?? Data())
                     throw UpdateError(line)
                 }
@@ -214,6 +294,7 @@ final class PlayerUpdates {
                 finish(result)
             }
         }
+        return Helper(process: process, input: input.fileHandleForWriting)
     }
 
     private struct UpdateError: LocalizedError {

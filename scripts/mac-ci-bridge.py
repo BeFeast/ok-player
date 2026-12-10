@@ -52,6 +52,7 @@ MACOS_PATHS = (
     "scripts/publish-macos-beta.py",
     "scripts/linux-appimage.py",
     "scripts/generate-macos-*.py",
+    "scripts/check-macos-*.py",
     "scripts/macos-*.sh",
     "scripts/tests/macos-*.sh",
     "scripts/mac-ci-bridge.py",
