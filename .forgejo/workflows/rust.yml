@@ -299,3 +299,8 @@ jobs:
       # its partial file is removed.
       - name: Export Clip encodes and cancels through the session coordinator
         run: ./scripts/smoke-linux-clip-export-session.sh
+      # Save video downloads through the session's yt-dlp worker (#993): a loopback video
+      # is fetched by a stand-in yt-dlp and copied under the suggested name; Escape on the
+      # progress window cancels a hanging download and leaves nothing behind.
+      - name: Save video downloads through the session worker
+        run: ./scripts/smoke-linux-save-video-session.sh

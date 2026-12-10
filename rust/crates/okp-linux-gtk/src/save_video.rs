@@ -15,6 +15,7 @@ use okp_core::save_export::{
     SavePickerDecision, SavePickerOutcome, SaveVideoSnapshot, SavedVideo, SavedVideoIndex,
     decide_after_picker, export_saved_video, should_persist_saved_mapping,
 };
+use okp_session::media_download::MediaDownloadJob;
 
 const SAVE_JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
 // An explicit destination, rather than the replay cache, owns capacity. Keep a
@@ -53,7 +54,7 @@ pub(crate) fn start_save_video(
     requested_title: Option<String>,
 ) {
     if state.borrow().save_video.busy() {
-        status_toast.show("A video save is already open");
+        save_video_notice(&status_toast, "A video save is already open");
         return;
     }
 
@@ -113,6 +114,50 @@ pub(crate) fn start_save_video(
     open_prepared_save_picker(parent, state, status_toast, prepared);
 }
 
+/// Show a Save video toast; under `OKP_DEBUG_INTERACTIONS` also print it for smokes.
+fn save_video_notice(status_toast: &StatusToast, message: &str) {
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        eprintln!("interaction: save-video-notice={message}");
+    }
+    status_toast.show(message);
+}
+
+/// Test-only: start Save video for the online video given at launch once it plays, as
+/// the More menu row would.
+pub(crate) fn start_save_video_after_load_for_tests(
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) {
+    if env::var_os("OKP_OPEN_SAVE_VIDEO_AFTER_LOAD").is_none() {
+        return;
+    }
+    let parent = parent.clone();
+    let state = Rc::clone(state);
+    let status_toast = Rc::clone(status_toast);
+    glib::timeout_add_local(Duration::from_millis(200), move || {
+        let url = {
+            let player = state.borrow();
+            (player.media_load_state == network_media::MediaLoadState::Playing)
+                .then(|| player.current_url.clone())
+                .flatten()
+        };
+        match url {
+            Some(url) => {
+                start_save_video(
+                    &parent,
+                    Rc::clone(&state),
+                    Rc::clone(&status_toast),
+                    url,
+                    None,
+                );
+                glib::ControlFlow::Break
+            }
+            None => glib::ControlFlow::Continue,
+        }
+    });
+}
+
 fn save_video_title(
     requested: Option<String>,
     current: Option<String>,
@@ -134,7 +179,7 @@ fn open_prepared_save_picker(
     {
         let mut player = state.borrow_mut();
         if player.save_video.busy() {
-            status_toast.show("A video save is already open");
+            save_video_notice(&status_toast, "A video save is already open");
             return;
         }
         player.save_video.picker_open = true;
@@ -153,14 +198,15 @@ fn open_prepared_save_picker(
             SavePickerDecision::NoWork => {}
             SavePickerDecision::PickerFailed(error) => {
                 eprintln!("Save video destination chooser failed: {error}");
-                status_toast.show("Could not open the Save video chooser");
+                save_video_notice(&status_toast, "Could not open the Save video chooser");
             }
             SavePickerDecision::ExtensionMismatch {
                 required_extension, ..
             } => {
-                status_toast.show(&format!(
-                    "Choose a .{required_extension} name for this video"
-                ));
+                save_video_notice(
+                    &status_toast,
+                    &format!("Choose a .{required_extension} name for this video"),
+                );
                 open_prepared_save_picker(&parent_for_result, state, status_toast, prepared);
             }
             SavePickerDecision::ExportReady {
@@ -169,7 +215,7 @@ fn open_prepared_save_picker(
             } => match SaveVideoJob::copy(&parent_for_result, prepared, request) {
                 Ok(job) => activate_save_job(&parent_for_result, state, status_toast, job),
                 Err((message, prepared)) => {
-                    status_toast.show(&message);
+                    save_video_notice(&status_toast, &message);
                     open_prepared_save_picker(&parent_for_result, state, status_toast, prepared);
                 }
             },
@@ -186,7 +232,7 @@ fn open_prepared_save_picker(
                     choose_again,
                 }) => {
                     eprintln!("Could not begin Save video: {message}");
-                    status_toast.show(&message);
+                    save_video_notice(&status_toast, &message);
                     if choose_again {
                         open_prepared_save_picker(
                             &parent_for_result,
@@ -209,8 +255,7 @@ struct BeginSaveError {
 
 enum SaveJobWork {
     Downloading {
-        downloader: media_download::MediaDownloader,
-        job_id: DownloadJobId,
+        download: MediaDownloadJob,
     },
     Copying {
         cancellation: SaveExportCancellation,
@@ -334,12 +379,19 @@ impl SaveVideoJob {
             }
         };
         request.format_selector = prepared.snapshot.format_selector.clone();
-        let mut downloader = media_download::MediaDownloader::new();
-        let job_id = match downloader.request(request) {
-            Ok(job_id) => job_id,
+        // The session's yt-dlp worker; the bare name is looked up on PATH, as URL
+        // playback does. The shell polls it on its own timer.
+        let download = match MediaDownloadJob::start(
+            DownloadJobId(1),
+            request,
+            PathBuf::from(okp_core::youtube_open::YOUTUBE_RESOLVER),
+            Arc::new(|| {}),
+        ) {
+            Ok(download) => download,
             Err(error) => {
+                eprintln!("Could not start the media download worker: {error}");
                 return Err(BeginSaveError {
-                    message: format!("Another Save download is active: {error}"),
+                    message: "The media download worker could not be started.".to_owned(),
                     prepared,
                     choose_again: false,
                 });
@@ -353,7 +405,7 @@ impl SaveVideoJob {
             snapshot: prepared.snapshot,
             source_guard: prepared.source_guard,
             target,
-            work: SaveJobWork::Downloading { downloader, job_id },
+            work: SaveJobWork::Downloading { download },
             progress,
             finalizing: false,
             cancel_requested: false,
@@ -416,7 +468,7 @@ impl SaveVideoJob {
     fn cancel(&mut self) {
         self.cancel_requested = true;
         let requested = match &mut self.work {
-            SaveJobWork::Downloading { downloader, job_id } => downloader.cancel(*job_id),
+            SaveJobWork::Downloading { download } => download.cancel(),
             SaveJobWork::Copying { cancellation, .. } => {
                 cancellation.cancel();
                 true
@@ -432,12 +484,10 @@ impl SaveVideoJob {
     fn poll(&mut self) -> SaveJobPoll {
         let work = std::mem::replace(&mut self.work, SaveJobWork::Idle);
         match work {
-            SaveJobWork::Downloading {
-                mut downloader,
-                job_id,
-            } => {
+            SaveJobWork::Downloading { mut download } => {
+                let job_id = download.job_id();
                 let mut terminal = None;
-                for event in downloader.drain_events() {
+                for event in download.drain_events() {
                     match event {
                         MediaDownloadEvent::Started { .. } => {}
                         MediaDownloadEvent::Progress(progress) if progress.job_id == job_id => {
@@ -461,10 +511,10 @@ impl SaveVideoJob {
                     if self.finalizing {
                         self.progress.update(SaveProgressStage::Finalizing);
                     }
-                    self.work = SaveJobWork::Downloading { downloader, job_id };
+                    self.work = SaveJobWork::Downloading { download };
                     return SaveJobPoll::Pending;
                 };
-                downloader.shutdown();
+                download.shutdown();
                 match outcome {
                     MediaDownloadOutcome::Completed(media) => {
                         if self.cancel_requested {
@@ -572,12 +622,9 @@ impl SaveVideoJob {
 impl Drop for SaveVideoJob {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.work, SaveJobWork::Idle) {
-            SaveJobWork::Downloading {
-                mut downloader,
-                job_id,
-            } => {
-                downloader.cancel(job_id);
-                downloader.shutdown();
+            SaveJobWork::Downloading { mut download } => {
+                download.cancel();
+                download.shutdown();
             }
             SaveJobWork::Copying {
                 cancellation,
@@ -676,24 +723,30 @@ fn activate_save_job(
                     )
                 };
                 match result {
-                    Ok(_) => status_toast.show(&format!(
-                        "Video saved to {}",
-                        video
-                            .path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("the chosen destination")
-                    )),
+                    Ok(_) => save_video_notice(
+                        &status_toast,
+                        &format!(
+                            "Video saved to {}",
+                            video
+                                .path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("the chosen destination")
+                        ),
+                    ),
                     Err(error) => {
                         eprintln!("Video saved but saved-path state could not be written: {error}");
-                        status_toast.show("Video saved, but its location could not be remembered");
+                        save_video_notice(
+                            &status_toast,
+                            "Video saved, but its location could not be remembered",
+                        );
                     }
                 }
             }
-            SaveJobPoll::Cancelled => status_toast.show("Save canceled"),
-            SaveJobPoll::Failed(message) => status_toast.show(&message),
+            SaveJobPoll::Cancelled => save_video_notice(&status_toast, "Save canceled"),
+            SaveJobPoll::Failed(message) => save_video_notice(&status_toast, &message),
             SaveJobPoll::ChooseAgain { message, prepared } => {
-                status_toast.show(&message);
+                save_video_notice(&status_toast, &message);
                 open_prepared_save_picker(
                     &parent,
                     Rc::clone(&state),
@@ -860,6 +913,9 @@ impl SaveProgressDialog {
     }
 
     fn update(&self, stage: SaveProgressStage) {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: save-video-stage={}", stage.label());
+        }
         self.status.set_text(&stage.label());
         if let Some(fraction) = stage.fraction() {
             self.progress.set_fraction(fraction);
@@ -884,6 +940,17 @@ pub(crate) fn open_save_destination_dialog(
     snapshot: SaveVideoSnapshot,
     on_decision: impl FnOnce(SavePickerDecision) + 'static,
 ) {
+    // Test-only: skip the picker and save into this folder under the suggested name.
+    if let Some(dir) = env::var_os("OKP_SAVE_VIDEO_DESTINATION_DIR") {
+        let path = PathBuf::from(dir).join(snapshot.suggested_filename());
+        glib::idle_add_local_once(move || {
+            on_decision(decide_after_picker(
+                snapshot,
+                SavePickerOutcome::Selected(path),
+            ));
+        });
+        return;
+    }
     let extension = snapshot.media.required_extension().to_owned();
     let dialog = gtk::FileDialog::builder()
         .title("Save video")

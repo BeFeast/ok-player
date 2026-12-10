@@ -23,7 +23,7 @@ pub mod integration;
 pub mod karaoke;
 pub mod lyrics;
 pub mod machine;
-mod media_download;
+pub mod media_download;
 pub mod media_info;
 pub mod open_paths;
 pub mod playlist;
