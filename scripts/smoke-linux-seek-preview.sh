@@ -49,6 +49,9 @@ BINARY="$1"
 OUT_DIR="$2"
 
 export GDK_BACKEND=x11
+export GSK_RENDERER=cairo
+export GTK_A11Y=none
+export OKP_FIXED_VIEWPORT_SMOKE=1
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
@@ -88,13 +91,34 @@ done
 xdotool search --name "OK Player" >"$OUT_DIR/window.ids"
 window_id="$(head -n1 "$OUT_DIR/window.ids")"
 
-# The first motion reveals hidden chrome; the second enters the now-targetable
-# seek scale. Leave the pointer stationary for longer than the 2.5 s OSC hide
-# timeout so the capture proves timeline hover pins the chrome and that the
-# completed worker pushes its frame into the already-open card.
+# Reveal the OSC, then move inside the seek scale from its published geometry.
 xdotool mousemove --window "$window_id" 400 400
-sleep 0.2
-xdotool mousemove --window "$window_id" 400 632
+for attempt in $(seq 1 35); do
+  coords="$(awk '/geometry part=osc-timeline-0 .*interactive=1/ {
+    delete fields
+    for (i = 1; i <= NF; i++) {
+      split($i, pair, "=")
+      fields[pair[1]] = pair[2]
+    }
+    if (fields["w"] > 0 && fields["h"] > 0) {
+      x = int(fields["local-x"] + fields["w"] / 2)
+      y = int(fields["local-y"] + fields["h"] / 2)
+    }
+  } END { if (x > 0 && y > 0) print x, y }' "$OUT_DIR/app.log")"
+  if [[ -n "$coords" ]]; then
+    read -r seek_x seek_y <<< "$coords"
+    xdotool mousemove --window "$window_id" "$((seek_x + attempt % 3))" "$seek_y"
+    if grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
+      break
+    fi
+  fi
+  sleep 0.15
+done
+if ! grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
+  echo 'Pointer did not activate the seek preview' >&2
+  exit 1
+fi
+# Keep the pointer stationary through the OSC's hide interval and the worker reply.
 sleep 4
 
 xwininfo -root -tree >"$OUT_DIR/tree.txt"
