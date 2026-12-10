@@ -1,0 +1,81 @@
+name: Linux smoke repeat
+
+# Proves a display-backed Linux smoke stable, or a negative control red, on one exact
+# revision: the player is built once at the dispatched ref and one smoke script runs the
+# given number of times in a row. Every run is reported; the job fails if any run failed.
+# Dispatch it on the pull request's branch so the revision is the head under review.
+# The job name differs from "Rust workspace (Linux)", so a manual run never stands in for
+# the required check.
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: Smoke script file name under scripts/ (smoke-linux-*.sh)
+        type: string
+        required: true
+      count:
+        description: Consecutive runs, 1 to 20
+        type: string
+        default: "10"
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: Linux smoke repeat
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      SMOKE: ${{ inputs.smoke }}
+      COUNT: ${{ inputs.count }}
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check the request
+        run: |
+          case "$SMOKE" in
+            */*) echo "smoke must be a file name, not a path: $SMOKE" >&2; exit 64 ;;
+            smoke-linux-*.sh) ;;
+            *) echo "smoke must name a scripts/smoke-linux-*.sh file: $SMOKE" >&2; exit 64 ;;
+          esac
+          test -x "scripts/$SMOKE"
+          case "$COUNT" in
+            ''|*[!0-9]*) echo "count must be a number: $COUNT" >&2; exit 64 ;;
+          esac
+          test "$COUNT" -ge 1 && test "$COUNT" -le 20
+          echo "revision $(git rev-parse HEAD): $SMOKE x $COUNT"
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick python3-yaml
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build the player
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p okp-linux-gtk
+
+      - name: Run the smoke repeatedly
+        run: |
+          passed=0
+          failed=0
+          for run in $(seq 1 "$COUNT"); do
+            if "./scripts/$SMOKE" >"$RUNNER_TEMP/run-$run.log" 2>&1; then
+              passed=$((passed + 1))
+              echo "run $run/$COUNT: pass"
+            else
+              failed=$((failed + 1))
+              echo "run $run/$COUNT: FAIL"
+              tail -40 "$RUNNER_TEMP/run-$run.log"
+            fi
+          done
+          echo "$SMOKE on $(git rev-parse HEAD): $passed passed, $failed failed of $COUNT"
+          test "$failed" -eq 0
