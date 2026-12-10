@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import stat
+import sys
 import tempfile
 
 HOST_NAME = "org.ok_player.browser"
@@ -23,10 +25,24 @@ EXTENSION_FILES = (
     "error.html",
     "error.js",
 )
+MACOS_SUPPORT = Path("Library/Application Support")
+# Per platform: each browser's configuration root under the user's home.
 BROWSER_CONFIG_DEFAULTS = {
-    "helium": Path(".config/net.imput.helium"),
-    "chromium": Path(".config/chromium"),
+    "linux": {
+        "helium": Path(".config/net.imput.helium"),
+        "chromium": Path(".config/chromium"),
+        "chrome": Path(".config/google-chrome"),
+    },
+    "macos": {
+        "helium": MACOS_SUPPORT / "net.imput.helium",
+        "chromium": MACOS_SUPPORT / "Chromium",
+        "chrome": MACOS_SUPPORT / "Google/Chrome",
+    },
 }
+BROWSERS = sorted({name for browsers in BROWSER_CONFIG_DEFAULTS.values() for name in browsers})
+MACOS_APP_NAME = "OK Player.app"
+MACOS_OPENER = "/usr/bin/open"
+OK_PLAYER_SCHEME = "ok-player"
 
 
 class InstallError(Exception):
@@ -127,28 +143,48 @@ def source_root() -> Path:
     return Path(__file__).resolve().parent
 
 
-def state_path(user_home: Path, browser: str) -> Path:
-    return user_home / ".local/state/ok-player/browser-extension" / f"{browser}.json"
+def current_platform() -> str:
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+@dataclass(frozen=True)
+class Layout:
+    extension: Path
+    host: Path
+    state: Path
+
+
+def layout(args, user_home: Path) -> Layout:
+    """Where the installed files and the install record live: the XDG
+    directories on Linux, Application Support on macOS."""
+    if args.platform == "macos":
+        base = user_home / MACOS_SUPPORT / "OK Player/browser-extension"
+        return Layout(
+            base / args.browser / "extension",
+            base / args.browser / "host",
+            base / "state" / f"{args.browser}.json",
+        )
+    return Layout(
+        user_home / ".local/share/ok-player/browser-extension" / args.browser / "extension",
+        user_home / ".local/lib/ok-player/browser-extension" / args.browser,
+        user_home / ".local/state/ok-player/browser-extension" / f"{args.browser}.json",
+    )
+
+
+def state_path(args, user_home: Path) -> Path:
+    return layout(args, user_home).state
 
 
 def browser_config_path(args, user_home: Path) -> Path:
     if args.browser_config_dir:
         return require_absolute(args.browser_config_dir, "--browser-config-dir")
-    return user_home / BROWSER_CONFIG_DEFAULTS[args.browser]
+    defaults = BROWSER_CONFIG_DEFAULTS[args.platform]
+    if args.browser not in defaults:
+        raise InstallError(f"{args.browser} is not supported on {args.platform}.")
+    return user_home / defaults[args.browser]
 
 
-def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str]:
-    root = source_root()
-    extension_source = root / "extension"
-    host_source = root / "host/ok_player_browser_host.py"
-    try:
-        manifest = json.loads((extension_source / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise InstallError("The bundled extension manifest could not be read.") from error
-    if not isinstance(manifest, dict):
-        raise InstallError("The bundled extension manifest is invalid.")
-    public_id = extension_id(manifest)
-
+def linux_player(args, user_home: Path) -> Path:
     player = (
         require_absolute(args.player, "--player")
         if args.player
@@ -162,10 +198,65 @@ def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str]:
         raise InstallError(
             f"OK Player is not executable at {player}. Fix its permissions or choose another --player path."
         )
+    return player
 
-    install_root = user_home / ".local/share/ok-player/browser-extension" / args.browser
-    installed_extension = install_root / "extension"
-    installed_host = user_home / ".local/lib/ok-player/browser-extension" / args.browser
+
+def macos_app(args, user_home: Path) -> Path:
+    """The installed OK Player.app: `--player`, else the per-user then the
+    system Applications folder. It must declare the `ok-player` URL scheme,
+    because the native host hands it every request as an `ok-player://` link."""
+    if args.player:
+        app = require_absolute(args.player, "--player")
+    else:
+        candidates = [user_home / "Applications" / MACOS_APP_NAME, Path("/Applications") / MACOS_APP_NAME]
+        app = next((path for path in candidates if path.is_dir()), candidates[0])
+    info = app / "Contents/Info.plist"
+    if app.suffix != ".app" or not info.is_file():
+        raise InstallError(
+            f"OK Player.app was not found at {app}. Pass --player with the absolute path of the installed app."
+        )
+    try:
+        plist = plistlib.loads(info.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        raise InstallError(f"The app's Info.plist could not be read: {info}") from error
+    schemes = {
+        scheme.lower()
+        for entry in (plist.get("CFBundleURLTypes") or [] if isinstance(plist, dict) else [])
+        if isinstance(entry, dict)
+        for scheme in entry.get("CFBundleURLSchemes") or []
+        if isinstance(scheme, str)
+    }
+    if OK_PLAYER_SCHEME not in schemes:
+        raise InstallError(
+            f"The app at {app} does not register ok-player:// links. Install a current OK Player build."
+        )
+    return app
+
+
+def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str, Path]:
+    if args.load_extension and (args.browser != "helium" or args.platform != "linux"):
+        raise InstallError("--load-extension is supported only for the Helium Linux wrapper.")
+    root = source_root()
+    extension_source = root / "extension"
+    host_source = root / "host/ok_player_browser_host.py"
+    try:
+        manifest = json.loads((extension_source / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise InstallError("The bundled extension manifest could not be read.") from error
+    if not isinstance(manifest, dict):
+        raise InstallError("The bundled extension manifest is invalid.")
+    public_id = extension_id(manifest)
+
+    if args.platform == "macos":
+        player = macos_app(args, user_home)
+        host_config = {"player_app": os.fspath(player), "opener": MACOS_OPENER}
+    else:
+        player = linux_player(args, user_home)
+        host_config = {"player_path": os.fspath(player)}
+
+    paths = layout(args, user_home)
+    installed_extension = paths.extension
+    installed_host = paths.host
     host_target = installed_host / "ok_player_browser_host.py"
 
     targets: list[Target] = []
@@ -184,7 +275,7 @@ def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str]:
     targets.append(
         Target(
             installed_host / "host-config.json",
-            json_bytes({"player_path": os.fspath(player)}),
+            json_bytes(host_config),
             0o600,
         )
     )
@@ -204,8 +295,6 @@ def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str]:
     targets.append(Target(native_target, json_bytes(native_manifest), 0o644))
 
     if args.load_extension:
-        if args.browser != "helium":
-            raise InstallError("--load-extension is supported only for the Helium Linux wrapper.")
         flags_path = (
             require_absolute(args.browser_flags_file, "--browser-flags-file")
             if args.browser_flags_file
@@ -218,7 +307,7 @@ def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str]:
         if updated != prior_content:
             targets.append(Target(flags_path, updated, prior_mode, "flag", flag))
 
-    return targets, player, public_id
+    return targets, player, public_id, installed_extension
 
 
 def record_targets(targets: list[Target]) -> list[dict[str, object]]:
@@ -303,14 +392,14 @@ def restore_target(record: dict[str, object]) -> None:
 
 
 def install(args, user_home: Path, dry_run: bool) -> int:
-    state = state_path(user_home, args.browser)
+    state = state_path(args, user_home)
     if state.is_symlink():
         raise InstallError(f"Refusing symbolic-link install state: {state}")
     if state.exists():
         raise InstallError(
             f"Browser integration is already recorded for {args.browser}. Run --uninstall before applying it again."
         )
-    targets, player, public_id = build_targets(args, user_home)
+    targets, player, public_id, installed_extension = build_targets(args, user_home)
     records = record_targets(targets)
     verb = "Would install" if dry_run else "Installing"
     print(f"{verb} extension {public_id} for {args.browser} with player {player}")
@@ -344,11 +433,16 @@ def install(args, user_home: Path, dry_run: bool) -> int:
         state.unlink(missing_ok=True)
         raise InstallError(f"Installation failed: {error}") from error
     print("Installed files. Restart the browser yourself to load them; no browser was started.")
+    if not args.load_extension:
+        print(
+            "To add the extension: open chrome://extensions, turn on Developer mode, "
+            f"choose Load unpacked and select {installed_extension}"
+        )
     return 0
 
 
 def uninstall(args, user_home: Path) -> int:
-    state = state_path(user_home, args.browser)
+    state = state_path(args, user_home)
     if state.is_symlink() or not state.is_file():
         raise InstallError(f"No recorded {args.browser} browser integration was found at {state}.")
     try:
@@ -403,7 +497,13 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--user-home", required=True, help="Absolute home directory of the target user"
     )
-    result.add_argument("--browser", required=True, choices=sorted(BROWSER_CONFIG_DEFAULTS))
+    result.add_argument("--browser", required=True, choices=BROWSERS)
+    result.add_argument(
+        "--platform",
+        choices=sorted(BROWSER_CONFIG_DEFAULTS),
+        default=current_platform(),
+        help="Target platform; defaults to the one the installer runs on",
+    )
     result.add_argument(
         "--browser-config-dir",
         help="Absolute browser profile configuration root; defaults from --user-home and --browser",
@@ -414,7 +514,10 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument(
         "--player",
-        help="Absolute installed OK Player launcher; defaults to USER_HOME/.local/bin/ok-player",
+        help=(
+            "Absolute installed OK Player: on Linux the launcher (default USER_HOME/.local/bin/ok-player), "
+            "on macOS OK Player.app (default USER_HOME/Applications, then /Applications)"
+        ),
     )
     result.add_argument(
         "--load-extension",

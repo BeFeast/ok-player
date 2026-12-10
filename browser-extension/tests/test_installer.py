@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,71 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(
             (self.home / ".local/state/ok-player/browser-extension/chromium.json").exists()
         )
+
+    def make_app(self, schemes: list[str]) -> Path:
+        app = self.home / "Applications/OK Player.app"
+        (app / "Contents").mkdir(parents=True)
+        plist = {
+            "CFBundleIdentifier": "uk.oklabs.ok-player",
+            "CFBundleURLTypes": [{"CFBundleURLName": "uk.oklabs.ok-player", "CFBundleURLSchemes": schemes}],
+        }
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
+        return app
+
+    def test_macos_chrome_install_binds_the_app_and_uninstall_removes_it(self) -> None:
+        app = self.make_app(["ok-player"])
+        support = self.home / "Library/Application Support"
+        native_manifest = support / "Google/Chrome/NativeMessagingHosts" / f"{HOST_NAME}.json"
+        state = support / "OK Player/browser-extension/state/chrome.json"
+
+        applied = self.run_installer("--platform", "macos", "--browser", "chrome", "--apply")
+        extension_dir = support / "OK Player/browser-extension/chrome/extension"
+        self.assertIn(f"Load unpacked and select {extension_dir}", applied.stdout)
+        self.assertTrue((extension_dir / "manifest.json").is_file())
+        installed_native = json.loads(native_manifest.read_text(encoding="utf-8"))
+        host = Path(installed_native["path"])
+        self.assertEqual(host.parent, support / "OK Player/browser-extension/chrome/host")
+        self.assertTrue(os.access(host, os.X_OK))
+        self.assertEqual(
+            json.loads(host.with_name("host-config.json").read_text(encoding="utf-8")),
+            {"player_app": os.fspath(app), "opener": "/usr/bin/open"},
+        )
+        self.assertTrue(state.is_file())
+        self.assertFalse((self.home / ".local").joinpath("share/ok-player").exists())
+
+        self.run_installer("--platform", "macos", "--browser", "chrome", "--uninstall")
+        self.assertFalse(native_manifest.exists())
+        self.assertFalse((extension_dir / "manifest.json").exists())
+        self.assertFalse(state.exists())
+
+    def test_macos_rejects_an_app_without_ok_player_links_and_the_helium_flag(self) -> None:
+        self.make_app(["https"])
+        completed = self.run_installer(
+            "--platform", "macos", "--browser", "chrome", "--apply", expect_success=False
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("does not register ok-player:// links", completed.stderr)
+        self.assertFalse((self.home / "Library/Application Support/Google").exists())
+
+        missing = self.run_installer(
+            "--platform", "macos", "--browser", "chrome",
+            "--player", os.fspath(self.home / "Nowhere/OK Player.app"),
+            "--apply", expect_success=False,
+        )
+        self.assertIn("Pass --player", missing.stderr)
+
+        flag = self.run_installer(
+            "--platform", "macos", "--browser", "helium", "--player", os.fspath(self.player),
+            "--load-extension", "--apply", expect_success=False,
+        )
+        self.assertIn("only for the Helium Linux wrapper", flag.stderr)
+
+    def test_linux_chrome_uses_the_google_chrome_config_root(self) -> None:
+        self.run_installer(
+            "--platform", "linux", "--browser", "chrome", "--player", os.fspath(self.player), "--apply"
+        )
+        native_manifest = self.home / ".config/google-chrome/NativeMessagingHosts" / f"{HOST_NAME}.json"
+        self.assertTrue(native_manifest.is_file())
 
 
 if __name__ == "__main__":
