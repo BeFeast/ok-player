@@ -1313,14 +1313,12 @@ fn save_current_preferences_impl(
         let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
             return;
         };
-        let preferences = playback_preferences_with_overrides(
+        playback_preferences_with_overrides(
             preferences,
             subtitle_delay_override,
             subtitle_scale_override,
             audio_delay_override,
-        );
-
-        preferences
+        )
     };
 
     // Written with the history's next save, as on macOS: a slider or a held key sends many.

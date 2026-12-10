@@ -49,8 +49,9 @@ impl HistoryStore {
         Self(ShellHistory::open_path(path, HistoryRetention::Forever))
     }
 
-    /// Hand what changed to the writer thread. A failed write is reported by
-    /// [`HistoryStore::poll_events`].
+    /// Hand what changed to the writer thread (tests that record into the store directly).
+    /// A failed write is reported by [`HistoryStore::poll_events`].
+    #[cfg(test)]
     pub fn save(&mut self) {
         self.0.save();
     }
