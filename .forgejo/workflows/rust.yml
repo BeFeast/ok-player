@@ -294,3 +294,8 @@ jobs:
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator
         run: ./scripts/smoke-linux-replay-cache-session.sh
+      # Export Clip goes through the session's clip export coordinator (#993): a typed range
+      # of a real file is encoded by FFmpeg and verified; Escape cancels a running export and
+      # its partial file is removed.
+      - name: Export Clip encodes and cancels through the session coordinator
+        run: ./scripts/smoke-linux-clip-export-session.sh

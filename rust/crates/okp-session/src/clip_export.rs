@@ -4,6 +4,10 @@
 //! staging, process-group cancellation, live progress parsing, and actual-duration
 //! verification live here and in [`okp_core::clip_export`]. Native shells only
 //! present the sheet, native save picker, progress, and errors.
+//!
+//! A shell that drives its own engine (the Linux GTK shell) holds a
+//! [`SessionClipExport`] of its own and describes the loaded media with a
+//! [`ClipExportSource`]; the session builds the same description from its snapshot.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -25,9 +29,10 @@ use okp_core::clip_export::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempPath;
 
-use crate::protocol::{MediaSource, SessionSnapshot, SourceKind, Status};
+use crate::protocol::{SessionSnapshot, SourceKind, Status};
 
-pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+/// Called from the export worker whenever it has news for [`SessionClipExport::poll`].
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(300);
@@ -141,6 +146,48 @@ pub struct ClipExportView {
     pub job: ClipExportJobView,
 }
 
+/// What a clip export needs to know about the loaded media.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipExportSource {
+    /// The local file being played, if the media is a local file.
+    pub local_path: Option<PathBuf>,
+    /// The URL being played, if the media is online. Online media cannot be exported.
+    pub url: Option<String>,
+    /// The media has loaded (playing, paused or ended), so its duration is known.
+    pub loaded: bool,
+    pub duration: Option<f64>,
+    /// The playback position, used for the default range when no A–B loop is set.
+    pub position: Option<f64>,
+    /// The title the player shows, if any; the file name stands in otherwise.
+    pub title: Option<String>,
+}
+
+impl ClipExportSource {
+    /// The session's loaded media as a clip export source.
+    #[must_use]
+    pub fn from_snapshot(snapshot: &SessionSnapshot) -> Self {
+        let loaded = matches!(
+            snapshot.status,
+            Status::Playing | Status::Paused | Status::Ended
+        );
+        let (local_path, url) = match snapshot.source.as_ref() {
+            None => (None, None),
+            Some(source) => match source.kind {
+                SourceKind::Local => (source.local_path(), None),
+                SourceKind::Url => (None, Some(source.location.clone())),
+            },
+        };
+        Self {
+            local_path,
+            url,
+            loaded,
+            duration: snapshot.duration,
+            position: snapshot.time_pos,
+            title: snapshot.title.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ExportControl {
     cancelled: AtomicBool,
@@ -233,14 +280,19 @@ struct ActiveExportJob {
     worker: Option<JoinHandle<()>>,
 }
 
-pub(crate) struct PollOutcome {
-    pub(crate) changed: bool,
-    pub(crate) notices: Vec<String>,
+/// What [`SessionClipExport::poll`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClipExportPoll {
+    /// The job view changed; query the view again.
+    pub changed: bool,
+    /// One-line notices to show the user, oldest first.
+    pub notices: Vec<String>,
 }
 
-/// Session-owned clip export runtime: FFmpeg config, single active job,
-/// cancellation, staging cleanup, and view projection.
-pub(crate) struct SessionClipExport {
+/// Clip export runtime: FFmpeg config, single active job, cancellation, staging
+/// cleanup, and view projection. The session owns one; a shell that drives its own
+/// engine owns another and polls it (`notify` wakes the shell, or it polls on a timer).
+pub struct SessionClipExport {
     config: ClipExporterConfig,
     next_job_id: u64,
     active: Option<ActiveExportJob>,
@@ -250,7 +302,8 @@ pub(crate) struct SessionClipExport {
 }
 
 impl SessionClipExport {
-    pub(crate) fn new(notify: Notify) -> Self {
+    #[must_use]
+    pub fn new(notify: Notify) -> Self {
         Self {
             config: ClipExporterConfig::default(),
             next_job_id: 1,
@@ -261,7 +314,7 @@ impl SessionClipExport {
         }
     }
 
-    pub(crate) fn configure(
+    pub fn configure(
         &mut self,
         mode: ClipExporterMode,
         executable: Option<String>,
@@ -287,9 +340,13 @@ impl SessionClipExport {
     }
 
     #[must_use]
-    pub(crate) fn view(
+    /// The dialog's projection for `source`: the A–B loop or the playback position gives
+    /// the default range; `start_text` and `end_text`, when both are given, are what the
+    /// user typed.
+    #[must_use]
+    pub fn view(
         &self,
-        snapshot: &SessionSnapshot,
+        source: &ClipExportSource,
         ab_loop: AbLoopPoints,
         start_text: Option<&str>,
         end_text: Option<&str>,
@@ -304,15 +361,15 @@ impl SessionClipExport {
             ClipExportTooling::MissingFfmpeg
         };
 
-        let source_kind = source_kind_for(snapshot);
+        let source_kind = source_kind_for(source);
         let source_eligibility =
             clip_export::evaluate_source_eligibility(source_kind, tooling, limits);
-        let duration = snapshot
+        let duration = source
             .duration
             .filter(|value| value.is_finite() && *value > 0.0);
         let clean_ab = ab_loop.sanitized();
         let default_pair =
-            clip_export::default_range(clean_ab.a, clean_ab.b, snapshot.time_pos, duration, limits);
+            clip_export::default_range(clean_ab.a, clean_ab.b, source.position, duration, limits);
         let default_start = default_pair.map(|(start, _)| start);
         let default_end = default_pair.map(|(_, end)| end);
         let default_start_label = default_start
@@ -349,7 +406,7 @@ impl SessionClipExport {
             validation.reason()
         };
 
-        let title = source_display_title(snapshot);
+        let title = source_display_title(source);
         let suggested_filename = clip_export::suggested_clip_filename(
             title.as_deref().unwrap_or("clip"),
             selection,
@@ -380,9 +437,16 @@ impl SessionClipExport {
         }
     }
 
-    pub(crate) fn start(
+    /// The current or most recent job, as [`ClipExportView::job`] reports it.
+    #[must_use]
+    pub fn job(&self) -> &ClipExportJobView {
+        &self.job_view
+    }
+
+    /// Start exporting `[start_seconds, end_seconds]` of `source` to `destination`.
+    pub fn start(
         &mut self,
-        snapshot: &SessionSnapshot,
+        source: &ClipExportSource,
         start_seconds: f64,
         end_seconds: f64,
         format: ClipExportFormat,
@@ -404,7 +468,7 @@ impl SessionClipExport {
 
         let limits = ClipExportLimits::default();
         let source_eligibility = clip_export::evaluate_source_eligibility(
-            source_kind_for(snapshot),
+            source_kind_for(source),
             ClipExportTooling::Available,
             limits,
         );
@@ -420,7 +484,7 @@ impl SessionClipExport {
             };
         };
 
-        let Some(source_path) = snapshot.source.as_ref().and_then(MediaSource::local_path) else {
+        let Some(source_path) = source.local_path.clone() else {
             return ClipExportActionResult::Rejected {
                 reason: ClipExportSourceEligibility::UnsupportedNetworkSource
                     .reason()
@@ -520,7 +584,7 @@ impl SessionClipExport {
         }
     }
 
-    pub(crate) fn cancel(&mut self) -> ClipExportActionResult {
+    pub fn cancel(&mut self) -> ClipExportActionResult {
         let Some(active) = self.active.as_ref() else {
             return ClipExportActionResult::Rejected {
                 reason: "No clip export is running.".to_owned(),
@@ -534,7 +598,7 @@ impl SessionClipExport {
         ClipExportActionResult::Cancelling { job_id }
     }
 
-    pub(crate) fn dismiss(&mut self) -> ClipExportActionResult {
+    pub fn dismiss(&mut self) -> ClipExportActionResult {
         if self.active.is_some() || self.job_view.state.is_active() {
             return ClipExportActionResult::Rejected {
                 reason: "Cancel the running export before dismissing it.".to_owned(),
@@ -544,7 +608,8 @@ impl SessionClipExport {
         ClipExportActionResult::Dismissed {}
     }
 
-    pub(crate) fn poll(&mut self) -> PollOutcome {
+    /// Apply what the worker reported since the last poll.
+    pub fn poll(&mut self) -> ClipExportPoll {
         let updates: Vec<WorkerUpdate> = {
             let mut inbox = self
                 .inbox
@@ -553,10 +618,7 @@ impl SessionClipExport {
             inbox.drain(..).collect()
         };
         if updates.is_empty() {
-            return PollOutcome {
-                changed: false,
-                notices: Vec::new(),
-            };
+            return ClipExportPoll::default();
         }
 
         let mut changed = false;
@@ -639,10 +701,11 @@ impl SessionClipExport {
             }
         }
 
-        PollOutcome { changed, notices }
+        ClipExportPoll { changed, notices }
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    /// Cancel a running job and wait for its worker; its partial output is removed.
+    pub fn shutdown(&mut self) {
         if let Some(mut active) = self.active.take() {
             active.control.cancel();
             if let Some(handle) = active.worker.take() {
@@ -667,31 +730,25 @@ impl Drop for SessionClipExport {
     }
 }
 
-fn source_kind_for(snapshot: &SessionSnapshot) -> ClipExportSourceKind {
-    let loaded = matches!(
-        snapshot.status,
-        Status::Playing | Status::Paused | Status::Ended
-    );
-    let Some(source) = snapshot.source.as_ref() else {
-        return ClipExportSourceKind::None;
-    };
-    match source.kind {
-        SourceKind::Url => ClipExportSourceKind::Network,
-        SourceKind::Local => {
-            let duration_seconds = if loaded {
-                snapshot
-                    .duration
-                    .filter(|value| value.is_finite() && *value > 0.0)
-            } else {
-                None
-            };
-            ClipExportSourceKind::Local { duration_seconds }
-        }
+fn source_kind_for(source: &ClipExportSource) -> ClipExportSourceKind {
+    if source.local_path.is_some() {
+        let duration_seconds = if source.loaded {
+            source
+                .duration
+                .filter(|value| value.is_finite() && *value > 0.0)
+        } else {
+            None
+        };
+        ClipExportSourceKind::Local { duration_seconds }
+    } else if source.url.is_some() {
+        ClipExportSourceKind::Network
+    } else {
+        ClipExportSourceKind::None
     }
 }
 
-fn source_display_title(snapshot: &SessionSnapshot) -> Option<String> {
-    if let Some(title) = snapshot
+fn source_display_title(source: &ClipExportSource) -> Option<String> {
+    if let Some(title) = source
         .title
         .as_deref()
         .map(str::trim)
@@ -699,17 +756,16 @@ fn source_display_title(snapshot: &SessionSnapshot) -> Option<String> {
     {
         return Some(strip_extension(title));
     }
-    snapshot.source.as_ref().map(|source| match source.kind {
-        SourceKind::Local => source
-            .local_path()
-            .unwrap_or_default()
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or("clip")
-            .to_owned(),
-        SourceKind::Url => source.location.clone(),
-    })
+    if let Some(path) = source.local_path.as_ref() {
+        return Some(
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or("clip")
+                .to_owned(),
+        );
+    }
+    source.url.clone()
 }
 
 fn strip_extension(title: &str) -> String {

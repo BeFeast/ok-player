@@ -719,6 +719,9 @@ fn player_context(
         private_session,
         compact_mode: window.mini_player,
         fullscreen: window.fullscreen,
+        // macOS enables Export Clip in `player_commands` above; other session shells have
+        // no Export Clip window.
+        clip_export_available: false,
     }
 }
 

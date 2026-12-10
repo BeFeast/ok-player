@@ -3534,6 +3534,43 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_warning;
         }
 
+        /* Export Clip: a range the session refuses, and the job's outcome banner. */
+        window.okp-command-dialog .okp-info-label.okp-clip-export-error {
+            color: @okp_dark_danger;
+        }
+
+        window.okp-clip-export-dialog .okp-clip-export-banner {
+            padding: 8px 10px;
+            border-radius: 7px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+
+        window.okp-clip-export-dialog .okp-clip-export-banner.okp-clip-export-banner-danger {
+            background: alpha(@okp_dark_danger, 0.11);
+            border-color: alpha(@okp_dark_danger, 0.35);
+        }
+
+        window.okp-clip-export-dialog .okp-clip-export-banner.okp-clip-export-banner-warning {
+            background: alpha(@okp_dark_warning, 0.11);
+            border-color: alpha(@okp_dark_warning, 0.35);
+        }
+
+        window.okp-clip-export-dialog .okp-clip-export-banner.okp-clip-export-banner-accent {
+            background: alpha(@okp_dark_accent, 0.11);
+            border-color: alpha(@okp_dark_accent, 0.35);
+        }
+
+        .okp-clip-export-banner-title {
+            color: rgba(255, 255, 255, 0.96);
+            font-weight: 700;
+        }
+
+        window.okp-clip-export-dialog button.suggested-action {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
         .okp-settings-window {
             background: transparent;
         }
