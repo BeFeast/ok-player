@@ -456,6 +456,17 @@ pub(crate) fn connect_progress_persistence(
     connect_termination_signals(window);
 }
 
+/// The termination signal that arrived, or 0. Written only by [`on_termination_signal`].
+static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_termination_signal(signal: libc::c_int) {
+    // Async-signal-safe: an atomic swap, and `_exit` when a signal already arrived.
+    if TERMINATION_SIGNAL.swap(signal, std::sync::atomic::Ordering::SeqCst) != 0 {
+        // SAFETY: `_exit` is async-signal-safe and does not return.
+        unsafe { libc::_exit(128 + signal) }
+    }
+}
+
 /// A termination signal closes the window the way the user does (#1069). Session logout,
 /// `kill` and Ctrl+C in a terminal end the process with `SIGTERM`, `SIGHUP` or `SIGINT`;
 /// left to their default action they ended it at once, and the history write the writer
@@ -463,20 +474,30 @@ pub(crate) fn connect_progress_persistence(
 /// so a file watched to its end reopened near the end. Closing the window runs the close
 /// path above, which waits for every handed-over write and then quits within the shutdown
 /// deadline. A second signal while that runs ends the process at once.
+///
+/// The handler only records the signal; the main loop picks it up within 100 ms.
 fn connect_termination_signals(window: &gtk::ApplicationWindow) {
-    let received = Rc::new(Cell::new(false));
+    let handler = on_termination_signal as extern "C" fn(libc::c_int);
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        let window = window.downgrade();
-        let received = Rc::clone(&received);
-        glib::unix_signal_add_local(signal, move || {
-            match window.upgrade() {
-                Some(window) if !received.replace(true) => {
-                    eprintln!("signal {signal}: closing the window");
-                    window.close();
-                }
-                _ => exit_without_destructors(128 + signal),
-            }
-            glib::ControlFlow::Continue
-        });
+        // SAFETY: the handler only swaps an atomic and calls `_exit`, both
+        // async-signal-safe.
+        unsafe {
+            libc::signal(signal, handler as libc::sighandler_t);
+        }
     }
+    let window = window.downgrade();
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let signal = TERMINATION_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        if signal == 0 {
+            return glib::ControlFlow::Continue;
+        }
+        match window.upgrade() {
+            Some(window) => {
+                eprintln!("signal {signal}: closing the window");
+                window.close();
+            }
+            None => exit_without_destructors(128 + signal),
+        }
+        glib::ControlFlow::Break
+    });
 }
