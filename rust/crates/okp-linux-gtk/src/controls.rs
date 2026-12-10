@@ -1473,12 +1473,7 @@ pub(crate) fn build_controls(
 
         glib::Propagation::Proceed
     });
-    let seek_hover_preview = connect_seek_hover(
-        &seek,
-        Rc::clone(&state),
-        thumbnail_sender.clone(),
-        Rc::clone(&chrome),
-    );
+    let seek_hover_preview = connect_seek_hover(&seek, Rc::clone(&state), Rc::clone(&chrome));
 
     Controls {
         subtitle_button,
@@ -1693,11 +1688,9 @@ pub(crate) fn update_fullscreen_button(button: &gtk::Button, is_fullscreen: bool
 pub(crate) fn connect_seek_hover(
     seek: &gtk::Scale,
     state: Rc<RefCell<PlayerState>>,
-    thumbnail_sender: mpsc::Sender<thumbnails::ThumbnailEvent>,
     chrome: Rc<ChromeVisibility>,
 ) -> Rc<SeekHoverPreview> {
     let preview = Rc::new(SeekHoverPreview::new());
-    let thumbnail_worker = thumbnails::HoverThumbnailWorker::new(thumbnail_sender.clone());
     let chrome_pinned = Rc::new(Cell::new(false));
     let motion = gtk::EventControllerMotion::new();
 
@@ -1718,7 +1711,9 @@ pub(crate) fn connect_seek_hover(
     let motion_chrome = Rc::clone(&chrome);
     let motion_pinned = Rc::clone(&chrome_pinned);
     motion.connect_motion(move |_, x, _| {
-        let Some((media_path, duration, chapters)) = seek_hover_snapshot(&motion_state) else {
+        let width = f64::from(motion_seek.width().max(1));
+        let view = seek_hover_view(&motion_state.borrow(), x / width, &motion_preview);
+        if !view.visible {
             motion_preview.hide();
             if motion_pinned.replace(false) {
                 motion_chrome.unpin();
@@ -1727,27 +1722,17 @@ pub(crate) fn connect_seek_hover(
                 eprintln!("interaction: seek-hover=unavailable");
             }
             return;
-        };
+        }
+        if !motion_pinned.replace(true) {
+            motion_chrome.pin();
+        }
 
-        let width = f64::from(motion_seek.width().max(1));
-        let time = (x.clamp(0.0, width) / width * duration).clamp(0.0, duration);
-        // Only a local file can be sampled for a hover thumbnail; a stream (or any
-        // source without a file on disk) still gets the timecode + chapter preview,
-        // just with no thumbnail — the deliberate timecode-only fallback.
-        let (thumbnail_request_key, thumbnail) = media_path
-            .as_deref()
-            .map(|path| {
-                hover_thumbnail_for_time(&motion_state, path, time, duration, &thumbnail_worker)
-            })
-            .map(|(request_key, thumbnail)| (Some(request_key), thumbnail))
-            .unwrap_or((None, None));
         motion_preview.show(
             &motion_seek,
             x,
-            time,
-            chapter_at_time(&chapters, time),
-            thumbnail,
-            thumbnail_request_key,
+            &view.time_label,
+            view.chapter_title.as_deref(),
+            view.thumbnail_key,
         );
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
             eprintln!("interaction: seek-hover=shown");
@@ -1770,100 +1755,37 @@ pub(crate) fn connect_seek_hover(
     preview
 }
 
-pub(crate) fn seek_hover_snapshot(
-    state: &Rc<RefCell<PlayerState>>,
-) -> Option<(Option<PathBuf>, f64, Vec<Chapter>)> {
-    let state = state.borrow();
-    let thumbnail_source =
-        seek_hover_source(state.current_file.clone(), state.current_url.as_deref())?;
+fn seek_hover_view(
+    state: &PlayerState,
+    fraction: f64,
+    preview: &SeekHoverPreview,
+) -> SeekPreviewView {
+    use okp_core::seek_preview::PreviewChapter;
 
-    state
+    let path = state.current_file.as_deref();
+    preview.sync_frames(path);
+    let duration = state
         .mpv
         .as_ref()
-        .map(|mpv| mpv.observed_playback_state())
-        .and_then(|playback| playback.duration)
-        .filter(|duration| duration.is_finite() && *duration > 0.0)
-        .map(|duration| (thumbnail_source, duration, state.chapters_snapshot.clone()))
-}
-
-/// Resolve the hover-preview source for the loaded media: `None` when nothing is
-/// loaded (no preview at all), `Some(Some(file))` for a local file that can be
-/// sampled for a thumbnail, and `Some(None)` for a stream — which still previews the
-/// timecode and chapter but has no on-disk file to thumbnail.
-pub(crate) fn seek_hover_source(
-    current_file: Option<PathBuf>,
-    current_url: Option<&str>,
-) -> Option<Option<PathBuf>> {
-    if current_file.is_none() && current_url.is_none() {
-        return None;
-    }
-    Some(current_file)
-}
-
-pub(crate) fn chapter_at_time(chapters: &[Chapter], time: f64) -> Option<&Chapter> {
-    let mut current = None;
-    for chapter in chapters {
-        if chapter.time.is_finite() && chapter.time <= time {
-            current = Some(chapter);
-        } else {
-            break;
-        }
-    }
-
-    current
-}
-
-pub(crate) fn hover_thumbnail_for_time(
-    state: &Rc<RefCell<PlayerState>>,
-    media_path: &Path,
-    time: f64,
-    duration: f64,
-    worker: &thumbnails::HoverThumbnailWorker,
-) -> (String, Option<PathBuf>) {
-    let thumbnail_time = thumbnails::hover_thumbnail_time(time, duration);
-    let request_key = thumbnails::hover_request_key(media_path, thumbnail_time);
-    let thumbnail = thumbnails::existing_hover_thumbnail_path(media_path, thumbnail_time);
-
-    let should_start = {
-        let mut state = state.borrow_mut();
-        update_hover_thumbnail_request(
-            &mut state.hover_thumbnail_request_key,
-            &request_key,
-            thumbnail.is_some(),
-        )
-    };
-
-    if thumbnail.is_some() {
-        return (request_key, thumbnail);
-    }
-
-    if should_start {
-        worker.enqueue(
-            media_path.to_path_buf(),
-            thumbnail_time,
-            request_key.clone(),
-        );
-    }
-
-    (request_key, None)
-}
-
-fn update_hover_thumbnail_request(
-    in_flight_request_key: &mut Option<String>,
-    selected_request_key: &str,
-    is_cached: bool,
-) -> bool {
-    if is_cached {
-        *in_flight_request_key = None;
-        return false;
-    }
-
-    if in_flight_request_key.as_deref() == Some(selected_request_key) {
-        return false;
-    }
-
-    *in_flight_request_key = Some(selected_request_key.to_owned());
-    true
+        .and_then(|mpv| mpv.observed_playback_state().duration);
+    let chapters: Vec<_> = state
+        .chapters_snapshot
+        .iter()
+        .enumerate()
+        .map(|(index, chapter)| PreviewChapter {
+            index,
+            time: chapter.time,
+            title: chapter.title.as_deref(),
+        })
+        .collect();
+    SeekPreviewView::project_hover(
+        has_loaded_media_state(state),
+        path.is_some(),
+        duration,
+        &chapters,
+        fraction,
+        &preview.worker,
+    )
 }
 
 /// Visual smoke hook: pop the seek hover tooltip over the timeline with a
@@ -1876,54 +1798,12 @@ pub(crate) fn open_seek_preview(controls: &Controls) {
     let preview = Rc::clone(&controls.seek_hover_preview);
     glib::timeout_add_local_once(Duration::from_millis(300), move || {
         let width = f64::from(seek.width().max(1));
-        let chapter = Chapter {
-            index: 2,
-            time: 933.0,
-            title: Some("The Long Walk Home".to_owned()),
-        };
-        preview.show(&seek, width / 2.0, chapter.time, Some(&chapter), None, None);
+        preview.show(
+            &seek,
+            width / 2.0,
+            "15:33",
+            Some("The Long Walk Home"),
+            None,
+        );
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::update_hover_thumbnail_request;
-
-    #[test]
-    fn cached_hover_clears_superseded_request_so_it_can_be_retried() {
-        let mut in_flight = None;
-
-        assert!(update_hover_thumbnail_request(
-            &mut in_flight,
-            "uncached-a",
-            false
-        ));
-        assert_eq!(in_flight.as_deref(), Some("uncached-a"));
-
-        assert!(!update_hover_thumbnail_request(
-            &mut in_flight,
-            "cached-b",
-            true
-        ));
-        assert_eq!(in_flight, None);
-
-        assert!(update_hover_thumbnail_request(
-            &mut in_flight,
-            "uncached-a",
-            false
-        ));
-        assert_eq!(in_flight.as_deref(), Some("uncached-a"));
-    }
-
-    #[test]
-    fn repeated_uncached_hover_does_not_duplicate_an_active_request() {
-        let mut in_flight = Some("uncached-a".to_owned());
-
-        assert!(!update_hover_thumbnail_request(
-            &mut in_flight,
-            "uncached-a",
-            false
-        ));
-        assert_eq!(in_flight.as_deref(), Some("uncached-a"));
-    }
 }

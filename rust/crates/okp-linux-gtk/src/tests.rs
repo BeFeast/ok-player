@@ -3410,8 +3410,6 @@ fn timeline_marks_combine_degenerate_ab_loop_points() {
             kind: TimelineMarkKind::AbLoop,
         }]
     );
-    assert!(should_combine_ab_loop_marks(12.0, 12.5));
-    assert!(!should_combine_ab_loop_marks(12.0, 12.501));
 }
 
 #[test]
@@ -3576,58 +3574,6 @@ fn interval_preview_covers_interval_detection_and_bookmark_sources() {
     );
     assert!(sample.current_file.is_some());
     assert!(!sample.chapters_view.bookmarks.is_empty());
-}
-
-#[test]
-fn seek_hover_source_falls_back_to_timecode_only_for_streams() {
-    let file = PathBuf::from("/media/films/Feature.mkv");
-
-    // A local file is the thumbnail source.
-    assert_eq!(
-        seek_hover_source(Some(file.clone()), None),
-        Some(Some(file.clone()))
-    );
-
-    // A stream previews the timecode and chapter but has no on-disk file to sample, so
-    // the source resolves to `Some(None)` — the deliberate timecode-only fallback.
-    assert_eq!(
-        seek_hover_source(None, Some("https://stream.example.com/live.m3u8")),
-        Some(None)
-    );
-
-    // With nothing loaded there is no preview at all.
-    assert_eq!(seek_hover_source(None, None), None);
-}
-
-#[test]
-fn chapter_at_time_maps_the_hover_time_to_the_last_started_chapter() {
-    let chapters = vec![
-        Chapter {
-            index: 0,
-            time: 0.0,
-            title: Some("Cold Open".to_owned()),
-        },
-        Chapter {
-            index: 1,
-            time: 60.0,
-            title: Some("Main Titles".to_owned()),
-        },
-        Chapter {
-            index: 2,
-            time: 180.0,
-            title: Some("Finale".to_owned()),
-        },
-    ];
-
-    // Before the first start there is no chapter to label the hover with.
-    assert!(chapter_at_time(&chapters, -5.0).is_none());
-    // Inside a chapter (and exactly on a boundary) resolves to that chapter.
-    assert_eq!(chapter_at_time(&chapters, 0.0).map(|c| c.index), Some(0));
-    assert_eq!(chapter_at_time(&chapters, 59.9).map(|c| c.index), Some(0));
-    assert_eq!(chapter_at_time(&chapters, 60.0).map(|c| c.index), Some(1));
-    assert_eq!(chapter_at_time(&chapters, 999.0).map(|c| c.index), Some(2));
-    // No chapters means no hover label.
-    assert!(chapter_at_time(&[], 42.0).is_none());
 }
 
 #[test]
@@ -4825,35 +4771,6 @@ fn missing_sidecar_resolves_to_an_empty_document_for_the_empty_state() {
 
     assert!(document.is_empty());
     assert!(!document.has_timings);
-}
-
-#[test]
-fn ab_loop_message_describes_cycle_state() {
-    assert_eq!(
-        ab_loop_message(
-            AbLoopState {
-                a: Some(12.0),
-                b: None,
-            },
-            false,
-        ),
-        Some("A-B loop: start at 00:12".to_owned())
-    );
-    assert_eq!(
-        ab_loop_message(
-            AbLoopState {
-                a: Some(12.0),
-                b: Some(42.0),
-            },
-            true,
-        ),
-        Some("A-B loop: 00:12 - 00:42".to_owned())
-    );
-    assert_eq!(
-        ab_loop_message(AbLoopState::default(), true),
-        Some("A-B loop cleared".to_owned())
-    );
-    assert_eq!(ab_loop_message(AbLoopState::default(), false), None);
 }
 
 #[test]

@@ -351,14 +351,14 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_preview_decoder(
         &self,
-        decoder: crate::seek_details::FrameDecoder,
+        decoder: impl Fn(&str, f64) -> Option<Vec<u8>> + Send + Sync + 'static,
         capacity: usize,
     ) {
         let signal = Arc::clone(&self.shared.signal);
         let mut state = lock(&self.shared.state);
         state.preview_worker = crate::seek_details::SessionPreviewWorker::with_decoder(
             Arc::new(move || signal.notify()),
-            decoder,
+            move |path, time| decoder(path.to_str()?, time),
             capacity,
         );
     }
@@ -2458,7 +2458,7 @@ impl State {
                 .as_ref()
                 .filter(|source| source.kind == SourceKind::Local)
                 .map(|source| source.location.as_str());
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
@@ -3455,10 +3455,11 @@ impl State {
                 continue;
             }
             let playback = self.link_playback_summary();
-            let plan = ok_player_uri::plan(&validated, &playback);
-            if self.user_open_serial != evaluated.user_open_serial
-                && matches!(plan, Plan::Open { .. } | Plan::Seek { .. })
-            {
+            let Some(plan) = integration::plan_link(
+                &validated,
+                &playback,
+                self.user_open_serial != evaluated.user_open_serial,
+            ) else {
                 self.link_dispatcher
                     .record_summary(integration::format_handoff_summary(
                         Some(validated.action()),
@@ -3466,7 +3467,7 @@ impl State {
                         "dropped (superseded)",
                     ));
                 continue;
-            }
+            };
             match plan {
                 Plan::Open { target, start } => {
                     let command = Command::Open {
@@ -3527,17 +3528,12 @@ impl State {
                             if let Some(playlist) = self.playlist.take_changed() {
                                 self.queue.set_playlist(playlist);
                             }
-                            let base = match mode {
-                                LinkQueueMode::Append => integration::ADDED_TO_UP_NEXT_MESSAGE,
-                                LinkQueueMode::AfterCurrent => integration::PLAYS_NEXT_MESSAGE,
-                            };
-                            let suffix = if start_ignored || validated.start_dropped() {
-                                integration::START_IGNORED_SUFFIX
-                            } else {
-                                ""
-                            };
                             self.queue.push(Event::Notice {
-                                text: format!("{base}{suffix}"),
+                                text: integration::queued_link_notice(
+                                    mode,
+                                    start_ignored,
+                                    &validated,
+                                ),
                             });
                             self.link_dispatcher.record_summary(
                                 integration::format_handoff_summary(
@@ -3819,7 +3815,7 @@ impl State {
                 }
                 _ => None,
             };
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             self.queue.push_once(Event::SeekDetailsChanged {});
         }
