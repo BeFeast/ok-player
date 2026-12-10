@@ -263,6 +263,7 @@ fn destination_chosen(
     apply_save_events(parent, state, status_toast, events);
 }
 
+#[allow(deprecated)]
 fn open_progress_window(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
     let title = state
         .borrow()
