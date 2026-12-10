@@ -270,3 +270,42 @@ final class AutoHide {
         onChange?(value)
     }
 }
+
+/// The exact-volume field's text: a plain decimal number, with the `%` unit
+/// drawn beside the field rather than inside it.
+enum VolumeEntry {
+    static let maxIntegerDigits = 3
+    static let maxFractionDigits = 2
+
+    /// The session's readout split into the editable number and its unit:
+    /// `"54.7%"` is `("54.7", "%")`; `"Muted"` has no unit.
+    static func display(_ readout: String) -> (number: String, unit: String) {
+        readout.hasSuffix("%") ? (String(readout.dropLast()), "%") : (readout, "")
+    }
+
+    /// What typing or pasting `text` leaves in the field: digits and one decimal
+    /// separator (`,` reads as `.`), at most three digits before it and two after.
+    static func sanitize(_ text: String) -> String {
+        var integer = "", fraction = "", separated = false
+        for character in text {
+            if character == "." || character == "," {
+                separated = true
+            } else if character.isASCII, character.isNumber {
+                if separated {
+                    if fraction.count < maxFractionDigits { fraction.append(character) }
+                } else if integer.count < maxIntegerDigits {
+                    integer.append(character)
+                }
+            }
+        }
+        return separated ? integer + "." + fraction : integer
+    }
+
+    /// The level a committed entry asks for; `nil` for an empty or bare `.` entry.
+    static func level(_ text: String) -> Double? {
+        let parts = sanitize(text).split(separator: ".", omittingEmptySubsequences: false)
+        let integer = parts.first.map(String.init) ?? "", fraction = parts.count > 1 ? String(parts[1]) : ""
+        guard !(integer + fraction).isEmpty else { return nil }
+        return Double((integer.isEmpty ? "0" : integer) + "." + (fraction.isEmpty ? "0" : fraction))
+    }
+}

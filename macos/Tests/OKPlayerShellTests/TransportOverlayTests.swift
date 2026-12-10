@@ -288,6 +288,45 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(dispatched.isEmpty)
     }
 
+    func testTheExactVolumeFieldHoldsOnlyTheNumberAndTheUnitSitsBesideIt() throws {
+        showControls()
+        overlay.openVolume()
+        let field = overlay.volumeReadout
+        let shown = VolumeEntry.display(reply.volume.readout)
+        XCTAssertEqual(field.stringValue, shown.number)
+        XCTAssertFalse(field.stringValue.hasSuffix("%"))
+        XCTAssertEqual(field.unit.stringValue, shown.unit)
+        XCTAssertTrue(field.unit.isDescendant(of: overlay.volumeCapsule))
+        XCTAssertEqual(field.frame.maxX, field.unit.frame.minX, accuracy: 3, "the unit is right beside the number")
+    }
+
+    func testEnteringTheExactVolumeSelectsItAndTypingIsFilteredToANumber() throws {
+        showControls()
+        overlay.openVolume()
+        let field = overlay.volumeReadout
+        field.beginEntry()
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: (editor.string as NSString).length),
+                       "the whole value is selected")
+        editor.insertText("4x2,5", replacementRange: editor.selectedRange())
+        XCTAssertEqual(editor.string, "42.5")
+        window.makeFirstResponder(video)
+        XCTAssertEqual(dispatched, [.setVolume(volume: 42.5)])
+    }
+
+    /// Negative control: an entry with no digits commits nothing.
+    func testAnEntryWithoutDigitsCommitsNothing() throws {
+        showControls()
+        overlay.openVolume()
+        let field = overlay.volumeReadout
+        field.beginEntry()
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("loud", replacementRange: editor.selectedRange())
+        XCTAssertEqual(editor.string, "")
+        window.makeFirstResponder(video)
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
     func testTheSpeakerTooltipNamesTheGestureAndTheLabelStaysPlain() {
         showControls()
         XCTAssertEqual(overlay.muteButton.toolTip, "Mute (M) · Option-click: 100%")
