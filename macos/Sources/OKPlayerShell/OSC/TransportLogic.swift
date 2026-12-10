@@ -1,3 +1,4 @@
+import COKPCore
 import Foundation
 
 // The transport controls' behaviour as plain types, so XCTest covers it without
@@ -272,40 +273,31 @@ final class AutoHide {
 }
 
 /// The exact-volume field's text: a plain decimal number, with the `%` unit
-/// drawn beside the field rather than inside it.
+/// drawn beside the field rather than inside it. The input rules are okp-core's
+/// (`volume::sanitize_entry`, `volume::parse_readout`); this only carries them
+/// across the C ABI.
 enum VolumeEntry {
-    static let maxIntegerDigits = 3
-    static let maxFractionDigits = 2
-
     /// The session's readout split into the editable number and its unit:
     /// `"54.7%"` is `("54.7", "%")`; `"Muted"` has no unit.
     static func display(_ readout: String) -> (number: String, unit: String) {
         readout.hasSuffix("%") ? (String(readout.dropLast()), "%") : (readout, "")
     }
 
-    /// What typing or pasting `text` leaves in the field: digits and one decimal
-    /// separator (`,` reads as `.`), at most three digits before it and two after.
+    /// What typing or pasting `text` leaves in the field.
     static func sanitize(_ text: String) -> String {
-        var integer = "", fraction = "", separated = false
-        for character in text {
-            if character == "." || character == "," {
-                separated = true
-            } else if character.isASCII, character.isNumber {
-                if separated {
-                    if fraction.count < maxFractionDigits { fraction.append(character) }
-                } else if integer.count < maxIntegerDigits {
-                    integer.append(character)
-                }
-            }
+        text.withCString { pointer in
+            let needed = okp_volume_entry_sanitize(pointer, nil, 0)
+            guard needed > 0 else { return "" }
+            var buffer = [CChar](repeating: 0, count: Int(needed))
+            _ = okp_volume_entry_sanitize(pointer, &buffer, UInt(buffer.count))
+            return String(cString: buffer)
         }
-        return separated ? integer + "." + fraction : integer
     }
 
-    /// The level a committed entry asks for; `nil` for an empty or bare `.` entry.
+    /// The level a committed entry asks for, clamped to the volume range; `nil`
+    /// for an entry that is not a number.
     static func level(_ text: String) -> Double? {
-        let parts = sanitize(text).split(separator: ".", omittingEmptySubsequences: false)
-        let integer = parts.first.map(String.init) ?? "", fraction = parts.count > 1 ? String(parts[1]) : ""
-        guard !(integer + fraction).isEmpty else { return nil }
-        return Double((integer.isEmpty ? "0" : integer) + "." + (fraction.isEmpty ? "0" : fraction))
+        var value = 0.0
+        return text.withCString { okp_volume_entry_level($0, &value) } ? value : nil
     }
 }
