@@ -42,7 +42,7 @@ pub mod subtitles;
 mod tracks;
 mod transport;
 pub mod url_resolve;
-mod video;
+pub mod video;
 pub mod window;
 pub mod wire_path;
 
