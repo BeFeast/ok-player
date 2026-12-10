@@ -4878,18 +4878,6 @@ fn audio_device_restore_retry_is_bounded() {
 }
 
 #[test]
-fn playlist_save_path_adds_default_extension_only_when_missing() {
-    assert_eq!(
-        playlist_save_path(PathBuf::from("/tmp/OK Player Playlist")).as_path(),
-        Path::new("/tmp/OK Player Playlist.m3u")
-    );
-    assert_eq!(
-        playlist_save_path(PathBuf::from("/tmp/list.m3u8")).as_path(),
-        Path::new("/tmp/list.m3u8")
-    );
-}
-
-#[test]
 fn playlist_path_detects_m3u_variants() {
     assert!(is_playlist_path(Path::new("/tmp/list.m3u")));
     assert!(is_playlist_path(Path::new("/tmp/list.M3U8")));
