@@ -10,8 +10,8 @@ use super::*;
 use okp_core::ab_loop::AbLoopPoints;
 use okp_core::clip_export::ClipExportFormat;
 use okp_session::clip_export::{
-    ClipExportActionResult, ClipExportJobState, ClipExportPoll, ClipExportSource,
-    ClipExportView, SessionClipExport,
+    ClipExportActionResult, ClipExportJobState, ClipExportPoll, ClipExportSource, ClipExportView,
+    SessionClipExport,
 };
 
 /// How often a running export is polled.
@@ -81,10 +81,7 @@ impl ClipExportRuntime {
 
 /// The loaded media as the clip export coordinator sees it.
 pub(crate) fn clip_export_source(state: &PlayerState) -> ClipExportSource {
-    let playback = state
-        .mpv
-        .as_ref()
-        .map(|mpv| mpv.observed_playback_state());
+    let playback = state.mpv.as_ref().map(|mpv| mpv.observed_playback_state());
     let has_media = has_loaded_media_state(state);
     ClipExportSource {
         local_path: state.current_file.clone(),
@@ -781,7 +778,10 @@ mod tests {
         state.current_file = Some(PathBuf::from("/media/Demo Clip.mkv"));
         state.media_load_state = network_media::MediaLoadState::Playing;
         let local = clip_export_source(&state);
-        assert_eq!(local.local_path, Some(PathBuf::from("/media/Demo Clip.mkv")));
+        assert_eq!(
+            local.local_path,
+            Some(PathBuf::from("/media/Demo Clip.mkv"))
+        );
         assert_eq!(local.url, None);
         assert!(local.loaded);
         assert!(local.title.is_some());
