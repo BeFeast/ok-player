@@ -239,6 +239,11 @@ jobs:
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator
         run: ./scripts/smoke-linux-replay-cache-session.sh
+      # Save video downloads through the session's yt-dlp worker (#993): a loopback video
+      # is fetched by a stand-in yt-dlp and copied under the suggested name; Escape on the
+      # progress window cancels a hanging download and leaves nothing behind.
+      - name: Save video downloads through the session worker
+        run: ./scripts/smoke-linux-save-video-session.sh
 
   deb-apt-provisioning:
     name: Debian APT provisioning gate
