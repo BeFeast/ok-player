@@ -1044,6 +1044,7 @@ mod tests {
                 fill_screen: true,
                 ..VideoGeometry::default()
             },
+            clip_export_available: true,
         };
         let resolve = |surface| {
             resolve_player_commands(surface, context, |action| {

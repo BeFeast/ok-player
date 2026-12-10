@@ -339,7 +339,6 @@ impl SessionClipExport {
         ClipExportActionResult::Configured {}
     }
 
-    #[must_use]
     /// The dialog's projection for `source`: the A–B loop or the playback position gives
     /// the default range; `start_text` and `end_text`, when both are given, are what the
     /// user typed.
