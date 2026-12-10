@@ -537,10 +537,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub fn cancel(
-        &mut self,
-        job_id: Option<u64>,
-    ) -> (SaveVideoActionResult, Vec<SaveVideoEvent>) {
+    pub fn cancel(&mut self, job_id: Option<u64>) -> (SaveVideoActionResult, Vec<SaveVideoEvent>) {
         let active_id = self.active_job_id();
         if let Some(requested) = job_id
             && active_id != Some(requested)
