@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Save video downloads through the session's yt-dlp worker, end to end (#993).
+# Save video through the session's Save Video coordinator and yt-dlp worker, end to end
+# (#993).
 #
 # Plays a direct loopback HTTP video in the real player under a virtual display, with the
 # replay cache off, and starts Save video once it plays (the More menu's "Save video" row).
@@ -282,6 +283,13 @@ if not any(stage.startswith("Downloading video") for stage in stages):
     failures.append(f"save: no download stage was shown: {stages}")
 if not any(stage.startswith("Copying to destination") for stage in stages):
     failures.append(f"save: no copy stage was shown: {stages}")
+actions = [line.split("=", 1)[1] for line in
+           (out / "save.log").read_text(encoding="utf-8", errors="replace").splitlines()
+           if line.startswith("interaction: save-video-action=")]
+if not any(action.startswith('prepare result={"prepared"') for action in actions):
+    failures.append(f"save: the coordinator never prepared the save: {actions}")
+if not any(action.startswith('destination result={"started"') for action in actions):
+    failures.append(f"save: the coordinator never started the save: {actions}")
 downloads_log = out / "save-tools/downloads.log"
 downloads = downloads_log.read_text().splitlines() if downloads_log.exists() else []
 if downloads != [url]:

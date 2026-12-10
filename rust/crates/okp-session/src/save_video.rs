@@ -6,6 +6,10 @@
 //! suppression live here and in [`okp_core::save_export`]. Native shells only
 //! present the destination chooser (`NSSavePanel`), live progress/cancel UI,
 //! and interactive saved toast / Finder reveal.
+//!
+//! A shell that drives its own engine (the Linux GTK shell) holds a
+//! [`SessionSaveVideo`] of its own, fills [`PrepareInput`] from its player and
+//! polls the coordinator; the session does the same from its snapshot.
 
 use std::fs;
 use std::io;
@@ -18,14 +22,13 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
     MediaDownloadOutcome, MediaDownloadRequest,
 };
-use okp_core::replay_cache::{AcquiredReplay, ReplayCachePin, is_direct_replay_eligible};
+use okp_core::replay_cache::{AcquiredReplay, ReplayCachePin};
 use okp_core::save_export::{
     SaveExportCancellation, SaveExportError, SaveExportProgress, SaveExportRequest, SaveMediaPlan,
     SavePickerDecision, SavePickerOutcome, SaveProgressStage, SaveVideoSnapshot, SavedVideo,
     SavedVideoStore, decide_after_picker, export_saved_video, save_video_title,
 };
 use okp_core::screenshot::toast_display_path;
-use okp_core::url_resolver;
 use serde::{Deserialize, Serialize};
 
 use crate::media_download::{MediaDownloadJob, Notify};
@@ -228,20 +231,26 @@ enum SaveJobState {
     Copying(ActiveCopyJob),
 }
 
-pub(crate) struct PrepareInput {
-    pub(crate) original_url: String,
-    pub(crate) requested_title: Option<String>,
-    pub(crate) current_title: Option<String>,
-    pub(crate) history_title: Option<String>,
-    pub(crate) format_selector: Option<String>,
-    pub(crate) private_at_start: bool,
-    pub(crate) is_live: bool,
-    pub(crate) yt_dlp_available: bool,
-    pub(crate) acquired_replay: Option<AcquiredReplay>,
+/// What [`SessionSaveVideo::prepare`] needs to know about the video and the player.
+pub struct PrepareInput {
+    pub original_url: String,
+    /// The title the user asked for (a History row), if any.
+    pub requested_title: Option<String>,
+    /// The title the player shows, when `original_url` is the playing video.
+    pub current_title: Option<String>,
+    /// The title History remembers for `original_url`.
+    pub history_title: Option<String>,
+    pub format_selector: Option<String>,
+    pub private_at_start: bool,
+    pub is_live: bool,
+    pub yt_dlp_available: bool,
+    /// A pinned replay cache copy to export instead of downloading again.
+    pub acquired_replay: Option<AcquiredReplay>,
 }
 
-/// Session-owned Save Video coordinator.
-pub(crate) struct SessionSaveVideo {
+/// Save Video coordinator: one job at a time, from the destination chooser through
+/// download or copy to the published file and the remembered URL-to-file mapping.
+pub struct SessionSaveVideo {
     store: Option<SavedVideoStore>,
     notify: Notify,
     next_job_id: u64,
@@ -250,7 +259,7 @@ pub(crate) struct SessionSaveVideo {
 }
 
 impl SessionSaveVideo {
-    pub(crate) fn new(data_dir: Option<PathBuf>, notify: Notify) -> Self {
+    pub fn new(data_dir: Option<PathBuf>, notify: Notify) -> Self {
         let store = data_dir.map(|dir| SavedVideoStore::open_path(dir.join("saved-videos.json")));
         Self {
             store,
@@ -261,7 +270,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn prepare(&mut self, input: PrepareInput) -> SaveVideoActionResult {
+    pub fn prepare(&mut self, input: PrepareInput) -> SaveVideoActionResult {
         if self.closing || !matches!(self.state, SaveJobState::Idle) {
             return SaveVideoActionResult::Unavailable {
                 message: "A video save is already open".to_owned(),
@@ -305,13 +314,6 @@ impl SessionSaveVideo {
                 true,
             )
         } else {
-            if !url_resolver::needs_yt_dlp(&input.original_url)
-                && !is_direct_replay_eligible(&input.original_url)
-            {
-                return SaveVideoActionResult::Unavailable {
-                    message: "This video cannot be saved: playlists are not downloaded".to_owned(),
-                };
-            }
             if !input.yt_dlp_available {
                 return SaveVideoActionResult::Unavailable {
                     message: "yt-dlp is required to save this video. Install yt-dlp and try again."
@@ -349,7 +351,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn confirm_destination(
+    pub fn confirm_destination(
         &mut self,
         job_id: u64,
         path: String,
@@ -512,7 +514,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn dismiss_picker(
+    pub fn dismiss_picker(
         &mut self,
         job_id: u64,
         error: Option<String>,
@@ -535,10 +537,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn cancel(
-        &mut self,
-        job_id: Option<u64>,
-    ) -> (SaveVideoActionResult, Vec<SaveVideoEvent>) {
+    pub fn cancel(&mut self, job_id: Option<u64>) -> (SaveVideoActionResult, Vec<SaveVideoEvent>) {
         let active_id = self.active_job_id();
         if let Some(requested) = job_id
             && active_id != Some(requested)
@@ -582,7 +581,7 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn poll(&mut self, private_at_completion: bool) -> Vec<SaveVideoEvent> {
+    pub fn poll(&mut self, private_at_completion: bool) -> Vec<SaveVideoEvent> {
         let state = std::mem::replace(&mut self.state, SaveJobState::Idle);
         match state {
             SaveJobState::Idle => Vec::new(),
@@ -900,7 +899,7 @@ impl SessionSaveVideo {
     }
 
     #[must_use]
-    pub(crate) fn view(&self, current_online_url: Option<&str>, is_private: bool) -> SaveVideoView {
+    pub fn view(&self, current_online_url: Option<&str>, is_private: bool) -> SaveVideoView {
         let current_saved_path = if is_private {
             None
         } else {
@@ -1002,29 +1001,37 @@ impl SessionSaveVideo {
         }
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    /// Stop for good without blocking: a download is canceled and joined (killing
+    /// `yt-dlp` returns at once); a copy is canceled and its worker handed back, so a
+    /// shell can keep its loop running while the copy removes its partial file.
+    pub fn shutdown_detached(&mut self) -> Option<JoinHandle<()>> {
         self.closing = true;
         match std::mem::replace(&mut self.state, SaveJobState::Idle) {
-            SaveJobState::Idle | SaveJobState::AwaitingDestination(_) => {}
+            SaveJobState::Idle | SaveJobState::AwaitingDestination(_) => None,
             SaveJobState::Downloading(mut active) => {
                 active.download.cancel();
                 active.download.shutdown();
-                drop(active);
+                None
             }
             SaveJobState::Copying(mut active) => {
                 active.cancellation.cancel();
-                if let Some(worker) = active.worker.take()
-                    && worker.thread().id() != thread::current().id()
-                {
-                    let deadline = Instant::now() + COPY_SHUTDOWN_GRACE;
-                    while !worker.is_finished() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    if worker.is_finished() {
-                        let _ = worker.join();
-                    }
-                }
-                drop(active);
+                active
+                    .worker
+                    .take()
+                    .filter(|worker| worker.thread().id() != thread::current().id())
+            }
+        }
+    }
+
+    /// Stop for good, waiting up to a second for a canceled copy to clean up.
+    pub fn shutdown(&mut self) {
+        if let Some(worker) = self.shutdown_detached() {
+            let deadline = Instant::now() + COPY_SHUTDOWN_GRACE;
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
             }
         }
     }

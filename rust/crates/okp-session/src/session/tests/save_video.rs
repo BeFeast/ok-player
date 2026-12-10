@@ -213,17 +213,47 @@ fn prepare_refuses_idle_local_missing_tooling_and_concurrent_jobs() {
         } if message.contains("yt-dlp")
     ));
 
-    // Playlist manifest URL rejected
+    // A stream manifest is saved through yt-dlp like any other online video (as the
+    // Linux player does): without yt-dlp it is refused for that reason, not as a playlist.
     assert!(matches!(
         session.dispatch(&Command::SaveVideo {
             action: SaveVideoAction::Prepare {
-                source_url: Some("http://127.0.0.1:8080/live.m3u8".to_owned()),
+                source_url: Some("http://127.0.0.1:8080/vod.m3u8".to_owned()),
                 title: None,
             },
         }),
         DispatchResult::SaveVideo {
             result: SaveVideoActionResult::Unavailable { message }
-        } if message.contains("playlist")
+        } if message.contains("yt-dlp") && !message.contains("playlist")
+    ));
+}
+
+#[test]
+fn stream_manifest_with_tooling_prepares_a_matroska_save() {
+    let temp = unique_temp_dir("okp-save-video-manifest");
+    let root = temp.path();
+    let payload_path = root.join("source.mkv");
+    fs::write(&payload_path, b"manifest payload").unwrap();
+    let fake_yt_dlp = write_fake_yt_dlp(root, &payload_path, &root.join("gate"));
+    let (session, _engine) = session_with_profile(root);
+    assert!(matches!(
+        session.dispatch(&Command::ConfigureUrlResolver {
+            mode: UrlResolverMode::Executable,
+            executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+            timeout_ms: Some(5_000),
+        }),
+        DispatchResult::Applied {}
+    ));
+    assert!(matches!(
+        session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::Prepare {
+                source_url: Some("https://video.example.test/vod/master.m3u8".to_owned()),
+                title: Some("Stream".to_owned()),
+            },
+        }),
+        DispatchResult::SaveVideo {
+            result: SaveVideoActionResult::Prepared { required_extension, .. }
+        } if required_extension == "mkv"
     ));
 }
 
