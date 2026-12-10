@@ -545,6 +545,10 @@ impl Engine for MpvEngine {
         if let Some(referrer) = resolved.referrer.as_ref() {
             options.push(("referrer", referrer.clone()));
         }
+        // The stream URL has no chapters of its own: hand libmpv the page's.
+        if let Some(chapters) = resolved.chapters_ffmetadata() {
+            options.push(("chapters-file", format!("memory://{chapters}")));
+        }
         self.mpv.set_media_source(None);
         self.mpv
             .load_with_file_options(&resolved.media_url, &options)
