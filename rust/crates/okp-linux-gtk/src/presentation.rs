@@ -68,7 +68,11 @@ impl QueuedPresentationRecord {
 impl PresentationRecorder {
     pub(crate) fn from_env(backend: PresentationBackend) -> Option<Arc<Self>> {
         let path = env::var_os("OKP_PRESENT_LOG")?;
-        let file = match File::create(&path) {
+        Self::create(std::path::Path::new(&path), backend)
+    }
+
+    fn create(path: &std::path::Path, backend: PresentationBackend) -> Option<Arc<Self>> {
+        let file = match File::create(path) {
             Ok(file) => file,
             Err(error) => {
                 eprintln!("Failed to create presentation evidence log: {error}");
@@ -289,10 +293,14 @@ fn write_presentation_records(mut writer: BufWriter<File>, queue: Arc<Presentati
             let records = std::mem::replace(&mut state.pending, Vec::with_capacity(256));
             (records, state.shutdown)
         };
-        let mut flush = shutdown;
+        // Every batch reaches the file. A record's `flush` only decides whether it wakes the
+        // writer at once; the rest are written on the next wake, at most a second later. Readers
+        // follow the log while the app runs (the AppImage launch smoke counts frames in it), so
+        // records left in the 8 KiB buffer until it filled made a live surface look stalled
+        // (#1083).
+        let flush = shutdown || !records.is_empty();
         for queued in records {
-            let (record, record_flush) = queued.into_record();
-            flush |= record_flush;
+            let (record, _wakes_writer) = queued.into_record();
             let json = match serde_json::to_string(&record) {
                 Ok(json) => json,
                 Err(error) => {
@@ -332,6 +340,38 @@ pub(crate) fn monotonic_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records that do not wake the writer (presents, GTK render timing) still reach the file
+    /// while the app runs, not only when 8 KiB have piled up or the recorder is dropped (#1083).
+    #[test]
+    fn unwoken_records_reach_the_file_while_the_recorder_is_alive() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("presentation.jsonl");
+        let recorder =
+            PresentationRecorder::create(&path, PresentationBackend::GtkGlArea).expect("recorder");
+        recorder.record_gtk_timing(1, 0, "render-entry", serde_json::json!({"time_pos": 1.0}));
+        recorder.record_present(
+            okp_mpv::RenderTargetSize {
+                width: 640,
+                height: 360,
+            },
+            "gtk-glarea-render",
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline {
+            text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.contains("gtk-glarea-render") && text.contains("render-entry") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            text.contains("\"render-entry\"") && text.contains("\"gtk-glarea-render\""),
+            "live log holds only: {text}"
+        );
+        drop(recorder);
+    }
 
     #[test]
     fn monotonic_evidence_clock_does_not_move_backwards() {
