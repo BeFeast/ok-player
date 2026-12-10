@@ -11,6 +11,13 @@
 # The fixture is deliberately longer than the 10 s progress-persistence interval, so a
 # periodic position sample lands before the end and the entry has something to resume
 # from. That is the operator's reported shape.
+#
+# The history file is written on a writer thread and flushed to disk before it replaces
+# the old one. A loaded machine can take seconds over that flush, and a termination
+# signal used to end the process in the middle of it, losing the end-of-file write
+# (#1069). The smoke holds every flush of the history file for a few seconds (an
+# LD_PRELOAD shim) and stops the player with SIGTERM right after end of file, so the
+# check fails whenever the player can end without writing what it handed over.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,7 +28,7 @@ if [[ "$BINARY" == */* ]]; then
 fi
 OUT_DIR="$(realpath -m "$OUT_DIR")"
 
-for tool in xvfb-run dbus-run-session ffmpeg python3 realpath; do
+for tool in xvfb-run dbus-run-session ffmpeg python3 realpath cc; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -36,6 +43,49 @@ ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "color=c=0x2277cc:s=640x360:r=24:d=$DURATION_SECONDS" \
   -map 0:v:0 -c:v libx264 -preset ultrafast -tune stillimage \
   -pix_fmt yuv420p -g 24 -an "$OUT_DIR/watched.mkv"
+
+# Hold the flush of the history file, and nothing else, for OKP_SMOKE_HISTORY_FSYNC_DELAY_MS.
+cat >"$OUT_DIR/slow-history-fsync.c" <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static void hold_history_flush(int fd) {
+  static const char suffix[] = "/history.json.tmp";
+  char link[64];
+  char path[4096];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t length = readlink(link, path, sizeof path - 1);
+  if (length < (ssize_t)(sizeof suffix - 1)) return;
+  path[length] = '\0';
+  if (strcmp(path + length - (sizeof suffix - 1), suffix) != 0) return;
+  const char *value = getenv("OKP_SMOKE_HISTORY_FSYNC_DELAY_MS");
+  long millis = value ? atol(value) : 0;
+  if (millis <= 0) return;
+  fprintf(stderr, "slow-history-fsync: holding a history flush for %ld ms\n", millis);
+  struct timespec delay = {millis / 1000, (millis % 1000) * 1000000L};
+  nanosleep(&delay, NULL);
+}
+
+int fsync(int fd) {
+  static int (*real)(int);
+  if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
+  hold_history_flush(fd);
+  return real(fd);
+}
+
+int fdatasync(int fd) {
+  static int (*real)(int);
+  if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
+  hold_history_flush(fd);
+  return real(fd);
+}
+C
+cc -shared -fPIC -O2 -o "$OUT_DIR/slow-history-fsync.so" "$OUT_DIR/slow-history-fsync.c" -ldl
 
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
@@ -89,11 +139,18 @@ fail() {
 }
 
 app_pid=""
+# How the last stop went: `term` when the player ended on SIGTERM, `kill` when it had to
+# be killed. The close path waits for the held history flushes, so it gets 20 s.
+stopped_by=""
 stop_app() {
   [[ -n "$app_pid" ]] || return 0
   kill -TERM "$app_pid" 2>/dev/null || true
-  for _ in $(seq 1 50); do
-    kill -0 "$app_pid" 2>/dev/null || break
+  stopped_by="kill"
+  for _ in $(seq 1 200); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+      stopped_by="term"
+      break
+    fi
     sleep 0.1
   done
   kill -KILL "$app_pid" 2>/dev/null || true
@@ -118,7 +175,8 @@ wait_for_marker() {
 
 run_fixture() {
   local log="$1"
-  "$BINARY" "$FIXTURE" >"$log" 2>&1 &
+  LD_PRELOAD="$OUT_DIR/slow-history-fsync.so" OKP_SMOKE_HISTORY_FSYNC_DELAY_MS=3000 \
+    "$BINARY" "$FIXTURE" >"$log" 2>&1 &
   app_pid=$!
 }
 
@@ -129,10 +187,16 @@ if ! wait_for_marker "$OUT_DIR/first-run.log" 'idle-return-smoke: eof-idle' 90 >
   fail "the fixture never reached end of file on the first run"
   stop_app
 else
-  # The end-of-file write is applied while draining the lifecycle event; give the
-  # save a moment to land before reading the file back.
-  sleep 2
+  # Stop at once: the end-of-file write is still being flushed (held for 3 s), and a
+  # player that ends on SIGTERM must have written it by the time it has gone.
   stop_app
+  printf 'after_eof_stopped_by=%s\n' "$stopped_by" >>"$RESULTS"
+  if [[ "$stopped_by" != "term" ]]; then
+    fail "the player did not end within 20 s of SIGTERM and had to be killed"
+  fi
+  if ! grep -qF 'slow-history-fsync: holding a history flush' "$OUT_DIR/first-run.log"; then
+    fail "no history flush was held: the shim no longer sees the history write"
+  fi
   python3 - "$HISTORY" "$FIXTURE" "$RESULTS" <<'PY' || fail "the entry was not marked watched to the end"
 import json, sys
 history_path, fixture, results = sys.argv[1:4]
