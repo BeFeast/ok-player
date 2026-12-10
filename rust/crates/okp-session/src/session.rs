@@ -481,8 +481,15 @@ impl Session {
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         let audio = AudioState::new(settings.as_ref(), &*engine);
-        let url_resolver =
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut url_resolver =
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
+        // Unit tests never reach a yt-dlp installed on the test host: every web
+        // page URL would resolve through it. A test that wants one configures it.
+        #[cfg(test)]
+        url_resolver
+            .configure(okp_core::url_resolver::UrlResolverMode::Missing, None, None)
+            .expect("the missing resolver mode needs no executable");
         let replay_yt_dlp = url_resolver.discover();
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
@@ -3056,6 +3063,35 @@ impl State {
                     }
                 }
             }
+            Err(error) if url_resolver::falls_back_to_direct(&error, &completion.original_url) => {
+                // yt-dlp has no extractor for this page: it may be an
+                // extension-less direct stream, so libmpv gets the URL itself.
+                self.status.end_resolving();
+                let command = Command::Open {
+                    source: MediaSource {
+                        kind: SourceKind::Url,
+                        location: completion.original_url.clone(),
+                        path_bytes: None,
+                    },
+                    resume_from: completion.resume_from,
+                    audio_track: None,
+                    subtitle_track: None,
+                };
+                match engine.forward(&command, completion.request_id) {
+                    Ok(entry) => self.load = entry,
+                    Err(message) => {
+                        let diagnostic =
+                            okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                                message,
+                            );
+                        self.fail_resolved_open(
+                            &completion.original_url,
+                            completion.request_id,
+                            &diagnostic,
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 let diagnostic = url_resolver::diagnose_resolve_error(&error);
                 self.fail_resolved_open(
@@ -3673,25 +3709,24 @@ impl State {
                         }
                     }
 
-                    if needs_extractor {
+                    let executable = if needs_extractor {
+                        url_resolver.discover()
+                    } else {
+                        None
+                    };
+                    if let Some(executable) = executable {
                         url_resolver.cancel();
-                        if let Some(executable) = url_resolver.discover() {
-                            engine.stop_for_resolution();
-                            url_resolver.start(
-                                executable,
-                                location.clone(),
-                                *resume_from,
-                                request_id,
-                            );
-                            resolving_url = Some(location.clone());
-                            Ok(())
-                        } else {
-                            let diagnostic =
-                                url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
-                            let message = diagnostic.message.clone();
-                            resolve_diagnostic = Some(diagnostic);
-                            Err(message)
-                        }
+                        engine.stop_for_resolution();
+                        url_resolver.start(executable, location.clone(), *resume_from, request_id);
+                        resolving_url = Some(location.clone());
+                        Ok(())
+                    } else if url_resolver::requires_yt_dlp(location) {
+                        url_resolver.cancel();
+                        let diagnostic =
+                            url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
+                        let message = diagnostic.message.clone();
+                        resolve_diagnostic = Some(diagnostic);
+                        Err(message)
                     } else {
                         url_resolver.cancel();
                         engine
@@ -6299,6 +6334,82 @@ mod tests {
             };
             assert_eq!(card.source.location, outdated_url);
             assert!(card.message.contains("Update yt-dlp"));
+        }
+
+        fn configure_fake(session: &Session, fake: String) {
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+        }
+
+        #[test]
+        fn any_web_page_resolves_through_yt_dlp() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Story","duration":15,"url":"http://127.0.0.1:9005/story.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            let story = "https://www.facebook.com/stories/100064123456789/UzpfSVNDOjE2/";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(story)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let resolved = lock(&engine.resolved_opens)[0].0.clone();
+            assert_eq!(resolved.original_url, story);
+            assert_eq!(resolved.media_url, "http://127.0.0.1:9005/story.mp4");
+            assert!(
+                engine.forwarded().is_empty(),
+                "the page itself never reaches libmpv"
+            );
+        }
+
+        #[test]
+        fn unsupported_page_falls_back_to_a_direct_open_and_other_failures_explain_themselves() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"case "$*" in
+  *login*) echo "ERROR: [facebook] 1: You need to log in to access this content" >&2 ;;
+  *) echo "ERROR: Unsupported URL: $*" >&2 ;;
+esac
+exit 1"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+
+            let stream = "http://127.0.0.1:9006/live";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(stream)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !engine.forwarded().is_empty()));
+            assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+            assert_eq!(session.snapshot().status, Status::Opening);
+            assert!(lock(&engine.resolved_opens).is_empty());
+
+            let login = "https://www.facebook.com/watch/?v=login";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(login)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| session.snapshot().status == Status::Ended));
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::Failed { card },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("expected failed status surface");
+            };
+            assert_eq!(card.source.location, login);
+            assert!(card.detail.contains("log in"), "{card:?}");
+            assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
         }
 
         #[test]

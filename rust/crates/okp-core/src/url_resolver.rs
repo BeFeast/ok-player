@@ -1,11 +1,14 @@
 //! Portable URL validation, `yt-dlp` discovery/invocation, format selection, and
 //! error mapping shared across desktop shells.
 //!
-//! Direct stream URLs (`http://`, `https://`, `rtsp://`, `smb://`, …) play
-//! straight through libmpv without needing `yt-dlp`. Page URLs that require an
-//! extractor (YouTube and X/Twitter) are resolved via a user-installed `yt-dlp`
-//! executable off the UI/event thread while preserving the canonical original
-//! URL identity for history, playlist, status, retry, and diagnostics.
+//! Direct media URLs (a known media or playlist extension, an HLS/DASH manifest,
+//! or a non-web scheme such as `rtsp://` or `smb://`) play straight through
+//! libmpv. Every other `http(s)` URL is treated as a web page and resolved via a
+//! user-installed `yt-dlp` executable off the UI/event thread while preserving
+//! the canonical original URL identity for history, playlist, status, retry, and
+//! diagnostics. When `yt-dlp` reports a page as unsupported, playback falls back
+//! to handing the URL to libmpv directly ([`falls_back_to_direct`]), so an
+//! extension-less direct stream still plays.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
@@ -99,9 +102,10 @@ impl OpenUrlStateView {
 pub enum OpenUrlPlan {
     /// A direct stream URL played straight through libmpv.
     PlayDirect { url: String },
-    /// A page URL (YouTube / X) with `yt-dlp` available to resolve it.
+    /// A web page URL with `yt-dlp` available to resolve it.
     PlayResolved { url: String },
-    /// A page URL that needs `yt-dlp`, which is not available on this host.
+    /// A page URL of a site that only plays through `yt-dlp` (YouTube, X),
+    /// which is not available on this host.
     ToolingMissing { url: String, message: String },
     /// Not a playable stream URL.
     Invalid { message: String },
@@ -182,11 +186,21 @@ fn escape_ffmetadata(value: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UrlResolveError {
     ToolMissing,
-    OutdatedResolver { detail: String },
-    NotPlayableMedia { detail: String },
+    /// `yt-dlp` has no extractor for this URL ("Unsupported URL").
+    Unsupported {
+        detail: String,
+    },
+    OutdatedResolver {
+        detail: String,
+    },
+    NotPlayableMedia {
+        detail: String,
+    },
     TimedOut,
     Cancelled,
-    Failed { detail: String },
+    Failed {
+        detail: String,
+    },
 }
 
 /// Cancellation handle shared between the session and an in-flight `yt-dlp` worker.
@@ -261,11 +275,72 @@ impl ResolveControl {
     }
 }
 
-/// True when `url` is a supported extractor page URL that needs `yt-dlp`
-/// rather than direct libmpv streaming.
+/// How a playable URL reaches the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlRoute {
+    /// Direct media: a known media/playlist extension, an HLS/DASH manifest, or
+    /// a non-web scheme (`rtsp`, `smb`, …). Handed to libmpv as is.
+    Direct,
+    /// A web page resolved through `yt-dlp` when it is available. Without it,
+    /// or when `yt-dlp` reports the URL as unsupported, libmpv gets the URL.
+    Page,
+    /// A page of a site that only plays through `yt-dlp` (YouTube, X/Twitter).
+    ExtractorOnly,
+}
+
+/// Path extensions of playlists and adaptive manifests libmpv opens directly.
+const DIRECT_MANIFEST_EXTENSIONS: &[&str] = &["m3u8", "m3u", "mpd", "pls", "ism", "isml", "f4m"];
+
+/// Classify `url` into its [`UrlRoute`].
+#[must_use]
+pub fn url_route(url: &str) -> UrlRoute {
+    let url = url.trim();
+    if youtube_open::is_youtube_url(url) || network_media::is_x_twitter_url(url) {
+        return UrlRoute::ExtractorOnly;
+    }
+    let is_web = url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if !is_web || media_formats::is_direct_media_url(url) || has_manifest_extension(url) {
+        return UrlRoute::Direct;
+    }
+    UrlRoute::Page
+}
+
+fn has_manifest_extension(url: &str) -> bool {
+    let Some(segment) = media_formats::url_last_segment(url) else {
+        return false;
+    };
+    let name = media_formats::percent_decode_lenient(segment);
+    let Some(dot) = name.iter().rposition(|byte| *byte == b'.') else {
+        return false;
+    };
+    let extension = &name[dot + 1..];
+    DIRECT_MANIFEST_EXTENSIONS
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known.as_bytes()))
+}
+
+/// True when `url` resolves through `yt-dlp` (when available) rather than
+/// streaming directly through libmpv: every web page URL.
 #[must_use]
 pub fn needs_yt_dlp(url: &str) -> bool {
-    youtube_open::is_youtube_url(url) || network_media::is_x_twitter_url(url)
+    url_route(url) != UrlRoute::Direct
+}
+
+/// True when `url` cannot play without `yt-dlp` (YouTube, X/Twitter): a missing
+/// tool is an error for it rather than a direct libmpv open.
+#[must_use]
+pub fn requires_yt_dlp(url: &str) -> bool {
+    url_route(url) == UrlRoute::ExtractorOnly
+}
+
+/// True when a failed `yt-dlp` resolution of `url` should be retried as a
+/// direct libmpv open: `yt-dlp` has no extractor for it and the site does not
+/// need one, so the URL may be an extension-less direct stream.
+#[must_use]
+pub fn falls_back_to_direct(error: &UrlResolveError, url: &str) -> bool {
+    matches!(error, UrlResolveError::Unsupported { .. }) && url_route(url) == UrlRoute::Page
 }
 
 /// Validate and classify user-supplied text for Open URL, paste, or drop.
@@ -277,21 +352,17 @@ pub fn plan_open_url(raw: &str, resolver_available: bool) -> OpenUrlPlan {
             message: INVALID_URL_NOTICE.to_owned(),
         };
     }
-    if needs_yt_dlp(trimmed) {
-        if resolver_available {
-            OpenUrlPlan::PlayResolved {
-                url: trimmed.to_owned(),
-            }
-        } else {
-            OpenUrlPlan::ToolingMissing {
-                url: trimmed.to_owned(),
-                message: youtube_open::tooling_missing_notice(),
-            }
+    let url = trimmed.to_owned();
+    match url_route(trimmed) {
+        UrlRoute::Direct => OpenUrlPlan::PlayDirect { url },
+        UrlRoute::Page | UrlRoute::ExtractorOnly if resolver_available => {
+            OpenUrlPlan::PlayResolved { url }
         }
-    } else {
-        OpenUrlPlan::PlayDirect {
-            url: trimmed.to_owned(),
-        }
+        UrlRoute::Page => OpenUrlPlan::PlayDirect { url },
+        UrlRoute::ExtractorOnly => OpenUrlPlan::ToolingMissing {
+            url,
+            message: youtube_open::tooling_missing_notice(),
+        },
     }
 }
 
@@ -786,6 +857,12 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
     let lower = stderr.to_ascii_lowercase();
     let summary = sanitize_stderr_summary(stderr, exit_code);
 
+    // yt-dlp's own verdict that no extractor (not even the generic one) handles
+    // the URL: "ERROR: Unsupported URL: <url>".
+    if lower.contains("unsupported url") {
+        return UrlResolveError::Unsupported { detail: summary };
+    }
+
     const OUTDATED_PATTERNS: &[&str] = &[
         "please update yt-dlp",
         "yt-dlp -u",
@@ -809,7 +886,6 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
 
     const NON_PLAYABLE_PATTERNS: &[&str] = &[
         "no video formats found",
-        "unsupported url",
         "not a video",
         "this live event will begin",
         "premieres in",
@@ -871,6 +947,12 @@ pub fn diagnose_resolve_error(error: &UrlResolveError) -> PlaybackFailureDiagnos
             title: "yt-dlp unavailable".to_owned(),
             message: youtube_open::tooling_missing_notice(),
             detail: format!("{YOUTUBE_RESOLVER} is not installed."),
+        },
+        UrlResolveError::Unsupported { detail } => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "No playable video found".to_owned(),
+            message: "yt-dlp does not recognise this link as a video page.".to_owned(),
+            detail: detail.clone(),
         },
         UrlResolveError::OutdatedResolver { detail } => PlaybackFailureDiagnostic {
             kind: PlaybackFailureKind::Application,
@@ -970,6 +1052,112 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    const FACEBOOK_STORY: &str =
+        "https://www.facebook.com/stories/100064123456789/UzpfSVNDOjE2NDY2MzQ1NjQ5MDQ2NTM=/";
+
+    #[test]
+    fn url_route_sends_every_web_page_through_yt_dlp_and_keeps_direct_media_direct() {
+        for (url, route) in [
+            (FACEBOOK_STORY, UrlRoute::Page),
+            ("https://vimeo.com/123456", UrlRoute::Page),
+            ("https://example.com/watch?v=1", UrlRoute::Page),
+            ("http://127.0.0.1:8080/live", UrlRoute::Page),
+            (
+                "https://www.youtube.com/watch?v=abc123",
+                UrlRoute::ExtractorOnly,
+            ),
+            ("https://youtu.be/abc123?t=42", UrlRoute::ExtractorOnly),
+            ("https://x.com/user/status/123", UrlRoute::ExtractorOnly),
+            ("https://cdn.example.com/clip.mp4", UrlRoute::Direct),
+            (
+                "https://cdn.example.com/Clip.MKV?token=1#t=5",
+                UrlRoute::Direct,
+            ),
+            ("https://cdn.example.com/song.flac", UrlRoute::Direct),
+            ("https://cdn.example.com/live/index.m3u8", UrlRoute::Direct),
+            (
+                "https://cdn.example.com/live/index.M3U8?sig=a",
+                UrlRoute::Direct,
+            ),
+            (
+                "https://cdn.example.com/dash/manifest.mpd",
+                UrlRoute::Direct,
+            ),
+            ("https://radio.example.com/listen.pls", UrlRoute::Direct),
+            ("rtsp://camera.local/live", UrlRoute::Direct),
+            ("smb://nas.local/share/movie", UrlRoute::Direct),
+            ("rtmp://live.example.com/app/key", UrlRoute::Direct),
+        ] {
+            assert_eq!(url_route(url), route, "{url}");
+            assert_eq!(needs_yt_dlp(url), route != UrlRoute::Direct, "{url}");
+            assert_eq!(
+                requires_yt_dlp(url),
+                route == UrlRoute::ExtractorOnly,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_open_url_resolves_any_web_page_and_opens_it_directly_without_yt_dlp() {
+        assert_eq!(
+            plan_open_url(FACEBOOK_STORY, true),
+            OpenUrlPlan::PlayResolved {
+                url: FACEBOOK_STORY.to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url(FACEBOOK_STORY, false),
+            OpenUrlPlan::PlayDirect {
+                url: FACEBOOK_STORY.to_owned()
+            }
+        );
+        assert_eq!(
+            plan_open_url("https://cdn.example.com/live/index.m3u8", true),
+            OpenUrlPlan::PlayDirect {
+                url: "https://cdn.example.com/live/index.m3u8".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn unsupported_url_falls_back_to_direct_only_for_pages_yt_dlp_is_optional_for() {
+        let unsupported = classify_yt_dlp_stderr(
+            "ERROR: Unsupported URL: http://127.0.0.1:8080/live\n",
+            Some(1),
+        );
+        assert_eq!(
+            unsupported,
+            UrlResolveError::Unsupported {
+                detail: "Unsupported URL: http://127.0.0.1:8080/live".to_owned()
+            }
+        );
+        assert!(falls_back_to_direct(
+            &unsupported,
+            "http://127.0.0.1:8080/live"
+        ));
+        assert!(falls_back_to_direct(&unsupported, FACEBOOK_STORY));
+        assert!(!falls_back_to_direct(
+            &unsupported,
+            "https://www.youtube.com/feed/library"
+        ));
+        assert_eq!(
+            diagnose_resolve_error(&unsupported).title,
+            "No playable video found"
+        );
+
+        // A page yt-dlp knows but cannot open reports why, never a libmpv code.
+        let login = classify_yt_dlp_stderr(
+            "ERROR: [facebook] 123: This content isn't available because you need to log in\n",
+            Some(1),
+        );
+        assert!(!falls_back_to_direct(&login, FACEBOOK_STORY));
+        assert!(diagnose_resolve_error(&login).detail.contains("log in"));
+        let private = classify_yt_dlp_stderr("ERROR: [vimeo] 1: Private video\n", Some(1));
+        assert!(matches!(private, UrlResolveError::NotPlayableMedia { .. }));
+        assert!(!falls_back_to_direct(&private, "https://vimeo.com/1"));
     }
 
     #[test]
