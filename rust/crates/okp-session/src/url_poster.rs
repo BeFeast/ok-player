@@ -4,8 +4,8 @@
 //! One download per original URL at a time and at most [`MAX_IN_FLIGHT`]
 //! overall, each bounded in size and time by
 //! [`okp_core::url_poster::fetch_thumbnail`]. Nothing is fetched or written in
-//! a private session: the flag is checked before the download starts and again
-//! before the poster is stored.
+//! a private session: the flag is checked before the download starts, before
+//! the poster is stored, and after, removing a poster written as it flipped.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -68,8 +68,12 @@ impl SessionUrlPosters {
                 move || {
                     if let Ok(bytes) = url_poster::fetch_thumbnail(&thumbnail)
                         && !private.load(Ordering::Acquire)
+                        && let Ok(stored) =
+                            url_poster::store_url_poster(&bytes, &cache_dir, &original)
+                        && private.load(Ordering::Acquire)
                     {
-                        let _ = url_poster::store_url_poster(&bytes, &cache_dir, &original);
+                        // The session turned private while the poster was written.
+                        let _ = std::fs::remove_file(stored);
                     }
                     lock(&in_flight).remove(&original);
                 }

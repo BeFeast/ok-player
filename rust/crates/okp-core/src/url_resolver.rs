@@ -889,8 +889,12 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
     let summary = sanitize_stderr_summary(stderr, exit_code);
 
     // yt-dlp's own verdict that no extractor (not even the generic one) handles
-    // the URL: "ERROR: Unsupported URL: <url>".
-    if lower.contains("unsupported url") {
+    // the URL, exactly as it words it: "ERROR: Unsupported URL: <url>". A phrase
+    // inside some extractor's own message is not that verdict.
+    if stderr
+        .lines()
+        .any(|line| line.trim_start().starts_with("ERROR: Unsupported URL:"))
+    {
         return UrlResolveError::Unsupported { detail: summary };
     }
 
@@ -1178,6 +1182,13 @@ mod tests {
             diagnose_resolve_error(&unsupported).title,
             "No playable video found"
         );
+        // Only yt-dlp's own "Unsupported URL:" verdict counts, not the phrase.
+        let extractor = classify_yt_dlp_stderr(
+            "ERROR: [vimeo] 1: unsupported URL format for this embed\n",
+            Some(1),
+        );
+        assert!(!matches!(extractor, UrlResolveError::Unsupported { .. }));
+        assert!(!falls_back_to_direct(&extractor, "https://vimeo.com/1"));
 
         // A page yt-dlp knows but cannot open reports why, never a libmpv code.
         let login = classify_yt_dlp_stderr(
