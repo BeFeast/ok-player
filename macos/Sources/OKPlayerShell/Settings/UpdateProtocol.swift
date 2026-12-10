@@ -50,7 +50,7 @@ struct ZipUpdateConfiguration: Encodable {
 
 struct ZipUpdateView: Decodable {
     enum Phase: String, Decodable {
-        case idle, checking, current, available, skipped, downloading, ready, unavailable
+        case idle, checking, current, available, skipped, downloading, ready, confirming, unavailable
         case checkFailed = "check_failed"
         case installFailed = "install_failed"
         case restartPending = "restart_pending"
@@ -80,6 +80,7 @@ struct ZipUpdateView: Decodable {
     let discardStage: Bool
     let startDownload: Bool
     let notice: String?
+    let recheck: Bool
 
     static func unavailable(_ configuration: ZipUpdateConfiguration) -> Self {
         Self(version: configuration.version, build: configuration.build, preferences: configuration.preferences,
@@ -88,7 +89,7 @@ struct ZipUpdateView: Decodable {
              phase: .unavailable, message: "Update checks are unavailable for this build.", problem: nil,
              offer: nil, modeDescription: "", canCheck: false, canDownload: false, canRestart: false, canSkip: false,
              canConfigure: false, skipped: false, checkInterval: nil, discardStage: false,
-             startDownload: false, notice: nil)
+             startDownload: false, notice: nil, recheck: false)
     }
 }
 

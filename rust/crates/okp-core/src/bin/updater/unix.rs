@@ -1,11 +1,13 @@
+use okp_core::signed_update_state::Revalidation;
 use okp_core::signed_updates::{Channel, Feed, Platform, Release};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -71,6 +73,7 @@ pub fn run() -> Result<()> {
         return Err("Invalid restart request.".into());
     }
     let player = adapter::watch_process(parent)?;
+    let (commands, staging_guard) = watch_input();
     let release = feed
         .check(adapter::PLATFORM, channel, &build, &source)?
         .ok_or("This build is already current.")?;
@@ -82,14 +85,41 @@ pub fn run() -> Result<()> {
         .prefix(".okp-update-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(old.directory())?;
+    if let Stage::Preparing(path) =
+        &mut *staging_guard.lock().unwrap_or_else(PoisonError::into_inner)
+    {
+        *path = Some(staging.path().to_owned());
+    }
     let payload = feed.stage(&release, staging.path())?;
     let prepared = old.prepare(&payload, &release)?;
+    // From here the player's commands decide; closing stdin no longer aborts at once.
+    *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) = Stage::Staged;
     println!("ready");
     io::stdout().flush()?;
-    let mut confirmation = String::new();
-    io::stdin().read_line(&mut confirmation)?;
-    if confirmation.trim_end() != "relaunch" {
-        return Ok(());
+    loop {
+        match commands.recv() {
+            // The first-generation protocol: relaunch at once.
+            Ok(command) if command == "relaunch" => break,
+            // Restart Now: install only if the channel still offers exactly this release.
+            Ok(command) if command == "confirm" => {
+                let fresh = match feed.check(adapter::PLATFORM, channel, &build, &source) {
+                    Ok(fresh) => fresh,
+                    Err(error) => {
+                        // A transient failure keeps the stage; the player may ask again.
+                        say(&format!("retry {}", error.to_string().replace('\n', " ")));
+                        continue;
+                    }
+                };
+                let outcome = Revalidation::of(fresh.as_ref(), &release);
+                say(outcome.line());
+                if outcome != Revalidation::Current {
+                    return Ok(());
+                }
+                break;
+            }
+            // Quit, a crash or an unknown command: leave the app untouched.
+            _ => return Ok(()),
+        }
     }
     if !adapter::wait_for_exit(&player)? {
         return Err("OK Player did not quit in time. The update was left untouched.".into());
@@ -99,6 +129,49 @@ pub fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// What closing stdin means: before the stage is complete the player has gone,
+/// so the helper removes its staging directory and stops at once.
+enum Stage {
+    Preparing(Option<PathBuf>),
+    Staged,
+}
+
+/// Read the player's commands on a separate thread, so that its exit (stdin
+/// closes) cancels a download in progress instead of after the whole transfer.
+fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
+    let stage = Arc::new(Mutex::new(Stage::Preparing(None)));
+    let (sender, receiver) = mpsc::channel();
+    let watched = Arc::clone(&stage);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if matches!(input.read_line(&mut line), Ok(count) if count > 0) {
+                if sender.send(line.trim_end().to_owned()).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Stage::Preparing(path) = &*stage {
+                if let Some(path) = path {
+                    let _ = fs::remove_dir_all(path);
+                }
+                process::exit(0);
+            }
+            return;
+        }
+    });
+    (receiver, stage)
+}
+
+/// Report to the player; it may already have gone, which is not an error here.
+fn say(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 fn install_lock(path: &Path) -> Result<File> {

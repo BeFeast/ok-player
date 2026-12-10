@@ -792,6 +792,11 @@ choose one of three update modes (okp-core `signed_update_state` owns all of the
 - **Ask**: the same checks; a newer build shows **Download Update**.
 - **Off**: no automatic checks. **Check for Updates** still finds and offers a build.
 
+**Restart Now** first asks the updater to check the signed channel again. Only
+when the channel still points at exactly the staged build does the app quit and
+the updater install it. If the build was replaced or withdrawn, the stage is
+dropped and the app checks again. If the check cannot complete (offline), the
+app stays open and keeps the stage. Quitting during a download cancels it.
 A newer build found while one is staged replaces the staged one. The earlier
 "Automatic checks" switch carries over: on becomes Background, off becomes Off.
 The Mac publication currently advances Beta. An absent Stable manifest is

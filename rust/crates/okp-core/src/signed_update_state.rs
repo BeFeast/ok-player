@@ -236,6 +236,9 @@ enum Phase {
     Downloading,
     /// A verified bundle is staged and waits for the user's restart.
     Ready,
+    /// Restart Now was clicked; the updater re-checks the signed channel
+    /// before the app quits.
+    Confirming,
     RestartPending,
     InstallFailed,
 }
@@ -244,7 +247,7 @@ impl Phase {
     fn busy(self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Downloading | Self::RestartPending
+            Self::Checking | Self::Downloading | Self::Confirming | Self::RestartPending
         )
     }
 }
@@ -281,6 +284,20 @@ pub enum Action {
     },
     /// The user asked to restart into the staged update.
     Restart,
+    /// The channel still offers exactly the staged release: quit and install.
+    Confirmed,
+    /// The channel replaced or withdrew the staged release; the updater dropped it.
+    RestartRefused {
+        withdrawn: bool,
+    },
+    /// The re-check could not reach a verdict; the stage is kept.
+    ConfirmFailed {
+        detail: String,
+    },
+    /// The updater holding the stage exited, whatever else is in progress.
+    StageLost {
+        detail: String,
+    },
     RelaunchFailed {
         now: f64,
         detail: String,
@@ -318,6 +335,8 @@ pub struct View<'a> {
     pub start_download: bool,
     /// A one-shot message to show outside Settings.
     pub notice: Option<String>,
+    /// Check again now, after a refused restart.
+    pub recheck: bool,
 }
 
 pub struct ZipUpdateLifecycle {
@@ -336,6 +355,7 @@ pub struct ZipUpdateLifecycle {
     discard_stage: bool,
     start_download: bool,
     notice: Option<String>,
+    recheck: bool,
 }
 
 impl ZipUpdateLifecycle {
@@ -364,6 +384,7 @@ impl ZipUpdateLifecycle {
             discard_stage: false,
             start_download: false,
             notice: None,
+            recheck: false,
         }
     }
 
@@ -407,6 +428,7 @@ impl ZipUpdateLifecycle {
         self.discard_stage = false;
         self.start_download = false;
         self.notice = None;
+        self.recheck = false;
         match action {
             Action::Check { now, automatic } if self.can_check() => {
                 if automatic {
@@ -499,15 +521,44 @@ impl ZipUpdateLifecycle {
                 }
             }
             // From Ready: the updater holding the stage stopped before the restart.
-            Action::InstallFailed { detail }
-                if matches!(self.phase, Phase::Downloading | Phase::Ready) =>
-            {
-                self.staged = None;
+            Action::InstallFailed { detail } if self.phase == Phase::Downloading => {
                 self.phase = Phase::InstallFailed;
                 self.problem = Some(failure("Could not download the update", &detail));
             }
             Action::Restart if self.phase == Phase::Ready => {
+                self.phase = Phase::Confirming;
+                self.problem = None;
+            }
+            Action::Confirmed if self.phase == Phase::Confirming => {
                 self.phase = Phase::RestartPending;
+            }
+            Action::RestartRefused { withdrawn } if self.phase == Phase::Confirming => {
+                let build = self
+                    .staged
+                    .take()
+                    .map(|offer| offer.build)
+                    .unwrap_or_default();
+                self.phase = Phase::Idle;
+                self.offer = None;
+                self.recheck = true;
+                self.notice = Some(if withdrawn {
+                    format!("Build {build} was withdrawn. OK Player stays on this version.")
+                } else {
+                    format!("Build {build} was replaced by a newer build. Checking again.")
+                });
+            }
+            Action::ConfirmFailed { detail } if self.phase == Phase::Confirming => {
+                self.phase = Phase::Ready;
+                self.problem = Some(failure("Could not confirm the update", &detail));
+            }
+            // Independent of any check in progress: a matching offer later must
+            // download again, and a failed check must not bring back Restart Now.
+            Action::StageLost { detail } if self.staged.is_some() => {
+                self.staged = None;
+                if matches!(self.phase, Phase::Ready | Phase::Confirming) {
+                    self.phase = Phase::InstallFailed;
+                    self.problem = Some(failure("The downloaded update was lost", &detail));
+                }
             }
             Action::RelaunchFailed { now, detail } if self.phase == Phase::Idle => {
                 self.last_automatic = Some(now);
@@ -561,7 +612,11 @@ impl ZipUpdateLifecycle {
             Phase::Skipped => "You skipped this build. You can still download it.".into(),
             Phase::CheckFailed | Phase::InstallFailed => self.problem.clone().unwrap_or_default(),
             Phase::Downloading => "Downloading and verifying the update…".into(),
-            Phase::Ready => "Update ready. Restart OK Player to install it.".into(),
+            Phase::Ready => match &self.problem {
+                Some(problem) => format!("{problem} Restart Now tries again."),
+                None => "Update ready. Restart OK Player to install it.".into(),
+            },
+            Phase::Confirming => "Confirming the update…".into(),
             Phase::RestartPending => "Relaunching to finish the update…".into(),
         };
         let interval = (config.install.updater_present && self.mode() != Mode::Off).then(|| {
@@ -603,6 +658,35 @@ impl ZipUpdateLifecycle {
             discard_stage: self.discard_stage,
             start_download: self.start_download,
             notice: self.notice.clone(),
+            recheck: self.recheck,
+        }
+    }
+}
+
+/// What a fresh signed check says about a staged download. Only a channel
+/// that still points at exactly the staged release may be installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revalidation {
+    Current,
+    Superseded,
+    Withdrawn,
+}
+
+impl Revalidation {
+    pub fn of<T: PartialEq>(fresh: Option<&T>, staged: &T) -> Self {
+        match fresh {
+            None => Self::Withdrawn,
+            Some(fresh) if fresh == staged => Self::Current,
+            Some(_) => Self::Superseded,
+        }
+    }
+
+    /// The updater's reply line for the player.
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::Current => "confirmed",
+            Self::Superseded => "superseded",
+            Self::Withdrawn => "withdrawn",
         }
     }
 }
@@ -746,6 +830,7 @@ mod tests {
         assert!(model.dispatch(Action::Download));
         assert!(model.dispatch(Action::Staged));
         assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::Confirmed));
         let view = model.view();
         assert_eq!((view.phase, view.build), (Phase::RestartPending, "42.7"));
         assert!(!view.can_download && !view.can_restart && !view.can_check && !view.can_skip);
@@ -961,7 +1046,13 @@ mod tests {
         assert_eq!(model.view().phase, Phase::Ready);
         assert!(!model.view().discard_stage);
 
+        // Restart Now first asks the updater to re-check the channel.
+        assert!(!model.dispatch(Action::Confirmed));
         assert!(model.dispatch(Action::Restart));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::Confirming);
+        assert!(!view.can_restart && !view.can_check);
+        assert!(model.dispatch(Action::Confirmed));
         assert_eq!(model.view().phase, Phase::RestartPending);
         assert!(!model.dispatch(Action::Restart));
     }
@@ -990,11 +1081,21 @@ mod tests {
         assert!(check(&mut model, 100.0, true));
         checked(&mut model, 101.0, Some(offer("42.8")));
         assert!(model.dispatch(Action::Staged));
-        assert!(model.dispatch(Action::InstallFailed {
+        assert!(!model.dispatch(Action::InstallFailed {
+            detail: "Not a download failure".into()
+        }));
+        assert!(model.dispatch(Action::StageLost {
             detail: "The updater stopped before the restart.".into()
         }));
         let view = model.view();
         assert_eq!(view.phase, Phase::InstallFailed);
+        assert_eq!(
+            view.problem,
+            Some("The downloaded update was lost. The updater stopped before the restart.")
+        );
+        assert!(!model.dispatch(Action::StageLost {
+            detail: String::new()
+        }));
         assert!(!view.can_restart && view.can_download);
         assert!(!model.dispatch(Action::Restart));
         // The next check finds the same build and downloads it again.
@@ -1081,5 +1182,124 @@ mod tests {
         assert_eq!(view.phase, Phase::Available);
         assert!(!view.start_download && !view.can_download && view.notice.is_some());
         assert!(view.download_url.is_some());
+    }
+
+    fn staged(mode: Option<Mode>) -> ZipUpdateLifecycle {
+        let mut model = with_mode(mode, None);
+        assert!(check(&mut model, 100.0, false));
+        checked(&mut model, 101.0, Some(offer("42.8")));
+        if model.view().phase == Phase::Available {
+            assert!(model.dispatch(Action::Download));
+        }
+        assert!(model.dispatch(Action::Staged));
+        model
+    }
+
+    #[test]
+    fn a_stage_lost_during_a_check_does_not_come_back_as_ready() {
+        // The same build comes back: it must download again, not show Restart Now.
+        let mut model = staged(None);
+        assert!(check(&mut model, 1_000.0, true));
+        assert!(model.dispatch(Action::StageLost {
+            detail: "The updater stopped before the restart.".into()
+        }));
+        assert_eq!(model.view().phase, Phase::Checking);
+        checked(&mut model, 1_001.0, Some(offer("42.8")));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::Downloading);
+        assert!(view.start_download && !view.can_restart);
+
+        // A failed check after the loss reports the failure, not a dead Ready.
+        let mut model = staged(Some(Mode::Ask));
+        assert!(check(&mut model, 1_000.0, false));
+        assert!(model.dispatch(Action::StageLost {
+            detail: "gone".into()
+        }));
+        assert!(model.dispatch(Action::CheckFailed {
+            now: 1_001.0,
+            detail: "Offline".into()
+        }));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::CheckFailed);
+        assert!(!view.can_restart);
+        assert!(!model.dispatch(Action::Restart));
+    }
+
+    #[test]
+    fn restart_installs_only_a_release_the_channel_still_offers() {
+        // Replaced after the download: no install, the stage is gone, check again.
+        let mut model = staged(None);
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::RestartRefused { withdrawn: false }));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::Idle);
+        assert!(view.recheck && !view.can_restart && view.offer.is_none());
+        assert_eq!(
+            view.notice.as_deref(),
+            Some("Build 42.8 was replaced by a newer build. Checking again.")
+        );
+        assert!(!model.dispatch(Action::Confirmed));
+        assert!(check(&mut model, 200.0, false));
+        assert!(!model.view().recheck);
+        checked(&mut model, 201.0, Some(offer("42.9")));
+        assert_eq!(model.view().phase, Phase::Downloading);
+
+        // Withdrawn from the channel.
+        let mut model = staged(Some(Mode::Off));
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::RestartRefused { withdrawn: true }));
+        assert_eq!(
+            model.view().notice.as_deref(),
+            Some("Build 42.8 was withdrawn. OK Player stays on this version.")
+        );
+        assert!(!model.dispatch(Action::Restart));
+
+        // No verdict (offline): the player stays open and the stage is kept.
+        let mut model = staged(Some(Mode::Ask));
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::ConfirmFailed {
+            detail: "Offline".into()
+        }));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::Ready);
+        assert!(view.can_restart);
+        assert_eq!(
+            view.message,
+            "Could not confirm the update. Offline Restart Now tries again."
+        );
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::Confirmed));
+        assert_eq!(model.view().phase, Phase::RestartPending);
+    }
+
+    #[test]
+    fn revalidation_accepts_only_the_exact_staged_release() {
+        let staged = offer("42.8");
+        assert_eq!(
+            Revalidation::of(Some(&staged), &staged),
+            Revalidation::Current
+        );
+        assert_eq!(Revalidation::of(None, &staged), Revalidation::Withdrawn);
+        assert_eq!(
+            Revalidation::of(Some(&offer("42.9")), &staged),
+            Revalidation::Superseded
+        );
+        let republished = Offer {
+            sha256: "b".repeat(64),
+            ..offer("42.8")
+        };
+        assert_eq!(
+            Revalidation::of(Some(&republished), &staged),
+            Revalidation::Superseded
+        );
+        assert_eq!(
+            [
+                Revalidation::Current,
+                Revalidation::Superseded,
+                Revalidation::Withdrawn
+            ]
+            .map(Revalidation::line),
+            ["confirmed", "superseded", "withdrawn"]
+        );
     }
 }

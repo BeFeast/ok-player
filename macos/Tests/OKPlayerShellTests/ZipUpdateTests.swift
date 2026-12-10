@@ -117,7 +117,29 @@ final class ZipUpdateTests: XCTestCase {
         XCTAssertEqual(ready.build, "42.7")
         XCTAssertEqual(ready.notice, "OK Player build 42.8 is ready. Restart it from Settings → Updates.")
         XCTAssertTrue(lifecycle.apply("restart", [:]))
-        XCTAssertEqual(lifecycle.view()?.phase, .restartPending)
+        XCTAssertEqual(lifecycle.view()?.phase, .confirming)
+        XCTAssertTrue(lifecycle.apply("confirm_failed", ["detail": "Offline"]))
+        XCTAssertEqual(lifecycle.view()?.phase, .ready)
+        XCTAssertTrue(lifecycle.apply("restart", [:]))
+        XCTAssertTrue(lifecycle.apply("restart_refused", ["withdrawn": false]))
+        let refused = try XCTUnwrap(lifecycle.view())
+        XCTAssertEqual(refused.phase, .idle)
+        XCTAssertTrue(refused.recheck)
+        XCTAssertFalse(refused.canRestart)
+        XCTAssertFalse(lifecycle.apply("confirmed", [:]))
+    }
+
+    func testStageLostDuringACheckCannotLeaveADeadRestartButton() throws {
+        let lifecycle = try bridge(path: "/Users/test/Applications/OK Player.app", installs: true)
+        XCTAssertTrue(lifecycle.apply("check", ["now": 100.0, "automatic": false]))
+        XCTAssertTrue(lifecycle.apply("checked", ["now": 101.0, "offer": offer]))
+        XCTAssertTrue(lifecycle.apply("staged", [:]))
+        XCTAssertTrue(lifecycle.apply("check", ["now": 500.0, "automatic": true]))
+        XCTAssertTrue(lifecycle.apply("stage_lost", ["detail": "gone"]))
+        XCTAssertTrue(lifecycle.apply("check_failed", ["now": 501.0, "detail": "Offline"]))
+        let failed = try XCTUnwrap(lifecycle.view())
+        XCTAssertEqual(failed.phase, .checkFailed)
+        XCTAssertFalse(failed.canRestart)
     }
 
     func testLegacyAutomaticSwitchBecomesAModeAndTheModeIsStored() throws {
@@ -132,6 +154,11 @@ final class ZipUpdateTests: XCTestCase {
         })
         XCTAssertEqual(updates.view.preferences.mode, .off)
         XCTAssertNil(updates.view.checkInterval)
+        // The resolved mode is stored at once: dropping the legacy key keeps Off.
+        XCTAssertEqual(defaults.string(forKey: "signedUpdateMode"), "off")
+        defaults.removeObject(forKey: "signedUpdateAutoCheck")
+        let reopened = PlayerUpdates(defaults: defaults)
+        XCTAssertEqual(reopened.view.preferences.mode, .off)
         updates.setMode(.ask)
         XCTAssertEqual(defaults.string(forKey: "signedUpdateMode"), "ask")
         XCTAssertEqual(updates.view.checkInterval, [28 * 60, 30 * 60])

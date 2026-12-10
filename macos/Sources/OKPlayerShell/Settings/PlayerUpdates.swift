@@ -4,8 +4,11 @@ import AppKit
 ///
 /// A download runs the updater's install operation up to its `ready` line: the
 /// verified bundle is staged next to the app and the updater waits on stdin.
-/// Restart Now sends `relaunch`; anything else (quitting, a crash, a superseded
-/// offer) closes stdin, and the updater exits without touching the app.
+/// Restart Now sends `confirm`: the updater re-checks the signed channel and
+/// answers `confirmed` (the app quits and the updater installs), `superseded` or
+/// `withdrawn` (it drops the stage), or `retry <reason>` (it keeps the stage).
+/// Anything else (quitting, a crash, a superseded offer) closes stdin, and the
+/// updater exits without touching the app.
 final class PlayerUpdates {
     struct Fixture {
         let port: UInt16
@@ -17,10 +20,12 @@ final class PlayerUpdates {
     private final class Helper {
         let process: Process
         let input: FileHandle
+        let output: FileHandle
 
-        init(process: Process, input: FileHandle) {
+        init(process: Process, input: FileHandle, output: FileHandle) {
             self.process = process
             self.input = input
+            self.output = output
         }
 
         func discard() { try? input.close() }
@@ -37,6 +42,7 @@ final class PlayerUpdates {
     private var started = false
     private var downloading: Helper?
     private var staged: Helper?
+    private var confirming: Helper?
     private(set) var view: ZipUpdateView
     var changed: (() -> Void)?
     /// A one-shot message from okp-core for outside Settings, e.g. an update is ready.
@@ -77,6 +83,11 @@ final class PlayerUpdates {
         if let initial = state?.view() {
             bridge = state
             view = initial
+            // Keep the mode okp-core resolved from the legacy switch, so removing
+            // that key later does not change it.
+            if defaults?.string(forKey: "signedUpdateMode") == nil, let mode = initial.preferences.mode {
+                defaults?.set(mode.rawValue, forKey: "signedUpdateMode")
+            }
         } else {
             NSLog("OK Player: could not initialize ZIP update status.")
             view = .unavailable(configuration)
@@ -130,7 +141,9 @@ final class PlayerUpdates {
             staged = nil
         }
         if view.startDownload { download(view.offer) }
+        let recheck = view.recheck
         if let text = view.notice { notice?(text) }
+        if recheck { check() }
         return true
     }
 
@@ -225,27 +238,61 @@ final class PlayerUpdates {
         staged = nil
     }
 
+    /// The updater holding the stage exited on its own. While a confirmation is
+    /// pending, its reply (or the end of it) decides instead.
     private func stagedUpdaterExited(_ helper: Helper?) {
-        guard let helper, staged === helper else { return }
+        guard let helper, staged === helper, confirming !== helper else { return }
         staged = nil
-        dispatch("install_failed", ["detail": "The updater stopped before the restart."])
+        dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
     }
 
-    /// Restart Now: the only path that replaces the installed app.
+    /// Restart Now: the only path that replaces the installed app, and only
+    /// after the updater confirms the channel still offers the staged build.
     func restart() {
-        guard view.canRestart, let helper = staged else { return }
+        guard view.canRestart, let helper = staged, dispatch("restart") else { return }
         do {
-            try helper.input.write(contentsOf: Data("relaunch\n".utf8))
-            try helper.input.close()
+            try helper.input.write(contentsOf: Data("confirm\n".utf8))
         } catch {
             staged = nil
-            dispatch("install_failed", ["detail": error.localizedDescription])
+            dispatch("stage_lost", ["detail": error.localizedDescription])
             return
         }
-        staged = nil
-        dispatch("restart")
-        willRelaunch?()
-        NSApp.terminate(nil)
+        confirming = helper
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = Self.readLine(helper.output)
+            DispatchQueue.main.async { [weak self] in self?.finishConfirmation(reply, helper) }
+        }
+    }
+
+    private func finishConfirmation(_ reply: String?, _ helper: Helper) {
+        guard confirming === helper else { return }
+        confirming = nil
+        switch reply {
+        case "confirmed"?:
+            staged = nil
+            try? helper.input.close()
+            dispatch("confirmed")
+            willRelaunch?()
+            NSApp.terminate(nil)
+        case "superseded"?, "withdrawn"?:
+            staged = nil
+            dispatch("restart_refused", ["withdrawn": reply == "withdrawn"])
+        case let line? where line.hasPrefix("retry "):
+            dispatch("confirm_failed", ["detail": String(line.dropFirst("retry ".count))])
+        default:
+            staged = nil
+            dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
+        }
+    }
+
+    /// One line from the updater, without its newline; nil at the end of output.
+    private static func readLine(_ handle: FileHandle) -> String? {
+        var line = Data()
+        while let byte = try? handle.read(upToCount: 1), !byte.isEmpty {
+            if byte == Data([10]) { return String(decoding: line, as: UTF8.self) }
+            line.append(byte)
+        }
+        return nil
     }
 
     func relaunchFailed(_ error: String) {
@@ -294,7 +341,7 @@ final class PlayerUpdates {
                 finish(result)
             }
         }
-        return Helper(process: process, input: input.fileHandleForWriting)
+        return Helper(process: process, input: input.fileHandleForWriting, output: output.fileHandleForReading)
     }
 
     private struct UpdateError: LocalizedError {

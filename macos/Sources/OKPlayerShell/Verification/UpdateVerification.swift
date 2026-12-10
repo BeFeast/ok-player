@@ -42,14 +42,39 @@ extension VerifyRun {
               let install = try? updateButton("Restart Now", in: window), install.isEnabled else {
             throw VerifyError(updates.view.problem ?? "No newer signed build was staged for restart.")
         }
-        updates.willRelaunch = { [self] in
-            try? options.write([
-                "status": "passed", "control": options.control, "appearance": options.appearance,
-                "source_sha": Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "",
-                "pid": getpid(), "checkpoints": observations, "assertion_failures": [],
-                "staged_build": offer.build, "staged_sha256": offer.sha256,
-            ])
+        let verdict: [String: Any] = [
+            "status": "passed", "control": options.control, "appearance": options.appearance,
+            "source_sha": Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "",
+            "pid": getpid(), "checkpoints": observations, "assertion_failures": [],
+            "staged_build": offer.build, "staged_sha256": offer.sha256,
+        ]
+        switch ProcessInfo.processInfo.environment["OKP_VERIFY_UPDATE_CONTROL"] ?? "update" {
+        case let leave where leave == "quit-before-restart" || leave == "crash-before-restart":
+            // Leave with the update staged and Restart Now never clicked. The host
+            // checks that the installed app is unchanged and the stage is gone.
+            var record = verdict
+            record["left_before_restart"] = leave
+            try options.write(record)
+            if leave == "crash-before-restart" { kill(getpid(), SIGKILL) }
+            NSApp.terminate(nil)
+            try await wait("ordinary quit", timeout: 30) { false }
+            return
+        case "withdrawn":
+            // The channel withdraws the staged build after Ready: Restart Now must
+            // re-check, refuse to install and keep the player open.
+            try await signalUpdateFixture("withdraw")
+            updates.willRelaunch = { [self] in failures.append("updates_withdrawn:relaunched") }
+            install.performClick(nil)
+            try await wait("the withdrawn release", timeout: 60) { updates.view.phase == .current }
+            guard updates.view.offer == nil, !updates.view.canRestart,
+                  updateControl(NSButton.self, in: window.contentView, where: { $0.title == "Restart Now" }) == nil else {
+                throw VerifyError("A withdrawn staged build still offered Restart Now.")
+            }
+            return
+        default:
+            break
         }
+        updates.willRelaunch = { [self] in try? options.write(verdict) }
         install.performClick(nil)
         try await wait("signed ZIP installer", timeout: 85) {
             updates.view.phase == .installFailed
