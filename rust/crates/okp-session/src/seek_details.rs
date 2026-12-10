@@ -289,6 +289,9 @@ struct PreviewWorkerState {
     next_job: Option<PreviewJob>,
     ready_events: Vec<(String, u64)>,
     shutdown: bool,
+    /// Tests hold the worker back so a queued job stays unstarted.
+    #[cfg(test)]
+    held: bool,
 }
 
 struct PreviewWorkerShared {
@@ -328,6 +331,8 @@ impl SessionPreviewWorker {
                 next_job: None,
                 ready_events: Vec::new(),
                 shutdown: false,
+                #[cfg(test)]
+                held: false,
             }),
             wake: Condvar::new(),
             notify_session,
@@ -364,7 +369,11 @@ impl SessionPreviewWorker {
     pub fn clear_hover(&self) {
         let mut state = lock(&self.shared.state);
         state.scheduler.clear_hover();
-        state.next_job = None;
+        // A job the worker has not picked up yet is dropped; the scheduler must
+        // know, or it would wait for it forever (#1060).
+        if let Some(job) = state.next_job.take() {
+            state.scheduler.abandon(&job);
+        }
     }
 
     /// Schedule or look up a quantized timestamp for the active local source.
@@ -435,7 +444,7 @@ fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
     loop {
         let job = {
             let mut state = lock(&shared.state);
-            while state.next_job.is_none() && !state.shutdown {
+            while (state.next_job.is_none() || worker_held(&state)) && !state.shutdown {
                 state = shared
                     .wake
                     .wait(state)
@@ -491,6 +500,65 @@ fn preview_worker_loop(shared: &Arc<PreviewWorkerShared>) {
     }
 }
 
+#[cfg(test)]
+fn worker_held(state: &PreviewWorkerState) -> bool {
+    state.held
+}
+
+#[cfg(not(test))]
+fn worker_held(_state: &PreviewWorkerState) -> bool {
+    false
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn hold(worker: &SessionPreviewWorker, held: bool) {
+        lock(&worker.shared.state).held = held;
+        worker.shared.wake.notify_one();
+    }
+
+    fn ready_within(worker: &SessionPreviewWorker, key: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if worker.drain_ready().iter().any(|(ready, _)| ready == key) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// #1060: the pointer left the scrubber after a hover asked for a frame but before
+    /// the worker picked the job up. The dropped job must not stay "in flight" in the
+    /// scheduler, or every later hover of the file waits behind it forever.
+    #[test]
+    fn a_hover_after_one_dropped_before_it_started_still_gets_its_frame() {
+        let worker = SessionPreviewWorker::with_decoder(
+            Arc::new(|| {}),
+            Arc::new(|_, _| Some(vec![0; PREVIEW_FRAME_BYTES])),
+            8,
+        );
+        worker.set_source(Some("/media/clip.mkv"));
+        hold(&worker, true);
+        let (first, _) = worker.request_frame(2.0);
+        assert!(first.is_some());
+        worker.clear_hover();
+        hold(&worker, false);
+
+        let (key, ready) = worker.request_frame(15.0);
+        let key = key.expect("a local source has preview keys");
+        assert!(!ready);
+        assert!(
+            ready_within(&worker, &key, Duration::from_secs(5)),
+            "the frame of the latest hover arrives"
+        );
+    }
 }
