@@ -383,8 +383,10 @@ pub(crate) fn connect_progress_persistence(
     launch_delivery: LaunchDeliveryGate,
 ) {
     let timer_state = Rc::clone(&state);
+    // Progress itself is saved by the session history on its own cadence (`refresh_history`
+    // on every engine poll); this keeps the observed choices and the companion reporter.
     glib::timeout_add_local(Duration::from_secs(10), move || {
-        save_current_progress(&timer_state);
+        record_observed_progress(&timer_state);
         glib::ControlFlow::Continue
     });
 

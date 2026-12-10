@@ -3,20 +3,36 @@
 //! session's history events.
 //!
 //! A shell over [`crate::Session`] gets all of this through the session. A shell
-//! that still owns its player records through [`ShellHistory::store_mut`] as
-//! before, hands the result to the writer with [`ShellHistory::save`] instead of
-//! writing the file on its own thread, and reads what happened with
-//! [`ShellHistory::poll`]. Removing, clearing, Trash, retention and bookmarks
-//! wait for their own write, as on macOS, so a shell reports them only once they
-//! are on disk.
+//! that still owns its player follows the session's history rules through the
+//! same code the session runs, in the shape [`crate::playlist::SessionPlaylist`]
+//! gives Up Next: it asks before it opens ([`ShellHistory::prepare`]: the
+//! progress of the media being replaced is saved, and the remembered start
+//! position comes back), loads the media itself, says how that went
+//! ([`ShellHistory::dispatched`]), and reports what its engine shows
+//! ([`ShellHistory::refresh`]: the load, progress, pauses, the end of file). The
+//! history saves progress every [`super::PROGRESS_SAVE_INTERVAL`] while playing,
+//! on pause and when the media is replaced or closed, marks media watched to the
+//! end finished, and hands back the remembered per-file choices once the media
+//! has loaded. Choices the user makes go in with [`ShellHistory::choose`].
+//!
+//! Every write goes to the history writer thread; [`ShellHistory::poll`] says
+//! what happened (`changed`, `save_failed`, `resumed`). Removing, clearing,
+//! Trash, retention and bookmarks wait for their own write, as on macOS, so a
+//! shell reports them only once they are on disk.
 
 use std::io;
 use std::path::PathBuf;
 
-use okp_core::history::HistoryWriteResult;
+use std::time::Instant;
+
+use okp_core::history::{HistoryOpenIntent, HistoryWriteResult, Preferences};
+use okp_core::player::PlaybackStatus;
 use okp_core::playlist::PlaylistItem;
 
-use super::{HistoryEvent, HistoryRetention, HistoryStore, SessionHistory, Writer};
+use super::{
+    EngineReport, Followed, HistoryAction, HistoryEvent, HistoryRetention, HistoryStore,
+    SessionHistory, Writer,
+};
 use crate::coalesce::Coalescer;
 use crate::protocol::Event;
 
@@ -24,6 +40,11 @@ use crate::protocol::Event;
 pub struct ShellHistory {
     history: SessionHistory,
     queue: Coalescer,
+    /// The status the last [`ShellHistory::refresh`] reported, to save on pause.
+    status: PlaybackStatus,
+    /// The choices [`ShellHistory::observe_choices`] last recorded for the media
+    /// the history follows.
+    observed_choices: Option<Preferences>,
 }
 
 impl std::fmt::Debug for ShellHistory {
@@ -51,7 +72,104 @@ impl ShellHistory {
         Self {
             history: SessionHistory::with_store_and_retention(store, retention),
             queue: Coalescer::new(),
+            status: PlaybackStatus::Idle,
+            observed_choices: None,
         }
+    }
+
+    /// Turn the private session on or off: while it is on nothing new is
+    /// recorded and nothing remembered is applied, even to media opened just
+    /// before.
+    pub fn set_private(&mut self, enabled: bool) {
+        let _ = self
+            .history
+            .act(&HistoryAction::SetPrivate { enabled }, &mut self.queue);
+    }
+
+    /// Whether opens start at the remembered position (the Resume playback
+    /// setting).
+    pub fn set_resume_enabled(&mut self, enabled: bool) {
+        self.history.set_resume_enabled(enabled);
+    }
+
+    /// Get ready to open `source`: the progress of the media it replaces is
+    /// saved, and the position it starts at comes back when `start` names none
+    /// (the remembered one, by the resume rule; `resumed` follows once it has
+    /// loaded). Then load it and call [`ShellHistory::dispatched`].
+    pub fn prepare(&mut self, source: &PlaylistItem, start: Option<f64>) -> Option<f64> {
+        self.history.prepare_open(source, start, &mut self.queue)
+    }
+
+    /// Say how the load of `source` went: `loaded` when the engine took it, and
+    /// the history follows it from now on; otherwise the history follows
+    /// nothing. `intent` says whether the user chose it (an explicit reopen
+    /// lists a removed source again) or it came on its own.
+    pub fn dispatched(&mut self, source: PlaylistItem, loaded: bool, intent: HistoryOpenIntent) {
+        self.status = PlaybackStatus::Opening;
+        self.observed_choices = None;
+        let _ = self.history.open_dispatched(source, loaded, intent);
+    }
+
+    /// Report what the engine shows of the media the history follows: the load
+    /// (`loaded` once), position and status on every look, the end of file.
+    /// Progress is saved every [`super::PROGRESS_SAVE_INTERVAL`] while playing
+    /// and when it pauses. Returns the remembered choices to apply once it has
+    /// loaded, and whether it was marked finished.
+    pub fn refresh(&mut self, report: EngineReport) -> Followed {
+        self.refresh_at(report, Instant::now())
+    }
+
+    fn refresh_at(&mut self, report: EngineReport, now: Instant) -> Followed {
+        let paused =
+            self.status == PlaybackStatus::Playing && report.status == PlaybackStatus::Paused;
+        self.status = report.status;
+        let followed = self.history.observe(report, &mut self.queue, now);
+        if paused {
+            self.history.save_progress(&mut self.queue, now);
+        }
+        followed
+    }
+
+    /// Record choices the user made for the media the history follows; they are
+    /// written with the next save.
+    pub fn choose(&mut self, choice: Preferences) {
+        self.history.record_choice(choice, Instant::now());
+    }
+
+    /// Record the choices the engine shows for the loaded media (its tracks,
+    /// delays, speed) when they changed since the last look, so that a shell
+    /// that looks every few seconds remembers them without a write each time.
+    /// They are written with the next save.
+    pub fn observe_choices(&mut self, choices: Preferences) {
+        if !self.follows_loaded() || self.observed_choices.as_ref() == Some(&choices) {
+            return;
+        }
+        self.observed_choices = Some(choices.clone());
+        self.choose(choices);
+    }
+
+    /// Save the progress of the media the history follows now (the shell is
+    /// about to restart, or the window closes).
+    pub fn save_progress(&mut self) {
+        self.history.save_progress(&mut self.queue, Instant::now());
+    }
+
+    /// The media closed: save its progress and follow nothing.
+    pub fn close(&mut self) {
+        self.history.save_progress(&mut self.queue, Instant::now());
+        self.history.current = None;
+        self.status = PlaybackStatus::Idle;
+        self.observed_choices = None;
+    }
+
+    /// Whether the media the history follows has loaded and is still playing
+    /// or paused, so progress and choices recorded for it count.
+    #[must_use]
+    pub fn follows_loaded(&self) -> bool {
+        self.history
+            .current
+            .as_ref()
+            .is_some_and(|current| current.loaded && !current.ended)
     }
 
     /// The store, for reads.
@@ -96,9 +214,11 @@ impl ShellHistory {
             .collect()
     }
 
-    /// Save, wait until the file is written and report what happened, as the
-    /// session does when it closes.
+    /// Save the progress of the media the history follows and everything else,
+    /// wait until the file is written and report what happened, as the session
+    /// does when it closes.
     pub fn finish(&mut self) -> Vec<HistoryEvent> {
+        self.save_progress();
         self.save();
         if let Some(writer) = &self.history.writer {
             writer.wait_idle();
@@ -217,8 +337,12 @@ impl ShellHistory {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
     use okp_core::nfo_metadata::HistoryTitleUpdate;
+    use okp_core::player::EndReason;
+
+    use super::super::PROGRESS_SAVE_INTERVAL;
     use okp_test_fixtures::unique_temp_dir;
 
     use super::*;
@@ -383,6 +507,254 @@ mod tests {
         let reloaded = HistoryStore::open_path(path);
         assert_eq!(reloaded.entry_count(), 2);
         assert_eq!(reloaded.resume_position_for_source(&other), Some(60.0));
+    }
+
+    fn playing(at: f64) -> EngineReport {
+        EngineReport {
+            status: PlaybackStatus::Playing,
+            time_pos: Some(at),
+            duration: Some(600.0),
+            ..EngineReport::default()
+        }
+    }
+
+    fn loaded() -> EngineReport {
+        EngineReport {
+            loaded: true,
+            ..playing(0.0)
+        }
+    }
+
+    /// Open `source` the way a shell does: ask, load, say it loaded, report the load.
+    fn open(history: &mut ShellHistory, source: &PlaylistItem) -> (Option<f64>, Followed) {
+        let start = history.prepare(source, None);
+        history.dispatched(source.clone(), true, HistoryOpenIntent::Explicit);
+        (start, history.refresh(loaded()))
+    }
+
+    #[test]
+    fn an_open_resumes_at_the_remembered_position_and_hands_back_the_choices_on_load() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        record(&mut history, &movie, 120.0);
+        let choices = Preferences {
+            subtitle_delay: Some(0.25),
+            ..Preferences::default()
+        };
+        history
+            .store_mut()
+            .record_source_preferences(&movie, choices.clone(), false);
+
+        let start = history.prepare(&movie, None);
+        assert_eq!(start, Some(120.0));
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::Explicit);
+        assert!(!history.follows_loaded(), "not loaded yet");
+        let followed = history.refresh(loaded());
+        assert_eq!(followed.apply, Some(choices));
+        assert!(history.follows_loaded());
+        assert!(
+            history
+                .poll()
+                .contains(&HistoryEvent::Resumed { position: 120.0 })
+        );
+
+        // A launch that names its own start gets no remembered position.
+        assert_eq!(history.prepare(&movie, Some(30.0)), None);
+    }
+
+    #[test]
+    fn progress_is_saved_every_interval_while_playing_and_on_pause() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        let start = Instant::now();
+        history.prepare(&movie, None);
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::Explicit);
+        let _ = history.refresh_at(loaded(), start);
+
+        let _ = history.refresh_at(playing(5.0), start + Duration::from_secs(5));
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            None,
+            "nothing is saved before the interval"
+        );
+        let _ = history.refresh_at(playing(70.0), start + PROGRESS_SAVE_INTERVAL);
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(70.0)
+        );
+
+        let _ = history.refresh_at(playing(75.0), start + Duration::from_secs(11));
+        let paused = EngineReport {
+            status: PlaybackStatus::Paused,
+            ..playing(80.0)
+        };
+        let _ = history.refresh_at(paused, start + Duration::from_secs(12));
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(80.0),
+            "a pause saves at once"
+        );
+    }
+
+    #[test]
+    fn the_next_open_saves_where_the_replaced_media_was() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        let other = local("/media/other.mkv");
+        let _ = open(&mut history, &movie);
+        let _ = history.refresh(playing(90.0));
+        assert_eq!(history.store().resume_position_for_source(&movie), None);
+
+        let (start, _) = open(&mut history, &other);
+        assert_eq!(start, None);
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(90.0)
+        );
+        // Closing saves too, and the history then follows nothing.
+        let _ = history.refresh(playing(45.0));
+        history.close();
+        assert_eq!(
+            history.store().resume_position_for_source(&other),
+            Some(45.0)
+        );
+        assert!(!history.follows_loaded());
+    }
+
+    #[test]
+    fn the_end_of_file_marks_the_media_finished_and_the_next_open_starts_at_zero() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        let _ = open(&mut history, &movie);
+        let _ = history.refresh(playing(300.0));
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(300.0)
+        );
+
+        let followed = history.refresh(EngineReport {
+            status: PlaybackStatus::Ended,
+            end_reason: Some(EndReason::Eof),
+            ..EngineReport::default()
+        });
+        assert_eq!(followed.finished, Some(Some(600.0)));
+        assert!(!history.follows_loaded());
+        assert_eq!(history.prepare(&movie, None), None);
+    }
+
+    #[test]
+    fn an_end_of_file_with_an_error_keeps_the_position() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        let _ = open(&mut history, &movie);
+        let _ = history.refresh(playing(300.0));
+        let followed = history.refresh(EngineReport {
+            status: PlaybackStatus::Ended,
+            end_reason: Some(EndReason::Eof),
+            end_failed: true,
+            ..EngineReport::default()
+        });
+        assert_eq!(followed.finished, None);
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(300.0)
+        );
+    }
+
+    #[test]
+    fn a_refused_open_follows_nothing() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        history.prepare(&movie, None);
+        history.dispatched(movie.clone(), false, HistoryOpenIntent::Explicit);
+        let followed = history.refresh(loaded());
+        assert_eq!(followed, Followed::default());
+        let _ = history.refresh(playing(90.0));
+        history.save_progress();
+        assert_eq!(history.store().entry_count(), 0);
+    }
+
+    #[test]
+    fn a_private_session_records_nothing_and_applies_nothing() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        record(&mut history, &movie, 120.0);
+        history.store_mut().record_source_preferences(
+            &movie,
+            Preferences {
+                speed: Some(1.5),
+                ..Preferences::default()
+            },
+            false,
+        );
+        history.set_private(true);
+        let (start, followed) = open(&mut history, &movie);
+        assert_eq!(start, None);
+        assert_eq!(followed.apply, None);
+        let _ = history.refresh(playing(300.0));
+        history.save_progress();
+        assert_eq!(
+            history.store().resume_position_for_source(&movie),
+            Some(120.0)
+        );
+
+        history.close();
+        history.set_private(false);
+        let (start, followed) = open(&mut history, &movie);
+        assert_eq!(start, Some(120.0));
+        assert!(followed.apply.is_some());
+    }
+
+    #[test]
+    fn a_url_is_recorded_as_soon_as_it_loads_with_the_title_the_shell_gives() {
+        let mut history = ShellHistory::in_memory();
+        let url = PlaylistItem::Url("https://example.com/live".to_owned());
+        history.prepare(&url, None);
+        history.dispatched(url.clone(), true, HistoryOpenIntent::Explicit);
+        let _ = history.refresh(EngineReport {
+            loaded: true,
+            status: PlaybackStatus::Playing,
+            title: Some(HistoryTitleUpdate::Set("Live channel".to_owned())),
+            ..EngineReport::default()
+        });
+        assert_eq!(history.store().entry_count(), 1);
+        assert_eq!(
+            history
+                .history
+                .title_for_url("https://example.com/live")
+                .as_deref(),
+            Some("Live channel")
+        );
+    }
+
+    #[test]
+    fn observed_choices_are_recorded_only_when_loaded_and_when_they_change() {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        let choices = Preferences {
+            speed: Some(1.25),
+            ..Preferences::default()
+        };
+        history.prepare(&movie, None);
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::Explicit);
+        history.observe_choices(choices.clone());
+        assert_eq!(history.store().entry_count(), 0, "not loaded yet");
+
+        let _ = history.refresh(loaded());
+        history.observe_choices(choices.clone());
+        history.save();
+        assert_eq!(
+            history.store().playback_preferences_for_source(&movie),
+            Some(choices.clone())
+        );
+        let _ = history.poll();
+        history.observe_choices(choices);
+        history.save();
+        assert!(
+            !history.poll().contains(&HistoryEvent::Changed {}),
+            "unchanged choices are not written again"
+        );
     }
 
     /// #1059: a path that is not UTF-8 keeps its exact bytes through the writer thread.

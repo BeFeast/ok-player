@@ -984,10 +984,17 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
     save_settings_or_toast(&mut state, status_toast);
 }
 
+/// Turn the private session on or off, for the shell and its session history together.
+pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    state.private_session = enabled;
+    state.history.set_private(enabled);
+}
+
 pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let enabled = {
         let mut state = state.borrow_mut();
-        state.private_session = !state.private_session;
+        let enabled = !state.private_session;
+        set_private_session(&mut state, enabled);
         if state.private_session {
             state.pending_resume = None;
             state.pending_preferences = None;

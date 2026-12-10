@@ -5326,6 +5326,12 @@ fn reopening_a_url_restores_eligible_progress_and_preferences_by_original_identi
     }
 
     remember_loaded_url_source(&state, url.to_owned());
+    assert!(
+        state.borrow().pending_preferences.is_none(),
+        "remembered choices wait for the media to load"
+    );
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
 
     let state = state.borrow();
     let resume = state.pending_resume.expect("remembered URL resume");
@@ -8961,7 +8967,7 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
     let current = "https://www.youtube.com/watch?v=current";
     remember_loaded_url(&state, current.to_owned());
     state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-    record_successful_url_open(&state);
+    history_media_loaded(&state);
     assert_eq!(
         state.borrow().history.search("").len(),
         1,
@@ -8979,10 +8985,10 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
         0,
         "an old or unbound restart must not authorize capture"
     );
-    state.borrow_mut().private_session = true;
+    set_private_session(&mut state.borrow_mut(), true);
     record_ready_url_poster(&state, Some(current));
     assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
-    state.borrow_mut().private_session = false;
+    set_private_session(&mut state.borrow_mut(), false);
     record_ready_url_poster(&state, Some(current));
     assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
 }
@@ -9012,7 +9018,7 @@ fn x_load_keeps_the_original_page_url_as_history_identity() {
         );
         state.media_load_state = network_media::MediaLoadState::Playing;
     }
-    record_successful_url_open(&state);
+    history_media_loaded(&state);
 
     let rows = state.borrow().history.search("");
     assert_eq!(rows.len(), 1);
@@ -9033,7 +9039,7 @@ fn confirmed_url_final_save_survives_failure_but_not_a_failed_reopen() {
     remember_loaded_url(&state, url.to_owned());
     assert!(!state.borrow().url_history_load_confirmed);
     state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-    record_successful_url_open(&state);
+    history_media_loaded(&state);
     assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
     record_ready_url_poster(&state, Some(url));
     assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
@@ -9069,8 +9075,6 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
     let history_path = root.path().join("history.json");
     let url = "https://example.com/live/channel";
     let state = Rc::new(RefCell::new(PlayerState {
-        current_url: Some(url.to_owned()),
-        media_load_state: network_media::MediaLoadState::Failed,
         history: history::HistoryStore::open_test(history_path),
         screenshot_jobs: screenshots::ScreenshotJobs::with_poster_directory(
             root.path().join("posters"),
@@ -9078,16 +9082,18 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
         ..PlayerState::default()
     }));
 
-    record_successful_url_open(&state);
+    // The load fails before `FileLoaded`.
+    remember_loaded_url(&state, url.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Failed;
+    history_media_loaded(&state);
     assert!(state.borrow().history.search("").is_empty());
     assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
 
-    {
-        let mut state = state.borrow_mut();
-        state.media_load_state = network_media::MediaLoadState::Playing;
-        state.private_session = true;
-    }
-    record_successful_url_open(&state);
+    // It loads in a private session.
+    set_private_session(&mut state.borrow_mut(), true);
+    remember_loaded_url(&state, url.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
     assert!(state.borrow().history.search("").is_empty());
     assert_eq!(
         state.borrow().screenshot_jobs.poster_request_count(),
@@ -9095,8 +9101,11 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
         "private playback must not schedule a poster capture"
     );
 
-    state.borrow_mut().private_session = false;
-    record_successful_url_open(&state);
+    // It loads with the private session off.
+    set_private_session(&mut state.borrow_mut(), false);
+    remember_loaded_url(&state, url.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
     let rows = state.borrow().history.search("");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].source(), PlaylistItem::Url(url.to_owned()));
