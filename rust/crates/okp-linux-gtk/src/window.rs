@@ -249,7 +249,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
-    let lyrics_surface = build_lyrics_surface();
+    let lyrics_surface = build_lyrics_surface(state.borrow().settings.lrclib_base_url());
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
     chrome.set_child(&control_bar);
@@ -507,6 +507,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             // can only assert that nothing is cropped at a narrow width if it can see where
             // each part of the surface ended up (#716).
             nested: vec![
+                // The lyrics surface's online lookup button (Look up online, Try again,
+                // Cancel), so a headless check presses the real button.
+                NestedPlanes {
+                    host: "lyrics",
+                    prefix: "lyrics-action",
+                    css_class: "okp-lyrics-action",
+                },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "recent-card",
