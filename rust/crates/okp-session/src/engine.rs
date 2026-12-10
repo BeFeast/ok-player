@@ -731,20 +731,7 @@ impl Engine for MpvEngine {
     }
 
     fn apply_audio_setting(&self, edit: &AudioSettingsEdit) -> Result<(), String> {
-        match edit {
-            AudioSettingsEdit::Device(device) => self.mpv.set_audio_device(device),
-            AudioSettingsEdit::Normalization(enabled) if self.normalization_requires_tags => {
-                self.mpv.set_replaygain_normalization(*enabled)
-            }
-            AudioSettingsEdit::Normalization(enabled) => self.mpv.set_audio_normalization(*enabled),
-            AudioSettingsEdit::Downmix(enabled) => {
-                self.mpv.set_downmix_surround_to_stereo(*enabled)
-            }
-            AudioSettingsEdit::Language(language) => {
-                self.mpv.set_preferred_audio_language(language)
-            }
-        }
-        .map_err(|error| error.to_string())
+        crate::audio_settings::apply_mpv_setting(&self.mpv, self.normalization_requires_tags, edit)
     }
 
     fn normalization_requires_tags(&self) -> bool {

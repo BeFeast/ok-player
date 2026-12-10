@@ -1,6 +1,6 @@
 use okp_core::settings_store::{AudioSettingsEdit, SettingsStore, audio_language};
 use okp_core::volume::{MAX_VOLUME, clamp_level};
-use okp_mpv::AudioOutput;
+use okp_mpv::{AudioDevice, AudioOutput, Mpv};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
@@ -130,7 +130,7 @@ impl AudioState {
         &mut self,
         action: &AudioSettingsAction,
         store: &mut SettingsStore,
-        engine: &dyn Engine,
+        mut apply: impl FnMut(&AudioSettingsEdit) -> Result<(), String>,
     ) -> DispatchResult {
         let (edit, previous) = match action {
             AudioSettingsAction::SetDevice { device } => {
@@ -176,8 +176,8 @@ impl AudioState {
             }
         };
 
-        if let Err(message) = engine.apply_audio_setting(&edit) {
-            let _ = engine.apply_audio_setting(&previous);
+        if let Err(message) = apply(&edit) {
+            let _ = apply(&previous);
             return rejected(
                 RejectReason::Unavailable,
                 format!("Could not apply audio setting: {message}"),
@@ -186,7 +186,7 @@ impl AudioState {
         match SettingsStore::edit_audio_at(store.path().to_path_buf(), edit.clone()) {
             Ok(updated) => *store = updated,
             Err(error) => {
-                let _ = engine.apply_audio_setting(&previous);
+                let _ = apply(&previous);
                 return rejected(
                     RejectReason::Unavailable,
                     format!("Could not save audio setting: {error}"),
@@ -247,6 +247,56 @@ impl AudioState {
             tracks,
         }
     }
+}
+
+/// The device list as observed by libmpv, with selection carried on its rows.
+pub fn output_devices(mpv: Option<&Mpv>) -> Vec<AudioDevice> {
+    mpv.map(Mpv::observed_audio_devices).unwrap_or_default()
+}
+
+/// Apply a persistent Audio settings action against the engine already owned by the shell.
+/// With no engine attached, normalization and downmix edits still save the next launch's defaults.
+pub fn edit_mpv_audio_settings(
+    store: &mut SettingsStore,
+    mpv: Option<&Mpv>,
+    action: &AudioSettingsAction,
+) -> DispatchResult {
+    if matches!(action, AudioSettingsAction::SetDelay { .. }) {
+        return rejected(
+            RejectReason::InvalidArgument,
+            "Audio delay is a per-file setting.",
+        );
+    }
+    let mut state = AudioState {
+        output: mpv.map(Mpv::observed_audio_output).unwrap_or_default(),
+        ..AudioState::default()
+    };
+    state.edit(action, store, |edit| {
+        mpv.map_or(Ok(()), |mpv| apply_mpv_setting(mpv, false, edit))
+    })
+}
+
+pub(crate) fn apply_mpv_setting(
+    mpv: &Mpv,
+    normalization_requires_tags: bool,
+    edit: &AudioSettingsEdit,
+) -> Result<(), String> {
+    match edit {
+        AudioSettingsEdit::Device(device) => mpv.set_audio_device(device),
+        AudioSettingsEdit::Normalization(enabled) if normalization_requires_tags => {
+            mpv.set_replaygain_normalization(*enabled)
+        }
+        AudioSettingsEdit::Normalization(enabled) => mpv.set_audio_normalization(*enabled),
+        AudioSettingsEdit::Downmix(enabled) => mpv.set_downmix_surround_to_stereo(*enabled),
+        AudioSettingsEdit::Language(language) => mpv.set_preferred_audio_language(language),
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Normalize the per-file delay before applying it to the engine or recording it in history.
+pub fn normalized_delay(seconds: f64) -> Option<f64> {
+    let limit = okp_core::subtitle_delay::MAX_ENTRY_SECONDS;
+    seconds.is_finite().then(|| seconds.clamp(-limit, limit))
 }
 
 pub(crate) fn rejected(reason: RejectReason, message: impl Into<String>) -> DispatchResult {

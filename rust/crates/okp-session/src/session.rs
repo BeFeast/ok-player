@@ -1424,14 +1424,12 @@ impl Session {
                         "Play an audio track before changing its delay.",
                     );
                 }
-                if !seconds.is_finite() {
+                let Some(seconds) = audio_settings::normalized_delay(*seconds) else {
                     return audio_settings::rejected(
                         RejectReason::InvalidArgument,
                         "Audio delay must be finite.",
                     );
-                }
-                let limit = okp_core::subtitle_delay::MAX_ENTRY_SECONDS;
-                let seconds = seconds.clamp(-limit, limit);
+                };
                 let command = Command::AudioSettings {
                     action: AudioSettingsAction::SetDelay { seconds },
                 };
@@ -1451,7 +1449,9 @@ impl Session {
                 }
             }
             _ => match settings.as_mut() {
-                Some(store) => state.audio.edit(action, store, engine),
+                Some(store) => state
+                    .audio
+                    .edit(action, store, |edit| engine.apply_audio_setting(edit)),
                 None => audio_settings::rejected(
                     RejectReason::Unavailable,
                     "Audio settings storage is unavailable.",

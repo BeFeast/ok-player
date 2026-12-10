@@ -122,22 +122,6 @@ pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64)
     }
 }
 
-pub(crate) fn save_audio_device_setting(
-    state: &Rc<RefCell<PlayerState>>,
-    device: &str,
-    status_toast: Option<&StatusToast>,
-) {
-    let mut state = state.borrow_mut();
-    state.settings.set_audio_device(device);
-    state.pending_audio_device_restore = None;
-    if let Err(error) = state.settings.save() {
-        eprintln!("Failed to save audio device setting: {error}");
-        if let Some(status_toast) = status_toast {
-            status_toast.show("Could not save audio output");
-        }
-    }
-}
-
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
     if with_mpv(state, |mpv| mpv.adjust_subtitle_delay(delta_seconds)) {
         save_current_preferences(state);
