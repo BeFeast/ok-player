@@ -4755,11 +4755,17 @@ fn a_fetched_sheet_names_where_it_came_from_and_local_or_status_views_do_not() {
         private_session: false,
     };
     assert_eq!(
-        lyrics_origin_badge(&view(LyricsLookupState::Synced, LyricsSourceKind::LrclibExact)),
+        lyrics_origin_badge(&view(
+            LyricsLookupState::Synced,
+            LyricsSourceKind::LrclibExact
+        )),
         Some("LRCLIB")
     );
     assert_eq!(
-        lyrics_origin_badge(&view(LyricsLookupState::Plain, LyricsSourceKind::LrclibSearch)),
+        lyrics_origin_badge(&view(
+            LyricsLookupState::Plain,
+            LyricsSourceKind::LrclibSearch
+        )),
         Some("LRCLIB")
     );
     assert_eq!(
@@ -4775,7 +4781,10 @@ fn a_fetched_sheet_names_where_it_came_from_and_local_or_status_views_do_not() {
         None
     );
     assert_eq!(
-        lyrics_origin_badge(&view(LyricsLookupState::Loading, LyricsSourceKind::LrclibExact)),
+        lyrics_origin_badge(&view(
+            LyricsLookupState::Loading,
+            LyricsSourceKind::LrclibExact
+        )),
         None
     );
 }
