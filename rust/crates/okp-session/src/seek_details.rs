@@ -13,6 +13,7 @@ use okp_core::seek_preview::{
     PreviewChapter, PreviewCompletion, PreviewJob, PreviewScheduleDecision, PreviewScheduler,
 };
 use okp_core::{seek_readout, time_code};
+use okp_mpv::{AbLoopState, Mpv, MpvError};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{SessionSnapshot, SourceKind, Status};
@@ -65,6 +66,12 @@ pub enum SeekDetailsActionResult {
     Unavailable {
         message: String,
     },
+}
+
+/// Cycle A → B → clear and read back the endpoints accepted by the engine.
+pub fn toggle_mpv_ab_loop(mpv: &Mpv) -> Result<AbLoopState, MpvError> {
+    mpv.toggle_ab_loop()?;
+    mpv.ab_loop_state()
 }
 
 /// Projected A–B loop state for the scrubber, badge, menus, and M30 Clip Export.

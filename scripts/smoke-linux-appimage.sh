@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
-# Launch the packaged AppImage in its own compositor and D-Bus session.
+# Launch the packaged AppImage in its own compositor and D-Bus session and prove that the video
+# surface follows playback.
+#
+# Proof, after MPRIS reports Playing at a position > 0:
+#   1. warm-up: within OKP_SMOKE_SURFACE_DEADLINE_S seconds (default 30) the GtkGLArea renders
+#      three frames, each at a different playback position (the time_pos the render saw);
+#   2. steady state: over the next 4 s the MPRIS position advances by >= 1 s AND the surface
+#      renders >= 6 more frames at different playback positions inside that same window. These
+#      are the rates of the original 2 s sample (0.5 s, 3 frames); the longer window keeps one
+#      UI stall of a starved software-GL builder from deciding the run (#1083).
+# Only renders that start after playback was observed count, and repaints of one position count
+# once, so a surface that keeps redrawing a frozen picture fails. Step 1 is a bounded wait, not
+# a fixed sample: with software GL (llvmpipe) on a loaded builder the first two GSK paints
+# compile shaders and take 1-3 s each (#1083), after which the surface runs at its frame rate.
+#
+# Negative control: OKP_SMOKE_CONTROL=paused pauses playback through MPRIS before the
+# measurement. The surface keeps repainting, but never at a new position, so the smoke must
+# fail with "Expected video frames". The release gate runs it and requires that failure.
 set -euo pipefail
 
 image="$(realpath "${1:?usage: smoke-linux-appimage.sh <AppImage> <video> <evidence-dir>}")"
@@ -41,9 +58,43 @@ done
 [[ -S "${wayland[0]}" && -S "${sway_socket[0]}" ]]
 export WAYLAND_DISPLAY="${wayland[0]##*/}" SWAYSOCK="${sway_socket[0]}"
 
+# Distinct playback positions the GLArea rendered at, among renders that started at or after
+# the CLOCK_MONOTONIC instant argv[2] (and before argv[3], when given). A render counts once
+# it has presented a non-empty target; an unfinished trailing line is ignored.
+cat >"$work/surface-frames.py" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+log, since = sys.argv[1], int(sys.argv[2])
+until = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+try:
+    lines = Path(log).read_bytes().splitlines(keepends=True)
+except FileNotFoundError:
+    lines = []
+entry = None
+positions = set()
+for line in lines:
+    if not line.endswith(b"\n"):
+        break
+    event = json.loads(line)
+    if event.get("event") == "gtk-render-timing" and event.get("phase") == "render-entry":
+        entry = event
+    elif (event.get("event") == "present" and event.get("boundary") == "gtk-glarea-render"
+          and event["width"] > 0 and event["height"] > 0 and entry is not None):
+        started = entry["monotonic_ns"]
+        position = entry["details"].get("time_pos")
+        if position is not None and started >= since and (until is None or started < until):
+            positions.add(round(position, 3))
+        entry = None
+print(len(positions))
+PY
+export OKP_SURFACE_FRAMES="$work/surface-frames.py"
+
 dbus-run-session -- bash -s -- "$image" "$media" "$evidence" <<'SMOKE'
 set -euo pipefail
 image=$1 media=$2 evidence=$3
+deadline_s=${OKP_SMOKE_SURFACE_DEADLINE_S:-30}
 "$image" "$media" >"$evidence/app.log" 2>&1 &
 app_pid=$!
 trap 'swaymsg -q "[app_id=com.befeast.okplayer] kill" 2>/dev/null || true; kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
@@ -58,6 +109,18 @@ position() {
   property Position | sed -n 's/^(<int64 \([0-9][0-9]*\)>,)$/\1/p'
 }
 
+monotonic_ns() {
+  python3 -c 'import time; print(time.monotonic_ns())'
+}
+
+surface_frames() {
+  python3 "$OKP_SURFACE_FRAMES" "$OKP_PRESENT_LOG" "$@"
+}
+
+keep_presentation_log() {
+  cp "$OKP_PRESENT_LOG" "$evidence/presentation.jsonl" 2>/dev/null || true
+}
+
 first=
 for (( attempt=1; attempt<=60; attempt++ )); do
   kill -0 "$app_pid"
@@ -67,26 +130,59 @@ for (( attempt=1; attempt<=60; attempt++ )); do
 done
 [[ -n "$first" && "$first" -gt 0 ]]
 [[ "$(property PlaybackStatus)" == "(<'Playing'>,)" ]]
-sleep 2
-second="$(position)"
-printf 'position_us_start=%s\nposition_us_end=%s\n' "$first" "$second" | tee "$evidence/playback.txt"
-(( second - first >= 500000 ))
-cp "$OKP_PRESENT_LOG" "$evidence/presentation.jsonl"
-python3 - "$evidence/presentation.jsonl" <<'PY'
-import json
-from pathlib import Path
-import sys
+if [[ "${OKP_SMOKE_CONTROL:-}" == paused ]]; then
+  gdbus call --session --timeout 2 --dest org.mpris.MediaPlayer2.okplayer \
+    --object-path /org/mpris/MediaPlayer2 --method org.mpris.MediaPlayer2.Player.Pause >/dev/null
+  for (( attempt=1; attempt<=20; attempt++ )); do
+    [[ "$(property PlaybackStatus)" == "(<'Paused'>,)" ]] && break
+    sleep 0.25
+  done
+  [[ "$(property PlaybackStatus)" == "(<'Paused'>,)" ]]
+  echo "control: playback paused before the measurement" | tee "$evidence/control.txt"
+fi
+playing_since="$(monotonic_ns)"
 
-lines = Path(sys.argv[1]).read_bytes().splitlines(keepends=True)
-presented = [json.loads(line) for line in lines if line.endswith(b"\n")]
-frames = {event["sequence"] for event in presented
-          if event.get("boundary") == "gtk-glarea-render" and event["width"] > 0 and event["height"] > 0}
-if len(frames) < 3:
-    raise SystemExit(f"Expected video frames on the GTK surface, observed {len(frames)}")
-print(f"Observed {len(frames)} rendered video frames")
-PY
+# 1. Warm-up: a bounded wait for the surface to render at three playback positions.
+warmup_started=$SECONDS
+warmup=0
+while (( SECONDS - warmup_started < deadline_s )); do
+  kill -0 "$app_pid"
+  warmup="$(surface_frames "$playing_since")"
+  [[ "$warmup" =~ ^[0-9]+$ ]] || warmup=0
+  (( warmup >= 3 )) && break
+  sleep 0.25
+done
+warmup_s=$(( SECONDS - warmup_started ))
+if (( warmup < 3 )); then
+  keep_presentation_log
+  echo "Expected video frames on the GTK surface, observed $warmup within $deadline_s s"
+  exit 1
+fi
+
+# 2. Steady state: playback and the surface both advance over the same 4 s.
+window_start="$(monotonic_ns)"
+start_position="$(position)"
+sleep 4
+end_position="$(position)"
+window_end="$(monotonic_ns)"
+# Renders inside the window reach the log within the writer's 1 s cadence.
+sleep 1.5
+steady="$(surface_frames "$window_start" "$window_end")"
+[[ "$steady" =~ ^[0-9]+$ ]] || steady=0
+keep_presentation_log
+printf 'position_us_start=%s\nposition_us_end=%s\nwarmup_frames=%s\nwarmup_s=%s\nsteady_frames=%s\n' \
+  "$start_position" "$end_position" "$warmup" "$warmup_s" "$steady" | tee "$evidence/playback.txt"
+if (( end_position - start_position < 1000000 )); then
+  echo "Expected playback to advance by 1 s in 4 s, it advanced $(( (end_position - start_position) / 1000 )) ms"
+  exit 1
+fi
+if (( steady < 6 )); then
+  echo "Expected video frames on the GTK surface while playback advanced, observed $steady in 4 s"
+  exit 1
+fi
 geometry="$(swaymsg -t get_tree -r | jq -er '
   first(.. | objects | select(.app_id? == "com.befeast.okplayer") | .rect)
   | "\(.x),\(.y) \(.width)x\(.height)"')"
 grim -g "$geometry" "$evidence/playback.png"
+echo "Observed $warmup warm-up and $steady steady-state video frames at distinct playback positions"
 SMOKE

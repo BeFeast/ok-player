@@ -7,12 +7,13 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use okp_core::ok_player_uri::{
-    self, Action, ActionRequest, FsProbe, PathFlavor, PlaybackSummary, Reason, Request, StdFsProbe,
-    Target, Validated,
+    self, Action, ActionRequest, FsProbe, PathFlavor, Plan, PlaybackSummary, QueueMode, Reason,
+    Request, StdFsProbe, Target, Validated,
 };
 use okp_core::player::{PlaybackStatus, PlayerMachine};
 use okp_core::playlist::PlaylistItem;
@@ -166,6 +167,68 @@ pub(crate) fn classify_launch_target(token: &str) -> Option<MediaSource> {
         });
     }
     None
+}
+
+/// A shell-owned validation for a link released by an external launch queue.
+pub struct LinkCheck(Receiver<Result<Validated, Reason>>);
+
+impl LinkCheck {
+    /// Start the target check away from the UI. A blocked probe does not hold later
+    /// requests once the shell abandons this check at its launch deadline.
+    pub fn start(
+        request: ActionRequest,
+        probe: &'static (dyn FsProbe + Sync),
+    ) -> Result<Self, Reason> {
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("okp-link-check".to_owned())
+            .spawn(move || {
+                let _ = sender.send(validate_link(&request, probe));
+            })
+            .map_err(|_| Reason::PathUnavailable)?;
+        Ok(Self(receiver))
+    }
+
+    /// A completed validation, or `None` while it is still running.
+    pub fn poll(&self) -> Option<Result<Validated, Reason>> {
+        match self.0.try_recv() {
+            Ok(verdict) => Some(verdict),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Reason::PathUnavailable)),
+        }
+    }
+}
+
+fn validate_link(request: &ActionRequest, probe: &dyn FsProbe) -> Result<Validated, Reason> {
+    ok_player_uri::evaluate(request, probe, PathFlavor::native())
+}
+
+/// Plan against the current playback state. A newer user open supersedes a link
+/// that would replace the playback or seek it. Queue-only links still apply.
+pub fn plan_link(
+    validated: &Validated,
+    playback: &PlaybackSummary,
+    opened_since: bool,
+) -> Option<Plan> {
+    let plan = ok_player_uri::plan(validated, playback);
+    if opened_since && matches!(plan, Plan::Open { .. } | Plan::Seek { .. }) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Notice for a successfully queued link, including a dropped or ignored start.
+pub fn queued_link_notice(mode: QueueMode, start_ignored: bool, validated: &Validated) -> String {
+    let message = match mode {
+        QueueMode::Append => ADDED_TO_UP_NEXT_MESSAGE,
+        QueueMode::AfterCurrent => PLAYS_NEXT_MESSAGE,
+    };
+    let suffix = if start_ignored || validated.start_dropped() {
+        START_IGNORED_SUFFIX
+    } else {
+        ""
+    };
+    format!("{message}{suffix}")
 }
 
 /// Syntactically parsed link queued for off-thread target validation.
@@ -326,8 +389,7 @@ impl SessionLinkDispatcher {
                             continue;
                         };
                         let action = job.request.action;
-                        let verdict =
-                            ok_player_uri::evaluate(&job.request, probe, PathFlavor::native());
+                        let verdict = validate_link(&job.request, probe);
                         let mut state = worker_shared
                             .state
                             .lock()
@@ -373,7 +435,7 @@ pub(crate) fn format_handoff_summary(
 /// `(Option<Action>, Reason)` rejection. Returns `None` if `uri` does not use
 /// the `ok-player` scheme at all.
 #[must_use]
-pub(crate) fn parse_link(uri: &str) -> Option<Result<ActionRequest, (Option<Action>, Reason)>> {
+pub fn parse_link(uri: &str) -> Option<Result<ActionRequest, (Option<Action>, Reason)>> {
     match ok_player_uri::interpret(uri)? {
         Request::Action(request) => Some(Ok(request)),
         other => Some(Err((
