@@ -76,7 +76,7 @@ jobs:
           cp artifacts/appimage/*.AppImage "$smoke_dir/ok-player.AppImage"
           cp scripts/smoke-linux-appimage.sh "$smoke_dir/"
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=24 \
-            -c:v libx264 -pix_fmt yuv420p -t 20 "$smoke_dir/playback.mp4"
+            -c:v libx264 -pix_fmt yuv420p -t 40 "$smoke_dir/playback.mp4"
           mkdir "$smoke_dir/evidence"
           chown -R nobody:nogroup "$smoke_dir"
           trap 'cp -R "$smoke_dir/evidence" artifacts/appimage/smoke; rm -rf -- "$smoke_dir"' EXIT

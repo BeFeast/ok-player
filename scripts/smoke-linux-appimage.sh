@@ -5,8 +5,10 @@
 # Proof, after MPRIS reports Playing at a position > 0:
 #   1. warm-up: within OKP_SMOKE_SURFACE_DEADLINE_S seconds (default 30) the GtkGLArea renders
 #      three frames, each at a different playback position (the time_pos the render saw);
-#   2. steady state: over the next 2 s the MPRIS position advances by >= 0.5 s AND the surface
-#      renders >= 3 more frames at different playback positions inside that same window.
+#   2. steady state: over the next 4 s the MPRIS position advances by >= 1 s AND the surface
+#      renders >= 6 more frames at different playback positions inside that same window. These
+#      are the rates of the original 2 s sample (0.5 s, 3 frames); the longer window keeps one
+#      UI stall of a starved software-GL builder from deciding the run (#1083).
 # Only renders that start after playback was observed count, and repaints of one position count
 # once, so a surface that keeps redrawing a frozen picture fails. Step 1 is a bounded wait, not
 # a fixed sample: with software GL (llvmpipe) on a loaded builder the first two GSK paints
@@ -156,21 +158,24 @@ if (( warmup < 3 )); then
   exit 1
 fi
 
-# 2. Steady state: playback and the surface both advance over the same 2 s.
+# 2. Steady state: playback and the surface both advance over the same 4 s.
 window_start="$(monotonic_ns)"
 start_position="$(position)"
-sleep 2
+sleep 4
 end_position="$(position)"
 window_end="$(monotonic_ns)"
-# A render that started inside the window may still be presenting.
-sleep 0.5
+# Renders inside the window reach the log within the writer's 1 s cadence.
+sleep 1.5
 steady="$(surface_frames "$window_start" "$window_end")"
 keep_presentation_log
 printf 'position_us_start=%s\nposition_us_end=%s\nwarmup_frames=%s\nwarmup_s=%s\nsteady_frames=%s\n' \
   "$start_position" "$end_position" "$warmup" "$warmup_s" "$steady" | tee "$evidence/playback.txt"
-(( end_position - start_position >= 500000 ))
-if (( steady < 3 )); then
-  echo "Expected video frames on the GTK surface while playback advanced, observed $steady in 2 s"
+if (( end_position - start_position < 1000000 )); then
+  echo "Expected playback to advance by 1 s in 4 s, it advanced $(( (end_position - start_position) / 1000 )) ms"
+  exit 1
+fi
+if (( steady < 6 )); then
+  echo "Expected video frames on the GTK surface while playback advanced, observed $steady in 4 s"
   exit 1
 fi
 geometry="$(swaymsg -t get_tree -r | jq -er '
