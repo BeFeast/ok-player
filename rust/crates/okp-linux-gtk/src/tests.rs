@@ -9199,6 +9199,7 @@ fn clear_history_from_settings_keeps_the_playing_file_out_until_reopened() {
         clear_history(&state, &toast);
         assert_eq!(toast.label.text().as_str(), "Watch history cleared");
         save_progress(130.0);
+        state.borrow_mut().history.written();
         assert_eq!(
             history::HistoryStore::open_test(history_path.clone()).entry_count(),
             0,
@@ -9207,6 +9208,7 @@ fn clear_history_from_settings_keeps_the_playing_file_out_until_reopened() {
 
         load_media_path(&state, path.clone());
         save_progress(140.0);
+        state.borrow_mut().history.written();
         assert_eq!(
             history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
             Some(140.0),
