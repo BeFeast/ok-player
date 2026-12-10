@@ -38,6 +38,7 @@ jobs:
       - name: Check the request
         run: |
           case "$SMOKE" in
+            */*) echo "smoke must be a file name, not a path: $SMOKE" >&2; exit 64 ;;
             smoke-linux-*.sh) ;;
             *) echo "smoke must name a scripts/smoke-linux-*.sh file: $SMOKE" >&2; exit 64 ;;
           esac
