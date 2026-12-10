@@ -22,7 +22,6 @@ use okp_core::candidate_channel::{
     self, CandidateAppImage, CandidateAppImageCheck, CandidateFeed, CandidateInstallLane,
     CandidateUpdate, CandidateUpdateRoute,
 };
-use okp_core::clip_export::{self, ClipExportEligibility, ClipExportLimits, ClipExportTooling};
 use okp_core::companion_window::{self as companion_window_core, CompanionWindowKind};
 use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
 use okp_core::hdr::HdrHandlingState;
@@ -86,6 +85,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 mod about;
 mod branding;
 mod chrome_icons;
+mod clip_export;
 mod compact_mode;
 mod companion_window;
 mod controls;
@@ -130,6 +130,7 @@ mod window;
 pub(crate) use about::*;
 pub(crate) use branding::*;
 pub(crate) use chrome_icons::*;
+pub(crate) use clip_export::*;
 pub(crate) use compact_mode::*;
 pub(crate) use companion_window::*;
 pub(crate) use controls::*;
@@ -369,6 +370,8 @@ struct PlayerState {
     // Saved and clipboard screenshots: okp-session's coordinator owns staging, freshness,
     // encoding and publication; this shell only sends `screenshot-raw` and presents.
     screenshots: ShellScreenshots,
+    /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
+    clip_export: ClipExportRuntime,
     url_resolver: ShellUrlResolver,
     feedback_window: glib::WeakRef<gtk::Window>,
     linux_update: LinuxUpdateSession,
