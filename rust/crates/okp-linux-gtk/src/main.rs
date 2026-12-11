@@ -24,7 +24,6 @@ use okp_core::candidate_channel::{
 };
 use okp_core::companion_window::{self as companion_window_core, CompanionWindowKind};
 use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
-use okp_core::hdr::HdrHandlingState;
 use okp_core::hwdec_policy::{self, HwdecGuard, HwdecPlan, PlaybackSample};
 use okp_core::key_press::KeyPressLatch;
 use okp_core::linux_renderer::LinuxRendererMode;
@@ -34,7 +33,6 @@ use okp_core::player_commands::{
     PlayerCommandMenuPage, PlayerCommandSurface, ResolvedPlayerCommand,
 };
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode};
-use okp_core::raw_mpv_config::parse_raw_mpv_config;
 use okp_core::settings::{AppearanceTheme, HistoryRetention, UpdateChannel};
 use okp_core::settings_navigation::{SETTINGS_RAIL_ORDER, SettingsPage, search_settings};
 use okp_core::shortcuts::{
@@ -55,10 +53,11 @@ use okp_core::{
     timeline_buffer, video_click, volume, window_fit, youtube_open,
 };
 use okp_mpv::{
-    AbLoopState, AudioDevice, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo,
-    Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
+    AbLoopState, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvEvent,
+    NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+use okp_session::advanced_settings::linux_startup_options as parse_raw_mpv_config;
 use okp_session::chapters::{
     BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
     DetectionRow, IntervalMarkerRow,
@@ -75,6 +74,9 @@ use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSourc
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
 use okp_session::seek_details::{SeekPreviewView, SessionPreviewWorker};
 use okp_session::url_resolve::SessionUrlResolver;
+use okp_session::video::{
+    self, DecoderPolicy, PictureAdjustment, VideoEngineEdit, VideoSettingsEdit, VideoSignal,
+};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -249,7 +251,6 @@ const LINUX_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
     GaplessPlaybackCapability::for_transition_path(
         PlaylistTransitionPath::ShellManagedAfterEndFile,
     );
-const LINUX_HDR_HANDLING: HdrHandlingState = HdrHandlingState::EngineManaged;
 
 static MPRIS_SIDECAR_ART_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
 static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
@@ -341,6 +342,8 @@ struct PlayerState {
     /// Executes `ok-player:` links: the launch queue they share with every other launch and
     /// the window they present. `None` until the window is built.
     link_dispatch: Option<LinkDispatch>,
+    /// Deadline source for the currently in-flight asynchronous launch.
+    launch_deadline: Option<glib::SourceId>,
     /// Counts the opens the user makes in the window itself (file chooser, drop, Open URL,
     /// History, Up Next and playlist navigation, Retry). Requests from the launch queue and
     /// automatic advances do not count. A link that arrived before the latest such open never
@@ -2495,52 +2498,6 @@ struct SettingsSubtitleSnapshot {
     primary: String,
     secondary: String,
     delay_seconds: f64,
-}
-
-#[derive(Clone, Copy)]
-enum VideoAdjustment {
-    Brightness,
-    Contrast,
-    Saturation,
-    Gamma,
-}
-
-impl VideoAdjustment {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Brightness => "Brightness",
-            Self::Contrast => "Contrast",
-            Self::Saturation => "Saturation",
-            Self::Gamma => "Gamma",
-        }
-    }
-
-    fn read(self, settings: &settings::SettingsStore) -> f64 {
-        match self {
-            Self::Brightness => settings.brightness(),
-            Self::Contrast => settings.contrast(),
-            Self::Saturation => settings.saturation(),
-            Self::Gamma => settings.gamma(),
-        }
-    }
-
-    fn write(self, settings: &mut settings::SettingsStore, value: f64) {
-        match self {
-            Self::Brightness => settings.set_brightness(value),
-            Self::Contrast => settings.set_contrast(value),
-            Self::Saturation => settings.set_saturation(value),
-            Self::Gamma => settings.set_gamma(value),
-        }
-    }
-
-    fn apply(self, mpv: &Mpv, value: f64) -> Result<(), okp_mpv::MpvError> {
-        match self {
-            Self::Brightness => mpv.set_brightness(value),
-            Self::Contrast => mpv.set_contrast(value),
-            Self::Saturation => mpv.set_saturation(value),
-            Self::Gamma => mpv.set_gamma(value),
-        }
-    }
 }
 
 struct ShortcutEditorRow {

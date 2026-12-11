@@ -146,13 +146,13 @@ failures = []
 state, plan, notice = read("missing")
 if not state or state["yt_dlp_available"] or "isn't installed" not in state["yt_dlp_hint"]:
     failures.append(f"without yt-dlp the dialog showed {state}")
-if plan != {"tooling_missing": {"url": URL, "message": "YouTube links need yt-dlp — install it to open them."}}:
+if plan != {"tooling_missing": {"url": URL, "message": "YouTube and X links need yt-dlp — install it to open them."}}:
     failures.append(f"without yt-dlp the plan was {plan}")
-if notice != "YouTube links need yt-dlp — install it to open them.":
+if notice != "YouTube and X links need yt-dlp — install it to open them.":
     failures.append(f"without yt-dlp the notice was {notice!r}")
 
 state, plan, notice = read("available")
-if not state or not state["yt_dlp_available"] or state["yt_dlp_hint"] != "YouTube links open via yt-dlp.":
+if not state or not state["yt_dlp_available"] or state["yt_dlp_hint"] != "Web page links (YouTube, X and others) open via yt-dlp.":
     failures.append(f"with yt-dlp the dialog showed {state}")
 if plan != {"play_resolved": {"url": URL}}:
     failures.append(f"with yt-dlp the plan was {plan}")

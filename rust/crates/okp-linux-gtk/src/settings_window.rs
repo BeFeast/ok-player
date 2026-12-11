@@ -90,26 +90,13 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.status_toast),
                 ));
                 video.append(&settings_hdr_handling_row());
-                video.append(&settings_video_adjustment_row(
-                    VideoAdjustment::Brightness,
-                    Rc::clone(&self.state),
-                    Rc::clone(&self.status_toast),
-                ));
-                video.append(&settings_video_adjustment_row(
-                    VideoAdjustment::Contrast,
-                    Rc::clone(&self.state),
-                    Rc::clone(&self.status_toast),
-                ));
-                video.append(&settings_video_adjustment_row(
-                    VideoAdjustment::Saturation,
-                    Rc::clone(&self.state),
-                    Rc::clone(&self.status_toast),
-                ));
-                video.append(&settings_video_adjustment_row(
-                    VideoAdjustment::Gamma,
-                    Rc::clone(&self.state),
-                    Rc::clone(&self.status_toast),
-                ));
+                for adjustment in PictureAdjustment::ALL {
+                    video.append(&settings_video_adjustment_row(
+                        adjustment,
+                        Rc::clone(&self.state),
+                        Rc::clone(&self.status_toast),
+                    ));
+                }
                 page.append(&video);
                 page.append(&settings_screenshot_section(
                     &window,

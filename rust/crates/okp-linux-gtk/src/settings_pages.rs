@@ -1,4 +1,5 @@
 use super::*;
+use okp_session::audio_settings::{AudioSettingsAction, edit_mpv_audio_settings, output_devices};
 
 pub(crate) fn settings_subtitles_page(
     parent: &gtk::ApplicationWindow,
@@ -1007,8 +1008,12 @@ pub(crate) fn connect_settings_audio_device_button(
     let selected_button = button.clone();
     let buttons = Rc::clone(buttons);
     button.connect_clicked(move |_| {
-        if with_mpv(&state, |mpv| mpv.set_audio_device(&device_name)) {
-            save_audio_device_setting(&state, &device_name, Some(status_toast.as_ref()));
+        let mut state = state.borrow_mut();
+        let action = AudioSettingsAction::SetDevice {
+            device: device_name.clone(),
+        };
+        if edit_audio_settings(&mut state, &action, &status_toast) {
+            state.pending_audio_device_restore = None;
             mark_settings_track_selected(&buttons, &selected_button);
             status_toast.show("Audio output updated");
         }
@@ -1140,28 +1145,10 @@ pub(crate) fn settings_audio_normalization_row(
     let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
-        set_settings_switch_active(button, enabled);
-
-        let (save_result, live_result) = {
-            let mut state = toggle_state.borrow_mut();
-            state.settings.set_audio_normalization_enabled(enabled);
-            let save_result = state.settings.save();
-            let live_result = state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.set_audio_normalization(enabled));
-            (save_result, live_result)
-        };
-
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
-
-        if let Err(error) = save_result {
-            eprintln!("Failed to save audio normalization setting: {error}");
-            toggle_toast.show("Could not save audio normalization");
-        } else if let Some(Err(error)) = live_result {
-            eprintln!("Failed to update audio normalization: {error}");
-            toggle_toast.show("Could not update audio normalization");
-        } else {
+        let action = AudioSettingsAction::SetNormalization { enabled };
+        if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
+            set_settings_switch_active(button, enabled);
+            toggle_state_label.set_text(if enabled { "On" } else { "Off" });
             toggle_toast.show(if enabled {
                 "Loudness normalization on"
             } else {
@@ -1210,29 +1197,10 @@ pub(crate) fn settings_surround_downmix_row(
     let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
-        set_settings_switch_active(button, enabled);
-
-        let (save_result, live_result) = {
-            let mut state = toggle_state.borrow_mut();
-            state
-                .settings
-                .set_downmix_surround_to_stereo_enabled(enabled);
-            let save_result = state.settings.save();
-            let live_result = state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.set_downmix_surround_to_stereo(enabled));
-            (save_result, live_result)
-        };
-
-        toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
-        if let Err(error) = save_result {
-            eprintln!("Failed to save surround downmix setting: {error}");
-            toggle_toast.show("Could not save surround downmix");
-        } else if let Some(Err(error)) = live_result {
-            eprintln!("Failed to update surround downmix: {error}");
-            toggle_toast.show("Could not update surround downmix");
-        } else {
+        let action = AudioSettingsAction::SetDownmix { enabled };
+        if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
+            set_settings_switch_active(button, enabled);
+            toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
             toggle_toast.show(if enabled {
                 "Surround downmix: stereo"
             } else {
@@ -1245,12 +1213,28 @@ pub(crate) fn settings_surround_downmix_row(
     row
 }
 
+fn edit_audio_settings(
+    state: &mut PlayerState,
+    action: &AudioSettingsAction,
+    status_toast: &StatusToast,
+) -> bool {
+    let PlayerState { mpv, settings, .. } = state;
+    match edit_mpv_audio_settings(settings, mpv.as_ref(), action) {
+        okp_session::protocol::DispatchResult::Applied {} => true,
+        okp_session::protocol::DispatchResult::Rejected { message, .. } => {
+            status_toast.show(&message);
+            false
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn settings_audio_device_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
     let section = settings_section("Output Device");
-    let devices = read_audio_devices(&state);
+    let devices = output_devices(state.borrow().mpv.as_ref());
     if devices.is_empty() {
         section.append(&settings_empty_state("Audio engine not ready"));
         return section;
@@ -1274,7 +1258,7 @@ pub(crate) fn settings_audio_device_section(
 }
 
 pub(crate) fn settings_video_adjustment_row(
-    adjustment: VideoAdjustment,
+    adjustment: PictureAdjustment,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
@@ -1282,12 +1266,18 @@ pub(crate) fn settings_video_adjustment_row(
     row.add_css_class("okp-settings-row");
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let label = gtk::Label::new(Some(adjustment.label()));
+    let label = gtk::Label::new(Some(match adjustment {
+        PictureAdjustment::Brightness => "Brightness",
+        PictureAdjustment::Contrast => "Contrast",
+        PictureAdjustment::Saturation => "Saturation",
+        PictureAdjustment::Gamma => "Gamma",
+    }));
     label.add_css_class("okp-info-label");
     label.set_xalign(0.0);
     label.set_hexpand(true);
 
-    let current = adjustment.read(&state.borrow().settings);
+    let view = video_settings_view(&state.borrow());
+    let current = adjustment.value(view.adjustments);
     let value = gtk::Label::new(Some(&format_video_adjustment(current)));
     value.add_css_class("okp-info-value");
     value.set_xalign(1.0);
@@ -1300,7 +1290,12 @@ pub(crate) fn settings_video_adjustment_row(
     header.append(&reset);
     row.append(&header);
 
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -100.0, 100.0, 1.0);
+    let scale = gtk::Scale::with_range(
+        gtk::Orientation::Horizontal,
+        view.adjustment_minimum,
+        view.adjustment_maximum,
+        1.0,
+    );
     scale.set_draw_value(false);
     scale.set_value(current);
     scale.add_css_class("okp-settings-scale");
@@ -1309,10 +1304,17 @@ pub(crate) fn settings_video_adjustment_row(
     let slider_state = Rc::clone(&state);
     let slider_toast = Rc::clone(&status_toast);
     scale.connect_change_value(move |_, _, raw_value| {
-        let value = raw_value.round().clamp(-100.0, 100.0);
-        value_label.set_text(&format_video_adjustment(value));
-        set_video_adjustment_from_ui(&slider_state, adjustment, value, &slider_toast);
-        glib::Propagation::Proceed
+        if let Some(value) = set_video_adjustment_from_ui(
+            &slider_state,
+            adjustment,
+            raw_value.round(),
+            &slider_toast,
+        ) {
+            value_label.set_text(&format_video_adjustment(value));
+            glib::Propagation::Proceed
+        } else {
+            glib::Propagation::Stop
+        }
     });
 
     let reset_scale = scale.clone();
@@ -1320,49 +1322,79 @@ pub(crate) fn settings_video_adjustment_row(
     let reset_toast = Rc::clone(&status_toast);
     let reset_value = value.clone();
     reset.connect_clicked(move |_| {
-        reset_scale.set_value(0.0);
-        reset_value.set_text(&format_video_adjustment(0.0));
-        set_video_adjustment_from_ui(&reset_state, adjustment, 0.0, &reset_toast);
+        if let Some(value) =
+            set_video_adjustment_from_ui(&reset_state, adjustment, 0.0, &reset_toast)
+        {
+            reset_scale.set_value(value);
+            reset_value.set_text(&format_video_adjustment(value));
+        }
     });
 
     row.append(&scale);
     row
 }
 
-pub(crate) fn set_video_adjustment_from_ui(
+fn video_settings_policy(state: &PlayerState) -> DecoderPolicy {
+    DecoderPolicy::new(
+        okp_core::app::Platform::Linux,
+        configured_linux_renderer_mode().mpv_hwdec_override(),
+        &configured_raw_mpv_options(&state.settings),
+    )
+}
+
+fn video_settings_view(state: &PlayerState) -> video::VideoSettingsView {
+    video_settings_policy(state).view(Some(&state.settings), &VideoSignal::default())
+}
+
+fn apply_video_settings_edit(
+    state: &mut PlayerState,
+    edit: VideoSettingsEdit,
+) -> Result<(), String> {
+    let policy = video_settings_policy(state);
+    let PlayerState {
+        settings,
+        mpv,
+        hwdec_guard,
+        ..
+    } = state;
+    let outcome = policy.edit(settings, edit, |resolved| {
+        match resolved {
+            VideoEngineEdit::HardwareDecoder(plan) => {
+                if let Some(mpv) = mpv {
+                    mpv.set_hwdec(&plan.value)
+                        .map_err(|error| error.to_string())?;
+                }
+                *hwdec_guard = Some(HwdecGuard::new(plan.source));
+            }
+            VideoEngineEdit::PictureAdjustment(adjustment, value) => {
+                if let Some(mpv) = mpv {
+                    mpv.set_picture_adjustment(adjustment, value)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    });
+    match outcome.result {
+        okp_session::protocol::DispatchResult::Rejected { message, .. } => Err(message),
+        _ => Ok(()),
+    }
+}
+
+fn set_video_adjustment_from_ui(
     state: &Rc<RefCell<PlayerState>>,
-    adjustment: VideoAdjustment,
+    adjustment: PictureAdjustment,
     value: f64,
     status_toast: &StatusToast,
-) {
-    let (stored_value, save_ok) = {
-        let mut state = state.borrow_mut();
-        adjustment.write(&mut state.settings, value);
-        let save_ok = if let Err(error) = state.settings.save() {
-            eprintln!("Failed to save video adjustment: {error}");
-            false
-        } else {
-            true
-        };
-        (adjustment.read(&state.settings), save_ok)
-    };
-
-    let live_result = {
-        let state = state.borrow();
-        state
-            .mpv
-            .as_ref()
-            .map(|mpv| adjustment.apply(mpv, stored_value))
-    };
-
-    match live_result {
-        Some(Err(error)) => {
-            eprintln!("Failed to update video adjustment: {error}");
-            status_toast.show("Could not update video adjustment");
-        }
-        _ if !save_ok => status_toast.show("Could not save video adjustment"),
-        _ => {}
+) -> Option<f64> {
+    let mut state = state.borrow_mut();
+    let edit = VideoSettingsEdit::SetPictureAdjustment { adjustment, value };
+    if let Err(message) = apply_video_settings_edit(&mut state, edit) {
+        eprintln!("Failed to update video adjustment: {message}");
+        status_toast.show("Could not update video adjustment");
+        return None;
     }
+    Some(adjustment.value(state.settings.video_adjustments()))
 }
 
 pub(crate) fn format_video_adjustment(value: f64) -> String {
@@ -1399,59 +1431,34 @@ pub(crate) fn settings_hwdec_row(
     text.append(&detail);
     row.append(&text);
 
-    let enabled = state.borrow().settings.hardware_decode_enabled();
+    let view = video_settings_view(&state.borrow());
+    let enabled = view.hardware_decode_enabled;
     let state_label = gtk::Label::new(Some(if enabled { "On" } else { "Off" }));
     state_label.add_css_class("okp-settings-state-pill");
     state_label.set_valign(gtk::Align::Center);
     row.append(&state_label);
 
     let toggle = settings_switch_button(enabled, "Hardware decode");
+    toggle.set_sensitive(view.hardware_decode_editable);
     let switch_state = Rc::clone(&state);
     let switch_toast = Rc::clone(&status_toast);
     let switch_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
-        set_settings_switch_active(button, enabled);
-        let (plan, save_ok) = {
-            let mut state = switch_state.borrow_mut();
-            state.settings.set_hardware_decode_enabled(enabled);
-            let save_ok = if let Err(error) = state.settings.save() {
-                eprintln!("Failed to save hardware decode setting: {error}");
-                false
-            } else {
-                true
-            };
-            let raw_mpv_options = configured_raw_mpv_options(&state.settings);
-            let plan = configured_hwdec_plan(&state.settings, &raw_mpv_options);
-            (plan, save_ok)
-        };
-
-        switch_label.set_text(if enabled { "On" } else { "Off" });
-
-        // Re-arm the guard: turning hardware decoding back on must be able to
-        // catch a stall again, and turning it off must not leave a guard that
-        // could fight the user's choice (issue #675).
-        let live_result = {
-            let mut state = switch_state.borrow_mut();
-            state.hwdec_guard = Some(HwdecGuard::new(plan.source));
-            state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.set_hwdec(plan.value.as_str()))
-        };
-
-        match live_result {
-            Some(Err(error)) => {
-                eprintln!("Failed to update hardware decode: {error}");
-                switch_toast.show("Could not update hardware decode");
-            }
-            _ if !save_ok => switch_toast.show("Could not save hardware decode setting"),
-            _ => switch_toast.show(if enabled {
-                "Hardware decode on"
-            } else {
-                "Hardware decode off"
-            }),
+        let edit = VideoSettingsEdit::SetHardwareDecode { enabled };
+        if let Err(message) = apply_video_settings_edit(&mut switch_state.borrow_mut(), edit) {
+            eprintln!("Failed to update hardware decode: {message}");
+            switch_toast.show("Could not update hardware decode");
+            return;
         }
+
+        set_settings_switch_active(button, enabled);
+        switch_label.set_text(if enabled { "On" } else { "Off" });
+        switch_toast.show(if enabled {
+            "Hardware decode on"
+        } else {
+            "Hardware decode off"
+        });
     });
     row.append(&toggle);
 
@@ -1459,7 +1466,7 @@ pub(crate) fn settings_hwdec_row(
 }
 
 pub(crate) fn settings_hdr_handling_row() -> gtk::Box {
-    let handling = LINUX_HDR_HANDLING;
+    let handling = video::HDR_HANDLING;
     eprintln!(
         "video capability: hdr={} controls={}",
         handling.key(),

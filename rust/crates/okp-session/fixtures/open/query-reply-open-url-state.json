@@ -4,7 +4,7 @@
     "open_url_state": {
       "state": {
         "yt_dlp_available": true,
-        "yt_dlp_hint": "YouTube links open via yt-dlp.",
+        "yt_dlp_hint": "Web page links (YouTube, X and others) open via yt-dlp.",
         "placeholder": "https://example.com/video.mkv"
       }
     }

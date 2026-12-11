@@ -1456,6 +1456,31 @@ fn media_info_hdr_handling_is_reserved_only_for_hdr_sources() {
 }
 
 #[test]
+#[ignore = "needs a display server"]
+fn video_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let row = settings_hwdec_row(state, Rc::new(StatusToast::new()));
+        let switches = descendants_with_class(row.upcast_ref(), "okp-settings-switch");
+        let toggle = switches[0].downcast_ref::<gtk::Button>().unwrap();
+        assert!(toggle.has_css_class("is-active"));
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        toggle.emit_clicked();
+
+        assert!(!toggle.has_css_class("is-active"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["video"]["hwdec"], "no");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
+}
+
+#[test]
 fn hdr_settings_reservation_has_no_toggle_or_action() {
     let source = include_str!("settings_pages.rs");
     let function = source
@@ -2101,6 +2126,35 @@ fn mpris_rate_setter_maps_to_supported_speed_range() {
     assert_eq!(mpris_rate_to_mpv_speed(9.0), Some(4.0));
     assert_eq!(mpris_rate_to_mpv_speed(f64::NAN), None);
     assert_eq!(mpris_rate_to_mpv_speed(f64::INFINITY), None);
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn advanced_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let section = settings_raw_mpv_section(state, Rc::new(StatusToast::new()));
+        let editors = descendants_with_class(section.upcast_ref(), "okp-mpv-conf-editor");
+        let editor = editors[0].downcast_ref::<gtk::TextView>().unwrap();
+        editor.buffer().set_text("profile=gpu-hq");
+        let apply = descendants_with_class(section.upcast_ref(), "okp-settings-button")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Apply"))
+            .expect("Apply button");
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        apply.emit_clicked();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["advanced"]["mpv_conf"], "profile=gpu-hq");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
 }
 
 #[test]
@@ -4774,6 +4828,31 @@ fn missing_sidecar_resolves_to_an_empty_document_for_the_empty_state() {
 }
 
 #[test]
+#[ignore = "needs a display server"]
+fn audio_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let row = settings_audio_normalization_row(state, Rc::new(StatusToast::new()));
+        let switches = descendants_with_class(row.upcast_ref(), "okp-settings-switch");
+        let toggle = switches[0].downcast_ref::<gtk::Button>().unwrap();
+        assert!(!toggle.has_css_class("is-active"));
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        toggle.emit_clicked();
+
+        assert!(toggle.has_css_class("is-active"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["audio"]["normalization"], true);
+        assert_eq!(saved["extension"]["keep"], true);
+    });
+}
+
+#[test]
 fn audio_device_restore_skips_auto_or_blank_devices() {
     assert!(!should_restore_audio_device(""));
     assert!(!should_restore_audio_device("  "));
@@ -4792,18 +4871,6 @@ fn audio_device_restore_retry_is_bounded() {
     assert_eq!(pending.attempts, 2);
 
     assert_eq!(next_audio_device_restore_retry(pending, 3), None);
-}
-
-#[test]
-fn playlist_save_path_adds_default_extension_only_when_missing() {
-    assert_eq!(
-        playlist_save_path(PathBuf::from("/tmp/OK Player Playlist")).as_path(),
-        Path::new("/tmp/OK Player Playlist.m3u")
-    );
-    assert_eq!(
-        playlist_save_path(PathBuf::from("/tmp/list.m3u8")).as_path(),
-        Path::new("/tmp/list.m3u8")
-    );
 }
 
 #[test]
@@ -5142,6 +5209,31 @@ fn a_launch_applied_later_holds_the_next_launch_until_it_completes() {
     let after_deadline = Instant::now() + deadline * 3;
     run_main_context_until(&context, || Instant::now() >= after_deadline);
     assert_eq!(state.borrow().source_generation, 2);
+}
+
+#[test]
+fn completing_a_launch_removes_its_main_context_deadline() {
+    let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK.lock().unwrap();
+    let context = glib::MainContext::default();
+    let _context_guard = context.acquire().unwrap();
+    let (_root, paths, state, delivery) = idle_player_with_launch_queue(&["A.mkv"]);
+    let held = hold_launch_request(
+        &delivery,
+        &state,
+        forwarded_launch(&paths[0]),
+        Duration::from_secs(60),
+    );
+    let deadline = context
+        .find_source_by_id(state.borrow().launch_deadline.as_ref().unwrap())
+        .expect("a pending launch has an attached deadline");
+
+    complete_held_launch_request(&delivery, &state, held);
+
+    assert!(delivery.borrow().is_idle());
+    assert!(
+        deadline.is_destroyed(),
+        "a completed launch must leave no thread-local callback on the main context"
+    );
 }
 
 #[test]
@@ -10463,8 +10555,8 @@ fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
     // #993: Welcome (the Recents shelf and Continue watching) and History used to re-read the
-    // history on every 200 ms engine poll. They rebuild on the session history's `changed`
-    // event now, and a change the history has not announced yet does not show.
+    // history on every 200 ms engine poll. Keep the other refresh inputs fixed while
+    // checking that the session's `changed` event is what reveals a new row.
     on_gtk_thread(|| {
         let root = tempfile::tempdir().expect("temporary history directory");
         let media = root.path().join("Episode.mkv");
@@ -10479,24 +10571,29 @@ fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
         let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
         window.set_child(Some(surface.widget()));
         window.present();
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
-        settle_main_loop(20);
+        let mut inputs = IdleInputs::now(&state.borrow());
+        let refresh =
+            |inputs| surface.refresh_for_inputs(&window, &state, Rc::clone(&toast), inputs);
+        refresh(inputs);
         let shelf = || surface.model.borrow().clone();
         assert_eq!(shelf(), Some(okp_core::recents_shelf::WelcomeShelf::Empty));
 
+        let record = |position| {
+            state.borrow_mut().history.record_source_with_title(
+                &PlaylistItem::Local(media.clone()),
+                position,
+                600.0,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+        };
         // Recorded, not yet handed to the writer: no event, so the poll leaves Welcome alone.
-        state.borrow_mut().history.record_source_with_title(
-            &PlaylistItem::Local(media.clone()),
-            120.0,
-            600.0,
-            false,
-            false,
-            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
-        );
+        record(120.0);
         assert!(!history::report_history_events(
             state.borrow_mut().history.poll_events()
         ));
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        refresh(inputs);
         assert_eq!(
             shelf(),
             Some(okp_core::recents_shelf::WelcomeShelf::Empty),
@@ -10508,15 +10605,24 @@ fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
         if history::report_history_events(state.borrow_mut().history.poll_events()) {
             surface.mark_stale();
         }
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
-        settle_main_loop(20);
-        match shelf() {
-            Some(okp_core::recents_shelf::WelcomeShelf::Items(items)) => {
+        refresh(inputs);
+        let item = || match shelf() {
+            Some(okp_core::recents_shelf::WelcomeShelf::Items(mut items)) => {
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0].source(), PlaylistItem::Local(media));
+                items.pop().unwrap()
             }
-            other => panic!("Continue watching after `changed`: {other:?}"),
-        }
+            other => panic!("Continue watching should list the episode: {other:?}"),
+        };
+        assert_eq!(item().source(), PlaylistItem::Local(media.clone()));
+        assert_eq!(item().position, 120.0);
+
+        // The independent minute refresh still rebuilds even without a history event.
+        record(180.0);
+        refresh(inputs);
+        assert_eq!(item().position, 120.0);
+        inputs.minute += 1;
+        refresh(inputs);
+        assert_eq!(item().position, 180.0);
         window.close();
     });
 }
