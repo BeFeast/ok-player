@@ -527,9 +527,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusLayer.show(toast: error)
         }
         if verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
-            settings.updates.available = { [weak self] offer in
-                self?.statusLayer.show(toast: "OK Player build \(offer.build) is available in Settings → Updates.")
-            }
+            settings.updates.notice = { [weak self] text in self?.statusLayer.show(toast: text) }
             settings.updates.start()
         }
         if let verification {

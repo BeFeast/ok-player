@@ -161,6 +161,10 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchResult] = &[
         page: SettingsPage::Updates,
     },
     SettingsSearchResult {
+        label: "Automatic updates",
+        page: SettingsPage::Updates,
+    },
+    SettingsSearchResult {
         label: "Check for updates",
         page: SettingsPage::Updates,
     },
