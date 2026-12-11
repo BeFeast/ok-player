@@ -39,10 +39,12 @@ use okp_core::youtube_access::{
     self, AccessMaterial, AccessStep, PoToken, PoTokenCache, RecoveryOutcome, SignInOffer,
     StreamCheck, WebCookie,
 };
+use okp_core::youtube_direct::GuestPlayer;
 
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+type ResolveGuest = Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
 
 /// How long the resolver waits for the shell to answer a request before it
 /// goes on without that step.
@@ -102,6 +104,7 @@ struct Served {
     generation: u64,
     original_url: String,
     format: String,
+    guest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,10 @@ pub struct SessionUrlResolver {
     generation: u64,
     active: Option<ActiveResolution>,
     prefetch: Option<Prefetch>,
+    resolve_guest: Option<ResolveGuest>,
+    guest_result: Option<Receiver<(Job, ResolvedUrlStream)>>,
+    guest_started: bool,
+    guest_metadata: Option<ResolvedUrlStream>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
     notify: Notify,
     /// A completion decided on the session's thread (a shell answer ended the chain).
@@ -140,8 +147,9 @@ pub struct SessionUrlResolver {
     /// The check of the kept stream the current open started with, done
     /// alongside playback: the generation it belongs to and what YouTube said.
     check_inbox: Arc<Mutex<Option<(u64, StreamCheck)>>>,
-    /// The page the next [`Self::start`] resolves afresh, skipping the cache.
-    retry_hint: Option<String>,
+    /// The page the next start opens without the guest race. For a refused
+    /// cached stream, skip the resolved-stream cache as well.
+    retry_hint: Option<(String, bool)>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -159,6 +167,10 @@ impl SessionUrlResolver {
             generation: 0,
             active: None,
             prefetch: None,
+            resolve_guest: None,
+            guest_result: None,
+            guest_started: false,
+            guest_metadata: None,
             inbox: Arc::new(Mutex::new(None)),
             notify,
             ready: None,
@@ -216,6 +228,13 @@ impl SessionUrlResolver {
     /// The data directory the player's own `yt-dlp` copy lives under.
     pub fn set_data_dir(&mut self, data_dir: Option<PathBuf>) {
         self.data_dir = data_dir;
+    }
+
+    /// Enable direct guest playback for a session whose engine can apply
+    /// extractor metadata after playback has begun.
+    pub(crate) fn enable_guest_start(&mut self) {
+        let guest = GuestPlayer::default();
+        self.resolve_guest = Some(Arc::new(move |url, control| guest.resolve(url, control)));
     }
 
     /// Where the temporary sign-in cookies file is written (the system's
@@ -379,7 +398,9 @@ impl SessionUrlResolver {
     /// or a wait for the shell's PO token or cookies.
     #[must_use]
     pub fn is_resolving(&self) -> bool {
-        self.active.is_some() || self.pending.is_some() || self.ready.is_some()
+        (self.active.is_some() && !self.guest_started)
+            || self.pending.is_some()
+            || self.ready.is_some()
     }
 
     /// Resolve the single YouTube URL currently in the open dialog. The
@@ -465,15 +486,15 @@ impl SessionUrlResolver {
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
         let page = resolved_stream_cache::page_key(&original_url);
-        let retry = self.retry_hint.take().is_some_and(|hinted| hinted == page);
-        let kept = if self.private || retry {
+        let retry = self.retry_hint.take().filter(|(hinted, _)| hinted == &page);
+        let kept = if self.private || retry.as_ref().is_some_and(|(_, fresh)| *fresh) {
             None
         } else {
             self.streams.get(&original_url, &format, unix_now())
         };
         let prefetch = self.prefetch.take().and_then(|prefetch| {
             if !self.private
-                && !retry
+                && retry.is_none()
                 && kept.is_none()
                 && prefetch.url == original_url
                 && prefetch.format == format
@@ -497,6 +518,17 @@ impl SessionUrlResolver {
             asked_po_token: false,
             asked_cookies: false,
         };
+        let race_guest = !self.private
+            && retry.is_none()
+            && self.config.mode == UrlResolverMode::System
+            && self
+                .mpv_options
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
+            && job.video_id.is_some()
+            && kept.is_none()
+            && prefetch.is_none();
+        let guest_job = race_guest.then(|| job.clone());
         self.spawn_with(
             job,
             AccessStep::Default,
@@ -507,6 +539,34 @@ impl SessionUrlResolver {
             kept,
             prefetch,
         );
+        if let Some(guest_job) = guest_job
+            && let Some(active) = &self.active
+        {
+            self.start_guest(guest_job, Arc::clone(&active.control));
+        }
+    }
+
+    fn start_guest(&mut self, job: Job, control: Arc<ResolveControl>) {
+        let Some(resolve) = self.resolve_guest.clone() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let notify = Arc::clone(&self.notify);
+        let worker = thread::Builder::new()
+            .name("okp-youtube-guest".to_owned())
+            .spawn(move || {
+                if let Some(stream) = resolve(&job.original_url, &control)
+                    && !control.is_cancelled()
+                    && youtube_access::probe_stream(&stream) == StreamCheck::Served
+                    && !control.is_cancelled()
+                    && sender.send((job, stream)).is_ok()
+                {
+                    notify();
+                }
+            });
+        if worker.is_ok() {
+            self.guest_result = Some(receiver);
+        }
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
@@ -623,6 +683,9 @@ impl SessionUrlResolver {
         self.pending = None;
         self.ready = None;
         self.served = None;
+        self.guest_result = None;
+        self.guest_started = false;
+        self.guest_metadata = None;
         self.check_inbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -642,6 +705,7 @@ impl SessionUrlResolver {
     /// Collect the completed resolution if it still belongs to the active generation.
     pub fn poll(&mut self) -> Option<ResolveCompletion> {
         if let Some(ready) = self.ready.take() {
+            self.guest_result = None;
             return Some(ready);
         }
         if let Some(pending) = &self.pending
@@ -657,7 +721,20 @@ impl SessionUrlResolver {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.take()
-        }?;
+        };
+        let Some(result) = result else {
+            let (job, stream) = self.guest_result.as_ref()?.try_recv().ok()?;
+            self.guest_result = None;
+            self.guest_started = true;
+            self.pending = None;
+            self.served = Some(Served {
+                generation: self.generation,
+                original_url: job.original_url.clone(),
+                format: job.format.clone(),
+                guest: true,
+            });
+            return Some(completion(self.generation, &job, Ok(stream)));
+        };
         if result.generation != self.generation {
             return None;
         }
@@ -689,6 +766,12 @@ impl SessionUrlResolver {
                 cookies: outcome.rotated_cookies,
             });
         }
+        if self.guest_started {
+            // The guest stream is already playing. Keep the extractor's full
+            // result for metadata, or stay on the direct stream on error.
+            self.guest_metadata = outcome.result.ok();
+            return None;
+        }
         match outcome.result {
             Err(UrlResolveError::BotWall { .. }) => {
                 if outcome.tried.contains(&AccessStep::PoToken)
@@ -699,10 +782,21 @@ impl SessionUrlResolver {
                 }
                 // A bot wall may mean the extractor is behind: look for a release.
                 self.check_managed(managed_tools::BOT_WALL_RECHECK);
-                self.advance(generation, job)
+                let completion = self.advance(generation, job);
+                if completion.is_some() {
+                    self.guest_result = None;
+                }
+                completion
             }
-            other => Some(completion(generation, &job, other)),
+            other => {
+                self.guest_result = None;
+                Some(completion(generation, &job, other))
+            }
         }
+    }
+
+    pub(crate) fn take_guest_metadata(&mut self) -> Option<ResolvedUrlStream> {
+        self.guest_metadata.take()
     }
 
     /// Remember the kept stream this open starts with and check, alongside
@@ -712,6 +806,7 @@ impl SessionUrlResolver {
             generation,
             original_url: job.original_url.clone(),
             format: job.format.clone(),
+            guest: false,
         });
         if job.video_id.is_none() {
             return;
@@ -762,8 +857,13 @@ impl SessionUrlResolver {
 
     fn retry_served(&mut self) -> Option<String> {
         let served = self.served.take()?;
-        self.streams.remove(&served.original_url, &served.format);
-        self.retry_hint = Some(resolved_stream_cache::page_key(&served.original_url));
+        if !served.guest {
+            self.streams.remove(&served.original_url, &served.format);
+        }
+        self.retry_hint = Some((
+            resolved_stream_cache::page_key(&served.original_url),
+            !served.guest,
+        ));
         Some(served.original_url)
     }
 
@@ -959,5 +1059,77 @@ fn unix_now() -> u64 {
 impl Drop for SessionUrlResolver {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_can_open_first_and_full_result_supplies_metadata_and_fallback() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800","chapters":[{"start_time":0,"title":"Opening"}]}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.resolve_guest = Some(Arc::new(|url, _| {
+            url_resolver::parse_yt_dlp_json(
+                r#"{"title":"Guest","duration":50,"url":"http://127.0.0.1:9/guest.mp4"}"#,
+                url,
+            )
+            .ok()
+        }));
+        resolver.start(executable.clone(), url.to_owned(), Some(2.0), 17);
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.request_id, 17);
+        assert_eq!(guest.resume_from, Some(2.0));
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert!(!resolver.is_resolving(), "guest playback can progress");
+
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        let metadata = wait_for(|| {
+            assert!(
+                resolver.poll().is_none(),
+                "metadata must not reopen playback"
+            );
+            resolver.take_guest_metadata()
+        });
+        assert_eq!(metadata.chapters[0].title.as_deref(), Some("Opening"));
+
+        assert!(resolver.retry_after_engine_failure(url));
+        resolver.start(executable, url.to_owned(), Some(4.0), 18);
+        let fallback = wait_for(|| resolver.poll());
+        assert_eq!(fallback.resume_from, Some(4.0));
+        assert_eq!(fallback.outcome.unwrap().title.as_deref(), Some("Full"));
+        let calls = fs::read_to_string(directory.path().join("invocations")).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "reuse the parallel extractor result"
+        );
+    }
+
+    fn wait_for<T>(mut result: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = result() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "resolve did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

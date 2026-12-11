@@ -177,6 +177,7 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by `yt-dlp` for the current resolved URL.
     resolved_title: Option<String>,
+    resolved_resume_from: Option<f64>,
     /// True when `yt-dlp` marked the current resolved URL as a live stream.
     resolved_is_live: bool,
     /// Ordered off-thread `ok-player://` link validator and sanitized handoff tracker.
@@ -325,6 +326,11 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
+        if config.app.platform == okp_core::app::Platform::MacOs {
+            lock(&session.shared.state)
+                .url_resolver
+                .enable_guest_start();
+        }
         session.commands = Mutex::new(commands);
         session.decoder_policy = decoder_policy;
         session.advanced_config = Mutex::new(advanced);
@@ -535,6 +541,7 @@ impl Session {
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
                 resolved_engine_url: None,
                 resolved_title: None,
+                resolved_resume_from: None,
                 resolved_is_live: false,
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
@@ -3000,6 +3007,7 @@ impl State {
     fn clear_resolved_url(&mut self) {
         self.resolved_engine_url = None;
         self.resolved_title = None;
+        self.resolved_resume_from = None;
         self.resolved_is_live = false;
     }
 
@@ -3010,6 +3018,17 @@ impl State {
         let completion = self.url_resolver.poll();
         for event in self.url_resolver.take_access_events() {
             self.queue.push(Event::YoutubeAccess { event });
+        }
+        if self.machine.machine().status().is_active()
+            && let Some(metadata) = self.url_resolver.take_guest_metadata()
+            && matches!(self.machine.machine().snapshot().source.as_ref(),
+                Some(PlaylistItem::Url(url)) if url == &metadata.original_url)
+        {
+            if !metadata.chapters.is_empty() {
+                engine.apply_resolved_chapters(&metadata.chapters);
+            }
+            self.url_posters
+                .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
         }
         let Some(completion) = completion else {
             return;
@@ -3033,10 +3052,18 @@ impl State {
                     .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                 self.resolved_engine_url = Some(resolved.media_url.clone());
                 self.resolved_title = resolved.title.clone();
+                self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
                 match engine.forward_resolved_url(&resolved, completion.resume_from) {
                     Ok(entry) => {
                         self.load = entry;
+                    }
+                    Err(_)
+                        if self
+                            .url_resolver
+                            .retry_after_engine_failure(&completion.original_url) =>
+                    {
+                        self.reopen_with_fresh_stream(engine, completion.original_url);
                     }
                     Err(message) => {
                         let diagnostic =
@@ -3338,7 +3365,10 @@ impl State {
         {
             return;
         }
-        let resume_from = snapshot.time_pos.filter(|position| *position > 1.0);
+        let resume_from = snapshot
+            .time_pos
+            .filter(|position| *position > 1.0)
+            .or(self.resolved_resume_from);
         let command = Command::Open {
             source: MediaSource {
                 kind: SourceKind::Url,
