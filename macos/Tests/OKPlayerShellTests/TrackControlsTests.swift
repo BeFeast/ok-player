@@ -306,6 +306,10 @@ final class TrackControlsTests: XCTestCase {
     func testTrackKeysSkipDisabledSecondaryRowsAndTabToAdjustments() throws {
         let rig = try PlayerRig(controls: controls, commands: commands)
         defer { rig.close() }
+        // Production routes keys through the app monitor before the player
+        // shortcuts. The window callback alone must not make this test pass.
+        rig.window.inputRouter = PlayerInputRouter(commands: commands, context: CommandPopover(commands: commands))
+        rig.window.onPlayerInput = nil
         var subtitles = SubtitleSettingsView.default
         subtitles.hasMedia = true
         subtitles.primaryTracks = [TrackChoice(id: 1, label: "English", selected: true)]
@@ -317,14 +321,14 @@ final class TrackControlsTests: XCTestCase {
         controls.querySubtitles = { subtitles }
         controls.sessionChanged(SessionSnapshot(status: .paused))
         controls.subtitleButton.performClick(nil)
-        rig.window.sendEvent(try rig.key("\u{f701}", keyCode: 125))
+        NSApp.sendEvent(try rig.key("\u{f701}", keyCode: 125))
         XCTAssertTrue(dispatched.isEmpty)
-        rig.window.sendEvent(try rig.key("\r", keyCode: 36))
+        NSApp.sendEvent(try rig.key("\r", keyCode: 36))
         XCTAssertEqual(dispatched, [.subtitles(action: .selectSecondary(id: 2))])
-        rig.window.sendEvent(try rig.key("\t", keyCode: 48))
-        rig.window.sendEvent(try rig.key("\r", keyCode: 36))
+        NSApp.sendEvent(try rig.key("\t", keyCode: 48))
+        NSApp.sendEvent(try rig.key("\r", keyCode: 36))
         XCTAssertEqual(invoked, [TrackMenus.delayBack])
-        rig.window.sendEvent(try rig.key("\u{1b}", keyCode: WindowKeys.escapeKeyCode))
+        NSApp.sendEvent(try rig.key("\u{1b}", keyCode: WindowKeys.escapeKeyCode))
         XCTAssertFalse(controls.isPopoverShown)
         XCTAssertTrue(rig.window.firstResponder === rig.video)
     }

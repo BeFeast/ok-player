@@ -2,7 +2,7 @@ import AppKit
 
 /// A light switcher over video in either player appearance.
 final class TrackPanel: PalettePanel {
-    private let scroll = NSScrollView()
+    private let scroll = TrackPanelScrollView()
     private let contents = TrackPanelContents()
     private let title = NSTextField(labelWithString: "")
     private var hint: NSTextField?
@@ -194,6 +194,14 @@ final class TrackPanel: PalettePanel {
         contents.setFrameSize(NSSize(width: scroll.contentSize.width, height: contents.frame.height))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: origin))
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+}
+
+private final class TrackPanelScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        // Wheels without gesture phases do not send didEndLiveScroll.
+        if event.phase.isEmpty && event.momentumPhase.isEmpty { superview?.needsLayout = true }
     }
 }
 
