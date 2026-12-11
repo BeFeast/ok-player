@@ -51,6 +51,10 @@ final class TrackControls: NSObject {
     private(set) var searchPanel: SubtitleSearchPanel?
     private(set) var panelKind: TrackKind?
     private var panelAnchor: NSLayoutConstraint?
+    private var subtitleKeys: Any? {
+        willSet { if let subtitleKeys { NSEvent.removeMonitor(subtitleKeys) } }
+    }
+    private weak var previousResponder: NSResponder?
     private weak var osc: TransportOverlay?
     /// The registry command whose readout is showing.
     private var readoutCommand: String?
@@ -79,6 +83,10 @@ final class TrackControls: NSObject {
             // focus, and Space would click it again instead of pausing.
             button.refusesFirstResponder = true
         }
+    }
+
+    deinit {
+        if let subtitleKeys { NSEvent.removeMonitor(subtitleKeys) }
     }
 
     /// Put the two track buttons next to the other trailing transport controls,
@@ -362,6 +370,7 @@ final class TrackControls: NSObject {
         if panelKind == kind { dismissPopover(); return }
         osc.dismissVolume()
         osc.noteActivity()
+        if panelKind == nil { previousResponder = window.firstResponder }
         window.makeFirstResponder(osc.focusReturn)
         panelKind = kind
         updateButtonTint()
@@ -369,7 +378,23 @@ final class TrackControls: NSObject {
                      subtitles: kind == .subtitle ? querySubtitles?() : nil,
                      secondaryGuardDisabled: verifySecondaryGuardDisabled)
         panelAnchor?.isActive = false
-        let anchor = panel.centerXAnchor.constraint(equalTo: button.centerXAnchor)
+        let anchor: NSLayoutConstraint
+        if kind == .subtitle {
+            // Grow away from centred captions. The existing window insets clamp
+            // the outer edge, keeping the trigger under the panel on short bars.
+            let onRight = button.convert(button.bounds, to: osc).midX >= osc.bounds.midX
+            anchor = onRight ? panel.leadingAnchor.constraint(equalTo: button.leadingAnchor)
+                : panel.trailingAnchor.constraint(equalTo: button.trailingAnchor)
+            // The player router would otherwise turn arrows into playback commands
+            // before the first responder sees them. Only monitor this open panel.
+            subtitleKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, event.window === window else { return event }
+                return self.handleWindowInput(event) ? nil : event
+            }
+        } else {
+            subtitleKeys = nil
+            anchor = panel.centerXAnchor.constraint(equalTo: button.centerXAnchor)
+        }
         anchor.priority = .defaultHigh
         anchor.isActive = true
         panelAnchor = anchor
@@ -394,7 +419,15 @@ final class TrackControls: NSObject {
         if let target = event.window, target !== window { return false }
         switch event.type {
         case .keyDown:
-            return event.keyCode == WindowKeys.escapeKeyCode && dismissPopover()
+            guard window.attachedSheet == nil, let press = KeyPress(event: event),
+                  !PlayerInputRouter.isTextInput(window.firstResponder) else { return false }
+            if press.key == "Escape", press.modifiers == ShortcutModifiers() {
+                return press.isRepeat || dismissPopover()
+            }
+            guard panelKind == .subtitle,
+                  window.firstResponder === osc?.focusReturn || window.firstResponder is TrackPanelButton
+            else { return false }
+            return panel.handleKey(press)
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             let point = event.window == nil ? window.convertPoint(fromScreen: event.locationInWindow)
                 : event.locationInWindow
@@ -424,7 +457,18 @@ final class TrackControls: NSObject {
 
     @discardableResult
     func dismissPopover() -> Bool {
-        guard panelKind != nil else { return false }
+        guard let kind = panelKind else { return false }
+        subtitleKeys = nil
+        if kind == .subtitle, let window,
+           window.firstResponder === osc?.focusReturn || window.firstResponder is TrackPanelButton {
+            if let previous = previousResponder as? NSView, previous.window === window,
+               !previous.isHiddenOrHasHiddenAncestor, previous.acceptsFirstResponder {
+                window.makeFirstResponder(previous)
+            } else {
+                window.makeFirstResponder(osc?.focusReturn)
+            }
+        }
+        previousResponder = nil
         panelKind = nil
         updateButtonTint()
         panel.isHidden = true
