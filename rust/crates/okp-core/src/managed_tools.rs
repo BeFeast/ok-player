@@ -11,10 +11,16 @@
 //! Each tool is the official release binary for this platform, kept in the
 //! player's data directory, verified against the release's published SHA-256,
 //! staged next to its target and renamed into place, so a failed or tampered
-//! download never replaces a working copy. The player checks for a new release
-//! on a schedule ([`CHECK_INTERVAL`]) and after a bot-wall failure
-//! ([`BOT_WALL_RECHECK`]). Discovery prefers the managed `yt-dlp` over `PATH`
-//! (`url_resolver`); an explicit executable path still wins over both.
+//! download never replaces a working copy. On macOS `yt-dlp` is the unpacked
+//! ("onedir") build, `yt-dlp_macos.zip`: the single-file `yt-dlp_macos`
+//! unpacks its whole Python runtime to a temporary folder on every run, which
+//! measured about 5.9 s before `--version` printed, against 0.2 s for the
+//! unpacked build, and so made every YouTube open wait that long.
+//!
+//! The player checks for a new release on a schedule ([`CHECK_INTERVAL`]) and
+//! after a bot-wall failure ([`BOT_WALL_RECHECK`]). Discovery prefers the
+//! managed `yt-dlp` over `PATH` (`url_resolver`); an explicit executable path
+//! still wins over both.
 //!
 //! The network is behind [`ReleaseSource`], so install, verification and
 //! schedule are tested without one.
@@ -37,6 +43,15 @@ pub const BOT_WALL_RECHECK: Duration = Duration::from_secs(60 * 60);
 /// The largest download the player accepts for one tool.
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The most an unpacked directory release may hold.
+pub const MAX_UNPACKED_BYTES: u64 = 768 * 1024 * 1024;
+
+/// Under a [`Packaging::ZipDir`] tool's folder: the unpacked releases, and the
+/// link naming the one in use.
+#[cfg_attr(not(unix), allow(dead_code))]
+const RELEASES_DIR: &str = "releases";
+const CURRENT_LINK: &str = "current";
+
 const STATE_FILE: &str = "state.json";
 
 /// Where a release publishes the SHA-256 of its file.
@@ -55,6 +70,10 @@ pub enum Packaging {
     Binary,
     /// The asset is a zip holding the executable as `entry`.
     Zip { entry: &'static str },
+    /// The asset is a zip of a whole program directory (a PyInstaller
+    /// "onedir" build); `entry` is its executable. It is unpacked to
+    /// `releases/<digest>/` and `current` links to the release in use.
+    ZipDir { entry: &'static str },
 }
 
 /// One managed tool on this platform.
@@ -70,28 +89,32 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// `yt-dlp`'s standalone release binary for this platform.
+    /// `yt-dlp`'s standalone release for this platform.
     #[must_use]
     pub fn yt_dlp() -> Option<Self> {
-        let asset = if cfg!(target_os = "macos") {
-            "yt-dlp_macos"
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            "yt-dlp_linux"
-        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            "yt-dlp_linux_aarch64"
-        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            "yt-dlp.exe"
-        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            "yt-dlp_arm64.exe"
-        } else {
-            return None;
+        Self::yt_dlp_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// `yt-dlp`'s standalone release for `os` and `arch` (as
+    /// [`std::env::consts`] names them).
+    #[must_use]
+    pub fn yt_dlp_for(os: &str, arch: &str) -> Option<Self> {
+        let (asset, packaging) = match (os, arch) {
+            // The unpacked build: the single-file one spends seconds unpacking
+            // itself on every run (module docs).
+            ("macos", _) => ("yt-dlp_macos", Packaging::Binary),
+            ("linux", "x86_64") => ("yt-dlp_linux", Packaging::Binary),
+            ("linux", "aarch64") => ("yt-dlp_linux_aarch64", Packaging::Binary),
+            ("windows", "x86_64") => ("yt-dlp.exe", Packaging::Binary),
+            ("windows", "aarch64") => ("yt-dlp_arm64.exe", Packaging::Binary),
+            _ => return None,
         };
         Some(Self {
             name: "yt-dlp",
             base_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download",
             asset,
             checksums: Checksums::Manifest("SHA2-256SUMS"),
-            packaging: Packaging::Binary,
+            packaging,
         })
     }
 
@@ -220,6 +243,15 @@ impl ManagedTool {
     /// Where the executable lives once installed.
     #[must_use]
     pub fn executable_path(&self) -> PathBuf {
+        if let Packaging::ZipDir { entry } = self.spec.packaging {
+            return self.dir.join(CURRENT_LINK).join(entry);
+        }
+        self.single_file_path()
+    }
+
+    /// Where a single-file copy lives: [`Self::executable_path`] for every
+    /// packaging but [`Packaging::ZipDir`], whose tool kept one there before.
+    fn single_file_path(&self) -> PathBuf {
         let windows = self.spec.asset.ends_with(".exe")
             || matches!(self.spec.packaging, Packaging::Zip { entry } if entry.ends_with(".exe"));
         let name = if windows {
@@ -230,11 +262,24 @@ impl ManagedTool {
         self.dir.join(name)
     }
 
-    /// The installed executable, if there is one the player can run.
+    /// The installed executable, if there is one the player can run. Until a
+    /// [`Packaging::ZipDir`] release is unpacked, the single-file copy an
+    /// earlier version installed still runs.
     #[must_use]
     pub fn installed(&self) -> Option<PathBuf> {
         let path = self.executable_path();
-        crate::url_resolver::is_executable_file(&path).then_some(path)
+        if crate::url_resolver::is_executable_file(&path) {
+            return Some(path);
+        }
+        let legacy = self.single_file_path();
+        (matches!(self.spec.packaging, Packaging::ZipDir { .. })
+            && crate::url_resolver::is_executable_file(&legacy))
+        .then_some(legacy)
+    }
+
+    /// True when this release's own executable is in place (not a fallback).
+    fn current_installed(&self) -> bool {
+        crate::url_resolver::is_executable_file(&self.executable_path())
     }
 
     #[must_use]
@@ -259,7 +304,7 @@ impl ManagedTool {
     /// copy is missing, or the last check is `interval` old.
     #[must_use]
     pub fn check_due(&self, now: u64, interval: Duration) -> bool {
-        if self.installed().is_none() {
+        if !self.current_installed() {
             return true;
         }
         self.state()
@@ -293,7 +338,7 @@ impl ManagedTool {
     pub fn update(&self, source: &dyn ReleaseSource, now: u64) -> io::Result<UpdateOutcome> {
         let expected = self.expected_digest(source)?;
         let mut state = self.state();
-        if self.installed().is_some() && state.sha256.as_deref() == Some(expected.as_str()) {
+        if self.current_installed() && state.sha256.as_deref() == Some(expected.as_str()) {
             state.checked_at = Some(now);
             self.save_state(&state)?;
             return Ok(UpdateOutcome::UpToDate);
@@ -309,6 +354,13 @@ impl ManagedTool {
         let binary = match self.spec.packaging {
             Packaging::Binary => download,
             Packaging::Zip { entry } => unzip_entry(&download, entry)?,
+            Packaging::ZipDir { entry } => {
+                self.install_dir_release(&download, entry, &expected)?;
+                state.sha256 = Some(expected.clone());
+                state.checked_at = Some(now);
+                self.save_state(&state)?;
+                return Ok(UpdateOutcome::Installed { sha256: expected });
+            }
         };
         fs::create_dir_all(&self.dir)?;
         let mut staged = tempfile::Builder::new()
@@ -328,6 +380,135 @@ impl ManagedTool {
         state.checked_at = Some(now);
         self.save_state(&state)?;
         Ok(UpdateOutcome::Installed { sha256: expected })
+    }
+}
+
+impl ManagedTool {
+    /// Unpack a verified directory release beside the current one, then point
+    /// `current` at it in one rename. The release before stays on disk (a
+    /// resolve may still be running from it); older ones and a single-file
+    /// copy are removed.
+    #[cfg(unix)]
+    fn install_dir_release(&self, archive: &[u8], entry: &str, digest: &str) -> io::Result<()> {
+        let releases = self.dir.join(RELEASES_DIR);
+        fs::create_dir_all(&releases)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".unpack-")
+            .tempdir_in(&releases)?;
+        unzip_dir(archive, staging.path())?;
+        if !crate::url_resolver::is_executable_file(&staging.path().join(entry)) {
+            return Err(invalid(format!("the archive holds no executable {entry}")));
+        }
+        let name: String = digest.chars().take(16).collect();
+        let target = releases.join(&name);
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        let unpacked = staging.keep();
+        if let Err(error) = fs::rename(&unpacked, &target) {
+            let _ = fs::remove_dir_all(&unpacked);
+            return Err(error);
+        }
+        let previous = fs::read_link(self.dir.join(CURRENT_LINK))
+            .ok()
+            .and_then(|link| link.file_name().map(ToOwned::to_owned));
+        let link = tempfile::Builder::new()
+            .prefix(".current-")
+            .make_in(&self.dir, |path| {
+                std::os::unix::fs::symlink(Path::new(RELEASES_DIR).join(&name), path)
+            })?;
+        link.persist(self.dir.join(CURRENT_LINK))
+            .map_err(|error| error.error)?;
+        for old in fs::read_dir(&releases)?.filter_map(Result::ok) {
+            let file_name = old.file_name();
+            if file_name == name.as_str() || previous.as_deref() == Some(file_name.as_os_str()) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(old.path());
+        }
+        let legacy = self.single_file_path();
+        if legacy.is_file() {
+            let _ = fs::remove_file(legacy);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn install_dir_release(&self, _archive: &[u8], _entry: &str, _digest: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "directory releases are installed on Unix only",
+        ))
+    }
+}
+
+/// Unpack every file of `archive` under `into`, keeping each file's
+/// executable bit. Entries that would land outside `into`, links and
+/// archives larger than [`MAX_UNPACKED_BYTES`] are refused.
+#[cfg(unix)]
+fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(io::Error::other)?;
+    let mut total: u64 = 0;
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).map_err(io::Error::other)?;
+        let relative = file
+            .enclosed_name()
+            .ok_or_else(|| invalid(format!("unsafe path in the archive: {}", file.name())))?;
+        let path = into.join(relative);
+        if file.is_dir() {
+            fs::create_dir_all(&path)?;
+            continue;
+        }
+        if file.is_symlink() {
+            return Err(invalid(format!("link in the archive: {}", file.name())));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = fs::File::create(&path)?;
+        let budget = MAX_UNPACKED_BYTES.saturating_sub(total);
+        let written = io::copy(&mut file.by_ref().take(budget + 1), &mut out)?;
+        total += written;
+        if total > MAX_UNPACKED_BYTES {
+            return Err(invalid(format!(
+                "the archive unpacks to more than {MAX_UNPACKED_BYTES} bytes"
+            )));
+        }
+        let executable = file.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Run `executable --version` once, at most `timeout`, and ignore the result.
+/// The first run of a freshly unpacked release is slow on macOS (measured
+/// 7.5 s against 1.8 s for the next runs) while the system checks its files;
+/// a warm-up after install keeps that wait off the first open.
+pub fn warm_up(executable: &Path, timeout: Duration) {
+    let Ok(mut child) = std::process::Command::new(executable)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -554,6 +735,157 @@ mod tests {
         ]);
         assert!(refused.update(&missing, 5).is_err());
         assert!(refused.installed().is_none());
+    }
+
+    const ONEDIR: ToolSpec = ToolSpec {
+        name: "yt-dlp",
+        base_url: "https://releases.invalid/yt-dlp",
+        asset: "yt-dlp_macos.zip",
+        checksums: Checksums::Manifest("SHA2-256SUMS"),
+        packaging: Packaging::ZipDir {
+            entry: "yt-dlp_macos",
+        },
+    };
+
+    /// A onedir release: an executable that only works beside its
+    /// `_internal/` folder, as PyInstaller lays it out.
+    fn onedir_zip(version: &str) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let executable = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            let plain = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            writer.add_directory("_internal/", plain).unwrap();
+            writer.start_file("_internal/version.txt", plain).unwrap();
+            writer.write_all(version.as_bytes()).unwrap();
+            writer.start_file("yt-dlp_macos", executable).unwrap();
+            writer
+                .write_all(b"#!/bin/sh\ncat \"$(dirname \"$0\")/_internal/version.txt\"\n")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        buffer.into_inner()
+    }
+
+    fn onedir_release(archive: &[u8]) -> FakeRelease {
+        FakeRelease::new(&[
+            (
+                "SHA2-256SUMS",
+                format!("{}  yt-dlp_macos.zip\n", sha256sums::sha256_hex(archive)).into_bytes(),
+            ),
+            ("yt-dlp_macos.zip", archive.to_vec()),
+        ])
+    }
+
+    #[test]
+    fn macos_gets_the_unpacked_yt_dlp_build_and_others_keep_theirs() {
+        let mac = ToolSpec::yt_dlp_for("macos", "aarch64").expect("macOS release");
+        assert_eq!(mac.asset, "yt-dlp_macos.zip");
+        assert_eq!(
+            mac.packaging,
+            Packaging::ZipDir {
+                entry: "yt-dlp_macos"
+            }
+        );
+        assert_eq!(ToolSpec::yt_dlp_for("macos", "x86_64"), Some(mac));
+        let linux = ToolSpec::yt_dlp_for("linux", "x86_64").expect("Linux release");
+        assert_eq!(
+            (linux.asset, linux.packaging),
+            ("yt-dlp_linux", Packaging::Binary)
+        );
+        assert_eq!(ToolSpec::yt_dlp_for("freebsd", "x86_64"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_release_is_unpacked_whole_and_replaces_the_single_file_copy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // An earlier version left the single-file copy.
+        let single = ManagedTool::new(root.path(), YT_DLP);
+        let binary = b"#!/bin/sh\necho single\n";
+        single
+            .update(
+                &FakeRelease::yt_dlp(binary, &sha256sums::sha256_hex(binary)),
+                1,
+            )
+            .expect("single-file install");
+
+        let copy = ManagedTool::new(root.path(), ONEDIR);
+        let legacy = root.path().join("tools/yt-dlp/yt-dlp");
+        assert_eq!(
+            copy.installed(),
+            Some(legacy.clone()),
+            "the old copy runs meanwhile"
+        );
+        assert!(copy.check_due(2, CHECK_INTERVAL), "and is replaced at once");
+
+        let first = onedir_zip("2026.12.06");
+        assert!(matches!(
+            copy.update(&onedir_release(&first), 2).expect("install"),
+            UpdateOutcome::Installed { .. }
+        ));
+        let executable = root.path().join("tools/yt-dlp/current/yt-dlp_macos");
+        assert_eq!(copy.installed(), Some(executable.clone()));
+        let output = std::process::Command::new(&executable).output().unwrap();
+        assert_eq!(
+            output.stdout, b"2026.12.06",
+            "runs beside its _internal folder"
+        );
+        assert!(!legacy.exists(), "the single-file copy is gone");
+        assert!(!copy.check_due(3, CHECK_INTERVAL));
+        assert_eq!(
+            copy.update(&onedir_release(&first), 3).unwrap(),
+            UpdateOutcome::UpToDate
+        );
+
+        // Two more releases: current follows, the one before stays, older go.
+        let second = onedir_zip("2026.12.20");
+        copy.update(&onedir_release(&second), 4).expect("second");
+        let third = onedir_zip("2027.01.03");
+        copy.update(&onedir_release(&third), 5).expect("third");
+        let output = std::process::Command::new(&executable).output().unwrap();
+        assert_eq!(output.stdout, b"2027.01.03");
+        let mut kept: Vec<String> = fs::read_dir(root.path().join("tools/yt-dlp/releases"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        let mut expected: Vec<String> = [&second, &third]
+            .iter()
+            .map(|archive| sha256sums::sha256_hex(archive).chars().take(16).collect())
+            .collect();
+        expected.sort();
+        assert_eq!(kept, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_release_that_escapes_its_folder_is_refused() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = ManagedTool::new(root.path(), ONEDIR);
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            writer.start_file("yt-dlp_macos", options).unwrap();
+            writer.write_all(b"#!/bin/sh\n").unwrap();
+            writer.start_file("../escaped", options).unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = buffer.into_inner();
+        assert!(copy.update(&onedir_release(&archive), 1).is_err());
+        assert!(copy.installed().is_none());
+        assert!(!root.path().join("tools/yt-dlp/escaped").exists());
+        assert!(!root.path().join("tools/yt-dlp/releases/escaped").exists());
+
+        let without_entry = zip_with("README", b"no program here");
+        assert!(copy.update(&onedir_release(&without_entry), 2).is_err());
+        assert!(copy.installed().is_none());
+        let leftovers: Vec<_> = fs::read_dir(root.path().join("tools/yt-dlp/releases"))
+            .unwrap()
+            .collect();
+        assert!(leftovers.is_empty(), "no staged folder is left behind");
     }
 
     #[test]

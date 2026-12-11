@@ -29,13 +29,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
+use okp_core::resolved_stream_cache::ResolvedStreamCache;
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
 use okp_core::youtube_access::{
     self, AccessMaterial, AccessStep, PoToken, PoTokenCache, RecoveryOutcome, SignInOffer,
-    WebCookie,
+    StreamCheck, WebCookie,
 };
 
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
@@ -79,6 +80,19 @@ struct WorkerResult {
     generation: u64,
     job: Job,
     outcome: RecoveryOutcome,
+    /// Where the stream came from, when it came from [`ResolvedStreamCache`].
+    reuse: Reuse,
+}
+
+/// What a worker did with a stream kept from an earlier resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// No kept stream: the worker ran `yt-dlp`.
+    None,
+    /// The kept stream is still served: no `yt-dlp` run.
+    Served,
+    /// YouTube refused the kept stream: the worker resolved afresh.
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +123,9 @@ pub struct SessionUrlResolver {
     web_view: bool,
     private: bool,
     po_tokens: PoTokenCache,
+    /// Streams resolved earlier in this run, so reopening a page skips
+    /// `yt-dlp` while its addresses stay valid. Not used in a private session.
+    streams: ResolvedStreamCache,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -133,6 +150,7 @@ impl SessionUrlResolver {
             web_view: false,
             private: false,
             po_tokens: PoTokenCache::default(),
+            streams: ResolvedStreamCache::default(),
             cookie_dir: std::env::temp_dir(),
             data_dir: None,
             managed: Vec::new(),
@@ -217,6 +235,12 @@ impl SessionUrlResolver {
         self.private = private;
     }
 
+    /// The streams kept for reopening (tests).
+    #[must_use]
+    pub fn cached_streams(&self) -> usize {
+        self.streams.len()
+    }
+
     /// Wait for a running managed-copy update to finish (tests).
     pub fn wait_for_managed_update(&mut self) {
         if let Some(handle) = self.update_thread.take() {
@@ -252,7 +276,13 @@ impl SessionUrlResolver {
                 // A failed check leaves the installed copy (or PATH) in use and
                 // is tried again on the next schedule.
                 for tool in due {
-                    let _ = tool.update(source.as_ref(), now);
+                    let installed = matches!(
+                        tool.update(source.as_ref(), now),
+                        Ok(managed_tools::UpdateOutcome::Installed { .. })
+                    );
+                    if installed && let Some(executable) = tool.installed() {
+                        managed_tools::warm_up(&executable, Duration::from_secs(120));
+                    }
                 }
                 running.store(false, Ordering::Release);
             });
@@ -265,7 +295,19 @@ impl SessionUrlResolver {
     /// Discover `yt-dlp` using the current configuration.
     #[must_use]
     pub fn discover(&self) -> Option<PathBuf> {
-        url_resolver::discover_yt_dlp(&self.config)
+        match self
+            .managed
+            .iter()
+            .find(|tool| tool.spec().name == "yt-dlp")
+        {
+            // The managed copy as it stands now: the unpacked release, or the
+            // single-file copy an earlier version left until it is replaced.
+            Some(tool) => url_resolver::discover_yt_dlp(&UrlResolverConfig {
+                managed_executable: tool.installed(),
+                ..self.config.clone()
+            }),
+            None => url_resolver::discover_yt_dlp(&self.config),
+        }
     }
 
     /// Current Open URL presentation state (tooling hint and availability).
@@ -330,6 +372,7 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let kept: Option<ResolvedUrlStream> = None;
         let job = Job {
             executable,
             original_url,
@@ -341,17 +384,31 @@ impl SessionUrlResolver {
             asked_po_token: false,
             asked_cookies: false,
         };
-        self.spawn(
+        self.spawn_with(
             job,
             AccessStep::Default,
             AccessMaterial {
                 po_token,
                 ..AccessMaterial::default()
             },
+            kept,
         );
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
+        self.spawn_with(job, start, material, None);
+    }
+
+    /// Run the chain from `start` on a worker thread. With a `kept` stream the
+    /// worker only checks that it is still served (YouTube) and runs the chain
+    /// only when it is refused.
+    fn spawn_with(
+        &mut self,
+        job: Job,
+        start: AccessStep,
+        material: AccessMaterial,
+        kept: Option<ResolvedUrlStream>,
+    ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let control = Arc::new(ResolveControl::new());
@@ -378,15 +435,43 @@ impl SessionUrlResolver {
         let spawned = thread::Builder::new()
             .name(format!("okp-url-resolve-{generation}"))
             .spawn(move || {
-                let outcome = youtube_access::resolve_with_recovery(
-                    &worker_job.executable,
-                    &worker_job.original_url,
-                    &worker_job.format,
-                    timeout,
-                    &worker_control,
-                    start,
-                    &material,
-                );
+                let reuse = match kept {
+                    None => Err(Reuse::None),
+                    Some(stream) => {
+                        let check = material
+                            .stream_check
+                            .filter(|_| {
+                                youtube_access::youtube_video_id(&stream.original_url).is_some()
+                            })
+                            .map_or(StreamCheck::Served, |check| check(&stream));
+                        match check {
+                            StreamCheck::Served => Ok(stream),
+                            StreamCheck::Refused(_) => Err(Reuse::Refused),
+                        }
+                    }
+                };
+                let (outcome, reuse) = match reuse {
+                    Ok(stream) => (
+                        RecoveryOutcome {
+                            result: Ok(stream),
+                            tried: Vec::new(),
+                            rotated_cookies: Vec::new(),
+                        },
+                        Reuse::Served,
+                    ),
+                    Err(reuse) => (
+                        youtube_access::resolve_with_recovery(
+                            &worker_job.executable,
+                            &worker_job.original_url,
+                            &worker_job.format,
+                            timeout,
+                            &worker_control,
+                            start,
+                            &material,
+                        ),
+                        reuse,
+                    ),
+                };
                 let mut slot = inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -394,6 +479,7 @@ impl SessionUrlResolver {
                     generation,
                     job: worker_job,
                     outcome,
+                    reuse,
                 });
                 drop(slot);
                 notify();
@@ -465,7 +551,18 @@ impl SessionUrlResolver {
             generation,
             mut job,
             outcome,
+            reuse,
         } = result;
+        if reuse == Reuse::Refused {
+            self.streams.remove(&job.original_url, &job.format);
+        }
+        if reuse != Reuse::Served
+            && !self.private
+            && let Ok(stream) = &outcome.result
+        {
+            self.streams
+                .insert(&job.original_url, &job.format, stream.clone(), unix_now());
+        }
         job.tried.extend(outcome.tried.iter().copied());
         if !outcome.rotated_cookies.is_empty() && !self.private {
             self.access_events.push(YoutubeAccessEvent::CookiesRotated {
