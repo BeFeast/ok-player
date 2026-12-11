@@ -100,49 +100,37 @@ pub(crate) fn apply_raw_mpv_config_setting(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
 ) {
-    let options = match parse_raw_mpv_config(text) {
-        Ok(options) => options,
-        Err(error) => {
-            status.set_text(&format!("Line {}: {}", error.line, error.message));
-            status_toast.show("mpv.conf has an error");
-            return;
-        }
-    };
+    use okp_session::advanced_settings::{LinuxMpvConfigEdit, edit_linux_mpv_config};
 
-    let live_result = {
-        let state = state.borrow();
-        (!options.is_empty())
-            .then(|| state.mpv.as_ref().map(|mpv| mpv.apply_options(&options)))
-            .flatten()
-    };
-
-    let save_result = {
+    let result = {
         let mut state = state.borrow_mut();
-        state.settings.set_raw_mpv_config(text);
-        state.settings.save()
+        let PlayerState { mpv, settings, .. } = &mut *state;
+        edit_linux_mpv_config(settings, mpv.as_ref(), text)
     };
-    if let Err(error) = save_result {
-        eprintln!("Failed to save custom mpv.conf setting: {error}");
-        status.set_text("Could not save mpv.conf.");
-        status_toast.show("Could not save mpv.conf");
-        return;
-    }
-
-    match live_result {
-        Some(Ok(())) => {
+    match result {
+        LinuxMpvConfigEdit::Invalid(message) => {
+            status.set_text(&message);
+            status_toast.show("mpv.conf has an error");
+        }
+        LinuxMpvConfigEdit::SaveFailed(error) => {
+            eprintln!("Failed to save custom mpv.conf setting: {error}");
+            status.set_text("Could not save mpv.conf.");
+            status_toast.show("Could not save mpv.conf");
+        }
+        LinuxMpvConfigEdit::Applied => {
             status.set_text("Saved and applied to the current mpv session.");
             status_toast.show("mpv.conf applied");
         }
-        Some(Err(error)) => {
+        LinuxMpvConfigEdit::RestartRequired(error) => {
             eprintln!("Failed to hot-apply custom mpv.conf options: {error}");
             status.set_text("Saved. Live apply failed; restart playback to retry.");
             status_toast.show("Saved. Restart playback to retry");
         }
-        None if options.is_empty() => {
+        LinuxMpvConfigEdit::Reset => {
             status.set_text("Reset saved. Restart playback to clear hot-applied options.");
             status_toast.show("mpv.conf reset");
         }
-        None => {
+        LinuxMpvConfigEdit::Saved => {
             status.set_text("Saved. It applies when playback starts.");
             status_toast.show("mpv.conf saved");
         }

@@ -2104,6 +2104,35 @@ fn mpris_rate_setter_maps_to_supported_speed_range() {
 }
 
 #[test]
+#[ignore = "needs a display server"]
+fn advanced_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let section = settings_raw_mpv_section(state, Rc::new(StatusToast::new()));
+        let editors = descendants_with_class(section.upcast_ref(), "okp-mpv-conf-editor");
+        let editor = editors[0].downcast_ref::<gtk::TextView>().unwrap();
+        editor.buffer().set_text("profile=gpu-hq");
+        let apply = descendants_with_class(section.upcast_ref(), "okp-settings-button")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Apply"))
+            .expect("Apply button");
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        apply.emit_clicked();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["advanced"]["mpv_conf"], "profile=gpu-hq");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
+}
+
+#[test]
 fn raw_mpv_config_parser_accepts_key_value_lines() {
     assert_eq!(
         parse_raw_mpv_config(
