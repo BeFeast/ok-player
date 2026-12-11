@@ -108,7 +108,7 @@ extension PlayerApp {
         }
         return OpenUrlStateView(
             ytDlpAvailable: false,
-            ytDlpHint: "YouTube links need yt-dlp, which isn't installed.",
+            ytDlpHint: "Web page links (YouTube, X and others) need yt-dlp, which isn't installed.",
             placeholder: "https://example.com/video.mkv"
         )
     }

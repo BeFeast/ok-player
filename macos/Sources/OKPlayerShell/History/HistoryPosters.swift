@@ -14,10 +14,13 @@ final class HistoryPosters: @unchecked Sendable {
     private var isPrivate = false
     private var generation: UInt64 = 0
     private let directory: URL?
+    /// The session's cache directory, under which the URL posters live.
+    private let urlPosterRoot: URL?
     private let canDecode: Bool
 
-    init(directory: URL? = nil, canDecode: Bool = true) {
+    init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true) {
         self.directory = directory
+        self.urlPosterRoot = urlPosterRoot
         self.canDecode = canDecode
         images.totalCostLimit = 24 * 1024 * 1024
         retryAfter.countLimit = 128
@@ -71,8 +74,46 @@ final class HistoryPosters: @unchecked Sendable {
     }
 
     func image(for entry: HistoryEntry, privateSession: Bool) async -> CGImage? {
-        guard entry.isAvailable, entry.source.kind == .local else { return nil }
-        return await image(path: entry.source.location, duration: entry.duration, privateSession: privateSession)
+        guard entry.isAvailable else { return nil }
+        switch entry.source.kind {
+        case .local:
+            return await image(path: entry.source.location, duration: entry.duration, privateSession: privateSession)
+        case .url:
+            return await urlImage(entry.source.location)
+        }
+    }
+
+    /// The poster the session cached for an online source (the page thumbnail, or a frame
+    /// captured while it played). Lookup only: the shell never fetches it, and a miss is
+    /// looked up again on the next render.
+    func urlImage(_ url: String) async -> CGImage? {
+        guard !Task.isCancelled, let root = urlPosterRoot,
+              let relative = urlPosterPath(url) else { return nil }
+        return await withCheckedContinuation { reply in
+            queue.async {
+                let identity = relative as NSString
+                if let cached = self.images.object(forKey: identity) {
+                    reply.resume(returning: cached)
+                    return
+                }
+                let file = root.appendingPathComponent(relative)
+                guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    reply.resume(returning: nil)
+                    return
+                }
+                self.images.setObject(image, forKey: identity, cost: image.bytesPerRow * image.height)
+                reply.resume(returning: image)
+            }
+        }
+    }
+
+    /// Where the poster of `url` is cached, relative to the session's cache directory.
+    func urlPosterPath(_ url: String) -> String? {
+        var path = [CChar](repeating: 0, count: 99)
+        let length = UInt(path.count)
+        guard url.withCString({ okp_history_url_poster_path($0, &path, length) }) else { return nil }
+        return String(cString: path)
     }
 
     /// The poster of a local video: the history shelf's entries and the Now Playing artwork

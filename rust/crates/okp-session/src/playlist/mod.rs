@@ -805,7 +805,14 @@ impl SessionPlaylist {
         match command {
             Command::Open { source, .. } => {
                 if let Some(outcome) = Self::outcome_of(result) {
-                    self.followed_open(source.to_item(), outcome);
+                    // The session plays a URL without its start time (`?t=`).
+                    let item = match source.to_item() {
+                        PlaylistItem::Url(url) => {
+                            PlaylistItem::Url(okp_core::url_start::url_identity(&url))
+                        }
+                        item => item,
+                    };
+                    self.followed_open(item, outcome);
                 }
             }
             Command::Close {} => self.closed(),
