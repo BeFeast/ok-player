@@ -575,8 +575,7 @@ impl SessionUrlResolver {
                 .iter()
                 .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
             && job.video_id.is_some()
-            && kept.is_none()
-            && prefetch.is_none();
+            && kept.is_none();
         self.spawn_with(
             job,
             AccessStep::Default,
@@ -1355,6 +1354,42 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             1,
             "reuse the parallel extractor result"
         );
+    }
+
+    #[test]
+    fn an_open_that_adopts_a_prefetch_still_races_the_guest_stream() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race-prefetch");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        let stream = guest_fixture(url, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+
+        // The open dialog starts the extractor while the URL is typed.
+        resolver.prefetch(Some(url));
+        assert!(
+            resolver.prefetch.is_some(),
+            "the dialog's URL is prefetched"
+        );
+        resolver.start(executable, url.to_owned(), None, 21);
+        assert!(resolver.prefetch.is_none(), "the open adopts the prefetch");
+
+        // The extractor is still blocked, so only the guest stream can open.
+        let opened = wait_for(|| resolver.poll());
+        assert_eq!(opened.request_id, 21);
+        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Guest"));
+        fs::write(directory.path().join("proceed"), "").unwrap();
     }
 
     #[test]
