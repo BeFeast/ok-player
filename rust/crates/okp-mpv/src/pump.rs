@@ -13,6 +13,7 @@
 //! Lifecycle and requested async-command events are queued for the shell to
 //! drain in order; property changes only ever mutate the snapshot.
 
+use okp_core::feedback::{LogEvent, record_engine_warning, record_event};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
@@ -165,6 +166,7 @@ impl RecomputeFlags {
 struct PumpShared {
     presentation_log: bool,
     reader: RawReader,
+    runtime_versions: Mutex<(Option<String>, Option<String>)>,
     snapshot: Mutex<Snapshot>,
     events: Mutex<Vec<EntryEvent>>,
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
@@ -229,6 +231,7 @@ impl EventPump {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
             reader: RawReader::new(handle),
+            runtime_versions: Mutex::default(),
             snapshot: Mutex::new(Snapshot::default()),
             events: Mutex::new(Vec::new()),
             wayland_presentation_feedback: Mutex::new(Vec::new()),
@@ -285,6 +288,10 @@ impl EventPump {
 
     pub(crate) fn avsync(&self) -> Option<f64> {
         lock(&self.shared.snapshot).avsync
+    }
+
+    pub(crate) fn runtime_versions(&self) -> (Option<String>, Option<String>) {
+        lock(&self.shared.runtime_versions).clone()
     }
 
     pub(crate) fn playback_diagnostics(&self) -> PlaybackDiagnostics {
@@ -449,6 +456,12 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 }
 
 fn pump_loop(shared: &Arc<PumpShared>) {
+    let reader = &shared.reader;
+    let versions = (
+        reader.get_string("mpv-version").ok().flatten(),
+        reader.get_string("ffmpeg-version").ok().flatten(),
+    );
+    *lock(&shared.runtime_versions) = versions;
     // Populate the snapshot once so observed reads return real data promptly.
     recompute(shared, RecomputeFlags::all(), None);
 
@@ -558,7 +571,9 @@ fn drain_events(
                         }
                         messages.push_back(message.clone());
                     }
-                    if is_audio_graph_failure(&message) {
+                    let audio_graph = is_audio_graph_failure(&message);
+                    record_engine_warning(&message, audio_graph);
+                    if audio_graph {
                         lifecycle.push(MpvEvent::AudioGraphFailed {
                             message: message.clone(),
                         });
@@ -583,6 +598,7 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_START_FILE => {
+                record_event(LogEvent::Opening);
                 lifecycle.loaded = None;
                 lock(&shared.snapshot).media_info_entry = None;
                 if let Some(start_file) =
@@ -592,6 +608,7 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_FILE_LOADED => {
+                record_event(LogEvent::Loaded);
                 lifecycle.loaded = lifecycle.started;
                 shared.software_rotation.refresh_source(&shared.reader);
                 let video_dimensions = shared.reader.video_dimensions().ok().flatten();
@@ -619,6 +636,7 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_PLAYBACK_RESTART => {
+                record_event(LogEvent::PlaybackRestarted);
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
                 });
@@ -638,6 +656,11 @@ fn drain_events(
                 let end_file = unsafe { event.data.cast::<ffi::mpv_event_end_file>().as_ref() };
                 let reason = end_file.map_or(EndFileReason::Unknown(event.error), |end_file| {
                     end_file_reason(end_file.reason, end_file.error)
+                });
+                record_event(if matches!(reason, EndFileReason::Error(_)) {
+                    LogEvent::PlaybackFailed
+                } else {
+                    LogEvent::Stopped
                 });
                 let ended_entry =
                     end_file.and_then(|end_file| entry_id(end_file.playlist_entry_id));

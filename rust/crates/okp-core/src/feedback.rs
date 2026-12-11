@@ -2,9 +2,11 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 use uuid::Uuid;
@@ -15,9 +17,8 @@ const MAX_SCREENSHOT: usize = 8 * 1024 * 1024;
 const MAX_STATE: u64 = 12 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub const PRIVACY: &str = "Your description, app and OS details, and any screenshot will be public in the OK Player issue tracker. Name, installation ID and diagnostics are private.";
-const UNCERTAIN: &str =
-    "Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
+pub const PRIVACY: &str = "Your description, app and OS details, and any screenshot will be public in the OK Player issue tracker. Name, installation ID and diagnostics are private. Current media details are attached only if you choose to include them.";
+const UNCERTAIN: &str = "Your report was saved. Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
 const BUSY: &str = "Feedback is being sent from another window.";
 const STALE: &str = "The saved feedback has changed. Reopen Feedback before trying again.";
@@ -40,6 +41,14 @@ pub struct Metadata {
     pub os_version: String,
     pub arch: String,
     pub channel: String,
+    #[serde(default)]
+    pub install_kind: String,
+    #[serde(default)]
+    pub update_channel: String,
+    #[serde(default)]
+    pub mpv_version: String,
+    #[serde(default)]
+    pub ffmpeg_version: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -48,6 +57,57 @@ pub struct Diagnostics {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct MediaDetails {
+    pub title: Option<String>,
+    pub local_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogEvent {
+    Opening,
+    Loaded,
+    PlaybackRestarted,
+    PlaybackFailed,
+    DecoderWarning,
+    AudioGraphWarning,
+    EngineWarning,
+    Stopped,
+}
+
+const LOG_TAIL_LIMIT: usize = 128;
+static RECENT_LOGS: Mutex<VecDeque<LogEvent>> = Mutex::new(VecDeque::new());
+
+pub fn record_event(event: LogEvent) {
+    let Ok(mut logs) = RECENT_LOGS.lock() else {
+        return;
+    };
+    if logs.len() == LOG_TAIL_LIMIT {
+        logs.pop_front();
+    }
+    logs.push_back(event);
+}
+
+/// Classify the engine log locally. Even unfamiliar messages produce a fixed
+/// event name, so URLs, media names and arbitrary credentials cannot pass through.
+pub fn record_engine_warning(message: &str, audio_graph: bool) {
+    record_event(if audio_graph {
+        LogEvent::AudioGraphWarning
+    } else if crate::playback_failure::is_mpv_codec_failure(message) {
+        LogEvent::DecoderWarning
+    } else {
+        LogEvent::EngineWarning
+    });
+}
+
+fn recent_logs() -> Vec<LogEvent> {
+    RECENT_LOGS
+        .lock()
+        .map(|logs| logs.iter().copied().collect())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -69,6 +129,10 @@ pub struct Report {
     pub reporter_name: String,
     pub meta: Metadata,
     pub diagnostics: Option<Diagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_logs: Option<Vec<LogEvent>>,
     /// Base64 keeps the PNG portable over the JSON bridge and in the saved draft.
     pub screenshot: Option<String>,
 }
@@ -77,6 +141,60 @@ impl Report {
     pub fn encode_screenshot(png: &[u8]) -> Result<String, &'static str> {
         validate_png(png)?;
         Ok(STANDARD.encode(png))
+    }
+
+    fn private_log(&mut self, saved: Option<&Report>) -> Result<Option<Vec<u8>>, &'static str> {
+        const ERROR: &str = "Could not prepare feedback diagnostics.";
+        if self.diagnostics.is_none() {
+            self.recent_logs = None;
+        } else {
+            self.recent_logs = Some(
+                saved
+                    .and_then(|report| report.recent_logs.clone())
+                    .unwrap_or_else(recent_logs),
+            );
+        }
+        let limit = |value: &mut Option<String>| {
+            if let Some(text) = value {
+                *text = text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(2048)
+                    .collect();
+            }
+        };
+        if let Some(media) = &mut self.media {
+            limit(&mut media.title);
+            limit(&mut media.local_path);
+            if media
+                .local_path
+                .as_ref()
+                .is_some_and(|path| !Path::new(path).is_absolute())
+            {
+                media.local_path = None;
+            }
+        }
+        if self.diagnostics.is_none() && self.media.is_none() {
+            return Ok(None);
+        }
+        #[derive(Serialize)]
+        struct PrivateLog<'a> {
+            schema_version: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state: Option<&'a Diagnostics>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            recent_logs: Option<&'a [LogEvent]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            media: Option<&'a MediaDetails>,
+        }
+        serde_json::to_vec_pretty(&PrivateLog {
+            schema_version: 1,
+            state: self.diagnostics.as_ref(),
+            recent_logs: self.recent_logs.as_deref(),
+            media: self.media.as_ref(),
+        })
+        .map(Some)
+        .map_err(|_| ERROR)
     }
 
     pub fn screenshot_bytes(&self) -> Result<Option<Vec<u8>>, &'static str> {
@@ -196,7 +314,7 @@ impl Outbox {
         self.save(&state)
     }
 
-    pub fn submit(&self, token: Option<Uuid>, report: Report) -> Result<Receipt, SendFailure> {
+    pub fn submit(&self, token: Option<Uuid>, mut report: Report) -> Result<Receipt, SendFailure> {
         let screenshot = report.screenshot_bytes()?;
         if report.text.chars().count() > 10_000 || report.text.contains('\0') {
             return Err(
@@ -212,15 +330,12 @@ impl Outbox {
         }
         let meta =
             serde_json::to_vec(&report.meta).map_err(|_| "Could not prepare system details.")?;
-        let log = report
-            .diagnostics
-            .as_ref()
-            .and_then(|data| serde_json::to_vec_pretty(data).ok());
         let _lock = self.lock()?;
         let mut state = self.read()?;
         if state.draft.as_ref().map(|draft| draft.token) != token {
             return Err(STALE.into());
         }
+        let log = report.private_log(state.draft.as_ref().map(|draft| &draft.report))?;
         let install_id = *state.install_id.get_or_insert_with(Uuid::new_v4);
         state.reporter_name = name.to_owned();
         let (boundary, body) = multipart(
@@ -429,6 +544,10 @@ mod tests {
                 os_version: "Debian 13".into(),
                 arch: "x86_64".into(),
                 channel: "preview".into(),
+                install_kind: "AppImage".into(),
+                update_channel: "candidate".into(),
+                mpv_version: "0.41.0".into(),
+                ffmpeg_version: "7.1".into(),
             },
             diagnostics: Some(Diagnostics {
                 playback: Playback::Paused,
@@ -436,6 +555,8 @@ mod tests {
                 width: 960,
                 height: 580,
             }),
+            media: None,
+            recent_logs: None,
             screenshot: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ0sAAAAASUVORK5CYII=".into()),
         }
     }
@@ -538,10 +659,15 @@ mod tests {
         let meta: serde_json::Value =
             serde_json::from_slice(&field(&headers, &body, "meta")).unwrap();
         assert_eq!(meta["os"], "linux");
-        assert_eq!(meta.as_object().unwrap().len(), 7);
+        assert_eq!(meta["install_kind"], "AppImage");
+        assert_eq!(meta["mpv_version"], "0.41.0");
+        assert_eq!(meta["ffmpeg_version"], "7.1");
+        assert_eq!(meta["update_channel"], "candidate");
+        assert_eq!(meta.as_object().unwrap().len(), 11);
         let log: serde_json::Value =
             serde_json::from_slice(&field(&headers, &body, "log")).unwrap();
-        assert_eq!(log["playback"], "paused");
+        assert_eq!(log["state"]["playback"], "paused");
+        assert_eq!(log["schema_version"], 1);
         assert_eq!(
             field(&headers, &body, "screenshot"),
             report.screenshot_bytes().unwrap().unwrap()
@@ -566,6 +692,61 @@ mod tests {
         assert_eq!(reopened.form().unwrap().reporter_name, "Example Reporter");
         let (headers, body) = requests.recv().unwrap();
         assert_eq!(field(&headers, &body, "install_id"), id);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn log_tail_drops_engine_text_and_keeps_opted_in_media_private() {
+        record_engine_warning(
+            "Failed opening /home/synthetic/Private Show.mkv with Bearer test-secret",
+            true,
+        );
+        let mut report = report();
+        let private = String::from_utf8(report.private_log(None).unwrap().unwrap()).unwrap();
+        assert!(private.contains("audio_graph_warning"));
+        assert!(!private.contains("Private Show"));
+        assert!(!private.contains("test-secret"));
+        report.media = Some(MediaDetails {
+            title: Some("Private Show".into()),
+            local_path: Some("/home/synthetic/Private Show.mkv".into()),
+        });
+        report.diagnostics = None;
+        let private = report.private_log(None).unwrap().unwrap();
+        let public = serde_json::to_vec(&report.meta).unwrap();
+        let (_, body) = multipart(&report, &public, None, Some(&private), Uuid::new_v4());
+        assert!(String::from_utf8_lossy(&private).contains("Private Show.mkv"));
+        assert!(!String::from_utf8_lossy(&private).contains("recent_logs"));
+        assert!(!String::from_utf8_lossy(&public).contains("Private Show"));
+        assert!(String::from_utf8_lossy(&body).contains("Private Show"));
+        report.media = None;
+        assert!(report.private_log(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn rate_limit_and_wrong_receipt_keep_the_draft() {
+        let (port, requests, worker) = fixture(vec![
+            ("429 Too Many Requests", "{}"),
+            (
+                "201 Created",
+                r#"{"issue_number":7,"issue_url":"https://example.org/issues/7"}"#,
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        let first = outbox.submit(None, report()).err().unwrap();
+        assert!(first.message.contains("rate limited"));
+        let draft = outbox.form().unwrap().draft.unwrap();
+        assert_eq!(first.token, Some(draft.token));
+        let next = outbox
+            .submit(Some(draft.token), draft.report)
+            .err()
+            .unwrap();
+        assert_eq!(next.message, UNCERTAIN);
+        assert_eq!(
+            next.token,
+            outbox.form().unwrap().draft.map(|draft| draft.token)
+        );
+        assert_eq!(requests.iter().count(), 2);
         worker.join().unwrap();
     }
 

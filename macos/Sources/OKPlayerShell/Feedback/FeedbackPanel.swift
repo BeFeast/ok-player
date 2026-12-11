@@ -51,7 +51,7 @@ extension PlayerApp {
 
 @MainActor
 final class FeedbackPanel: NSObject, NSWindowDelegate {
-    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 510),
                          styleMask: [.titled], backing: .buffered, defer: false)
     let descriptionView = NSTextView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
@@ -62,6 +62,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private let reportKind = NSPopUpButton(frame: .zero, pullsDown: false)
     private let name = NSTextField()
     private let includeDiagnostics = NSButton(checkboxWithTitle: "Include private diagnostics", target: nil, action: nil)
+    private let includeMedia = NSButton(checkboxWithTitle: "Include current local media title and path privately", target: nil, action: nil)
+    private let paste = NSButton(title: "Paste Image", target: nil, action: nil)
     private let remove = NSButton(title: "Remove Screenshot", target: nil, action: nil)
     private let thumbnail = NSImageView()
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -73,6 +75,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private unowned let app: PlayerApp
     private let metadata: FeedbackReport.Metadata
     private let diagnostics: FeedbackReport.Diagnostics
+    private let media: FeedbackReport.MediaDetails?
 
     init(app: PlayerApp, client: FeedbackClient, form: FeedbackForm) {
         self.app = app
@@ -84,14 +87,32 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         #else
         let architecture = "x86_64"
         #endif
-        let revision = bundle.object(forInfoDictionaryKey: "OKPSourceRevision") as? String ?? ""
+        let versions: EngineDiagnostics?
+        if case .engineDiagnostics(let value)? = app.client?.query(.engineDiagnostics) {
+            versions = value
+        } else {
+            versions = nil
+        }
+        let update = app.updates.view
+        let snapshot = app.client?.store.snapshot
+        if let draft = form.draft {
+            media = draft.report.media
+        } else if let source = snapshot?.source, source.kind == .local {
+            media = .init(title: snapshot?.title, localPath: source.location)
+        } else {
+            media = nil
+        }
         metadata = form.draft?.report.meta ?? .init(
             version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
             build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             source: bundle.object(forInfoDictionaryKey: "OKPSourceSHA") as? String ?? "unknown",
             os: "macOS", osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-            arch: architecture, channel: revision.contains("-beta") ? "beta" : "preview")
-        let playback = app.client?.store.snapshot.status ?? .idle
+            arch: architecture,
+            channel: bundle.object(forInfoDictionaryKey: "OKPReleaseChannel") as? String ?? "unknown",
+            installKind: update.installKind, updateChannel: update.preferences.channel.title,
+            mpvVersion: versions?.mpvVersion ?? "Unavailable",
+            ffmpegVersion: versions?.ffmpegVersion ?? "Unavailable")
+        let playback = snapshot?.status ?? .idle
         let size = app.window.contentView?.bounds.size ?? .zero
         diagnostics = form.draft?.report.diagnostics ?? .init(
             playback: playback == .opening ? "loading" : playback.rawValue,
@@ -123,6 +144,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         name.placeholderString = "Name or GitHub (optional)"
         name.setAccessibilityLabel("Name or GitHub (optional)")
         includeDiagnostics.state = form.draft.map { $0.report.diagnostics == nil ? .off : .on } ?? .on
+        includeMedia.isEnabled = media != nil
+        includeMedia.state = form.draft?.report.media == nil ? .off : .on
         descriptionView.string = form.draft?.report.text ?? ""
         name.stringValue = form.draft?.report.reporterName ?? form.reporterName
         reportKind.selectItem(at: form.draft?.report.kind == .feature ? 1 : 0)
@@ -132,7 +155,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         thumbnail.widthAnchor.constraint(equalToConstant: 112).isActive = true
         thumbnail.heightAnchor.constraint(equalToConstant: 64).isActive = true
         setScreenshot(form.draft?.report.screenshot)
-        let attachments = horizontal([captureButton, thumbnail, remove])
+        let attachments = horizontal([captureButton, paste, thumbnail, remove])
 
         let privacy = NSTextField(wrappingLabelWithString: form.privacy)
         privacy.textColor = .secondaryLabelColor
@@ -145,7 +168,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         sendButton.keyEquivalent = "\r"
         let buttons = horizontal([discard, cancel, sendButton])
         let body = NSStackView(views: [
-            NSTextField(labelWithString: "Description"), scroll, reportKind, name, includeDiagnostics,
+            NSTextField(labelWithString: "Description"), scroll, reportKind, name, includeDiagnostics, includeMedia,
             attachments, privacy, status, buttons,
         ])
         body.orientation = .vertical
@@ -165,7 +188,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
         ])
         for (button, action) in [
-            (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
+            (captureButton, #selector(capture)), (paste, #selector(pasteImage)), (remove, #selector(removeScreenshot)),
             (cancel, #selector(close)), (discard, #selector(discardDraft)), (sendButton, #selector(send)),
         ] {
             button.target = self
@@ -199,6 +222,19 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         status.stringValue = "Player window screenshot attached."
     }
 
+    @objc private func pasteImage() {
+        guard let image = NSImage(pasteboard: .general),
+              let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              pixels.width <= 4096, pixels.height <= 4096,
+              let png = NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:]),
+              png.count <= 8 * 1024 * 1024 else {
+            status.stringValue = "Copy an image up to 4096 pixels per side and 8 MiB as PNG."
+            return
+        }
+        setScreenshot(png)
+        status.stringValue = "Clipboard image attached."
+    }
+
     @objc private func removeScreenshot() { setScreenshot(nil) }
 
     @objc private func close() {
@@ -226,6 +262,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
                                     kind: reportKind.indexOfSelectedItem == 1 ? .feature : .bug,
                                     reporterName: name.stringValue, meta: metadata,
                                     diagnostics: includeDiagnostics.state == .on ? diagnostics : nil,
+                                    media: includeMedia.state == .on ? media : nil,
                                     screenshot: screenshot)
         let client = self.client
         let previous = token
@@ -264,7 +301,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
     private func setControls(enabled: Bool) {
         descriptionView.isEditable = enabled
-        let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, remove, discard, cancel, sendButton]
+        let controls: [NSControl] = [reportKind, name, includeDiagnostics, captureButton, paste, remove, discard, cancel, sendButton]
         for control in controls { control.isEnabled = enabled }
+        includeMedia.isEnabled = enabled && media != nil
     }
 }

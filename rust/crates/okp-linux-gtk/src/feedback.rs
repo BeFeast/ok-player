@@ -1,5 +1,7 @@
 use super::*;
-use okp_core::feedback::{Diagnostics, Kind, Metadata, Outbox, Playback, Report, SendFailure};
+use okp_core::feedback::{
+    Diagnostics, Kind, MediaDetails, Metadata, Outbox, Playback, Report, SendFailure,
+};
 
 pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
     if let Some(window) = state.borrow().feedback_window.upgrade() {
@@ -32,6 +34,11 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         network_media::MediaLoadState::Failed => Playback::Error,
     };
     let own_video_plane = source.native_video_plane.is_some();
+    let (mpv_version, ffmpeg_version) = source
+        .mpv
+        .as_ref()
+        .map(Mpv::observed_runtime_versions)
+        .unwrap_or_default();
     let meta = Metadata {
         version: about_display_version(APP_BUILD_VERSION),
         build: APP_BUILD_VERSION.into(),
@@ -40,6 +47,12 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         os_version: linux_os_label(),
         arch: std::env::consts::ARCH.into(),
         channel: about_display_channel(APP_BUILD_VERSION),
+        install_kind: source.linux_update.install_kind().as_str().into(),
+        update_channel: effective_update_channel(source.settings.update_channel())
+            .as_setting()
+            .into(),
+        mpv_version: mpv_version.unwrap_or_else(|| "Unavailable".into()),
+        ffmpeg_version: ffmpeg_version.unwrap_or_else(|| "Unavailable".into()),
     };
     let diagnostics = Diagnostics {
         playback,
@@ -47,6 +60,12 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         width: parent.width().max(0) as u32,
         height: parent.height().max(0) as u32,
     };
+    let media = source.current_file.as_ref().map(|path| MediaDetails {
+        title: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        local_path: Some(path.to_string_lossy().into_owned()),
+    });
     let appearance = source.settings.appearance_theme();
     drop(source);
 
@@ -91,8 +110,12 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     let include_diagnostics = gtk::CheckButton::with_label("Include private diagnostics");
     include_diagnostics.set_active(true);
     controls.append(&include_diagnostics);
+    let include_media =
+        gtk::CheckButton::with_label("Include current local media title and path privately");
+    controls.append(&include_media);
     let attachment = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let capture = gtk::Button::with_label("Capture Player Window");
+    let paste = gtk::Button::with_label("Paste Image");
     let remove = gtk::Button::with_label("Remove Screenshot");
     let thumbnail = gtk::Picture::new();
     thumbnail.set_size_request(112, 64);
@@ -100,6 +123,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     thumbnail.set_visible(false);
     remove.set_visible(false);
     attachment.append(&capture);
+    attachment.append(&paste);
     attachment.append(&thumbnail);
     attachment.append(&remove);
     controls.append(&attachment);
@@ -127,6 +151,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     let screenshot = Rc::new(RefCell::new(None::<String>));
     let mut report_meta = meta;
     let mut report_diagnostics = Some(diagnostics.clone());
+    let mut report_media = media;
     name.set_text(&form.reporter_name);
     discard.set_visible(token.get().is_some());
     if let Some(draft) = form.draft {
@@ -146,7 +171,11 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         }
         report_meta = draft.report.meta;
         report_diagnostics = draft.report.diagnostics;
+        report_media = draft.report.media;
+        include_media.set_active(report_media.is_some());
     }
+
+    include_media.set_sensitive(report_media.is_some());
 
     let owner = parent.downgrade();
     capture.connect_clicked({
@@ -174,6 +203,56 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                 }
                 Err(message) => status.set_text(message),
             }
+        }
+    });
+    paste.connect_clicked({
+        let (screenshot, thumbnail, remove, status, send, capture) = (
+            screenshot.clone(),
+            thumbnail.clone(),
+            remove.clone(),
+            status.clone(),
+            send.downgrade(),
+            capture.downgrade(),
+        );
+        move |button| {
+            let (Some(send), Some(capture)) = (send.upgrade(), capture.upgrade()) else {
+                return;
+            };
+            let (screenshot, thumbnail, remove, status, button) = (
+                screenshot.clone(),
+                thumbnail.clone(),
+                remove.clone(),
+                status.clone(),
+                button.clone(),
+            );
+            send.set_sensitive(false);
+            capture.set_sensitive(false);
+            button.set_sensitive(false);
+            button
+                .clipboard()
+                .read_texture_async(None::<&gtk::gio::Cancellable>, move |result| {
+                    match result {
+                        Ok(Some(image)) if image.width() <= 4096 && image.height() <= 4096 => {
+                            match Report::encode_screenshot(image.save_to_png_bytes().as_ref()) {
+                                Ok(data) => {
+                                    screenshot.replace(Some(data));
+                                    thumbnail.set_paintable(Some(&image));
+                                    thumbnail.set_visible(true);
+                                    remove.set_visible(true);
+                                    status.set_text("Clipboard image attached.");
+                                }
+                                Err(message) => status.set_text(message),
+                            }
+                        }
+                        Ok(Some(_)) => {
+                            status.set_text("The clipboard image exceeds 4096 pixels per side.")
+                        }
+                        _ => status.set_text("The clipboard contains no readable image."),
+                    }
+                    send.set_sensitive(true);
+                    capture.set_sensitive(true);
+                    button.set_sensitive(true);
+                });
         }
     });
     remove.connect_clicked({
@@ -251,6 +330,12 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                         .clone()
                         .unwrap_or_else(|| diagnostics.clone())
                 }),
+                media: if include_media.is_active() {
+                    report_media.clone()
+                } else {
+                    None
+                },
+                recent_logs: None,
                 screenshot: screenshot.borrow().clone(),
             };
             let (outbox, previous) = (outbox.clone(), token.get());

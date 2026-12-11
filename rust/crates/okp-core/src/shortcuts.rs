@@ -59,6 +59,7 @@ pub enum ShortcutAction {
     Fullscreen,
     EscapeFullscreen,
     OpenSettings,
+    SendFeedback,
     ChaptersUpNext,
     ShowCommands,
 }
@@ -95,6 +96,7 @@ impl ShortcutAction {
             Self::Fullscreen => "fullscreen",
             Self::EscapeFullscreen => "escape-fullscreen",
             Self::OpenSettings => "open-settings",
+            Self::SendFeedback => "send-feedback",
             Self::ChaptersUpNext => "chapters-up-next",
             Self::ShowCommands => "show-commands",
         }
@@ -131,6 +133,7 @@ impl ShortcutAction {
             Self::Fullscreen => "Fullscreen",
             Self::EscapeFullscreen => "Exit Fullscreen",
             Self::OpenSettings => "Settings",
+            Self::SendFeedback => "Send Feedback",
             Self::ChaptersUpNext => "Chapters & Up Next",
             Self::ShowCommands => "Show Commands",
         }
@@ -167,6 +170,7 @@ impl ShortcutAction {
             Self::Fullscreen => "F",
             Self::EscapeFullscreen => "Escape",
             Self::OpenSettings => "Ctrl+,",
+            Self::SendFeedback => "Ctrl+Shift+F",
             Self::ChaptersUpNext | Self::ShowCommands => {
                 unreachable!("macOS-only actions have no Linux shortcut")
             }
@@ -193,6 +197,7 @@ impl ShortcutAction {
                 Self::SubtitlePreviousCue => "Cmd+Left",
                 Self::SubtitleNextCue => "Cmd+Right",
                 Self::OpenSettings => "Cmd+,",
+                Self::SendFeedback => "Shift+Cmd+F",
                 Self::ChaptersUpNext => "Shift+Cmd+K",
                 Self::ShowCommands => "Shift+Cmd+P",
                 _ => self.default_shortcut(),
@@ -273,6 +278,7 @@ pub const SHORTCUT_ACTIONS: &[ShortcutAction] = &[
     ShortcutAction::Fullscreen,
     ShortcutAction::EscapeFullscreen,
     ShortcutAction::OpenSettings,
+    ShortcutAction::SendFeedback,
 ];
 
 const MACOS_SHORTCUT_ACTIONS: &[ShortcutAction] =

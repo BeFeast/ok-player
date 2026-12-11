@@ -2449,6 +2449,14 @@ impl Mpv {
         self.command_async(&["no-osd", "set", "sub-margin-y", &margin.to_string()])
     }
 
+    /// Versions read by the background pump, safe to display on the UI thread.
+    pub fn observed_runtime_versions(&self) -> (Option<String>, Option<String>) {
+        self.pump
+            .as_ref()
+            .map(EventPump::runtime_versions)
+            .unwrap_or_default()
+    }
+
     /// Read the loaded libraries' versions during startup, before the render context exists.
     pub fn runtime_versions(&self) -> (Option<String>, Option<String>) {
         let reader = self.reader();
