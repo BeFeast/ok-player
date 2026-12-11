@@ -1,4 +1,4 @@
 {
-  "failure_kind": ["missing_codec", "renderer", "application", "sign_in_required"],
-  "failure_action": ["retry", "open_another", "copy_details", "sign_in_to_youtube"]
+  "failure_kind": ["missing_codec", "renderer", "application"],
+  "failure_action": ["retry", "open_another", "copy_details"]
 }

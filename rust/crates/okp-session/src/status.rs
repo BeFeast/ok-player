@@ -13,9 +13,7 @@
 //! worded with the core's readouts. The session queues it as a `notice` event
 //! and the shell shows the text.
 
-use okp_core::network_media::{
-    self, LOAD_FAILURE_ACTIONS, LoadFailureAction, LoadFailureSource, SIGN_IN_FAILURE_ACTIONS,
-};
+use okp_core::network_media::{self, LOAD_FAILURE_ACTIONS, LoadFailureAction, LoadFailureSource};
 use okp_core::playback_failure::{
     self, CodecEnvironment, PlaybackFailureDiagnostic, PlaybackFailureKind,
 };
@@ -74,8 +72,6 @@ pub enum FailureKind {
     Renderer,
     /// Anything else: a missing file, a refused stream.
     Application,
-    /// YouTube needs the player's own YouTube sign-in (#1117).
-    SignInRequired,
 }
 
 /// `network_media::LoadFailureAction`.
@@ -88,8 +84,6 @@ pub enum FailureAction {
     OpenAnother,
     /// Copy the card's `detail`.
     CopyDetails,
-    /// Open the player's own YouTube sign-in, then retry the card's `source`.
-    SignInToYoutube,
 }
 
 /// One button of the failure card.
@@ -106,7 +100,6 @@ impl From<PlaybackFailureKind> for FailureKind {
             PlaybackFailureKind::MissingCodec => Self::MissingCodec,
             PlaybackFailureKind::Renderer => Self::Renderer,
             PlaybackFailureKind::Application => Self::Application,
-            PlaybackFailureKind::SignInRequired => Self::SignInRequired,
         }
     }
 }
@@ -117,7 +110,6 @@ impl From<LoadFailureAction> for FailureAction {
             LoadFailureAction::Retry => Self::Retry,
             LoadFailureAction::OpenAnother => Self::OpenAnother,
             LoadFailureAction::CopyDetails => Self::CopyDetails,
-            LoadFailureAction::SignInToYoutube => Self::SignInToYoutube,
         }
     }
 }
@@ -136,16 +128,13 @@ impl FailureCard {
             message: diagnostic.message.clone(),
             detail: network_media::failure_detail(&retry, &diagnostic.detail),
             source: MediaSource::from_item(source),
-            actions: match diagnostic.kind {
-                PlaybackFailureKind::SignInRequired => SIGN_IN_FAILURE_ACTIONS,
-                _ => LOAD_FAILURE_ACTIONS,
-            }
-            .iter()
-            .map(|&action| FailureActionView {
-                action: action.into(),
-                label: action.label().to_owned(),
-            })
-            .collect(),
+            actions: LOAD_FAILURE_ACTIONS
+                .iter()
+                .map(|&action| FailureActionView {
+                    action: action.into(),
+                    label: action.label().to_owned(),
+                })
+                .collect(),
         }
     }
 }

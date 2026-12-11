@@ -74,7 +74,6 @@ pub use crate::tracks::{SubtitleValue, TrackChoice, TracksView};
 pub use crate::transport::{OscSurface, OscView, SpeedChoice, TransportView, VolumeView};
 pub use crate::video::VideoSettingsView;
 pub use crate::window::{VideoClickIntent, WindowRect, WindowSize};
-pub use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 pub use okp_core::clip_export::{ClipExportFormat, ClipExporterMode};
 pub use okp_core::integration::{
     BrowserBridgeProbe, CompanionHandoffProbe, FileAssociationProbe, FileRevealProbe,
@@ -85,7 +84,6 @@ pub use okp_core::karaoke::{KaraokeAuthMode, KaraokeTokenEdit};
 pub use okp_core::replay_cache::ReplayCacheLimitOption;
 pub use okp_core::settings_store::{PictureAdjustment, VideoSettingsEdit};
 pub use okp_core::url_resolver::{OpenUrlPlan, OpenUrlStateView, UrlResolverMode};
-pub use okp_core::youtube_access::WebCookie;
 
 /// Version of every envelope below. Bump on any change a shell built against
 /// the previous version could not decode or would misread. A new command,
@@ -334,11 +332,6 @@ pub enum Command {
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     SaveVideo {
         action: SaveVideoAction,
-    },
-    /// The shell's part of YouTube's bot-wall recovery (#1117): its
-    /// capabilities, a minted PO token, or its own web view's cookies.
-    YoutubeAccess {
-        action: YoutubeAccessAction,
     },
 }
 
@@ -883,11 +876,6 @@ pub enum Event {
     SaveVideo {
         event: SaveVideoEvent,
     },
-    /// The session needs the shell's web view for YouTube's bot-wall recovery,
-    /// or hands it rotated sign-in cookies to keep (#1117).
-    YoutubeAccess {
-        event: YoutubeAccessEvent,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1114,7 +1102,6 @@ pub(crate) enum Route<'a> {
     ClipExport(&'a ClipExportAction),
     Subtitles(&'a SubtitleAction),
     SaveVideo(&'a SaveVideoAction),
-    YoutubeAccess(&'a YoutubeAccessAction),
     Settings,
     UrlResolver,
     Integration,
@@ -1188,7 +1175,6 @@ impl Command {
             }
             Self::Subtitles { action } => return Route::Subtitles(action),
             Self::SaveVideo { action } => return Route::SaveVideo(action),
-            Self::YoutubeAccess { action } => return Route::YoutubeAccess(action),
             Self::SetAppearanceTheme { .. }
             | Self::SetPlaybackSettings { .. }
             | Self::AudioSettings { .. }

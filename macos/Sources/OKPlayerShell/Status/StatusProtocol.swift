@@ -33,14 +33,12 @@ struct FailureCard: Codable, Equatable {
 enum FailureKind: String, Codable, CaseIterable {
     case missingCodec = "missing_codec"
     case renderer, application
-    case signInRequired = "sign_in_required"
 }
 
 enum FailureAction: String, Codable, CaseIterable {
     case retry
     case openAnother = "open_another"
     case copyDetails = "copy_details"
-    case signInToYoutube = "sign_in_to_youtube"
 }
 
 /// One button of the failure card.

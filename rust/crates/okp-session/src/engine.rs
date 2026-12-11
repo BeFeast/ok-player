@@ -507,9 +507,6 @@ impl Engine for MpvEngine {
             Command::SaveVideo { .. } => {
                 return Err("a save video action is not an engine command".to_owned());
             }
-            Command::YoutubeAccess { .. } => {
-                return Err("a YouTube access action is not an engine command".to_owned());
-            }
             // The session resolves an invoked registry command to the command it
             // stands for before anything reaches the engine.
             Command::InvokeCommand { id } => {

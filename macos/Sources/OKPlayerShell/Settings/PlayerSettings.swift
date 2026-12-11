@@ -5,8 +5,6 @@ import AppKit
 final class PlayerSettings {
     private(set) var window: SettingsWindow?
     private weak var client: SessionClient?
-    /// Settings → Integration → YouTube: the player's own YouTube sign-in (#1117).
-    var youTubeAccount: YouTubeAccountModel?
     private var theme: AppearanceTheme = .auto
     private(set) var privateSession = false
     private(set) var retention: HistoryRetention = .forever
@@ -208,7 +206,6 @@ final class PlayerSettings {
         if window == nil {
             let made = SettingsWindow(state: state, playback: playback)
             made.updates = updates
-            made.youTubeAccount = youTubeAccount
             updates.changed = { [weak made] in made?.refreshUpdates() }
             made.search = { [weak self] text in
                 guard case .settingsSearch(let hits)? = self?.client?.query(.settingsSearch(text: text)) else { return [] }

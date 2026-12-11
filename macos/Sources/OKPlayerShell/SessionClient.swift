@@ -67,9 +67,6 @@ final class SessionStore {
             case .saveVideo:
                 // Handled by SaveVideoController; nothing to keep in the store.
                 break
-            case .youtubeAccess:
-                // Handled by YouTubeAccessController; nothing to keep in the store.
-                break
             case .error(_, let message, _):
                 lastError = message
             case .shutdown:

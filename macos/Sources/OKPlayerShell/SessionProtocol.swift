@@ -142,8 +142,6 @@ enum Command: Codable, Equatable {
     case subtitles(action: SubtitleAction)
     /// Asynchronous Save Video preparation, destination confirmation, and cancellation.
     case saveVideo(action: SaveVideoAction)
-    /// The shell's part of YouTube's bot-wall recovery (YouTube/YouTubeAccessProtocol.swift).
-    case youtubeAccess(action: YoutubeAccessAction)
 }
 
 struct CommandEnvelope: Codable, Equatable {
@@ -554,8 +552,6 @@ enum Event: Codable, Equatable {
     case videoSettingsChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)
-    /// The session needs the player's YouTube web view, or hands back rotated sign-in cookies.
-    case youtubeAccess(event: YoutubeAccessEvent)
 }
 
 extension Event {

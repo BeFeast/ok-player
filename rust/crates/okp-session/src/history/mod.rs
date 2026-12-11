@@ -447,8 +447,7 @@ impl SessionHistory {
             | Command::SetMpvConfig { .. }
             | Command::EditShortcuts { .. }
             | Command::Subtitles { .. }
-            | Command::SaveVideo { .. }
-            | Command::YoutubeAccess { .. } => return,
+            | Command::SaveVideo { .. } => return,
         };
         // The value the shell just set, not the engine's next report of it,
         // which may still hold the previous value. It is written with the next

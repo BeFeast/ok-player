@@ -79,9 +79,8 @@ impl MediaDownloader {
 ```
 
 Requests are asynchronous and never block playback or the GTK thread. The
-adapter invokes external `yt-dlp` without loading configuration or any cookies
-(not even the player's own YouTube sign-in, which only playback's bot-wall
-recovery uses: `okp_core::youtube_access`), rejects live and playlist downloads, limits staged bytes, and owns one
+adapter invokes external `yt-dlp` without loading configuration or browser
+cookies, rejects live and playlist downloads, limits staged bytes, and owns one
 job at a time with no queue. Cancellation and shutdown terminate the whole
 yt-dlp/ffmpeg process group, reap it, and remove only that job's staging
 directory. A successful process/mux exit is required before a completed outcome

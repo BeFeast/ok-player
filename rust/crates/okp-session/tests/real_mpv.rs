@@ -62,8 +62,7 @@ impl Store {
                 | Event::SubtitlesChanged {}
                 | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
-                | Event::SaveVideo { .. }
-                | Event::YoutubeAccess { .. } => {}
+                | Event::SaveVideo { .. } => {}
             }
         }
     }
@@ -246,8 +245,7 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::SubtitlesChanged {}
                 | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
-                | Event::SaveVideo { .. }
-                | Event::YoutubeAccess { .. } => {}
+                | Event::SaveVideo { .. } => {}
             }
         }
         state.status == Status::Ended

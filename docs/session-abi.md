@@ -95,7 +95,7 @@ written as `null` and may be left out on input.
 | Document | Shape |
 |---|---|
 | Config (`okp_session_new`) | `schema_version`, `app` (`name`, `platform`), absolute `data_dir`, `config_dir`, `cache_dir`, optional `hwdec`, ordered `mpv_options` (`name`, `value`) applied after the session defaults, optional `shell_commands` (see Command registry) |
-| Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`), `youtube_access {action}` (`configure`, `po_token`, `po_token_unavailable`, `cookies`; see Opening files) |
+| Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`) |
 | Reply | `{"schema_version":1,"result":{...}}`: `accepted {request_id}`, `no_op {}`, `rejected {reason, message}`, `failed {request_id, message}` when the engine refused an accepted command at once, `perform {}` (`invoke_command` only), `chapters {result}` for bookmark mutations (`done`, `unchanged`, `suppressed`, `failed`), `seek_details {result}` (`stepped`, `jumped`, `invalid_timecode`, `copied_time`, `ab_loop_updated`, `cleared`, `unavailable`), `screenshot {result}` (`started`, `done`, `unavailable`), `clip_export {result}` (`configured`, `started`, `cancelling`, `dismissed`, `rejected`), `save_video {result}` (`prepared`, `started`, `choose_again`, `done`, `unavailable`), or `applied {}` when the session carried the command out itself and nothing reached libmpv yet |
 | Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
 | Event batch (`okp_session_drain_events`) | `{"schema_version":1,"events":[...]}` |
@@ -521,15 +521,11 @@ after each drained batch, and after it dispatches an `open`.
 They are checked in this order. The `card` is the core's classification of
 the failure (`playback_failure::diagnose_mpv_failure` and `diagnose_mpv_eof`,
 or `PlaybackFailureDiagnostic::application` for an open the engine refused):
-`kind` (`missing_codec`, `renderer`, `application`, `sign_in_required`), `title`, `message`,
+`kind` (`missing_codec`, `renderer`, `application`), `title`, `message`,
 `detail` (the copyable `network_media::failure_detail`: source and short
 reason, never the engine log), `source` (what Retry opens again, with a plain
 `open`) and `actions`, the buttons left to right as `{action, label}`:
 `retry` "Retry", `open_another` "Open another", `copy_details` "Copy details".
-A `sign_in_required` card (YouTube's bot wall, when only the player's own
-YouTube sign-in is left to try) has `sign_in_to_youtube` "Sign in to YouTube",
-`retry` and `copy_details`: the shell shows its sign-in web view and, once
-signed in, opens `source` again.
 
 A `notice {text}` event is a one-line message for a toast. The session queues
 one when the engine accepts:
@@ -659,42 +655,9 @@ reads the filesystem.
   - `play_resolved {url}`: a canonical YouTube or X/Twitter page URL when `yt-dlp` is available.
   - `tooling_missing {url, message}`: a page URL that needs `yt-dlp`, which is not available on this host.
   - `invalid {message}`: empty or unplayable text (`Enter a valid stream URL`).
-- `configure_url_resolver {mode, executable?, timeout_ms?}` configures how this session discovers `yt-dlp` (`system`, `missing`, or `executable` with an explicit executable path) and the bounded resolution timeout, replying `applied {}` or `rejected`. In `system` mode the player's own `yt-dlp` copy, once installed, wins over `PATH`; an explicit `executable` wins over both.
+- `configure_url_resolver {mode, executable?, timeout_ms?}` configures how this session discovers `yt-dlp` (`system`, `missing`, or `executable` with an explicit executable path) and the bounded resolution timeout, replying `applied {}` or `rejected`.
 
 The documents are pinned by `rust/crates/okp-session/fixtures/open/`.
-
-### YouTube's bot wall
-
-When YouTube answers a page with "Sign in to confirm you're not a bot", the
-session walks `okp_core::youtube_access`'s chain itself: yt-dlp's own clients,
-then alternative player clients, then a PO token, then the player's own
-YouTube sign-in. Only the last two need the shell, and only a shell that said
-so with `youtube_access {action: {configure: {web_view: true, managed_yt_dlp}}}`
-is asked. `managed_yt_dlp: true` makes the session keep its own `yt-dlp` copy
-and its own Deno (the JavaScript runtime yt-dlp needs for YouTube) in the data
-directory, checked daily and after a bot wall. The chain's first run is
-plain; the next runs get `--js-runtimes deno:<path>`. A resolved YouTube
-stream is probed with one small ranged request, and a 403, 410 or 429 counts
-as the bot wall, so the chain goes on instead of handing libmpv a stream
-YouTube will refuse. Every action
-replies `applied {}`, or `rejected` for a malformed token.
-
-The session asks with `youtube_access {event}` events, and the source stays
-`opening` until the shell answers (at most 45 s, then the step is skipped):
-
-| Event | The shell answers |
-|---|---|
-| `mint_po_token {video_id}` | `po_token {video_id, visitor_data?, content_token, session_token?, lifetime_seconds}` with a token minted in a guest web view, or `po_token_unavailable {video_id}` |
-| `export_cookies {}` | `cookies {cookies}`: its own sign-in store's youtube.com and google.com cookies, `[]` when not signed in. Never sent during a Private session; cookies that arrive in one are not used |
-| `cookies_rotated {cookies}` | nothing: it writes them back to its sign-in store, which stays the source of truth |
-
-A cookie is `{name, value, domain, path, secure, http_only, expires?}`
-(`expires` in Unix seconds, absent for a session cookie). The session keeps PO
-tokens in memory for at most six hours and cookies only for the one resolve,
-in a 0600 temporary file it deletes afterwards. If every step fails the card
-says what was tried, never yt-dlp's own text.
-
-The documents are pinned by `rust/crates/okp-session/fixtures/youtube_access/`.
 
 ## Watch history
 

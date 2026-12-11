@@ -7,44 +7,21 @@
 //! never replace a newer source), and process-group cancellation on replacement,
 //! close, or session teardown.
 //!
-//! A YouTube page behind the bot wall walks the recovery chain of
-//! [`okp_core::youtube_access`] (#1117). The worker runs the steps that need
-//! nothing from the shell; when they fail and the shell owns a web view
-//! ([`SessionUrlResolver::configure_access`]), the resolver asks it for a PO
-//! token, then for its sign-in cookies ([`SessionUrlResolver::take_access_events`]),
-//! and resumes the chain at that step when the answer comes
-//! ([`SessionUrlResolver::access_action`]). A private session never asks for
-//! or uses the cookies. The player's own `yt-dlp` copy
-//! and the Deno it runs YouTube's JavaScript with ([`okp_core::managed_tools`])
-//! are kept current in the background.
-//!
 //! A shell with its own engine keeps one [`SessionUrlResolver`] and asks it what
 //! Open URL shows ([`SessionUrlResolver::open_url_state`]) and what a submitted
 //! text does ([`SessionUrlResolver::plan_open_url`]).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
-use okp_core::youtube_access::{
-    self, AccessMaterial, AccessStep, PoToken, PoTokenCache, RecoveryOutcome, SignInOffer,
-    WebCookie,
-};
-
-use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
-
-/// How long the resolver waits for the shell to answer a request before it
-/// goes on without that step.
-pub const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -60,62 +37,14 @@ struct ActiveResolution {
     control: Arc<ResolveControl>,
 }
 
-/// One open request as it moves along the recovery chain.
-#[derive(Clone)]
-struct Job {
-    executable: PathBuf,
-    original_url: String,
-    resume_from: Option<f64>,
-    request_id: u64,
-    format: String,
-    video_id: Option<String>,
-    /// Every step run so far, across resumes.
-    tried: Vec<AccessStep>,
-    asked_po_token: bool,
-    asked_cookies: bool,
-}
-
-struct WorkerResult {
-    generation: u64,
-    job: Job,
-    outcome: RecoveryOutcome,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Awaiting {
-    PoToken,
-    Cookies,
-}
-
-struct Pending {
-    generation: u64,
-    job: Job,
-    awaiting: Awaiting,
-    deadline: Instant,
-}
-
 /// Manages `yt-dlp` configuration and at most one in-flight resolution job.
 pub struct SessionUrlResolver {
     config: UrlResolverConfig,
     mpv_options: Vec<(String, String)>,
     generation: u64,
     active: Option<ActiveResolution>,
-    inbox: Arc<Mutex<Option<WorkerResult>>>,
+    inbox: Arc<Mutex<Option<ResolveCompletion>>>,
     notify: Notify,
-    /// A completion decided on the session's thread (a shell answer ended the chain).
-    ready: Option<ResolveCompletion>,
-    pending: Option<Pending>,
-    access_events: Vec<YoutubeAccessEvent>,
-    web_view: bool,
-    private: bool,
-    po_tokens: PoTokenCache,
-    cookie_dir: PathBuf,
-    data_dir: Option<PathBuf>,
-    /// The managed `yt-dlp`, then the managed Deno; empty when off.
-    managed: Vec<ManagedTool>,
-    release_source: Arc<dyn ReleaseSource + Send + Sync>,
-    update_running: Arc<AtomicBool>,
-    update_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SessionUrlResolver {
@@ -127,18 +56,6 @@ impl SessionUrlResolver {
             active: None,
             inbox: Arc::new(Mutex::new(None)),
             notify,
-            ready: None,
-            pending: None,
-            access_events: Vec::new(),
-            web_view: false,
-            private: false,
-            po_tokens: PoTokenCache::default(),
-            cookie_dir: std::env::temp_dir(),
-            data_dir: None,
-            managed: Vec::new(),
-            release_source: Arc::new(GithubRelease),
-            update_running: Arc::new(AtomicBool::new(false)),
-            update_thread: None,
         }
     }
 
@@ -169,97 +86,8 @@ impl SessionUrlResolver {
                 None
             },
             timeout_ms: timeout_ms.min(DEFAULT_RESOLVE_TIMEOUT_MS * 4),
-            managed_executable: self.config.managed_executable.clone(),
         };
         Ok(())
-    }
-
-    /// The data directory the player's own `yt-dlp` copy lives under.
-    pub fn set_data_dir(&mut self, data_dir: Option<PathBuf>) {
-        self.data_dir = data_dir;
-    }
-
-    /// Where the temporary sign-in cookies file is written (the system's
-    /// per-user temporary directory by default).
-    pub fn set_cookie_dir(&mut self, dir: PathBuf) {
-        self.cookie_dir = dir;
-    }
-
-    /// Where the managed `yt-dlp` copy comes from (tests pass a fake).
-    pub fn set_release_source(&mut self, source: Arc<dyn ReleaseSource + Send + Sync>) {
-        self.release_source = source;
-    }
-
-    /// Apply the shell's capabilities (`youtube_access.configure`). Turning the
-    /// managed copy on prefers it in discovery and checks for a release when
-    /// one is due.
-    pub fn configure_access(&mut self, web_view: bool, managed_yt_dlp: bool) {
-        self.web_view = web_view;
-        self.managed = match (managed_yt_dlp, self.data_dir.as_deref()) {
-            (true, Some(data_dir)) => [ToolSpec::yt_dlp(), ToolSpec::deno()]
-                .into_iter()
-                .flatten()
-                .map(|spec| ManagedTool::new(data_dir, spec))
-                .collect(),
-            _ => Vec::new(),
-        };
-        self.config.managed_executable = self
-            .managed
-            .iter()
-            .find(|tool| tool.spec().name == "yt-dlp")
-            .map(ManagedTool::executable_path);
-        self.check_managed(managed_tools::CHECK_INTERVAL);
-    }
-
-    /// Follow the session's privacy: a private session never asks for or uses
-    /// the YouTube sign-in.
-    pub fn set_private(&mut self, private: bool) {
-        self.private = private;
-    }
-
-    /// Wait for a running managed-copy update to finish (tests).
-    pub fn wait_for_managed_update(&mut self) {
-        if let Some(handle) = self.update_thread.take() {
-            let _ = handle.join();
-        }
-    }
-
-    /// The managed Deno, once installed: every `yt-dlp` run is pointed at it.
-    #[must_use]
-    pub fn managed_js_runtime(&self) -> Option<PathBuf> {
-        self.managed
-            .iter()
-            .find(|tool| tool.spec().name == "deno")
-            .and_then(ManagedTool::installed)
-    }
-
-    fn check_managed(&mut self, interval: Duration) {
-        let now = unix_now();
-        let due: Vec<ManagedTool> = self
-            .managed
-            .iter()
-            .filter(|tool| tool.check_due(now, interval))
-            .cloned()
-            .collect();
-        if due.is_empty() || self.update_running.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let running = Arc::clone(&self.update_running);
-        let source = Arc::clone(&self.release_source);
-        let spawned = thread::Builder::new()
-            .name("okp-yt-dlp-update".to_owned())
-            .spawn(move || {
-                // A failed check leaves the installed copy (or PATH) in use and
-                // is tried again on the next schedule.
-                for tool in due {
-                    let _ = tool.update(source.as_ref(), now);
-                }
-                running.store(false, Ordering::Release);
-            });
-        match spawned {
-            Ok(handle) => self.update_thread = Some(handle),
-            Err(_) => self.update_running.store(false, Ordering::Release),
-        }
     }
 
     /// Discover `yt-dlp` using the current configuration.
@@ -308,11 +136,10 @@ impl SessionUrlResolver {
         .map(str::to_owned)
     }
 
-    /// True while the current source is still being resolved: a `yt-dlp` run,
-    /// or a wait for the shell's PO token or cookies.
+    /// True while an off-thread `yt-dlp` job for the current source is still running.
     #[must_use]
     pub fn is_resolving(&self) -> bool {
-        self.active.is_some() || self.pending.is_some() || self.ready.is_some()
+        self.active.is_some()
     }
 
     /// Start resolving `original_url` on a dedicated worker thread. Cancels any
@@ -325,50 +152,20 @@ impl SessionUrlResolver {
         request_id: u64,
     ) {
         self.cancel();
-        let format = self.select_format_for(&original_url);
-        let video_id = youtube_access::youtube_video_id(&original_url);
-        let po_token = video_id
-            .as_deref()
-            .and_then(|id| self.po_tokens.get(id, Instant::now()));
-        let job = Job {
-            executable,
-            original_url,
-            resume_from,
-            request_id,
-            format,
-            video_id,
-            tried: Vec::new(),
-            asked_po_token: false,
-            asked_cookies: false,
-        };
-        self.spawn(
-            job,
-            AccessStep::Default,
-            AccessMaterial {
-                po_token,
-                ..AccessMaterial::default()
-            },
-        );
-    }
-
-    fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let control = Arc::new(ResolveControl::new());
+        let format = url_resolver::select_ytdl_format(
+            &original_url,
+            self.mpv_options
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
         let notify = Arc::clone(&self.notify);
-        let material = AccessMaterial {
-            cookie_dir: self.cookie_dir.clone(),
-            stream_check: Some(youtube_access::probe_stream),
-            js_runtime: self
-                .managed_js_runtime()
-                .map(|deno| youtube_access::js_runtime_args(&deno))
-                .unwrap_or_default(),
-            ..material
-        };
-        let worker_job = job.clone();
+        let worker_url = original_url.clone();
 
         self.active = Some(ActiveResolution {
             generation,
@@ -378,21 +175,21 @@ impl SessionUrlResolver {
         let spawned = thread::Builder::new()
             .name(format!("okp-url-resolve-{generation}"))
             .spawn(move || {
-                let outcome = youtube_access::resolve_with_recovery(
-                    &worker_job.executable,
-                    &worker_job.original_url,
-                    &worker_job.format,
+                let outcome = url_resolver::resolve_with_yt_dlp(
+                    &executable,
+                    &worker_url,
+                    &format,
                     timeout,
                     &worker_control,
-                    start,
-                    &material,
                 );
                 let mut slot = inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *slot = Some(WorkerResult {
+                *slot = Some(ResolveCompletion {
                     generation,
-                    job: worker_job,
+                    original_url: worker_url,
+                    resume_from,
+                    request_id,
                     outcome,
                 });
                 drop(slot);
@@ -401,13 +198,20 @@ impl SessionUrlResolver {
 
         if let Err(error) = spawned {
             self.active = None;
-            self.ready = Some(completion(
+            let mut slot = self
+                .inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(ResolveCompletion {
                 generation,
-                &job,
-                Err(UrlResolveError::Failed {
+                original_url,
+                resume_from,
+                request_id,
+                outcome: Err(UrlResolveError::Failed {
                     detail: format!("Could not start yt-dlp worker: {error}"),
                 }),
-            ));
+            });
+            drop(slot);
             (self.notify)();
         }
     }
@@ -418,8 +222,6 @@ impl SessionUrlResolver {
         if let Some(active) = self.active.take() {
             active.control.cancel();
         }
-        self.pending = None;
-        self.ready = None;
         let mut slot = self
             .inbox
             .lock()
@@ -427,254 +229,27 @@ impl SessionUrlResolver {
         slot.take();
     }
 
-    /// The requests and write-backs for the shell since the last call.
-    pub fn take_access_events(&mut self) -> Vec<YoutubeAccessEvent> {
-        std::mem::take(&mut self.access_events)
-    }
-
     /// Collect the completed resolution if it still belongs to the active generation.
     pub fn poll(&mut self) -> Option<ResolveCompletion> {
-        if let Some(ready) = self.ready.take() {
-            return Some(ready);
-        }
-        if let Some(pending) = &self.pending
-            && Instant::now() >= pending.deadline
-        {
-            // The shell did not answer: go on as if it could not help.
-            let pending = self.pending.take()?;
-            return self.advance(pending.generation, pending.job);
-        }
-        let result = {
+        let completion = {
             let mut slot = self
                 .inbox
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.take()
         }?;
-        if result.generation != self.generation {
+        if completion.generation != self.generation {
             return None;
         }
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.generation == result.generation)
+            .is_some_and(|active| active.generation == completion.generation)
         {
             self.active = None;
         }
-        let WorkerResult {
-            generation,
-            mut job,
-            outcome,
-        } = result;
-        job.tried.extend(outcome.tried.iter().copied());
-        if !outcome.rotated_cookies.is_empty() && !self.private {
-            self.access_events.push(YoutubeAccessEvent::CookiesRotated {
-                cookies: outcome.rotated_cookies,
-            });
-        }
-        match outcome.result {
-            Err(UrlResolveError::BotWall { .. }) => {
-                if outcome.tried.contains(&AccessStep::PoToken)
-                    && let Some(video_id) = &job.video_id
-                {
-                    // YouTube refused the token; the next attempt mints afresh.
-                    self.po_tokens.remove(video_id);
-                }
-                // A bot wall may mean the extractor is behind: look for a release.
-                self.check_managed(managed_tools::BOT_WALL_RECHECK);
-                self.advance(generation, job)
-            }
-            other => Some(completion(generation, &job, other)),
-        }
+        Some(completion)
     }
-
-    /// After a bot wall: ask the shell for the next step's material, or end
-    /// the chain with what was tried.
-    fn advance(&mut self, generation: u64, mut job: Job) -> Option<ResolveCompletion> {
-        let next = if !self.web_view || job.video_id.is_none() {
-            None
-        } else if !job.asked_po_token && !job.tried.contains(&AccessStep::PoToken) {
-            Some(Awaiting::PoToken)
-        } else if !self.private && !job.asked_cookies && !job.tried.contains(&AccessStep::SignedIn)
-        {
-            Some(Awaiting::Cookies)
-        } else {
-            None
-        };
-        let Some(awaiting) = next else {
-            let sign_in = self.sign_in_offer(&job);
-            return Some(completion(
-                generation,
-                &job,
-                Err(UrlResolveError::BotWall {
-                    detail: "YouTube bot check".to_owned(),
-                    tried: job.tried.clone(),
-                    sign_in,
-                }),
-            ));
-        };
-        let event = match awaiting {
-            Awaiting::PoToken => {
-                job.asked_po_token = true;
-                YoutubeAccessEvent::MintPoToken {
-                    video_id: job.video_id.clone().unwrap_or_default(),
-                }
-            }
-            Awaiting::Cookies => {
-                job.asked_cookies = true;
-                YoutubeAccessEvent::ExportCookies {}
-            }
-        };
-        self.access_events.push(event);
-        self.pending = Some(Pending {
-            generation,
-            job,
-            awaiting,
-            deadline: Instant::now() + SHELL_ANSWER_TIMEOUT,
-        });
-        // Wake the session once the answer is overdue, so a silent shell
-        // cannot leave the source opening forever.
-        let notify = Arc::clone(&self.notify);
-        let _ = thread::Builder::new()
-            .name("okp-youtube-access-deadline".to_owned())
-            .spawn(move || {
-                thread::sleep(SHELL_ANSWER_TIMEOUT + Duration::from_millis(50));
-                notify();
-            });
-        None
-    }
-
-    fn sign_in_offer(&self, job: &Job) -> SignInOffer {
-        if !self.web_view || job.video_id.is_none() {
-            SignInOffer::Unavailable
-        } else if self.private {
-            SignInOffer::PrivateSession
-        } else if job.tried.contains(&AccessStep::SignedIn) {
-            SignInOffer::AlreadySignedIn
-        } else {
-            SignInOffer::Offered
-        }
-    }
-
-    /// Apply a `youtube_access` command. `Err` names a malformed one.
-    pub fn access_action(&mut self, action: &YoutubeAccessAction) -> Result<(), String> {
-        match action {
-            YoutubeAccessAction::Configure {
-                web_view,
-                managed_yt_dlp,
-            } => {
-                self.configure_access(*web_view, *managed_yt_dlp);
-                Ok(())
-            }
-            YoutubeAccessAction::PoToken {
-                video_id,
-                visitor_data,
-                content_token,
-                session_token,
-                lifetime_seconds,
-            } => {
-                let token = PoToken {
-                    video_id: video_id.clone(),
-                    visitor_data: visitor_data.clone(),
-                    content_token: content_token.clone(),
-                    session_token: session_token.clone(),
-                }
-                .validated()
-                .ok_or_else(|| "the PO token is malformed".to_owned())?;
-                self.po_tokens.insert(
-                    token.clone(),
-                    Duration::from_secs(*lifetime_seconds),
-                    Instant::now(),
-                );
-                if let Some(pending) = self.take_pending(Awaiting::PoToken, Some(video_id)) {
-                    self.spawn(
-                        pending.job,
-                        AccessStep::PoToken,
-                        AccessMaterial {
-                            po_token: Some(token),
-                            ..AccessMaterial::default()
-                        },
-                    );
-                }
-                Ok(())
-            }
-            YoutubeAccessAction::PoTokenUnavailable { video_id } => {
-                if let Some(pending) = self.take_pending(Awaiting::PoToken, Some(video_id)) {
-                    self.ready = self.advance(pending.generation, pending.job);
-                    (self.notify)();
-                }
-                Ok(())
-            }
-            YoutubeAccessAction::Cookies { cookies } => {
-                let Some(pending) = self.take_pending(Awaiting::Cookies, None) else {
-                    return Ok(());
-                };
-                let account: Vec<WebCookie> = cookies
-                    .iter()
-                    .filter(|cookie| youtube_access::is_account_cookie_domain(&cookie.domain))
-                    .cloned()
-                    .collect();
-                if self.private || account.is_empty() {
-                    // Private, or not signed in: the card says so instead.
-                    self.ready = self.advance(pending.generation, pending.job);
-                    (self.notify)();
-                } else {
-                    self.spawn(
-                        pending.job,
-                        AccessStep::SignedIn,
-                        AccessMaterial {
-                            cookies: Some(account),
-                            ..AccessMaterial::default()
-                        },
-                    );
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn take_pending(&mut self, awaiting: Awaiting, video_id: Option<&String>) -> Option<Pending> {
-        let pending = self.pending.as_ref()?;
-        if pending.awaiting != awaiting
-            || pending.generation != self.generation
-            || video_id.is_some_and(|id| pending.job.video_id.as_ref() != Some(id))
-        {
-            return None;
-        }
-        self.pending.take()
-    }
-
-    /// The live PO tokens held (tests).
-    #[must_use]
-    pub fn cached_po_tokens(&self) -> usize {
-        self.po_tokens.len()
-    }
-
-    /// The managed copy's path, when the shell turned it on.
-    #[must_use]
-    pub fn managed_executable(&self) -> Option<&Path> {
-        self.config.managed_executable.as_deref()
-    }
-}
-
-fn completion(
-    generation: u64,
-    job: &Job,
-    outcome: Result<ResolvedUrlStream, UrlResolveError>,
-) -> ResolveCompletion {
-    ResolveCompletion {
-        generation,
-        original_url: job.original_url.clone(),
-        resume_from: job.resume_from,
-        request_id: job.request_id,
-        outcome,
-    }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl Drop for SessionUrlResolver {

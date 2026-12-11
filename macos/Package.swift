@@ -25,7 +25,7 @@ let package = Package(
             name: "OKPlayerShell",
             dependencies: ["COKPCore"],
             path: "Sources/OKPlayerShell",
-            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("OpenGL"), .linkedFramework("WebKit")]
+            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("OpenGL")]
         ),
         .executableTarget(
             name: "OKPlayer",
