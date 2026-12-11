@@ -463,7 +463,7 @@ pub(crate) fn save_playlist_dialog(
         if response == gtk::ResponseType::Accept
             && let Some(path) = dialog.file().and_then(|file| file.path())
         {
-            save_m3u_playlist(&state, playlist_save_path(path), &status_toast);
+            save_m3u_playlist(&state, path, &status_toast);
         }
         dialog.close();
     });
