@@ -1456,6 +1456,31 @@ fn media_info_hdr_handling_is_reserved_only_for_hdr_sources() {
 }
 
 #[test]
+#[ignore = "needs a display server"]
+fn video_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let row = settings_hwdec_row(state, Rc::new(StatusToast::new()));
+        let switches = descendants_with_class(row.upcast_ref(), "okp-settings-switch");
+        let toggle = switches[0].downcast_ref::<gtk::Button>().unwrap();
+        assert!(toggle.has_css_class("is-active"));
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        toggle.emit_clicked();
+
+        assert!(!toggle.has_css_class("is-active"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["video"]["hwdec"], "no");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
+}
+
+#[test]
 fn hdr_settings_reservation_has_no_toggle_or_action() {
     let source = include_str!("settings_pages.rs");
     let function = source
@@ -2101,6 +2126,35 @@ fn mpris_rate_setter_maps_to_supported_speed_range() {
     assert_eq!(mpris_rate_to_mpv_speed(9.0), Some(4.0));
     assert_eq!(mpris_rate_to_mpv_speed(f64::NAN), None);
     assert_eq!(mpris_rate_to_mpv_speed(f64::INFINITY), None);
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn advanced_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let section = settings_raw_mpv_section(state, Rc::new(StatusToast::new()));
+        let editors = descendants_with_class(section.upcast_ref(), "okp-mpv-conf-editor");
+        let editor = editors[0].downcast_ref::<gtk::TextView>().unwrap();
+        editor.buffer().set_text("profile=gpu-hq");
+        let apply = descendants_with_class(section.upcast_ref(), "okp-settings-button")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Apply"))
+            .expect("Apply button");
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        apply.emit_clicked();
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["advanced"]["mpv_conf"], "profile=gpu-hq");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
 }
 
 #[test]
@@ -4771,6 +4825,31 @@ fn missing_sidecar_resolves_to_an_empty_document_for_the_empty_state() {
 
     assert!(document.is_empty());
     assert!(!document.has_timings);
+}
+
+#[test]
+#[ignore = "needs a display server"]
+fn audio_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let row = settings_audio_normalization_row(state, Rc::new(StatusToast::new()));
+        let switches = descendants_with_class(row.upcast_ref(), "okp-settings-switch");
+        let toggle = switches[0].downcast_ref::<gtk::Button>().unwrap();
+        assert!(!toggle.has_css_class("is-active"));
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        toggle.emit_clicked();
+
+        assert!(toggle.has_css_class("is-active"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["audio"]["normalization"], true);
+        assert_eq!(saved["extension"]["keep"], true);
+    });
 }
 
 #[test]

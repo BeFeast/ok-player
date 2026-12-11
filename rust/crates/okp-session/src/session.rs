@@ -298,7 +298,7 @@ impl Session {
         let engine_with_options = |startup: &[(String, String)]| {
             let mut decoder_options = mpv_options.clone();
             decoder_options.extend_from_slice(startup);
-            let policy = DecoderPolicy::new(
+            let policy = DecoderPolicy::for_session(
                 config.app.platform,
                 config.hwdec.as_deref(),
                 &decoder_options,
@@ -1434,14 +1434,12 @@ impl Session {
                         "Play an audio track before changing its delay.",
                     );
                 }
-                if !seconds.is_finite() {
+                let Some(seconds) = audio_settings::normalized_delay(*seconds) else {
                     return audio_settings::rejected(
                         RejectReason::InvalidArgument,
                         "Audio delay must be finite.",
                     );
-                }
-                let limit = okp_core::subtitle_delay::MAX_ENTRY_SECONDS;
-                let seconds = seconds.clamp(-limit, limit);
+                };
                 let command = Command::AudioSettings {
                     action: AudioSettingsAction::SetDelay { seconds },
                 };
@@ -1461,7 +1459,9 @@ impl Session {
                 }
             }
             _ => match settings.as_mut() {
-                Some(store) => state.audio.edit(action, store, engine),
+                Some(store) => state
+                    .audio
+                    .edit(action, store, |edit| engine.apply_audio_setting(edit)),
                 None => audio_settings::rejected(
                     RejectReason::Unavailable,
                     "Audio settings storage is unavailable.",
@@ -2031,74 +2031,25 @@ impl Session {
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let mut settings = lock(&self.settings);
-        let Some(store) = settings.as_ref() else {
+        let Some(store) = settings.as_mut() else {
             return rejected(RejectReason::Unavailable);
         };
-        let path = store.path().to_owned();
-        let (result, previous_edit) = match edit {
-            VideoSettingsEdit::SetHardwareDecode { enabled } => {
-                if !self.decoder_policy.editable() {
-                    return DispatchResult::Rejected {
-                        reason: RejectReason::Unavailable,
-                        message: "The hardware decoder is overridden by the engine configuration."
-                            .to_owned(),
-                    };
+        let outcome = self
+            .decoder_policy
+            .edit(store, edit, |resolved| match resolved {
+                crate::video::VideoEngineEdit::HardwareDecoder(plan) => {
+                    engine.set_hardware_decoder(&plan.value)
                 }
-                let previous = store.hardware_decode_enabled();
-                (
-                    engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value),
-                    VideoSettingsEdit::SetHardwareDecode { enabled: previous },
-                )
-            }
-            VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
-                let Some(normalized) = adjustment.normalize(value) else {
-                    return rejected(RejectReason::NotFinite);
-                };
-                (
-                    engine.set_picture_adjustment(adjustment, normalized),
-                    VideoSettingsEdit::SetPictureAdjustment {
-                        adjustment,
-                        value: adjustment.value(store.video_adjustments()),
-                    },
-                )
-            }
-        };
-        if let Err(message) = result {
-            return DispatchResult::Rejected {
-                reason: RejectReason::Unavailable,
-                message,
-            };
+                crate::video::VideoEngineEdit::PictureAdjustment(adjustment, value) => {
+                    engine.set_picture_adjustment(adjustment, value)
+                }
+            });
+        if outcome.refresh {
+            state.queue.push_once(Event::VideoSettingsChanged {});
+            drop(state);
+            self.shared.signal.notify();
         }
-        match SettingsStore::edit_video_at(path, edit) {
-            Ok((saved, _)) => {
-                *settings = Some(saved);
-                state.queue.push_once(Event::VideoSettingsChanged {});
-                drop(state);
-                self.shared.signal.notify();
-                DispatchResult::Applied {}
-            }
-            Err(error) => {
-                let rollback = match previous_edit {
-                    VideoSettingsEdit::SetHardwareDecode { enabled } => {
-                        engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value)
-                    }
-                    VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
-                        engine.set_picture_adjustment(adjustment, value)
-                    }
-                };
-                let mut message = format!("Could not save video settings: {error}");
-                if let Err(error) = rollback {
-                    message.push_str(&format!(". Could not restore previous value: {error}"));
-                    state.queue.push_once(Event::VideoSettingsChanged {});
-                    drop(state);
-                    self.shared.signal.notify();
-                }
-                DispatchResult::Rejected {
-                    reason: RejectReason::Unavailable,
-                    message,
-                }
-            }
-        }
+        outcome.result
     }
 
     /// Run a registry command: forward the session command it stands for, or

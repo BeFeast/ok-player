@@ -1591,15 +1591,6 @@ pub(crate) fn audio_delay_toast(seconds: f64) -> String {
     format!("Audio delay: {}", subtitle_delay::format_label(seconds))
 }
 
-/// Clamp an audio delay to the same ±ten-minute range the entry and the mpv
-/// setter accept, so the echoed value and the stored value never diverge.
-pub(crate) fn clamp_audio_delay(seconds: f64) -> f64 {
-    seconds.clamp(
-        -subtitle_delay::MAX_ENTRY_SECONDS,
-        subtitle_delay::MAX_ENTRY_SECONDS,
-    )
-}
-
 /// Set the audio delay to an absolute value through the shared runtime path: the
 /// mpv command, then the persisted per-file preference, then the OSD echo. Only
 /// the audio delay is touched, never the subtitle delay. Returns the clamped
@@ -1611,7 +1602,7 @@ pub(crate) fn apply_audio_delay(
     status_toast: &Rc<StatusToast>,
     target_seconds: f64,
 ) -> Option<f64> {
-    let target = clamp_audio_delay(target_seconds);
+    let target = okp_session::audio_settings::normalized_delay(target_seconds)?;
     if with_mpv(state, |mpv| mpv.set_audio_delay(target)) {
         // Persist the value we just applied. `observed_audio_delay()` reads the
         // async pump snapshot, which may still hold the previous delay, so a
@@ -2012,15 +2003,6 @@ fn clear_subtitle_search_results(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
-}
-
-pub(crate) fn read_audio_devices(state: &Rc<RefCell<PlayerState>>) -> Vec<AudioDevice> {
-    let state = state.borrow();
-    state
-        .mpv
-        .as_ref()
-        .map(Mpv::observed_audio_devices)
-        .unwrap_or_default()
 }
 
 pub(crate) fn schedule_audio_device_restore(state: &Rc<RefCell<PlayerState>>) {
