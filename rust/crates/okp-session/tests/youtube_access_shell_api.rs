@@ -200,6 +200,39 @@ fn the_chain_asks_for_a_token_then_the_sign_in_and_offers_sign_in_last() {
 }
 
 #[test]
+fn a_slow_guest_token_lets_the_open_try_saved_sign_in_then_is_cached() {
+    let mut rig = Rig::new(true);
+    rig.start();
+    assert!(matches!(
+        rig.settle().1.as_slice(),
+        [YoutubeAccessEvent::MintPoToken { .. }]
+    ));
+
+    let started = Instant::now();
+    loop {
+        assert!(rig.resolver.poll().is_none());
+        let events = rig.resolver.take_access_events();
+        if events == [YoutubeAccessEvent::ExportCookies {}] {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "still waiting on the guest token"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!("guest token wait ended at {:?}", started.elapsed());
+
+    rig.act(po_token("GOOD", 600));
+    assert_eq!(rig.resolver.cached_po_tokens(), 1);
+    rig.act(YoutubeAccessAction::Cookies {
+        cookies: vec![account_cookie("SAPISID")],
+    });
+    assert!(rig.settle().0.unwrap().outcome.is_ok());
+    assert!(rig.calls().last().unwrap().contains("--cookies"));
+}
+
+#[test]
 fn a_minted_token_plays_and_is_reused_for_the_same_video_until_it_expires() {
     let mut rig = Rig::new(true);
     rig.start();
