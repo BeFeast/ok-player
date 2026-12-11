@@ -69,11 +69,11 @@ pub(crate) struct IdleInputs {
     private_session: bool,
     retention: okp_core::settings::HistoryRetention,
     posters: u64,
-    minute: u64,
+    pub(super) minute: u64,
 }
 
 impl IdleInputs {
-    fn now(state: &PlayerState) -> Self {
+    pub(super) fn now(state: &PlayerState) -> Self {
         Self {
             private_session: state.private_session,
             retention: state.settings.history_retention(),
@@ -102,6 +102,16 @@ impl EmptySurface {
         status_toast: Rc<StatusToast>,
     ) {
         let inputs = IdleInputs::now(&state.borrow());
+        self.refresh_for_inputs(parent, state, status_toast, inputs);
+    }
+
+    pub(super) fn refresh_for_inputs(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+        inputs: IdleInputs,
+    ) {
         let stale = self.stale.replace(false);
         if !stale && self.inputs.get() == Some(inputs) {
             return;
