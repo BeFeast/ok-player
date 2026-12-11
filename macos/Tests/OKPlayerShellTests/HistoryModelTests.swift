@@ -106,8 +106,16 @@ final class HistoryModelTests: XCTestCase {
 
     // MARK: Continue watching
 
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testWelcomeShelfCenters") || name.contains("testNarrowShelf") {
+            print("::error::Shelf geometry, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
     @MainActor
     private func mountedShelf(width: CGFloat, height: CGFloat, count: Int) throws -> ([HistoryEntry], [String: CGRect]) {
+        _ = NSApplication.shared
         let sample = try HistoryFixtures.localEntry()
         let entries = (0..<count).map { index in
             var entry = sample
@@ -123,15 +131,23 @@ final class HistoryModelTests: XCTestCase {
         let view = WelcomeView(model: model, posters: HistoryPosters(canDecode: false)) {
             frames = $0.mapValues(\.frame)
         }
-        let host = NSHostingView(rootView: view.frame(width: width, height: height))
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: height),
-                              styleMask: .borderless, backing: .buffered, defer: false)
+        // Match the app's fixed-size host. Preferences can initially contain
+        // only the footer while SwiftUI is measuring the scroll view.
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        host.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
         window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        let deadline = Date().addingTimeInterval(1)
-        while frames["drop-target"] == nil && Date() < deadline {
+        window.alphaValue = 0
+        window.orderFront(nil)
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
+        } while (frames["drop-target"] == nil || entries.contains { frames[$0.id] == nil }) && Date() < deadline
         return (entries, frames)
     }
 
