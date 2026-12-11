@@ -841,7 +841,8 @@ mod tests {
 
     #[test]
     fn rejects_malformed_zip_offer_before_exposing_a_download() {
-        let mut model = ZipUpdateLifecycle::new(config("/Users/test/Applications/OK Player.app"));
+        // Ask mode: a valid offer stays Available instead of downloading on its own.
+        let mut model = asking("/Users/test/Applications/OK Player.app");
         let hostile_keys = [
             Offer {
                 key: "https://untrusted.invalid/other.zip".into(),
@@ -1096,10 +1097,11 @@ mod tests {
             view.problem,
             Some("The downloaded update was lost. The updater stopped before the restart.")
         );
+        assert!(!view.can_restart && view.can_download);
+        // A second report of the same loss is not a new event.
         assert!(!model.dispatch(Action::StageLost {
             detail: String::new()
         }));
-        assert!(!view.can_restart && view.can_download);
         assert!(!model.dispatch(Action::Restart));
         // The next check finds the same build and downloads it again.
         assert!(check(&mut model, 1_000.0, true));

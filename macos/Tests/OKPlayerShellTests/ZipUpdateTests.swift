@@ -254,31 +254,32 @@ final class ZipUpdateTests: XCTestCase {
     func testTheFirstAttemptsTimerDoesNotEndASecondAttempt() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        // First Restart Now (t=0): `retry` at once; its timer fires at t=3. The
-        // second attempt starts at about t=1 and is answered at about t=3.6:
-        // after the first timer, before its own at about t=4.
+        // First Restart Now: `retry` at once. Second: answered `withdrawn` a
+        // second later. The timers fire only when the test says so.
         let updates = try scriptedUpdates(
-            #"echo ready; read -r a; echo "retry Offline"; read -r b; sleep 2.5; echo withdrawn; read -r c"#,
+            #"echo ready; read -r a; echo "retry Offline"; read -r b; sleep 1; echo withdrawn; read -r c"#,
             root: root)
-        updates.confirmationTimeout = 3
+        var timers: [() -> Void] = []
+        updates.confirmationTimer = { _, fire in timers.append(fire) }
+        var notices: [String] = []
+        updates.notice = { notices.append($0) }
         updates.check()
         spin { updates.view.phase == .ready }
         updates.restart()
         spin { updates.view.phase == .ready && updates.view.problem != nil }
         XCTAssertEqual(updates.view.problem, "Could not confirm the update. Offline")
-        spin(until: { false }, timeout: 1)
         updates.restart()
         XCTAssertEqual(updates.view.phase, .confirming)
-        // Past the first attempt's timer, before the second attempt's answer.
-        spin(until: { false }, timeout: 2.2)
+        XCTAssertEqual(timers.count, 2)
+        // The first attempt's timer fires while the second attempt waits.
+        timers[0]()
         XCTAssertEqual(updates.view.phase, .confirming, "the first attempt's timer ended the second")
-        // The second attempt ends with its own answer: the withdrawal (which
-        // then checks again), not a timeout.
-        var notices: [String] = []
-        updates.notice = { notices.append($0) }
         spin { updates.view.phase != .confirming }
         XCTAssertNotEqual(updates.view.phase, .installFailed)
         XCTAssertEqual(notices.first, "Build 42.8 was withdrawn. OK Player stays on this version.")
+        // The second attempt's own timer is harmless once it was answered.
+        timers[1]()
+        XCTAssertNotEqual(updates.view.phase, .installFailed)
     }
 
     func testTimeoutClosesTheUpdatersInputSoItCanRemoveItsStage() throws {

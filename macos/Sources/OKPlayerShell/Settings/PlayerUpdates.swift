@@ -58,6 +58,10 @@ final class PlayerUpdates {
     /// before it is terminated.
     var cleanupGrace: TimeInterval = 5
     private var confirmationAttempt = 0
+    /// Runs the confirmation timeout; tests replace it to fire timers by hand.
+    var confirmationTimer: (TimeInterval, @escaping () -> Void) -> Void = { delay, fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: fire)
+    }
 
     init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
          makeState: (ZipUpdateConfiguration) -> ZipUpdateState? = ZipUpdatesBridge.init(configuration:)) {
@@ -278,7 +282,7 @@ final class PlayerUpdates {
             let reply = Self.readLine(helper.output)
             DispatchQueue.main.async { [weak self] in self?.finishConfirmation(reply, helper) }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTimeout) { [weak self] in
+        confirmationTimer(confirmationTimeout) { [weak self] in
             self?.confirmationTimedOut(helper, attempt: attempt)
         }
     }
