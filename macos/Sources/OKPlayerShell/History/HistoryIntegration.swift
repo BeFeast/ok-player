@@ -445,4 +445,11 @@ enum SmokeHistory {
 /// or app is key only brings the player forward and the user clicks again.
 final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // NSHostingView can claim hits while hidden. Welcome and inline History
+        // occupy the same bounds, so only the visible host may route the click.
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        return super.hitTest(point)
+    }
 }
