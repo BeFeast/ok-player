@@ -25,6 +25,13 @@ final class PaletteTests: XCTestCase {
         }
     }
 
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testKaraokeMarker") {
+            print("::error::Karaoke contrast, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
     @MainActor
     func testKaraokeMarkerRendersTextContrastOnCanvasInBothAppearances() throws {
         func luminance(_ color: NSColor) -> Double {
@@ -36,11 +43,18 @@ final class PaletteTests: XCTestCase {
                 + 0.0722 * linear(color.blueComponent)
         }
         for scheme in [ColorScheme.light, .dark] {
-            let marker = KaraokeBadge().padding(2).background(PaletteRole.canvas.swiftUI)
-                .environment(\.colorScheme, scheme)
-            let renderer = ImageRenderer(content: marker)
-            renderer.scale = 3
-            let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            // The dynamic NSColor provider follows AppKit's drawing appearance.
+            // Set it as well as SwiftUI's scheme when drawing offscreen.
+            let appearance = try XCTUnwrap(NSAppearance(named: scheme == .light ? .aqua : .darkAqua))
+            var rendered: CGImage?
+            appearance.performAsCurrentDrawingAppearance {
+                let marker = KaraokeBadge().padding(2).background(PaletteRole.canvas.swiftUI)
+                    .environment(\.colorScheme, scheme)
+                let renderer = ImageRenderer(content: marker)
+                renderer.scale = 3
+                rendered = renderer.cgImage
+            }
+            let image = NSBitmapImageRep(cgImage: try XCTUnwrap(rendered))
             let canvas = luminance(try XCTUnwrap(image.colorAt(x: 1, y: 1)?.usingColorSpace(.sRGB)))
             func contrast(_ ink: Double) -> Double { (max(canvas, ink) + 0.05) / (min(canvas, ink) + 0.05) }
             // Look for solid ink inside a glyph, avoiding its antialiased edges.
