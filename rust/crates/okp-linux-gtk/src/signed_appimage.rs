@@ -390,6 +390,10 @@ impl AppImageUpdates {
         self.about.borrow_mut().push(label.downgrade());
     }
 
+    pub(super) fn selected_channel(&self) -> Channel {
+        self.view.borrow().channel
+    }
+
     pub(crate) fn status(&self) -> String {
         let view = self.view.borrow();
         if let Some(work) = view.work {

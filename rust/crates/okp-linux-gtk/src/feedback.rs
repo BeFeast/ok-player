@@ -39,18 +39,26 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         .as_ref()
         .map(Mpv::observed_runtime_versions)
         .unwrap_or_default();
+    let revision = env!("OKP_UPDATE_SOURCE_SHA");
+    let update_channel = source.signed_appimage.as_ref().map_or_else(
+        || effective_update_channel(source.settings.update_channel()).as_setting(),
+        |updater| updater.selected_channel().name(),
+    );
     let meta = Metadata {
         version: about_display_version(APP_BUILD_VERSION),
         build: APP_BUILD_VERSION.into(),
-        source: APP_BUILD_SHA.into(),
+        source: if revision.is_empty() {
+            APP_BUILD_SHA
+        } else {
+            revision
+        }
+        .into(),
         os: "linux".into(),
         os_version: linux_os_label(),
         arch: std::env::consts::ARCH.into(),
         channel: about_display_channel(APP_BUILD_VERSION),
         install_kind: source.linux_update.install_kind().as_str().into(),
-        update_channel: effective_update_channel(source.settings.update_channel())
-            .as_setting()
-            .into(),
+        update_channel: update_channel.into(),
         mpv_version: mpv_version.unwrap_or_else(|| "Unavailable".into()),
         ffmpeg_version: ffmpeg_version.unwrap_or_else(|| "Unavailable".into()),
     };
