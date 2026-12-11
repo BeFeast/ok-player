@@ -49,7 +49,7 @@ pub(crate) fn media_info_sheet(
     MediaInfoSheet::from_input(&MediaInfoInput {
         info: media_info,
         display_title,
-        hdr_handling: Some(LINUX_HDR_HANDLING.diagnostic_label()),
+        hdr_handling: Some(video::HDR_HANDLING.diagnostic_label()),
         app_build: &app_build,
         platform: "Linux GTK4 / libmpv",
     })

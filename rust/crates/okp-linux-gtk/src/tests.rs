@@ -1456,6 +1456,31 @@ fn media_info_hdr_handling_is_reserved_only_for_hdr_sources() {
 }
 
 #[test]
+#[ignore = "needs a display server"]
+fn video_settings_edit_preserves_an_extension_written_after_the_page_opened() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path.clone()),
+            ..PlayerState::default()
+        }));
+        let row = settings_hwdec_row(state, Rc::new(StatusToast::new()));
+        let switches = descendants_with_class(row.upcast_ref(), "okp-settings-switch");
+        let toggle = switches[0].downcast_ref::<gtk::Button>().unwrap();
+        assert!(toggle.has_css_class("is-active"));
+
+        fs::write(&path, r#"{"version":2,"extension":{"keep":true}}"#).unwrap();
+        toggle.emit_clicked();
+
+        assert!(!toggle.has_css_class("is-active"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["video"]["hwdec"], "no");
+        assert_eq!(saved["extension"]["keep"], true);
+    });
+}
+
+#[test]
 fn hdr_settings_reservation_has_no_toggle_or_action() {
     let source = include_str!("settings_pages.rs");
     let function = source

@@ -24,7 +24,6 @@ use okp_core::candidate_channel::{
 };
 use okp_core::companion_window::{self as companion_window_core, CompanionWindowKind};
 use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
-use okp_core::hdr::HdrHandlingState;
 use okp_core::hwdec_policy::{self, HwdecGuard, HwdecPlan, PlaybackSample};
 use okp_core::key_press::KeyPressLatch;
 use okp_core::linux_renderer::LinuxRendererMode;
@@ -75,6 +74,9 @@ use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSourc
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
 use okp_session::seek_details::{SeekPreviewView, SessionPreviewWorker};
 use okp_session::url_resolve::SessionUrlResolver;
+use okp_session::video::{
+    self, DecoderPolicy, PictureAdjustment, VideoEngineEdit, VideoSettingsEdit, VideoSignal,
+};
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
     VelopackAssetFeed,
@@ -249,7 +251,6 @@ const LINUX_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
     GaplessPlaybackCapability::for_transition_path(
         PlaylistTransitionPath::ShellManagedAfterEndFile,
     );
-const LINUX_HDR_HANDLING: HdrHandlingState = HdrHandlingState::EngineManaged;
 
 static MPRIS_SIDECAR_ART_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
 static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
@@ -2497,52 +2498,6 @@ struct SettingsSubtitleSnapshot {
     primary: String,
     secondary: String,
     delay_seconds: f64,
-}
-
-#[derive(Clone, Copy)]
-enum VideoAdjustment {
-    Brightness,
-    Contrast,
-    Saturation,
-    Gamma,
-}
-
-impl VideoAdjustment {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Brightness => "Brightness",
-            Self::Contrast => "Contrast",
-            Self::Saturation => "Saturation",
-            Self::Gamma => "Gamma",
-        }
-    }
-
-    fn read(self, settings: &settings::SettingsStore) -> f64 {
-        match self {
-            Self::Brightness => settings.brightness(),
-            Self::Contrast => settings.contrast(),
-            Self::Saturation => settings.saturation(),
-            Self::Gamma => settings.gamma(),
-        }
-    }
-
-    fn write(self, settings: &mut settings::SettingsStore, value: f64) {
-        match self {
-            Self::Brightness => settings.set_brightness(value),
-            Self::Contrast => settings.set_contrast(value),
-            Self::Saturation => settings.set_saturation(value),
-            Self::Gamma => settings.set_gamma(value),
-        }
-    }
-
-    fn apply(self, mpv: &Mpv, value: f64) -> Result<(), okp_mpv::MpvError> {
-        match self {
-            Self::Brightness => mpv.set_brightness(value),
-            Self::Contrast => mpv.set_contrast(value),
-            Self::Saturation => mpv.set_saturation(value),
-            Self::Gamma => mpv.set_gamma(value),
-        }
-    }
 }
 
 struct ShortcutEditorRow {
