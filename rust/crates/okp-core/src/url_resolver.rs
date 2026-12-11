@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::media_formats;
 use crate::network_media;
 use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
+use crate::youtube_access::{self, AccessStep, SignInOffer};
 use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 
 /// Default `yt-dlp` format selector when neither the user nor a site-specific
@@ -64,6 +65,9 @@ pub struct UrlResolverConfig {
     pub mode: UrlResolverMode,
     pub executable: Option<PathBuf>,
     pub timeout_ms: u64,
+    /// The player's own `yt-dlp` copy ([`crate::managed_yt_dlp`]), which
+    /// [`UrlResolverMode::System`] prefers over `PATH` once it is installed.
+    pub managed_executable: Option<PathBuf>,
 }
 
 impl Default for UrlResolverConfig {
@@ -72,6 +76,7 @@ impl Default for UrlResolverConfig {
             mode: UrlResolverMode::System,
             executable: None,
             timeout_ms: DEFAULT_RESOLVE_TIMEOUT_MS,
+            managed_executable: None,
         }
     }
 }
@@ -195,6 +200,15 @@ pub enum UrlResolveError {
     },
     OutdatedResolver {
         detail: String,
+    },
+    /// YouTube answered "Sign in to confirm you're not a bot" (#1117).
+    /// `tried` lists the recovery steps that ran into it, and `sign_in` whether
+    /// the card may offer the player's own YouTube sign-in
+    /// ([`crate::youtube_access`]).
+    BotWall {
+        detail: String,
+        tried: Vec<AccessStep>,
+        sign_in: SignInOffer,
     },
     NotPlayableMedia {
         detail: String,
@@ -405,6 +419,13 @@ pub fn discover_yt_dlp_in(
             .filter(|path| is_executable_file(path))
             .cloned(),
         UrlResolverMode::System => {
+            if let Some(managed) = config
+                .managed_executable
+                .as_ref()
+                .filter(|path| is_executable_file(path))
+            {
+                return Some(managed.clone());
+            }
             if let Some(path_var) = path_env {
                 for dir in std::env::split_paths(path_var) {
                     let candidate = dir.join(YOUTUBE_RESOLVER);
@@ -466,7 +487,14 @@ pub fn is_executable_file(path: &Path) -> bool {
 /// Build the `yt-dlp` command-line arguments for resolving `url` with `format`.
 #[must_use]
 pub fn yt_dlp_resolve_args(url: &str, format: &str) -> Vec<String> {
-    vec![
+    yt_dlp_resolve_args_with(url, format, &[])
+}
+
+/// [`yt_dlp_resolve_args`] with `extra` options (extractor arguments, a
+/// cookies file) placed before the `--` that ends the options.
+#[must_use]
+pub fn yt_dlp_resolve_args_with(url: &str, format: &str, extra: &[String]) -> Vec<String> {
+    let mut args = vec![
         "--no-playlist".to_owned(),
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
@@ -475,9 +503,11 @@ pub fn yt_dlp_resolve_args(url: &str, format: &str) -> Vec<String> {
         "15".to_owned(),
         "--format".to_owned(),
         format.to_owned(),
-        "--".to_owned(),
-        url.to_owned(),
-    ]
+    ];
+    args.extend(extra.iter().cloned());
+    args.push("--".to_owned());
+    args.push(url.to_owned());
+    args
 }
 
 /// Run `executable` (`yt-dlp`) off-thread to resolve `url` into playable stream(s).
@@ -488,13 +518,26 @@ pub fn resolve_with_yt_dlp(
     timeout: Duration,
     control: &Arc<ResolveControl>,
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
+    resolve_with_yt_dlp_args(executable, url, format, timeout, control, &[])
+}
+
+/// [`resolve_with_yt_dlp`] with `extra` `yt-dlp` options
+/// ([`yt_dlp_resolve_args_with`]).
+pub fn resolve_with_yt_dlp_args(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &Arc<ResolveControl>,
+    extra: &[String],
+) -> Result<ResolvedUrlStream, UrlResolveError> {
     if control.is_cancelled() {
         return Err(UrlResolveError::Cancelled);
     }
 
     let mut command = Command::new(executable);
     command
-        .args(yt_dlp_resolve_args(url, format))
+        .args(yt_dlp_resolve_args_with(url, format, extra))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -898,6 +941,20 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
         return UrlResolveError::Unsupported { detail: summary };
     }
 
+    // YouTube's bot wall: "Sign in to confirm you're not a bot" (with a straight
+    // or a typographic apostrophe). It is not an outdated extractor: the
+    // recovery chain in `youtube_access` answers it.
+    if stderr.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("ERROR: [youtube") && line.to_ascii_lowercase().contains("not a bot")
+    }) {
+        return UrlResolveError::BotWall {
+            detail: summary,
+            tried: Vec::new(),
+            sign_in: SignInOffer::Unavailable,
+        };
+    }
+
     const OUTDATED_PATTERNS: &[&str] = &[
         "please update yt-dlp",
         "yt-dlp -u",
@@ -996,6 +1053,9 @@ pub fn diagnose_resolve_error(error: &UrlResolveError) -> PlaybackFailureDiagnos
                 .to_owned(),
             detail: detail.clone(),
         },
+        UrlResolveError::BotWall { tried, sign_in, .. } => {
+            youtube_access::bot_wall_diagnostic(tried, *sign_in)
+        }
         UrlResolveError::NotPlayableMedia { detail } => PlaybackFailureDiagnostic {
             kind: PlaybackFailureKind::Application,
             title: "No playable video found".to_owned(),
@@ -1272,8 +1332,40 @@ mod tests {
             mode: UrlResolverMode::Executable,
             executable: Some(exec_tool.clone()),
             timeout_ms: DEFAULT_RESOLVE_TIMEOUT_MS,
+            managed_executable: None,
         };
-        assert_eq!(discover_yt_dlp_in(&explicit, None, &[]), Some(exec_tool));
+        assert_eq!(
+            discover_yt_dlp_in(&explicit, None, &[]),
+            Some(exec_tool.clone())
+        );
+
+        // The player's own copy wins over PATH once installed; a missing copy
+        // leaves PATH in charge, and an explicit path still wins over both.
+        let managed_tool = root.path().join("managed-yt-dlp");
+        let with_managed = UrlResolverConfig {
+            managed_executable: Some(managed_tool.clone()),
+            ..UrlResolverConfig::default()
+        };
+        assert_eq!(
+            discover_yt_dlp_in(&with_managed, None, std::slice::from_ref(&fallback)),
+            Some(exec_tool.clone()),
+            "a managed copy that is not installed yet does not hide PATH"
+        );
+        fs::write(&managed_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&managed_tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            discover_yt_dlp_in(&with_managed, None, std::slice::from_ref(&fallback)),
+            Some(managed_tool.clone())
+        );
+        let explicit_and_managed = UrlResolverConfig {
+            managed_executable: Some(managed_tool),
+            ..explicit
+        };
+        assert_eq!(
+            discover_yt_dlp_in(&explicit_and_managed, None, &[]),
+            Some(exec_tool)
+        );
     }
 
     #[test]
@@ -1486,9 +1578,77 @@ mod tests {
     }
 
     #[test]
+    fn classify_yt_dlp_stderr_maps_the_youtube_bot_wall_to_its_own_class() {
+        // The exact text #1117 reported, with yt-dlp's typographic apostrophe.
+        let stderr = "ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you\u{2019}re not a bot. \
+                      Use --cookies-from-browser or --cookies for the authentication. \
+                      See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ  for how to manually pass cookies.\n";
+        let error = classify_yt_dlp_stderr(stderr, Some(1));
+        let UrlResolveError::BotWall { tried, sign_in, .. } = &error else {
+            panic!("the bot wall is its own class, got {error:?}");
+        };
+        assert!(tried.is_empty());
+        assert_eq!(*sign_in, SignInOffer::Unavailable);
+        let straight = classify_yt_dlp_stderr(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot\n",
+            Some(1),
+        );
+        assert!(matches!(straight, UrlResolveError::BotWall { .. }));
+        // The user never sees yt-dlp's own words or its cookie advice.
+        let diagnostic = diagnose_resolve_error(&error);
+        for text in [&diagnostic.title, &diagnostic.message, &diagnostic.detail] {
+            assert!(!text.contains("--cookies"), "{text}");
+            assert!(!text.contains("Sign in to confirm"), "{text}");
+        }
+        assert!(
+            diagnostic
+                .message
+                .contains("OK Player tried the current yt-dlp")
+        );
+        // Only YouTube's own error line counts, not the phrase elsewhere.
+        let elsewhere = classify_yt_dlp_stderr(
+            "ERROR: [generic] x: this page says you are not a bot\n",
+            Some(1),
+        );
+        assert!(!matches!(elsewhere, UrlResolveError::BotWall { .. }));
+        // An age gate is not the bot wall.
+        let age = classify_yt_dlp_stderr(
+            "ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate\n",
+            Some(1),
+        );
+        assert!(!matches!(age, UrlResolveError::BotWall { .. }));
+    }
+
+    #[test]
+    fn extra_resolve_args_go_before_the_end_of_options() {
+        let extra = [
+            "--extractor-args".to_owned(),
+            "youtube:player_client=mweb".to_owned(),
+        ];
+        let args = yt_dlp_resolve_args_with("https://youtu.be/abcdefghijk", "best", &extra);
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("options end");
+        let at = args
+            .iter()
+            .position(|arg| arg == "--extractor-args")
+            .expect("extra options are passed");
+        assert!(at < end);
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://youtu.be/abcdefghijk")
+        );
+        assert_eq!(
+            yt_dlp_resolve_args("u", "f"),
+            yt_dlp_resolve_args_with("u", "f", &[])
+        );
+    }
+
+    #[test]
     fn classify_yt_dlp_stderr_maps_outdated_non_video_and_generic_errors() {
         let outdated = classify_yt_dlp_stderr(
-            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Please update yt-dlp\n",
+            "ERROR: [youtube] abc: nsig extraction failed. Please update yt-dlp\n",
             Some(1),
         );
         assert!(matches!(outdated, UrlResolveError::OutdatedResolver { .. }));

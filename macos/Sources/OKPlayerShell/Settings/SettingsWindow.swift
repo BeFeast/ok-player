@@ -37,6 +37,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
+    /// The YouTube sign-in card under Integration; `nil` without a model.
+    var youTubeAccount: YouTubeAccountModel?
+    private(set) var youTubeAccountPane: YouTubeAccountPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
     private(set) var replayCachePane: ReplayCacheSettingsPane?
     private(set) var karaokeServiceView: KaraokeServiceSnapshot = .empty
@@ -350,7 +353,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             karaokePane.onTest = { [weak self] url, token in self?.onTestKaraokeService?(url, token) }
             karaokeServicePane = karaokePane
 
-            content.setRows([pane, replayPane, karaokePane, integrationCard()])
+            var rows: [NSView] = [pane]
+            if let youTubeAccount {
+                let youTubePane = YouTubeAccountPane(model: youTubeAccount)
+                youTubeAccountPane = youTubePane
+                rows.append(youTubePane)
+            }
+            rows += [replayPane, karaokePane, integrationCard()]
+            content.setRows(rows)
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates.view)])
         } else if destination.available && selectedPage == .about {

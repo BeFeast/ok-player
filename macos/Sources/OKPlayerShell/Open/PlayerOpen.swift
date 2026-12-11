@@ -14,6 +14,10 @@ extension PlayerApp {
         for url in urls {
             if HandoffRouter.isOkPlayerURI(url.absoluteString) {
                 _ = handoffRouter.handleLink(url.absoluteString, origin: .launchServices)
+            } else if HandoffRouter.isWebURL(url.absoluteString) {
+                // `open -a "OK Player" https://…` and a browser handoff: the session
+                // opens it afresh, replacing whatever card the last attempt left.
+                _ = handoffRouter.handleLaunchArgs([url.absoluteString], origin: .launchServices)
             } else {
                 fileURLs.append(url)
             }
