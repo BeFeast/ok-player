@@ -2326,6 +2326,7 @@ impl State {
             loaded |= self.reconcile_event(event, &observation);
         }
         if let Some(fallback_url) = self.pending_replay_fallback.take() {
+            okp_core::open_trace::mark("replay fallback to stream");
             self.fallback_cached_replay_to_stream(engine, fallback_url);
         }
         if let Some(url) = self.pending_stream_retry.take() {
@@ -3101,12 +3102,15 @@ impl State {
                 self.resolved_is_live = resolved.is_live;
                 match engine.forward_resolved_url(&resolved, completion.resume_from) {
                     Ok(entry) => {
+                        okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
                     }
-                    Err(_)
-                        if self
-                            .url_resolver
-                            .retry_after_engine_failure(&completion.original_url) =>
+                    Err(ref message)
+                        if {
+                            okp_core::open_trace::mark(&format!("loadfile rejected: {message}"));
+                            self.url_resolver
+                                .retry_after_engine_failure(&completion.original_url)
+                        } =>
                     {
                         self.reopen_with_fresh_stream(engine, completion.original_url);
                     }
@@ -3409,6 +3413,7 @@ impl State {
     /// resolved afresh: YouTube refused the kept stream it started with, or
     /// the engine could not play it.
     fn reopen_with_fresh_stream(&mut self, engine: &dyn Engine, url: String) {
+        okp_core::open_trace::mark("reopen with a fresh stream");
         let snapshot = self.machine.machine().snapshot();
         if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
         {
@@ -4295,7 +4300,13 @@ impl State {
                 ..
             } => {
                 let error = endfile_error(reason, &diagnostic_messages);
-                if !self.ends_current_media(entry, reason, error.is_some(), path.as_deref()) {
+                let current =
+                    self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
+                okp_core::open_trace::mark(&format!(
+                    "mpv end-file reason={reason:?} entry={entry:?} load={:?} current={current} error={error:?}",
+                    self.load
+                ));
+                if !current {
                     return false;
                 }
                 if error.is_some()
