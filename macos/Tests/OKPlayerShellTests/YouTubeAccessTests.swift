@@ -86,24 +86,28 @@ final class YouTubeAccessTests: XCTestCase {
             if let expires { properties[.expires] = expires } else { properties[.discard] = "TRUE" }
             return try XCTUnwrap(HTTPCookie(properties: properties))
         }
+        // HTTPCookie caps an expiry at 400 days from now, so the sample stays inside it.
+        let soon = Int64(Date().timeIntervalSince1970) + 30 * 24 * 60 * 60
         let exported = YouTubeCookies.export([
-            try make("SAPISID", ".youtube.com", expires: Date(timeIntervalSince1970: 1_900_000_000)),
+            try make("SAPISID", ".youtube.com", expires: Date(timeIntervalSince1970: TimeInterval(soon))),
             try make("NID", ".google.com", expires: nil),
             try make("tracker", ".example.com", expires: nil),
             try make("SID", ".notyoutube.com", expires: nil),
         ])
         XCTAssertEqual(exported.map(\.name), ["SAPISID", "NID"])
-        XCTAssertEqual(exported[0].expires, 1_900_000_000)
+        XCTAssertEqual(exported[0].expires, soon)
         XCTAssertNil(exported[1].expires, "a session cookie has no expiry")
         XCTAssertTrue(exported[0].secure)
         XCTAssertTrue(YouTubeCookies.isSignedIn(exported))
         XCTAssertFalse(YouTubeCookies.isSignedIn([Self.cookie("NID", domain: ".google.com")]))
 
         // A rotated cookie goes back as a store cookie; one outside the account domains does not.
-        let back = try XCTUnwrap(YouTubeCookies.httpCookie(Self.cookie("__Secure-1PSIDTS", httpOnly: false)))
+        var rotated = Self.cookie("__Secure-1PSIDTS", httpOnly: false)
+        rotated.expires = soon
+        let back = try XCTUnwrap(YouTubeCookies.httpCookie(rotated))
         XCTAssertEqual(back.name, "__Secure-1PSIDTS")
         XCTAssertEqual(back.domain, ".youtube.com")
-        XCTAssertEqual(back.expiresDate, Date(timeIntervalSince1970: 1_900_000_000))
+        XCTAssertEqual(back.expiresDate, Date(timeIntervalSince1970: TimeInterval(soon)))
         XCTAssertNil(YouTubeCookies.httpCookie(Self.cookie("x", domain: ".example.com")))
     }
 
