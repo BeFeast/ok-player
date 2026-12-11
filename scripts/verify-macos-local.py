@@ -210,6 +210,23 @@ def digest(path):
     return sha.hexdigest()
 
 
+def tree_digest(root):
+    """One digest over every path, link target and file byte under ROOT."""
+    sha = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        sha.update(str(path.relative_to(root)).encode() + b"\0")
+        if path.is_symlink():
+            sha.update(b"link:" + os.readlink(path).encode())
+        elif path.is_file():
+            sha.update(digest(path).encode())
+        sha.update(b"\0")
+    return sha.hexdigest()
+
+
+# Update controls that end without an install: the installed app must stay byte for byte.
+UPDATE_KEEPS_INSTALLED = ("quit-before-restart", "crash-before-restart", "withdrawn")
+
+
 def command(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 30), **kwargs)
 
@@ -2715,11 +2732,17 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                            "provenance_sha256": digest(asset_provenance)}
                 path.write_text(json.dumps(release, sort_keys=True, separators=(",", ":")) + "\n")
                 signature = path.parent / "manifests" / (digest(path) + ".sig")
-                signature.parent.mkdir(parents=True)
+                signature.parent.mkdir(parents=True, exist_ok=True)
                 command(*gpg, "--output", signature, "--detach-sign", path)
                 return signature
 
             manifest_sig = sign_manifest(latest, "beta", content, key, provenance)
+            if control == "withdrawn":
+                # The same channel later pointing back at the running build: signed
+                # now, swapped in after the app has staged the update.
+                withdrawn = latest.with_name("withdrawn.json")
+                sign_manifest(withdrawn, "beta", {**content, "build": prior},
+                              f"ok-player/macos/builds/{prior}/{ARCHIVE}", provenance)
             if manual:
                 stable = feed / "ok-player/macos/stable/latest.json"
                 stable.parent.mkdir()
@@ -2757,6 +2780,12 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
 
         def do_GET(self):
             requests.append(self.path)
+            if control == "withdrawn" and self.path == "/fixture/withdraw":
+                latest.write_bytes(latest.with_name("withdrawn.json").read_bytes())
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if manual:
                 if self.path in {"/fixture/release-current", "/fixture/offline"}:
                     (current_released if self.path.endswith("release-current") else offline).set()
@@ -2772,6 +2801,7 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                     return
             super().do_GET()
 
+    installed_tree = tree_digest(app)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -2783,7 +2813,14 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                                      "OKP_VERIFY_UPDATE_RESTART_PROFILE": str(profile),
                                      "OKP_VERIFY_UPDATE_FAIL_STARTUP": str(int(control == "rollback")),
                                      "OKP_VERIFY_UPDATE_WRONG_CERTIFICATE": str(int(control == "wrong-certificate")),
+                                     "OKP_VERIFY_UPDATE_CONTROL": control,
                                  })
+            if (control == "crash-before-restart" and result.get("exit_code") == -signal.SIGKILL
+                    and result.get("left_before_restart") == control
+                    and result.get("error") == "App status and exit code disagree"):
+                # The verdict was written just before the app killed itself on purpose.
+                result.pop("error")
+                result["status"] = "passed"
             (folder / "requests.json").write_text(json.dumps(requests, indent=2) + "\n")
             if manual and result["status"] in {"passed", "failed"}:
                 observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -2807,6 +2844,21 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                         or any(path.startswith("/ok-player/macos/builds/") for path in requests)):
                     raise ValueError("Bad manifest reached download or changed the installed app")
                 result["refused_before_download"] = True
+            elif control in UPDATE_KEEPS_INSTALLED:
+                # The updater exits on its own once the app has gone or refused;
+                # give it time, then require that nothing was installed or relaunched.
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and list(work.glob(".okp-update-*")):
+                    time.sleep(0.1)
+                time.sleep(3)
+                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                if (observed["CFBundleVersion"] != prior or tree_digest(app) != installed_tree
+                        or restarted.exists() or (profile / "rollback.json").exists()
+                        or list(work.glob(".okp-update-*")) or f"/{key}" not in requests
+                        or (control == "withdrawn") != ("/fixture/withdraw" in requests)
+                        or (control != "withdrawn" and result.get("left_before_restart") != control)):
+                    raise ValueError(f"The {control} control changed, relaunched or left staging behind")
+                result["installed_unchanged"] = True
             elif control == "wrong-certificate":
                 observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
                 if (observed["CFBundleVersion"] != prior or restarted.exists()
@@ -3216,7 +3268,7 @@ def main():
             states = {result["status"] for result in receipt["appearances"]}
             if spec["id"] == UPDATES and not args.negative_control and states == {"passed"}:
                 receipt["additional_controls"] = []
-                for case in ("wrong-certificate", "rollback"):
+                for case in ("wrong-certificate", "rollback", *UPDATE_KEEPS_INSTALLED):
                     profile, folder = temporary / case, output / case
                     folder.mkdir()
                     for directory in ("data", "config", "cache", "pictures"):

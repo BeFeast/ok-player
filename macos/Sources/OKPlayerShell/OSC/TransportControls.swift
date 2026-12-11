@@ -345,11 +345,16 @@ final class TransportTextButton: NSButton {
 }
 
 /// Inline numeric entry keeps exact gain changes on the same session command path.
+/// The field holds only the number; `unit` draws the `%` right beside it.
 final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
     var onCommit: ((Double) -> Void)?
     var onFinish: (() -> Void)?
+    let unit = VolumeUnitLabel()
     private var volume: VolumeView?
     private var cancelled = false
+    /// The next click selects the whole value: set whenever the field is not
+    /// being edited, cleared by that click, so later clicks place the caret.
+    private var selectsOnNextClick = true
 
     init() {
         super.init(frame: .zero)
@@ -357,12 +362,14 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
         isSelectable = true
         isBordered = false
         drawsBackground = false
-        alignment = .center
+        alignment = .right
         font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         focusRingType = .none
         toolTip = "Enter volume"
         setAccessibilityLabel("Exact volume")
         delegate = self
+        unit.font = font
+        unit.onPress = { [weak self] in self?.beginEntry() }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
@@ -370,19 +377,61 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
     func update(_ volume: VolumeView) {
         self.volume = volume
         textColor = (volume.muted || volume.boosted ? PaletteRole.warning : PaletteRole.text).overVideo
-        if currentEditor() == nil { stringValue = volume.readout }
+        unit.textColor = textColor
+        if currentEditor() == nil {
+            selectsOnNextClick = true
+            showReadout()
+        }
+    }
+
+    private func showReadout() {
+        let shown = VolumeEntry.display(volume?.readout ?? "")
+        stringValue = shown.number
+        unit.stringValue = shown.unit
+        setAccessibilityValue(volume?.readout)
+    }
+
+    /// Starts editing with the whole number selected, so typing replaces it.
+    func beginEntry() {
+        selectsOnNextClick = false
+        if currentEditor() == nil { selectText(nil) } else { currentEditor()?.selectAll(nil) }
+    }
+
+    /// A click selects the whole value rather than placing a caret; once editing,
+    /// clicks go to the field editor and place the caret as usual.
+    override func mouseDown(with event: NSEvent) {
+        let selects = selectsOnNextClick || currentEditor() == nil
+        super.mouseDown(with: event)
+        guard selects else { return }
+        selectsOnNextClick = false
+        // The field editor places its caret when the click's tracking ends,
+        // which can be after this returns; select on the next turn so the
+        // selection wins over that caret.
+        currentEditor()?.selectAll(nil)
+        DispatchQueue.main.async { [weak self] in self?.currentEditor()?.selectAll(nil) }
     }
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         cancelled = false
     }
 
+    /// Typing and pasting keep only a decimal number; the caret stays after the
+    /// characters that survived.
+    func controlTextDidChange(_ notification: Notification) {
+        guard let editor = currentEditor() else { return }
+        let text = editor.string
+        let clean = VolumeEntry.sanitize(text)
+        guard clean != text else { return }
+        let caret = min(editor.selectedRange.location, (text as NSString).length)
+        let before = VolumeEntry.sanitize((text as NSString).substring(to: caret))
+        editor.string = clean
+        editor.selectedRange = NSRange(location: min((before as NSString).length, (clean as NSString).length), length: 0)
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
-        let plain = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        let number = plain.hasSuffix("%") ? String(plain.dropLast()) : plain
-        if !cancelled, let value = Double(number), value.isFinite, value != volume?.level { onCommit?(value) }
-        stringValue = volume?.readout ?? ""
+        selectsOnNextClick = true
+        if !cancelled, let value = VolumeEntry.level(stringValue), value != volume?.level { onCommit?(value) }
+        showReadout()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -397,4 +446,24 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
         onFinish?()
         return true
     }
+}
+
+/// The `%` beside the exact-volume number: not part of the editable text, but a
+/// click on it starts entry like a click on the number.
+final class VolumeUnitLabel: NSTextField {
+    var onPress: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        isEditable = false
+        isSelectable = false
+        isBordered = false
+        drawsBackground = false
+        alignment = .left
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init()") }
+
+    override func mouseDown(with event: NSEvent) { onPress?() }
 }

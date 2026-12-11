@@ -1,11 +1,13 @@
+use okp_core::signed_update_state::Revalidation;
 use okp_core::signed_updates::{Channel, Feed, Platform, Release};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child};
+use std::process::{self, Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -71,6 +73,7 @@ pub fn run() -> Result<()> {
         return Err("Invalid restart request.".into());
     }
     let player = adapter::watch_process(parent)?;
+    let (commands, staging_guard) = watch_input();
     let release = feed
         .check(adapter::PLATFORM, channel, &build, &source)?
         .ok_or("This build is already current.")?;
@@ -78,18 +81,66 @@ pub fn run() -> Result<()> {
         return Err("The channel changed. Check for updates again.".into());
     }
     let old = adapter::installation(&target, &build, &source, fixture)?;
+    // Create and register the staging directory under one lock, so the player's
+    // exit cannot land in between and leave it behind.
+    let mut preparing = staging_guard.lock().unwrap_or_else(PoisonError::into_inner);
     let staging = tempfile::Builder::new()
         .prefix(".okp-update-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(old.directory())?;
+    if let Stage::Preparing(path) = &mut *preparing {
+        *path = Some(staging.path().to_owned());
+    }
+    drop(preparing);
     let payload = feed.stage(&release, staging.path())?;
     let prepared = old.prepare(&payload, &release)?;
+    // From here the player's commands decide; closing stdin no longer aborts at once.
+    *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) =
+        Stage::Staged(staging.path().to_owned());
     println!("ready");
     io::stdout().flush()?;
-    let mut confirmation = String::new();
-    io::stdin().read_line(&mut confirmation)?;
-    if confirmation.trim_end() != "relaunch" {
-        return Ok(());
+    loop {
+        // Every install is authorized by a fresh signed check that still points at
+        // exactly the staged release. `confirm` waits for the verdict before the
+        // player quits. `relaunch` (first-generation shells) quits at once, so a
+        // refusal reopens the installed app instead of leaving the user without one.
+        let legacy = match commands.recv() {
+            Ok(command) if command == "confirm" => false,
+            Ok(command) if command == "relaunch" => true,
+            // Quit, a crash or an unknown command: leave the app untouched.
+            _ => return Ok(()),
+        };
+        let refusal = match feed.check(adapter::PLATFORM, channel, &build, &source) {
+            Ok(fresh) => {
+                let outcome = Revalidation::of(fresh.as_ref(), &release);
+                say(outcome.line());
+                match outcome {
+                    Revalidation::Current if legacy => break,
+                    // The new protocol commits only on the player's `commit`, sent
+                    // after it received `confirmed`. A quit or crash while the
+                    // re-check ran closes stdin instead, and nothing is installed.
+                    Revalidation::Current => match commands.recv() {
+                        Ok(command) if command == "commit" => break,
+                        _ => return Ok(()),
+                    },
+                    Revalidation::Superseded => "A newer build replaced this update.".to_owned(),
+                    Revalidation::Withdrawn => "This update was withdrawn.".to_owned(),
+                }
+            }
+            Err(error) => {
+                let detail = error.to_string().replace('\n', " ");
+                say(&format!("retry {detail}"));
+                // A transient failure keeps the stage; the player may ask again.
+                if !legacy {
+                    continue;
+                }
+                format!("Could not confirm the update. {detail}")
+            }
+        };
+        if legacy && adapter::wait_for_exit(&player)? {
+            old.reopen_after_failure(&refusal)?;
+        }
+        return if legacy { Err(refusal.into()) } else { Ok(()) };
     }
     if !adapter::wait_for_exit(&player)? {
         return Err("OK Player did not quit in time. The update was left untouched.".into());
@@ -99,6 +150,142 @@ pub fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// What closing stdin means. Until the player authorizes the install (`commit`,
+/// or the first-generation `relaunch`), it has gone or given up: the helper stops
+/// any tool it runs, removes its staging directory and exits at once, even while
+/// a download or the channel re-check is still in flight. After that, the main
+/// thread owns the install.
+enum Stage {
+    Preparing(Option<PathBuf>),
+    Staged(PathBuf),
+    Committed,
+}
+
+/// Read the player's commands on a separate thread, so that its exit (stdin
+/// closes) cancels a download in progress instead of after the whole transfer.
+fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
+    let stage = Arc::new(Mutex::new(Stage::Preparing(None)));
+    let (sender, receiver) = mpsc::channel();
+    let watched = Arc::clone(&stage);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if matches!(input.read_line(&mut line), Ok(count) if count > 0) {
+                let command = line.trim_end();
+                if command == "commit" || command == "relaunch" {
+                    // Mark the authorization before the main thread can see it,
+                    // so a close right after it cannot discard the stage.
+                    let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                    if matches!(*stage, Stage::Staged(_)) {
+                        *stage = Stage::Committed;
+                    }
+                }
+                if sender.send(command.to_owned()).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
+            let path = match &*stage {
+                Stage::Preparing(path) => path.as_deref(),
+                Stage::Staged(path) => Some(path.as_path()),
+                Stage::Committed => None,
+            };
+            if !matches!(*stage, Stage::Committed) {
+                // Stop any tool still writing into the stage, then remove it.
+                let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+                for &pid in children.iter() {
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                }
+                if let Some(path) = path {
+                    let _ = fs::remove_dir_all(path);
+                    if !children.is_empty() {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let _ = fs::remove_dir_all(path);
+                    }
+                }
+                process::exit(0);
+            }
+            return;
+        }
+    });
+    (receiver, stage)
+}
+
+/// Tools the updater is running; cancelled with the stage when the player exits.
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// `Command::output`, with the child registered for cancellation.
+///
+/// A registered PID is always this process's unreaped child: the output is
+/// drained outside the lock, the exit is awaited without reaping (`WNOWAIT`),
+/// and the PID leaves the registry under the lock in the same step that reaps
+/// it. So the cancel path, which signals under that lock, can never reach a
+/// recycled PID.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn run_child(command: &mut Command) -> io::Result<std::process::Output> {
+    let mut child = {
+        let mut children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        children.push(child.id());
+        child
+    };
+    let pid = child.id();
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut stdout = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .read_to_end(&mut stdout);
+    let stderr = errors
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("The output reader stopped.")));
+    await_exit(pid)?;
+    let status = {
+        let mut children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+        children.retain(|&running| running != pid);
+        child.wait()
+    }?;
+    read?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: stderr?,
+    })
+}
+
+/// Wait until the child has exited, leaving it unreaped so its PID stays reserved.
+fn await_exit(pid: u32) -> io::Result<()> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Report to the player; it may already have gone, which is not an error here.
+fn say(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 fn install_lock(path: &Path) -> Result<File> {
@@ -165,4 +352,46 @@ fn require_fixture_target(target: &Path, key: &Path) -> Result<()> {
         );
     }
     require_owned_directory(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// True while PID is a child of this process that has not been reaped.
+    fn unreaped(pid: u32) -> bool {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+        unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 }
+    }
+
+    #[test]
+    fn a_registered_child_is_never_already_reaped() {
+        // The cancel path signals registered PIDs under the registry lock. Every
+        // PID it can see there must still belong to an unreaped child, or a
+        // recycled PID could be killed.
+        let runner = std::thread::spawn(|| {
+            for _ in 0..300 {
+                let output =
+                    run_child(Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]))
+                        .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    (&output.stdout[..], &output.stderr[..]),
+                    (&b"out\n"[..], &b"err\n"[..])
+                );
+            }
+        });
+        let mut observed = 0;
+        while !runner.is_finished() {
+            let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+            for &pid in children.iter() {
+                observed += 1;
+                assert!(unreaped(pid), "registered PID {pid} was already reaped");
+            }
+        }
+        runner.join().unwrap();
+        assert!(observed > 0);
+        assert!(CHILDREN.lock().unwrap().is_empty());
+    }
 }

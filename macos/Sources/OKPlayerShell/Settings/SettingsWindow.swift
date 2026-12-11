@@ -37,6 +37,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
     private(set) var integrationPane: IntegrationSettingsPane?
+    /// The YouTube sign-in card under Integration; `nil` without a model.
+    var youTubeAccount: YouTubeAccountModel?
+    private(set) var youTubeAccountPane: YouTubeAccountPane?
     private(set) var replayCacheView: ReplayCacheView = .empty
     private(set) var replayCachePane: ReplayCacheSettingsPane?
     private(set) var karaokeServiceView: KaraokeServiceSnapshot = .empty
@@ -350,7 +353,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             karaokePane.onTest = { [weak self] url, token in self?.onTestKaraokeService?(url, token) }
             karaokeServicePane = karaokePane
 
-            content.setRows([pane, replayPane, karaokePane, integrationCard()])
+            var rows: [NSView] = [pane]
+            if let youTubeAccount {
+                let youTubePane = YouTubeAccountPane(model: youTubeAccount)
+                youTubeAccountPane = youTubePane
+                rows.append(youTubePane)
+            }
+            rows += [replayPane, karaokePane, integrationCard()]
+            content.setRows(rows)
         } else if destination.available && selectedPage == .updates, let updates {
             content.setRows([updatesCard(updates.view)])
         } else if destination.available && selectedPage == .about {
@@ -382,15 +392,18 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         channel.isEnabled = updates.canCheck
         let check = NSButton(title: "Check for Updates", target: self, action: #selector(checkForUpdates))
         check.isEnabled = updates.canCheck
-        let automatic = NSButton(checkboxWithTitle: "Automatic checks", target: self,
-                                 action: #selector(changeAutomaticChecks(_:)))
-        automatic.state = updates.preferences.automatic == false ? .off : .on
-        automatic.isEnabled = updates.canConfigure
+        let modes = ZipUpdateMode.allCases
+        let mode = NSSegmentedControl(labels: modes.map(\.title), trackingMode: .selectOne,
+                                      target: self, action: #selector(selectUpdateMode(_:)))
+        mode.setAccessibilityLabel("Automatic updates")
+        mode.selectedSegment = modes.firstIndex(of: updates.preferences.mode ?? .background) ?? 0
+        mode.isEnabled = updates.canConfigure
 
         let identities = NSStackView(views: [
             updateRow("Current version", label("\(updates.version) · Build \(updates.build)")),
             updateRow("Install", label(updates.installKind)),
             updateRow("Update channel", NSStackView(views: [channel, NSView()])),
+            updateRow("Automatic updates", NSStackView(views: [mode, NSView()])),
             updateRow("Update feed", label(updates.feedUrl?.absoluteString ?? "Unavailable", muted: true)),
             updateRow("Last checked", label(
                 updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "Never")),
@@ -403,13 +416,14 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         }
 
         var views: [NSView] = [
-            label("Updates", weight: .semibold), identities, automatic,
+            label("Updates", weight: .semibold), identities,
+            label(updates.modeDescription, muted: true),
             label(updates.message, weight: .medium),
         ]
         if let offer = updates.offer {
             views.append(label("Available version \(offer.version) · Build \(offer.build)"))
         }
-        if let guidance = updates.installGuidance, !updates.canInstall {
+        if let guidance = updates.installGuidance, !updates.canDownload, !updates.canRestart {
             views.append(label(guidance, muted: true))
         }
 
@@ -418,14 +432,19 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         let checkActions = NSStackView(views: [check, releases, NSView()])
         checkActions.spacing = 8
         views.append(checkActions)
-        if updates.downloadUrl != nil {
+        if updates.canRestart {
+            let restart = NSButton(title: "Restart Now", target: self, action: #selector(restartIntoUpdate))
+            let restartActions = NSStackView(views: [restart, NSView()])
+            restartActions.spacing = 8
+            views.append(restartActions)
+        } else if updates.downloadUrl != nil {
             var actions = [NSButton(title: "Open Download", target: self, action: #selector(openUpdateDownload))]
             if updates.canSkip {
                 actions.append(NSButton(title: "Skip This Build", target: self, action: #selector(skipUpdate)))
             }
-            if updates.canInstall {
-                actions.insert(NSButton(title: updates.skipped ? "Install Anyway" : "Install & Relaunch",
-                                        target: self, action: #selector(installUpdate)), at: 0)
+            if updates.canDownload {
+                actions.insert(NSButton(title: updates.skipped ? "Download Anyway" : "Download Update",
+                                        target: self, action: #selector(downloadUpdate)), at: 0)
             }
             let offerActions = NSStackView(views: actions.map { $0 as NSView } + [NSView()])
             offerActions.spacing = 8
@@ -448,8 +467,12 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     }
 
     @objc private func checkForUpdates() { updates?.check() }
-    @objc private func changeAutomaticChecks(_ sender: NSButton) { updates?.setAutomatic(sender.state == .on) }
-    @objc private func installUpdate() { updates?.install() }
+    @objc private func selectUpdateMode(_ sender: NSSegmentedControl) {
+        let modes = ZipUpdateMode.allCases
+        if modes.indices.contains(sender.selectedSegment) { updates?.setMode(modes[sender.selectedSegment]) }
+    }
+    @objc private func downloadUpdate() { updates?.download() }
+    @objc private func restartIntoUpdate() { updates?.restart() }
     @objc private func skipUpdate() { updates?.skip() }
 
     @objc private func openUpdateDownload() {

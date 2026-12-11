@@ -46,6 +46,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let screenshots = ScreenshotController()
     /// Asynchronous Save Video presenter (SaveVideo/).
     let saveVideo = SaveVideoController()
+    /// The player's own YouTube web views for the bot-wall recovery (#1117).
+    lazy var youTubeAccess = YouTubeAccessController(web: YouTubeWebAccess())
     var client: SessionClient?
     /// Where opened, dropped and Finder-opened files go (Open/).
     let openRouter = OpenRouter()
@@ -118,6 +120,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
         if HandoffRouter.isOkPlayerURI(raw) {
             _ = handoffRouter.handleLink(raw, origin: .launchServices)
+        } else if HandoffRouter.isWebURL(raw) {
+            _ = handoffRouter.handleLaunchArgs([raw.trimmingCharacters(in: .whitespacesAndNewlines)],
+                                               origin: .launchServices)
         } else if let url = URL(string: raw), url.isFileURL {
             open([url])
         }
@@ -270,6 +275,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installCommandPopover(in: root, behaviour: behaviour)
         statusLayer.onRetry = { [weak self] source in self?.play(source) }
         statusLayer.onOpenAnother = { [weak self] in self?.openFile() }
+        statusLayer.onSignInToYouTube = { [weak self] source in
+            self?.youTubeAccess.signIn { signedIn in
+                if signedIn { self?.play(source) }
+            }
+        }
         statusLayer.onToast = { [weak self] text in self?.smokeRun?.toastShown(text) }
         statusLayer.onRevealSavedScreenshot = { [weak self] path in self?.revealSavedScreenshotInFinder(path) }
         // The track readouts (delay, size, a subtitle file that did not load) are toasts.
@@ -480,6 +490,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saveVideo.showSavedToast = { [weak self] path, displayPath in
             self?.statusLayer.showSavedVideoToast(path: path, displayPath: displayPath)
         }
+        youTubeAccess.dispatch = { [weak client] command in
+            client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
+        }
+        // Hosted checks run against a fake yt-dlp and no network: they keep the
+        // web view, its Settings card and the managed yt-dlp copy off.
+        if verification == nil && !smoke {
+            settings.youTubeAccount = YouTubeAccountModel(access: youTubeAccess)
+            youTubeAccess.start()
+        }
         saveVideo.exposePreparedAsCompletedForVerification =
             verification?.control == "save_video_prepared_exposed_as_completed"
         history.page.onSaveVideo = { [weak self] entry in
@@ -527,9 +546,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusLayer.show(toast: error)
         }
         if verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
-            settings.updates.available = { [weak self] offer in
-                self?.statusLayer.show(toast: "OK Player build \(offer.build) is available in Settings → Updates.")
-            }
+            settings.updates.notice = { [weak self] text in self?.statusLayer.show(toast: text) }
             settings.updates.start()
         }
         if let verification {
@@ -843,6 +860,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 MainActor.assumeIsolated { clipExportPanel?.refreshFromSession() }
             case .saveVideo(let saveVideoEvent):
                 saveVideo.handle(saveVideoEvent)
+            case .youtubeAccess(let youTubeEvent):
+                youTubeAccess.handle(youTubeEvent)
             default:
                 break
             }
