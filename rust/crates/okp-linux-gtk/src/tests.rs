@@ -4400,6 +4400,49 @@ fn new_source_load_resets_global_subtitle_scale_before_dispatch() {
 }
 
 #[test]
+fn remembered_playback_choices_apply_through_the_gtk_load_path_and_keep_global_volume() {
+    let mut mpv = Mpv::new().expect("libmpv is required");
+    mpv.start_event_pump();
+    mpv.set_volume(42.0).unwrap();
+    let path = PathBuf::from("fixture.mkv");
+    let source = PlaylistItem::Local(path.clone());
+    let state = Rc::new(RefCell::new(PlayerState {
+        mpv: Some(mpv),
+        current_file: Some(path),
+        pending_preferences: Some((
+            source,
+            history::PlaybackPreferences {
+                volume: Some(86.0),
+                speed: Some(1.5),
+                subtitle_scale: Some(1.25),
+                ..history::PlaybackPreferences::default()
+            },
+        )),
+        ..PlayerState::default()
+    }));
+
+    try_pending_playback_preferences(&state);
+    let state = state.borrow();
+    assert!(state.pending_preferences.is_none());
+    let mpv = state.mpv.as_ref().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let close = |actual: Option<f64>, target: f64| {
+        actual.is_some_and(|value| (value - target).abs() < 0.005)
+    };
+    loop {
+        let observed = mpv.observed_playback_state();
+        if close(observed.volume, 42.0)
+            && close(observed.speed, 1.5)
+            && close(Some(mpv.observed_subtitle_scale()), 1.25)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{observed:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn player_popovers_have_scoped_presenter_classes() {
     assert_eq!(PlayerPopoverKind::Speed.css_class(), "okp-speed-popover");
     assert_eq!(
