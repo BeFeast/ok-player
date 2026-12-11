@@ -47,6 +47,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// How long the resolver waits for the shell to answer a request before it
 /// goes on without that step.
 pub const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+const PO_TOKEN_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// Terminal result of one background `yt-dlp` resolution.
@@ -805,11 +806,17 @@ impl SessionUrlResolver {
             }
         };
         self.access_events.push(event);
+        // A guest web view can keep minting after the current open moves on.
+        // A late token goes into the usual per-video cache for another open.
+        let budget = match awaiting {
+            Awaiting::PoToken => PO_TOKEN_OPEN_BUDGET,
+            Awaiting::Cookies => SHELL_ANSWER_TIMEOUT,
+        };
         self.pending = Some(Pending {
             generation,
             job,
             awaiting,
-            deadline: Instant::now() + SHELL_ANSWER_TIMEOUT,
+            deadline: Instant::now() + budget,
         });
         // Wake the session once the answer is overdue, so a silent shell
         // cannot leave the source opening forever.
@@ -817,7 +824,7 @@ impl SessionUrlResolver {
         let _ = thread::Builder::new()
             .name("okp-youtube-access-deadline".to_owned())
             .spawn(move || {
-                thread::sleep(SHELL_ANSWER_TIMEOUT + Duration::from_millis(50));
+                thread::sleep(budget + Duration::from_millis(50));
                 notify();
             });
         None
