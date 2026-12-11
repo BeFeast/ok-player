@@ -18,6 +18,10 @@ const VISION_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) Apple
 const WEB_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const VISITOR_AGE: Duration = Duration::from_secs(30 * 60);
+/// Guest identities tried per open; YouTube refuses some of them at random.
+const MAX_IDENTITIES: usize = 3;
+/// After this the extractor, racing alongside, is the faster path anyway.
+const START_BUDGET: Duration = Duration::from_secs(2);
 
 /// A session's ephemeral guest identity and HTTPS connection pool.
 pub struct GuestPlayer {
@@ -42,16 +46,42 @@ impl Default for GuestPlayer {
 
 impl GuestPlayer {
     /// Return a direct audio/video pair, or leave the open to the extractor.
+    /// A guest identity YouTube refuses (`LOGIN_REQUIRED`) is replaced and the
+    /// request repeated while the start budget lasts.
     pub fn resolve(&self, url: &str, control: &ResolveControl) -> Option<ResolvedUrlStream> {
         let id = youtube_video_id(url)?;
-        if control.is_cancelled() {
-            return None;
-        }
         let start = Instant::now();
-        let visitor = self.visitor(&id)?;
-        if control.is_cancelled() {
-            return None;
+        for _ in 0..MAX_IDENTITIES {
+            if control.is_cancelled() || start.elapsed() > START_BUDGET {
+                return None;
+            }
+            let visitor = self.visitor(&id)?;
+            if control.is_cancelled() {
+                return None;
+            }
+            let reply = self.player(&id, &visitor)?;
+            if control.is_cancelled() || start.elapsed() > START_BUDGET {
+                return None;
+            }
+            if reply.pointer("/playabilityStatus/status")?.as_str()? == "LOGIN_REQUIRED" {
+                let mut cached = self.visitor.lock().ok()?;
+                if cached.as_ref().is_some_and(|(value, _)| value == &visitor) {
+                    *cached = None;
+                }
+                continue;
+            }
+            return parse_player_reply(&reply, &id, url);
         }
+        None
+    }
+
+    /// Fetch a guest identity ahead of the first open, so that open costs one
+    /// player request instead of two.
+    pub fn warm(&self) {
+        let _ = self.visitor("");
+    }
+
+    fn player(&self, id: &str, visitor: &str) -> Option<Value> {
         let body = json!({
             "videoId": id,
             "context": { "client": {
@@ -71,21 +101,10 @@ impl GuestPlayer {
             .header("Content-Type", "application/json")
             .header("X-YouTube-Client-Name", "101")
             .header("X-YouTube-Client-Version", VISION_VERSION)
-            .header("X-Goog-Visitor-Id", &visitor)
+            .header("X-Goog-Visitor-Id", visitor)
             .send(body.to_string().as_bytes())
             .ok()?;
-        let reply: Value = serde_json::from_slice(&read_body(response.into_body())?).ok()?;
-        if control.is_cancelled() || start.elapsed() > Duration::from_secs(2) {
-            return None;
-        }
-        if reply.pointer("/playabilityStatus/status")?.as_str()? == "LOGIN_REQUIRED" {
-            let mut cached = self.visitor.lock().ok()?;
-            if cached.as_ref().is_some_and(|(value, _)| value == &visitor) {
-                *cached = None;
-            }
-            return None;
-        }
-        parse_player_reply(&reply, &id, url)
+        serde_json::from_slice(&read_body(response.into_body())?).ok()
     }
 
     fn visitor(&self, id: &str) -> Option<String> {
@@ -98,6 +117,29 @@ impl GuestPlayer {
         {
             return Some(value.clone());
         }
+        let value = self
+            .service_worker_visitor()
+            .or_else(|| self.watch_page_visitor(id))?;
+        *self.visitor.lock().ok()? = Some((value.clone(), Instant::now()));
+        Some(value)
+    }
+
+    /// The small service-worker bootstrap (about 3 KB) carries a fresh guest
+    /// identity; the watch page carries the same one in about 1.5 MB.
+    fn service_worker_visitor(&self) -> Option<String> {
+        let response = self
+            .agent
+            .get(format!("{ORIGIN}/sw.js_data"))
+            .header("User-Agent", WEB_AGENT)
+            .call()
+            .ok()?;
+        sw_visitor_data(std::str::from_utf8(&read_body(response.into_body())?).ok()?)
+    }
+
+    fn watch_page_visitor(&self, id: &str) -> Option<String> {
+        if !is_plain_id(id) {
+            return None;
+        }
         let response = self
             .agent
             .get(format!(
@@ -109,10 +151,32 @@ impl GuestPlayer {
             .call()
             .ok()?;
         let page = read_body(response.into_body())?;
-        let value = visitor_data(std::str::from_utf8(&page).ok()?)?;
-        *self.visitor.lock().ok()? = Some((value.clone(), Instant::now()));
-        Some(value)
+        visitor_data(std::str::from_utf8(&page).ok()?)
     }
+}
+
+fn is_plain_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// The guest identity of `sw.js_data`: a `)]}'`-guarded JSON array whose
+/// first record holds it at index 13.
+fn sw_visitor_data(body: &str) -> Option<String> {
+    let json = body.strip_prefix(")]}'").unwrap_or(body);
+    let data: Value = serde_json::from_str(json.trim_start()).ok()?;
+    let visitor = data.pointer("/0/2/0/0/13")?.as_str()?;
+    is_header_safe(visitor).then(|| visitor.to_owned())
+}
+
+fn is_header_safe(visitor: &str) -> bool {
+    !visitor.is_empty()
+        && visitor.len() < 1024
+        && visitor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'%' | b'='))
 }
 
 fn read_body(body: ureq::Body) -> Option<Vec<u8>> {
@@ -134,12 +198,7 @@ fn visitor_data(page: &str) -> Option<String> {
                     .into_iter::<String>()
                     .next()?
                     .ok()?;
-                (!visitor.is_empty()
-                    && visitor.len() < 1024
-                    && visitor.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'%' | b'=')
-                    }))
-                .then_some(visitor)
+                is_header_safe(&visitor).then_some(visitor)
             })
         })
 }
@@ -246,6 +305,16 @@ mod tests {
             Some("CgtGuest%3D"),
         );
         assert!(visitor_data(r#"{"visitorData":"invalid\nheader"}"#).is_none());
+    }
+
+    #[test]
+    fn service_worker_bootstrap_yields_the_guest_identity() {
+        let body = r#")]}'
+[["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","CgtGuest%3D"]]]]]"#;
+        assert_eq!(sw_visitor_data(body).as_deref(), Some("CgtGuest%3D"));
+        assert!(sw_visitor_data(r#")]}'
+[["yt.sw.adr",null,[[["en","IL",null,null,null,null,null,null,null,null,null,"","","bad value"]]]]]"#).is_none());
+        assert!(sw_visitor_data("not json").is_none());
     }
 
     #[test]

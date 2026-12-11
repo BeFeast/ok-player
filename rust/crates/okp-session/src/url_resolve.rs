@@ -265,7 +265,11 @@ impl SessionUrlResolver {
     /// Enable direct guest playback for a session whose engine can apply
     /// extractor metadata after playback has begun.
     pub(crate) fn enable_guest_start(&mut self) {
-        let guest = GuestPlayer::default();
+        let guest = Arc::new(GuestPlayer::default());
+        let warm = Arc::clone(&guest);
+        let _ = thread::Builder::new()
+            .name("okp-youtube-guest-warm".to_owned())
+            .spawn(move || warm.warm());
         self.resolve_guest = Some(Arc::new(move |url, control| guest.resolve(url, control)));
     }
 

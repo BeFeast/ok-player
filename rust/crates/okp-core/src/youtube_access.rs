@@ -534,7 +534,7 @@ pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
 /// A speculative guest stream may win only when both media requests succeed.
 #[must_use]
 pub fn probe_guest_stream(stream: &ResolvedUrlStream) -> bool {
-    let statuses = probe_statuses(stream, Duration::from_millis(750));
+    let statuses = probe_statuses(stream, Duration::from_millis(1_200));
     statuses.len() == 2
         && statuses
             .iter()
