@@ -22,6 +22,7 @@ pub struct SessionUrlPosters {
     cache_dir: Option<PathBuf>,
     private: Arc<AtomicBool>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    changed: Arc<AtomicBool>,
 }
 
 impl SessionUrlPosters {
@@ -30,11 +31,22 @@ impl SessionUrlPosters {
             cache_dir,
             private: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            changed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn set_private(&self, private: bool) {
         self.private.store(private, Ordering::Release);
+    }
+
+    /// Whether a shell should wait for the page thumbnail before trying a fallback.
+    pub fn is_fetching(&self, original_url: &str) -> bool {
+        lock(&self.in_flight).contains(original_url)
+    }
+
+    /// Tell the shell that a cache lookup can now find a newly stored poster.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
     }
 
     /// Store `thumbnail_url` as the poster of `original_url` unless a poster
@@ -61,6 +73,7 @@ impl SessionUrlPosters {
         let thumbnail = thumbnail.to_owned();
         let private = Arc::clone(&self.private);
         let in_flight = Arc::clone(&self.in_flight);
+        let changed = Arc::clone(&self.changed);
         let spawned = thread::Builder::new()
             .name("okp-url-poster".to_owned())
             .spawn({
@@ -70,10 +83,13 @@ impl SessionUrlPosters {
                         && !private.load(Ordering::Acquire)
                         && let Ok(stored) =
                             url_poster::store_url_poster(&bytes, &cache_dir, &original)
-                        && private.load(Ordering::Acquire)
                     {
-                        // The session turned private while the poster was written.
-                        let _ = std::fs::remove_file(stored);
+                        if private.load(Ordering::Acquire) {
+                            // The session turned private while the poster was written.
+                            let _ = std::fs::remove_file(stored);
+                        } else {
+                            changed.store(true, Ordering::Release);
+                        }
                     }
                     lock(&in_flight).remove(&original);
                 }

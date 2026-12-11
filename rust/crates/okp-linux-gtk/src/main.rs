@@ -282,8 +282,7 @@ impl DerefMut for ShellScreenshots {
     }
 }
 
-/// The session URL resolver: what Open URL shows and what a submitted text does (#993).
-/// URL playback itself still goes through libmpv's ytdl hook.
+/// The session URL resolver for Open URL presentation and off-thread page resolution.
 struct ShellUrlResolver(SessionUrlResolver);
 
 impl Default for ShellUrlResolver {
@@ -372,6 +371,11 @@ struct PlayerState {
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
     url_resolver: ShellUrlResolver,
+    /// Resolved stream identity for matching engine events. History keeps the page URL.
+    resolved_engine_url: Option<String>,
+    url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
+    /// A frame is ready but page thumbnail fetching has first claim on the poster.
+    deferred_url_poster: bool,
     feedback_window: glib::WeakRef<gtk::Window>,
     linux_update: LinuxUpdateSession,
     signed_appimage: Option<Rc<signed_appimage::AppImageUpdates>>,

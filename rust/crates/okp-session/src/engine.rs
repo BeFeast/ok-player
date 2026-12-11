@@ -529,29 +529,7 @@ impl Engine for MpvEngine {
         resolved: &ResolvedUrlStream,
         resume_from: Option<f64>,
     ) -> Result<Option<i64>, String> {
-        let mut options: Vec<(&str, String)> = Vec::new();
-        if let Some(seconds) = resume_from {
-            options.push(("start", media_position(seconds).to_string()));
-        }
-        if let Some(title) = resolved.title.as_ref() {
-            options.push(("force-media-title", title.clone()));
-        }
-        if let Some(audio_url) = resolved.audio_url.as_ref() {
-            options.push(("audio-file", audio_url.clone()));
-        }
-        if let Some(user_agent) = resolved.user_agent.as_ref() {
-            options.push(("user-agent", user_agent.clone()));
-        }
-        if let Some(referrer) = resolved.referrer.as_ref() {
-            options.push(("referrer", referrer.clone()));
-        }
-        // The stream URL has no chapters of its own: hand libmpv the page's.
-        if let Some(chapters) = resolved.chapters_ffmetadata() {
-            options.push(("chapters-file", format!("memory://{chapters}")));
-        }
-        self.mpv.set_media_source(None);
-        self.mpv
-            .load_with_file_options(&resolved.media_url, &options)
+        crate::url_resolve::load_resolved_mpv(&self.mpv, resolved, resume_from)
             .map_err(|error| error.to_string())
     }
 

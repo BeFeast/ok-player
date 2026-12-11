@@ -2344,6 +2344,15 @@ pub(crate) fn drain_mpv_events(
 
     let mut auto_fit_dimensions = None;
     for event in events {
+        // During extraction, these belong to the old engine source that was stopped.
+        if state.borrow().url_resolver.is_resolving()
+            && !matches!(
+                event,
+                MpvEvent::CommandReply { .. } | MpvEvent::ScreenshotRawReply { .. }
+            )
+        {
+            continue;
+        }
         match event {
             MpvEvent::DecoderWarning {
                 path,

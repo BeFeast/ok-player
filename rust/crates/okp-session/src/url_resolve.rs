@@ -16,12 +16,44 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use okp_mpv::{Mpv, MpvError};
+
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Load the resolved streams and their per-file metadata in libmpv.
+pub fn load_resolved_mpv(
+    mpv: &Mpv,
+    resolved: &ResolvedUrlStream,
+    resume_from: Option<f64>,
+) -> Result<Option<i64>, MpvError> {
+    let mut options = vec![("ytdl", "no".to_owned())];
+    if let Some(seconds) = resume_from {
+        options.push((
+            "start",
+            crate::protocol::media_position(seconds).to_string(),
+        ));
+    }
+    for (name, value) in [
+        ("force-media-title", &resolved.title),
+        ("audio-file", &resolved.audio_url),
+        ("user-agent", &resolved.user_agent),
+        ("referrer", &resolved.referrer),
+    ] {
+        if let Some(value) = value {
+            options.push((name, value.clone()));
+        }
+    }
+    if let Some(chapters) = resolved.chapters_ffmetadata() {
+        options.push(("chapters-file", format!("memory://{chapters}")));
+    }
+    mpv.set_media_source(None);
+    mpv.load_with_file_options(&resolved.media_url, &options)
+}
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -88,6 +120,11 @@ impl SessionUrlResolver {
             timeout_ms: timeout_ms.min(DEFAULT_RESOLVE_TIMEOUT_MS * 4),
         };
         Ok(())
+    }
+
+    /// Supply the shell's current raw mpv options before starting a resolve.
+    pub fn set_mpv_options(&mut self, options: Vec<(String, String)>) {
+        self.mpv_options = options;
     }
 
     /// Discover `yt-dlp` using the current configuration.
@@ -185,6 +222,10 @@ impl SessionUrlResolver {
                 let mut slot = inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // A cancelled worker must never overwrite the next worker's completion.
+                if worker_control.is_cancelled() {
+                    return;
+                }
                 *slot = Some(ResolveCompletion {
                     generation,
                     original_url: worker_url,
@@ -197,7 +238,6 @@ impl SessionUrlResolver {
             });
 
         if let Err(error) = spawned {
-            self.active = None;
             let mut slot = self
                 .inbox
                 .lock()

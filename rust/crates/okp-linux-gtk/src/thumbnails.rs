@@ -157,7 +157,7 @@ fn cache_root() -> PathBuf {
 /// The `ok-player` root under the XDG cache home (with `$HOME/.cache` and the system temp dir
 /// as fallbacks). Every thumbnail family — chapter, hover, and Continue Watching posters —
 /// hangs off this so they share one prunable location.
-fn cache_base() -> PathBuf {
+pub(crate) fn cache_base() -> PathBuf {
     if let Some(cache_home) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(cache_home).join("ok-player");
     }
