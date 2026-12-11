@@ -16,11 +16,19 @@
 //! Every request writes one log line: where it came from, its action, and either the plan it
 //! ran or the reason it was rejected. No path or URL from a link is logged or shown.
 
-use std::sync::mpsc::TryRecvError;
-
 use okp_core::ok_player_uri::{
-    self, Action, ActionRequest, FsProbe, PathFlavor, Plan, PlaybackSummary, QueueMode, Reason,
-    Request, StdFsProbe, Target, Validated,
+    self, Action, ActionRequest, FsProbe, Plan, PlaybackSummary, QueueMode, Reason, StdFsProbe,
+    Target, Validated,
+};
+
+use okp_session::integration::{
+    ALREADY_IN_UP_NEXT_MESSAGE, LinkCheck, START_DROPPED_MESSAGE, parse_link, plan_link,
+    queued_link_notice,
+};
+
+#[cfg(test)]
+use okp_session::integration::{
+    ADDED_TO_UP_NEXT_MESSAGE, PLAYS_NEXT_MESSAGE, START_IGNORED_SUFFIX,
 };
 
 use super::*;
@@ -31,15 +39,6 @@ pub(crate) const FLATPAK_LINK_MESSAGE: &str = "Links are not supported in the Fl
 /// switch only removes the GIO association; where `xdg-open` falls back to `xdg-mime`, a link
 /// still starts the player, so the player itself refuses it.
 pub(crate) const LINKS_OFF_MESSAGE: &str = "Opening links is turned off in Settings";
-pub(crate) const ADDED_TO_UP_NEXT_MESSAGE: &str = "Added to Up Next";
-pub(crate) const PLAYS_NEXT_MESSAGE: &str = "Plays next";
-pub(crate) const ALREADY_IN_UP_NEXT_MESSAGE: &str = "Already in Up Next";
-/// Appended to a queue toast when the link's start time was ignored (queue items carry no
-/// start offset in v1) or dropped as malformed.
-pub(crate) const START_IGNORED_SUFFIX: &str = " (start time ignored)";
-/// Shown when a link opens its target but its start time was malformed and dropped.
-pub(crate) const START_DROPPED_MESSAGE: &str = "Link start time ignored: it is not a valid time";
-
 /// How often the UI thread looks for the answer of a running link check.
 const LINK_CHECK_POLL: Duration = Duration::from_millis(10);
 
@@ -83,13 +82,7 @@ impl LinkLaunch {
         origin: LinkOrigin,
         startup_id: Option<String>,
     ) -> Option<Self> {
-        let parsed = match ok_player_uri::interpret(text)? {
-            Request::Action(request) => Ok(request),
-            other => Err((
-                other.action(),
-                other.rejection().unwrap_or(Reason::InvalidAction),
-            )),
-        };
+        let parsed = parse_link(text)?;
         Some(Self {
             parsed,
             origin,
@@ -352,37 +345,26 @@ pub(crate) fn start_link_request(
 
     // The policy asks the filesystem about a local target, which can take as long as a
     // spun-down disk needs to wake: never on the UI thread.
-    let (sender, receiver) = mpsc::channel();
-    let probe = dispatch.probe;
-    let started = thread::Builder::new()
-        .name("okp-link-check".to_owned())
-        .spawn(move || {
-            let _ = sender.send(ok_player_uri::evaluate(
-                &request,
-                probe,
-                PathFlavor::native(),
-            ));
-        });
-    if started.is_err() {
-        reject_link(
-            &dispatch,
-            link.origin,
-            link.action(),
-            Reason::PathUnavailable,
-            link.ignored_keys(),
-        );
-        return LaunchApply::Applied;
-    }
+    let check = match LinkCheck::start(request, dispatch.probe) {
+        Ok(check) => check,
+        Err(reason) => {
+            reject_link(
+                &dispatch,
+                link.origin,
+                link.action(),
+                reason,
+                link.ignored_keys(),
+            );
+            return LaunchApply::Applied;
+        }
+    };
 
     let delivery = Rc::clone(delivery);
     let state = Rc::clone(state);
     let mut link = Some(link);
     glib::timeout_add_local(LINK_CHECK_POLL, move || {
-        let verdict = match receiver.try_recv() {
-            Ok(verdict) => verdict,
-            Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            // The check ended without answering (it panicked): the target was not checked.
-            Err(TryRecvError::Disconnected) => Err(Reason::PathUnavailable),
+        let Some(verdict) = check.poll() else {
+            return glib::ControlFlow::Continue;
         };
         if let Some(link) = link.take() {
             complete_link_request(&delivery, &state, ticket, link, verdict);
@@ -466,9 +448,8 @@ fn execute_link(
     validated: &Validated,
 ) {
     let playback = link_playback_summary(&state.borrow());
-    let plan = ok_player_uri::plan(validated, &playback);
     let opened_since = state.borrow().window_open_serial != window_opens_seen;
-    if opened_since && matches!(plan, Plan::Open { .. } | Plan::Seek { .. }) {
+    let Some(plan) = plan_link(validated, &playback, opened_since) else {
         log_link(
             origin,
             Some(validated.action()),
@@ -476,7 +457,7 @@ fn execute_link(
             validated.ignored_keys(),
         );
         return;
-    }
+    };
     let (ran, toast) = match plan {
         Plan::Open { target, start } => {
             open_link_target(state, target, start);
@@ -497,20 +478,14 @@ fn execute_link(
             start_ignored,
         } => match queue_link_item(state, item.clone(), mode) {
             QueueOutcome::Queued(_) => {
-                let message = match mode {
-                    QueueMode::Append => ADDED_TO_UP_NEXT_MESSAGE,
-                    QueueMode::AfterCurrent => PLAYS_NEXT_MESSAGE,
-                };
-                let suffix = if start_ignored || validated.start_dropped() {
-                    START_IGNORED_SUFFIX
-                } else {
-                    ""
-                };
                 let ran = match mode {
                     QueueMode::Append => "queue (append)",
                     QueueMode::AfterCurrent => "queue (next)",
                 };
-                (ran, Some(format!("{message}{suffix}")))
+                (
+                    ran,
+                    Some(queued_link_notice(mode, start_ignored, validated)),
+                )
             }
             QueueOutcome::AlreadyQueued => (
                 "queue (already queued)",

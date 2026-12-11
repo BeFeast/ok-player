@@ -7,6 +7,8 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::time_code;
@@ -211,7 +213,7 @@ pub fn project_hover(
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewJob {
     pub generation: u64,
-    pub source_path: String,
+    pub source_path: PathBuf,
     pub key: String,
     pub time: f64,
 }
@@ -259,7 +261,7 @@ pub enum PreviewCompletion {
 pub struct PreviewScheduler {
     capacity: usize,
     generation: u64,
-    source_path: Option<String>,
+    source_path: Option<PathBuf>,
     active_key: Option<String>,
     in_flight: Option<PreviewJob>,
     pending: Option<PreviewJob>,
@@ -294,7 +296,7 @@ impl PreviewScheduler {
         self.generation
     }
 
-    pub fn source_path(&self) -> Option<&str> {
+    pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
 
@@ -315,12 +317,12 @@ impl PreviewScheduler {
     /// Switch the active local source (or `None` for idle / non-local streams).
     /// Returns the new generation when the source changed, or the unchanged
     /// generation if the same path stayed active.
-    pub fn set_source(&mut self, source_path: Option<&str>) -> u64 {
+    pub fn set_source(&mut self, source_path: Option<&Path>) -> u64 {
         if self.source_path.as_deref() == source_path {
             return self.generation;
         }
         self.generation = self.generation.wrapping_add(1);
-        self.source_path = source_path.map(str::to_owned);
+        self.source_path = source_path.map(Path::to_path_buf);
         self.active_key = None;
         self.in_flight = None;
         self.pending = None;
@@ -509,7 +511,7 @@ mod tests {
     #[test]
     fn a_job_dropped_before_it_started_does_not_hold_back_later_hovers() {
         let mut scheduler = PreviewScheduler::new(8);
-        scheduler.set_source(Some("/media/clip.mkv"));
+        scheduler.set_source(Some(Path::new("/media/clip.mkv")));
         let Some(PreviewScheduleDecision::DecodeNow(job)) = scheduler.request(3.0) else {
             panic!("the first hover decodes at once");
         };
@@ -534,7 +536,7 @@ mod tests {
     #[test]
     fn rapid_hovers_coalesce_to_latest_and_stale_source_decodes_are_rejected() {
         let mut scheduler = PreviewScheduler::new(2);
-        let gen1 = scheduler.set_source(Some("/tmp/a.mkv"));
+        let gen1 = scheduler.set_source(Some(Path::new("/tmp/a.mkv")));
 
         // First hover starts immediately.
         let first = match scheduler.request(3.0) {
@@ -567,7 +569,7 @@ mod tests {
         assert_eq!(next.time, 15.0);
 
         // Switch source mid-request while 15.0 is still decoding!
-        let gen2 = scheduler.set_source(Some("/tmp/b.mkv"));
+        let gen2 = scheduler.set_source(Some(Path::new("/tmp/b.mkv")));
         assert_ne!(gen1, gen2);
         assert!(!scheduler.is_cached(&first.key));
 
@@ -582,7 +584,7 @@ mod tests {
     #[test]
     fn bounded_cache_evicts_oldest_entry() {
         let mut scheduler = PreviewScheduler::new(2);
-        let generation = scheduler.set_source(Some("/tmp/clip.mkv"));
+        let generation = scheduler.set_source(Some(Path::new("/tmp/clip.mkv")));
 
         let j1 = match scheduler.request(1.0) {
             Some(PreviewScheduleDecision::DecodeNow(job)) => job,
