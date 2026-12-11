@@ -1,6 +1,6 @@
-//! Lifecycle and presentation for the signed ZIP delivery lane.
+//! Lifecycle and presentation for the signed ZIP and AppImage delivery lanes.
 //!
-//! The update mode decides what happens after a check finds a newer build:
+//! The macOS update mode decides what happens after a check finds a newer build:
 //! `Background` downloads and verifies it, then waits for an explicit restart;
 //! `Ask` offers the download; `Off` never checks on its own. No mode installs
 //! anything without the user's restart click: quitting or reopening the app
@@ -8,6 +8,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[cfg(feature = "signed-updates")]
+mod appimage;
+#[cfg(feature = "signed-updates")]
+pub use appimage::{AppImageUpdateLifecycle, AppImageUpdateView};
 
 pub const ORIGIN: &str = "https://updates.befeast.com";
 pub const MAC_FEED_PATH: &str = "ok-player/macos";
