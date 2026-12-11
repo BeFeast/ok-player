@@ -841,6 +841,19 @@ fn extract_streams(
             }
         }
         if let Some((video_url, headers)) = video {
+            // The engine sends one User-Agent for both streams. A stream bound
+            // to another client's agent is refused (HTTP 403, silent playback),
+            // so the audio comes from the video's client when it has any.
+            let video_agent = header_value(headers, "User-Agent");
+            let audio = match audio {
+                Some((_, audio_headers))
+                    if video_agent.is_some()
+                        && header_value(audio_headers, "User-Agent") != video_agent =>
+                {
+                    same_agent_audio(entry, video_agent.as_deref()).or(audio)
+                }
+                other => other,
+            };
             let separate_audio = audio
                 .map(|(url, _)| url)
                 .filter(|audio_url| audio_url != &video_url);
@@ -865,6 +878,34 @@ fn extract_streams(
         });
     };
     Ok((url, None, entry.get("http_headers")))
+}
+
+/// The best audio-only format of `entry` whose User-Agent is `agent`.
+fn same_agent_audio<'a>(
+    entry: &'a Value,
+    agent: Option<&str>,
+) -> Option<(String, Option<&'a Value>)> {
+    entry
+        .get("formats")?
+        .as_array()?
+        .iter()
+        .filter(|format| {
+            !codec_present(format.get("vcodec"))
+                && codec_present(format.get("acodec"))
+                && !is_non_media_format(format)
+                && header_value(format.get("http_headers"), "User-Agent").as_deref() == agent
+        })
+        .filter_map(|format| {
+            let url = playable_network_stream_url(format.get("url"))?;
+            let rate = format
+                .get("abr")
+                .or_else(|| format.get("tbr"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            Some((rate, url, format.get("http_headers")))
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, url, headers)| (url, headers))
 }
 
 fn is_non_media_format(value: &Value) -> bool {
@@ -1418,6 +1459,37 @@ mod tests {
         .expect("DASH formats parse");
         assert_eq!(dash.media_url, "https://cdn.example/v.mp4");
         assert_eq!(dash.audio_url.as_deref(), Some("https://cdn.example/a.m4a"));
+
+        // Video from one client, audio from another whose URL is bound to
+        // its own agent: the audio is taken from the video's client.
+        let mixed = parse_yt_dlp_json(
+            r#"{
+                "title": "Mixed Clients",
+                "requested_formats": [
+                    {"url": "https://cdn.example/v.m3u8", "vcodec": "avc1", "acodec": "none",
+                     "http_headers": {"User-Agent": "Safari-Client"}},
+                    {"url": "https://cdn.example/vr-audio.webm", "vcodec": "none", "acodec": "opus",
+                     "http_headers": {"User-Agent": "VR-Client"}}
+                ],
+                "formats": [
+                    {"url": "https://cdn.example/vr-audio.webm", "vcodec": "none", "acodec": "opus",
+                     "abr": 160, "http_headers": {"User-Agent": "VR-Client"}},
+                    {"url": "https://cdn.example/safari-low.m4a", "vcodec": "none", "acodec": "mp4a",
+                     "abr": 48, "http_headers": {"User-Agent": "Safari-Client"}},
+                    {"url": "https://cdn.example/safari-high.m4a", "vcodec": "none", "acodec": "mp4a",
+                     "abr": 128, "http_headers": {"User-Agent": "Safari-Client"}},
+                    {"url": "https://cdn.example/v.m3u8", "vcodec": "avc1", "acodec": "none",
+                     "http_headers": {"User-Agent": "Safari-Client"}}
+                ]
+            }"#,
+            original,
+        )
+        .expect("mixed-client formats parse");
+        assert_eq!(mixed.user_agent.as_deref(), Some("Safari-Client"));
+        assert_eq!(
+            mixed.audio_url.as_deref(),
+            Some("https://cdn.example/safari-high.m4a")
+        );
 
         let live = parse_yt_dlp_json(
             r#"{
