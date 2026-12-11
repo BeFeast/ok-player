@@ -8804,7 +8804,7 @@ fn settings_first_map_builds_only_the_requested_page() {
 
 static GTK_TEST_THREAD: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
 
-fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let jobs = GTK_TEST_THREAD.get_or_init(|| {
         let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
         thread::spawn(move || {
