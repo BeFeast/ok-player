@@ -572,8 +572,10 @@ pub(crate) fn suspend_poster_generation() {
     }
 }
 
+/// Shared with the session, which stores page thumbnails of online sources there
+/// ([`okp_core::url_poster`]); lookups and played-frame captures use the same key.
 pub(crate) fn poster_cache_dir() -> PathBuf {
-    cache_base().join("continue-watching-posters")
+    cache_base().join(okp_core::url_poster::URL_POSTER_DIR)
 }
 
 fn poster_fixture_dir() -> Option<PathBuf> {
