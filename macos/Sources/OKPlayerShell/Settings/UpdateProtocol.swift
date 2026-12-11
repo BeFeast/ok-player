@@ -69,8 +69,8 @@ struct ZipUpdateView: Decodable {
     let message: String
     let problem: String?
     let offer: ZipUpdateOffer?
-    let canCheck: Bool
     let modeDescription: String
+    let canCheck: Bool
     let canDownload: Bool
     let canRestart: Bool
     let canSkip: Bool
