@@ -48,7 +48,9 @@ impl Store {
                 | Event::VideoSettingsChanged {}
                 | Event::ClipExportChanged {}
                 | Event::SaveVideo { .. }
-                | Event::YoutubeAccess { .. } => {}
+                | Event::YoutubeAccess { .. }
+                | Event::UrlOpenProgress { .. }
+                | Event::UrlOpenPreviewChanged {} => {}
             }
         }
     }
