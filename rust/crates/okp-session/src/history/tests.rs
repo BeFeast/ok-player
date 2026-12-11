@@ -1891,3 +1891,32 @@ fn command_registry_tracks_private_session_state() {
     assert!(on.checked);
     assert_eq!(on.label, "Private session: On");
 }
+
+#[test]
+fn remembered_file_choices_keep_existing_tracks_and_filter_invalid_values() {
+    let preferences = Preferences {
+        audio_enabled: Some(false),
+        subtitle_enabled: Some(true),
+        subtitle_track_id: Some(3),
+        secondary_subtitle_enabled: Some(true),
+        secondary_subtitle_track_id: Some(3),
+        speed: Some(1.5),
+        audio_delay: Some(0.25),
+        subtitle_delay: Some(f64::NAN),
+        volume: Some(80.0),
+        ..Preferences::default()
+    };
+    let plan = FileChoices::for_loaded_file(&preferences, |kind, id| {
+        kind == CoreTrackKind::Subtitle && id == 3
+    });
+    assert_eq!(plan.audio, Some(None));
+    assert_eq!(plan.subtitle, Some(Some(3)));
+    assert_eq!(plan.secondary_subtitle, None);
+    assert_eq!(plan.speed, Some(1.5));
+    assert_eq!(plan.audio_delay, Some(0.25));
+    assert_eq!(plan.subtitle_delay, None);
+    assert_eq!(
+        FileChoices::for_loaded_file(&preferences, |_, _| false).subtitle,
+        None
+    );
+}
