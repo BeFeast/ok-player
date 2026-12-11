@@ -100,6 +100,57 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === video)
     }
 
+    func testOpeningAndFailedLoadsCannotExposeThePreviousClockOrSeek() {
+        // The query can still carry the previous duration, even for the same URL.
+        focusScrubber()
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        for status in [Status.opening, .ended] {
+            var state = snapshot(status, duration: 4000)
+            if status == .ended { state.endReason = .error }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            overlay.trailingLabel.performClick(nil)
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            XCTAssertFalse(overlay.playButton.isEnabled)
+            XCTAssertFalse(overlay.scrubber.isEnabled)
+            XCTAssertFalse(overlay.scrubber.accessibilityPerformIncrement())
+            XCTAssertEqual(overlay.scrubber.progress, 0)
+            XCTAssertEqual(overlay.scrubber.buffered, 0)
+            XCTAssertTrue(overlay.scrubber.ticks.isEmpty)
+            XCTAssertTrue(window.firstResponder === video)
+            XCTAssertTrue(overlay.fullscreenButton.isEnabled)
+        }
+        XCTAssertTrue(dispatched.isEmpty)
+
+        for status in [Status.playing, .paused, .ended] {
+            var state = snapshot(status, duration: 4000)
+            state.buffering = status != .ended
+            if status == .ended { state.endReason = .eof }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+            XCTAssertEqual(overlay.trailingLabel.title, reply.remaining)
+            XCTAssertTrue(overlay.playButton.isEnabled)
+            XCTAssertTrue(overlay.scrubber.isEnabled)
+        }
+    }
+
+    func testFailedLoadCancelsAnActiveScrubEvenWithoutANewTransportReply() throws {
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))
+        XCTAssertEqual(overlay.autoHide.pins, 1)
+        dispatched.removeAll()
+        overlay.query = { _ in nil }
+        var failed = snapshot(.ended, duration: 4000)
+        failed.endReason = .error
+        overlay.sessionChanged(failed)
+        XCTAssertEqual(overlay.autoHide.pins, 0)
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        overlay.scrubber.mouseUp(with: try pointer(.leftMouseUp))
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
     func testTheFileEndingUnderAPressEndsTheDragAndReleasesItsHold() throws {
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
         overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))

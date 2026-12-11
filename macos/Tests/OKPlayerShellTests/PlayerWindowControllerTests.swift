@@ -120,6 +120,32 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     private var contentFrame: CGRect { window.contentRect(forFrameRect: window.frame) }
 
+    func testWebSourceUsesARealTitleOrTheAppNameOnly() {
+        let source = MediaSource(kind: .url, location: "https:///watch?clip=1")
+        // The opening path assigns the native window title before the first snapshot.
+        window.title = OpenNotice.windowTitle(loaded: source)
+        XCTAssertEqual(window.title, "OK Player")
+        var state = SessionSnapshot(status: .opening, source: source)
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "OK Player")
+        state.status = .ended
+        state.endReason = .error
+        for title in ["Untitled media", "  ", source.location, "https:///alternate"] {
+            state.title = title
+            controller.sessionChanged(state)
+            XCTAssertEqual(controller.titleChrome.title, "OK Player")
+            XCTAssertEqual(window.title, "OK Player")
+        }
+        state.title = "Winter tide"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "Winter tide")
+        XCTAssertEqual(window.title, "Winter tide — OK Player")
+
+        controller.sessionChanged(SessionSnapshot(status: .opening,
+                                                  source: MediaSource(kind: .local, location: "film.mkv")))
+        XCTAssertEqual(window.title, "film.mkv — OK Player")
+    }
+
     func testExplicitFitSizesActualVideoAreaFromRotatedDimensions() {
         let workArea = CGRect(x: 0, y: 0, width: 1200, height: 950)
         controller.verificationWorkArea = workArea
