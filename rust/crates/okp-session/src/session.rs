@@ -6352,26 +6352,56 @@ exit 1"#,
         #[test]
         fn cancel_url_open_stops_the_resolver_and_stale_cancel_leaves_the_next_open_alone() {
             let dir = TestDir::new();
+            // Keep one PID across the shell and sleep so the test can observe
+            // reaping without depending on how the shell handles signal traps.
             let fake = write_fake_yt_dlp(
                 dir.path(),
-                r#"trap 'touch "$0.stopped"; exit 1' TERM
-touch "$0.started"
-sleep 30"#,
+                r#"printf '%s\n' "$$" > "$0.pid"
+exec sleep 30"#,
             );
             let (session, engine) = fake_session();
-            configure_fake(&session, fake);
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(30_000),
+                }),
+                DispatchResult::Applied {}
+            );
             let DispatchResult::Accepted { request_id } =
                 session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"))
             else {
                 panic!("URL open should be accepted");
             };
-            assert!(wait_for(|| dir.path().join("fake-yt-dlp.started").exists()));
+            let pid_file = dir.path().join("fake-yt-dlp.pid");
+            let mut pid = None;
+            assert!(wait_for(|| {
+                pid = fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+                    .filter(|pid| *pid > 1);
+                pid.is_some()
+            }));
+            let pid = pid.expect("fake yt-dlp recorded its PID");
+            let process_exited = || {
+                // SAFETY: The fixture provides a positive PID and signal 0
+                // only checks whether the process exists.
+                let result = unsafe { libc::kill(pid, 0) };
+                result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            };
+            assert!(
+                !process_exited(),
+                "the extractor should be alive before Cancel"
+            );
             let cancel = Command::CancelUrlOpen { request_id };
             assert!(matches!(
                 session.dispatch(&cancel),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| dir.path().join("fake-yt-dlp.stopped").exists()));
+            assert!(
+                wait_for(process_exited),
+                "Cancel should stop and reap the extractor"
+            );
             assert_eq!(session.snapshot().status, Status::Idle);
             assert_eq!(
                 session.query(&Query::StatusSurface {}),
