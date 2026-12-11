@@ -153,7 +153,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func syncAbLoopBadgeVisibility() {
-        let active = !playbackUnavailable && seekDetails?.abLoop.active == true
+        let active = !showsClockPlaceholder && seekDetails?.abLoop.active == true
         let mapped = surface?.mapped ?? true
         abLoopBadge.isHidden = !(active && mapped)
         abLoopBadge.alphaValue = (surface?.hitTestable ?? true) ? 1 : 0
@@ -183,7 +183,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func updateSeekPreview(fraction: Double, anchorX: CGFloat) {
-        guard !playbackUnavailable, let preview = querySeekPreview?(fraction), preview.visible else {
+        guard !showsClockPlaceholder, let preview = querySeekPreview?(fraction), preview.visible else {
             hideSeekPreview()
             return
         }
@@ -240,45 +240,35 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
     }
 
-    // A source can still have a duration during a failed load. Normal EOF
-    // and cache stalls keep their clocks and session-provided seekability.
-    private var playbackUnavailable: Bool {
+    // AppKit shows placeholders behind the opening and failure surfaces.
+    // The session's time, seekability and OSC policy stay intact.
+    private var showsClockPlaceholder: Bool {
         snapshot.status == .opening || (snapshot.status == .ended && snapshot.endReason == .error)
     }
 
     private func refresh() {
-        let unavailable = playbackUnavailable
-        playButton.isEnabled = snapshot.source != nil && !unavailable
-        if unavailable {
+        let placeholder = showsClockPlaceholder
+        playButton.isEnabled = snapshot.source != nil && !placeholder
+        if placeholder {
             endScrub()
             hideSeekPreview()
             syncAbLoopBadgeVisibility()
         }
         let at = scrub.dragPosition(duration: snapshot.duration)
-        guard var view = query?(at) ?? (unavailable ? transport : nil) else { return }
-        if unavailable {
-            // Keep both trailing modes and the cached drag projection in sync.
-            view.elapsed = "--:--"
-            view.remaining = "--:--"
-            view.total = "--:--"
-            view.seekable = false
-            view.progress = 0
-            view.buffered = 0
-            view.chapterTicks = []
-            view.osc.autoHide = false
-        } else if !view.seekable && scrub.isDragging {
+        guard var view = query?(at) ?? (placeholder ? transport : nil) else { return }
+        if !view.seekable && scrub.isDragging {
             // The media stopped being seekable under the drag (the file ended): the
             // drag is over, and the next file shows its own playhead.
             endScrub()
             if at != nil, let current = query?(nil) { view = current }
         }
         transport = view
-        elapsedLabel.stringValue = view.elapsed
+        elapsedLabel.stringValue = placeholder ? "--:--" : view.elapsed
         updateTrailingTitle(view)
-        scrubber.isEnabled = view.seekable
-        scrubber.progress = view.progress
-        scrubber.buffered = view.buffered
-        scrubber.ticks = view.chapterTicks
+        scrubber.isEnabled = view.seekable && !placeholder
+        scrubber.progress = placeholder ? 0 : view.progress
+        scrubber.buffered = placeholder ? 0 : view.buffered
+        scrubber.ticks = placeholder ? [] : view.chapterTicks
         volumeSlider.volume = view.volume
         volumeSlider.toolTip = view.volume.readout
         volumeSlider.setAccessibilityValue(view.volume.readout)
@@ -556,7 +546,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func updateTrailingTitle(_ view: TransportView) {
-        trailingLabel.title = trailing.text(in: view)
+        trailingLabel.title = showsClockPlaceholder ? "--:--" : trailing.text(in: view)
         trailingLabel.toolTip = trailing.toolTip
         trailingLabel.setAccessibilityLabel(trailing.toolTip)
         trailingLabel.setAccessibilityValue(trailingLabel.title)
@@ -628,7 +618,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func scrubbed(_ phase: ScrubberView.Phase, _ fraction: Double) {
-        let duration = transport?.seekable == true ? snapshot.duration : nil
+        let duration = scrubber.isEnabled ? snapshot.duration : nil
         let command: Command?
         switch phase {
         case .began:
