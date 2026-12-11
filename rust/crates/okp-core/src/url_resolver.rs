@@ -29,8 +29,10 @@ use crate::youtube_access::{self, AccessStep, SignInOffer};
 use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 
 /// Default `yt-dlp` format selector when neither the user nor a site-specific
-/// policy overrides it.
-pub const DEFAULT_YTDL_FORMAT: &str = "bestvideo+bestaudio/best";
+/// policy overrides it. Capped at 1080p: an uncapped pick on YouTube is often
+/// 2160p AV1, which delays the first frame by tens of seconds.
+pub const DEFAULT_YTDL_FORMAT: &str =
+    "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best";
 
 /// Default bounded timeout for resolving a page URL through `yt-dlp`.
 pub const DEFAULT_RESOLVE_TIMEOUT_MS: u64 = 25_000;
@@ -1263,6 +1265,13 @@ mod tests {
         let private = classify_yt_dlp_stderr("ERROR: [vimeo] 1: Private video\n", Some(1));
         assert!(matches!(private, UrlResolveError::NotPlayableMedia { .. }));
         assert!(!falls_back_to_direct(&private, "https://vimeo.com/1"));
+    }
+
+    #[test]
+    fn the_default_selector_starts_at_most_at_1080p_and_still_falls_back() {
+        let (first, rest) = DEFAULT_YTDL_FORMAT.split_once('/').unwrap();
+        assert_eq!(first, "bestvideo[height<=1080]+bestaudio");
+        assert!(rest.ends_with("bestvideo+bestaudio/best"), "{rest}");
     }
 
     #[test]

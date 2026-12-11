@@ -488,30 +488,41 @@ pub enum StreamCheck {
 /// network errors included, lets the stream through for the engine to try.
 #[must_use]
 pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
+    // On the path to the first frame: short timeouts, video and audio at once.
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(8)))
-            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(3)))
+            .timeout_connect(Some(Duration::from_secs(2)))
             .max_redirects(5)
             .http_status_as_error(false)
             .build(),
     );
-    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
-        let mut request = agent.get(url).header("Range", "bytes=0-1023");
-        if let Some(user_agent) = &stream.user_agent {
-            request = request.header("User-Agent", user_agent);
-        }
-        if let Some(referrer) = &stream.referrer {
-            request = request.header("Referer", referrer);
-        }
-        if let Ok(response) = request.call() {
-            let status = response.status().as_u16();
-            if matches!(status, 403 | 410 | 429) {
-                return StreamCheck::Refused(status);
-            }
-        }
-    }
-    StreamCheck::Served
+    let refused = std::thread::scope(|scope| {
+        let checks: Vec<_> = std::iter::once(&stream.media_url)
+            .chain(stream.audio_url.as_ref())
+            .map(|url| {
+                let agent = agent.clone();
+                scope.spawn(move || {
+                    let mut request = agent.get(url).header("Range", "bytes=0-1023");
+                    if let Some(user_agent) = &stream.user_agent {
+                        request = request.header("User-Agent", user_agent);
+                    }
+                    if let Some(referrer) = &stream.referrer {
+                        request = request.header("Referer", referrer);
+                    }
+                    request
+                        .call()
+                        .ok()
+                        .map(|response| response.status().as_u16())
+                        .filter(|status| matches!(status, 403 | 410 | 429))
+                })
+            })
+            .collect();
+        checks
+            .into_iter()
+            .find_map(|check| check.join().ok().flatten())
+    });
+    refused.map_or(StreamCheck::Served, StreamCheck::Refused)
 }
 
 fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
