@@ -188,15 +188,15 @@ struct State {
     user_open_serial: u64,
     /// Shared replay-cache policy, storage, background downloads, and coverage.
     replay_cache: SessionReplayCache,
-    /// The open being dispatched is a History reopen (`HistoryAction::Open`): only
-    /// such an open plays a URL from the replay cache, as on Linux.
-    open_from_history: bool,
     /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
     replay_engine_path: Option<PathBuf>,
     /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
     replay_cache_pin: Option<ReplayCachePin>,
     /// Deferred streaming fallback when libmpv rejects a cached local replay file.
     pending_replay_fallback: Option<String>,
+    /// Deferred fresh resolve when libmpv cannot play a page's stream that
+    /// started unchecked (kept from earlier, or the first step's).
+    pending_stream_retry: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
     /// Monotonic counter incremented on every accepted seek or frame step.
@@ -540,7 +540,6 @@ impl Session {
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
                 user_open_serial: 0,
-                open_from_history: false,
                 replay_cache: SessionReplayCache::new(
                     cache_dir.clone(),
                     replay_cache_enabled,
@@ -551,6 +550,7 @@ impl Session {
                 replay_engine_path: None,
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
+                pending_stream_retry: None,
                 source_generation: 0,
                 seek_generation: 0,
                 container_fps: None,
@@ -918,10 +918,7 @@ impl Session {
                     audio_track: None,
                     subtitle_track: None,
                 };
-                state.open_from_history = true;
-                let result = state.dispatch_player(engine, &open);
-                state.open_from_history = false;
-                result
+                state.dispatch_player(engine, &open)
             }
             Route::History(action) => {
                 let result = match action {
@@ -2306,6 +2303,9 @@ impl State {
         if let Some(fallback_url) = self.pending_replay_fallback.take() {
             self.fallback_cached_replay_to_stream(engine, fallback_url);
         }
+        if let Some(url) = self.pending_stream_retry.take() {
+            self.reopen_with_fresh_stream(engine, url);
+        }
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
@@ -2996,6 +2996,9 @@ impl State {
     }
 
     fn poll_url_resolver(&mut self, engine: &dyn Engine) {
+        if let Some(url) = self.url_resolver.take_refused() {
+            self.reopen_with_fresh_stream(engine, url);
+        }
         let completion = self.url_resolver.poll();
         for event in self.url_resolver.take_access_events() {
             self.queue.push(Event::YoutubeAccess { event });
@@ -3316,6 +3319,29 @@ impl State {
             subtitle_track: None,
         };
         let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic);
+    }
+
+    /// Open the page playing now again, from where it is, with a stream
+    /// resolved afresh: YouTube refused the one it started with, or the engine
+    /// could not play it. The resolver already knows to skip what failed.
+    fn reopen_with_fresh_stream(&mut self, engine: &dyn Engine, url: String) {
+        let snapshot = self.machine.machine().snapshot();
+        if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
+        {
+            return;
+        }
+        let resume_from = snapshot.time_pos.filter(|position| *position > 1.0);
+        let command = Command::Open {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: url,
+                path_bytes: None,
+            },
+            resume_from,
+            audio_track: None,
+            subtitle_track: None,
+        };
+        let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic);
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -3647,7 +3673,6 @@ impl State {
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
         let mut replay_format_selector: Option<String> = None;
         let is_private = self.history.is_private();
-        let from_history = self.open_from_history;
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -3671,12 +3696,11 @@ impl State {
                     let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
-                    // Only a History reopen plays the saved replay (Linux
-                    // `load_history_url`); any other open streams the URL.
-                    if from_history
-                        && !is_private
+                    // Any open of a page saved before plays the saved copy: History,
+                    // Open URL, a browser handoff or an `ok-player://` link alike.
+                    if !is_private
                         && let Some(cached) =
-                            replay_cache.history_replay(location, selector.as_deref())
+                            replay_cache.open_replay(location, selector.as_deref())
                     {
                         url_resolver.cancel();
                         match engine.forward_cached_replay(&cached.path, *resume_from) {
@@ -3785,6 +3809,7 @@ impl State {
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
             self.pending_replay_fallback = None;
+            self.pending_stream_retry = None;
             self.replay_cache.source_changed();
             self.end_failed = false;
             self.pending_subtitles = None;
@@ -4165,6 +4190,15 @@ impl State {
                         self.machine.machine().snapshot().source.clone()
                 {
                     self.pending_replay_fallback = Some(url);
+                    return false;
+                }
+                if error.is_some()
+                    && self.resolved_engine_url.is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                    && self.url_resolver.retry_after_engine_failure(&url)
+                {
+                    self.pending_stream_retry = Some(url);
                     return false;
                 }
                 self.pending_subtitles = None;
@@ -6716,6 +6750,68 @@ exit 1"#,
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
         }
 
+        /// The stream a page starts with was not checked first (the check runs
+        /// alongside it): when the engine cannot play it, the page resolves once
+        /// more, past the step that gave it, and a second failure is final.
+        #[test]
+        fn an_engine_failure_on_a_resolved_stream_resolves_the_page_once_more() {
+            let tmp = TestDir::new();
+            let log = tmp.path().join("args.log");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"echo "$*" >> '{}'
+printf '{{"title":"Retried","duration":600,"url":"http://127.0.0.1:9011/v.mp4"}}'"#,
+                    log.display()
+                ),
+            );
+            let runs = || {
+                fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            assert!(matches!(
+                session.dispatch(&open_url_cmd("https://youtu.be/ID0000002")),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+            let fail = |load: i64| {
+                engine.publish_for_loads(
+                    |_| {},
+                    vec![(
+                        MpvEvent::EndFile {
+                            reason: EndFileReason::Error(-13),
+                            diagnostic_messages: vec!["HTTP error 403 Forbidden".to_owned()],
+                            path: Some("http://127.0.0.1:9011/v.mp4".to_owned()),
+                            last_duration: None,
+                        },
+                        Some(load),
+                    )],
+                );
+            };
+            fail(1);
+            assert!(
+                wait_for(|| lock(&engine.resolved_opens).len() == 2),
+                "the page resolved again"
+            );
+            let calls = runs();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(
+                calls[1].contains("player_client=default,tv,"),
+                "past the plain run: {calls:?}"
+            );
+
+            fail(2);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(lock(&engine.resolved_opens).len(), 2, "no third attempt");
+            assert_eq!(runs().len(), 2);
+        }
+
         #[test]
         fn a_url_start_time_opens_the_same_video_at_that_second() {
             let tmp = TestDir::new();
@@ -7772,8 +7868,8 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             );
             assert_eq!(downloads(&log), vec![url_a.clone()]);
 
-            // Opening clip-a again any other way than from History streams it, as on
-            // Linux: the saved copy is left alone and nothing is downloaded again.
+            // Opening clip-a again through Open URL (not History) plays the saved
+            // copy too: any open of a page saved before starts from disk.
             let _ = session.dispatch(&Command::Close {});
             let forwarded_before_plain = lock(&handle.forwarded).len();
             assert!(matches!(
@@ -7782,14 +7878,13 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             ));
             let opened_plain = forwarded_open_after(&handle, forwarded_before_plain)
                 .expect("a plain reopen reaches the engine");
-            assert_eq!(opened_plain.kind, SourceKind::Url);
-            assert_eq!(opened_plain.location, url_a);
+            assert_eq!(opened_plain.kind, SourceKind::Local);
             let plain_view = replay_query(&session);
-            assert_ne!(
+            assert_eq!(
                 plain_view.active_source_state,
                 ReplayCacheSourceState::PlayingCached
             );
-            assert_eq!(plain_view.pinned_count, 0);
+            assert_eq!(plain_view.pinned_count, 1);
             play_loaded(&handle, 2);
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
             thread::sleep(Duration::from_millis(80));

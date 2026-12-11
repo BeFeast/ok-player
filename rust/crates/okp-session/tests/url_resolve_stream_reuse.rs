@@ -1,7 +1,9 @@
 //! Reopening a page reuses the stream resolved for it a moment ago instead of
-//! running `yt-dlp` again, as long as YouTube still serves it. A fake `yt-dlp`
-//! logs every run and answers with stream addresses on a local HTTP server
-//! that either serves them or refuses them with 403.
+//! running `yt-dlp` again, and nothing but that one `yt-dlp` run stands before
+//! playback: the check that YouTube serves the stream runs alongside it, and a
+//! refusal (or an engine that cannot play the stream) resolves the page once
+//! more. A fake `yt-dlp` logs every run and answers with stream addresses on a
+//! local HTTP server that serves them, refuses them with 403, or answers late.
 #![cfg(unix)]
 
 use std::fs;
@@ -10,7 +12,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::url_resolver::UrlResolverMode;
@@ -22,6 +24,7 @@ use okp_test_fixtures::unique_temp_dir;
 struct StreamServer {
     port: u16,
     status: Arc<AtomicU16>,
+    delay_ms: Arc<AtomicU64>,
 }
 
 impl StreamServer {
@@ -29,12 +32,15 @@ impl StreamServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let status = Arc::new(AtomicU16::new(206));
+        let delay_ms = Arc::new(AtomicU64::new(0));
         let answer = Arc::clone(&status);
+        let delay = Arc::clone(&delay_ms);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut buffer = [0u8; 4096];
                 let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_millis(delay.load(Ordering::SeqCst)));
                 let code = answer.load(Ordering::SeqCst);
                 let response = format!(
                     "HTTP/1.1 {code} X\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
@@ -42,7 +48,11 @@ impl StreamServer {
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        Self { port, status }
+        Self {
+            port,
+            status,
+            delay_ms,
+        }
     }
 
     fn refuse(&self) {
@@ -110,11 +120,28 @@ impl Rig {
         }
     }
 
-    fn runs(&self) -> usize {
+    fn calls(&self) -> Vec<String> {
         fs::read_to_string(self.dir.join("calls.log"))
             .unwrap_or_default()
             .lines()
-            .count()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn runs(&self) -> usize {
+        self.calls().len()
+    }
+
+    /// What the check alongside playback reported, within a few seconds.
+    fn refused(&mut self) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(url) = self.resolver.take_refused() {
+                return Some(url);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
     }
 }
 
@@ -142,21 +169,91 @@ fn reopening_a_youtube_video_reuses_its_stream_without_running_yt_dlp() {
 #[test]
 fn a_kept_stream_youtube_refuses_is_dropped_and_resolved_again() {
     let mut rig = Rig::new();
-    rig.open("https://youtu.be/Tai4Dh1suDY")
-        .outcome
-        .expect("first open resolves");
+    let url = "https://youtu.be/Tai4Dh1suDY";
+    rig.open(url).outcome.expect("first open resolves");
+    assert_eq!(rig.refused(), None, "served: nothing to redo");
     rig.server.refuse();
-    // The fresh resolve's stream is refused as well; that is the chain's
-    // business (it reports the bot wall), what matters is that it ran.
-    let _ = rig.open("https://youtu.be/Tai4Dh1suDY").outcome;
-    assert!(
-        rig.runs() > 1,
-        "the refused stream sent the open back to yt-dlp"
-    );
+
+    // The kept stream is handed out at once; the check alongside finds it refused.
+    rig.open(url).outcome.expect("the kept stream starts");
+    assert_eq!(rig.runs(), 1);
+    assert_eq!(rig.refused().as_deref(), Some(url));
     assert_eq!(
         rig.resolver.cached_streams(),
         0,
         "the refused stream is gone"
+    );
+
+    // The open that follows resolves afresh, from the first step.
+    rig.server.status.store(206, Ordering::SeqCst);
+    rig.open(url).outcome.expect("a fresh stream");
+    assert_eq!(rig.runs(), 2);
+    assert!(
+        !rig.calls()[1].contains("--extractor-args"),
+        "{:?}",
+        rig.calls()
+    );
+}
+
+#[test]
+fn the_check_of_the_first_stream_never_delays_its_start() {
+    let mut rig = Rig::new();
+    rig.server.delay_ms.store(3_000, Ordering::SeqCst);
+    let started = Instant::now();
+    rig.open("https://youtu.be/Tai4Dh1suDY")
+        .outcome
+        .expect("resolves");
+    assert!(
+        started.elapsed() < Duration::from_millis(2_500),
+        "the stream came back before its check answered: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_first_step_stream_youtube_refuses_resolves_again_from_the_next_step_once() {
+    let mut rig = Rig::new();
+    rig.server.refuse();
+    let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+    rig.open(url)
+        .outcome
+        .expect("the plain run's stream starts");
+    assert_eq!(rig.runs(), 1);
+    assert_eq!(rig.refused().as_deref(), Some(url));
+
+    // The retry skips the plain run (here, without Deno, straight to the
+    // alternative clients) and checks before it hands a stream out.
+    let retry = rig.open(url);
+    let calls = rig.calls();
+    assert!(calls.len() >= 2, "{calls:?}");
+    assert!(calls[1].contains("player_client=default,tv,"), "{calls:?}");
+    assert!(
+        retry.outcome.is_err(),
+        "still refused: the chain reports it"
+    );
+    assert_eq!(rig.refused(), None, "a retry is not retried");
+}
+
+#[test]
+fn an_engine_failure_on_a_started_stream_resolves_the_page_once_more() {
+    let mut rig = Rig::new();
+    let url = "https://youtu.be/Tai4Dh1suDY";
+    rig.open(url).outcome.expect("resolves");
+    rig.open(url).outcome.expect("reopen from the kept stream");
+    assert_eq!(rig.runs(), 1);
+
+    // The engine could not play the kept stream: the page resolves afresh.
+    assert!(rig.resolver.retry_after_engine_failure(url));
+    rig.open(url).outcome.expect("fresh stream");
+    assert_eq!(rig.runs(), 2);
+    assert!(
+        !rig.resolver.retry_after_engine_failure(url),
+        "the retry is final"
+    );
+    assert!(
+        !rig.resolver
+            .retry_after_engine_failure("https://youtu.be/aaaaaaaaaaa"),
+        "another page is not this open's"
     );
 }
 

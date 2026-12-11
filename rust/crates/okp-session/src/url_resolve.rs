@@ -29,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
-use okp_core::resolved_stream_cache::ResolvedStreamCache;
+use okp_core::resolved_stream_cache::{self, ResolvedStreamCache};
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
@@ -74,25 +74,30 @@ struct Job {
     tried: Vec<AccessStep>,
     asked_po_token: bool,
     asked_cookies: bool,
+    /// This open is the one retry after a stream that failed to play: its
+    /// steps are checked before they return, and it is not retried again.
+    retry: bool,
 }
 
 struct WorkerResult {
     generation: u64,
     job: Job,
     outcome: RecoveryOutcome,
-    /// Where the stream came from, when it came from [`ResolvedStreamCache`].
-    reuse: Reuse,
+    /// The stream came from [`ResolvedStreamCache`]; no `yt-dlp` ran.
+    from_cache: bool,
 }
 
-/// What a worker did with a stream kept from an earlier resolve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reuse {
-    /// No kept stream: the worker ran `yt-dlp`.
-    None,
-    /// The kept stream is still served: no `yt-dlp` run.
-    Served,
-    /// YouTube refused the kept stream: the worker resolved afresh.
-    Refused,
+/// The stream the last open of a page started with, while that open lasts.
+/// It started unchecked (kept from earlier, or the first step's), so when
+/// YouTube refuses it or the engine cannot play it, the page resolves once
+/// more from `retry_from`.
+struct Served {
+    generation: u64,
+    original_url: String,
+    format: String,
+    retry_from: AccessStep,
+    /// The open was already the retry: a second failure is final.
+    retry: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +131,12 @@ pub struct SessionUrlResolver {
     /// Streams resolved earlier in this run, so reopening a page skips
     /// `yt-dlp` while its addresses stay valid. Not used in a private session.
     streams: ResolvedStreamCache,
+    served: Option<Served>,
+    /// The check of the stream the current open started with, done alongside
+    /// playback: the generation it belongs to and what YouTube answered.
+    check_inbox: Arc<Mutex<Option<(u64, StreamCheck)>>>,
+    /// The page the next [`Self::start`] resolves again, and from which step.
+    retry_hint: Option<(String, AccessStep)>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -151,6 +162,9 @@ impl SessionUrlResolver {
             private: false,
             po_tokens: PoTokenCache::default(),
             streams: ResolvedStreamCache::default(),
+            served: None,
+            check_inbox: Arc::new(Mutex::new(None)),
+            retry_hint: None,
             cookie_dir: std::env::temp_dir(),
             data_dir: None,
             managed: Vec::new(),
@@ -372,7 +386,13 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
-        let kept = if self.private {
+        let page = resolved_stream_cache::page_key(&original_url);
+        let retry_from = self
+            .retry_hint
+            .take()
+            .filter(|(hinted, _)| *hinted == page)
+            .map(|(_, step)| step);
+        let kept = if self.private || retry_from.is_some() {
             None
         } else {
             self.streams.get(&original_url, &format, unix_now())
@@ -387,10 +407,11 @@ impl SessionUrlResolver {
             tried: Vec::new(),
             asked_po_token: false,
             asked_cookies: false,
+            retry: retry_from.is_some(),
         };
         self.spawn_with(
             job,
-            AccessStep::Default,
+            retry_from.unwrap_or(AccessStep::Default),
             AccessMaterial {
                 po_token,
                 ..AccessMaterial::default()
@@ -403,9 +424,9 @@ impl SessionUrlResolver {
         self.spawn_with(job, start, material, None);
     }
 
-    /// Run the chain from `start` on a worker thread. With a `kept` stream the
-    /// worker only checks that it is still served (YouTube) and runs the chain
-    /// only when it is refused.
+    /// Run the chain from `start` on a worker thread, or hand a `kept` stream
+    /// back at once. Neither the kept stream nor the first step's is checked
+    /// before playback starts ([`Self::take_refused`] reports the check).
     fn spawn_with(
         &mut self,
         job: Job,
@@ -423,6 +444,7 @@ impl SessionUrlResolver {
         let material = AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
             stream_check: Some(youtube_access::probe_stream),
+            defer_default_check: !job.retry,
             js_runtime: self
                 .managed_js_runtime()
                 .map(|deno| youtube_access::js_runtime_args(&deno))
@@ -439,41 +461,21 @@ impl SessionUrlResolver {
         let spawned = thread::Builder::new()
             .name(format!("okp-url-resolve-{generation}"))
             .spawn(move || {
-                let reuse = match kept {
-                    None => Err(Reuse::None),
-                    Some(stream) => {
-                        let check = material
-                            .stream_check
-                            .filter(|_| {
-                                youtube_access::youtube_video_id(&stream.original_url).is_some()
-                            })
-                            .map_or(StreamCheck::Served, |check| check(&stream));
-                        match check {
-                            StreamCheck::Served => Ok(stream),
-                            StreamCheck::Refused(_) => Err(Reuse::Refused),
-                        }
-                    }
-                };
-                let (outcome, reuse) = match reuse {
-                    Ok(stream) => (
-                        RecoveryOutcome {
-                            result: Ok(stream),
-                            tried: Vec::new(),
-                            rotated_cookies: Vec::new(),
-                        },
-                        Reuse::Served,
-                    ),
-                    Err(reuse) => (
-                        youtube_access::resolve_with_recovery(
-                            &worker_job.executable,
-                            &worker_job.original_url,
-                            &worker_job.format,
-                            timeout,
-                            &worker_control,
-                            start,
-                            &material,
-                        ),
-                        reuse,
+                let from_cache = kept.is_some();
+                let outcome = match kept {
+                    Some(stream) => RecoveryOutcome {
+                        result: Ok(stream),
+                        tried: Vec::new(),
+                        rotated_cookies: Vec::new(),
+                    },
+                    None => youtube_access::resolve_with_recovery(
+                        &worker_job.executable,
+                        &worker_job.original_url,
+                        &worker_job.format,
+                        timeout,
+                        &worker_control,
+                        start,
+                        &material,
                     ),
                 };
                 let mut slot = inbox
@@ -483,7 +485,7 @@ impl SessionUrlResolver {
                     generation,
                     job: worker_job,
                     outcome,
-                    reuse,
+                    from_cache,
                 });
                 drop(slot);
                 notify();
@@ -510,6 +512,11 @@ impl SessionUrlResolver {
         }
         self.pending = None;
         self.ready = None;
+        self.served = None;
+        self.check_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let mut slot = self
             .inbox
             .lock()
@@ -555,17 +562,14 @@ impl SessionUrlResolver {
             generation,
             mut job,
             outcome,
-            reuse,
+            from_cache,
         } = result;
-        if reuse == Reuse::Refused {
-            self.streams.remove(&job.original_url, &job.format);
-        }
-        if reuse != Reuse::Served
-            && !self.private
-            && let Ok(stream) = &outcome.result
-        {
-            self.streams
-                .insert(&job.original_url, &job.format, stream.clone(), unix_now());
+        if let Ok(stream) = &outcome.result {
+            if !from_cache && !self.private {
+                self.streams
+                    .insert(&job.original_url, &job.format, stream.clone(), unix_now());
+            }
+            self.started_unchecked(generation, &job, stream, from_cache, &outcome.tried);
         }
         job.tried.extend(outcome.tried.iter().copied());
         if !outcome.rotated_cookies.is_empty() && !self.private {
@@ -587,6 +591,89 @@ impl SessionUrlResolver {
             }
             other => Some(completion(generation, &job, other)),
         }
+    }
+
+    /// Remember the stream this open starts with and, when it was not checked
+    /// before it was handed out (kept, or the first step's), check it now,
+    /// alongside playback.
+    fn started_unchecked(
+        &mut self,
+        generation: u64,
+        job: &Job,
+        stream: &ResolvedUrlStream,
+        from_cache: bool,
+        tried: &[AccessStep],
+    ) {
+        let unchecked = from_cache || (!job.retry && tried == [AccessStep::Default]);
+        self.served = Some(Served {
+            generation,
+            original_url: job.original_url.clone(),
+            format: job.format.clone(),
+            retry_from: if from_cache {
+                AccessStep::Default
+            } else {
+                AccessStep::JsRuntime
+            },
+            retry: job.retry,
+        });
+        if !unchecked || job.video_id.is_none() {
+            return;
+        }
+        let stream = stream.clone();
+        let inbox = Arc::clone(&self.check_inbox);
+        let notify = Arc::clone(&self.notify);
+        let _ = thread::Builder::new()
+            .name(format!("okp-stream-check-{generation}"))
+            .spawn(move || {
+                let check = youtube_access::probe_stream(&stream);
+                *inbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, check));
+                notify();
+            });
+    }
+
+    /// The page to open again because YouTube refused the stream it started
+    /// with (checked alongside playback). The next [`Self::start`] of it
+    /// resolves afresh: a kept stream from the first step on, the first
+    /// step's from the next one.
+    pub fn take_refused(&mut self) -> Option<String> {
+        let (generation, check) = self
+            .check_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        let current = self
+            .served
+            .as_ref()
+            .is_some_and(|served| served.generation == generation);
+        if !current || check == StreamCheck::Served {
+            return None;
+        }
+        self.retry_served()
+    }
+
+    /// The engine could not play `url`'s stream: true when the page should be
+    /// opened again, resolving afresh (once per open; never for a retry).
+    pub fn retry_after_engine_failure(&mut self, url: &str) -> bool {
+        let matches = self.served.as_ref().is_some_and(|served| {
+            resolved_stream_cache::page_key(&served.original_url)
+                == resolved_stream_cache::page_key(url)
+        });
+        matches && self.retry_served().is_some()
+    }
+
+    fn retry_served(&mut self) -> Option<String> {
+        let served = self.served.take()?;
+        self.streams.remove(&served.original_url, &served.format);
+        if served.retry {
+            return None;
+        }
+        self.retry_hint = Some((
+            resolved_stream_cache::page_key(&served.original_url),
+            served.retry_from,
+        ));
+        Some(served.original_url)
     }
 
     /// After a bot wall: ask the shell for the next step's material, or end

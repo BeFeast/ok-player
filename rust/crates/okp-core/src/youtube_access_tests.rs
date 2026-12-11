@@ -555,6 +555,46 @@ wall
     }
 
     #[test]
+    fn a_deferred_check_hands_the_first_stream_back_unchecked() {
+        let fake = Fake::new();
+        fake.enable("default-refused-stream");
+        fake.enable("js-works");
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                stream_check: Some(refuse_marked),
+                defer_default_check: true,
+                ..AccessMaterial::default()
+            },
+        );
+        let stream = outcome.result.expect("the plain run's stream");
+        assert!(stream.media_url.ends_with("refused.mp4"));
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "one yt-dlp run, no check before it returns"
+        );
+
+        // A later step is still checked before it returns.
+        let later = Fake::new();
+        later.enable("default-refused-stream");
+        let outcome = later.resolve(
+            URL,
+            AccessStep::JsRuntime,
+            AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                stream_check: Some(refuse_marked),
+                defer_default_check: true,
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(outcome.result.is_err(), "the JS-runtime step hit the wall");
+    }
+
+    #[test]
     fn steps_without_material_are_skipped() {
         let fake = Fake::new();
         let outcome = fake.resolve(URL, AccessStep::PoToken, AccessMaterial::default());

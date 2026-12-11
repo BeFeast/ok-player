@@ -454,6 +454,10 @@ pub struct AccessMaterial {
     /// Checks that a resolved YouTube stream is actually served
     /// ([`probe_stream`]); `None` accepts every resolved stream.
     pub stream_check: Option<fn(&ResolvedUrlStream) -> StreamCheck>,
+    /// Hand the first step's stream back unchecked: the caller starts playback
+    /// at once and checks it alongside, so the check never delays the first
+    /// frame. Later steps are still checked before they return.
+    pub defer_default_check: bool,
     pub po_token: Option<PoToken>,
     /// The signed-in web view's cookies; `None` when not to be used.
     pub cookies: Option<Vec<WebCookie>>,
@@ -570,6 +574,7 @@ pub fn resolve_with_recovery(
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
         let result = match step {
+            AccessStep::Default if material.defer_default_check => plain(&[]),
             AccessStep::Default => checked(plain(&[])),
             AccessStep::JsRuntime => {
                 if material.js_runtime.is_empty() {
