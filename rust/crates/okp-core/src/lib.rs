@@ -33,6 +33,7 @@ pub mod lrclib;
 pub mod lyrics;
 pub mod m3u;
 pub mod macos_document_types;
+pub mod managed_tools;
 pub mod media_download;
 pub mod media_formats;
 pub mod media_info;
@@ -96,6 +97,7 @@ pub mod video_click;
 pub mod video_geometry;
 pub mod volume;
 pub mod window_fit;
+pub mod youtube_access;
 pub mod youtube_open;
 
 pub use app::{AppIdentity, Platform};
