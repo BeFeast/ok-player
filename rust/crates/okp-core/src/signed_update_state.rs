@@ -1,7 +1,12 @@
-//! Lifecycle and presentation for the signed ZIP delivery lane.
+//! Lifecycle and presentation for the signed ZIP and AppImage delivery lanes.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[cfg(feature = "signed-updates")]
+mod appimage;
+#[cfg(feature = "signed-updates")]
+pub use appimage::{AppImageUpdateLifecycle, AppImageUpdateView};
 
 pub const ORIGIN: &str = "https://updates.befeast.com";
 pub const MAC_FEED_PATH: &str = "ok-player/macos";
