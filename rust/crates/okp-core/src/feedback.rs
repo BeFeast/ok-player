@@ -335,9 +335,9 @@ impl Outbox {
         if state.draft.as_ref().map(|draft| draft.token) != token {
             return Err(STALE.into());
         }
+        state.reporter_name = name.to_owned();
         let log = report.private_log(state.draft.as_ref().map(|draft| &draft.report))?;
         let install_id = *state.install_id.get_or_insert_with(Uuid::new_v4);
-        state.reporter_name = name.to_owned();
         let (boundary, body) = multipart(
             &report,
             &meta,
