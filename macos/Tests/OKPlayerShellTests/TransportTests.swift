@@ -169,6 +169,34 @@ final class VolumeScrollTests: XCTestCase {
         XCTAssertEqual(VolumeTrack.level(atFraction: -0.5, maximum: 130), 0)
         XCTAssertEqual(VolumeTrack.level(atFraction: 2, maximum: 130), 130)
     }
+
+    func testTheExactVolumeFieldShowsTheNumberAndTheUnitApart() {
+        XCTAssertEqual(VolumeEntry.display("54.7%").number, "54.7")
+        XCTAssertEqual(VolumeEntry.display("54.7%").unit, "%")
+        XCTAssertEqual(VolumeEntry.display("Muted").number, "Muted")
+        XCTAssertEqual(VolumeEntry.display("Muted").unit, "")
+    }
+
+    func testTypingKeepsOnlyADecimalNumber() {
+        XCTAssertEqual(VolumeEntry.sanitize("10dsd0"), "100")
+        XCTAssertEqual(VolumeEntry.sanitize("54,7"), "54.7")
+        XCTAssertEqual(VolumeEntry.sanitize("5.4.3"), "5.43")
+        XCTAssertEqual(VolumeEntry.sanitize("12345"), "123")
+        XCTAssertEqual(VolumeEntry.sanitize("99.555"), "99.55")
+        XCTAssertEqual(VolumeEntry.sanitize("-5%"), "5")
+        XCTAssertEqual(VolumeEntry.sanitize("Muted"), "")
+        XCTAssertEqual(VolumeEntry.sanitize("٣"), "", "only ASCII digits")
+    }
+
+    func testACommittedEntryIsAFiniteLevelOrNothing() {
+        XCTAssertEqual(VolumeEntry.level("99.5"), 99.5)
+        XCTAssertEqual(VolumeEntry.level(".5"), 0.5)
+        XCTAssertEqual(VolumeEntry.level("70."), 70)
+        XCTAssertEqual(VolumeEntry.level("40%"), 40)
+        XCTAssertNil(VolumeEntry.level(""))
+        XCTAssertNil(VolumeEntry.level("."))
+        XCTAssertNil(VolumeEntry.level("Muted"))
+    }
 }
 
 /// When the transport controls show and hide.

@@ -239,12 +239,23 @@ pub enum LoadFailureAction {
     OpenAnother,
     /// Copy a short, copyable diagnostic (not raw internal logs).
     CopyDetails,
+    /// Open the player's own YouTube sign-in (#1117); only on a
+    /// sign-in-required failure ([`SIGN_IN_FAILURE_ACTIONS`]).
+    SignInToYoutube,
 }
 
 /// The ordered failure actions the shell renders, left to right.
 pub const LOAD_FAILURE_ACTIONS: &[LoadFailureAction] = &[
     LoadFailureAction::Retry,
     LoadFailureAction::OpenAnother,
+    LoadFailureAction::CopyDetails,
+];
+
+/// The actions of a failure only the player's YouTube sign-in can get past:
+/// sign in first, then retry.
+pub const SIGN_IN_FAILURE_ACTIONS: &[LoadFailureAction] = &[
+    LoadFailureAction::SignInToYoutube,
+    LoadFailureAction::Retry,
     LoadFailureAction::CopyDetails,
 ];
 
@@ -255,6 +266,7 @@ impl LoadFailureAction {
             Self::Retry => "Retry",
             Self::OpenAnother => "Open another",
             Self::CopyDetails => "Copy details",
+            Self::SignInToYoutube => "Sign in to YouTube",
         }
     }
 }

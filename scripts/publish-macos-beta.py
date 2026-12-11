@@ -26,6 +26,14 @@ def appimage_publisher():
     return module
 
 
+def update_bundle():
+    source = Path(__file__).with_name("check-macos-update-bundle.py")
+    spec = importlib.util.spec_from_file_location("check_macos_update_bundle", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_order(build):
     if not re.fullmatch(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)", build):
         raise ValueError("The ZIP has an invalid build number")
@@ -50,11 +58,12 @@ def describe(directory, source):
     sha256 = hashlib.sha256(image).hexdigest()
     if (directory / "SHA256SUMS.txt").read_text().split() != [sha256, FILENAME]:
         raise ValueError("The ZIP differs from the hosted runner's checksum")
+    check = update_bundle()
+    if check.problems(archive, check.signing_mode(signing), require_self_signed=True):
+        raise ValueError("The ZIP does not contain the expected update-capable bundle")
     with zipfile.ZipFile(archive) as bundle:
         info = plistlib.loads(bundle.read("OK Player.app/Contents/Info.plist"))
-        if ("OK Player.app/Contents/MacOS/okp-updater" not in bundle.namelist()
-                or info["OKPUpdateSigningMode"] != "self-signed"
-                or info["CFBundleIdentifier"] != BUNDLE_ID or info["OKPSourceSHA"] != source):
+        if info["CFBundleIdentifier"] != BUNDLE_ID or info["OKPSourceSHA"] != source:
             raise ValueError("The ZIP does not contain the expected update-capable bundle")
     build, version = info["CFBundleVersion"], info["CFBundleShortVersionString"]
     build_order(build)

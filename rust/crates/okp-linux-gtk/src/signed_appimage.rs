@@ -312,21 +312,7 @@ impl AppImageUpdates {
         drop(view);
         self.work(
             "Downloading and verifying update…",
-            move || {
-                let mut child =
-                    spawn_detached(&command, &root).map_err(|error| error.to_string())?;
-                let mut line = String::new();
-                BufReader::new(child.stdout.take().expect("piped stdout"))
-                    .read_line(&mut line)
-                    .map_err(|error| error.to_string())?;
-                if line.trim_end() != "ready" {
-                    let output = child
-                        .wait_with_output()
-                        .map_err(|error| error.to_string())?;
-                    return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-                }
-                Ok(child)
-            },
+            move || stage_and_confirm(spawn_detached(&command, &root).map_err(|e| e.to_string())?),
             |updates, result| {
                 let result = result.and_then(|mut child| {
                     let player = updates
@@ -335,12 +321,7 @@ impl AppImageUpdates {
                         .upgrade()
                         .ok_or("The player window has closed.")?;
                     save_current_progress(&player);
-                    child
-                        .stdin
-                        .take()
-                        .expect("piped stdin")
-                        .write_all(b"relaunch\n")
-                        .map_err(|error| error.to_string())?;
+                    commit(&mut child)?;
                     if !close_player_window() {
                         return Err("Could not close OK Player for restart.".into());
                     }
@@ -462,6 +443,55 @@ impl AppImageUpdates {
     }
 }
 
+/// Wait for the updater to stage the verified download, then ask it to check
+/// the signed channel again. Only `confirmed` lets the caller go on to `commit`
+/// and close the player; the updater installs once the player has quit after
+/// that `commit`, and nothing if the player goes away before sending it. Any other reply closes
+/// the updater's input, and it exits without touching the installed app.
+fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    if line.trim_end() != "ready" {
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(b"confirm\n")
+        .map_err(|error| error.to_string())?;
+    line.clear();
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    let problem = match line.trim_end() {
+        "confirmed" => return Ok(child),
+        "superseded" => "A newer build replaced this update. Check for updates again.".to_owned(),
+        "withdrawn" => "This update was withdrawn. OK Player stays on this version.".to_owned(),
+        other => match other.strip_prefix("retry ") {
+            Some(detail) => format!("Could not confirm the update. {detail}"),
+            None => "The updater stopped unexpectedly.".to_owned(),
+        },
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+    Err(problem)
+}
+
+/// Authorize the install the updater confirmed; the caller closes the player next.
+fn commit(child: &mut Child) -> Result<(), String> {
+    let mut input = child.stdin.take().ok_or("The updater input is closed.")?;
+    input
+        .write_all(b"commit\n")
+        .map_err(|error| error.to_string())
+}
+
 fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
     // The old runtime can finish unmounting as soon as the player exits.
     // Execute from the managed filesystem, separate from the AppImage mount.
@@ -484,6 +514,55 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_updater(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn install_closes_the_player_only_after_the_updater_confirms_the_channel() {
+        // The updater sees `confirm`, then `commit` only after it answered
+        // `confirmed`; never the first-generation `relaunch`.
+        let mut confirmed = stage_and_confirm(fake_updater(
+            r#"echo ready; read -r a; [ "$a" = confirm ] && echo confirmed; read -r b; [ "$b" = commit ]"#,
+        ))
+        .unwrap();
+        commit(&mut confirmed).unwrap();
+        assert!(confirmed.wait().unwrap().success());
+
+        for (reply, problem) in [
+            (
+                "withdrawn",
+                "This update was withdrawn. OK Player stays on this version.",
+            ),
+            (
+                "superseded",
+                "A newer build replaced this update. Check for updates again.",
+            ),
+            ("retry Offline", "Could not confirm the update. Offline"),
+        ] {
+            // A refused install leaves the player open and lets the updater exit.
+            let script = format!(
+                r#"echo ready; read -r command; echo "{reply}"; read -r rest || echo closed >&2"#
+            );
+            assert_eq!(
+                stage_and_confirm(fake_updater(&script)).err().as_deref(),
+                Some(problem)
+            );
+        }
+        assert_eq!(
+            stage_and_confirm(fake_updater("echo 'bad signature' >&2; exit 1"))
+                .err()
+                .as_deref(),
+            Some("bad signature")
+        );
+    }
 
     #[test]
     fn restart_helper_executes_outside_the_original_appimage_directory() {

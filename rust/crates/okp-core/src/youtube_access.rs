@@ -1,0 +1,716 @@
+//! How a YouTube page that answers "Sign in to confirm you're not a bot" still
+//! plays (#1117).
+//!
+//! The resolver walks one chain, in this order, and stops at the first step that
+//! yields a stream:
+//!
+//! 1. [`AccessStep::Default`]: the current `yt-dlp` with its own client choice,
+//!    without a JavaScript runtime.
+//! 1. [`AccessStep::JsRuntime`]: the same with the player's own Deno, which
+//!    unlocks yt-dlp's JavaScript-backed clients.
+//! 2. [`AccessStep::AlternativeClients`]: the YouTube player clients that need no
+//!    sign-in ([`ALTERNATIVE_PLAYER_CLIENTS`]).
+//! 3. [`AccessStep::PoToken`]: a proof-of-origin token the shell minted in a
+//!    web view it owns, without an account ([`PoToken`]).
+//! 4. [`AccessStep::SignedIn`]: the cookies of the YouTube sign-in the user made
+//!    in a web view the player owns, handed to `yt-dlp` as a private, temporary
+//!    Netscape cookies file ([`CookieFile`]).
+//!
+//! Steps 1 and 2 need nothing from the shell. Steps 3 and 4 need material only a
+//! shell with a web view can supply; the session asks for it
+//! (`okp-session`'s `youtube_access` events) and resumes the chain at that step.
+//! Nothing here reads any browser's data: the cookies come from the player's own
+//! web view store, and only while the session is not private.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
+use crate::url_resolver::{self, ResolveControl, ResolvedUrlStream, UrlResolveError};
+use crate::youtube_open;
+
+/// The YouTube player clients tried after the default ones hit the bot wall:
+/// yt-dlp's defaults together with `tv` (which resolved a bot-walled video on
+/// the affected Mac, #1117), then those yt-dlp documents as working without a
+/// PO token or an account (`android_vr`, `web_embedded`, `ios_producer`).
+/// `tv_simply`, `web_safari` and `mweb` are left out: there they failed with
+/// "The page needs to be reloaded" or "Requested format is not available".
+/// yt-dlp asks every client in one run and keeps the formats of those that
+/// answer, so one run covers the set.
+pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "default,tv,android_vr,web_embedded,ios_producer";
+
+/// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
+/// recommends `mweb` with a GVS token.
+pub const PO_TOKEN_CLIENT: &str = "mweb";
+
+/// The longest a PO token is kept. yt-dlp's guide says a token may expire in
+/// as little as 12 hours; the player keeps it for half that and never on disk.
+pub const MAX_PO_TOKEN_LIFETIME: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The cookie domains a YouTube sign-in uses. Only these leave the web view.
+pub const ACCOUNT_COOKIE_DOMAINS: &[&str] = &["youtube.com", "google.com"];
+
+/// One step of the recovery chain, in the order the resolver takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AccessStep {
+    Default,
+    JsRuntime,
+    AlternativeClients,
+    PoToken,
+    SignedIn,
+}
+
+impl AccessStep {
+    /// Every step, in chain order.
+    pub const ORDER: [Self; 5] = [
+        Self::Default,
+        Self::JsRuntime,
+        Self::AlternativeClients,
+        Self::PoToken,
+        Self::SignedIn,
+    ];
+
+    /// What the step is, as the failure message lists it.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => "the current yt-dlp",
+            Self::JsRuntime => "yt-dlp with its JavaScript runtime",
+            Self::AlternativeClients => "alternative YouTube player clients",
+            Self::PoToken => "a YouTube web token from the player's own web view",
+            Self::SignedIn => "your YouTube sign-in",
+        }
+    }
+}
+
+/// Whether the failure card may offer "Sign in to YouTube".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInOffer {
+    /// This shell has no player-owned web view to sign in with.
+    Unavailable,
+    /// A private session never uses the sign-in.
+    PrivateSession,
+    /// Not signed in yet: the card offers it.
+    Offered,
+    /// The sign-in was used and YouTube still refused.
+    AlreadySignedIn,
+}
+
+/// A proof-of-origin token minted by YouTube's own web client in a web view the
+/// player owns, without an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoToken {
+    /// The video the content-bound token was minted for.
+    pub video_id: String,
+    /// The guest session's visitor data the web view minted under.
+    pub visitor_data: Option<String>,
+    /// Token bound to the video id (`mws({c: video_id})`).
+    pub content_token: String,
+    /// Token bound to the visitor data, for a GVS binding by session.
+    pub session_token: Option<String>,
+}
+
+impl PoToken {
+    /// `None` unless every part is safe to place in `--extractor-args`, whose
+    /// syntax uses `;`, `,`, `+` and `=` as separators.
+    #[must_use]
+    pub fn validated(self) -> Option<Self> {
+        let safe = is_safe_token(&self.content_token)
+            && is_video_id(&self.video_id)
+            && self.session_token.as_deref().is_none_or(is_safe_token)
+            && self
+                .visitor_data
+                .as_deref()
+                .is_none_or(is_safe_visitor_data);
+        safe.then_some(self)
+    }
+}
+
+/// A token is base64url, with `=` padding at most.
+fn is_safe_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .trim_end_matches('=')
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Visitor data is URL-encoded base64 (`…%3D%3D`): the token alphabet plus `%`.
+fn is_safe_visitor_data(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'%' | b'='))
+}
+
+/// PO tokens by video id, each until its lifetime ends. In memory only.
+#[derive(Debug, Default)]
+pub struct PoTokenCache {
+    entries: HashMap<String, (PoToken, Instant)>,
+}
+
+impl PoTokenCache {
+    /// Keep `token` for `lifetime`, at most [`MAX_PO_TOKEN_LIFETIME`]. A zero
+    /// lifetime keeps nothing.
+    pub fn insert(&mut self, token: PoToken, lifetime: Duration, now: Instant) {
+        let lifetime = lifetime.min(MAX_PO_TOKEN_LIFETIME);
+        if lifetime.is_zero() {
+            self.entries.remove(&token.video_id);
+            return;
+        }
+        self.entries
+            .insert(token.video_id.clone(), (token, now + lifetime));
+    }
+
+    /// The live token for `video_id`; an expired one is dropped.
+    pub fn get(&mut self, video_id: &str, now: Instant) -> Option<PoToken> {
+        self.entries.retain(|_, (_, expires)| *expires > now);
+        self.entries.get(video_id).map(|(token, _)| token.clone())
+    }
+
+    /// Forget the token for `video_id` (YouTube refused it).
+    pub fn remove(&mut self, video_id: &str) {
+        self.entries.remove(video_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
+/// `/shorts/`, `/embed/`, `/live/`, `/v/`).
+#[must_use]
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    if !youtube_open::is_youtube_url(url) {
+        return None;
+    }
+    let host = youtube_open::url_host(url)?.to_ascii_lowercase();
+    let (_, rest) = url.split_once("://")?;
+    let after_host = rest
+        .find(['/', '?', '#'])
+        .map_or("", |index| &rest[index..]);
+    let (path, query) = match after_host.split_once('?') {
+        Some((path, query)) => (path, query.split('#').next().unwrap_or(query)),
+        None => (after_host.split('#').next().unwrap_or(after_host), ""),
+    };
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let candidate = if youtube_open::host_matches_domain(&host, "youtu.be") {
+        segments.next().map(str::to_owned)
+    } else {
+        match segments.next() {
+            Some("watch") | None => query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("v="))
+                .map(str::to_owned),
+            Some("shorts" | "embed" | "live" | "v") => segments.next().map(str::to_owned),
+            Some(_) => None,
+        }
+    }?;
+    is_video_id(&candidate).then_some(candidate)
+}
+
+fn is_video_id(value: &str) -> bool {
+    value.len() == 11
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// The `yt-dlp` arguments that point it at the player's own Deno
+/// (`--js-runtimes deno:<path>`), which it needs for full YouTube support.
+/// Deno changes the clients yt-dlp asks, so it is a step of its own
+/// ([`AccessStep::JsRuntime`]) rather than part of every run.
+#[must_use]
+pub fn js_runtime_args(deno: &Path) -> Vec<String> {
+    vec![
+        "--js-runtimes".to_owned(),
+        format!("deno:{}", deno.display()),
+    ]
+}
+
+/// The `yt-dlp` arguments of the alternative-clients step.
+#[must_use]
+pub fn alternative_clients_args() -> Vec<String> {
+    vec![
+        "--extractor-args".to_owned(),
+        format!("youtube:player_client={ALTERNATIVE_PLAYER_CLIENTS}"),
+    ]
+}
+
+/// The `yt-dlp` arguments of the PO-token step: the `mweb` client with the
+/// token for its GVS and player requests. `session_bound` uses the token bound
+/// to the visitor data for GVS instead of the content-bound one. The visitor
+/// data goes with `player_skip=webpage,configs`, as yt-dlp's README asks.
+#[must_use]
+pub fn po_token_args(token: &PoToken, session_bound: bool) -> Vec<String> {
+    let gvs = match (&token.session_token, session_bound) {
+        (Some(session), true) => session.as_str(),
+        _ => token.content_token.as_str(),
+    };
+    let mut value = format!(
+        "youtube:player_client={PO_TOKEN_CLIENT};po_token={PO_TOKEN_CLIENT}.gvs+{gvs},{PO_TOKEN_CLIENT}.player+{}",
+        token.content_token
+    );
+    if let Some(visitor) = &token.visitor_data {
+        value.push_str(";player_skip=webpage,configs;visitor_data=");
+        value.push_str(visitor);
+    }
+    vec!["--extractor-args".to_owned(), value]
+}
+
+/// One cookie of the player's own web view store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebCookie {
+    pub name: String,
+    pub value: String,
+    /// As the store reports it: a leading `.` covers subdomains.
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Unix seconds; `None` for a session cookie.
+    #[serde(default)]
+    pub expires: Option<i64>,
+}
+
+/// True for `youtube.com`, `google.com` and their subdomains.
+#[must_use]
+pub fn is_account_cookie_domain(domain: &str) -> bool {
+    let host = domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    ACCOUNT_COOKIE_DOMAINS
+        .iter()
+        .any(|account| youtube_open::host_matches_domain(&host, account))
+}
+
+fn cookie_field_ok(value: &str) -> bool {
+    !value.contains(['\t', '\n', '\r'])
+}
+
+fn writable_cookie(cookie: &WebCookie) -> bool {
+    is_account_cookie_domain(&cookie.domain)
+        && !cookie.name.is_empty()
+        && [&cookie.name, &cookie.value, &cookie.domain, &cookie.path]
+            .iter()
+            .all(|field| cookie_field_ok(field))
+}
+
+/// The Netscape cookies file `yt-dlp --cookies` reads, holding only the
+/// account cookies ([`is_account_cookie_domain`]). HttpOnly cookies carry
+/// the `#HttpOnly_` prefix yt-dlp understands; a session cookie expires `0`.
+#[must_use]
+pub fn netscape_cookie_text(cookies: &[WebCookie]) -> String {
+    let mut text = String::from("# Netscape HTTP Cookie File\n");
+    for cookie in cookies.iter().filter(|cookie| writable_cookie(cookie)) {
+        let domain = cookie.domain.trim();
+        let flag = if domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        let path = if cookie.path.is_empty() {
+            "/"
+        } else {
+            cookie.path.as_str()
+        };
+        let secure = if cookie.secure { "TRUE" } else { "FALSE" };
+        let expires = cookie.expires.unwrap_or(0).max(0);
+        let prefix = if cookie.http_only { "#HttpOnly_" } else { "" };
+        text.push_str(&format!(
+            "{prefix}{domain}\t{flag}\t{path}\t{secure}\t{expires}\t{}\t{}\n",
+            cookie.name, cookie.value
+        ));
+    }
+    text
+}
+
+/// Read a Netscape cookies file back (yt-dlp rewrites it when it exits).
+#[must_use]
+pub fn parse_netscape_cookie_text(text: &str) -> Vec<WebCookie> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            let (http_only, line) = match line.strip_prefix("#HttpOnly_") {
+                Some(rest) => (true, rest),
+                None if line.starts_with('#') || line.trim().is_empty() => return None,
+                None => (false, line),
+            };
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [domain, _flag, path, secure, expires, name, value] = fields.as_slice() else {
+                return None;
+            };
+            let expires = expires
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0);
+            Some(WebCookie {
+                name: (*name).to_owned(),
+                value: (*value).to_owned(),
+                domain: (*domain).to_owned(),
+                path: (*path).to_owned(),
+                secure: secure.eq_ignore_ascii_case("TRUE"),
+                http_only,
+                expires,
+            })
+        })
+        .collect()
+}
+
+/// The account cookies yt-dlp changed or added: what the shell writes back to
+/// its store so a rotation by YouTube during the resolve does not leave the
+/// store with a stale session.
+#[must_use]
+pub fn rotated_cookies(before: &[WebCookie], after: &[WebCookie]) -> Vec<WebCookie> {
+    let key = |cookie: &WebCookie| {
+        (
+            cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
+            cookie.path.clone(),
+            cookie.name.clone(),
+        )
+    };
+    let earlier: HashMap<_, &WebCookie> =
+        before.iter().map(|cookie| (key(cookie), cookie)).collect();
+    after
+        .iter()
+        .filter(|cookie| writable_cookie(cookie))
+        .filter(|cookie| {
+            earlier.get(&key(cookie)).is_none_or(|previous| {
+                previous.value != cookie.value
+                    || previous.expires.unwrap_or(0) != cookie.expires.unwrap_or(0)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A Netscape cookies file only this user can read (`0600`), deleted when
+/// dropped.
+pub struct CookieFile {
+    file: tempfile::NamedTempFile,
+}
+
+impl CookieFile {
+    /// Write the account cookies of `cookies` to a new private file in `dir`.
+    pub fn write(dir: &Path, cookies: &[WebCookie]) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("okp-youtube-cookies-")
+            .suffix(".txt")
+            .tempfile_in(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(netscape_cookie_text(cookies).as_bytes())?;
+        file.flush()?;
+        Ok(Self { file })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// The cookies the file holds now.
+    pub fn read_back(&self) -> io::Result<Vec<WebCookie>> {
+        Ok(parse_netscape_cookie_text(&fs::read_to_string(
+            self.file.path(),
+        )?))
+    }
+}
+
+/// What the shell-assisted steps may use on this run.
+#[derive(Debug, Clone, Default)]
+pub struct AccessMaterial {
+    /// Points yt-dlp at the managed JavaScript runtime ([`js_runtime_args`]);
+    /// empty without one. Every step after the first uses it.
+    pub js_runtime: Vec<String>,
+    /// Checks that a resolved YouTube stream is actually served
+    /// ([`probe_stream`]); `None` accepts every resolved stream.
+    pub stream_check: Option<fn(&ResolvedUrlStream) -> StreamCheck>,
+    pub po_token: Option<PoToken>,
+    /// The signed-in web view's cookies; `None` when not to be used.
+    pub cookies: Option<Vec<WebCookie>>,
+    /// Where the temporary cookies file is written.
+    pub cookie_dir: PathBuf,
+}
+
+/// The end of one walk along the chain.
+#[derive(Debug)]
+pub struct RecoveryOutcome {
+    pub result: Result<ResolvedUrlStream, UrlResolveError>,
+    /// The steps this walk ran, in order.
+    pub tried: Vec<AccessStep>,
+    /// Cookies yt-dlp rotated during the signed-in step.
+    pub rotated_cookies: Vec<WebCookie>,
+}
+
+/// True when the chain goes on after `error` at `step`. The first step goes on
+/// only past the bot wall; later steps go on past anything but a cancel, a
+/// timeout or a missing tool, since a client set may fail differently.
+/// Whether YouTube serves a resolved stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCheck {
+    Served,
+    /// YouTube refused the stream URL with this HTTP status.
+    Refused(u16),
+}
+
+/// Ask for the first bytes of the resolved video (and audio) URL with the
+/// headers yt-dlp reported. 403, 410 and 429 mean YouTube refuses to serve it
+/// (a client whose streams need a token this run did not have); anything else,
+/// network errors included, lets the stream through for the engine to try.
+#[must_use]
+pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build(),
+    );
+    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
+        let mut request = agent.get(url).header("Range", "bytes=0-1023");
+        if let Some(user_agent) = &stream.user_agent {
+            request = request.header("User-Agent", user_agent);
+        }
+        if let Some(referrer) = &stream.referrer {
+            request = request.header("Referer", referrer);
+        }
+        if let Ok(response) = request.call() {
+            let status = response.status().as_u16();
+            if matches!(status, 403 | 410 | 429) {
+                return StreamCheck::Refused(status);
+            }
+        }
+    }
+    StreamCheck::Served
+}
+
+fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
+    match error {
+        UrlResolveError::BotWall { .. } => true,
+        UrlResolveError::Cancelled | UrlResolveError::TimedOut | UrlResolveError::ToolMissing => {
+            false
+        }
+        _ => step != AccessStep::Default,
+    }
+}
+
+/// Resolve `url` through `executable`, walking the chain from `start`. A
+/// non-YouTube URL runs the default step only. Steps whose material is missing
+/// are skipped. A failure that went past the bot wall reports
+/// [`UrlResolveError::BotWall`] with the steps tried.
+pub fn resolve_with_recovery(
+    executable: &Path,
+    url: &str,
+    format: &str,
+    timeout: Duration,
+    control: &Arc<ResolveControl>,
+    start: AccessStep,
+    material: &AccessMaterial,
+) -> RecoveryOutcome {
+    let plain = |extra: &[String]| {
+        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
+    };
+    if !youtube_open::is_youtube_url(url) {
+        return RecoveryOutcome {
+            result: plain(&[]),
+            tried: vec![AccessStep::Default],
+            rotated_cookies: Vec::new(),
+        };
+    }
+    let mut tried = Vec::new();
+    let mut rotated = Vec::new();
+    let mut bot_wall: Option<String> = None;
+    let mut last_error: Option<UrlResolveError> = None;
+    // Every step after the first runs with the JavaScript runtime, and a
+    // resolved stream YouTube refuses to serve counts as the bot wall.
+    let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
+        let stream = result?;
+        match material.stream_check.map(|check| check(&stream)) {
+            Some(StreamCheck::Refused(status)) => Err(UrlResolveError::BotWall {
+                detail: format!("YouTube refused the resolved stream (HTTP {status})"),
+                tried: Vec::new(),
+                sign_in: SignInOffer::Unavailable,
+            }),
+            _ => Ok(stream),
+        }
+    };
+    let run = |extra: &[String]| {
+        let args: Vec<String> = material.js_runtime.iter().chain(extra).cloned().collect();
+        checked(plain(&args))
+    };
+    for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
+        let result = match step {
+            AccessStep::Default => checked(plain(&[])),
+            AccessStep::JsRuntime => {
+                if material.js_runtime.is_empty() {
+                    continue;
+                }
+                run(&[])
+            }
+            AccessStep::AlternativeClients => run(&alternative_clients_args()),
+            AccessStep::PoToken => {
+                let Some(token) = material.po_token.as_ref() else {
+                    continue;
+                };
+                match run(&po_token_args(token, false)) {
+                    Err(UrlResolveError::BotWall { .. }) if token.session_token.is_some() => {
+                        run(&po_token_args(token, true))
+                    }
+                    other => other,
+                }
+            }
+            AccessStep::SignedIn => {
+                let Some(cookies) = material.cookies.as_ref() else {
+                    continue;
+                };
+                match CookieFile::write(&material.cookie_dir, cookies) {
+                    Ok(file) => {
+                        let mut args = vec!["--cookies".to_owned()];
+                        args.push(file.path().to_string_lossy().into_owned());
+                        let result = run(&args);
+                        if let Ok(after) = file.read_back() {
+                            rotated = rotated_cookies(cookies, &after);
+                        }
+                        drop(file);
+                        result
+                    }
+                    Err(error) => Err(UrlResolveError::Failed {
+                        detail: format!("Could not write the YouTube cookies file: {error}"),
+                    }),
+                }
+            }
+        };
+        tried.push(step);
+        match result {
+            Ok(stream) => {
+                return RecoveryOutcome {
+                    result: Ok(stream),
+                    tried,
+                    rotated_cookies: rotated,
+                };
+            }
+            Err(error) if continues_after(step, &error) => {
+                if let UrlResolveError::BotWall { detail, .. } = &error
+                    && bot_wall.is_none()
+                {
+                    bot_wall = Some(detail.clone());
+                }
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return RecoveryOutcome {
+                    result: Err(error),
+                    tried,
+                    rotated_cookies: rotated,
+                };
+            }
+        }
+    }
+    let result = match (bot_wall, last_error) {
+        (Some(detail), _) => Err(UrlResolveError::BotWall {
+            detail,
+            tried: tried.clone(),
+            sign_in: SignInOffer::Unavailable,
+        }),
+        (None, Some(error)) => Err(error),
+        (None, None) => Err(UrlResolveError::Failed {
+            detail: "No YouTube access step was available to run.".to_owned(),
+        }),
+    };
+    RecoveryOutcome {
+        result,
+        tried,
+        rotated_cookies: rotated,
+    }
+}
+
+/// The failure card of a page YouTube kept behind its bot wall: what the player
+/// tried, and what the user can do. Never yt-dlp's own text.
+#[must_use]
+pub fn bot_wall_diagnostic(
+    tried: &[AccessStep],
+    sign_in: SignInOffer,
+) -> PlaybackFailureDiagnostic {
+    let mut steps: Vec<AccessStep> = tried.to_vec();
+    steps.sort();
+    steps.dedup();
+    if steps.is_empty() {
+        steps.push(AccessStep::Default);
+    }
+    let list = join_steps(&steps);
+    let (kind, message) = match sign_in {
+        SignInOffer::Offered => (
+            PlaybackFailureKind::SignInRequired,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Sign in to YouTube in OK Player once to play this video."
+            ),
+        ),
+        SignInOffer::PrivateSession => (
+            PlaybackFailureKind::Application,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
+            ),
+        ),
+        SignInOffer::AlreadySignedIn => (
+            PlaybackFailureKind::Application,
+            format!(
+                "YouTube refused this video even with your sign-in. OK Player tried {list}. Retry later."
+            ),
+        ),
+        SignInOffer::Unavailable => (
+            PlaybackFailureKind::Application,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Retry later."
+            ),
+        ),
+    };
+    PlaybackFailureDiagnostic {
+        kind,
+        title: "YouTube blocked this video".to_owned(),
+        message,
+        detail: format!("YouTube bot check; tried {list}"),
+    }
+}
+
+fn join_steps(steps: &[AccessStep]) -> String {
+    let names: Vec<&str> = steps.iter().map(|step| step.description()).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [head @ .., last] => format!("{}, then {last}", head.join(", then ")),
+    }
+}
+
+#[cfg(test)]
+#[path = "youtube_access_tests.rs"]
+mod tests;

@@ -149,20 +149,28 @@ fn every_failure_enum_value_matches_the_enums_fixture() {
         FailureKind::MissingCodec,
         FailureKind::Renderer,
         FailureKind::Application,
+        FailureKind::SignInRequired,
     ];
     for value in &failure_kind {
         match value {
-            FailureKind::MissingCodec | FailureKind::Renderer | FailureKind::Application => {}
+            FailureKind::MissingCodec
+            | FailureKind::Renderer
+            | FailureKind::Application
+            | FailureKind::SignInRequired => {}
         }
     }
     let failure_action = vec![
         FailureAction::Retry,
         FailureAction::OpenAnother,
         FailureAction::CopyDetails,
+        FailureAction::SignInToYoutube,
     ];
     for value in &failure_action {
         match value {
-            FailureAction::Retry | FailureAction::OpenAnother | FailureAction::CopyDetails => {}
+            FailureAction::Retry
+            | FailureAction::OpenAnother
+            | FailureAction::CopyDetails
+            | FailureAction::SignInToYoutube => {}
         }
     }
     golden(

@@ -1,11 +1,37 @@
 import AppKit
 
 /// Runs the bundled updater and renders the Rust lifecycle's decisions.
+///
+/// A download runs the updater's install operation up to its `ready` line: the
+/// verified bundle is staged next to the app and the updater waits on stdin.
+/// Restart Now sends `confirm`: the updater re-checks the signed channel and
+/// answers `confirmed` (the app sends `commit` and quits; the updater installs
+/// only after that `commit`, so a quit during the re-check installs nothing), `superseded` or
+/// `withdrawn` (it drops the stage), or `retry <reason>` (it keeps the stage).
+/// Anything else (quitting, a crash, a superseded offer) closes stdin, and the
+/// updater exits without touching the app.
 final class PlayerUpdates {
     struct Fixture {
         let port: UInt16
         let key: String
         let allowsInstall: Bool
+    }
+
+    /// A running updater and the pipe that tells it to relaunch.
+    private final class Helper {
+        let process: Process
+        let input: FileHandle
+        let output: FileHandle
+        /// Set on the main queue once the process has ended.
+        var exited = false
+
+        init(process: Process, input: FileHandle, output: FileHandle) {
+            self.process = process
+            self.input = input
+            self.output = output
+        }
+
+        func discard() { try? input.close() }
     }
 
     private let source: String
@@ -17,10 +43,25 @@ final class PlayerUpdates {
     private var fixture: Fixture?
     private var timer: Timer?
     private var started = false
+    private var downloading: Helper?
+    private var staged: Helper?
+    private var confirming: Helper?
     private(set) var view: ZipUpdateView
     var changed: (() -> Void)?
-    var available: ((ZipUpdateOffer) -> Void)?
+    /// A one-shot message from okp-core for outside Settings, e.g. an update is ready.
+    var notice: ((String) -> Void)?
     var willRelaunch: (() -> Void)?
+    /// How long Restart Now waits for the updater's verdict. Generous: the updater
+    /// fetches and verifies the signed channel again.
+    var confirmationTimeout: TimeInterval = 120
+    /// After a timeout the updater gets this long to remove its stage on EOF
+    /// before it is terminated.
+    var cleanupGrace: TimeInterval = 5
+    private var confirmationAttempt = 0
+    /// Runs the confirmation timeout; tests replace it to fire timers by hand.
+    var confirmationTimer: (TimeInterval, @escaping () -> Void) -> Void = { delay, fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: fire)
+    }
 
     init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
          makeState: (ZipUpdateConfiguration) -> ZipUpdateState? = ZipUpdatesBridge.init(configuration:)) {
@@ -47,6 +88,7 @@ final class PlayerUpdates {
             preferences: .init(
                 channel: defaults?.string(forKey: "signedUpdateChannel")
                     .flatMap(ZipUpdateChannel.init(rawValue:)) ?? .beta,
+                mode: defaults?.string(forKey: "signedUpdateMode").flatMap(ZipUpdateMode.init(rawValue:)),
                 automatic: defaults?.object(forKey: "signedUpdateAutoCheck") as? Bool,
                 skippedBeta: defaults?.string(forKey: "signedUpdateSkipped.beta"),
                 skippedStable: defaults?.string(forKey: "signedUpdateSkipped.stable")))
@@ -55,13 +97,22 @@ final class PlayerUpdates {
         if let initial = state?.view() {
             bridge = state
             view = initial
+            // Keep the mode okp-core resolved from the legacy switch, so removing
+            // that key later does not change it.
+            if defaults?.string(forKey: "signedUpdateMode") == nil, let mode = initial.preferences.mode {
+                defaults?.set(mode.rawValue, forKey: "signedUpdateMode")
+            }
         } else {
             NSLog("OK Player: could not initialize ZIP update status.")
             view = .unavailable(configuration)
         }
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        downloading?.discard()
+        staged?.discard()
+    }
 
     func configureFixture(_ fixture: Fixture) {
         guard !started, view.phase == .idle || view.phase == .unavailable else { return }
@@ -80,9 +131,12 @@ final class PlayerUpdates {
         schedule()
     }
 
+    /// okp-core gives the timer's bounds, or none when the mode makes no automatic checks.
     private func schedule() {
-        guard view.canConfigure else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: Double.random(in: 28 * 60...30 * 60), repeats: false) {
+        timer?.invalidate()
+        timer = nil
+        guard started, let bounds = view.checkInterval, bounds.count == 2, bounds[0] <= bounds[1] else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: Double.random(in: bounds[0]...bounds[1]), repeats: false) {
             [weak self] _ in
             self?.automaticallyCheck()
             self?.schedule()
@@ -96,7 +150,14 @@ final class PlayerUpdates {
     @discardableResult
     private func dispatch(_ action: String, _ fields: [String: Any] = [:]) -> Bool {
         guard bridge?.apply(action, fields) == true, refreshView() else { return false }
-        if view.notify, let offer = view.offer { available?(offer) }
+        if view.discardStage {
+            staged?.discard()
+            staged = nil
+        }
+        if view.startDownload { download(view.offer) }
+        let recheck = view.recheck
+        if let text = view.notice { notice?(text) }
+        if recheck { check() }
         return true
     }
 
@@ -116,9 +177,10 @@ final class PlayerUpdates {
         return false
     }
 
-    func setAutomatic(_ enabled: Bool) {
-        guard dispatch("automatic", ["enabled": enabled]) else { return }
-        if fixture == nil { defaults?.set(view.preferences.automatic, forKey: "signedUpdateAutoCheck") }
+    func setMode(_ mode: ZipUpdateMode) {
+        guard dispatch("mode", ["mode": mode.rawValue]) else { return }
+        if fixture == nil { defaults?.set(view.preferences.mode?.rawValue, forKey: "signedUpdateMode") }
+        schedule()
         automaticallyCheck()
     }
 
@@ -136,7 +198,9 @@ final class PlayerUpdates {
 
     func check(automatic: Bool = false) {
         guard dispatch("check", ["now": Date().timeIntervalSince1970, "automatic": automatic]) else { return }
-        run("check") { [weak self] result in self?.finishCheck(result) }
+        if case .failure(let error) = run("check", finish: { [weak self] result in self?.finishCheck(result) }) {
+            finishCheck(.failure(error))
+        }
     }
 
     func finishCheck(_ result: Result<Data, Error>) {
@@ -151,27 +215,146 @@ final class PlayerUpdates {
         }
     }
 
-    func install() {
-        guard let offer = view.offer, dispatch("install") else { return }
-        run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) { [weak self] result in
-            guard let self else { return }
+    /// The user's Download Update; in Background mode okp-core starts the download itself.
+    func download() { dispatch("download") }
+
+    private func download(_ offer: ZipUpdateOffer?) {
+        guard let offer else { return }
+        var launched: Helper?
+        let launch = run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) {
+            [weak self] result in
+            // `run` reports only on the main queue, after it returned the helper.
+            guard let self, let current = launched, self.downloading === current else { return }
+            self.downloading = nil
             switch result {
             case .success:
-                self.dispatch("ready_to_relaunch")
-                self.willRelaunch?()
-                NSApp.terminate(nil)
+                current.process.terminationHandler = { [weak self, weak current] _ in
+                    DispatchQueue.main.async { self?.stagedUpdaterExited(current) }
+                }
+                self.staged = current
+                if !self.dispatch("staged") { self.discardStaged() }
+                // It may have ended before the handler was installed.
+                if !current.process.isRunning { self.stagedUpdaterExited(current) }
             case .failure(let error):
                 self.dispatch("install_failed", ["detail": error.localizedDescription])
             }
         }
+        switch launch {
+        case .success(let helper):
+            launched = helper
+            downloading = helper
+        case .failure(let error):
+            dispatch("install_failed", ["detail": error.localizedDescription])
+        }
+    }
+
+    private func discardStaged() {
+        staged?.discard()
+        staged = nil
+    }
+
+    /// The updater holding the stage exited on its own. While a confirmation is
+    /// pending, its reply (or the end of it) decides instead.
+    private func stagedUpdaterExited(_ helper: Helper?) {
+        helper?.exited = true
+        guard let helper, staged === helper, confirming !== helper else { return }
+        staged = nil
+        dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
+    }
+
+    /// Restart Now: the only path that replaces the installed app, and only
+    /// after the updater confirms the channel still offers the staged build.
+    func restart() {
+        guard view.canRestart, let helper = staged, dispatch("restart") else { return }
+        do {
+            try helper.input.write(contentsOf: Data("confirm\n".utf8))
+        } catch {
+            staged = nil
+            dispatch("stage_lost", ["detail": error.localizedDescription])
+            return
+        }
+        confirming = helper
+        // Each attempt owns its timer: after a `retry`, the next Restart Now uses
+        // the same updater, and the earlier timer must not end it.
+        confirmationAttempt += 1
+        let attempt = confirmationAttempt
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = Self.readLine(helper.output)
+            DispatchQueue.main.async { [weak self] in self?.finishConfirmation(reply, helper) }
+        }
+        confirmationTimer(confirmationTimeout) { [weak self] in
+            self?.confirmationTimedOut(helper, attempt: attempt)
+        }
+    }
+
+    /// No verdict in time: close the updater's input without `commit`. It then
+    /// removes its stage and exits, installing nothing; it is terminated only if
+    /// it is still running after a grace period. okp-core drops the stage.
+    private func confirmationTimedOut(_ helper: Helper, attempt: Int) {
+        guard confirming === helper, confirmationAttempt == attempt else { return }
+        confirming = nil
+        staged = nil
+        helper.discard()
+        DispatchQueue.main.asyncAfter(deadline: .now() + cleanupGrace) {
+            if helper.process.isRunning { helper.process.terminate() }
+        }
+        dispatch("stage_lost", ["detail": "The updater did not answer in time."])
+    }
+
+    private func finishConfirmation(_ reply: String?, _ helper: Helper) {
+        guard confirming === helper else { return }
+        confirming = nil
+        switch reply {
+        case "confirmed"?:
+            staged = nil
+            do {
+                try helper.input.write(contentsOf: Data("commit\n".utf8))
+                try helper.input.close()
+            } catch {
+                dispatch("stage_lost", ["detail": error.localizedDescription])
+                return
+            }
+            dispatch("confirmed")
+            willRelaunch?()
+            NSApp.terminate(nil)
+        case "superseded"?, "withdrawn"?:
+            staged = nil
+            dispatch("restart_refused", ["withdrawn": reply == "withdrawn"])
+        case let line? where line.hasPrefix("retry "):
+            // The stage survives a failed re-check only while its updater still runs.
+            // If the process already ended (whichever callback came first), the
+            // stage is gone and Restart Now must not come back.
+            if helper.exited || !helper.process.isRunning {
+                staged = nil
+                dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
+            } else {
+                dispatch("confirm_failed", ["detail": String(line.dropFirst("retry ".count))])
+            }
+        default:
+            staged = nil
+            dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
+        }
+    }
+
+    /// One line from the updater, without its newline; nil at the end of output.
+    private static func readLine(_ handle: FileHandle) -> String? {
+        var line = Data()
+        while let byte = try? handle.read(upToCount: 1), !byte.isEmpty {
+            if byte == Data([10]) { return String(decoding: line, as: UTF8.self) }
+            line.append(byte)
+        }
+        return nil
     }
 
     func relaunchFailed(_ error: String) {
         dispatch("relaunch_failed", ["detail": error, "now": Date().timeIntervalSince1970])
     }
 
+    /// Start the updater. A launch failure is returned; `finish` is called only
+    /// for a started updater, always later on the main queue.
+    @discardableResult
     private func run(_ action: String, extra: [String] = [],
-                     finish: @escaping (Result<Data, Error>) -> Void) {
+                     finish: @escaping (Result<Data, Error>) -> Void) -> Result<Helper, Error> {
         let process = Process()
         let output = Pipe()
         let input = Pipe()
@@ -187,7 +370,7 @@ final class PlayerUpdates {
         process.standardInput = input
         do {
             try process.run()
-        } catch { finish(.failure(error)); return }
+        } catch { return .failure(error) }
         DispatchQueue.global(qos: .utility).async {
             let result = Result<Data, Error> {
                 let reader = output.fileHandleForReading
@@ -197,11 +380,8 @@ final class PlayerUpdates {
                         line.append(byte)
                         if byte == Data([10]) { break }
                     }
-                    if line == Data("ready\n".utf8) {
-                        try input.fileHandleForWriting.write(contentsOf: Data("relaunch\n".utf8))
-                        try input.fileHandleForWriting.close()
-                        return line
-                    }
+                    // The updater now holds the verified bundle and waits for `relaunch`.
+                    if line == Data("ready\n".utf8) { return line }
                     line.append(try reader.readToEnd() ?? Data())
                     throw UpdateError(line)
                 }
@@ -214,6 +394,8 @@ final class PlayerUpdates {
                 finish(result)
             }
         }
+        return .success(Helper(process: process, input: input.fileHandleForWriting,
+                               output: output.fileHandleForReading))
     }
 
     private struct UpdateError: LocalizedError {

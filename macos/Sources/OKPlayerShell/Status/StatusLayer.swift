@@ -15,6 +15,8 @@ final class StatusLayer {
     var onRetry: ((MediaSource) -> Void)?
     /// Open another: let the user choose a source.
     var onOpenAnother: (() -> Void)?
+    /// "Sign in to YouTube" on a card YouTube's bot wall left: sign in, then retry `source`.
+    var onSignInToYouTube: ((MediaSource) -> Void)?
     /// Copy details: put the card's detail on the pasteboard.
     var copyFailureDetails = true
     var copy: (String) -> Void = { text in
@@ -131,6 +133,7 @@ final class StatusLayer {
         switch action {
         case .retry: onRetry?(card.source)
         case .openAnother: onOpenAnother?()
+        case .signInToYoutube: onSignInToYouTube?(card.source)
         case .copyDetails:
             if copyFailureDetails {
                 copy(card.detail)
