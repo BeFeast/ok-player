@@ -24,3 +24,34 @@ jobs:
           FORGEJO_TOKEN: ${{ secrets.OKLABS_BOT_PAT }}
           INTAKE_GITHUB_TOKEN: ${{ secrets.INTAKE_GITHUB_TOKEN }}
         run: python3 scripts/sync-github-intake.py --apply
+      # Codex Cloud pushes its work branches (codex/*) to the GitHub copy only.
+      # The weekly push mirror deletes every GitHub branch Forgejo lacks, which
+      # would also close the Codex pull request, so copy them here first. Never
+      # deletes and never force-pushes: a branch that already diverged in
+      # Forgejo is left alone with a warning.
+      - name: Carry codex/* branches from GitHub into Forgejo
+        env:
+          FORGEJO_TOKEN: ${{ secrets.OKLABS_BOT_PAT }}
+        run: |
+          set -eu
+          github=https://github.com/BeFeast/ok-player.git
+          forgejo="https://oklabs-bot:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          git ls-remote "$github" 'refs/heads/codex/*' > github.refs
+          git ls-remote "$forgejo" 'refs/heads/codex/*' > forgejo.refs
+          sort github.refs > github.sorted
+          sort forgejo.refs > forgejo.sorted
+          comm -23 github.sorted forgejo.sorted > missing.refs
+          if [ ! -s missing.refs ]; then
+            echo "Forgejo already has every codex/* branch GitHub has."
+            exit 0
+          fi
+          git init -q carry
+          cd carry
+          while read -r sha ref; do
+            git fetch -q --no-tags "$github" "+$ref:$ref"
+            if git push -q "$forgejo" "$ref:$ref"; then
+              echo "carried ${ref#refs/heads/} at $sha"
+            else
+              echo "::warning::${ref#refs/heads/} differs in Forgejo and was not overwritten"
+            fi
+          done < ../missing.refs
