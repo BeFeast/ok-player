@@ -7,11 +7,11 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use okp_core::managed_yt_dlp::ReleaseSource;
+use okp_core::managed_tools::{ReleaseSource, ToolSpec};
 use okp_core::playback_failure::PlaybackFailureKind;
 use okp_core::url_resolver::{self, UrlResolveError, UrlResolverMode};
 use okp_core::youtube_access::{AccessStep, SignInOffer, WebCookie};
@@ -312,38 +312,88 @@ fn a_shell_without_a_web_view_gets_the_bot_wall_after_the_alternative_clients() 
     assert_eq!(sign_in, SignInOffer::Unavailable);
 }
 
-struct FakeRelease(Vec<u8>);
+/// Releases of both tools: a yt-dlp binary and a Deno zip.
+struct FakeRelease {
+    yt_dlp: Vec<u8>,
+    deno_zip: Vec<u8>,
+}
 
 impl ReleaseSource for FakeRelease {
-    fn fetch(&self, name: &str, _limit: u64) -> io::Result<Vec<u8>> {
-        let asset = okp_core::managed_yt_dlp::release_asset_name().unwrap_or("none");
-        if name == okp_core::managed_yt_dlp::CHECKSUMS_NAME {
-            let digest = okp_core::sha256sums::sha256_hex(&self.0);
-            Ok(format!("{digest}  {asset}\n").into_bytes())
-        } else if name == asset {
-            Ok(self.0.clone())
+    fn fetch(&self, _base_url: &str, name: &str, _limit: u64) -> io::Result<Vec<u8>> {
+        let yt_dlp = ToolSpec::yt_dlp().map_or("none", |spec| spec.asset);
+        let deno = ToolSpec::deno().map_or("none", |spec| spec.asset);
+        let digest = okp_core::sha256sums::sha256_hex;
+        if name == "SHA2-256SUMS" {
+            Ok(format!("{}  {yt_dlp}\n", digest(&self.yt_dlp)).into_bytes())
+        } else if name == yt_dlp {
+            Ok(self.yt_dlp.clone())
+        } else if name == format!("{deno}.sha256sum") {
+            Ok(format!("{}  {deno}\n", digest(&self.deno_zip)).into_bytes())
+        } else if name == deno {
+            Ok(self.deno_zip.clone())
         } else {
             Err(io::Error::new(io::ErrorKind::NotFound, name.to_owned()))
         }
     }
 }
 
+fn deno_zip(script: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buffer = io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        writer
+            .start_file("deno", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(script).unwrap();
+        writer.finish().unwrap();
+    }
+    buffer.into_inner()
+}
+
 #[test]
-fn the_managed_copy_is_installed_in_the_background_and_preferred() {
-    if okp_core::managed_yt_dlp::release_asset_name().is_none() {
+fn the_managed_tools_are_installed_in_the_background_and_used() {
+    if ToolSpec::yt_dlp().is_none() || ToolSpec::deno().is_none() {
         return;
     }
-    let root = unique_temp_dir("okp-managed-yt-dlp");
+    let root = unique_temp_dir("okp-managed-tools");
     let data_dir = root.path().to_path_buf();
     let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
     resolver
-        .configure(UrlResolverMode::System, None, None)
+        .configure(UrlResolverMode::System, None, Some(5_000))
         .unwrap();
     resolver.set_data_dir(Some(data_dir.clone()));
-    resolver.set_release_source(Arc::new(FakeRelease(b"#!/bin/sh\nexit 0\n".to_vec())));
+    // The managed yt-dlp logs its arguments and refuses, so the run shows them.
+    let log = data_dir.join("args.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'ERROR: nope' >&2\nexit 1\n",
+        log.display()
+    );
+    resolver.set_release_source(Arc::new(FakeRelease {
+        yt_dlp: script.into_bytes(),
+        deno_zip: deno_zip(b"#!/bin/sh\nexit 0\n"),
+    }));
     resolver.configure_access(false, true);
     resolver.wait_for_managed_update();
-    let managed: &Path = resolver.managed_executable().expect("managed copy on");
+
+    let managed: PathBuf = resolver
+        .managed_executable()
+        .expect("managed copy on")
+        .to_path_buf();
     assert!(managed.starts_with(&data_dir));
-    assert_eq!(resolver.discover().as_deref(), Some(managed));
+    assert_eq!(resolver.discover().as_deref(), Some(managed.as_path()));
+    let deno = resolver.managed_js_runtime().expect("deno installed");
+    assert!(deno.starts_with(&data_dir));
+
+    // Every yt-dlp run is pointed at the managed Deno.
+    resolver.start(managed, "https://example.com/page".to_owned(), None, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while resolver.poll().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let args = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        args.contains(&format!("--js-runtimes deno:{}", deno.display())),
+        "{args}"
+    );
 }

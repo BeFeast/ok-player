@@ -33,13 +33,14 @@ use crate::url_resolver::{self, ResolveControl, ResolvedUrlStream, UrlResolveErr
 use crate::youtube_open;
 
 /// The YouTube player clients tried after the default ones hit the bot wall:
-/// those yt-dlp documents as working without a PO token or an account
-/// (`android_vr`, `web_embedded`, `ios_producer`), then the ones that need only
-/// a JavaScript runtime (`tv_samsung`, `web_safari`'s HLS formats, `mweb`).
+/// yt-dlp's defaults together with `tv` (which resolved a bot-walled video on
+/// the affected Mac, #1117), then those yt-dlp documents as working without a
+/// PO token or an account (`android_vr`, `web_embedded`, `ios_producer`).
+/// `tv_simply`, `web_safari` and `mweb` are left out: there they failed with
+/// "The page needs to be reloaded" or "Requested format is not available".
 /// yt-dlp asks every client in one run and keeps the formats of those that
 /// answer, so one run covers the set.
-pub const ALTERNATIVE_PLAYER_CLIENTS: &str =
-    "android_vr,web_embedded,ios_producer,tv_samsung,web_safari,mweb";
+pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "default,tv,android_vr,web_embedded,ios_producer";
 
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.
@@ -227,6 +228,16 @@ fn is_video_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// The `yt-dlp` arguments that point it at the player's own Deno
+/// (`--js-runtimes deno:<path>`), which it needs for full YouTube support.
+#[must_use]
+pub fn js_runtime_args(deno: &Path) -> Vec<String> {
+    vec![
+        "--js-runtimes".to_owned(),
+        format!("deno:{}", deno.display()),
+    ]
 }
 
 /// The `yt-dlp` arguments of the alternative-clients step.
@@ -429,6 +440,8 @@ impl CookieFile {
 /// What the shell-assisted steps may use on this run.
 #[derive(Debug, Clone, Default)]
 pub struct AccessMaterial {
+    /// Options every run gets (the managed JavaScript runtime: [`js_runtime_args`]).
+    pub base_args: Vec<String>,
     pub po_token: Option<PoToken>,
     /// The signed-in web view's cookies; `None` when not to be used.
     pub cookies: Option<Vec<WebCookie>>,
@@ -473,7 +486,8 @@ pub fn resolve_with_recovery(
     material: &AccessMaterial,
 ) -> RecoveryOutcome {
     let run = |extra: &[String]| {
-        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
+        let args: Vec<String> = material.base_args.iter().chain(extra).cloned().collect();
+        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, &args)
     };
     if !youtube_open::is_youtube_url(url) {
         return RecoveryOutcome {

@@ -168,6 +168,14 @@ final class YouTubeAccessTests: XCTestCase {
         XCTAssertEqual(model.state, .signedOut, "a closed sign-in window leaves it signed out")
     }
 
+    func testWebURLsFromTheSystemAreRecognisedForAFreshOpen() {
+        XCTAssertTrue(HandoffRouter.isWebURL("https://www.youtube.com/watch?v=LZNGC4dc8jM"))
+        XCTAssertTrue(HandoffRouter.isWebURL("  HTTP://example.com/a.mp4\n"))
+        XCTAssertFalse(HandoffRouter.isWebURL("file:///Users/example/Movies/a.mkv"))
+        XCTAssertFalse(HandoffRouter.isWebURL("ok-player://open?url=https%3A%2F%2Fexample.com"))
+        XCTAssertFalse(HandoffRouter.isWebURL("/Users/example/https.mkv"))
+    }
+
     func testTheSignInCardActionDecodes() throws {
         let data = Data(#"{"action":"sign_in_to_youtube","label":"Sign in to YouTube"}"#.utf8)
         let view = try SessionJSON.makeDecoder().decode(FailureActionView.self, from: data)

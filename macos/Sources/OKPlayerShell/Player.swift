@@ -120,6 +120,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
         if HandoffRouter.isOkPlayerURI(raw) {
             _ = handoffRouter.handleLink(raw, origin: .launchServices)
+        } else if HandoffRouter.isWebURL(raw) {
+            _ = handoffRouter.handleLaunchArgs([raw.trimmingCharacters(in: .whitespacesAndNewlines)],
+                                               origin: .launchServices)
         } else if let url = URL(string: raw), url.isFileURL {
             open([url])
         }

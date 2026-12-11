@@ -21,3 +21,4 @@ image.workspace = true
 # okp-ffi with the engine linked.
 okp-ffi = { path = "../okp-ffi", features = ["live-mpv"] }
 okp-test-fixtures = { path = "../okp-test-fixtures" }
+zip.workspace = true

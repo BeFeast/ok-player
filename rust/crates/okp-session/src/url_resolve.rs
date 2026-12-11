@@ -15,7 +15,8 @@
 //! and resumes the chain at that step when the answer comes
 //! ([`SessionUrlResolver::access_action`]). A private session never asks for
 //! or uses the cookies. The player's own `yt-dlp` copy
-//! ([`okp_core::managed_yt_dlp`]) is kept current in the background.
+//! and the Deno it runs YouTube's JavaScript with ([`okp_core::managed_tools`])
+//! are kept current in the background.
 //!
 //! A shell with its own engine keeps one [`SessionUrlResolver`] and asks it what
 //! Open URL shows ([`SessionUrlResolver::open_url_state`]) and what a submitted
@@ -27,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use okp_core::managed_yt_dlp::{self, GithubRelease, ManagedYtDlp, ReleaseSource};
+use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
@@ -110,7 +111,8 @@ pub struct SessionUrlResolver {
     po_tokens: PoTokenCache,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
-    managed: Option<ManagedYtDlp>,
+    /// The managed `yt-dlp`, then the managed Deno; empty when off.
+    managed: Vec<ManagedTool>,
     release_source: Arc<dyn ReleaseSource + Send + Sync>,
     update_running: Arc<AtomicBool>,
     update_thread: Option<thread::JoinHandle<()>>,
@@ -133,8 +135,8 @@ impl SessionUrlResolver {
             po_tokens: PoTokenCache::default(),
             cookie_dir: std::env::temp_dir(),
             data_dir: None,
-            managed: None,
-            release_source: Arc::new(GithubRelease::default()),
+            managed: Vec::new(),
+            release_source: Arc::new(GithubRelease),
             update_running: Arc::new(AtomicBool::new(false)),
             update_thread: None,
         }
@@ -193,15 +195,20 @@ impl SessionUrlResolver {
     /// one is due.
     pub fn configure_access(&mut self, web_view: bool, managed_yt_dlp: bool) {
         self.web_view = web_view;
-        self.managed = if managed_yt_dlp {
-            self.data_dir
-                .as_deref()
-                .and_then(ManagedYtDlp::for_data_dir)
-        } else {
-            None
+        self.managed = match (managed_yt_dlp, self.data_dir.as_deref()) {
+            (true, Some(data_dir)) => [ToolSpec::yt_dlp(), ToolSpec::deno()]
+                .into_iter()
+                .flatten()
+                .map(|spec| ManagedTool::new(data_dir, spec))
+                .collect(),
+            _ => Vec::new(),
         };
-        self.config.managed_executable = self.managed.as_ref().map(ManagedYtDlp::executable_path);
-        self.check_managed(managed_yt_dlp::CHECK_INTERVAL);
+        self.config.managed_executable = self
+            .managed
+            .iter()
+            .find(|tool| tool.spec().name == "yt-dlp")
+            .map(ManagedTool::executable_path);
+        self.check_managed(managed_tools::CHECK_INTERVAL);
     }
 
     /// Follow the session's privacy: a private session never asks for or uses
@@ -217,12 +224,24 @@ impl SessionUrlResolver {
         }
     }
 
+    /// The managed Deno, once installed: every `yt-dlp` run is pointed at it.
+    #[must_use]
+    pub fn managed_js_runtime(&self) -> Option<PathBuf> {
+        self.managed
+            .iter()
+            .find(|tool| tool.spec().name == "deno")
+            .and_then(ManagedTool::installed)
+    }
+
     fn check_managed(&mut self, interval: Duration) {
-        let Some(managed) = self.managed.clone() else {
-            return;
-        };
         let now = unix_now();
-        if !managed.check_due(now, interval) || self.update_running.swap(true, Ordering::AcqRel) {
+        let due: Vec<ManagedTool> = self
+            .managed
+            .iter()
+            .filter(|tool| tool.check_due(now, interval))
+            .cloned()
+            .collect();
+        if due.is_empty() || self.update_running.swap(true, Ordering::AcqRel) {
             return;
         }
         let running = Arc::clone(&self.update_running);
@@ -232,7 +251,9 @@ impl SessionUrlResolver {
             .spawn(move || {
                 // A failed check leaves the installed copy (or PATH) in use and
                 // is tried again on the next schedule.
-                let _ = managed.update(source.as_ref(), now);
+                for tool in due {
+                    let _ = tool.update(source.as_ref(), now);
+                }
                 running.store(false, Ordering::Release);
             });
         match spawned {
@@ -340,6 +361,10 @@ impl SessionUrlResolver {
         let notify = Arc::clone(&self.notify);
         let material = AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
+            base_args: self
+                .managed_js_runtime()
+                .map(|deno| youtube_access::js_runtime_args(&deno))
+                .unwrap_or_default(),
             ..material
         };
         let worker_job = job.clone();
@@ -455,7 +480,7 @@ impl SessionUrlResolver {
                     self.po_tokens.remove(video_id);
                 }
                 // A bot wall may mean the extractor is behind: look for a release.
-                self.check_managed(managed_yt_dlp::BOT_WALL_RECHECK);
+                self.check_managed(managed_tools::BOT_WALL_RECHECK);
                 self.advance(generation, job)
             }
             other => Some(completion(generation, &job, other)),

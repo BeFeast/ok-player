@@ -6244,6 +6244,68 @@ mod tests {
             );
         }
 
+        /// #1117: opening a URL again after it failed, the same one included and
+        /// whichever way it arrives (a browser or `open -a` handoff, Open URL),
+        /// resolves it afresh and replaces the failure card.
+        #[test]
+        fn reopening_a_failed_url_resolves_it_again_and_replaces_the_card() {
+            let tmp = TestDir::new();
+            let calls = tmp.path().join("calls");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"echo run >> '{}'
+n=$(wc -l < '{}')
+if [ "$n" -eq 1 ]; then echo "ERROR: [youtube] LZNGC4dc8jM: Unable to extract player response" >&2; exit 1; fi
+printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
+                    calls.display(),
+                    calls.display()
+                ),
+            );
+            let runs = || {
+                fs::read_to_string(&calls)
+                    .map(|text| text.lines().count())
+                    .unwrap_or(0)
+            };
+            let (session, engine) = fake_session();
+            session.dispatch(&Command::ConfigureUrlResolver {
+                mode: UrlResolverMode::Executable,
+                executable: Some(fake),
+                timeout_ms: Some(5000),
+            });
+            let url = "https://www.youtube.com/watch?v=LZNGC4dc8jM";
+            let failed = || {
+                matches!(
+                    session.query(&Query::StatusSurface {}),
+                    QueryResult::StatusSurface {
+                        surface: StatusSurface::Failed { .. }
+                    }
+                )
+            };
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(failed), "the first attempt fails");
+            assert_eq!(runs(), 1);
+
+            // The same URL again, as a browser or `open -a` handoff delivers it.
+            session.dispatch(&Command::HandleLaunchArgs {
+                args: vec![url.to_owned()],
+                origin: LinkOrigin::LaunchServices,
+            });
+            assert!(wait_for(|| runs() == 2), "a fresh resolve ran");
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            assert!(!failed(), "the old card is gone");
+
+            // And once more through a plain open: never deduplicated.
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| runs() == 3));
+        }
+
         /// #1117: YouTube's bot wall goes through the shell's web view steps and
         /// ends, when nothing helps, on a card that offers the player's sign-in.
         #[test]

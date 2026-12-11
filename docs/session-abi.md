@@ -671,7 +671,9 @@ then alternative player clients, then a PO token, then the player's own
 YouTube sign-in. Only the last two need the shell, and only a shell that said
 so with `youtube_access {action: {configure: {web_view: true, managed_yt_dlp}}}`
 is asked. `managed_yt_dlp: true` makes the session keep its own `yt-dlp` copy
-in the data directory (checked daily and after a bot wall). Every action
+and its own Deno (the JavaScript runtime yt-dlp needs for YouTube) in the data
+directory, checked daily and after a bot wall; every `yt-dlp` run then gets
+`--js-runtimes deno:<path>`. Every action
 replies `applied {}`, or `rejected` for a malformed token.
 
 The session asks with `youtube_access {event}` events, and the source stays

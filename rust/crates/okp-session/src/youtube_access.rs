@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum YoutubeAccessAction {
     /// What this shell can do: `web_view` when it owns a web view that mints
     /// PO tokens and holds a YouTube sign-in; `managed_yt_dlp` when the session
-    /// keeps its own `yt-dlp` copy in the data directory.
+    /// keeps its own `yt-dlp` copy, and the Deno it needs, in the data directory.
     Configure {
         web_view: bool,
         managed_yt_dlp: bool,

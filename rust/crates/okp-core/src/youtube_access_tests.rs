@@ -272,7 +272,7 @@ fi
 case "$*" in
   *private*) printf 'ERROR: [youtube] x: Private video\n' >&2; exit 1 ;;
   *"mweb.gvs+GOOD"*) ok ;;
-  *"player_client=android_vr"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
+  *"player_client=default,tv,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
 esac
 wall
 "#;
@@ -457,6 +457,25 @@ wall
                 ..cookie(".youtube.com", "__Secure-1PSIDTS", "rotated")
             }]
         );
+    }
+
+    #[test]
+    fn every_run_gets_the_managed_js_runtime() {
+        let fake = Fake::new();
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                base_args: js_runtime_args(Path::new("/opt/okp/deno")),
+                ..AccessMaterial::default()
+            },
+        );
+        assert_eq!(outcome.tried.len(), 2);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert!(call.contains("--js-runtimes deno:/opt/okp/deno"), "{call}");
+        }
     }
 
     #[test]

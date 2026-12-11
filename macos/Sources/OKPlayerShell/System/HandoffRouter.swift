@@ -46,6 +46,13 @@ final class HandoffRouter {
         return trimmed.lowercased().hasPrefix("ok-player:")
     }
 
+    /// An `http(s)` page or stream URL the system handed over (Open With, `open -a`,
+    /// a get-URL event). The session classifies and opens it (`handle_launch_args`).
+    static func isWebURL(_ raw: String) -> Bool {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered.hasPrefix("http://") || lowered.hasPrefix("https://")
+    }
+
     /// Filter macOS/Xcode/internal flags while keeping companion switches
     /// (`--resume`, `--sub`, `--audio`), `--`, media paths, URLs, and `ok-player://` links.
     static func extractLaunchArgs(from arguments: [String]) -> [String] {
