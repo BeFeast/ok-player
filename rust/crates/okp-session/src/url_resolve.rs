@@ -29,13 +29,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
+use okp_core::resolved_stream_cache::{self, ResolvedStreamCache};
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
 use okp_core::youtube_access::{
     self, AccessMaterial, AccessStep, PoToken, PoTokenCache, RecoveryOutcome, SignInOffer,
-    WebCookie,
+    StreamCheck, WebCookie,
 };
 
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
@@ -79,6 +80,17 @@ struct WorkerResult {
     generation: u64,
     job: Job,
     outcome: RecoveryOutcome,
+    /// The stream came from [`ResolvedStreamCache`]; no `yt-dlp` ran.
+    from_cache: bool,
+}
+
+/// A kept stream the current open started with, while that open lasts. It
+/// was handed out without a `yt-dlp` run or a check, so when YouTube refuses
+/// it or the engine cannot play it, the page resolves afresh once.
+struct Served {
+    generation: u64,
+    original_url: String,
+    format: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +121,15 @@ pub struct SessionUrlResolver {
     web_view: bool,
     private: bool,
     po_tokens: PoTokenCache,
+    /// Streams resolved earlier in this run, so reopening a page skips
+    /// `yt-dlp` while its addresses stay valid. Not used in a private session.
+    streams: ResolvedStreamCache,
+    served: Option<Served>,
+    /// The check of the kept stream the current open started with, done
+    /// alongside playback: the generation it belongs to and what YouTube said.
+    check_inbox: Arc<Mutex<Option<(u64, StreamCheck)>>>,
+    /// The page the next [`Self::start`] resolves afresh, skipping the cache.
+    retry_hint: Option<String>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -133,6 +154,10 @@ impl SessionUrlResolver {
             web_view: false,
             private: false,
             po_tokens: PoTokenCache::default(),
+            streams: ResolvedStreamCache::default(),
+            served: None,
+            check_inbox: Arc::new(Mutex::new(None)),
+            retry_hint: None,
             cookie_dir: std::env::temp_dir(),
             data_dir: None,
             managed: Vec::new(),
@@ -215,6 +240,12 @@ impl SessionUrlResolver {
     /// the YouTube sign-in.
     pub fn set_private(&mut self, private: bool) {
         self.private = private;
+    }
+
+    /// The streams kept for reopening (tests).
+    #[must_use]
+    pub fn cached_streams(&self) -> usize {
+        self.streams.len()
     }
 
     /// Wait for a running managed-copy update to finish (tests).
@@ -330,6 +361,13 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let page = resolved_stream_cache::page_key(&original_url);
+        let retry = self.retry_hint.take().is_some_and(|hinted| hinted == page);
+        let kept = if self.private || retry {
+            None
+        } else {
+            self.streams.get(&original_url, &format, unix_now())
+        };
         let job = Job {
             executable,
             original_url,
@@ -341,17 +379,31 @@ impl SessionUrlResolver {
             asked_po_token: false,
             asked_cookies: false,
         };
-        self.spawn(
+        self.spawn_with(
             job,
             AccessStep::Default,
             AccessMaterial {
                 po_token,
                 ..AccessMaterial::default()
             },
+            kept,
         );
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
+        self.spawn_with(job, start, material, None);
+    }
+
+    /// Run the chain from `start` on a worker thread, or hand a `kept` stream
+    /// back at once: it is checked alongside playback, not before
+    /// ([`Self::take_refused`] reports the check).
+    fn spawn_with(
+        &mut self,
+        job: Job,
+        start: AccessStep,
+        material: AccessMaterial,
+        kept: Option<ResolvedUrlStream>,
+    ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let control = Arc::new(ResolveControl::new());
@@ -378,15 +430,23 @@ impl SessionUrlResolver {
         let spawned = thread::Builder::new()
             .name(format!("okp-url-resolve-{generation}"))
             .spawn(move || {
-                let outcome = youtube_access::resolve_with_recovery(
-                    &worker_job.executable,
-                    &worker_job.original_url,
-                    &worker_job.format,
-                    timeout,
-                    &worker_control,
-                    start,
-                    &material,
-                );
+                let from_cache = kept.is_some();
+                let outcome = match kept {
+                    Some(stream) => RecoveryOutcome {
+                        result: Ok(stream),
+                        tried: Vec::new(),
+                        rotated_cookies: Vec::new(),
+                    },
+                    None => youtube_access::resolve_with_recovery(
+                        &worker_job.executable,
+                        &worker_job.original_url,
+                        &worker_job.format,
+                        timeout,
+                        &worker_control,
+                        start,
+                        &material,
+                    ),
+                };
                 let mut slot = inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -394,6 +454,7 @@ impl SessionUrlResolver {
                     generation,
                     job: worker_job,
                     outcome,
+                    from_cache,
                 });
                 drop(slot);
                 notify();
@@ -420,6 +481,11 @@ impl SessionUrlResolver {
         }
         self.pending = None;
         self.ready = None;
+        self.served = None;
+        self.check_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let mut slot = self
             .inbox
             .lock()
@@ -465,7 +531,17 @@ impl SessionUrlResolver {
             generation,
             mut job,
             outcome,
+            from_cache,
         } = result;
+        if let Ok(stream) = &outcome.result {
+            if !from_cache && !self.private {
+                self.streams
+                    .insert(&job.original_url, &job.format, stream.clone(), unix_now());
+            }
+            if from_cache {
+                self.started_kept(generation, &job, stream);
+            }
+        }
         job.tried.extend(outcome.tried.iter().copied());
         if !outcome.rotated_cookies.is_empty() && !self.private {
             self.access_events.push(YoutubeAccessEvent::CookiesRotated {
@@ -486,6 +562,68 @@ impl SessionUrlResolver {
             }
             other => Some(completion(generation, &job, other)),
         }
+    }
+
+    /// Remember the kept stream this open starts with and check, alongside
+    /// playback, that YouTube still serves it.
+    fn started_kept(&mut self, generation: u64, job: &Job, stream: &ResolvedUrlStream) {
+        self.served = Some(Served {
+            generation,
+            original_url: job.original_url.clone(),
+            format: job.format.clone(),
+        });
+        if job.video_id.is_none() {
+            return;
+        }
+        let stream = stream.clone();
+        let inbox = Arc::clone(&self.check_inbox);
+        let notify = Arc::clone(&self.notify);
+        let _ = thread::Builder::new()
+            .name(format!("okp-stream-check-{generation}"))
+            .spawn(move || {
+                let check = youtube_access::probe_stream(&stream);
+                *inbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, check));
+                notify();
+            });
+    }
+
+    /// The page to open again because YouTube refused the kept stream it
+    /// started with (checked alongside playback). The next [`Self::start`] of
+    /// it resolves afresh.
+    pub fn take_refused(&mut self) -> Option<String> {
+        let (generation, check) = self
+            .check_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        let current = self
+            .served
+            .as_ref()
+            .is_some_and(|served| served.generation == generation);
+        if !current || check == StreamCheck::Served {
+            return None;
+        }
+        self.retry_served()
+    }
+
+    /// The engine could not play `url`'s kept stream: true when the page
+    /// should be opened again, resolving afresh. A fresh stream is never
+    /// retried this way.
+    pub fn retry_after_engine_failure(&mut self, url: &str) -> bool {
+        let matches = self.served.as_ref().is_some_and(|served| {
+            resolved_stream_cache::page_key(&served.original_url)
+                == resolved_stream_cache::page_key(url)
+        });
+        matches && self.retry_served().is_some()
+    }
+
+    fn retry_served(&mut self) -> Option<String> {
+        let served = self.served.take()?;
+        self.streams.remove(&served.original_url, &served.format);
+        self.retry_hint = Some(resolved_stream_cache::page_key(&served.original_url));
+        Some(served.original_url)
     }
 
     /// After a bot wall: ask the shell for the next step's material, or end

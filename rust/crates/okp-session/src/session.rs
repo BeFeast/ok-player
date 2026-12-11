@@ -194,6 +194,8 @@ struct State {
     replay_cache_pin: Option<ReplayCachePin>,
     /// Deferred streaming fallback when libmpv rejects a cached local replay file.
     pending_replay_fallback: Option<String>,
+    /// Deferred fresh resolve when libmpv cannot play a page's kept stream.
+    pending_stream_retry: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
     /// Monotonic counter incremented on every accepted seek or frame step.
@@ -547,6 +549,7 @@ impl Session {
                 replay_engine_path: None,
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
+                pending_stream_retry: None,
                 source_generation: 0,
                 seek_generation: 0,
                 container_fps: None,
@@ -2299,6 +2302,9 @@ impl State {
         if let Some(fallback_url) = self.pending_replay_fallback.take() {
             self.fallback_cached_replay_to_stream(engine, fallback_url);
         }
+        if let Some(url) = self.pending_stream_retry.take() {
+            self.reopen_with_fresh_stream(engine, url);
+        }
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
@@ -2989,6 +2995,9 @@ impl State {
     }
 
     fn poll_url_resolver(&mut self, engine: &dyn Engine) {
+        if let Some(url) = self.url_resolver.take_refused() {
+            self.reopen_with_fresh_stream(engine, url);
+        }
         let completion = self.url_resolver.poll();
         for event in self.url_resolver.take_access_events() {
             self.queue.push(Event::YoutubeAccess { event });
@@ -3309,6 +3318,29 @@ impl State {
             subtitle_track: None,
         };
         let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic);
+    }
+
+    /// Open the page playing now again, from where it is, with a stream
+    /// resolved afresh: YouTube refused the kept stream it started with, or
+    /// the engine could not play it.
+    fn reopen_with_fresh_stream(&mut self, engine: &dyn Engine, url: String) {
+        let snapshot = self.machine.machine().snapshot();
+        if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
+        {
+            return;
+        }
+        let resume_from = snapshot.time_pos.filter(|position| *position > 1.0);
+        let command = Command::Open {
+            source: MediaSource {
+                kind: SourceKind::Url,
+                location: url,
+                path_bytes: None,
+            },
+            resume_from,
+            audio_track: None,
+            subtitle_track: None,
+        };
+        let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic);
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -3776,6 +3808,7 @@ impl State {
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
             self.pending_replay_fallback = None;
+            self.pending_stream_retry = None;
             self.replay_cache.source_changed();
             self.end_failed = false;
             self.pending_subtitles = None;
@@ -4156,6 +4189,15 @@ impl State {
                         self.machine.machine().snapshot().source.clone()
                 {
                     self.pending_replay_fallback = Some(url);
+                    return false;
+                }
+                if error.is_some()
+                    && self.resolved_engine_url.is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                    && self.url_resolver.retry_after_engine_failure(&url)
+                {
+                    self.pending_stream_retry = Some(url);
                     return false;
                 }
                 self.pending_subtitles = None;
@@ -6289,12 +6331,14 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
             assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
             assert!(!failed(), "the old card is gone");
 
-            // And once more through a plain open: never deduplicated.
+            // And once more through a plain open: never deduplicated. The
+            // stream that just resolved is reused, so no third yt-dlp run.
             assert!(matches!(
                 session.dispatch(&open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| runs() == 3));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+            assert_eq!(runs(), 2);
         }
 
         /// #1117: YouTube's bot wall goes through the shell's web view steps and
@@ -6705,6 +6749,65 @@ exit 1"#,
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
         }
 
+        /// A reopen plays the page's kept stream without a `yt-dlp` run; when
+        /// the engine cannot play it, the page resolves afresh once, and a
+        /// failure of that fresh stream is final.
+        #[test]
+        fn an_engine_failure_on_a_kept_stream_resolves_the_page_afresh_once() {
+            let tmp = TestDir::new();
+            let log = tmp.path().join("args.log");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"echo "$*" >> '{}'
+printf '{{"title":"Retried","duration":600,"url":"http://127.0.0.1:9011/v.mp4"}}'"#,
+                    log.display()
+                ),
+            );
+            let runs = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let url = "https://youtu.be/ID0000002";
+            let fail = |load: i64| {
+                engine.publish_for_loads(
+                    |_| {},
+                    vec![(
+                        MpvEvent::EndFile {
+                            reason: EndFileReason::Error(-13),
+                            diagnostic_messages: vec!["HTTP error 403 Forbidden".to_owned()],
+                            path: Some("http://127.0.0.1:9011/v.mp4".to_owned()),
+                            last_duration: None,
+                        },
+                        Some(load),
+                    )],
+                );
+            };
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+            assert_eq!(runs(), 1, "the reopen used the kept stream");
+
+            fail(2);
+            assert!(
+                wait_for(|| lock(&engine.resolved_opens).len() == 3),
+                "the page resolved afresh"
+            );
+            assert_eq!(runs(), 2);
+
+            fail(3);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(lock(&engine.resolved_opens).len(), 3, "no further attempt");
+            assert_eq!(runs(), 2);
+        }
+
         #[test]
         fn a_url_start_time_opens_the_same_video_at_that_second() {
             let tmp = TestDir::new();
@@ -6759,8 +6862,8 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
             );
             assert_eq!(
                 fs::read_to_string(&log).expect("yt-dlp log"),
-                format!("{video}\n{video}\n{video}\n"),
-                "yt-dlp resolves the whole video"
+                format!("{video}\n"),
+                "yt-dlp resolves the whole video, once: the timed reopens reuse it"
             );
             assert_eq!(
                 session.snapshot().source.map(|source| source.location),
