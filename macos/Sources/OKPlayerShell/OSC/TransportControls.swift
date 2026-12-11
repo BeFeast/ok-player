@@ -393,6 +393,7 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
 
     /// Starts editing with the whole number selected, so typing replaces it.
     func beginEntry() {
+        selectsOnNextClick = false
         if currentEditor() == nil { selectText(nil) } else { currentEditor()?.selectAll(nil) }
     }
 
