@@ -1,4 +1,5 @@
 use super::*;
+use okp_session::audio_settings::{AudioSettingsAction, edit_mpv_audio_settings, output_devices};
 
 pub(crate) fn settings_subtitles_page(
     parent: &gtk::ApplicationWindow,
@@ -1007,8 +1008,12 @@ pub(crate) fn connect_settings_audio_device_button(
     let selected_button = button.clone();
     let buttons = Rc::clone(buttons);
     button.connect_clicked(move |_| {
-        if with_mpv(&state, |mpv| mpv.set_audio_device(&device_name)) {
-            save_audio_device_setting(&state, &device_name, Some(status_toast.as_ref()));
+        let mut state = state.borrow_mut();
+        let action = AudioSettingsAction::SetDevice {
+            device: device_name.clone(),
+        };
+        if edit_audio_settings(&mut state, &action, &status_toast) {
+            state.pending_audio_device_restore = None;
             mark_settings_track_selected(&buttons, &selected_button);
             status_toast.show("Audio output updated");
         }
@@ -1140,28 +1145,10 @@ pub(crate) fn settings_audio_normalization_row(
     let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
-        set_settings_switch_active(button, enabled);
-
-        let (save_result, live_result) = {
-            let mut state = toggle_state.borrow_mut();
-            state.settings.set_audio_normalization_enabled(enabled);
-            let save_result = state.settings.save();
-            let live_result = state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.set_audio_normalization(enabled));
-            (save_result, live_result)
-        };
-
-        toggle_state_label.set_text(if enabled { "On" } else { "Off" });
-
-        if let Err(error) = save_result {
-            eprintln!("Failed to save audio normalization setting: {error}");
-            toggle_toast.show("Could not save audio normalization");
-        } else if let Some(Err(error)) = live_result {
-            eprintln!("Failed to update audio normalization: {error}");
-            toggle_toast.show("Could not update audio normalization");
-        } else {
+        let action = AudioSettingsAction::SetNormalization { enabled };
+        if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
+            set_settings_switch_active(button, enabled);
+            toggle_state_label.set_text(if enabled { "On" } else { "Off" });
             toggle_toast.show(if enabled {
                 "Loudness normalization on"
             } else {
@@ -1210,29 +1197,10 @@ pub(crate) fn settings_surround_downmix_row(
     let toggle_state_label = state_label.clone();
     toggle.connect_clicked(move |button| {
         let enabled = !button.has_css_class("is-active");
-        set_settings_switch_active(button, enabled);
-
-        let (save_result, live_result) = {
-            let mut state = toggle_state.borrow_mut();
-            state
-                .settings
-                .set_downmix_surround_to_stereo_enabled(enabled);
-            let save_result = state.settings.save();
-            let live_result = state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.set_downmix_surround_to_stereo(enabled));
-            (save_result, live_result)
-        };
-
-        toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
-        if let Err(error) = save_result {
-            eprintln!("Failed to save surround downmix setting: {error}");
-            toggle_toast.show("Could not save surround downmix");
-        } else if let Some(Err(error)) = live_result {
-            eprintln!("Failed to update surround downmix: {error}");
-            toggle_toast.show("Could not update surround downmix");
-        } else {
+        let action = AudioSettingsAction::SetDownmix { enabled };
+        if edit_audio_settings(&mut toggle_state.borrow_mut(), &action, &toggle_toast) {
+            set_settings_switch_active(button, enabled);
+            toggle_state_label.set_text(if enabled { "Stereo" } else { "Auto" });
             toggle_toast.show(if enabled {
                 "Surround downmix: stereo"
             } else {
@@ -1245,12 +1213,28 @@ pub(crate) fn settings_surround_downmix_row(
     row
 }
 
+fn edit_audio_settings(
+    state: &mut PlayerState,
+    action: &AudioSettingsAction,
+    status_toast: &StatusToast,
+) -> bool {
+    let PlayerState { mpv, settings, .. } = state;
+    match edit_mpv_audio_settings(settings, mpv.as_ref(), action) {
+        okp_session::protocol::DispatchResult::Applied {} => true,
+        okp_session::protocol::DispatchResult::Rejected { message, .. } => {
+            status_toast.show(&message);
+            false
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn settings_audio_device_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
     let section = settings_section("Output Device");
-    let devices = read_audio_devices(&state);
+    let devices = output_devices(state.borrow().mpv.as_ref());
     if devices.is_empty() {
         section.append(&settings_empty_state("Audio engine not ready"));
         return section;

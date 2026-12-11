@@ -54,8 +54,8 @@ use okp_core::{
     timeline_buffer, video_click, volume, window_fit, youtube_open,
 };
 use okp_mpv::{
-    AbLoopState, AudioDevice, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo,
-    Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
+    AbLoopState, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvEvent,
+    NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
 use okp_session::advanced_settings::linux_startup_options as parse_raw_mpv_config;
