@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use okp_core::m3u::{self, SaveM3uError, SavedM3u};
 use okp_core::media_formats;
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as CoreRepeatMode};
 use serde::{Deserialize, Serialize};
@@ -438,6 +439,12 @@ impl SessionPlaylist {
         &self.list
     }
 
+    /// Save the current playlist in its displayed order to the chosen local destination.
+    /// A native picker can pass a path without converting its filename to UTF-8.
+    pub fn save_m3u(&self, destination: PathBuf) -> Result<SavedM3u, SaveM3uError> {
+        m3u::save_items(destination, self.list.items())
+    }
+
     /// Whether a folder or an open's sources are being read.
     pub fn is_reading(&self) -> bool {
         self.active.is_some()
@@ -608,26 +615,20 @@ impl SessionPlaylist {
                         message: "Choose an absolute file path for the playlist.".to_owned(),
                     });
                 }
-                match okp_core::m3u::save_items(destination, self.list.items()) {
+                match self.save_m3u(destination) {
                     Ok(saved) => Step::SavedM3u { count: saved.count },
-                    Err(okp_core::m3u::SaveM3uError::Empty) => {
-                        Step::Reply(DispatchResult::Rejected {
-                            reason: RejectReason::NoActiveMedia,
-                            message: "No playlist to save".to_owned(),
-                        })
-                    }
-                    Err(okp_core::m3u::SaveM3uError::InvalidPath) => {
-                        Step::Reply(DispatchResult::Rejected {
-                            reason: RejectReason::InvalidArgument,
-                            message: "Choose a valid file path for the playlist.".to_owned(),
-                        })
-                    }
-                    Err(okp_core::m3u::SaveM3uError::Io(error)) => {
-                        Step::Reply(DispatchResult::Rejected {
-                            reason: RejectReason::Unavailable,
-                            message: format!("Could not save playlist: {error}"),
-                        })
-                    }
+                    Err(SaveM3uError::Empty) => Step::Reply(DispatchResult::Rejected {
+                        reason: RejectReason::NoActiveMedia,
+                        message: "No playlist to save".to_owned(),
+                    }),
+                    Err(SaveM3uError::InvalidPath) => Step::Reply(DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message: "Choose a valid file path for the playlist.".to_owned(),
+                    }),
+                    Err(SaveM3uError::Io(error)) => Step::Reply(DispatchResult::Rejected {
+                        reason: RejectReason::Unavailable,
+                        message: format!("Could not save playlist: {error}"),
+                    }),
                 }
             }
         }
@@ -804,7 +805,14 @@ impl SessionPlaylist {
         match command {
             Command::Open { source, .. } => {
                 if let Some(outcome) = Self::outcome_of(result) {
-                    self.followed_open(source.to_item(), outcome);
+                    // The session plays a URL without its start time (`?t=`).
+                    let item = match source.to_item() {
+                        PlaylistItem::Url(url) => {
+                            PlaylistItem::Url(okp_core::url_start::url_identity(&url))
+                        }
+                        item => item,
+                    };
+                    self.followed_open(item, outcome);
                 }
             }
             Command::Close {} => self.closed(),

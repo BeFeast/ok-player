@@ -41,6 +41,7 @@ pub mod status;
 pub mod subtitles;
 mod tracks;
 mod transport;
+pub mod url_poster;
 pub mod url_resolve;
 mod video;
 pub mod window;

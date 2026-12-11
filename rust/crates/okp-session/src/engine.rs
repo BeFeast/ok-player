@@ -582,10 +582,7 @@ impl Engine for MpvEngine {
     }
 
     fn toggle_ab_loop(&self) -> Result<AbLoopState, String> {
-        self.mpv
-            .toggle_ab_loop()
-            .map_err(|error| error.to_string())?;
-        self.mpv.ab_loop_state().map_err(|error| error.to_string())
+        crate::seek_details::toggle_mpv_ab_loop(&self.mpv).map_err(|error| error.to_string())
     }
 
     fn clear_ab_loop(&self) -> Result<AbLoopState, String> {

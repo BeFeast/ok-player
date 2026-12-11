@@ -781,35 +781,35 @@ pub(crate) fn toggle_fullscreen(window: &gtk::ApplicationWindow, state: &Rc<RefC
     }
 }
 
-pub(crate) fn toggle_ab_loop(state: &Rc<RefCell<PlayerState>>, status_toast: &Rc<StatusToast>) {
-    let was_active = state.borrow().ab_loop.is_active();
-    if state.borrow().mpv.is_none() {
+pub(crate) fn toggle_ab_loop(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    let mut state = state.borrow_mut();
+    let Some(mpv) = state
+        .mpv
+        .as_ref()
+        .filter(|_| has_loaded_media_state(&state))
+    else {
         status_toast.show("Open media first");
         return;
-    }
-    if !with_mpv(state, |mpv| mpv.toggle_ab_loop()) {
-        status_toast.show("Could not update A-B loop");
-        return;
-    }
-
-    // The `ab-loop-a`/`ab-loop-b` changes are delivered to the event pump
-    // asynchronously, so the settled endpoints — and the toast describing them —
-    // are read from the observed snapshot a beat later instead of a blocking
-    // read on the UI thread.
-    let state = Rc::clone(state);
-    let status_toast = Rc::clone(status_toast);
-    glib::timeout_add_local_once(AB_LOOP_SETTLE_DELAY, move || {
-        let ab_loop = state
-            .borrow()
-            .mpv
-            .as_ref()
-            .map(|mpv| mpv.observed_ab_loop_state())
-            .unwrap_or_default();
-        state.borrow_mut().ab_loop = ab_loop;
-        if let Some(message) = ab_loop_message(ab_loop, was_active) {
-            status_toast.show(&message);
+    };
+    let was_active = state.ab_loop.is_active();
+    match okp_session::seek_details::toggle_mpv_ab_loop(mpv) {
+        Ok(points) => {
+            state.ab_loop = points;
+            if let Some(message) = okp_core::ab_loop::format_notice(
+                okp_core::ab_loop::AbLoopPoints::new(points.a, points.b),
+                was_active,
+            ) {
+                status_toast.show(&message);
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("ab-loop-smoke: {message}");
+                }
+            }
         }
-    });
+        Err(error) => {
+            eprintln!("mpv command failed: {error}");
+            status_toast.show("Could not update A-B loop");
+        }
+    }
 }
 
 pub(crate) fn sync_ab_loop_state(state: &Rc<RefCell<PlayerState>>, has_media: bool) {
@@ -824,20 +824,6 @@ pub(crate) fn sync_ab_loop_state(state: &Rc<RefCell<PlayerState>>, has_media: bo
         AbLoopState::default()
     };
     state.borrow_mut().ab_loop = ab_loop;
-}
-
-pub(crate) fn ab_loop_message(ab_loop: AbLoopState, was_active: bool) -> Option<String> {
-    match (ab_loop.a, ab_loop.b) {
-        (Some(a), Some(b)) => Some(format!(
-            "A-B loop: {} - {}",
-            time_code::format_clock(a),
-            time_code::format_clock(b)
-        )),
-        (Some(a), None) => Some(format!("A-B loop: start at {}", time_code::format_clock(a))),
-        (None, Some(b)) => Some(format!("A-B loop: end at {}", time_code::format_clock(b))),
-        (None, None) if was_active => Some("A-B loop cleared".to_owned()),
-        _ => None,
-    }
 }
 
 pub(crate) fn apply_video_geometry_action(

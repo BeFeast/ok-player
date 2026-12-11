@@ -490,36 +490,14 @@ pub(crate) fn bookmark_row(
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
-    let mut changed = false;
-    while let Ok(event) = controls.thumbnail_events.borrow().try_recv() {
-        match event {
-            thumbnails::ThumbnailEvent::ChapterReady => {
-                changed = true;
-            }
-            thumbnails::ThumbnailEvent::HoverReady { request_key, path } => {
-                clear_hover_thumbnail_request(state, &request_key);
-                controls
-                    .seek_hover_preview
-                    .show_thumbnail_if_current(&request_key, &path);
-            }
-            thumbnails::ThumbnailEvent::HoverFailed { request_key } => {
-                clear_hover_thumbnail_request(state, &request_key);
-            }
-        }
-    }
-
-    if changed {
+    if controls.thumbnail_events.borrow().try_iter().count() > 0 {
         controls
             .side_panel_snapshot
             .replace(SidePanelSnapshot::default());
     }
-}
-
-fn clear_hover_thumbnail_request(state: &Rc<RefCell<PlayerState>>, request_key: &str) {
-    let mut state = state.borrow_mut();
-    if state.hover_thumbnail_request_key.as_deref() == Some(request_key) {
-        state.hover_thumbnail_request_key = None;
-    }
+    controls
+        .seek_hover_preview
+        .sync_frames(state.borrow().current_file.as_deref());
 }
 
 pub(crate) fn request_chapter_thumbnail_warm(
@@ -604,39 +582,19 @@ pub(crate) fn timeline_marks(
             }),
     );
 
-    let ab_start = ab_loop.a.filter(|time| time.is_finite() && *time >= 0.0);
-    let ab_end = ab_loop.b.filter(|time| time.is_finite() && *time >= 0.0);
-    match (ab_start, ab_end) {
-        (Some(a), Some(b)) if should_combine_ab_loop_marks(a, b) => marks.push(TimelineMark {
-            time: a + ((b - a) / 2.0),
-            kind: TimelineMarkKind::AbLoop,
-        }),
-        (Some(a), Some(b)) => {
-            marks.push(TimelineMark {
-                time: a,
-                kind: TimelineMarkKind::AbStart,
-            });
-            marks.push(TimelineMark {
-                time: b,
-                kind: TimelineMarkKind::AbEnd,
-            });
-        }
-        (Some(time), None) => marks.push(TimelineMark {
-            time,
-            kind: TimelineMarkKind::AbStart,
-        }),
-        (None, Some(time)) => marks.push(TimelineMark {
-            time,
-            kind: TimelineMarkKind::AbEnd,
-        }),
-        (None, None) => {}
-    }
+    use okp_core::ab_loop::{AbLoopMarkKind, AbLoopPoints};
+    use okp_session::seek_details::AbLoopView;
 
+    let view = AbLoopView::project(AbLoopPoints::new(ab_loop.a, ab_loop.b), Some(duration));
+    marks.extend(view.markers.into_iter().map(|marker| TimelineMark {
+        time: marker.time,
+        kind: match marker.kind {
+            AbLoopMarkKind::Start => TimelineMarkKind::AbStart,
+            AbLoopMarkKind::End => TimelineMarkKind::AbEnd,
+            AbLoopMarkKind::Combined => TimelineMarkKind::AbLoop,
+        },
+    }));
     marks
-}
-
-pub(crate) fn should_combine_ab_loop_marks(a: f64, b: f64) -> bool {
-    (a - b).abs() <= AB_LOOP_COMBINED_MARK_EPSILON_SECS
 }
 
 /// Whether a chapter or bookmark tick belongs on the timeline: it must be finite and
