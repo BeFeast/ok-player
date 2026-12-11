@@ -281,25 +281,28 @@ mod tests {
     fn the_entry_used_longest_ago_goes_first_past_the_limit() {
         let mut cache = ResolvedStreamCache::default();
         let url = |index: usize| format!("https://videos.example/watch/{index}");
+        // One second apart, so every entry has its own age.
         for index in 0..MAX_ENTRIES {
             cache.insert(
                 &url(index),
                 "f",
                 stream("https://cdn.example/a.mp4", None),
-                NOW,
+                NOW + index as u64,
             );
         }
+        let later = NOW + 100;
         // Touch the first so the second is now the oldest.
-        assert!(cache.get(&url(0), "f", NOW + 1).is_some());
+        assert!(cache.get(&url(0), "f", later).is_some());
         cache.insert(
             &url(MAX_ENTRIES),
             "f",
             stream("https://cdn.example/a.mp4", None),
-            NOW + 2,
+            later + 1,
         );
         assert_eq!(cache.len(), MAX_ENTRIES);
-        assert!(cache.get(&url(0), "f", NOW + 3).is_some());
-        assert!(cache.get(&url(1), "f", NOW + 3).is_none());
+        assert!(cache.get(&url(1), "f", later + 2).is_none());
+        assert!(cache.get(&url(0), "f", later + 2).is_some());
+        assert!(cache.get(&url(2), "f", later + 2).is_some());
     }
 
     #[test]
