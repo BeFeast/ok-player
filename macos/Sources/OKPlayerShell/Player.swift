@@ -847,7 +847,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if music.audioMetadata != nil { presented.video = nil }
         miniPlayer.sessionChanged(presented)
         windowBehaviour?.sessionChanged(presented, standardFrame: music.savedFrame)
-        video?.hasVideo = presented.source != nil && presented.video != nil && presented.status != .ended
+        video?.hasVideo = presented.presentsVideoFrame
         if snapshot.source == nil { upNext.hide() }
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
