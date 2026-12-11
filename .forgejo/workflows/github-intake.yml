@@ -24,23 +24,51 @@ jobs:
           FORGEJO_TOKEN: ${{ secrets.OKLABS_BOT_PAT }}
           INTAKE_GITHUB_TOKEN: ${{ secrets.INTAKE_GITHUB_TOKEN }}
         run: python3 scripts/sync-github-intake.py --apply
-      # Codex Cloud pushes its work branches (codex/*) to the GitHub copy only.
-      # The weekly push mirror deletes every GitHub branch Forgejo lacks, which
-      # would also close the Codex pull request, so copy them here first. Never
-      # deletes and never force-pushes: a branch that already diverged in
-      # Forgejo is left alone with a warning.
-      - name: Carry codex/* branches from GitHub into Forgejo
+      # Codex Cloud pushes its work branches to the GitHub copy only (named
+      # codex/<task> by default; the prefix is configurable and codex-<id> also
+      # occurs). The weekly push mirror deletes every GitHub branch Forgejo
+      # lacks, which would also close the Codex pull request, so copy them here
+      # first: every codex/* or codex-* branch, plus the head branch of any open
+      # same-repository GitHub pull request whatever its name. Never deletes and
+      # never force-pushes: a branch that diverged in Forgejo is left alone
+      # with a warning.
+      - name: Carry Codex and open-PR branches from GitHub into Forgejo
         env:
           FORGEJO_TOKEN: ${{ secrets.OKLABS_BOT_PAT }}
+          INTAKE_GITHUB_TOKEN: ${{ secrets.INTAKE_GITHUB_TOKEN }}
         run: |
           set -eu
           github=https://github.com/BeFeast/ok-player.git
           forgejo="https://oklabs-bot:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
-          git ls-remote "$github" 'refs/heads/codex/*' > github.refs
-          git ls-remote "$forgejo" 'refs/heads/codex/*' > forgejo.refs
-          sort github.refs > github.sorted
-          sort forgejo.refs > forgejo.sorted
-          comm -23 github.sorted forgejo.sorted > missing.refs
+          python3 - > wanted.names <<'PY'
+          import json, os, urllib.request
+          request = urllib.request.Request(
+              "https://api.github.com/repos/BeFeast/ok-player/pulls?state=open&per_page=100",
+              headers={"Accept": "application/vnd.github+json"},
+          )
+          token = os.environ.get("INTAKE_GITHUB_TOKEN")
+          if token:
+              request.add_header("Authorization", f"Bearer {token}")
+          with urllib.request.urlopen(request, timeout=30) as response:
+              pulls = json.load(response)
+          for pull in pulls:
+              head = pull["head"]
+              if head.get("repo") and head["repo"]["full_name"] == "BeFeast/ok-player":
+                  print(f"refs/heads/{head['ref']}")
+          PY
+          git ls-remote "$github" 'refs/heads/*' > github.refs
+          git ls-remote "$forgejo" 'refs/heads/*' > forgejo.refs
+          python3 - <<'PY'
+          wanted = set(open("wanted.names").read().split())
+          github = [line.split() for line in open("github.refs") if line.strip()]
+          forgejo = {tuple(line.split()) for line in open("forgejo.refs") if line.strip()}
+          with open("missing.refs", "w") as out:
+              for sha, ref in github:
+                  name = ref.removeprefix("refs/heads/")
+                  carry = name.startswith(("codex/", "codex-")) or ref in wanted
+                  if carry and name != "main" and (sha, ref) not in forgejo:
+                      out.write(f"{sha} {ref}\n")
+          PY
           if [ ! -s missing.refs ]; then
             echo "Forgejo already has every codex/* branch GitHub has."
             exit 0
