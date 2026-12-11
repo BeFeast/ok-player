@@ -188,9 +188,6 @@ struct State {
     user_open_serial: u64,
     /// Shared replay-cache policy, storage, background downloads, and coverage.
     replay_cache: SessionReplayCache,
-    /// The open being dispatched is a History reopen (`HistoryAction::Open`): only
-    /// such an open plays a URL from the replay cache, as on Linux.
-    open_from_history: bool,
     /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
     replay_engine_path: Option<PathBuf>,
     /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
@@ -540,7 +537,6 @@ impl Session {
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
                 user_open_serial: 0,
-                open_from_history: false,
                 replay_cache: SessionReplayCache::new(
                     cache_dir.clone(),
                     replay_cache_enabled,
@@ -918,10 +914,7 @@ impl Session {
                     audio_track: None,
                     subtitle_track: None,
                 };
-                state.open_from_history = true;
-                let result = state.dispatch_player(engine, &open);
-                state.open_from_history = false;
-                result
+                state.dispatch_player(engine, &open)
             }
             Route::History(action) => {
                 let result = match action {
@@ -3647,7 +3640,6 @@ impl State {
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
         let mut replay_format_selector: Option<String> = None;
         let is_private = self.history.is_private();
-        let from_history = self.open_from_history;
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -3671,12 +3663,11 @@ impl State {
                     let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
-                    // Only a History reopen plays the saved replay (Linux
-                    // `load_history_url`); any other open streams the URL.
-                    if from_history
-                        && !is_private
+                    // Any open of a page saved before plays the saved copy: History,
+                    // Open URL, a browser handoff or an `ok-player://` link alike.
+                    if !is_private
                         && let Some(cached) =
-                            replay_cache.history_replay(location, selector.as_deref())
+                            replay_cache.open_replay(location, selector.as_deref())
                     {
                         url_resolver.cancel();
                         match engine.forward_cached_replay(&cached.path, *resume_from) {
@@ -7770,8 +7761,8 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             );
             assert_eq!(downloads(&log), vec![url_a.clone()]);
 
-            // Opening clip-a again any other way than from History streams it, as on
-            // Linux: the saved copy is left alone and nothing is downloaded again.
+            // Opening clip-a again through Open URL (not History) plays the saved
+            // copy too: any open of a page saved before starts from disk.
             let _ = session.dispatch(&Command::Close {});
             let forwarded_before_plain = lock(&handle.forwarded).len();
             assert!(matches!(
@@ -7780,14 +7771,13 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
             ));
             let opened_plain = forwarded_open_after(&handle, forwarded_before_plain)
                 .expect("a plain reopen reaches the engine");
-            assert_eq!(opened_plain.kind, SourceKind::Url);
-            assert_eq!(opened_plain.location, url_a);
+            assert_eq!(opened_plain.kind, SourceKind::Local);
             let plain_view = replay_query(&session);
-            assert_ne!(
+            assert_eq!(
                 plain_view.active_source_state,
                 ReplayCacheSourceState::PlayingCached
             );
-            assert_eq!(plain_view.pinned_count, 0);
+            assert_eq!(plain_view.pinned_count, 1);
             play_loaded(&handle, 2);
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
             thread::sleep(Duration::from_millis(80));
