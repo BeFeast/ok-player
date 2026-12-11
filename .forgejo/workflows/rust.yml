@@ -120,14 +120,19 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 -c clippy -c rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Cache Cargo dependencies and build outputs
-        uses: https://code.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # One cache entry per toolchain and lock file, written only by main. Keying on
+      # the ref gave every pull request its own 2-3 GB entry; pull requests now
+      # restore main's entry and never save.
+      - name: Restore Cargo dependencies and build outputs
+        id: cargo-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-${{ github.ref }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-
 
       - name: Forgejo declaration reader tests
         run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
@@ -315,3 +320,13 @@ jobs:
       # progress window cancels a hanging download and leaves nothing behind.
       - name: Save video downloads through the session worker
         run: ./scripts/smoke-linux-save-video-session.sh
+
+      - name: Save Cargo dependencies and build outputs
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

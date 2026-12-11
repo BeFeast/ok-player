@@ -49,7 +49,11 @@ permissions:
 jobs:
   bridge:
     name: Apple Silicon app (GitHub-hosted)
-    runs-on: ubuntu-latest
+    # The job only waits for a GitHub-hosted run, so it does not need a build slot.
+    # The repository variable MAC_CI_BRIDGE_RUNNER names a cheap polling label (host
+    # runner with Python, Git and Node); unset, it stays on ubuntu-latest. Manual runs,
+    # which can publish a Beta with sudo-installed packages, always stay on ubuntu-latest.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 75
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
@@ -118,4 +122,4 @@ jobs:
           name: macos-player-${{ env.HEAD_SHA }}
           path: mac-ci-artifact/
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 3
