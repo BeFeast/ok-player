@@ -51,6 +51,7 @@ final class TrackPanel: PalettePanel {
         let heading = kind == .audio ? "Audio" : "Subtitles"
         let kindChanged = title.stringValue != heading
         subtitleList = kind == .subtitle
+        scroll.alignsRows = subtitleList
         if subtitleList && hint == nil {
             let label = NSTextField(labelWithString: "Scroll for more")
             label.alignment = .center
@@ -198,10 +199,22 @@ final class TrackPanel: PalettePanel {
 }
 
 private final class TrackPanelScrollView: NSScrollView {
+    var alignsRows = false
+    private lazy var wheelIdle = MainQueueHideTimer()
+
     override func scrollWheel(with event: NSEvent) {
         super.scrollWheel(with: event)
-        // Wheels without gesture phases do not send didEndLiveScroll.
-        if event.phase.isEmpty && event.momentumPhase.isEmpty { superview?.needsLayout = true }
+        guard alignsRows else { return }
+        // Phase-less wheels can send many precise deltas for one gesture.
+        // Align once after the burst. AppKit signals the end of phased gestures.
+        if event.phase.isEmpty && event.momentumPhase.isEmpty {
+            wheelIdle.schedule(after: 0.15) { [weak self] in
+                guard let self, self.alignsRows else { return }
+                self.superview?.needsLayout = true
+            }
+        } else {
+            wheelIdle.cancel()
+        }
     }
 }
 
