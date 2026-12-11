@@ -67,6 +67,32 @@ fn carry_out(playlist: &mut SessionPlaylist, step: Step) -> Option<PlaylistItem>
 }
 
 #[test]
+fn save_m3u_writes_the_live_playlist_in_display_order() {
+    let folder = tempfile::tempdir().expect("save directory");
+    let destination = folder.path().join("Queue");
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    assert_eq!(
+        queue(
+            &mut playlist,
+            Some(&current),
+            vec![clip()],
+            QueueMode::Append
+        ),
+        applied()
+    );
+
+    let saved = playlist
+        .save_m3u(destination)
+        .expect("save the current playlist");
+    assert_eq!(saved.path, folder.path().join("Queue.m3u"));
+    assert_eq!(saved.count, 2);
+    assert_eq!(
+        read_m3u(&saved.path).expect("read the saved playlist"),
+        vec![local("/media/current.mkv"), clip()]
+    );
+}
+
+#[test]
 fn appended_url_is_reached_by_auto_advance() {
     let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
 

@@ -17,6 +17,8 @@
 # Negative control: OKP_SMOKE_CONTROL=paused pauses playback through MPRIS before the
 # measurement. The surface keeps repainting, but never at a new position, so the smoke must
 # fail with "Expected video frames". The release gate runs it and requires that failure.
+# OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS additionally bounds time between GTK state polls after warm-up.
+# OKP_SMOKE_CONTROL=main-loop-block injects a 2 s GTK thread delay after warm-up to test that check.
 set -euo pipefail
 
 image="$(realpath "${1:?usage: smoke-linux-appimage.sh <AppImage> <video> <evidence-dir>}")"
@@ -91,11 +93,17 @@ print(len(positions))
 PY
 export OKP_SURFACE_FRAMES="$work/surface-frames.py"
 
+if [[ "${OKP_SMOKE_CONTROL:-}" == main-loop-block ]]; then
+  cc -shared -fPIC "$(dirname "$0")/tests/gtk-main-loop-block.c" -ldl -o "$work/main-loop-block.so"
+  export OKP_SMOKE_BLOCK_PRELOAD="$work/main-loop-block.so" OKP_SMOKE_BLOCK_ARM="$work/arm-main-loop-block"
+  export OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS="${OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS:-1000}"
+fi
+
 dbus-run-session -- bash -s -- "$image" "$media" "$evidence" <<'SMOKE'
 set -euo pipefail
 image=$1 media=$2 evidence=$3
 deadline_s=${OKP_SMOKE_SURFACE_DEADLINE_S:-30}
-"$image" "$media" >"$evidence/app.log" 2>&1 &
+LD_PRELOAD="${OKP_SMOKE_BLOCK_PRELOAD:-${LD_PRELOAD:-}}" "$image" "$media" >"$evidence/app.log" 2>&1 &
 app_pid=$!
 trap 'swaymsg -q "[app_id=com.befeast.okplayer] kill" 2>/dev/null || true; kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
 
@@ -162,6 +170,9 @@ fi
 # 2. Steady state: playback and the surface both advance over the same 4 s.
 window_start="$(monotonic_ns)"
 start_position="$(position)"
+if [[ -n "${OKP_SMOKE_BLOCK_ARM:-}" ]]; then
+  touch "$OKP_SMOKE_BLOCK_ARM"
+fi
 sleep 4
 end_position="$(position)"
 window_end="$(monotonic_ns)"
@@ -172,6 +183,30 @@ steady="$(surface_frames "$window_start" "$window_end")"
 keep_presentation_log
 printf 'position_us_start=%s\nposition_us_end=%s\nwarmup_frames=%s\nwarmup_s=%s\nsteady_frames=%s\n' \
   "$start_position" "$end_position" "$warmup" "$warmup_s" "$steady" | tee "$evidence/playback.txt"
+if [[ -n "${OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS:-}" ]]; then
+  python3 - "$evidence/presentation.jsonl" "$window_start" "$window_end"     "$OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS" <<'PYTHON' | tee "$evidence/main-loop.txt"
+import json
+import sys
+from pathlib import Path
+
+log, start, end, limit = sys.argv[1:]
+start, end, limit = int(start), int(end), int(limit)
+# "playback" is sampled on the GTK state poll. Require these ticks even if no
+# explicit state-poll-gap record made it out of a wedged application's log.
+ticks = {start, end}
+for line in Path(log).read_bytes().splitlines(keepends=True):
+    if not line.endswith(b"\n"):
+        break
+    event = json.loads(line)
+    if event.get("event") == "playback" and start < event["monotonic_ns"] < end:
+        ticks.add(event["monotonic_ns"])
+ticks = sorted(ticks)
+longest_ms = max(b - a for a, b in zip(ticks, ticks[1:])) / 1_000_000
+print(f"longest_gtk_poll_gap_ms={longest_ms:.1f}")
+if longest_ms > limit:
+    sys.exit(f"GTK main-loop poll gap was {longest_ms:.1f} ms, limit {limit} ms")
+PYTHON
+fi
 if (( end_position - start_position < 1000000 )); then
   echo "Expected playback to advance by 1 s in 4 s, it advanced $(( (end_position - start_position) / 1000 )) ms"
   exit 1

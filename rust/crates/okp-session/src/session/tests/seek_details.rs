@@ -319,7 +319,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
     let decode_count_worker = Arc::clone(&decode_count);
 
     session.set_preview_decoder(
-        Arc::new(move |path, time| {
+        move |path, time| {
             let n = decode_count_worker.fetch_add(1, Ordering::SeqCst);
             let _ = started_tx.send((path.to_owned(), time));
             if n == 0 || n == 2 {
@@ -327,7 +327,7 @@ fn seek_preview_coalesces_hovers_rejects_stale_source_and_degrades_for_streams()
             }
             let tag = (time.round() as u8).saturating_add(10);
             Some(vec![tag; PREVIEW_FRAME_BYTES])
-        }),
+        },
         8,
     );
 

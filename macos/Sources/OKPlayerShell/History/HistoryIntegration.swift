@@ -343,8 +343,8 @@ extension HistoryIntegration {
     convenience init(app: PlayerApp) {
         let noSession = DispatchResult.rejected(reason: .noActiveMedia, message: "There is no playback session.")
         let config = app.verification?.config(shellCommands: []) ?? SessionConfig.forApp()
-        let posterDirectory = app.smoke ? nil : URL(fileURLWithPath: config.cacheDir, isDirectory: true)
-            .appendingPathComponent("history-posters-v1", isDirectory: true)
+        let cacheDirectory = app.smoke ? nil : URL(fileURLWithPath: config.cacheDir, isDirectory: true)
+        let posterDirectory = cacheDirectory?.appendingPathComponent("history-posters-v1", isDirectory: true)
         self.init(session: HistorySessionLink(query: { [weak app] query in app?.client?.query(query) },
                                               dispatch: { [weak app] command in app?.client?.dispatch(command) ?? noSession }),
                   open: { [weak app] source, resumeFrom in
@@ -355,7 +355,7 @@ extension HistoryIntegration {
                   openFile: { [weak app] in app?.openFile() },
                   openURL: { [weak app] in MainActor.assumeIsolated { app?.openURLSheet() } },
                   openSettings: { [weak app] in app?.showSettings() },
-                  posters: HistoryPosters(directory: posterDirectory,
+                  posters: HistoryPosters(directory: posterDirectory, urlPosterRoot: cacheDirectory,
                                           canDecode: app.verification?.control != "history_poster_disabled"),
                   pageSize: app.verification?.scenarioID == "history-page" ? VerificationOptions.historyPageSize : 24,
                   reveal: { [weak app] url in
