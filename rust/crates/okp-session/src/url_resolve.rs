@@ -606,13 +606,9 @@ impl SessionUrlResolver {
         let worker = thread::Builder::new()
             .name("okp-youtube-guest".to_owned())
             .spawn(move || {
+                // The stream is checked alongside its playback
+                // ([`Self::begin_guest_playback`]), not before it.
                 let candidate = resolve(&job.original_url, &control)
-                    .filter(|stream| {
-                        let playable =
-                            !control.is_cancelled() && youtube_access::probe_guest_stream(stream);
-                        okp_core::open_trace::mark(&format!("guest probe playable={playable}"));
-                        playable
-                    })
                     .filter(|_| !control.is_cancelled())
                     .map(|stream| GuestCandidate {
                         finished: Instant::now(),
@@ -983,6 +979,11 @@ impl SessionUrlResolver {
             format: candidate.job.format.clone(),
             guest: true,
         });
+        self.check_alongside(self.generation, &candidate.stream, |stream| {
+            let check = youtube_access::check_guest_stream(stream);
+            okp_core::open_trace::mark(&format!("guest stream check {check:?}"));
+            check
+        });
         completion(self.generation, &candidate.job, Ok(candidate.stream))
     }
 
@@ -1002,13 +1003,24 @@ impl SessionUrlResolver {
         if job.video_id.is_none() {
             return;
         }
+        self.check_alongside(generation, stream, youtube_access::probe_stream);
+    }
+
+    /// Check `stream` on a worker while it plays; [`Self::take_refused`]
+    /// reports a refusal.
+    fn check_alongside(
+        &self,
+        generation: u64,
+        stream: &ResolvedUrlStream,
+        check: fn(&ResolvedUrlStream) -> StreamCheck,
+    ) {
         let stream = stream.clone();
         let inbox = Arc::clone(&self.check_inbox);
         let notify = Arc::clone(&self.notify);
         let _ = thread::Builder::new()
             .name(format!("okp-stream-check-{generation}"))
             .spawn(move || {
-                let check = youtube_access::probe_stream(&stream);
+                let check = check(&stream);
                 *inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, check));
@@ -1438,7 +1450,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
     }
 
     #[test]
-    fn extractor_failure_leaves_the_guest_race_open_until_the_probe_finishes() {
+    fn extractor_failure_waits_for_the_guest_and_a_refused_guest_stream_reopens() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race-extractor-error");
         let executable = directory.path().join("yt-dlp");
         fs::write(
@@ -1448,7 +1460,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let url = "https://www.youtube.com/watch?v=fixture0001";
-        for (status, guest_wins) in [(206, true), (503, false)] {
+        for (status, refused) in [(206, false), (503, true)] {
             let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
             let stream = guest_fixture(url, status);
             let confirmed_extractor_failure = Arc::new(AtomicBool::new(false));
@@ -1463,13 +1475,20 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             wait_for(|| resolver.inbox.lock().unwrap().is_some().then_some(()));
             assert!(
                 resolver.poll().is_none(),
-                "the guest probe is still in flight"
+                "the guest lane is still in flight"
             );
             assert!(resolver.is_resolving());
             confirmed_extractor_failure.store(true, Ordering::Release);
 
+            // The guest stream plays at once; its check runs alongside.
             let result = wait_for(|| resolver.poll()).outcome;
-            assert_eq!(result.is_ok(), guest_wins);
+            assert_eq!(result.unwrap().title.as_deref(), Some("Guest"));
+            wait_for(|| resolver.check_inbox.lock().unwrap().is_some().then_some(()));
+            assert_eq!(
+                resolver.take_refused().as_deref(),
+                refused.then_some(url),
+                "audio status {status}"
+            );
         }
     }
 

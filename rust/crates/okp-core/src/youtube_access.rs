@@ -531,14 +531,21 @@ pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
         .map_or(StreamCheck::Served, StreamCheck::Refused)
 }
 
-/// A speculative guest stream may win only when both media requests succeed.
+/// A guest stream stays only when both media requests succeed; it is checked
+/// alongside its playback, and anything else (a refusal, an error status, a
+/// network failure, a missing audio URL) hands the open to the extractor.
 #[must_use]
-pub fn probe_guest_stream(stream: &ResolvedUrlStream) -> bool {
-    let statuses = probe_statuses(stream, Duration::from_millis(1_200));
-    statuses.len() == 2
-        && statuses
-            .iter()
-            .all(|status| matches!(status, Some(200 | 206)))
+pub fn check_guest_stream(stream: &ResolvedUrlStream) -> StreamCheck {
+    let statuses = probe_statuses(stream, Duration::from_secs(3));
+    if statuses.len() != 2 {
+        return StreamCheck::Refused(0);
+    }
+    statuses
+        .into_iter()
+        .find(|status| !matches!(status, Some(200 | 206)))
+        .map_or(StreamCheck::Served, |status| {
+            StreamCheck::Refused(status.unwrap_or(0))
+        })
 }
 
 fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u16>> {
