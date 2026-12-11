@@ -1,3 +1,4 @@
+import COKPCore
 import Foundation
 
 // The transport controls' behaviour as plain types, so XCTest covers it without
@@ -268,5 +269,35 @@ final class AutoHide {
         guard revealed != value else { return }
         revealed = value
         onChange?(value)
+    }
+}
+
+/// The exact-volume field's text: a plain decimal number, with the `%` unit
+/// drawn beside the field rather than inside it. The input rules are okp-core's
+/// (`volume::sanitize_entry`, `volume::parse_readout`); this only carries them
+/// across the C ABI.
+enum VolumeEntry {
+    /// The session's readout split into the editable number and its unit:
+    /// `"54.7%"` is `("54.7", "%")`; `"Muted"` has no unit.
+    static func display(_ readout: String) -> (number: String, unit: String) {
+        readout.hasSuffix("%") ? (String(readout.dropLast()), "%") : (readout, "")
+    }
+
+    /// What typing or pasting `text` leaves in the field.
+    static func sanitize(_ text: String) -> String {
+        text.withCString { pointer in
+            let needed = okp_volume_entry_sanitize(pointer, nil, 0)
+            guard needed > 0 else { return "" }
+            var buffer = [CChar](repeating: 0, count: Int(needed))
+            _ = okp_volume_entry_sanitize(pointer, &buffer, UInt(buffer.count))
+            return String(cString: buffer)
+        }
+    }
+
+    /// The level a committed entry asks for, clamped to the volume range; `nil`
+    /// for an entry that is not a number.
+    static func level(_ text: String) -> Double? {
+        var value = 0.0
+        return text.withCString { okp_volume_entry_level($0, &value) } ? value : nil
     }
 }

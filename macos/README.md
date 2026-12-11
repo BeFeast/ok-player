@@ -780,14 +780,35 @@ The wider codec/display/audio acceptance matrix remains tracked in issue #348.
 
 ## ZIP updates
 
-Open Settings → Updates to select Beta or Stable, check for a release, or
-install and relaunch. Automatic checks run on launch and activation (at most
-once per five minutes) and every 28–30 minutes. The Mac publication currently
-advances Beta. An absent Stable manifest is reported as a check failure.
+Open Settings → Updates to select Beta or Stable, check for a release, and
+choose one of three update modes (okp-core `signed_update_state` owns all of them):
+
+- **Background** (default): checks on launch, on activation and every 28–30
+  minutes, at most once per five minutes across all three. A newer build is
+  downloaded and verified in the background; Settings then shows "Update ready"
+  with **Restart Now**. Nothing is installed until that click: quitting or
+  reopening the app leaves the installed copy as it is, and the staged download
+  is discarded.
+- **Ask**: the same checks; a newer build shows **Download Update**.
+- **Off**: no automatic checks. **Check for Updates** still finds and offers a build.
+
+**Restart Now** first asks the updater to check the signed channel again. Only
+when the channel still points at exactly the staged build does the app quit and
+the updater install it. If the build was replaced or withdrawn, the stage is
+dropped and the app checks again. If the check cannot complete (offline), the
+app stays open and keeps the stage. Quitting during a download cancels it.
+A newer build found while one is staged replaces the staged one. The earlier
+"Automatic checks" switch carries over: on becomes Background, off becomes Off.
+The Mac publication currently advances Beta. An absent Stable manifest is
+reported as a check failure.
 
 In-app installation is available for an identity-signed `~/Applications/OK Player.app`.
-Install the updater-capable ZIP there once. Settings also links to the verified
-download for manual installation. A build signed with the existing persistent
+Install the updater-capable ZIP there once. Every other copy, including a build
+signed ad hoc, shows "manual updates" and links to the verified download.
+`scripts/build-macos-preview.sh` stamps `OKPUpdateSigningMode` from the identity
+that signs the app and runs `scripts/check-macos-update-bundle.py` on the
+finished ZIP; the Beta publisher refuses any ZIP that check would not pass as
+self-signed. A build signed with the existing persistent
 certificate keeps bundle identity `uk.oklabs.ok-player` and the designated
 requirement covered by existing macOS access grants.
 
