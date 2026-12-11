@@ -251,6 +251,56 @@ final class ZipUpdateTests: XCTestCase {
         XCTAssertFalse(updates.view.canRestart)
     }
 
+    func testTheFirstAttemptsTimerDoesNotEndASecondAttempt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // First Restart Now: `retry` at once. Second: answered after 2.5 s, which
+        // is after the first attempt's 2 s timer and before the second's.
+        let updates = try scriptedUpdates(
+            #"echo ready; read -r a; echo "retry Offline"; read -r b; sleep 2.5; echo withdrawn; read -r c"#,
+            root: root)
+        updates.confirmationTimeout = 2
+        updates.check()
+        spin { updates.view.phase == .ready }
+        updates.restart()
+        spin { updates.view.phase == .ready && updates.view.problem != nil }
+        XCTAssertEqual(updates.view.problem, "Could not confirm the update. Offline")
+        spin(until: { false }, timeout: 1)
+        updates.restart()
+        XCTAssertEqual(updates.view.phase, .confirming)
+        // The first timer fires about 1 s into the second attempt.
+        spin(until: { false }, timeout: 1.5)
+        XCTAssertEqual(updates.view.phase, .confirming, "the first attempt's timer ended the second")
+        // The second attempt ends with its own answer: the withdrawal (which
+        // then checks again), not a timeout.
+        var notices: [String] = []
+        updates.notice = { notices.append($0) }
+        spin { updates.view.phase != .confirming }
+        XCTAssertNotEqual(updates.view.phase, .installFailed)
+        XCTAssertEqual(notices.first, "Build 42.8 was withdrawn. OK Player stays on this version.")
+    }
+
+    func testTimeoutClosesTheUpdatersInputSoItCanRemoveItsStage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stage = root.appendingPathComponent("stage")
+        // Like okp-updater: the stage exists until stdin closes, then it is removed.
+        // The re-check never answers. Cleanup takes a moment after EOF, so an
+        // immediate SIGTERM would leave the stage behind.
+        let updates = try scriptedUpdates(
+            #"mkdir -p '\#(stage.path)'; echo ready; read -r command; read -r none; sleep 0.5; rm -rf '\#(stage.path)'"#,
+            root: root)
+        updates.confirmationTimeout = 1
+        updates.cleanupGrace = 5
+        updates.check()
+        spin { updates.view.phase == .ready }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+        updates.restart()
+        spin { updates.view.phase == .installFailed }
+        spin { !FileManager.default.fileExists(atPath: stage.path) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+    }
+
     func testRetryFromALiveUpdaterKeepsTheStage() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

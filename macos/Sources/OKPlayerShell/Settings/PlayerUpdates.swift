@@ -54,6 +54,10 @@ final class PlayerUpdates {
     /// How long Restart Now waits for the updater's verdict. Generous: the updater
     /// fetches and verifies the signed channel again.
     var confirmationTimeout: TimeInterval = 120
+    /// After a timeout the updater gets this long to remove its stage on EOF
+    /// before it is terminated.
+    var cleanupGrace: TimeInterval = 5
+    private var confirmationAttempt = 0
 
     init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
          makeState: (ZipUpdateConfiguration) -> ZipUpdateState? = ZipUpdatesBridge.init(configuration:)) {
@@ -266,23 +270,30 @@ final class PlayerUpdates {
             return
         }
         confirming = helper
+        // Each attempt owns its timer: after a `retry`, the next Restart Now uses
+        // the same updater, and the earlier timer must not end it.
+        confirmationAttempt += 1
+        let attempt = confirmationAttempt
         DispatchQueue.global(qos: .userInitiated).async {
             let reply = Self.readLine(helper.output)
             DispatchQueue.main.async { [weak self] in self?.finishConfirmation(reply, helper) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTimeout) { [weak self] in
-            self?.confirmationTimedOut(helper)
+            self?.confirmationTimedOut(helper, attempt: attempt)
         }
     }
 
-    /// No verdict in time: stop the updater without `commit`, so it installs
-    /// nothing, and let okp-core drop the stage.
-    private func confirmationTimedOut(_ helper: Helper) {
-        guard confirming === helper else { return }
+    /// No verdict in time: close the updater's input without `commit`. It then
+    /// removes its stage and exits, installing nothing; it is terminated only if
+    /// it is still running after a grace period. okp-core drops the stage.
+    private func confirmationTimedOut(_ helper: Helper, attempt: Int) {
+        guard confirming === helper, confirmationAttempt == attempt else { return }
         confirming = nil
         staged = nil
         helper.discard()
-        helper.process.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + cleanupGrace) {
+            if helper.process.isRunning { helper.process.terminate() }
+        }
         dispatch("stage_lost", ["detail": "The updater did not answer in time."])
     }
 

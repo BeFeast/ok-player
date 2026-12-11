@@ -95,7 +95,8 @@ pub fn run() -> Result<()> {
     let payload = feed.stage(&release, staging.path())?;
     let prepared = old.prepare(&payload, &release)?;
     // From here the player's commands decide; closing stdin no longer aborts at once.
-    *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) = Stage::Staged;
+    *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) =
+        Stage::Staged(staging.path().to_owned());
     println!("ready");
     io::stdout().flush()?;
     loop {
@@ -151,11 +152,15 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// What closing stdin means: before the stage is complete the player has gone,
-/// so the helper removes its staging directory and stops at once.
+/// What closing stdin means. Until the player authorizes the install (`commit`,
+/// or the first-generation `relaunch`), it has gone or given up: the helper stops
+/// any tool it runs, removes its staging directory and exits at once, even while
+/// a download or the channel re-check is still in flight. After that, the main
+/// thread owns the install.
 enum Stage {
     Preparing(Option<PathBuf>),
-    Staged,
+    Staged(PathBuf),
+    Committed,
 }
 
 /// Read the player's commands on a separate thread, so that its exit (stdin
@@ -169,13 +174,27 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
         loop {
             let mut line = String::new();
             if matches!(input.read_line(&mut line), Ok(count) if count > 0) {
-                if sender.send(line.trim_end().to_owned()).is_err() {
+                let command = line.trim_end();
+                if command == "commit" || command == "relaunch" {
+                    // Mark the authorization before the main thread can see it,
+                    // so a close right after it cannot discard the stage.
+                    let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                    if matches!(*stage, Stage::Staged(_)) {
+                        *stage = Stage::Committed;
+                    }
+                }
+                if sender.send(command.to_owned()).is_err() {
                     return;
                 }
                 continue;
             }
             let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Stage::Preparing(path) = &*stage {
+            let path = match &*stage {
+                Stage::Preparing(path) => path.as_deref(),
+                Stage::Staged(path) => Some(path.as_path()),
+                Stage::Committed => None,
+            };
+            if !matches!(*stage, Stage::Committed) {
                 // Stop any tool still writing into the stage, then remove it.
                 let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
                 for &pid in children.iter() {

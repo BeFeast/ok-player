@@ -256,12 +256,20 @@ int main(void) {
         release = self.release()
         player, helper = self.stage(release)
         self.assertEqual(helper.stdout.readline(), "ready\n")
-        self.server.manifest_delay = 2
+        # The re-check hangs; the player (or its confirmation timeout) gives up.
+        self.server.manifest_delay = 20
+        self.server.block_on_close = False
         helper.stdin.write("confirm\n")
+        helper.stdin.flush()
+        time.sleep(0.5)
+        self.assertEqual(len(self.stages()), 1)
+        started = time.monotonic()
         helper.stdin.close()
         player.terminate()
         player.wait(timeout=5)
-        self.assert_untouched(helper, within=30)
+        # The stage goes at once, without waiting for the stalled check.
+        self.assert_untouched(helper, within=5)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_failed_recheck_keeps_the_stage_and_waits_for_another_request(self):
         release = self.release()
