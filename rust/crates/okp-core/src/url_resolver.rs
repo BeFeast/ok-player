@@ -944,7 +944,10 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
     // YouTube's bot wall: "Sign in to confirm you're not a bot" (with a straight
     // or a typographic apostrophe). It is not an outdated extractor: the
     // recovery chain in `youtube_access` answers it.
-    if lower.contains("not a bot") {
+    if stderr.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("ERROR: [youtube") && line.to_ascii_lowercase().contains("not a bot")
+    }) {
         return UrlResolveError::BotWall {
             detail: summary,
             tried: Vec::new(),
@@ -1602,6 +1605,12 @@ mod tests {
                 .message
                 .contains("OK Player tried the current yt-dlp")
         );
+        // Only YouTube's own error line counts, not the phrase elsewhere.
+        let elsewhere = classify_yt_dlp_stderr(
+            "ERROR: [generic] x: this page says you are not a bot\n",
+            Some(1),
+        );
+        assert!(!matches!(elsewhere, UrlResolveError::BotWall { .. }));
         // An age gate is not the bot wall.
         let age = classify_yt_dlp_stderr(
             "ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate\n",

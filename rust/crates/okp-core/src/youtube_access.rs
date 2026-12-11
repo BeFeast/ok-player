@@ -117,12 +117,26 @@ impl PoToken {
         let safe = is_safe_token(&self.content_token)
             && is_video_id(&self.video_id)
             && self.session_token.as_deref().is_none_or(is_safe_token)
-            && self.visitor_data.as_deref().is_none_or(is_safe_token);
+            && self
+                .visitor_data
+                .as_deref()
+                .is_none_or(is_safe_visitor_data);
         safe.then_some(self)
     }
 }
 
+/// A token is base64url, with `=` padding at most.
 fn is_safe_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .trim_end_matches('=')
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Visitor data is URL-encoded base64 (`…%3D%3D`): the token alphabet plus `%`.
+fn is_safe_visitor_data(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 4096
         && value

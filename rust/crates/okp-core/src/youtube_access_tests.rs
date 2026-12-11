@@ -99,6 +99,14 @@ fn a_po_token_that_could_inject_extractor_args_is_refused() {
     assert!(token("abc;player_client=all", None).validated().is_none());
     assert!(token("abc,web.gvs+x", None).validated().is_none());
     assert!(token("", None).validated().is_none());
+    assert!(
+        token("abc%3Bx", None).validated().is_none(),
+        "no percent escapes in a token"
+    );
+    assert!(
+        token("a=b", None).validated().is_none(),
+        "= only as trailing padding"
+    );
     let mut bad_visitor = token("abc", None);
     bad_visitor.visitor_data = Some("x;cookies=y".to_owned());
     assert!(bad_visitor.validated().is_none());
