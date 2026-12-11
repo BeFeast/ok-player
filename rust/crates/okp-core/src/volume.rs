@@ -113,6 +113,39 @@ pub fn parse_readout(text: &str) -> Option<f64> {
         .map(clamp_level)
 }
 
+/// Digits an exact-volume entry keeps before and after its decimal separator.
+pub const ENTRY_INTEGER_DIGITS: usize = 3;
+pub const ENTRY_FRACTION_DIGITS: usize = 2;
+
+/// What typing or pasting `text` leaves in an exact-volume field: ASCII digits and
+/// one decimal separator (`,` reads as `.`), at most three digits before it and
+/// two after. Everything else, `%` included, is dropped; the unit is drawn beside
+/// the field. [`parse_readout`] reads the result.
+pub fn sanitize_entry(text: &str) -> String {
+    let (mut integer, mut fraction) = (String::new(), String::new());
+    let mut separated = false;
+    for character in text.chars() {
+        match character {
+            '.' | ',' => separated = true,
+            digit if digit.is_ascii_digit() => {
+                if separated {
+                    if fraction.len() < ENTRY_FRACTION_DIGITS {
+                        fraction.push(digit);
+                    }
+                } else if integer.len() < ENTRY_INTEGER_DIGITS {
+                    integer.push(digit);
+                }
+            }
+            _ => {}
+        }
+    }
+    if separated {
+        format!("{integer}.{fraction}")
+    } else {
+        integer
+    }
+}
+
 /// Reconcile an asynchronously observed engine level with the latest UI projection.
 /// Older observations are ignored until mpv publishes the projected value, preventing
 /// rapid nudges from re-basing on a stale poll snapshot.
@@ -190,6 +223,23 @@ mod tests {
         assert_eq!(parse_readout(" 132 "), Some(130.0));
         assert_eq!(parse_readout("loud"), None);
         assert_eq!(parse_readout("NaN"), None);
+    }
+
+    #[test]
+    fn entry_keeps_only_a_bounded_decimal_number() {
+        assert_eq!(sanitize_entry("10dsd0"), "100");
+        assert_eq!(sanitize_entry("54,7"), "54.7");
+        assert_eq!(sanitize_entry("5.4.3"), "5.43");
+        assert_eq!(sanitize_entry("12345"), "123");
+        assert_eq!(sanitize_entry("99.555"), "99.55");
+        assert_eq!(sanitize_entry("-5%"), "5");
+        assert_eq!(sanitize_entry("Muted"), "");
+        assert_eq!(sanitize_entry("٣"), "", "only ASCII digits");
+        assert_eq!(parse_readout(&sanitize_entry("4x2,5")), Some(42.5));
+        assert_eq!(parse_readout(&sanitize_entry(".5")), Some(0.5));
+        assert_eq!(parse_readout(&sanitize_entry("70.")), Some(70.0));
+        assert_eq!(parse_readout(&sanitize_entry(".")), None);
+        assert_eq!(parse_readout(&sanitize_entry("loud")), None);
     }
 
     #[test]
