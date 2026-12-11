@@ -13,7 +13,9 @@ fn since_process() -> u128 {
     PROCESS.get_or_init(Instant::now).elapsed().as_millis()
 }
 
-fn enabled() -> bool {
+/// Whether the trace is on for this process.
+#[must_use]
+pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("OKP_OPEN_TRACE").is_some())
 }

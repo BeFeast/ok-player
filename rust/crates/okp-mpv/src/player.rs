@@ -1625,7 +1625,13 @@ impl Mpv {
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
         }
-        let warning_level = CString::new("warn").expect("static log level has no nul");
+        // The open trace also wants libmpv's verbose stream and network lines.
+        let level = if okp_core::open_trace::enabled() {
+            "v"
+        } else {
+            "warn"
+        };
+        let warning_level = CString::new(level).expect("static log level has no nul");
         check(unsafe {
             ffi::mpv_request_log_messages(self.handle.as_ptr(), warning_level.as_ptr())
         })?;
