@@ -34,7 +34,6 @@ use okp_core::player_commands::{
     PlayerCommandMenuPage, PlayerCommandSurface, ResolvedPlayerCommand,
 };
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode};
-use okp_core::raw_mpv_config::parse_raw_mpv_config;
 use okp_core::settings::{AppearanceTheme, HistoryRetention, UpdateChannel};
 use okp_core::settings_navigation::{SETTINGS_RAIL_ORDER, SettingsPage, search_settings};
 use okp_core::shortcuts::{
@@ -59,6 +58,7 @@ use okp_mpv::{
     Mpv, MpvEvent, NativeWaylandDisplay, PlaybackState, Track, TrackKind, VideoDimensions,
     current_render_target_size, resolve_render_target_size,
 };
+use okp_session::advanced_settings::linux_startup_options as parse_raw_mpv_config;
 use okp_session::chapters::{
     BookmarkRow, ChapterDetector, ChapterRow, ChaptersInput, ChaptersView, DetectOutcome,
     DetectionRow, IntervalMarkerRow,
