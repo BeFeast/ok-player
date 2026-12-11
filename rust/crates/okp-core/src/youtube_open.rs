@@ -105,7 +105,7 @@ pub fn youtube_support_hint(resolver_available: bool) -> String {
 /// `://` authority or the host is empty. Deliberately tiny (no URL-crate dependency): it
 /// only needs to recover the host for domain matching, not to fully validate the URL —
 /// [`crate::media_formats::is_playable_url`] guards validity in [`resolve_open_url`].
-fn url_host(url: &str) -> Option<&str> {
+pub(crate) fn url_host(url: &str) -> Option<&str> {
     let (_scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     // Userinfo (`user@`, `user:pass@`) precedes the host; a port (`:443`) follows it.
@@ -117,7 +117,7 @@ fn url_host(url: &str) -> Option<&str> {
 /// True when `host` is `domain` exactly or a subdomain of it. The leading-dot guard keeps a
 /// look-alike registrable name (`notyoutube.com` vs `youtube.com`) from matching: only a
 /// real label boundary (`www.youtube.com`) counts.
-fn host_matches_domain(host: &str, domain: &str) -> bool {
+pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     host == domain
         || host
             .strip_suffix(domain)

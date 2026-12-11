@@ -10,6 +10,9 @@ pub enum PlaybackFailureKind {
     MissingCodec,
     Renderer,
     Application,
+    /// YouTube needs the player's own YouTube sign-in (#1117): the card
+    /// offers "Sign in to YouTube".
+    SignInRequired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

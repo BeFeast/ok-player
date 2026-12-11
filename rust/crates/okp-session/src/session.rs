@@ -482,9 +482,10 @@ impl Session {
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         let audio = AudioState::new(settings.as_ref(), &*engine);
-        #[cfg_attr(not(test), allow(unused_mut))]
         let mut url_resolver =
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
+        url_resolver.set_data_dir(data_dir.clone());
+        url_resolver.set_private(history.is_private());
         // Unit tests never reach a yt-dlp installed on the test host: every web
         // page URL would resolve through it. A test that wants one configures it.
         #[cfg(test)]
@@ -940,6 +941,7 @@ impl Session {
                     state.queue.push_once(Event::ReplayCacheChanged {});
                 }
                 state.url_posters.set_private(private);
+                state.url_resolver.set_private(private);
                 DispatchResult::History { result }
             }
             Route::Lyrics(action) => {
@@ -1033,6 +1035,20 @@ impl Session {
                 self.shared.signal.notify();
                 return result;
             }
+            Route::YoutubeAccess(action) => match state.url_resolver.access_action(action) {
+                Ok(()) => {
+                    // The replay cache saves through the same `yt-dlp`.
+                    let yt_dlp = state.url_resolver.discover();
+                    if state.replay_cache.set_yt_dlp(yt_dlp) {
+                        state.queue.push_once(Event::ReplayCacheChanged {});
+                    }
+                    DispatchResult::Applied {}
+                }
+                Err(message) => DispatchResult::Rejected {
+                    reason: RejectReason::InvalidArgument,
+                    message,
+                },
+            },
             // Handled above, before the state is locked.
             Route::Registry | Route::Settings | Route::ReplayCache => {
                 rejected(RejectReason::Malformed)
@@ -2980,7 +2996,11 @@ impl State {
     }
 
     fn poll_url_resolver(&mut self, engine: &dyn Engine) {
-        let Some(completion) = self.url_resolver.poll() else {
+        let completion = self.url_resolver.poll();
+        for event in self.url_resolver.take_access_events() {
+            self.queue.push(Event::YoutubeAccess { event });
+        }
+        let Some(completion) = completion else {
             return;
         };
         let still_opening_same_url = {
@@ -6222,6 +6242,96 @@ mod tests {
                     .map(|s| s.location.as_str()),
                 Some(original)
             );
+        }
+
+        /// #1117: YouTube's bot wall goes through the shell's web view steps and
+        /// ends, when nothing helps, on a card that offers the player's sign-in.
+        #[test]
+        fn the_youtube_bot_wall_asks_the_shell_then_offers_sign_in() {
+            use crate::protocol::{
+                FailureAction, FailureKind, YoutubeAccessAction, YoutubeAccessEvent,
+            };
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf 'ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you are not a bot. Use --cookies\n' >&2; exit 1"#,
+            );
+            let (session, _engine) = fake_session();
+            session.dispatch(&Command::ConfigureUrlResolver {
+                mode: UrlResolverMode::Executable,
+                executable: Some(fake),
+                timeout_ms: Some(5000),
+            });
+            assert_eq!(
+                session.dispatch(&Command::YoutubeAccess {
+                    action: YoutubeAccessAction::Configure {
+                        web_view: true,
+                        managed_yt_dlp: false,
+                    },
+                }),
+                DispatchResult::Applied {}
+            );
+            let original = "https://youtu.be/yAOEZbQL2H0";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            let mut seen = Vec::new();
+            let access = |seen: &mut Vec<YoutubeAccessEvent>, want: &YoutubeAccessEvent| {
+                wait_for(|| {
+                    for event in session.drain_events() {
+                        if let Event::YoutubeAccess { event } = event {
+                            seen.push(event);
+                        }
+                    }
+                    seen.contains(want)
+                })
+            };
+            assert!(access(
+                &mut seen,
+                &YoutubeAccessEvent::MintPoToken {
+                    video_id: "yAOEZbQL2H0".to_owned()
+                }
+            ));
+            assert_eq!(session.snapshot().status, Status::Opening);
+            session.dispatch(&Command::YoutubeAccess {
+                action: YoutubeAccessAction::PoTokenUnavailable {
+                    video_id: "yAOEZbQL2H0".to_owned(),
+                },
+            });
+            assert!(access(&mut seen, &YoutubeAccessEvent::ExportCookies {}));
+            session.dispatch(&Command::YoutubeAccess {
+                action: YoutubeAccessAction::Cookies {
+                    cookies: Vec::new(),
+                },
+            });
+            assert!(wait_for(|| matches!(
+                session.query(&Query::StatusSurface {}),
+                QueryResult::StatusSurface {
+                    surface: StatusSurface::Failed { .. }
+                }
+            )));
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::Failed { card },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("expected failed status surface");
+            };
+            assert_eq!(card.kind, FailureKind::SignInRequired);
+            assert_eq!(
+                card.actions
+                    .iter()
+                    .map(|view| view.action)
+                    .collect::<Vec<_>>(),
+                [
+                    FailureAction::SignInToYoutube,
+                    FailureAction::Retry,
+                    FailureAction::CopyDetails
+                ]
+            );
+            assert_eq!(card.actions[0].label, "Sign in to YouTube");
+            assert!(!card.message.contains("--cookies"), "{}", card.message);
+            assert!(card.message.contains("OK Player tried"), "{}", card.message);
         }
 
         #[test]
