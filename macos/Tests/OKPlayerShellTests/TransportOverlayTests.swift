@@ -150,6 +150,16 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
         overlay.scrubber.mouseUp(with: try pointer(.leftMouseUp))
         XCTAssertTrue(dispatched.isEmpty)
+
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.trailingLabel.performClick(nil)
+        XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        overlay.query = { [unowned self] _ in self.reply }
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertEqual(overlay.trailingLabel.title, reply.total)
+        XCTAssertTrue(overlay.scrubber.isEnabled)
     }
 
     func testTheFileEndingUnderAPressEndsTheDragAndReleasesItsHold() throws {

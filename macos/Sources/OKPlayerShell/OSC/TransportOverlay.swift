@@ -240,22 +240,22 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
     }
 
-    // AppKit shows placeholders behind the opening and failure surfaces.
-    // The session's time, seekability and OSC policy stay intact.
-    private var showsClockPlaceholder: Bool {
-        snapshot.status == .opening || (snapshot.status == .ended && snapshot.endReason == .error)
-    }
+    // Keep both fields blank until a fresh readout arrives, even if the user
+    // switches between remaining and total time while a query is unavailable.
+    private var showsClockPlaceholder = false
 
     private func refresh() {
-        let placeholder = showsClockPlaceholder
+        let placeholder = snapshot.status == .opening || (snapshot.status == .ended && snapshot.endReason == .error)
         playButton.isEnabled = snapshot.source != nil && !placeholder
         if placeholder {
+            showsClockPlaceholder = true
             endScrub()
             hideSeekPreview()
             syncAbLoopBadgeVisibility()
         }
         let at = scrub.dragPosition(duration: snapshot.duration)
         guard var view = query?(at) ?? (placeholder ? transport : nil) else { return }
+        showsClockPlaceholder = placeholder
         if !view.seekable && scrub.isDragging {
             // The media stopped being seekable under the drag (the file ended): the
             // drag is over, and the next file shows its own playhead.
