@@ -283,7 +283,13 @@ impl SessionUrlResolver {
                 // A failed check leaves the installed copy (or PATH) in use and
                 // is tried again on the next schedule.
                 for tool in due {
-                    let _ = tool.update(source.as_ref(), now);
+                    let installed = matches!(
+                        tool.update(source.as_ref(), now),
+                        Ok(managed_tools::UpdateOutcome::Installed { .. })
+                    );
+                    if installed && let Some(executable) = tool.installed() {
+                        managed_tools::warm_up(&executable, Duration::from_secs(120));
+                    }
                 }
                 running.store(false, Ordering::Release);
             });
@@ -296,7 +302,19 @@ impl SessionUrlResolver {
     /// Discover `yt-dlp` using the current configuration.
     #[must_use]
     pub fn discover(&self) -> Option<PathBuf> {
-        url_resolver::discover_yt_dlp(&self.config)
+        match self
+            .managed
+            .iter()
+            .find(|tool| tool.spec().name == "yt-dlp")
+        {
+            // The managed copy as it stands now: the unpacked release, or the
+            // single-file copy an earlier version left until it is replaced.
+            Some(tool) => url_resolver::discover_yt_dlp(&UrlResolverConfig {
+                managed_executable: tool.installed(),
+                ..self.config.clone()
+            }),
+            None => url_resolver::discover_yt_dlp(&self.config),
+        }
     }
 
     /// Current Open URL presentation state (tooling hint and availability).

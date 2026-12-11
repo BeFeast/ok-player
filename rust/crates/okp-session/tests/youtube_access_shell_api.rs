@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use okp_core::managed_tools::{ReleaseSource, ToolSpec};
+use okp_core::managed_tools::{Packaging, ReleaseSource, ToolSpec};
 use okp_core::playback_failure::PlaybackFailureKind;
 use okp_core::url_resolver::{self, UrlResolveError, UrlResolverMode};
 use okp_core::youtube_access::{AccessStep, SignInOffer, WebCookie};
@@ -323,16 +323,43 @@ impl ReleaseSource for FakeRelease {
         let yt_dlp = ToolSpec::yt_dlp().map_or("none", |spec| spec.asset);
         let deno = ToolSpec::deno().map_or("none", |spec| spec.asset);
         let digest = okp_core::sha256sums::sha256_hex;
+        let yt_dlp_asset = self.yt_dlp_asset();
         if name == "SHA2-256SUMS" {
-            Ok(format!("{}  {yt_dlp}\n", digest(&self.yt_dlp)).into_bytes())
+            Ok(format!("{}  {yt_dlp}\n", digest(&yt_dlp_asset)).into_bytes())
         } else if name == yt_dlp {
-            Ok(self.yt_dlp.clone())
+            Ok(yt_dlp_asset)
         } else if name == format!("{deno}.sha256sum") {
             Ok(format!("{}  {deno}\n", digest(&self.deno_zip)).into_bytes())
         } else if name == deno {
             Ok(self.deno_zip.clone())
         } else {
             Err(io::Error::new(io::ErrorKind::NotFound, name.to_owned()))
+        }
+    }
+}
+
+impl FakeRelease {
+    /// The script as this platform's release ships it: on its own, or as the
+    /// executable of a directory release (macOS).
+    fn yt_dlp_asset(&self) -> Vec<u8> {
+        match ToolSpec::yt_dlp().map(|spec| spec.packaging) {
+            Some(Packaging::ZipDir { entry }) => {
+                use std::io::Write;
+                let mut buffer = io::Cursor::new(Vec::new());
+                {
+                    let mut writer = zip::ZipWriter::new(&mut buffer);
+                    writer
+                        .start_file(
+                            entry,
+                            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+                        )
+                        .unwrap();
+                    writer.write_all(&self.yt_dlp).unwrap();
+                    writer.finish().unwrap();
+                }
+                buffer.into_inner()
+            }
+            _ => self.yt_dlp.clone(),
         }
     }
 }
@@ -392,7 +419,12 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let args = fs::read_to_string(&log).unwrap_or_default();
-    let runs: Vec<&str> = args.lines().collect();
+    // The fresh install was run once on its own, before any open.
+    assert_eq!(args.lines().next(), Some("--version"), "{args}");
+    let runs: Vec<&str> = args
+        .lines()
+        .filter(|line| line.contains("--dump-single-json"))
+        .collect();
     assert!(runs.len() >= 2, "{args}");
     assert!(!runs[0].contains("--js-runtimes"), "{args}");
     assert!(
