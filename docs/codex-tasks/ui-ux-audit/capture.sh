@@ -43,25 +43,25 @@ if [[ ${#SCENES[@]} -eq 0 ]]; then
   mapfile -t SCENES < <(all_scenes)
   jobs=${OKP_CAPTURE_JOBS:-1}
   if [[ $jobs =~ ^[1-9][0-9]*$ ]] && (( jobs > 1 )); then
-    # Parallelise only full runs, whose scene names are unique. Count every failure.
-    pending=0 failed=0
+    # Keep each PID until collected, even if several workers exit between waits.
+    workers=()
+    failed=0
     for scene in "${SCENES[@]}"; do
       bash "$TASK_DIR/capture.sh" "$OUT" "$scene" &
-      ((pending+=1))
-      if (( pending >= jobs )); then
-        wait -n || ((failed+=1))
-        ((pending-=1))
+      workers+=("$!")
+      if (( ${#workers[@]} >= jobs )); then
+        wait "${workers[0]}" || ((failed+=1))
+        workers=("${workers[@]:1}")
       fi
     done
-    while (( pending > 0 )); do
-      wait -n || ((failed+=1))
-      ((pending-=1))
+    for pid in "${workers[@]}"; do
+      wait "$pid" || ((failed+=1))
     done
     exit "$failed"
   fi
 fi
 [[ -x "$BIN" ]] || { echo "binary not found: $BIN (build okp-linux-gtk first)" >&2; exit 64; }
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import python3 ffmpeg; do
+for tool in flock xvfb-run dbus-run-session xfwm4 xdotool xwininfo import python3 ffmpeg; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool (run setup.sh)" >&2; exit 127; }
 done
 CROP=convert; command -v magick >/dev/null && CROP=magick
@@ -69,7 +69,11 @@ CROP=convert; command -v magick >/dev/null && CROP=magick
 # One scene per X display. Args: out_png window_regex work_dir.
 run_scene() {
   local png="$1" regex="$2" work="$3"
+  # Serialize display selection through Xvfb readiness. The capture itself runs
+  # in parallel. Each worker opens its own descriptor on the same runner file.
+  flock -x 9 || return 1
   xvfb-run -a --server-args='-screen 0 1440x960x24 -nolisten tcp' \
+    bash -c 'flock -u 9 || exit 1; exec "$@" 9<&-' bash \
     dbus-run-session -- bash -s -- "$BIN" "$png" "$regex" "$work" "$CROP" <<'SCENE'
 set -euo pipefail
 BIN="$1"; PNG="$2"; REGEX="$3"; WORK="$4"; CROP="$5"
@@ -263,7 +267,7 @@ for scene in "${SCENES[@]}"; do
   esac
   if env "${envs[@]}" BIN="$BIN" CROP="$CROP" timeout 60s bash -c 'run_scene "$@"' \
       bash "$OUT/$scene.png" "$regex" "$work" \
-      >"$work/scene.log" 2>&1 && [[ -s "$OUT/$scene.png" ]]; then
+      9<"$TASK_DIR/capture.sh" >"$work/scene.log" 2>&1 && [[ -s "$OUT/$scene.png" ]]; then
     echo "ok     $scene -> $OUT/$scene.png"
   else
     failed=$((failed + 1))
