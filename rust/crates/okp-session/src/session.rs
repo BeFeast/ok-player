@@ -171,6 +171,7 @@ struct State {
     karaoke_badges: KaraokeBadges,
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
+    url_posters: crate::url_poster::SessionUrlPosters,
     /// Resolved media stream URL handed to libmpv while `machine.source` keeps
     /// the canonical original page URL.
     resolved_engine_url: Option<String>,
@@ -297,7 +298,7 @@ impl Session {
         let engine_with_options = |startup: &[(String, String)]| {
             let mut decoder_options = mpv_options.clone();
             decoder_options.extend_from_slice(startup);
-            let policy = DecoderPolicy::new(
+            let policy = DecoderPolicy::for_session(
                 config.app.platform,
                 config.hwdec.as_deref(),
                 &decoder_options,
@@ -351,14 +352,14 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_preview_decoder(
         &self,
-        decoder: crate::seek_details::FrameDecoder,
+        decoder: impl Fn(&str, f64) -> Option<Vec<u8>> + Send + Sync + 'static,
         capacity: usize,
     ) {
         let signal = Arc::clone(&self.shared.signal);
         let mut state = lock(&self.shared.state);
         state.preview_worker = crate::seek_details::SessionPreviewWorker::with_decoder(
             Arc::new(move || signal.notify()),
-            decoder,
+            move |path, time| decoder(path.to_str()?, time),
             capacity,
         );
     }
@@ -481,8 +482,15 @@ impl Session {
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         let audio = AudioState::new(settings.as_ref(), &*engine);
-        let url_resolver =
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut url_resolver =
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
+        // Unit tests never reach a yt-dlp installed on the test host: every web
+        // page URL would resolve through it. A test that wants one configures it.
+        #[cfg(test)]
+        url_resolver
+            .configure(okp_core::url_resolver::UrlResolverMode::Missing, None, None)
+            .expect("the missing resolver mode needs no executable");
         let replay_yt_dlp = url_resolver.discover();
         history.set_waker(Arc::new(move || history_signal.notify()));
         let shared = Arc::new(Shared {
@@ -524,6 +532,7 @@ impl Session {
                     Arc::new(move || badges_signal.notify()),
                 ),
                 url_resolver,
+                url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_is_live: false,
@@ -930,6 +939,7 @@ impl Session {
                 if state.replay_cache.set_private(private) {
                     state.queue.push_once(Event::ReplayCacheChanged {});
                 }
+                state.url_posters.set_private(private);
                 DispatchResult::History { result }
             }
             Route::Lyrics(action) => {
@@ -1424,14 +1434,12 @@ impl Session {
                         "Play an audio track before changing its delay.",
                     );
                 }
-                if !seconds.is_finite() {
+                let Some(seconds) = audio_settings::normalized_delay(*seconds) else {
                     return audio_settings::rejected(
                         RejectReason::InvalidArgument,
                         "Audio delay must be finite.",
                     );
-                }
-                let limit = okp_core::subtitle_delay::MAX_ENTRY_SECONDS;
-                let seconds = seconds.clamp(-limit, limit);
+                };
                 let command = Command::AudioSettings {
                     action: AudioSettingsAction::SetDelay { seconds },
                 };
@@ -1451,7 +1459,9 @@ impl Session {
                 }
             }
             _ => match settings.as_mut() {
-                Some(store) => state.audio.edit(action, store, engine),
+                Some(store) => state
+                    .audio
+                    .edit(action, store, |edit| engine.apply_audio_setting(edit)),
                 None => audio_settings::rejected(
                     RejectReason::Unavailable,
                     "Audio settings storage is unavailable.",
@@ -2021,74 +2031,25 @@ impl Session {
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
         let mut settings = lock(&self.settings);
-        let Some(store) = settings.as_ref() else {
+        let Some(store) = settings.as_mut() else {
             return rejected(RejectReason::Unavailable);
         };
-        let path = store.path().to_owned();
-        let (result, previous_edit) = match edit {
-            VideoSettingsEdit::SetHardwareDecode { enabled } => {
-                if !self.decoder_policy.editable() {
-                    return DispatchResult::Rejected {
-                        reason: RejectReason::Unavailable,
-                        message: "The hardware decoder is overridden by the engine configuration."
-                            .to_owned(),
-                    };
+        let outcome = self
+            .decoder_policy
+            .edit(store, edit, |resolved| match resolved {
+                crate::video::VideoEngineEdit::HardwareDecoder(plan) => {
+                    engine.set_hardware_decoder(&plan.value)
                 }
-                let previous = store.hardware_decode_enabled();
-                (
-                    engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value),
-                    VideoSettingsEdit::SetHardwareDecode { enabled: previous },
-                )
-            }
-            VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
-                let Some(normalized) = adjustment.normalize(value) else {
-                    return rejected(RejectReason::NotFinite);
-                };
-                (
-                    engine.set_picture_adjustment(adjustment, normalized),
-                    VideoSettingsEdit::SetPictureAdjustment {
-                        adjustment,
-                        value: adjustment.value(store.video_adjustments()),
-                    },
-                )
-            }
-        };
-        if let Err(message) = result {
-            return DispatchResult::Rejected {
-                reason: RejectReason::Unavailable,
-                message,
-            };
+                crate::video::VideoEngineEdit::PictureAdjustment(adjustment, value) => {
+                    engine.set_picture_adjustment(adjustment, value)
+                }
+            });
+        if outcome.refresh {
+            state.queue.push_once(Event::VideoSettingsChanged {});
+            drop(state);
+            self.shared.signal.notify();
         }
-        match SettingsStore::edit_video_at(path, edit) {
-            Ok((saved, _)) => {
-                *settings = Some(saved);
-                state.queue.push_once(Event::VideoSettingsChanged {});
-                drop(state);
-                self.shared.signal.notify();
-                DispatchResult::Applied {}
-            }
-            Err(error) => {
-                let rollback = match previous_edit {
-                    VideoSettingsEdit::SetHardwareDecode { enabled } => {
-                        engine.set_hardware_decoder(&self.decoder_policy.plan(enabled).value)
-                    }
-                    VideoSettingsEdit::SetPictureAdjustment { adjustment, value } => {
-                        engine.set_picture_adjustment(adjustment, value)
-                    }
-                };
-                let mut message = format!("Could not save video settings: {error}");
-                if let Err(error) = rollback {
-                    message.push_str(&format!(". Could not restore previous value: {error}"));
-                    state.queue.push_once(Event::VideoSettingsChanged {});
-                    drop(state);
-                    self.shared.signal.notify();
-                }
-                DispatchResult::Rejected {
-                    reason: RejectReason::Unavailable,
-                    message,
-                }
-            }
-        }
+        outcome.result
     }
 
     /// Run a registry command: forward the session command it stands for, or
@@ -2458,7 +2419,7 @@ impl State {
                 .as_ref()
                 .filter(|source| source.kind == SourceKind::Local)
                 .map(|source| source.location.as_str());
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
@@ -3036,6 +2997,9 @@ impl State {
         match completion.outcome {
             Ok(resolved) => {
                 self.status.end_resolving();
+                self.url_posters.set_private(self.history.is_private());
+                self.url_posters
+                    .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                 self.resolved_engine_url = Some(resolved.media_url.clone());
                 self.resolved_title = resolved.title.clone();
                 self.resolved_is_live = resolved.is_live;
@@ -3043,6 +3007,35 @@ impl State {
                     Ok(entry) => {
                         self.load = entry;
                     }
+                    Err(message) => {
+                        let diagnostic =
+                            okp_core::playback_failure::PlaybackFailureDiagnostic::application(
+                                message,
+                            );
+                        self.fail_resolved_open(
+                            &completion.original_url,
+                            completion.request_id,
+                            &diagnostic,
+                        );
+                    }
+                }
+            }
+            Err(error) if url_resolver::falls_back_to_direct(&error, &completion.original_url) => {
+                // yt-dlp has no extractor for this page: it may be an
+                // extension-less direct stream, so libmpv gets the URL itself.
+                self.status.end_resolving();
+                let command = Command::Open {
+                    source: MediaSource {
+                        kind: SourceKind::Url,
+                        location: completion.original_url.clone(),
+                        path_bytes: None,
+                    },
+                    resume_from: completion.resume_from,
+                    audio_track: None,
+                    subtitle_track: None,
+                };
+                match engine.forward(&command, completion.request_id) {
+                    Ok(entry) => self.load = entry,
                     Err(message) => {
                         let diagnostic =
                             okp_core::playback_failure::PlaybackFailureDiagnostic::application(
@@ -3601,6 +3594,12 @@ impl State {
         command: &Command,
         intent: HistoryOpenIntent,
     ) -> DispatchResult {
+        // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
+        // the source is the URL without it, so History, posters and yt-dlp see one
+        // video. A start the open itself carries (a History resume, a link's `t`)
+        // wins over the URL's, which wins over the remembered position.
+        let split_open = split_url_start(command);
+        let command = split_open.as_ref().unwrap_or(command);
         // A volume nudge or a mute toggle becomes the level (or mute flag) it
         // stands for before anything else sees it.
         let (observed_volume, muted) = {
@@ -3673,25 +3672,24 @@ impl State {
                         }
                     }
 
-                    if needs_extractor {
+                    let executable = if needs_extractor {
+                        url_resolver.discover()
+                    } else {
+                        None
+                    };
+                    if let Some(executable) = executable {
                         url_resolver.cancel();
-                        if let Some(executable) = url_resolver.discover() {
-                            engine.stop_for_resolution();
-                            url_resolver.start(
-                                executable,
-                                location.clone(),
-                                *resume_from,
-                                request_id,
-                            );
-                            resolving_url = Some(location.clone());
-                            Ok(())
-                        } else {
-                            let diagnostic =
-                                url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
-                            let message = diagnostic.message.clone();
-                            resolve_diagnostic = Some(diagnostic);
-                            Err(message)
-                        }
+                        engine.stop_for_resolution();
+                        url_resolver.start(executable, location.clone(), *resume_from, request_id);
+                        resolving_url = Some(location.clone());
+                        Ok(())
+                    } else if url_resolver::requires_yt_dlp(location) {
+                        url_resolver.cancel();
+                        let diagnostic =
+                            url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
+                        let message = diagnostic.message.clone();
+                        resolve_diagnostic = Some(diagnostic);
+                        Err(message)
                     } else {
                         url_resolver.cancel();
                         engine
@@ -3815,7 +3813,7 @@ impl State {
                 }
                 _ => None,
             };
-            let (generation, _) = self.preview_worker.set_source(local_path);
+            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
             self.preview_source_generation = generation;
             self.queue.push_once(Event::SeekDetailsChanged {});
         }
@@ -4508,6 +4506,36 @@ fn media_info_sheet(
         hdr_handling: None,
         app_build,
         platform,
+    })
+}
+
+/// `command` with the start time split off its URL source, when it names one.
+fn split_url_start(command: &Command) -> Option<Command> {
+    let Command::Open {
+        source:
+            MediaSource {
+                kind: SourceKind::Url,
+                location,
+                path_bytes: None,
+            },
+        resume_from,
+        audio_track,
+        subtitle_track,
+    } = command
+    else {
+        return None;
+    };
+    let split = okp_core::url_start::split_start_time(location);
+    let start = split.start?;
+    Some(Command::Open {
+        source: MediaSource {
+            kind: SourceKind::Url,
+            location: split.url,
+            path_bytes: None,
+        },
+        resume_from: resume_from.or(Some(start)),
+        audio_track: *audio_track,
+        subtitle_track: *subtitle_track,
     })
 }
 
@@ -6299,6 +6327,296 @@ mod tests {
             };
             assert_eq!(card.source.location, outdated_url);
             assert!(card.message.contains("Update yt-dlp"));
+        }
+
+        fn configure_fake(session: &Session, fake: String) {
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+        }
+
+        #[test]
+        fn any_web_page_resolves_through_yt_dlp() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Story","duration":15,"url":"http://127.0.0.1:9005/story.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            let story = "https://www.facebook.com/stories/100064123456789/UzpfSVNDOjE2/";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(story)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let resolved = lock(&engine.resolved_opens)[0].0.clone();
+            assert_eq!(resolved.original_url, story);
+            assert_eq!(resolved.media_url, "http://127.0.0.1:9005/story.mp4");
+            assert!(
+                engine.forwarded().is_empty(),
+                "the page itself never reaches libmpv"
+            );
+        }
+
+        #[test]
+        fn unsupported_page_falls_back_to_a_direct_open_and_other_failures_explain_themselves() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"case "$*" in
+  *login*) echo "ERROR: [facebook] 1: You need to log in to access this content" >&2 ;;
+  *) echo "ERROR: Unsupported URL: $*" >&2 ;;
+esac
+exit 1"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+
+            let stream = "http://127.0.0.1:9006/live";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(stream)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !engine.forwarded().is_empty()));
+            assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+            assert_eq!(session.snapshot().status, Status::Opening);
+            assert!(lock(&engine.resolved_opens).is_empty());
+
+            let login = "https://www.facebook.com/watch/?v=login";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(login)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| session.snapshot().status == Status::Ended));
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::Failed { card },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("expected failed status surface");
+            };
+            assert_eq!(card.source.location, login);
+            assert!(card.detail.contains("log in"), "{card:?}");
+            assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+        }
+
+        /// Serve `body` as `image/png` to every request until the test ends.
+        fn serve_png(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+            use std::io::{Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&hits);
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            (format!("http://{address}/thumb.png"), hits)
+        }
+
+        fn png_bytes() -> Vec<u8> {
+            let picture = image::RgbImage::from_pixel(320, 180, image::Rgb([200, 40, 40]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(picture)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .expect("encode png");
+            bytes.into_inner()
+        }
+
+        fn session_with_cache(cache: &Path) -> (Session, Arc<FakeState>) {
+            let state = Arc::new(FakeState::default());
+            let session = Session::start_with_cache(
+                Box::new(FakeEngine(Arc::clone(&state))),
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                None,
+                Some(cache.to_path_buf()),
+            );
+            (session, state)
+        }
+
+        #[test]
+        fn resolved_page_thumbnail_becomes_the_url_history_poster() {
+            let tmp = TestDir::new();
+            let (thumbnail, _hits) = serve_png(png_bytes());
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"printf '{{"title":"Poster","duration":30,"url":"http://127.0.0.1:9007/v.mp4","thumbnail":"{thumbnail}"}}'"#
+                ),
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            configure_fake(&session, fake);
+            let original = "https://vimeo.com/123456";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let poster = okp_core::url_poster::url_poster_path(&cache, original);
+            assert!(wait_for(|| poster.is_file()), "{}", poster.display());
+            let bytes = fs::read(&poster).expect("poster");
+            let decoded = image::load_from_memory(&bytes).expect("poster decodes");
+            assert_eq!(
+                image::guess_format(&bytes).ok(),
+                Some(image::ImageFormat::Jpeg)
+            );
+            assert_eq!((decoded.width(), decoded.height()), (320, 180));
+        }
+
+        #[test]
+        fn private_session_fetches_no_url_poster() {
+            let tmp = TestDir::new();
+            let (thumbnail, hits) = serve_png(png_bytes());
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"printf '{{"title":"Hidden","duration":30,"url":"http://127.0.0.1:9008/v.mp4","thumbnail":"{thumbnail}"}}'"#
+                ),
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            configure_fake(&session, fake);
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            let original = "https://vimeo.com/654321";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(original)),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
+        }
+
+        fn open_url_at(url: &str, resume_from: Option<f64>) -> Command {
+            let Command::Open {
+                source,
+                audio_track,
+                subtitle_track,
+                ..
+            } = open_url_cmd(url)
+            else {
+                unreachable!()
+            };
+            Command::Open {
+                source,
+                resume_from,
+                audio_track,
+                subtitle_track,
+            }
+        }
+
+        fn play_resolved(session: &Session, engine: &FakeState, count: usize) {
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == count));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.duration = Some(4000.0);
+                    obs.playback.time_pos = Some(130.0);
+                    obs.title = Some("Timed".to_owned());
+                },
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(i64::try_from(count).unwrap()),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        }
+
+        #[test]
+        fn a_url_start_time_opens_the_same_video_at_that_second() {
+            let tmp = TestDir::new();
+            let log = tmp.path().join("args.log");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"for last; do :; done; echo "$last" >> '{}'
+printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'"#,
+                    log.display()
+                ),
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let video = "https://youtu.be/ID0000001";
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(video)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 1);
+            assert!(matches!(
+                session.dispatch(&open_url_cmd("https://youtu.be/ID0000001?t=1h2m3s")),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 2);
+            assert!(matches!(
+                session.dispatch(&open_url_at(
+                    "https://youtu.be/ID0000001#t=1:30",
+                    Some(10.0)
+                )),
+                DispatchResult::Accepted { .. }
+            ));
+            play_resolved(&session, &engine, 3);
+
+            let opens = lock(&engine.resolved_opens).clone();
+            assert!(
+                opens
+                    .iter()
+                    .all(|(resolved, _)| resolved.original_url == video)
+            );
+            assert_eq!(
+                opens[1].1,
+                Some(3723.0),
+                "the URL's time wins over the saved position"
+            );
+            assert_eq!(
+                opens[2].1,
+                Some(10.0),
+                "the open's own start wins over the URL's"
+            );
+            assert_eq!(
+                fs::read_to_string(&log).expect("yt-dlp log"),
+                format!("{video}\n{video}\n{video}\n"),
+                "yt-dlp resolves the whole video"
+            );
+            assert_eq!(
+                session.snapshot().source.map(|source| source.location),
+                Some(video.to_owned())
+            );
+
+            let QueryResult::History {
+                result: HistoryQueryResult::WelcomeShelf { entries, .. },
+            } = session.query(&Query::History {
+                query: HistoryQuery::WelcomeShelf {
+                    limit: 5,
+                    utc_offset_seconds: 0,
+                },
+            })
+            else {
+                panic!("expected WelcomeShelf");
+            };
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].source.location, video);
         }
 
         #[test]

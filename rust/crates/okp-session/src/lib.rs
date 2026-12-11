@@ -12,7 +12,7 @@
 //! The session decides; a shell only renders what it reports.
 
 pub mod advanced_settings;
-mod audio_settings;
+pub mod audio_settings;
 pub mod chapters;
 pub mod clip_export;
 mod coalesce;
@@ -41,8 +41,9 @@ pub mod status;
 pub mod subtitles;
 mod tracks;
 mod transport;
+pub mod url_poster;
 pub mod url_resolve;
-mod video;
+pub mod video;
 pub mod window;
 pub mod wire_path;
 

@@ -402,6 +402,7 @@ fn complete_link_request(
             "waiting: the player went away during its check",
             &[],
         );
+        cancel_launch_deadline(state);
         let next = {
             let mut delivery = delivery.borrow_mut();
             delivery.mark_player_unavailable();

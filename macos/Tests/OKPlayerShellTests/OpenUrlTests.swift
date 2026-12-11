@@ -8,7 +8,7 @@ final class OpenUrlTests: XCTestCase {
         var opened: [String] = []
         let state = OpenUrlStateView(
             ytDlpAvailable: true,
-            ytDlpHint: "YouTube links open via yt-dlp.",
+            ytDlpHint: "Web page links (YouTube, X and others) open via yt-dlp.",
             placeholder: "https://example.com/video.mkv"
         )
         let panel = OpenURLPanel(
@@ -26,7 +26,7 @@ final class OpenUrlTests: XCTestCase {
         var opened: [String] = []
         let state = OpenUrlStateView(
             ytDlpAvailable: false,
-            ytDlpHint: "YouTube links need yt-dlp, which isn't installed.",
+            ytDlpHint: "Web page links (YouTube, X and others) need yt-dlp, which isn't installed.",
             placeholder: "https://example.com/video.mkv"
         )
         let panel = OpenURLPanel(
@@ -35,7 +35,7 @@ final class OpenUrlTests: XCTestCase {
                 if text.contains("youtube.com") {
                     return .toolingMissing(
                         url: text,
-                        message: "YouTube links need yt-dlp — install it to open them."
+                        message: "YouTube and X links need yt-dlp — install it to open them."
                     )
                 }
                 return .invalid(message: "Enter a valid stream URL")
@@ -50,7 +50,7 @@ final class OpenUrlTests: XCTestCase {
 
         panel.urlField.stringValue = "https://www.youtube.com/watch?v=abc123"
         XCTAssertFalse(panel.submit())
-        XCTAssertEqual(panel.inlineErrorText, "YouTube links need yt-dlp — install it to open them.")
+        XCTAssertEqual(panel.inlineErrorText, "YouTube and X links need yt-dlp — install it to open them.")
         XCTAssertTrue(opened.isEmpty)
 
         // Editing clears the inline error.
@@ -61,7 +61,7 @@ final class OpenUrlTests: XCTestCase {
     func testOpenURLPanelPasteFillsFieldAndClearsError() {
         let state = OpenUrlStateView(
             ytDlpAvailable: true,
-            ytDlpHint: "YouTube links open via yt-dlp.",
+            ytDlpHint: "Web page links (YouTube, X and others) open via yt-dlp.",
             placeholder: "https://example.com/video.mkv"
         )
         let panel = OpenURLPanel(
