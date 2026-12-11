@@ -4321,6 +4321,17 @@ impl State {
                     && self.resolved_engine_url.is_some()
                     && let Some(PlaylistItem::Url(url)) =
                         self.machine.machine().snapshot().source.clone()
+                    && self.url_resolver.fall_back_from_guest(&url)
+                {
+                    okp_core::open_trace::mark(
+                        "guest stream failed: the racing extractor takes over",
+                    );
+                    return false;
+                }
+                if error.is_some()
+                    && self.resolved_engine_url.is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
                     && self.url_resolver.retry_after_engine_failure(&url)
                 {
                     self.pending_stream_retry = Some(url);

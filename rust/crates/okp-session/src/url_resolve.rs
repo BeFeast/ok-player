@@ -160,6 +160,9 @@ pub struct SessionUrlResolver {
     extractor_failure: Option<ResolveCompletion>,
     guest_started: bool,
     guest_metadata: Option<ResolvedUrlStream>,
+    /// The extractor's result for the page a guest stream plays, kept so a
+    /// guest stream the engine cannot open falls back to it at once.
+    guest_fallback: Option<ResolveCompletion>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
     updates: Arc<Mutex<Vec<UrlOpenUpdate>>>,
     notify: Notify,
@@ -202,6 +205,7 @@ impl SessionUrlResolver {
             extractor_failure: None,
             guest_started: false,
             guest_metadata: None,
+            guest_fallback: None,
             inbox: Arc::new(Mutex::new(None)),
             updates: Arc::default(),
             notify,
@@ -813,6 +817,7 @@ impl SessionUrlResolver {
         self.extractor_failure = None;
         self.guest_started = false;
         self.guest_metadata = None;
+        self.guest_fallback = None;
         self.access_events.clear();
         self.updates = Arc::default();
         self.check_inbox
@@ -906,6 +911,11 @@ impl SessionUrlResolver {
         if self.guest_started {
             // The guest stream is already playing. Keep the extractor's full
             // result for metadata, or stay on the direct stream on error.
+            self.guest_fallback = outcome
+                .result
+                .as_ref()
+                .ok()
+                .map(|stream| completion(generation, &job, Ok(stream.clone())));
             self.guest_metadata = outcome.result.ok();
             return earlier_guest;
         }
@@ -985,6 +995,31 @@ impl SessionUrlResolver {
             check
         });
         completion(self.generation, &candidate.job, Ok(candidate.stream))
+    }
+
+    /// The engine could not open the guest stream of `url`: the open goes on
+    /// with the extractor that raced it, finished or still running, instead
+    /// of starting over. False when no extractor is left to take it.
+    pub fn fall_back_from_guest(&mut self, url: &str) -> bool {
+        let serves_guest = self.guest_started
+            && self.served.as_ref().is_some_and(|served| {
+                served.guest
+                    && resolved_stream_cache::page_key(&served.original_url)
+                        == resolved_stream_cache::page_key(url)
+            });
+        if !serves_guest {
+            return false;
+        }
+        if let Some(ready) = self.guest_fallback.take() {
+            self.ready = Some(ready);
+        } else if self.active.is_none() {
+            return false;
+        }
+        self.guest_started = false;
+        self.guest_metadata = None;
+        self.served = None;
+        (self.notify)();
+        true
     }
 
     pub(crate) fn take_guest_metadata(&mut self) -> Option<ResolvedUrlStream> {
@@ -1411,6 +1446,46 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         assert_eq!(opened.request_id, 21);
         assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Guest"));
         fs::write(directory.path().join("proceed"), "").unwrap();
+    }
+
+    #[test]
+    fn a_guest_stream_the_engine_cannot_open_falls_back_to_the_racing_extractor() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-guest-fallback");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let stream = guest_fixture(url, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.start(executable.clone(), url.to_owned(), Some(3.0), 31);
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+
+        // The engine fails the guest stream while the extractor still runs:
+        // the open waits for that extractor rather than starting another.
+        assert!(resolver.fall_back_from_guest(url));
+        assert!(resolver.is_resolving());
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        let fallback = wait_for(|| resolver.poll());
+        assert_eq!(fallback.request_id, 31);
+        assert_eq!(fallback.resume_from, Some(3.0));
+        assert_eq!(fallback.outcome.unwrap().title.as_deref(), Some("Full"));
+        let calls = fs::read_to_string(directory.path().join("invocations")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "the racing extractor is reused");
+        assert!(
+            !resolver.fall_back_from_guest(url),
+            "only a guest stream falls back"
+        );
     }
 
     #[test]
