@@ -2,7 +2,7 @@ use okp_core::signed_update_state::Revalidation;
 use okp_core::signed_updates::{Channel, Feed, Platform, Release};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -200,9 +200,15 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
 static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// `Command::output`, with the child registered for cancellation.
+///
+/// A registered PID is always this process's unreaped child: the output is
+/// drained outside the lock, the exit is awaited without reaping (`WNOWAIT`),
+/// and the PID leaves the registry under the lock in the same step that reaps
+/// it. So the cancel path, which signals under that lock, can never reach a
+/// recycled PID.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn run_child(command: &mut Command) -> io::Result<std::process::Output> {
-    let child = {
+    let mut child = {
         let mut children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
         let child = command
             .stdin(Stdio::null())
@@ -213,12 +219,47 @@ pub fn run_child(command: &mut Command) -> io::Result<std::process::Output> {
         child
     };
     let pid = child.id();
-    let output = child.wait_with_output();
-    CHILDREN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|&running| running != pid);
-    output
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut stdout = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .read_to_end(&mut stdout);
+    let stderr = errors
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("The output reader stopped.")));
+    await_exit(pid)?;
+    let status = {
+        let mut children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+        children.retain(|&running| running != pid);
+        child.wait()
+    }?;
+    read?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: stderr?,
+    })
+}
+
+/// Wait until the child has exited, leaving it unreaped so its PID stays reserved.
+fn await_exit(pid: u32) -> io::Result<()> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// Report to the player; it may already have gone, which is not an error here.
@@ -292,4 +333,46 @@ fn require_fixture_target(target: &Path, key: &Path) -> Result<()> {
         );
     }
     require_owned_directory(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// True while PID is a child of this process that has not been reaped.
+    fn unreaped(pid: u32) -> bool {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+        unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 }
+    }
+
+    #[test]
+    fn a_registered_child_is_never_already_reaped() {
+        // The cancel path signals registered PIDs under the registry lock. Every
+        // PID it can see there must still belong to an unreaped child, or a
+        // recycled PID could be killed.
+        let runner = std::thread::spawn(|| {
+            for _ in 0..300 {
+                let output =
+                    run_child(Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]))
+                        .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    (&output.stdout[..], &output.stderr[..]),
+                    (&b"out\n"[..], &b"err\n"[..])
+                );
+            }
+        });
+        let mut observed = 0;
+        while !runner.is_finished() {
+            let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+            for &pid in children.iter() {
+                observed += 1;
+                assert!(unreaped(pid), "registered PID {pid} was already reaped");
+            }
+        }
+        runner.join().unwrap();
+        assert!(observed > 0);
+        assert!(CHILDREN.lock().unwrap().is_empty());
+    }
 }

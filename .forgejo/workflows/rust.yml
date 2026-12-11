@@ -161,6 +161,7 @@ jobs:
       - name: Signed AppImage updater transaction tests
         run: |
           cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
           python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
 
       - name: Candidate gate split tests

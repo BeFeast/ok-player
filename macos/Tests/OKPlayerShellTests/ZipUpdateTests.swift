@@ -236,6 +236,21 @@ final class ZipUpdateTests: XCTestCase {
         }
     }
 
+    func testAnUpdaterThatNeverAnswersRestartNowEndsTheStage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let updates = try scriptedUpdates(#"echo ready; read -r command; sleep 30"#, root: root)
+        updates.confirmationTimeout = 1
+        updates.check()
+        spin { updates.view.phase == .ready }
+        updates.restart()
+        XCTAssertEqual(updates.view.phase, .confirming)
+        spin { updates.view.phase == .installFailed }
+        XCTAssertEqual(updates.view.phase, .installFailed)
+        XCTAssertEqual(updates.view.problem, "The downloaded update was lost. The updater did not answer in time.")
+        XCTAssertFalse(updates.view.canRestart)
+    }
+
     func testRetryFromALiveUpdaterKeepsTheStage() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

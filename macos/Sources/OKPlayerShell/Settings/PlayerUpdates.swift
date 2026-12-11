@@ -51,6 +51,9 @@ final class PlayerUpdates {
     /// A one-shot message from okp-core for outside Settings, e.g. an update is ready.
     var notice: ((String) -> Void)?
     var willRelaunch: (() -> Void)?
+    /// How long Restart Now waits for the updater's verdict. Generous: the updater
+    /// fetches and verifies the signed channel again.
+    var confirmationTimeout: TimeInterval = 120
 
     init(bundle: Bundle = .main, defaults: UserDefaults? = .standard,
          makeState: (ZipUpdateConfiguration) -> ZipUpdateState? = ZipUpdatesBridge.init(configuration:)) {
@@ -267,6 +270,20 @@ final class PlayerUpdates {
             let reply = Self.readLine(helper.output)
             DispatchQueue.main.async { [weak self] in self?.finishConfirmation(reply, helper) }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTimeout) { [weak self] in
+            self?.confirmationTimedOut(helper)
+        }
+    }
+
+    /// No verdict in time: stop the updater without `commit`, so it installs
+    /// nothing, and let okp-core drop the stage.
+    private func confirmationTimedOut(_ helper: Helper) {
+        guard confirming === helper else { return }
+        confirming = nil
+        staged = nil
+        helper.discard()
+        helper.process.terminate()
+        dispatch("stage_lost", ["detail": "The updater did not answer in time."])
     }
 
     private func finishConfirmation(_ reply: String?, _ helper: Helper) {

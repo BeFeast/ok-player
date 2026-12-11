@@ -458,6 +458,9 @@ impl ZipUpdateLifecycle {
                 self.last_automatic = None;
                 self.last_notified = None;
             }
+            // Allowed while busy: the new mode decides the next step and never
+            // cancels the one in flight (a download finishes, Restart Now's
+            // confirmation goes on, a running check completes).
             Action::Mode { mode } if self.config.install.updater_present => {
                 self.config.preferences.mode = Some(mode);
                 if mode == Mode::Background && self.phase == Phase::Available && self.can_download()
@@ -1300,6 +1303,36 @@ mod tests {
         }));
         assert!(!model.view().can_restart);
         assert!(!model.dispatch(Action::Restart));
+    }
+
+    #[test]
+    fn a_mode_change_while_busy_applies_to_the_next_step_only() {
+        // During a check: switching to Off means the result is offered, not downloaded.
+        let mut model = with_mode(None, None);
+        assert!(check(&mut model, 100.0, false));
+        assert!(model.dispatch(Action::Mode { mode: Mode::Off }));
+        assert_eq!(model.view().phase, Phase::Checking);
+        checked(&mut model, 101.0, Some(offer("42.8")));
+        assert_eq!(model.view().phase, Phase::Available);
+        assert!(!model.view().start_download);
+
+        // During a download: it still completes to Ready.
+        let mut model = with_mode(None, None);
+        assert!(check(&mut model, 100.0, false));
+        checked(&mut model, 101.0, Some(offer("42.8")));
+        assert!(model.dispatch(Action::Mode { mode: Mode::Off }));
+        assert_eq!(model.view().phase, Phase::Downloading);
+        assert!(!model.view().start_download);
+        assert!(model.dispatch(Action::Staged));
+        assert!(model.view().can_restart);
+
+        // During Restart Now's confirmation: the install the user asked for goes on.
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::Mode { mode: Mode::Ask }));
+        assert_eq!(model.view().phase, Phase::Confirming);
+        assert!(model.dispatch(Action::Confirmed));
+        assert_eq!(model.view().phase, Phase::RestartPending);
+        assert_eq!(model.view().preferences.mode, Some(Mode::Ask));
     }
 
     #[test]
