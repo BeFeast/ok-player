@@ -38,17 +38,20 @@ jobs:
           INTAKE_GITHUB_TOKEN: ${{ secrets.INTAKE_GITHUB_TOKEN }}
         run: |
           set -eu
-          github=https://github.com/BeFeast/ok-player.git
+          # A GitHub or network hiccup only postpones the carry to the next hour.
+          skip() { echo "::warning::$1; carrying codex branches next hour"; exit 0; }
+          export GITHUB_REPO=BeFeast/ok-player
+          github="https://github.com/${GITHUB_REPO}.git"
           # Keep the server's own scheme (http or https) and put the
           # credentials between it and the host.
           forgejo="${GITHUB_SERVER_URL%%://*}://oklabs-bot:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#*://}/${GITHUB_REPOSITORY}.git"
-          python3 - > wanted.names <<'PY'
+          python3 - > wanted.names <<'PY' || skip "could not list open GitHub pull requests"
           import json, os, urllib.request
           token = os.environ.get("INTAKE_GITHUB_TOKEN")
           page = 1
           while True:
               request = urllib.request.Request(
-                  "https://api.github.com/repos/BeFeast/ok-player/pulls"
+                  f"https://api.github.com/repos/{os.environ['GITHUB_REPO']}/pulls"
                   f"?state=open&per_page=100&page={page}",
                   headers={"Accept": "application/vnd.github+json"},
               )
@@ -58,14 +61,14 @@ jobs:
                   pulls = json.load(response)
               for pull in pulls:
                   head = pull["head"]
-                  if head.get("repo") and head["repo"]["full_name"] == "BeFeast/ok-player":
+                  if head.get("repo") and head["repo"]["full_name"] == os.environ["GITHUB_REPO"]:
                       print(f"refs/heads/{head['ref']}")
               if len(pulls) < 100:
                   break
               page += 1
           PY
-          git ls-remote "$github" 'refs/heads/*' > github.refs
-          git ls-remote "$forgejo" 'refs/heads/*' > forgejo.refs
+          git ls-remote "$github" 'refs/heads/*' > github.refs || skip "could not list GitHub branches"
+          git ls-remote "$forgejo" 'refs/heads/*' > forgejo.refs || skip "could not list Forgejo branches"
           python3 - <<'PY'
           wanted = set(open("wanted.names").read().split())
           github = [line.split() for line in open("github.refs") if line.strip()]
