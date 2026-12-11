@@ -39,22 +39,30 @@ jobs:
         run: |
           set -eu
           github=https://github.com/BeFeast/ok-player.git
-          forgejo="https://oklabs-bot:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          # Keep the server's own scheme (http or https) and put the
+          # credentials between it and the host.
+          forgejo="${GITHUB_SERVER_URL%%://*}://oklabs-bot:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#*://}/${GITHUB_REPOSITORY}.git"
           python3 - > wanted.names <<'PY'
           import json, os, urllib.request
-          request = urllib.request.Request(
-              "https://api.github.com/repos/BeFeast/ok-player/pulls?state=open&per_page=100",
-              headers={"Accept": "application/vnd.github+json"},
-          )
           token = os.environ.get("INTAKE_GITHUB_TOKEN")
-          if token:
-              request.add_header("Authorization", f"Bearer {token}")
-          with urllib.request.urlopen(request, timeout=30) as response:
-              pulls = json.load(response)
-          for pull in pulls:
-              head = pull["head"]
-              if head.get("repo") and head["repo"]["full_name"] == "BeFeast/ok-player":
-                  print(f"refs/heads/{head['ref']}")
+          page = 1
+          while True:
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/BeFeast/ok-player/pulls"
+                  f"?state=open&per_page=100&page={page}",
+                  headers={"Accept": "application/vnd.github+json"},
+              )
+              if token:
+                  request.add_header("Authorization", f"Bearer {token}")
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  pulls = json.load(response)
+              for pull in pulls:
+                  head = pull["head"]
+                  if head.get("repo") and head["repo"]["full_name"] == "BeFeast/ok-player":
+                      print(f"refs/heads/{head['ref']}")
+              if len(pulls) < 100:
+                  break
+              page += 1
           PY
           git ls-remote "$github" 'refs/heads/*' > github.refs
           git ls-remote "$forgejo" 'refs/heads/*' > forgejo.refs
@@ -76,7 +84,10 @@ jobs:
           git init -q carry
           cd carry
           while read -r sha ref; do
-            git fetch -q --no-tags "$github" "+$ref:$ref"
+            if ! git fetch -q --no-tags "$github" "+$ref:$ref"; then
+              echo "::warning::could not fetch ${ref#refs/heads/} from GitHub; retrying next hour"
+              continue
+            fi
             if git push -q "$forgejo" "$ref:$ref"; then
               echo "carried ${ref#refs/heads/} at $sha"
             else
