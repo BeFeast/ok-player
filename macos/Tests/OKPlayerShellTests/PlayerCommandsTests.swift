@@ -311,7 +311,8 @@ final class PlayerAppCommandsTests: XCTestCase {
         XCTAssertFalse(mini.enabled, "Mini-Player requires video")
         let help = try XCTUnwrap(models.first { $0.menu == .help })
         XCTAssertEqual(help.entries, [.command(id: "send-feedback", title: "Send Feedback…",
-                                                keyEquivalent: nil, submenu: false)])
+                                                keyEquivalent: .init(key: "f", modifiers: [.command, .shift]),
+                                                submenu: false)])
         guard case .advancedSettings(let advanced)? = client.query(.advancedSettings) else {
             return XCTFail("the Advanced Settings query was not answered")
         }
