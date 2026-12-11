@@ -557,6 +557,7 @@ impl Engine for MpvEngine {
             options.push(("chapters-file", format!("memory://{chapters}")));
         }
         self.mpv.set_media_source(None);
+        okp_core::open_trace::mark("mpv loadfile");
         self.mpv
             .load_with_file_options(&resolved.media_url, &options)
             .map_err(|error| error.to_string())

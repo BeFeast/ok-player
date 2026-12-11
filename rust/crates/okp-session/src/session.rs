@@ -4274,6 +4274,7 @@ impl State {
         } = event;
         match event {
             MpvEvent::FileLoaded { .. } => {
+                okp_core::open_trace::mark("mpv file-loaded");
                 if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
                     return false;
                 }
@@ -4395,9 +4396,9 @@ impl State {
                     self.queue.push_once(Event::KaraokeChanged {});
                 }
             }
-            MpvEvent::PlaybackRestart { .. }
-            | MpvEvent::DecoderWarning { .. }
-            | MpvEvent::VideoReconfig { .. } => {}
+            MpvEvent::PlaybackRestart { .. } => okp_core::open_trace::mark("mpv playback-restart"),
+            MpvEvent::VideoReconfig { .. } => okp_core::open_trace::mark("mpv video-reconfig"),
+            MpvEvent::DecoderWarning { .. } => {}
         }
         false
     }

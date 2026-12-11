@@ -520,6 +520,7 @@ impl SessionUrlResolver {
         request_id: u64,
     ) {
         self.cancel_active();
+        okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
         let po_token = video_id
@@ -607,7 +608,10 @@ impl SessionUrlResolver {
             .spawn(move || {
                 let candidate = resolve(&job.original_url, &control)
                     .filter(|stream| {
-                        !control.is_cancelled() && youtube_access::probe_guest_stream(stream)
+                        let playable =
+                            !control.is_cancelled() && youtube_access::probe_guest_stream(stream);
+                        okp_core::open_trace::mark(&format!("guest probe playable={playable}"));
+                        playable
                     })
                     .filter(|_| !control.is_cancelled())
                     .map(|stream| GuestCandidate {
@@ -873,6 +877,10 @@ impl SessionUrlResolver {
             outcome,
             from_cache,
         } = result;
+        okp_core::open_trace::mark(&format!(
+            "extractor finished ok={} cache={from_cache}",
+            outcome.result.is_ok()
+        ));
         // Both workers may have finished before the session woke up. Give
         // the first successful probe the open and keep the full metadata.
         let earlier_guest = if outcome.result.is_ok()
@@ -964,6 +972,7 @@ impl SessionUrlResolver {
     }
 
     fn begin_guest_playback(&mut self, candidate: GuestCandidate) -> ResolveCompletion {
+        okp_core::open_trace::mark("guest stream wins");
         self.guest_result = None;
         self.extractor_failure = None;
         self.guest_started = true;

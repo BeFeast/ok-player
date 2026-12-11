@@ -56,10 +56,18 @@ impl GuestPlayer {
                 return None;
             }
             let visitor = self.visitor(&id)?;
+            crate::open_trace::mark("guest identity ready");
             if control.is_cancelled() {
                 return None;
             }
             let reply = self.player(&id, &visitor)?;
+            crate::open_trace::mark(&format!(
+                "guest player reply {}",
+                reply
+                    .pointer("/playabilityStatus/status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            ));
             if control.is_cancelled() || start.elapsed() > START_BUDGET {
                 return None;
             }
