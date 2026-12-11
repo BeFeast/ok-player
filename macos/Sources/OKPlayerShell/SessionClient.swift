@@ -70,6 +70,9 @@ final class SessionStore {
             case .youtubeAccess:
                 // Handled by YouTubeAccessController; nothing to keep in the store.
                 break
+            case .urlOpenProgress, .urlOpenPreviewChanged:
+                // The status layer re-queries its surface after the drain.
+                break
             case .error(_, let message, _):
                 lastError = message
             case .shutdown:

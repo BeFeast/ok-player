@@ -81,11 +81,11 @@ use crate::seek_details::{
     SessionPreviewWorker,
 };
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
-use crate::status::{self, StatusState};
+use crate::status::{self, StatusState, TimedUrlStep, UrlOpenStep};
 use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
-use crate::url_resolve::SessionUrlResolver;
+use crate::url_resolve::{SessionUrlResolver, UrlOpenUpdate};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 
@@ -976,7 +976,16 @@ impl Session {
                 }
             }
             Route::UrlResolver => {
-                if let Command::ConfigureUrlResolver {
+                if let Command::CancelUrlOpen { request_id } = command {
+                    state.refresh(engine, Instant::now());
+                    if state.machine.machine().status() == PlaybackStatus::Opening
+                        && state.status.is_url_open(*request_id)
+                    {
+                        state.dispatch_player(engine, &Command::Close {})
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                } else if let Command::ConfigureUrlResolver {
                     mode,
                     executable,
                     timeout_ms,
@@ -2994,11 +3003,29 @@ impl State {
         self.resolved_is_live = false;
     }
 
+    fn publish_url_step(&mut self, step: TimedUrlStep) {
+        self.queue.push(Event::UrlOpenProgress {
+            progress: step.progress.clone(),
+        });
+        self.status.url_step(step);
+    }
+
     fn poll_url_resolver(&mut self, engine: &dyn Engine) {
         if let Some(url) = self.url_resolver.take_refused() {
             self.reopen_with_fresh_stream(engine, url);
         }
         let completion = self.url_resolver.poll();
+        for update in self.url_resolver.take_open_updates() {
+            if self.machine.machine().status() == PlaybackStatus::Opening {
+                match update {
+                    UrlOpenUpdate::Step(step) => self.publish_url_step(step),
+                    UrlOpenUpdate::Title(title) => {
+                        self.status.url_title(title);
+                        self.queue.push_once(Event::UrlOpenPreviewChanged {});
+                    }
+                }
+            }
+        }
         for event in self.url_resolver.take_access_events() {
             self.queue.push(Event::YoutubeAccess { event });
         }
@@ -3018,7 +3045,14 @@ impl State {
         }
         match completion.outcome {
             Ok(resolved) => {
-                self.status.end_resolving();
+                if let Some(title) = &resolved.title {
+                    self.status.url_title(title.clone());
+                }
+                self.publish_url_step(TimedUrlStep::new(
+                    completion.request_id,
+                    UrlOpenStep::OpeningStream {},
+                    None,
+                ));
                 self.url_posters.set_private(self.history.is_private());
                 self.url_posters
                     .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
@@ -3045,7 +3079,11 @@ impl State {
             Err(error) if url_resolver::falls_back_to_direct(&error, &completion.original_url) => {
                 // yt-dlp has no extractor for this page: it may be an
                 // extension-less direct stream, so libmpv gets the URL itself.
-                self.status.end_resolving();
+                self.publish_url_step(TimedUrlStep::new(
+                    completion.request_id,
+                    UrlOpenStep::OpeningStream {},
+                    None,
+                ));
                 let command = Command::Open {
                     source: MediaSource {
                         kind: SourceKind::Url,
@@ -3666,7 +3704,7 @@ impl State {
             return rejected(RejectReason::Malformed);
         };
         let mut load = None;
-        let mut resolving_url: Option<String> = None;
+        let mut resolving_url = false;
         let mut resolve_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic> =
             None;
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
@@ -3724,7 +3762,7 @@ impl State {
                         url_resolver.cancel();
                         engine.stop_for_resolution();
                         url_resolver.start(executable, location.clone(), *resume_from, request_id);
-                        resolving_url = Some(location.clone());
+                        resolving_url = true;
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {
                         url_resolver.cancel();
@@ -3798,7 +3836,7 @@ impl State {
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
             self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
         }
-        if matches!(outcome, CommandOutcome::Accepted { .. })
+        if let CommandOutcome::Accepted { request_id } = outcome
             && matches!(*command, Command::Open { .. } | Command::Close {})
         {
             // Whatever the engine makes of it, the previous source is gone, and
@@ -3814,8 +3852,35 @@ impl State {
             self.pending_subtitles = None;
             self.fit.begin_source();
             self.status.begin_source();
-            if let Some(url) = resolving_url.as_deref() {
-                self.status.begin_resolving(url);
+            if engine_result.is_ok()
+                && let Command::Open { source, .. } = &*command
+                && source.kind == SourceKind::Url
+            {
+                use okp_core::youtube_access::{self, AccessStep};
+                let video_id = youtube_access::youtube_video_id(&source.location);
+                let thumbnail_url = video_id
+                    .as_deref()
+                    .and_then(youtube_access::preview_thumbnail);
+                let step = TimedUrlStep::new(
+                    request_id,
+                    if resolving_url {
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::Default,
+                        }
+                    } else {
+                        UrlOpenStep::OpeningStream {}
+                    },
+                    None,
+                );
+                if !resolving_url {
+                    self.queue.push(Event::UrlOpenProgress {
+                        progress: step.progress.clone(),
+                    });
+                }
+                self.status.begin_url_open(step, thumbnail_url);
+                if let Some(video_id) = video_id {
+                    self.url_resolver.lookup_title(video_id);
+                }
             }
             if engine_result.is_ok() {
                 if let Some(acquired) = acquired_replay {
@@ -6099,6 +6164,177 @@ mod tests {
                 audio_track: None,
                 subtitle_track: None,
             }
+        }
+
+        #[test]
+        fn url_open_reports_every_bot_wall_phase_before_opening_the_stream() {
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+            use okp_core::youtube_access::{AccessStep, WebCookie};
+
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"case "$*" in
+  *--cookies*) printf '{"title":"Recovered","url":"http://127.0.0.1:9/video.mp4"}'; exit 0 ;;
+esac
+echo "ERROR: [youtube] test: Sign in to confirm you're not a bot." >&2
+exit 1"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            session.dispatch(&Command::YoutubeAccess {
+                action: YoutubeAccessAction::Configure {
+                    web_view: true,
+                    managed_yt_dlp: false,
+                },
+            });
+            let id = "fixture0001";
+            let DispatchResult::Accepted { request_id } =
+                session.dispatch(&open_url_cmd(&format!("https://youtu.be/{id}")))
+            else {
+                panic!("URL open should be accepted");
+            };
+            let mut phases = Vec::new();
+            assert!(wait_for(|| {
+                for event in session.drain_events() {
+                    match event {
+                        Event::UrlOpenProgress { progress } => phases.push(progress),
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::MintPoToken { video_id },
+                        } => {
+                            assert_eq!(video_id, id);
+                            let QueryResult::StatusSurface {
+                                surface: StatusSurface::UrlOpening { view },
+                            } = session.query(&Query::StatusSurface {})
+                            else {
+                                panic!("verification should be visible while the shell answers");
+                            };
+                            assert_eq!(view.progress.step, UrlOpenStep::WaitingForVerification {});
+                            assert_eq!(
+                                view.thumbnail_url.as_deref(),
+                                Some("https://i.ytimg.com/vi/fixture0001/mqdefault.jpg")
+                            );
+                            session.dispatch(&Command::YoutubeAccess {
+                                action: YoutubeAccessAction::PoToken {
+                                    video_id,
+                                    visitor_data: None,
+                                    content_token: "VALID".to_owned(),
+                                    session_token: None,
+                                    lifetime_seconds: 600,
+                                },
+                            });
+                        }
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::ExportCookies {},
+                        } => {
+                            session.dispatch(&Command::YoutubeAccess {
+                                action: YoutubeAccessAction::Cookies {
+                                    cookies: vec![WebCookie {
+                                        name: "SAPISID".to_owned(),
+                                        value: "fixture".to_owned(),
+                                        domain: ".youtube.com".to_owned(),
+                                        path: "/".to_owned(),
+                                        secure: true,
+                                        http_only: true,
+                                        expires: Some(1_900_000_000),
+                                    }],
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                !lock(&engine.resolved_opens).is_empty()
+                    && phases
+                        .last()
+                        .is_some_and(|phase| phase.step == UrlOpenStep::OpeningStream {})
+            }));
+            assert!(
+                phases
+                    .iter()
+                    .all(|phase| phase.request_id == request_id && phase.started_at_unix_ms > 0)
+            );
+            assert!(
+                phases
+                    .windows(2)
+                    .all(|pair| pair[0].started_at_unix_ms <= pair[1].started_at_unix_ms)
+            );
+            assert_eq!(
+                phases
+                    .iter()
+                    .map(|phase| (phase.step, phase.attempt, phase.max_attempts))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::Default
+                        },
+                        Some(1),
+                        Some(4)
+                    ),
+                    (
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::AlternativeClients
+                        },
+                        Some(2),
+                        Some(4)
+                    ),
+                    (UrlOpenStep::WaitingForVerification {}, Some(3), Some(4)),
+                    (
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::PoToken
+                        },
+                        Some(3),
+                        Some(4)
+                    ),
+                    (UrlOpenStep::CheckingSignIn {}, Some(4), Some(4)),
+                    (
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::SignedIn
+                        },
+                        Some(4),
+                        Some(4)
+                    ),
+                    (UrlOpenStep::OpeningStream {}, None, None),
+                ],
+            );
+        }
+
+        #[test]
+        fn cancel_url_open_stops_the_resolver_and_stale_cancel_leaves_the_next_open_alone() {
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"trap 'touch "$0.stopped"; exit 1' TERM
+touch "$0.started"
+sleep 30"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            let DispatchResult::Accepted { request_id } =
+                session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"))
+            else {
+                panic!("URL open should be accepted");
+            };
+            assert!(wait_for(|| dir.path().join("fake-yt-dlp.started").exists()));
+            let cancel = Command::CancelUrlOpen { request_id };
+            assert!(matches!(
+                session.dispatch(&cancel),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| dir.path().join("fake-yt-dlp.stopped").exists()));
+            assert_eq!(session.snapshot().status, Status::Idle);
+            assert_eq!(
+                session.query(&Query::StatusSurface {}),
+                QueryResult::StatusSurface {
+                    surface: StatusSurface::Clear {}
+                },
+            );
+            let next = "https://example.com/next.mp4";
+            session.dispatch(&open_url_cmd(next));
+            assert_eq!(session.dispatch(&cancel), DispatchResult::NoOp {});
+            assert_eq!(session.snapshot().source.unwrap().location, next);
+            assert!(lock(&engine.resolved_opens).is_empty());
         }
 
         #[test]

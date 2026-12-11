@@ -81,6 +81,7 @@ enum TrackKind: String, Codable, CaseIterable {
 enum Command: Codable, Equatable {
     case open(source: MediaSource, resumeFrom: Double? = nil, audioTrack: Int64? = nil, subtitleTrack: Int64? = nil)
     case close
+    case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)
     case togglePause
     case seek(seconds: Double, mode: SeekMode, precision: SeekPrecision)
@@ -556,6 +557,8 @@ enum Event: Codable, Equatable {
     case saveVideo(event: SaveVideoEvent)
     /// The session needs the player's YouTube web view, or hands back rotated sign-in cookies.
     case youtubeAccess(event: YoutubeAccessEvent)
+    case urlOpenProgress(progress: UrlOpenProgress)
+    case urlOpenPreviewChanged
 }
 
 extension Event {

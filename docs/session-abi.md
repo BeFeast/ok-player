@@ -514,11 +514,23 @@ after each drained batch, and after it dispatches an `open`.
 | Surface | When |
 |---|---|
 | `failed {card}` | the current source did not play: the open was refused, or its load ended with an engine error or a decoder failure; it stays until the next accepted `open` or `close` |
-| `loading {label}` | a source is opening (`Opening film.mkv`: the file name, or the URL) |
+| `url_opening {view}` | a URL is resolving or libmpv is opening the stream |
+| `loading {label}` | a file is opening (`Opening film.mkv`) |
 | `buffering {percent, label}` | loaded media waits for libmpv's cache (the snapshot's `buffering`); `percent` is libmpv's `cache-buffering-state` (0-100) or `null`, and `label` reads `Buffering 45%` or `Buffering…` |
 | `clear {}` | none of these |
 
-They are checked in this order. The `card` is the core's classification of
+While a URL opens, each phase emits `url_open_progress {progress}`. The
+`progress` object carries the open's `request_id`, `started_at_unix_ms`,
+`step` and the optional `attempt` and `max_attempts`. The maximum includes
+recovery steps whose verification material may be unavailable. The
+`url_opening.view` also supplies `label`, `elapsed_seconds` for the current
+phase, `highlight`, `cancel_label`, and optional `title` and `thumbnail_url`.
+The shell queries the view on progress and `url_open_preview_changed {}`,
+and may refresh it once a second for the elapsed time. The
+`cancel_url_open {request_id}` command returns the matching in-flight open
+to idle. A stale request id is a no-op.
+
+The surfaces are checked in table order. The `card` is the core's classification of
 the failure (`playback_failure::diagnose_mpv_failure` and `diagnose_mpv_eof`,
 or `PlaybackFailureDiagnostic::application` for an open the engine refused):
 `kind` (`missing_codec`, `renderer`, `application`, `sign_in_required`), `title`, `message`,

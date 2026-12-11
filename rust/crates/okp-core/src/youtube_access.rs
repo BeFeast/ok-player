@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,7 +57,8 @@ pub const MAX_PO_TOKEN_LIFETIME: Duration = Duration::from_secs(6 * 60 * 60);
 pub const ACCOUNT_COOKIE_DOMAINS: &[&str] = &["youtube.com", "google.com"];
 
 /// One step of the recovery chain, in the order the resolver takes them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AccessStep {
     Default,
     JsRuntime,
@@ -234,6 +235,41 @@ fn is_video_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// A public thumbnail address available before the extractor starts.
+#[must_use]
+pub fn preview_thumbnail(video_id: &str) -> Option<String> {
+    is_video_id(video_id).then(|| format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"))
+}
+
+/// Best-effort public title lookup, independent of extraction and sign-in.
+/// Only the validated video id is sent, omitting the original URL's query.
+#[must_use]
+pub fn preview_title(video_id: &str) -> Option<String> {
+    if !is_video_id(video_id) {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct OEmbed {
+        title: String,
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .max_redirects(0)
+            .build(),
+    );
+    let mut response = agent
+        .get(format!(
+            "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{video_id}&format=json"
+        ))
+        .call()
+        .ok()?;
+    let metadata: OEmbed =
+        serde_json::from_reader(response.body_mut().as_reader().take(32 * 1024)).ok()?;
+    let title = metadata.title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
 }
 
 /// The `yt-dlp` arguments that point it at the player's own Deno
@@ -539,6 +575,7 @@ fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
 /// non-YouTube URL runs the default step only. Steps whose material is missing
 /// are skipped. A failure that went past the bot wall reports
 /// [`UrlResolveError::BotWall`] with the steps tried.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_with_recovery(
     executable: &Path,
     url: &str,
@@ -547,11 +584,13 @@ pub fn resolve_with_recovery(
     control: &Arc<ResolveControl>,
     start: AccessStep,
     material: &AccessMaterial,
+    mut started: impl FnMut(AccessStep),
 ) -> RecoveryOutcome {
     let plain = |extra: &[String]| {
         url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
     };
     if !youtube_open::is_youtube_url(url) {
+        started(AccessStep::Default);
         return RecoveryOutcome {
             result: plain(&[]),
             tried: vec![AccessStep::Default],
@@ -566,6 +605,9 @@ pub fn resolve_with_recovery(
     // resolved stream YouTube refuses to serve counts as the bot wall.
     let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
         let stream = result?;
+        if control.is_cancelled() {
+            return Err(UrlResolveError::Cancelled);
+        }
         match material.stream_check.map(|check| check(&stream)) {
             Some(StreamCheck::Refused(status)) => Err(UrlResolveError::BotWall {
                 detail: format!("YouTube refused the resolved stream (HTTP {status})"),
@@ -581,18 +623,26 @@ pub fn resolve_with_recovery(
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
         let result = match step {
-            AccessStep::Default => checked(plain(&[])),
+            AccessStep::Default => {
+                started(step);
+                checked(plain(&[]))
+            }
             AccessStep::JsRuntime => {
                 if material.js_runtime.is_empty() {
                     continue;
                 }
+                started(step);
                 run(&[])
             }
-            AccessStep::AlternativeClients => run(&alternative_clients_args()),
+            AccessStep::AlternativeClients => {
+                started(step);
+                run(&alternative_clients_args())
+            }
             AccessStep::PoToken => {
                 let Some(token) = material.po_token.as_ref() else {
                     continue;
                 };
+                started(step);
                 match run(&po_token_args(token, false)) {
                     Err(UrlResolveError::BotWall { .. }) if token.session_token.is_some() => {
                         run(&po_token_args(token, true))
@@ -604,6 +654,7 @@ pub fn resolve_with_recovery(
                 let Some(cookies) = material.cookies.as_ref() else {
                     continue;
                 };
+                started(step);
                 match CookieFile::write(&material.cookie_dir, cookies) {
                     Ok(file) => {
                         let mut args = vec!["--cookies".to_owned()];

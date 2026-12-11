@@ -39,6 +39,7 @@ use okp_core::youtube_access::{
     StreamCheck, WebCookie,
 };
 
+use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -70,10 +71,16 @@ struct Job {
     request_id: u64,
     format: String,
     video_id: Option<String>,
+    max_attempts: usize,
     /// Every step run so far, across resumes.
     tried: Vec<AccessStep>,
     asked_po_token: bool,
     asked_cookies: bool,
+}
+
+pub(crate) enum UrlOpenUpdate {
+    Step(TimedUrlStep),
+    Title(String),
 }
 
 struct WorkerResult {
@@ -113,6 +120,7 @@ pub struct SessionUrlResolver {
     generation: u64,
     active: Option<ActiveResolution>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
+    updates: Arc<Mutex<Vec<UrlOpenUpdate>>>,
     notify: Notify,
     /// A completion decided on the session's thread (a shell answer ended the chain).
     ready: Option<ResolveCompletion>,
@@ -147,6 +155,7 @@ impl SessionUrlResolver {
             generation: 0,
             active: None,
             inbox: Arc::new(Mutex::new(None)),
+            updates: Arc::default(),
             notify,
             ready: None,
             pending: None,
@@ -379,6 +388,14 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let can_ask = video_id.is_some() && self.web_view;
+        let max_attempts = if okp_core::youtube_open::is_youtube_url(&original_url) {
+            2 + usize::from(self.managed_js_runtime().is_some())
+                + usize::from(can_ask || po_token.is_some())
+                + usize::from(can_ask && !self.private)
+        } else {
+            1
+        };
         let page = resolved_stream_cache::page_key(&original_url);
         let retry = self.retry_hint.take().is_some_and(|hinted| hinted == page);
         let kept = if self.private || retry {
@@ -393,6 +410,7 @@ impl SessionUrlResolver {
             request_id,
             format,
             video_id,
+            max_attempts,
             tried: Vec::new(),
             asked_po_token: false,
             asked_cookies: false,
@@ -406,6 +424,28 @@ impl SessionUrlResolver {
             },
             kept,
         );
+    }
+
+    /// Start a best-effort title lookup. Its mailbox belongs to this open only.
+    pub(crate) fn lookup_title(&self, video_id: String) {
+        let updates = Arc::clone(&self.updates);
+        let notify = Arc::clone(&self.notify);
+        let _ = thread::Builder::new()
+            .name("okp-url-preview".to_owned())
+            .spawn(move || {
+                if let Some(title) = youtube_access::preview_title(&video_id) {
+                    publish_update(&updates, UrlOpenUpdate::Title(title), &notify);
+                }
+            });
+    }
+
+    pub(crate) fn take_open_updates(&mut self) -> Vec<UrlOpenUpdate> {
+        std::mem::take(
+            &mut *self
+                .updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
@@ -428,6 +468,7 @@ impl SessionUrlResolver {
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
+        let updates = Arc::clone(&self.updates);
         let notify = Arc::clone(&self.notify);
         let material = AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
@@ -455,15 +496,27 @@ impl SessionUrlResolver {
                         tried: Vec::new(),
                         rotated_cookies: Vec::new(),
                     },
-                    None => youtube_access::resolve_with_recovery(
-                        &worker_job.executable,
-                        &worker_job.original_url,
-                        &worker_job.format,
-                        timeout,
-                        &worker_control,
-                        start,
-                        &material,
-                    ),
+                    None => {
+                        let mut attempt = worker_job.tried.len();
+                        youtube_access::resolve_with_recovery(
+                            &worker_job.executable,
+                            &worker_job.original_url,
+                            &worker_job.format,
+                            timeout,
+                            &worker_control,
+                            start,
+                            &material,
+                            |access| {
+                                attempt += 1;
+                                let step = TimedUrlStep::new(
+                                    worker_job.request_id,
+                                    UrlOpenStep::Resolve { access },
+                                    Some((attempt, worker_job.max_attempts)),
+                                );
+                                publish_update(&updates, UrlOpenUpdate::Step(step), &notify);
+                            },
+                        )
+                    }
                 };
                 let mut slot = inbox
                     .lock()
@@ -500,15 +553,13 @@ impl SessionUrlResolver {
         self.pending = None;
         self.ready = None;
         self.served = None;
+        self.access_events.clear();
+        self.updates = Arc::default();
         self.check_inbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        let mut slot = self
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.take();
+        self.inbox = Arc::default();
     }
 
     /// The requests and write-backs for the shell since the last call.
@@ -681,6 +732,15 @@ impl SessionUrlResolver {
                 YoutubeAccessEvent::ExportCookies {}
             }
         };
+        let step = TimedUrlStep::new(
+            job.request_id,
+            match awaiting {
+                Awaiting::PoToken => UrlOpenStep::WaitingForVerification {},
+                Awaiting::Cookies => UrlOpenStep::CheckingSignIn {},
+            },
+            Some((job.tried.len() + 1, job.max_attempts)),
+        );
+        publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
         self.access_events.push(event);
         self.pending = Some(Pending {
             generation,
@@ -811,6 +871,14 @@ impl SessionUrlResolver {
     pub fn managed_executable(&self) -> Option<&Path> {
         self.config.managed_executable.as_deref()
     }
+}
+
+fn publish_update(updates: &Mutex<Vec<UrlOpenUpdate>>, update: UrlOpenUpdate, notify: &Notify) {
+    updates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(update);
+    notify();
 }
 
 fn completion(

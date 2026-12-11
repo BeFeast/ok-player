@@ -2,18 +2,25 @@ import AppKit
 
 /// The loading, buffering and failure states over the video (`StatusDisplay`): a
 /// spinner with a line beside it, or a card with the failure's title, message and
-/// buttons. Only the card takes clicks; everywhere else they reach the video. A card
-/// button that holds keyboard focus gives it to `focusReturn` before the card hides
-/// or its buttons go, so Space keeps toggling pause.
+/// buttons. Card and Cancel buttons take clicks. Keyboard focus returns to the video
+/// when its focused button disappears.
 final class StatusOverlay: NSView {
     /// A card button was pressed, with the card it belongs to.
     var onAction: ((FailureAction, FailureCard) -> Void)?
+    var onCancelUrlOpen: ((UInt64) -> Void)?
     /// Takes keyboard focus back from the card: the video view.
     weak var focusReturn: NSView?
 
     let progressPanel = PalettePanel(radius: 12)
     let spinner = NSProgressIndicator()
     let progressLabel = NSTextField(labelWithString: "")
+    let elapsedLabel = NSTextField(labelWithString: "")
+    let progressTitle = NSTextField(labelWithString: "")
+    let progressThumbnail = NSImageView()
+    let cancelButton = NSButton()
+    private var thumbnailURL: URL?
+    private var thumbnailTask: Task<Void, Never>?
+    private let thumbnailSession = URLSession(configuration: .ephemeral)
     let cardPanel = PalettePanel(radius: 14)
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
@@ -43,7 +50,13 @@ final class StatusOverlay: NSView {
         // With the card up, any change hides it or replaces its buttons. AppKit would
         // hand a focused button's focus to the next key view or the window, not the
         // video.
-        returnFocus()
+        if case .urlOpening = display {
+            returnFocus(leavingUrlOpen: false)
+        } else {
+            returnFocus(leavingUrlOpen: true)
+            showUrlDetails(nil)
+        }
+        let wasProgressHidden = progressPanel.isHidden
         self.display = display
         switch display {
         case .clear:
@@ -53,18 +66,56 @@ final class StatusOverlay: NSView {
             progressLabel.stringValue = line
             progressPanel.isHidden = false
             cardPanel.isHidden = true
+        case .urlOpening(let view):
+            progressLabel.stringValue = view.label
+            showUrlDetails(view)
+            progressPanel.isHidden = false
+            cardPanel.isHidden = true
         case .failure(let card):
             showCard(title: card.title, message: card.message, detail: card.detail, actions: card.actions)
         case .shellFailure(let message):
             showCard(title: StatusRules.shellFailureTitle, message: message, detail: nil, actions: [])
         }
-        if progressPanel.isHidden { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
+        if wasProgressHidden != progressPanel.isHidden {
+            if progressPanel.isHidden { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !cardPanel.isHidden else { return nil }
         let hit = super.hitTest(point)
+        if cardPanel.isHidden { return hit === cancelButton && !cancelButton.isHidden ? hit : nil }
         return hit === self ? nil : hit
+    }
+
+    private func showUrlDetails(_ view: UrlOpenView?) {
+        elapsedLabel.stringValue = view.map { "\($0.elapsedSeconds) s" } ?? ""
+        elapsedLabel.isHidden = view == nil
+        cancelButton.title = view?.cancelLabel ?? ""
+        cancelButton.isHidden = view == nil
+        progressTitle.stringValue = view?.title ?? ""
+        progressTitle.isHidden = view?.title == nil
+        progressLabel.textColor = view?.highlight == true ? PaletteRole.warning.color : PaletteRole.text.color
+        showThumbnail(view?.thumbnailUrl.flatMap { URL(string: $0) })
+    }
+
+    private func showThumbnail(_ url: URL?) {
+        guard url != thumbnailURL else { return }
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        thumbnailURL = url
+        progressThumbnail.image = nil
+        progressThumbnail.isHidden = true
+        guard let url else { return }
+        let request = URLRequest(url: url, timeoutInterval: 4)
+        let session = thumbnailSession
+        thumbnailTask = Task { @MainActor [weak self] in
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  !Task.isCancelled, let self, self.thumbnailURL == url,
+                  let image = NSImage(data: data) else { return }
+            self.progressThumbnail.image = image
+            self.progressThumbnail.isHidden = false
+        }
     }
 
     private func showCard(title: String, message: String, detail: String?, actions: [FailureActionView]) {
@@ -88,11 +139,17 @@ final class StatusOverlay: NSView {
         cardPanel.isHidden = false
     }
 
-    private func returnFocus() {
-        guard let window, let focused = window.firstResponder as? NSView, focused.isDescendant(of: cardPanel) else {
+    private func returnFocus(leavingUrlOpen: Bool) {
+        guard let window, let focused = window.firstResponder as? NSView,
+              focused.isDescendant(of: cardPanel) || (leavingUrlOpen && focused === cancelButton) else {
             return
         }
         _ = window.makeFirstResponder(focusReturn)
+    }
+
+    @objc private func cancelOpen() {
+        guard case .urlOpening(let view) = display else { return }
+        onCancelUrlOpen?(view.progress.requestId)
     }
 
     @objc private func pressed(_ sender: NSButton) {
@@ -110,23 +167,44 @@ final class StatusOverlay: NSView {
         spinner.isDisplayedWhenStopped = false
         progressLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         progressLabel.textColor = PaletteRole.text.color
-        progressLabel.lineBreakMode = .byTruncatingMiddle
+        progressLabel.lineBreakMode = .byWordWrapping
+        progressLabel.maximumNumberOfLines = 2
         progressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [spinner, progressLabel])
+        elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        elapsedLabel.textColor = PaletteRole.textMuted.color
+        elapsedLabel.isHidden = true
+        progressTitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        progressTitle.textColor = PaletteRole.text.color
+        progressTitle.lineBreakMode = .byTruncatingTail
+        progressTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        progressTitle.isHidden = true
+        progressThumbnail.imageScaling = .scaleProportionallyUpOrDown
+        progressThumbnail.isHidden = true
+        cancelButton.bezelStyle = .rounded
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelOpen)
+        cancelButton.isHidden = true
+        let row = NSStackView(views: [spinner, progressLabel, elapsedLabel])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
-        row.translatesAutoresizingMaskIntoConstraints = false
-        progressPanel.addSubview(row)
+        let column = NSStackView(views: [progressThumbnail, progressTitle, row, cancelButton])
+        column.orientation = .vertical
+        column.alignment = .centerX
+        column.spacing = 8
+        column.translatesAutoresizingMaskIntoConstraints = false
+        progressPanel.addSubview(column)
         NSLayoutConstraint.activate([
             progressPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
             progressPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
             progressPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             progressPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            row.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -10),
-            row.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
+            column.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 10),
+            column.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -10),
+            column.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 14),
+            column.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
+            progressThumbnail.widthAnchor.constraint(equalToConstant: 144),
+            progressThumbnail.heightAnchor.constraint(equalToConstant: 81),
         ])
     }
 

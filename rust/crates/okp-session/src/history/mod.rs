@@ -435,6 +435,7 @@ impl SessionHistory {
             | Command::Lyrics { .. }
             | Command::Karaoke { .. }
             | Command::ConfigureUrlResolver { .. }
+            | Command::CancelUrlOpen { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }

@@ -117,6 +117,37 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertEqual(layer.display, .clear)
     }
 
+    func testUrlOpeningShowsRecoveryAndCancelsTheDisplayedRequest() {
+        var cancelled: [UInt64] = []
+        layer.onCancelUrlOpen = { cancelled.append($0) }
+        let progress = UrlOpenProgress(
+            requestId: 42, step: .resolve(access: .alternativeClients),
+            attempt: 2, maxAttempts: 4, startedAtUnixMs: 1000)
+        var view = UrlOpenView(
+            progress: progress, label: "YouTube asked for verification — trying another way (attempt 2 of 4)…",
+            elapsedSeconds: 0, highlight: false, title: nil, thumbnailUrl: nil, cancelLabel: "Cancel")
+        show(.urlOpening(view: view))
+        let overlay = layer.overlay
+        XCTAssertEqual(overlay.progressLabel.stringValue, view.label)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "0 s")
+        XCTAssertTrue(overlay.progressTitle.isHidden)
+        XCTAssertEqual(overlay.progressLabel.textColor, PaletteRole.text.color)
+
+        view.title = "Video title"
+        view.elapsedSeconds = 4
+        view.highlight = true
+        show(.urlOpening(view: view))
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "4 s")
+        XCTAssertEqual(overlay.progressTitle.stringValue, "Video title")
+        XCTAssertFalse(overlay.progressTitle.isHidden)
+        XCTAssertEqual(overlay.progressLabel.textColor, PaletteRole.warning.color)
+        XCTAssertTrue(hit(overlay.cancelButton) === overlay.cancelButton)
+        overlay.cancelButton.performClick(nil)
+        XCTAssertEqual(cancelled, [42])
+        show(.clear)
+        XCTAssertTrue(overlay.cancelButton.isHidden)
+    }
+
     func testAShellFailureShowsACardWithoutActionsOverAnySurface() {
         show(.loading(label: "Opening film.mkv"))
         layer.showShellFailure("The playback engine stopped")
