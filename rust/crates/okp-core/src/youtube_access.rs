@@ -488,16 +488,34 @@ pub enum StreamCheck {
 /// network errors included, lets the stream through for the engine to try.
 #[must_use]
 pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
+    probe_statuses(stream, Duration::from_secs(3))
+        .into_iter()
+        .flatten()
+        .find(|status| matches!(status, 403 | 410 | 429))
+        .map_or(StreamCheck::Served, StreamCheck::Refused)
+}
+
+/// A speculative guest stream may win only when both media requests succeed.
+#[must_use]
+pub fn probe_guest_stream(stream: &ResolvedUrlStream) -> bool {
+    let statuses = probe_statuses(stream, Duration::from_millis(750));
+    statuses.len() == 2
+        && statuses
+            .iter()
+            .all(|status| matches!(status, Some(200 | 206)))
+}
+
+fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u16>> {
     // On the path to the first frame: short timeouts, video and audio at once.
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(3)))
-            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(2))))
             .max_redirects(5)
             .http_status_as_error(false)
             .build(),
     );
-    let refused = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let checks: Vec<_> = std::iter::once(&stream.media_url)
             .chain(stream.audio_url.as_ref())
             .map(|url| {
@@ -514,15 +532,14 @@ pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
                         .call()
                         .ok()
                         .map(|response| response.status().as_u16())
-                        .filter(|status| matches!(status, 403 | 410 | 429))
                 })
             })
             .collect();
         checks
             .into_iter()
-            .find_map(|check| check.join().ok().flatten())
-    });
-    refused.map_or(StreamCheck::Served, StreamCheck::Refused)
+            .map(|check| check.join().ok().flatten())
+            .collect()
+    })
 }
 
 fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
