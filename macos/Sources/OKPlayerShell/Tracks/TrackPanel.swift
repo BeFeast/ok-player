@@ -8,6 +8,7 @@ final class TrackPanel: PalettePanel {
     private var hint: NSTextField?
     private var subtitleList = false
     private weak var reveal: NSView?
+    private var alignedTop: CGFloat = 0
     private var preferredHeight: NSLayoutConstraint!
     private var projectedItems: [TrackMenuItem] = []
     private var choiceRows: [NSView] = []
@@ -182,12 +183,13 @@ final class TrackPanel: PalettePanel {
             if reveal == nil && visible.height > room {
                 reveal = (window?.firstResponder as? TrackPanelButton) ?? selectedRow
             }
-            let fit = contents.fit(height: room, top: origin, revealing: reveal)
+            let fit = contents.fit(height: room, top: origin, previousTop: alignedTop, revealing: reveal)
             viewport.size.height = fit.height
             viewport.origin.y = inset.maxY - fit.height
             origin = fit.top
         }
         reveal = nil
+        alignedTop = origin
         scroll.frame = viewport
         contents.setFrameSize(NSSize(width: scroll.contentSize.width, height: contents.frame.height))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: origin))
@@ -220,16 +222,21 @@ private final class TrackPanelContents: NSView {
         needsLayout = true
     }
 
-    func fit(height: CGFloat, top: CGFloat, revealing target: NSView?) -> (top: CGFloat, height: CGFloat) {
+    func fit(height: CGFloat, top: CGFloat, previousTop: CGFloat, revealing target: NSView?) -> (top: CGFloat, height: CGFloat) {
         guard !groups.isEmpty else { return (0, height) }
         var first = groups.lastIndex { $0.top <= top } ?? 0
-        if let target, let index = groups.firstIndex(where: { target.isDescendant(of: $0.row) }) {
+        if let target, let index = groups.firstIndex(where: { target === $0.row || target.isDescendant(of: $0.row) }) {
             first = min(index, first)
             while first < index && groups[index].bottom - groups[first].top > height { first += 1 }
+        } else if top > previousTop && groups[first].top == previousTop && first + 1 < groups.count {
+            // Even a short downward scroll should advance past the current row.
+            first += 1
         }
         var last = first
         while last + 1 < groups.count && groups[last + 1].bottom - groups[first].top <= height { last += 1 }
-        while first > 0 && groups[last].bottom - groups[first - 1].top <= height { first -= 1 }
+        if last == groups.count - 1 {
+            while first > 0 && groups[last].bottom - groups[first - 1].top <= height { first -= 1 }
+        }
         return (groups[first].top, min(height, groups[last].bottom - groups[first].top))
     }
 
