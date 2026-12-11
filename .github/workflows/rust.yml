@@ -212,6 +212,8 @@ jobs:
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
         run: ./scripts/smoke-linux-auto-advance.sh
+      - name: Save playlist writes the current Up Next order as M3U
+        run: ./scripts/smoke-linux-save-m3u-session.sh
       # The Chapters panel renders the session's chapters view (#993): a chaptered file lists
       # its chapters with cached frames, a chapterless one the Linux empty state and Detect
       # chapters, which resolves to the honest no-engine status.
