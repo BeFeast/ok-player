@@ -177,6 +177,46 @@ impl AdvancedConfig {
     }
 }
 
+/// The legacy Linux editor accepts the full set of non-shell-managed mpv options.
+pub use okp_core::raw_mpv_config::parse_raw_mpv_config as linux_startup_options;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinuxMpvConfigEdit {
+    Reset,
+    Saved,
+    Applied,
+    RestartRequired(String),
+    Invalid(String),
+    SaveFailed(String),
+}
+
+/// Save the Linux escape hatch and attempt to apply the same options to an existing engine.
+pub fn edit_linux_mpv_config(
+    store: &mut SettingsStore,
+    mpv: Option<&Mpv>,
+    text: &str,
+) -> LinuxMpvConfigEdit {
+    use LinuxMpvConfigEdit::*;
+    let options = match linux_startup_options(text) {
+        Ok(options) => options,
+        Err(error) => return Invalid(error.to_string()),
+    };
+    match SettingsStore::edit_raw_mpv_config_at(store.path().to_owned(), text) {
+        Ok((updated, _)) => *store = updated,
+        Err(error) => return SaveFailed(error.to_string()),
+    }
+    if options.is_empty() {
+        return Reset;
+    }
+    match mpv {
+        Some(engine) => match engine.apply_options(&options) {
+            Ok(()) => Applied,
+            Err(error) => RestartRequired(error.to_string()),
+        },
+        None => Saved,
+    }
+}
+
 fn unavailable(message: String) -> DispatchResult {
     DispatchResult::Rejected {
         reason: RejectReason::Unavailable,
@@ -196,6 +236,28 @@ mod tests {
             QueryResult::AdvancedSettings { settings } => settings,
             result => panic!("unexpected response: {result:?}"),
         }
+    }
+
+    #[test]
+    fn linux_advanced_edit_preserves_a_concurrent_setting_and_rejects_managed_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut original = SettingsStore::open_at(path.clone());
+        let mut other = SettingsStore::open_at(path.clone());
+        other.set_hardware_decode_enabled(false);
+        other.save().unwrap();
+        let snippet = "# Linux startup option\nprofile=gpu-hq";
+        assert_eq!(
+            edit_linux_mpv_config(&mut original, None, snippet),
+            LinuxMpvConfigEdit::Saved,
+        );
+        assert!(matches!(
+            edit_linux_mpv_config(&mut original, None, "vo=gpu"),
+            LinuxMpvConfigEdit::Invalid(_),
+        ));
+        let saved = SettingsStore::open_at(path);
+        assert!(!saved.hardware_decode_enabled());
+        assert_eq!(saved.raw_mpv_config(), snippet);
     }
 
     #[test]
