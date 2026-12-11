@@ -1,7 +1,7 @@
 # Open in OK Player browser integration
 
-This directory contains the initial Linux integration for Chromium and Helium.
-It adds **Open in OK Player** to link, video, page, and extension-action context
+This directory contains the browser integration for Chrome, Chromium and
+Helium on Linux and macOS. It adds **Open in OK Player** to link, video, page, and extension-action context
 menus. Clicking the toolbar action opens the current page too.
 
 The extension has a stable Chromium ID,
@@ -99,6 +99,51 @@ refuses symbolic links, oversized backups, and later-modified managed files.
 Uninstall restores pre-existing files. If the Helium flags file changed after
 installation, uninstall removes only the exact line it added and leaves other
 lines alone.
+
+### macOS
+
+Install OK Player.app first, in `~/Applications` or `/Applications`. The
+installer detects macOS by itself (`--platform macos` forces it) and accepts
+`chrome`, `chromium` and `helium`:
+
+```sh
+python3 browser-extension/install.py \
+  --user-home /Users/alice \
+  --browser chrome \
+  --apply
+```
+
+It writes, all per user and with no administrator rights:
+
+- the extension to
+  `/Users/alice/Library/Application Support/OK Player/browser-extension/chrome/extension`;
+- the native host and its configuration next to it, under `.../chrome/host`;
+- the native manifest to
+  `/Users/alice/Library/Application Support/Google/Chrome/NativeMessagingHosts`
+  (`Chromium` and `net.imput.helium` for the other two browsers);
+- the install record under `.../OK Player/browser-extension/state`.
+
+Then open `chrome://extensions`, turn on Developer mode, choose **Load
+unpacked** and select the extension directory the installer prints. Branded
+Chrome no longer honours `--load-extension`, so `--load-extension` stays a
+Helium-on-Linux option.
+
+`--player` takes the absolute path of `OK Player.app`. The installer refuses an
+app whose `Info.plist` does not register the `ok-player` URL scheme, because on
+macOS the native host never starts the executable itself: it runs
+`/usr/bin/open -a "<app>" "ok-player://open?url=…"` (`add` and `next` with `-g`,
+so the player stays in the background). Launch Services hands the link to the
+running player, or starts it, so a click never starts a second instance. The
+link follows [`docs/ok-player-links.md`](../docs/ok-player-links.md).
+
+Chrome starts the native host with `/usr/bin/env python3`, which on macOS is the
+`python3` of the Xcode Command Line Tools. Install them (`xcode-select
+--install`) if they are missing.
+
+On YouTube and YouTube Music the player itself shows the site's own menu on a
+right click. **Open in OK Player** is on video and playlist links (thumbnails,
+titles), in the page menu, and on the toolbar button; a second right click on
+the YouTube player shows the browser menu.
 
 ## Remove or roll back
 
