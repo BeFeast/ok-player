@@ -119,6 +119,7 @@ enum Command: Codable, Equatable {
     case karaoke(action: KaraokeAction)
     /// Configure how `yt-dlp` is discovered or overridden for this session.
     case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
+    case prefetchUrl(url: String?)
     /// Validate and execute an `ok-player://` link off the caller's thread.
     case handleLink(uri: String, origin: LinkOrigin)
     /// Route a command-line / companion / browser handoff argv.

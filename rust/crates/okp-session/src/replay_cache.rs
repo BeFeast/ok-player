@@ -492,6 +492,13 @@ impl SessionReplayCache {
         self.acquire(source_url, format_selector)
     }
 
+    pub(crate) fn can_replay(&mut self, url: &str, format_selector: Option<&str>) -> bool {
+        self.enabled
+            && !self.private_session
+            && self.open_cache().is_some()
+            && self.has_cached_entry(url, format_selector)
+    }
+
     /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
     /// re-caching the refused selection for the rest of the session.
     pub fn invalidate(&mut self, source_url: &str) {

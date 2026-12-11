@@ -24,6 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// How long the resolver waits for the shell to answer a request before it
 /// goes on without that step.
 pub const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+const PREFETCH_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -59,6 +61,15 @@ pub struct ResolveCompletion {
 struct ActiveResolution {
     generation: u64,
     control: Arc<ResolveControl>,
+}
+
+struct Prefetch {
+    url: String,
+    format: String,
+    executable: PathBuf,
+    started: Instant,
+    control: Arc<ResolveControl>,
+    result: Receiver<RecoveryOutcome>,
 }
 
 /// One open request as it moves along the recovery chain.
@@ -112,6 +123,7 @@ pub struct SessionUrlResolver {
     mpv_options: Vec<(String, String)>,
     generation: u64,
     active: Option<ActiveResolution>,
+    prefetch: Option<Prefetch>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
     notify: Notify,
     /// A completion decided on the session's thread (a shell answer ended the chain).
@@ -146,6 +158,7 @@ impl SessionUrlResolver {
             mpv_options,
             generation: 0,
             active: None,
+            prefetch: None,
             inbox: Arc::new(Mutex::new(None)),
             notify,
             ready: None,
@@ -186,6 +199,7 @@ impl SessionUrlResolver {
         if mode == UrlResolverMode::Executable && executable.is_none() {
             return Err("executable mode requires a non-empty executable path".to_owned());
         }
+        self.cancel_prefetch();
         self.config = UrlResolverConfig {
             mode,
             executable: if mode == UrlResolverMode::Executable {
@@ -219,6 +233,7 @@ impl SessionUrlResolver {
     /// managed copy on prefers it in discovery and checks for a release when
     /// one is due.
     pub fn configure_access(&mut self, web_view: bool, managed_yt_dlp: bool) {
+        self.cancel_prefetch();
         self.web_view = web_view;
         self.managed = match (managed_yt_dlp, self.data_dir.as_deref()) {
             (true, Some(data_dir)) => [ToolSpec::yt_dlp(), ToolSpec::deno()]
@@ -240,6 +255,9 @@ impl SessionUrlResolver {
     /// the YouTube sign-in.
     pub fn set_private(&mut self, private: bool) {
         self.private = private;
+        if private {
+            self.cancel_prefetch();
+        }
     }
 
     /// The streams kept for reopening (tests).
@@ -364,6 +382,73 @@ impl SessionUrlResolver {
         self.active.is_some() || self.pending.is_some() || self.ready.is_some()
     }
 
+    /// Resolve the single YouTube URL currently in the open dialog. The
+    /// result belongs to that dialog until an open adopts it. Speculation
+    /// never prompts for authentication or touches playback.
+    pub fn prefetch(&mut self, url: Option<&str>) {
+        let candidate = url.map(str::trim).filter(|url| {
+            !self.private && !self.is_resolving() && youtube_access::youtube_video_id(url).is_some()
+        });
+        if self.prefetch.as_ref().is_some_and(|prefetch| {
+            candidate == Some(prefetch.url.as_str())
+                && prefetch.started.elapsed() < PREFETCH_MAX_AGE
+        }) {
+            return;
+        }
+        self.cancel_prefetch();
+        let Some(url) = candidate else { return };
+        let format = self.select_format_for(url);
+        if self.streams.get(url, &format, unix_now()).is_some() {
+            return;
+        }
+        let Some(executable) = self.discover() else {
+            return;
+        };
+        let po_token = youtube_access::youtube_video_id(url)
+            .as_deref()
+            .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let material = self.worker_material(AccessMaterial {
+            po_token,
+            ..AccessMaterial::default()
+        });
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
+        let control = Arc::new(ResolveControl::new());
+        let worker_control = Arc::clone(&control);
+        let (sender, result) = mpsc::channel();
+        let (worker_executable, worker_url, worker_format) =
+            (executable.clone(), url.to_owned(), format.clone());
+        let worker = thread::Builder::new()
+            .name("okp-url-prefetch".to_owned())
+            .spawn(move || {
+                let outcome = youtube_access::resolve_with_recovery(
+                    &worker_executable,
+                    &worker_url,
+                    &worker_format,
+                    timeout,
+                    &worker_control,
+                    AccessStep::Default,
+                    &material,
+                );
+                let _ = sender.send(outcome);
+            });
+        if worker.is_ok() {
+            self.prefetch = Some(Prefetch {
+                url: url.to_owned(),
+                format,
+                executable,
+                started: Instant::now(),
+                control,
+                result,
+            });
+        }
+    }
+
+    fn cancel_prefetch(&mut self) {
+        if let Some(prefetch) = self.prefetch.take() {
+            prefetch.control.cancel();
+        }
+    }
+
     /// Start resolving `original_url` on a dedicated worker thread. Cancels any
     /// previous in-flight resolution first.
     pub fn start(
@@ -373,7 +458,7 @@ impl SessionUrlResolver {
         resume_from: Option<f64>,
         request_id: u64,
     ) {
-        self.cancel();
+        self.cancel_active();
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
         let po_token = video_id
@@ -386,6 +471,21 @@ impl SessionUrlResolver {
         } else {
             self.streams.get(&original_url, &format, unix_now())
         };
+        let prefetch = self.prefetch.take().and_then(|prefetch| {
+            if !self.private
+                && !retry
+                && kept.is_none()
+                && prefetch.url == original_url
+                && prefetch.format == format
+                && prefetch.executable == executable
+                && prefetch.started.elapsed() < PREFETCH_MAX_AGE
+            {
+                Some(prefetch)
+            } else {
+                prefetch.control.cancel();
+                None
+            }
+        });
         let job = Job {
             executable,
             original_url,
@@ -405,11 +505,24 @@ impl SessionUrlResolver {
                 ..AccessMaterial::default()
             },
             kept,
+            prefetch,
         );
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
-        self.spawn_with(job, start, material, None);
+        self.spawn_with(job, start, material, None, None);
+    }
+
+    fn worker_material(&self, material: AccessMaterial) -> AccessMaterial {
+        AccessMaterial {
+            cookie_dir: self.cookie_dir.clone(),
+            stream_check: Some(youtube_access::probe_stream),
+            js_runtime: self
+                .managed_js_runtime()
+                .map(|deno| youtube_access::js_runtime_args(&deno))
+                .unwrap_or_default(),
+            ..material
+        }
     }
 
     /// Run the chain from `start` on a worker thread, or hand a `kept` stream
@@ -421,23 +534,19 @@ impl SessionUrlResolver {
         start: AccessStep,
         material: AccessMaterial,
         kept: Option<ResolvedUrlStream>,
+        prefetch: Option<Prefetch>,
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let control = Arc::new(ResolveControl::new());
+        let (control, prefetched) = prefetch.map_or_else(
+            || (Arc::new(ResolveControl::new()), None),
+            |prefetch| (prefetch.control, Some(prefetch.result)),
+        );
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
         let notify = Arc::clone(&self.notify);
-        let material = AccessMaterial {
-            cookie_dir: self.cookie_dir.clone(),
-            stream_check: Some(youtube_access::probe_stream),
-            js_runtime: self
-                .managed_js_runtime()
-                .map(|deno| youtube_access::js_runtime_args(&deno))
-                .unwrap_or_default(),
-            ..material
-        };
+        let material = self.worker_material(material);
         let worker_job = job.clone();
 
         self.active = Some(ActiveResolution {
@@ -455,31 +564,40 @@ impl SessionUrlResolver {
                         tried: Vec::new(),
                         rotated_cookies: Vec::new(),
                     },
-                    None => youtube_access::resolve_with_recovery(
-                        &worker_job.executable,
-                        &worker_job.original_url,
-                        &worker_job.format,
-                        timeout,
-                        &worker_control,
-                        start,
-                        &material,
-                    ),
+                    None => prefetched
+                        .and_then(|receiver| receiver.recv().ok())
+                        .filter(|outcome| {
+                            matches!(outcome.result, Ok(_) | Err(UrlResolveError::BotWall { .. }))
+                        })
+                        .unwrap_or_else(|| {
+                            youtube_access::resolve_with_recovery(
+                                &worker_job.executable,
+                                &worker_job.original_url,
+                                &worker_job.format,
+                                timeout,
+                                &worker_control,
+                                start,
+                                &material,
+                            )
+                        }),
                 };
                 let mut slot = inbox
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *slot = Some(WorkerResult {
-                    generation,
-                    job: worker_job,
-                    outcome,
-                    from_cache,
-                });
+                if !worker_control.is_cancelled() {
+                    *slot = Some(WorkerResult {
+                        generation,
+                        job: worker_job,
+                        outcome,
+                        from_cache,
+                    });
+                }
                 drop(slot);
                 notify();
             });
 
         if let Err(error) = spawned {
-            self.active = None;
+            self.cancel_active();
             self.ready = Some(completion(
                 generation,
                 &job,
@@ -493,6 +611,11 @@ impl SessionUrlResolver {
 
     /// Cancel any in-flight resolution and invalidate late completions.
     pub fn cancel(&mut self) {
+        self.cancel_prefetch();
+        self.cancel_active();
+    }
+
+    fn cancel_active(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(active) = self.active.take() {
             active.control.cancel();

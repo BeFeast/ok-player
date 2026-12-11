@@ -975,34 +975,43 @@ impl Session {
                     result
                 }
             }
-            Route::UrlResolver => {
-                if let Command::ConfigureUrlResolver {
+            Route::UrlResolver => match command {
+                Command::PrefetchUrl { url } => {
+                    let url = url.as_deref().map(str::trim).filter(|url| {
+                        okp_core::youtube_access::youtube_video_id(url).is_some()
+                            && !state.history.is_private()
+                    });
+                    let url = url.map(okp_core::url_start::url_identity);
+                    let candidate = url.as_deref().filter(|url| {
+                        let format = state.url_resolver.replay_format_for(url);
+                        !state.replay_cache.can_replay(url, format.as_deref())
+                    });
+                    state.url_resolver.prefetch(candidate);
+                    DispatchResult::Applied {}
+                }
+                Command::ConfigureUrlResolver {
                     mode,
                     executable,
                     timeout_ms,
-                } = command
+                } => match state
+                    .url_resolver
+                    .configure(*mode, executable.clone(), *timeout_ms)
                 {
-                    match state
-                        .url_resolver
-                        .configure(*mode, executable.clone(), *timeout_ms)
-                    {
-                        Ok(()) => {
-                            // The replay cache saves through the same `yt-dlp`.
-                            let yt_dlp = state.url_resolver.discover();
-                            if state.replay_cache.set_yt_dlp(yt_dlp) {
-                                state.queue.push_once(Event::ReplayCacheChanged {});
-                            }
-                            DispatchResult::Applied {}
+                    Ok(()) => {
+                        // The replay cache saves through the same `yt-dlp`.
+                        let yt_dlp = state.url_resolver.discover();
+                        if state.replay_cache.set_yt_dlp(yt_dlp) {
+                            state.queue.push_once(Event::ReplayCacheChanged {});
                         }
-                        Err(message) => DispatchResult::Rejected {
-                            reason: RejectReason::InvalidArgument,
-                            message,
-                        },
+                        DispatchResult::Applied {}
                     }
-                } else {
-                    rejected(RejectReason::Malformed)
-                }
-            }
+                    Err(message) => DispatchResult::Rejected {
+                        reason: RejectReason::InvalidArgument,
+                        message,
+                    },
+                },
+                _ => rejected(RejectReason::Malformed),
+            },
             Route::Integration => match command {
                 Command::HandleLink { uri, origin } => state.handle_link(engine, uri, *origin),
                 Command::HandleLaunchArgs { args, origin } => {
@@ -3721,7 +3730,6 @@ impl State {
                         None
                     };
                     if let Some(executable) = executable {
-                        url_resolver.cancel();
                         engine.stop_for_resolution();
                         url_resolver.start(executable, location.clone(), *resume_from, request_id);
                         resolving_url = Some(location.clone());
@@ -6136,6 +6144,55 @@ mod tests {
                     url: "https://example.com/clip.mp4".to_owned()
                 }
             );
+        }
+
+        #[test]
+        fn opening_a_prefetched_youtube_url_adopts_the_in_flight_resolve() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+while [ ! -f release ]; do sleep 0.02; done
+printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4"}'
+"#,
+            );
+            let (session, engine) = fake_session();
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::Executable,
+                    executable: Some(fake),
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let url = "https://www.youtube.com/watch?v=fixture0001&t=12";
+            let calls = tmp.path().join("calls");
+            for _ in 0..2 {
+                assert_eq!(
+                    session.dispatch(&Command::PrefetchUrl {
+                        url: Some(url.to_owned())
+                    }),
+                    DispatchResult::Applied {}
+                );
+            }
+            assert!(wait_for(|| calls.is_file()), "yt-dlp starts before Open");
+            assert!(session.snapshot().source.is_none());
+            assert!(lock(&engine.resolved_opens).is_empty());
+
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            fs::write(tmp.path().join("release"), "").unwrap();
+            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            let opens = lock(&engine.resolved_opens);
+            assert_eq!(opens[0].0.title.as_deref(), Some("Prefetched"));
+            assert_eq!(opens[0].1, Some(12.0));
+            let calls = fs::read_to_string(calls).unwrap();
+            assert_eq!(calls.lines().count(), 1, "Open must adopt the first run");
+            assert!(calls.trim_end().ends_with("?v=fixture0001"));
         }
 
         #[test]

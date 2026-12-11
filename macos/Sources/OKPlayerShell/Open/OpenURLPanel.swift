@@ -29,6 +29,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private let state: OpenUrlStateView
     private let planURL: (String) -> OpenUrlPlan
+    private let onCandidateChanged: (String?) -> Void
     private let onOpen: (String) -> Void
     private let onOpenLink: ((String) -> Void)?
     private let onCancel: () -> Void
@@ -39,6 +40,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
          hostWindow: NSWindow? = nil,
          pasteboardText: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
          planURL: @escaping (String) -> OpenUrlPlan,
+         onCandidateChanged: @escaping (String?) -> Void = { _ in },
          onOpen: @escaping (String) -> Void,
          onOpenLink: ((String) -> Void)? = nil,
          onCancel: @escaping () -> Void = {}) {
@@ -46,6 +48,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         self.hostWindow = hostWindow
         self.pasteboardText = pasteboardText
         self.planURL = planURL
+        self.onCandidateChanged = onCandidateChanged
         self.onOpen = onOpen
         self.onOpenLink = onOpenLink
         self.onCancel = onCancel
@@ -71,6 +74,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func submit() -> Bool {
         let raw = urlField.stringValue
         if let onOpenLink, HandoffRouter.isOkPlayerURI(raw) {
+            onCandidateChanged(nil)
             hideError()
             dismiss()
             onOpenLink(raw.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -110,11 +114,13 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             return
         }
         urlField.stringValue = text
+        onCandidateChanged(text)
         hideError()
         window.makeFirstResponder(urlField)
     }
 
     func cancel() {
+        onCandidateChanged(nil)
         dismiss()
         onCancel()
     }
@@ -129,6 +135,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         if !errorContainer.isHidden { hideError() }
+        onCandidateChanged(urlField.stringValue)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

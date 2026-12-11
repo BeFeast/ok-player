@@ -292,6 +292,10 @@ pub enum Command {
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
+    /// Update the link in the open dialog, or clear it when the dialog is cancelled.
+    PrefetchUrl {
+        url: Option<String>,
+    },
     /// Validate and execute an `ok-player://` link off the caller's thread.
     HandleLink {
         uri: String,
@@ -1195,7 +1199,9 @@ impl Command {
             | Self::SetUriSchemeHandling { .. } => {
                 return Route::Settings;
             }
-            Self::ConfigureUrlResolver { .. } => return Route::UrlResolver,
+            Self::ConfigureUrlResolver { .. } | Self::PrefetchUrl { .. } => {
+                return Route::UrlResolver;
+            }
             Self::HandleLink { .. } | Self::HandleLaunchArgs { .. } => return Route::Integration,
             Self::ReplayCache { .. } => return Route::ReplayCache,
         })
