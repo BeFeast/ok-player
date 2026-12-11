@@ -232,6 +232,18 @@ impl PresentationRecorder {
         });
     }
 
+    pub(crate) fn record_slow_gtk_section(&self, phase: &str, started_ns: u64) {
+        let elapsed_ns = monotonic_ns().saturating_sub(started_ns);
+        if elapsed_ns >= 250_000_000 {
+            self.record_gtk_timing(
+                0,
+                -1,
+                phase,
+                serde_json::json!({"started_ns": started_ns, "elapsed_ns": elapsed_ns}),
+            );
+        }
+    }
+
     pub(crate) fn record_action(&self, action: PresentationAction) {
         self.write(QueuedPresentationRecord::Evidence {
             record: PresentationRecord::Action {

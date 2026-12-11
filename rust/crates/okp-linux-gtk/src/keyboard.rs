@@ -413,6 +413,7 @@ pub(crate) fn connect_progress_persistence(
         // cannot block this handler inside destroy_render_context / join.
         // Candidate headless-launch-smoke then saw an unmapped shell + live process.
         let (engine, render_loop) = detach_engine_for_close(&close_state, &launch_delivery);
+        cancel_launch_deadline(&close_state);
         if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
             eprintln!("window close lifecycle: engine detached");
         }

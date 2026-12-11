@@ -79,21 +79,24 @@ pub fn resolve_open_url(url: &str, resolver_available: bool) -> OpenUrlOutcome {
     }
 }
 
-/// The in-app explanation for a YouTube URL that cannot be opened because the resolver is
-/// not installed. Names the exact tool so the state is actionable, and stays quiet about a
+/// The in-app explanation for a YouTube or X URL that cannot be opened because the resolver
+/// is not installed (other web pages fall back to a direct engine open). Names the exact tool so the state is actionable, and stays quiet about a
 /// browser OK Player does not ship.
 pub fn tooling_missing_notice() -> String {
-    format!("YouTube links need {YOUTUBE_RESOLVER} — install it to open them.")
+    format!("YouTube and X links need {YOUTUBE_RESOLVER} — install it to open them.")
 }
 
-/// The always-visible "Open URL" hint describing YouTube support, keyed to whether the
+/// The always-visible "Open URL" hint describing web page support (YouTube, X and every
+/// other page goes through the resolver), keyed to whether the
 /// resolver was detected. Lets the shell explain the state up front (before the user
 /// submits) without duplicating the tool name or the wording.
 pub fn youtube_support_hint(resolver_available: bool) -> String {
     if resolver_available {
-        format!("YouTube links open via {YOUTUBE_RESOLVER}.")
+        format!("Web page links (YouTube, X and others) open via {YOUTUBE_RESOLVER}.")
     } else {
-        format!("YouTube links need {YOUTUBE_RESOLVER}, which isn't installed.")
+        format!(
+            "Web page links (YouTube, X and others) need {YOUTUBE_RESOLVER}, which isn't installed."
+        )
     }
 }
 

@@ -83,6 +83,15 @@ set these variables:
 
 A release verdict uses the defaults.
 
+For #1090 investigation, run the launch smoke with
+`OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS=1000` to measure GTK poll gaps after surface warm-up.
+Compare `main-loop.txt` to `presentation.jsonl`. A slow `state-poll` is inside the app callback.
+A gap from `render-entry` to `render-return` includes the libmpv renderer, and the gap from
+`render-return` to `after-paint` includes GSK and the compositor submission.
+The bounds are opt-in because software rendering can stall on a CPU-constrained runner.
+For the smoke's negative control, set `OKP_SMOKE_CONTROL=main-loop-block`. It must fail
+on the poll gap after the GTK frame-clock hook runs.
+
 ## AppImage entry point
 
 The AppImage's `AppRun` is `rust/packaging/linux/AppRun`, not the generic Velopack one.

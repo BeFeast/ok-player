@@ -84,7 +84,7 @@ final class OpenProtocolTests: XCTestCase {
             stateReply.result,
             .openUrlState(state: OpenUrlStateView(
                 ytDlpAvailable: true,
-                ytDlpHint: "YouTube links open via yt-dlp.",
+                ytDlpHint: "Web page links (YouTube, X and others) open via yt-dlp.",
                 placeholder: "https://example.com/video.mkv"
             ))
         )
@@ -95,7 +95,7 @@ final class OpenProtocolTests: XCTestCase {
             "query-reply-plan-open-url-resolved.json": .playResolved(url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             "query-reply-plan-open-url-missing.json": .toolingMissing(
                 url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                message: "YouTube links need yt-dlp — install it to open them."
+                message: "YouTube and X links need yt-dlp — install it to open them."
             ),
             "query-reply-plan-open-url-invalid.json": .invalid(message: "Enter a valid stream URL"),
         ]

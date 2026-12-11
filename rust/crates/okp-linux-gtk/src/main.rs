@@ -73,6 +73,7 @@ use okp_session::playlist::{
 };
 use okp_session::protocol::{AudioMetadata, Chapter as SessionChapter, MediaSource, SourceKind};
 use okp_session::screenshots::{ScreenshotEvent, SessionScreenshots};
+use okp_session::seek_details::{SeekPreviewView, SessionPreviewWorker};
 use okp_session::url_resolve::SessionUrlResolver;
 use velopack::{
     UpdateCheck, UpdateInfo, UpdateManager, UpdateOptions, VelopackApp, VelopackAsset,
@@ -183,9 +184,6 @@ const MPRIS_ART_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const MPRIS_FOLDER_ART_STEMS: &[&str] =
     &["cover", "folder", "front", "poster", "album", "albumart"];
 const MPRIS_EMBEDDED_ART_TIMEOUT: Duration = Duration::from_secs(8);
-// Grace period after toggling the A-B loop before the settled endpoints are read
-// back from the event pump's snapshot (the change is observed asynchronously).
-const AB_LOOP_SETTLE_DELAY: Duration = Duration::from_millis(60);
 // Both Linux update lanes discover through a static feed on GitHub Pages
 // (issue #162, symmetric to the Windows feed in #131) so a churn of releases on
 // the other track can never bury the newest Linux release out of a discovery
@@ -245,7 +243,6 @@ const LINUX_URI_SCHEME_MIME: &str = "x-scheme-handler/ok-player";
 const LINUX_RESERVED_URI_SCHEME: &str = "ok-player://";
 const AUDIO_DEVICE_AUTO: &str = "auto";
 const AUDIO_DEVICE_RESTORE_MAX_ATTEMPTS: u8 = 50;
-const AB_LOOP_COMBINED_MARK_EPSILON_SECS: f64 = 0.5;
 const OSC_CLEARANCE_DIP: f64 = 88.0;
 const OSC_SUBTITLE_LIFT_PERCENT: f64 = 16.0;
 const LINUX_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
@@ -344,6 +341,8 @@ struct PlayerState {
     /// Executes `ok-player:` links: the launch queue they share with every other launch and
     /// the window they present. `None` until the window is built.
     link_dispatch: Option<LinkDispatch>,
+    /// Deadline source for the currently in-flight asynchronous launch.
+    launch_deadline: Option<glib::SourceId>,
     /// Counts the opens the user makes in the window itself (file chooser, drop, Open URL,
     /// History, Up Next and playlist navigation, Retry). Requests from the launch queue and
     /// automatic advances do not count. A link that arrived before the latest such open never
@@ -358,7 +357,6 @@ struct PlayerState {
     next_launch_directives: Option<LaunchDirectives>,
     pending_preferences: Option<(PlaylistItem, history::PlaybackPreferences)>,
     thumbnail_request_key: Option<String>,
-    hover_thumbnail_request_key: Option<String>,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
     progress_reporter: progress_report::ProgressReporter,
@@ -1962,6 +1960,7 @@ impl StatusToast {
 }
 
 struct SeekHoverPreview {
+    worker: SessionPreviewWorker<PathBuf>,
     root: gtk::Fixed,
     content: gtk::Box,
     thumbnail: gtk::Picture,
@@ -2005,6 +2004,11 @@ impl SeekHoverPreview {
         root.put(&content, 0.0, 0.0);
 
         Self {
+            worker: SessionPreviewWorker::with_decoder(
+                Arc::new(|| {}),
+                thumbnails::decode_hover_thumbnail,
+                okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
+            ),
             root,
             content,
             thumbnail,
@@ -2024,39 +2028,29 @@ impl SeekHoverPreview {
         &self,
         seek: &gtk::Scale,
         x: f64,
-        time: f64,
-        chapter: Option<&Chapter>,
-        thumbnail: Option<PathBuf>,
-        thumbnail_request_key: Option<String>,
+        time_label: &str,
+        chapter_title: Option<&str>,
+        thumbnail_key: Option<String>,
     ) {
         let width = seek.width().max(1);
         let x = x.clamp(0.0, f64::from(width));
-        if let Some(thumbnail_path) = thumbnail {
-            let mut snapshot = self.thumbnail_snapshot.borrow_mut();
-            if snapshot.as_ref() != Some(&thumbnail_path) {
-                self.thumbnail.set_filename(Some(&thumbnail_path));
-                *snapshot = Some(thumbnail_path);
-            }
-            self.thumbnail.set_visible(true);
-        } else {
+        let key_changed = *self.thumbnail_request_key.borrow() != thumbnail_key;
+        if key_changed {
             self.thumbnail.set_visible(false);
             self.thumbnail_snapshot.borrow_mut().take();
-        }
-        self.thumbnail_request_key.replace(thumbnail_request_key);
-
-        self.time_label.set_text(&time_code::format_clock(time));
-        if let Some(chapter) = chapter {
-            let title = chapter
-                .title
+            if let Some(path) = thumbnail_key
                 .as_deref()
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Chapter {}", chapter.index + 1));
-            self.chapter_label.set_text(&title);
-            self.chapter_label.set_visible(true);
-        } else {
-            self.chapter_label.set_visible(false);
+                .and_then(|key| self.worker.frame(key))
+            {
+                self.set_thumbnail(path);
+            }
+            self.thumbnail_request_key.replace(thumbnail_key);
         }
+
+        self.time_label.set_text(time_label);
+        self.chapter_label
+            .set_text(chapter_title.unwrap_or_default());
+        self.chapter_label.set_visible(chapter_title.is_some());
 
         let Some(bounds) = seek.compute_bounds(&self.root) else {
             self.hide();
@@ -2068,23 +2062,36 @@ impl SeekHoverPreview {
         self.position_at_anchor();
     }
 
-    fn show_thumbnail_if_current(&self, request_key: &str, path: &Path) {
-        if self.thumbnail_request_key.borrow().as_deref() != Some(request_key) {
-            return;
-        }
-
-        let path = path.to_path_buf();
+    fn set_thumbnail(&self, path: PathBuf) {
         let mut snapshot = self.thumbnail_snapshot.borrow_mut();
         if snapshot.as_ref() != Some(&path) {
             self.thumbnail.set_filename(Some(&path));
             *snapshot = Some(path);
         }
         self.thumbnail.set_visible(true);
-        self.position_at_anchor();
+    }
+
+    fn sync_frames(&self, path: Option<&Path>) {
+        if self.worker.set_source(path).1 {
+            self.hide();
+        }
+        for (key, _) in self.worker.drain_ready() {
+            if self.thumbnail_request_key.borrow().as_deref() == Some(&key)
+                && let Some(path) = self.worker.frame(&key)
+            {
+                self.set_thumbnail(path);
+                self.position_at_anchor();
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: seek-thumbnail=shown");
+                }
+            }
+        }
     }
 
     fn hide(&self) {
+        self.worker.clear_hover();
         self.thumbnail_request_key.borrow_mut().take();
+        self.thumbnail.set_visible(false);
         self.anchor.set(None);
         self.content.set_visible(false);
     }
@@ -2102,6 +2109,12 @@ impl SeekHoverPreview {
             .clamp(8.0, f64::from((root_width - width - 8).max(8)));
         let top = (anchor_y - f64::from(height) - 8.0).max(8.0);
         self.root.move_(&self.content, left, top);
+    }
+}
+
+impl Drop for SeekHoverPreview {
+    fn drop(&mut self) {
+        self.worker.shutdown_detached();
     }
 }
 

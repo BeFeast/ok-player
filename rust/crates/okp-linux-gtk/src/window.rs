@@ -1442,8 +1442,19 @@ pub(crate) fn finish_launch_request(
     state: &Rc<RefCell<PlayerState>>,
     ticket: launch_args::LaunchTicket,
 ) {
+    if !delivery.borrow().is_in_flight(ticket) {
+        return;
+    }
+    cancel_launch_deadline(state);
     let next = delivery.borrow_mut().mark_applied(ticket);
     apply_released_launch_requests(delivery, state, next);
+}
+
+pub(crate) fn cancel_launch_deadline(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = state.borrow_mut().launch_deadline.take();
+    if let Some(deadline) = deadline {
+        deadline.remove();
+    }
 }
 
 fn give_up_on_launch_request_after(
@@ -1453,16 +1464,17 @@ fn give_up_on_launch_request_after(
     deadline: Duration,
 ) {
     let delivery = Rc::clone(delivery);
-    let state = Rc::clone(state);
-    glib::timeout_add_local_once(deadline, move || {
-        if delivery.borrow().is_in_flight(ticket) {
-            eprintln!(
-                "Launch request unfinished after {} ms; releasing the next one",
-                deadline.as_millis()
-            );
-            finish_launch_request(&delivery, &state, ticket);
-        }
+    let deadline_state = Rc::clone(state);
+    let source = glib::timeout_add_local_once(deadline, move || {
+        // This one-shot source removes itself. Forget its ID before the next launch can arm one.
+        deadline_state.borrow_mut().launch_deadline.take();
+        eprintln!(
+            "Launch request unfinished after {} ms; releasing the next one",
+            deadline.as_millis()
+        );
+        finish_launch_request(&delivery, &deadline_state, ticket);
     });
+    state.borrow_mut().launch_deadline = Some(source);
 }
 
 pub(crate) fn sync_player_window_chrome_fullscreen(

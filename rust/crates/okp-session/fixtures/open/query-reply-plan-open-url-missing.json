@@ -5,7 +5,7 @@
       "plan": {
         "tooling_missing": {
           "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-          "message": "YouTube links need yt-dlp — install it to open them."
+          "message": "YouTube and X links need yt-dlp — install it to open them."
         }
       }
     }

@@ -185,7 +185,6 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     advance_source_generation(&mut state);
     state.replay_on_reach.clear();
     state.thumbnail_request_key = None;
-    state.hover_thumbnail_request_key = None;
     state.chapters_snapshot.clear();
     state.pending_subtitles.clear();
     state.pending_resume = None;
@@ -577,7 +576,6 @@ fn remember_opened_media_source(
         .nfo_title_jobs
         .resolve(state.source_generation, nfo_path);
     state.thumbnail_request_key = None;
-    state.hover_thumbnail_request_key = None;
     state.pending_subtitles.clear();
     state.pending_resume =
         launch_args::resolve_resume(directives.resume_seconds, remembered_resume).map(|target| {
@@ -730,7 +728,6 @@ fn remember_opened_url_source(
     state.current_url = Some(url);
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.thumbnail_request_key = None;
-    state.hover_thumbnail_request_key = None;
     state.chapters_snapshot.clear();
     state.pending_subtitles.clear();
     state.pending_resume =
@@ -882,8 +879,8 @@ pub(crate) fn save_m3u_playlist(
     path: PathBuf,
     status_toast: &StatusToast,
 ) -> bool {
-    let items = state.borrow().playlist.list().items().to_vec();
-    match m3u::save_items(path.clone(), &items) {
+    let result = state.borrow().playlist.save_m3u(path.clone());
+    match result {
         Ok(saved) => {
             status_toast.show(&format!(
                 "Playlist saved: {} item{}",
@@ -951,10 +948,6 @@ pub(crate) fn queue_media_paths(
     };
     status_toast.show(&format!("{action}: {count} item{}", plural_s(count)));
     true
-}
-
-pub(crate) fn playlist_save_path(path: PathBuf) -> PathBuf {
-    m3u::normalize_save_path(path)
 }
 
 pub(crate) fn plural_s(count: usize) -> &'static str {
