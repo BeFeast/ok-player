@@ -42,8 +42,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     let panel = PalettePanel(fill: NSColor.fromSRGB(0x161619).withAlphaComponent(0.50),
                              border: NSColor.white.withAlphaComponent(0.12), radius: 14)
     let scrubber = ScrubberView()
-    let elapsedLabel = NSTextField(labelWithString: "00:00")
-    let trailingLabel = NSButton(title: "-00:00", target: nil, action: nil)
+    let elapsedLabel = NSTextField(labelWithString: "--:--")
+    let trailingLabel = NSButton(title: "--:--", target: nil, action: nil)
     let previousButton = TransportOverlay.iconButton("backward.end.fill", "Previous chapter")
     let playButton = TransportOverlay.iconButton("play.fill", "Play")
     let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next chapter")
@@ -153,7 +153,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func syncAbLoopBadgeVisibility() {
-        let active = seekDetails?.abLoop.active == true
+        let active = !playbackUnavailable && seekDetails?.abLoop.active == true
         let mapped = surface?.mapped ?? true
         abLoopBadge.isHidden = !(active && mapped)
         abLoopBadge.alphaValue = (surface?.hitTestable ?? true) ? 1 : 0
@@ -183,7 +183,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func updateSeekPreview(fraction: Double, anchorX: CGFloat) {
-        guard let preview = querySeekPreview?(fraction), preview.visible else {
+        guard !playbackUnavailable, let preview = querySeekPreview?(fraction), preview.visible else {
             hideSeekPreview()
             return
         }
@@ -240,10 +240,33 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
     }
 
+    // A source can still have a duration during a failed load. Normal EOF
+    // and cache stalls keep their clocks and session-provided seekability.
+    private var playbackUnavailable: Bool {
+        snapshot.status == .opening || (snapshot.status == .ended && snapshot.endReason == .error)
+    }
+
     private func refresh() {
+        let unavailable = playbackUnavailable
+        playButton.isEnabled = snapshot.source != nil && !unavailable
+        if unavailable {
+            endScrub()
+            hideSeekPreview()
+            syncAbLoopBadgeVisibility()
+        }
         let at = scrub.dragPosition(duration: snapshot.duration)
-        guard var view = query?(at) else { return }
-        if !view.seekable && scrub.isDragging {
+        guard var view = query?(at) ?? (unavailable ? transport : nil) else { return }
+        if unavailable {
+            // Keep both trailing modes and the cached drag projection in sync.
+            view.elapsed = "--:--"
+            view.remaining = "--:--"
+            view.total = "--:--"
+            view.seekable = false
+            view.progress = 0
+            view.buffered = 0
+            view.chapterTicks = []
+            view.osc.autoHide = false
+        } else if !view.seekable && scrub.isDragging {
             // The media stopped being seekable under the drag (the file ended): the
             // drag is over, and the next file shows its own playhead.
             endScrub()
@@ -268,7 +291,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
         Self.setSymbol(playButton, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
-        playButton.isEnabled = snapshot.source != nil
         speedButton.isEnabled = playing || snapshot.status == .paused
         updateFullscreenButton()
         autoHide.update(allowed: view.osc.autoHide, hideAfter: view.osc.hideAfter)

@@ -6,6 +6,19 @@ import AppKit
 class PlayerWindow: NSWindow {
     static let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
 
+    // The opening path may set the native title before a snapshot reaches the
+    // controller. Keep a source address out of the Window menu during that gap.
+    override var title: String {
+        get { super.title }
+        set { super.title = Self.isSourceAddress(newValue) ? "OK Player" : newValue }
+    }
+
+    fileprivate static func isSourceAddress(_ name: String) -> Bool {
+        guard let separator = name.range(of: "://") else { return false }
+        let scheme = name[..<separator.lowerBound]
+        return scheme.first?.isLetter == true && scheme.allSatisfy { $0.isLetter || $0.isNumber || "+-.".contains($0) }
+    }
+
     /// Carries out a command from a key; returns whether it did anything.
     var onCommand: ((WindowCommand) -> Bool)?
 
@@ -286,7 +299,14 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         playingSource = snapshot.source
         if let source = snapshot.source {
             if !chrome.hasMedia && !chrome.fullscreen { idleFrame = standardFrame ?? window.frame }
-            titleChrome.title = snapshot.title ?? OpenNotice.displayName(for: source)
+            let title = snapshot.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if source.kind == .url {
+                let unnamed = title.isEmpty || title == "Untitled media" || title == source.location
+                    || PlayerWindow.isSourceAddress(title)
+                titleChrome.title = unnamed ? "OK Player" : title
+            } else {
+                titleChrome.title = title.isEmpty ? OpenNotice.displayName(for: source) : title
+            }
         } else if chrome.hasMedia {
             titleChrome.title = "OK Player"
         }
@@ -301,7 +321,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             if !hasMedia { lastFit = nil }
             applyChrome(animated: false)
         }
-        let name = hasMedia ? "\(titleChrome.title) — OK Player" : "OK Player"
+        let name = hasMedia && titleChrome.title != "OK Player" ? "\(titleChrome.title) — OK Player" : "OK Player"
         if window.title != name { window.title = name }
         aspect = VideoAreaAspect.lock(for: snapshot.video)
         if !hasMedia { restoreIdleFrame() }
