@@ -24,6 +24,10 @@ EXTENSION_FILES = (
     "background.js",
     "error.html",
     "error.js",
+    "icons/icon-16.png",
+    "icons/icon-32.png",
+    "icons/icon-48.png",
+    "icons/icon-128.png",
 )
 MACOS_SUPPORT = Path("Library/Application Support")
 # Per platform: each browser's configuration root under the user's home.

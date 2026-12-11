@@ -201,6 +201,12 @@ class InstallerTests(unittest.TestCase):
         extension_dir = support / "OK Player/browser-extension/chrome/extension"
         self.assertIn(f"Load unpacked and select {extension_dir}", applied.stdout)
         self.assertTrue((extension_dir / "manifest.json").is_file())
+        installed_manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8"))
+        for size, relative in installed_manifest["icons"].items():
+            icon = extension_dir / relative
+            self.assertEqual(icon.read_bytes()[:8], b"\x89PNG\r\n\x1a\n", f"icon {size} is installed")
+        for relative in installed_manifest["action"]["default_icon"].values():
+            self.assertTrue((extension_dir / relative).is_file())
         installed_native = json.loads(native_manifest.read_text(encoding="utf-8"))
         host = Path(installed_native["path"])
         self.assertEqual(host.parent, support / "OK Player/browser-extension/chrome/host")
