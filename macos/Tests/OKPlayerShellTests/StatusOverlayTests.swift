@@ -131,7 +131,7 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.progressLabel.stringValue, view.label)
         XCTAssertEqual(overlay.elapsedLabel.stringValue, "0 s")
         XCTAssertTrue(overlay.progressTitle.isHidden)
-        XCTAssertEqual(overlay.progressLabel.textColor, PaletteRole.text.color)
+        XCTAssertEqual(overlay.progressLabel.textColor?.cgColor, PaletteRole.text.color.cgColor)
 
         view.title = "Video title"
         view.elapsedSeconds = 4
@@ -140,7 +140,7 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertEqual(overlay.elapsedLabel.stringValue, "4 s")
         XCTAssertEqual(overlay.progressTitle.stringValue, "Video title")
         XCTAssertFalse(overlay.progressTitle.isHidden)
-        XCTAssertEqual(overlay.progressLabel.textColor, PaletteRole.warning.color)
+        XCTAssertEqual(overlay.progressLabel.textColor?.cgColor, PaletteRole.warning.color.cgColor)
         XCTAssertTrue(hit(overlay.cancelButton) === overlay.cancelButton)
         overlay.cancelButton.performClick(nil)
         XCTAssertEqual(cancelled, [42])
