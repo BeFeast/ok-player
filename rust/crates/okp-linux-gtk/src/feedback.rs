@@ -185,10 +185,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
 
     include_media.set_sensitive(report_media.is_some());
 
-    // A modal can cover the entire player and make GTK discard its render
-    // node. Keep the last painted scene from before the sheet opens. Pixels
-    // are rendered and encoded only when the user chooses Capture.
-    let opening_scene = gtk::WidgetPaintable::new(Some(parent)).current_image();
     let owner = parent.downgrade();
     capture.connect_clicked({
         let (status, screenshot, thumbnail, remove) = (
@@ -201,7 +197,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
             let Some(player) = owner.upgrade() else {
                 return;
             };
-            match capture_window(&player, &opening_scene) {
+            match capture_window(&player) {
                 Ok((image, data)) => {
                     screenshot.replace(Some(data));
                     thumbnail.set_paintable(Some(&image));
@@ -409,24 +405,20 @@ fn show_error(parent: &gtk::ApplicationWindow, message: &str) {
         .show(Some(parent));
 }
 
-fn capture_window(
-    parent: &gtk::ApplicationWindow,
-    opening_scene: &gdk::Paintable,
-) -> Result<(gdk::Texture, String), &'static str> {
+fn capture_window(parent: &gtk::ApplicationWindow) -> Result<(gdk::Texture, String), &'static str> {
     const UNAVAILABLE: &str = "The player window is not available to capture.";
-    let rendered_node = |scene: &gdk::Paintable| {
-        let (width, height) = (scene.intrinsic_width(), scene.intrinsic_height());
-        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
-            return None;
-        }
-        let snapshot = gtk::Snapshot::new();
-        scene.snapshot(&snapshot, f64::from(width), f64::from(height));
-        snapshot.to_node()
-    };
-    let scene = gtk::WidgetPaintable::new(Some(parent)).current_image();
-    let node = rendered_node(&scene)
-        .or_else(|| rendered_node(opening_scene))
-        .ok_or(UNAVAILABLE)?;
+    let width = parent.width();
+    let height = parent.height();
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+        return Err("Resize the player window before capturing a screenshot.");
+    }
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(parent)).snapshot(
+        &snapshot,
+        f64::from(width),
+        f64::from(height),
+    );
+    let node = snapshot.to_node().ok_or(UNAVAILABLE)?;
     let renderer = parent.renderer().ok_or(UNAVAILABLE)?;
     let texture = renderer.render_texture(&node, None);
     let bytes = texture.save_to_png_bytes();
