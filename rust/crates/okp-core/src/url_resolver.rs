@@ -40,7 +40,10 @@ pub const INVALID_URL_NOTICE: &str = "Enter a valid stream URL";
 /// Canonical placeholder shown in the Open URL input surface.
 pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
 
-const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// The `-J` metadata of one long YouTube video with every format and every
+/// automatic-caption language runs past 11 MiB with current yt-dlp; 8 MiB
+/// rejected such videos as "more metadata than OK Player can safely inspect".
+const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const TERM_GRACE: Duration = Duration::from_millis(300);
@@ -1588,5 +1591,33 @@ exit 1
         );
         cancel_thread.join().unwrap();
         assert_eq!(cancelled, Err(UrlResolveError::Cancelled));
+    }
+
+    /// A long video's metadata (formats and automatic captions in every
+    /// language) is larger than 8 MiB with current yt-dlp; it must still resolve.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_accepts_metadata_larger_than_eight_mebibytes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let padding = "x".repeat(12 * 1024 * 1024);
+        let json = format!(
+            r#"{{"title":"Long Clip","duration":3600,"url":"http://127.0.0.1:9999/clip.mp4","automatic_captions":{{"pad":"{padding}"}}}}"#
+        );
+        let payload = root.path().join("metadata.json");
+        fs::write(&payload, json).unwrap();
+        let fake = root.path().join("fake-yt-dlp");
+        fs::write(&fake, format!("#!/bin/sh\ncat '{}'\n", payload.display())).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_with_yt_dlp(
+            &fake,
+            "https://www.youtube.com/watch?v=longvideo",
+            DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(20),
+            &Arc::new(ResolveControl::new()),
+        )
+        .expect("12 MiB of metadata resolves");
+        assert_eq!(resolved.title.as_deref(), Some("Long Clip"));
+        assert_eq!(resolved.media_url, "http://127.0.0.1:9999/clip.mp4");
     }
 }
