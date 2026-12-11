@@ -5133,6 +5133,31 @@ fn a_launch_applied_later_holds_the_next_launch_until_it_completes() {
 }
 
 #[test]
+fn completing_a_launch_removes_its_main_context_deadline() {
+    let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK.lock().unwrap();
+    let context = glib::MainContext::default();
+    let _context_guard = context.acquire().unwrap();
+    let (_root, paths, state, delivery) = idle_player_with_launch_queue(&["A.mkv"]);
+    let held = hold_launch_request(
+        &delivery,
+        &state,
+        forwarded_launch(&paths[0]),
+        Duration::from_secs(60),
+    );
+    let deadline = context
+        .find_source_by_id(state.borrow().launch_deadline.as_ref().unwrap())
+        .expect("a pending launch has an attached deadline");
+
+    complete_held_launch_request(&delivery, &state, held);
+
+    assert!(delivery.borrow().is_idle());
+    assert!(
+        deadline.is_destroyed(),
+        "a completed launch must leave no thread-local callback on the main context"
+    );
+}
+
+#[test]
 fn a_launch_whose_completion_never_arrives_is_given_up_after_the_deadline() {
     let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
         .lock()
@@ -10451,8 +10476,8 @@ fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
     // #993: Welcome (the Recents shelf and Continue watching) and History used to re-read the
-    // history on every 200 ms engine poll. They rebuild on the session history's `changed`
-    // event now, and a change the history has not announced yet does not show.
+    // history on every 200 ms engine poll. Keep the other refresh inputs fixed while
+    // checking that the session's `changed` event is what reveals a new row.
     on_gtk_thread(|| {
         let root = tempfile::tempdir().expect("temporary history directory");
         let media = root.path().join("Episode.mkv");
@@ -10467,24 +10492,29 @@ fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
         let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
         window.set_child(Some(surface.widget()));
         window.present();
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
-        settle_main_loop(20);
+        let mut inputs = IdleInputs::now(&state.borrow());
+        let refresh =
+            |inputs| surface.refresh_for_inputs(&window, &state, Rc::clone(&toast), inputs);
+        refresh(inputs);
         let shelf = || surface.model.borrow().clone();
         assert_eq!(shelf(), Some(okp_core::recents_shelf::WelcomeShelf::Empty));
 
+        let record = |position| {
+            state.borrow_mut().history.record_source_with_title(
+                &PlaylistItem::Local(media.clone()),
+                position,
+                600.0,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+        };
         // Recorded, not yet handed to the writer: no event, so the poll leaves Welcome alone.
-        state.borrow_mut().history.record_source_with_title(
-            &PlaylistItem::Local(media.clone()),
-            120.0,
-            600.0,
-            false,
-            false,
-            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
-        );
+        record(120.0);
         assert!(!history::report_history_events(
             state.borrow_mut().history.poll_events()
         ));
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+        refresh(inputs);
         assert_eq!(
             shelf(),
             Some(okp_core::recents_shelf::WelcomeShelf::Empty),
@@ -10496,15 +10526,24 @@ fn continue_watching_rebuilds_on_the_history_changed_event_not_on_every_poll() {
         if history::report_history_events(state.borrow_mut().history.poll_events()) {
             surface.mark_stale();
         }
-        surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
-        settle_main_loop(20);
-        match shelf() {
-            Some(okp_core::recents_shelf::WelcomeShelf::Items(items)) => {
+        refresh(inputs);
+        let item = || match shelf() {
+            Some(okp_core::recents_shelf::WelcomeShelf::Items(mut items)) => {
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0].source(), PlaylistItem::Local(media));
+                items.pop().unwrap()
             }
-            other => panic!("Continue watching after `changed`: {other:?}"),
-        }
+            other => panic!("Continue watching should list the episode: {other:?}"),
+        };
+        assert_eq!(item().source(), PlaylistItem::Local(media.clone()));
+        assert_eq!(item().position, 120.0);
+
+        // The independent minute refresh still rebuilds even without a history event.
+        record(180.0);
+        refresh(inputs);
+        assert_eq!(item().position, 120.0);
+        inputs.minute += 1;
+        refresh(inputs);
+        assert_eq!(item().position, 180.0);
         window.close();
     });
 }

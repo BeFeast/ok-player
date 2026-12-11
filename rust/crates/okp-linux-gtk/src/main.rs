@@ -341,6 +341,8 @@ struct PlayerState {
     /// Executes `ok-player:` links: the launch queue they share with every other launch and
     /// the window they present. `None` until the window is built.
     link_dispatch: Option<LinkDispatch>,
+    /// Deadline source for the currently in-flight asynchronous launch.
+    launch_deadline: Option<glib::SourceId>,
     /// Counts the opens the user makes in the window itself (file chooser, drop, Open URL,
     /// History, Up Next and playlist navigation, Retry). Requests from the launch queue and
     /// automatic advances do not count. A link that arrived before the latest such open never
