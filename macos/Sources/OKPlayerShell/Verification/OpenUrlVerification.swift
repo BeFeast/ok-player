@@ -200,7 +200,7 @@ extension VerifyRun {
                 throw VerifyError("Could not configure fake yt-dlp executable")
             }
             let panel = try await invokeOpenUrlMenu()
-            guard panel.hintLabel.stringValue == "YouTube links open via yt-dlp." else {
+            guard panel.hintLabel.stringValue == "Web page links (YouTube, X and others) open via yt-dlp." else {
                 throw VerifyError("Unexpected yt-dlp available hint: \(panel.hintLabel.stringValue)")
             }
             let canonicalUrl = "https://www.youtube.com/watch?v=okmuxed"
