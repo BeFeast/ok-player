@@ -6298,12 +6298,14 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
             assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
             assert!(!failed(), "the old card is gone");
 
-            // And once more through a plain open: never deduplicated.
+            // And once more through a plain open: never deduplicated. The
+            // stream that just resolved is reused, so no third yt-dlp run.
             assert!(matches!(
                 session.dispatch(&open_url_cmd(url)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| runs() == 3));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+            assert_eq!(runs(), 2);
         }
 
         /// #1117: YouTube's bot wall goes through the shell's web view steps and
@@ -6768,8 +6770,8 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
             );
             assert_eq!(
                 fs::read_to_string(&log).expect("yt-dlp log"),
-                format!("{video}\n{video}\n{video}\n"),
-                "yt-dlp resolves the whole video"
+                format!("{video}\n"),
+                "yt-dlp resolves the whole video, once: the timed reopens reuse it"
             );
             assert_eq!(
                 session.snapshot().source.map(|source| source.location),
