@@ -226,6 +226,7 @@ final class SessionProtocolTests: XCTestCase {
             .union(VideoSettingsTests.fixtures)
             .union(SubtitlesProtocolTests.fixtures)
             .union(SaveVideoTests.fixtures)
+            .union(YouTubeAccessTests.fixtures)
         XCTAssertFalse(names.isEmpty, "no fixtures found in \(GoldenFixtures.directory.path)")
         XCTAssertEqual(Set(names), covered, "a fixture was added or removed without a Swift test")
     }
