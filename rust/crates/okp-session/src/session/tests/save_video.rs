@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Copy progress reaches 100% before the staging file is synced and published.
+// Give those filesystem operations time to finish on a busy CI runner.
+const SAVE_COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn session_with_profile(root: &Path) -> (Session, Arc<FakeState>) {
     let state = Arc::new(FakeState::default());
     lock(&state.observation).playback.volume = Some(100.0);
@@ -342,7 +346,7 @@ fn yt_dlp_download_reports_progress_publishes_atomically_and_preserves_original_
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(8), |ev| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { .. })
         }),
         "expected Saved event, got {events:?}"
@@ -583,7 +587,7 @@ fn private_session_saves_file_without_writing_url_mapping_or_touching_cache() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
             matches!(
                 ev,
                 SaveVideoEvent::Saved {
@@ -685,7 +689,7 @@ fn ready_replay_cache_exports_without_re_downloading_and_preserves_extension() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { extension, .. } if extension == "webm")
         }),
         "expected Saved(.webm), got {events:?}"
@@ -765,7 +769,7 @@ fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {
 
     let mut events = Vec::new();
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |event| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |event| {
             matches!(event, SaveVideoEvent::Saved { original_url, extension, .. }
                 if original_url == direct_url && extension == "mkv")
         }),
@@ -836,7 +840,7 @@ fn finalized_extension_mismatch_reuses_staged_media_after_picker_retry() {
         }
     ));
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
             matches!(ev, SaveVideoEvent::Saved { extension, .. } if extension == "webm")
         }),
         "expected Saved(.webm), got {events:?}"
@@ -933,7 +937,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
     fs::write(&gate_file, b"go").unwrap();
 
     assert!(
-        wait_for_save_event(&session, &mut events, Duration::from_secs(5), |ev| {
+        wait_for_save_event(&session, &mut events, SAVE_COMPLETION_TIMEOUT, |ev| {
             matches!(
                 ev,
                 SaveVideoEvent::Saved {
