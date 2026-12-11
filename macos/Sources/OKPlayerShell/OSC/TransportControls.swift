@@ -352,6 +352,9 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
     let unit = VolumeUnitLabel()
     private var volume: VolumeView?
     private var cancelled = false
+    /// The next click selects the whole value: set whenever the field is not
+    /// being edited, cleared by that click, so later clicks place the caret.
+    private var selectsOnNextClick = true
 
     init() {
         super.init(frame: .zero)
@@ -375,7 +378,10 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
         self.volume = volume
         textColor = (volume.muted || volume.boosted ? PaletteRole.warning : PaletteRole.text).overVideo
         unit.textColor = textColor
-        if currentEditor() == nil { showReadout() }
+        if currentEditor() == nil {
+            selectsOnNextClick = true
+            showReadout()
+        }
     }
 
     private func showReadout() {
@@ -393,9 +399,15 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
     /// A click selects the whole value rather than placing a caret; once editing,
     /// clicks go to the field editor and place the caret as usual.
     override func mouseDown(with event: NSEvent) {
-        let wasEditing = currentEditor() != nil
+        let selects = selectsOnNextClick || currentEditor() == nil
         super.mouseDown(with: event)
-        if !wasEditing { currentEditor()?.selectAll(nil) }
+        guard selects else { return }
+        selectsOnNextClick = false
+        // The field editor places its caret when the click's tracking ends,
+        // which can be after this returns; select on the next turn so the
+        // selection wins over that caret.
+        currentEditor()?.selectAll(nil)
+        DispatchQueue.main.async { [weak self] in self?.currentEditor()?.selectAll(nil) }
     }
 
     func controlTextDidBeginEditing(_ notification: Notification) {
@@ -416,6 +428,7 @@ final class VolumeReadoutField: NSTextField, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
+        selectsOnNextClick = true
         if !cancelled, let value = VolumeEntry.level(stringValue), value != volume?.level { onCommit?(value) }
         showReadout()
     }
