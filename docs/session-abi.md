@@ -672,8 +672,11 @@ YouTube sign-in. Only the last two need the shell, and only a shell that said
 so with `youtube_access {action: {configure: {web_view: true, managed_yt_dlp}}}`
 is asked. `managed_yt_dlp: true` makes the session keep its own `yt-dlp` copy
 and its own Deno (the JavaScript runtime yt-dlp needs for YouTube) in the data
-directory, checked daily and after a bot wall; every `yt-dlp` run then gets
-`--js-runtimes deno:<path>`. Every action
+directory, checked daily and after a bot wall. The chain's first run is
+plain; the next runs get `--js-runtimes deno:<path>`. A resolved YouTube
+stream is probed with one small ranged request, and a 403, 410 or 429 counts
+as the bot wall, so the chain goes on instead of handing libmpv a stream
+YouTube will refuse. Every action
 replies `applied {}`, or `rejected` for a malformed token.
 
 The session asks with `youtube_access {event}` events, and the source stays

@@ -273,7 +273,12 @@ case "$*" in
   *private*) printf 'ERROR: [youtube] x: Private video\n' >&2; exit 1 ;;
   *"mweb.gvs+GOOD"*) ok ;;
   *"player_client=default,tv,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
+  *"--js-runtimes"*) if [ -f "$dir/js-works" ]; then ok; fi; wall ;;
 esac
+if [ -f "$dir/default-refused-stream" ]; then
+  printf '{"title":"Refused","duration":5,"url":"http://127.0.0.1:9/refused.mp4"}\n'
+  exit 0
+fi
 wall
 "#;
 
@@ -460,22 +465,93 @@ wall
     }
 
     #[test]
-    fn every_run_gets_the_managed_js_runtime() {
+    fn the_js_runtime_is_its_own_step_after_the_plain_default() {
+        let fake = Fake::new();
+        fake.enable("js-works");
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.tried, [AccessStep::Default, AccessStep::JsRuntime]);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            !calls[0].contains("--js-runtimes"),
+            "the first run is plain"
+        );
+        assert!(calls[1].contains("--js-runtimes deno:/opt/okp/deno"));
+    }
+
+    #[test]
+    fn later_steps_keep_the_js_runtime() {
         let fake = Fake::new();
         let outcome = fake.resolve(
             URL,
             AccessStep::Default,
             AccessMaterial {
-                base_args: js_runtime_args(Path::new("/opt/okp/deno")),
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
                 ..AccessMaterial::default()
             },
         );
-        assert_eq!(outcome.tried.len(), 2);
+        assert_eq!(
+            outcome.tried,
+            [
+                AccessStep::Default,
+                AccessStep::JsRuntime,
+                AccessStep::AlternativeClients
+            ]
+        );
         let calls = fake.calls();
-        assert_eq!(calls.len(), 2);
-        for call in &calls {
-            assert!(call.contains("--js-runtimes deno:/opt/okp/deno"), "{call}");
+        assert!(calls[2].contains("--js-runtimes deno:/opt/okp/deno"));
+        assert!(calls[2].contains("player_client=default,tv,"));
+    }
+
+    fn refuse_marked(stream: &ResolvedUrlStream) -> StreamCheck {
+        if stream.media_url.ends_with("refused.mp4") {
+            StreamCheck::Refused(403)
+        } else {
+            StreamCheck::Served
         }
+    }
+
+    #[test]
+    fn a_resolved_stream_youtube_refuses_moves_the_chain_on() {
+        let fake = Fake::new();
+        fake.enable("default-refused-stream");
+        fake.enable("js-works");
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                stream_check: Some(refuse_marked),
+                ..AccessMaterial::default()
+            },
+        );
+        let stream = outcome.result.expect("the next step plays it");
+        assert_eq!(stream.media_url, "http://127.0.0.1:9/v.mp4");
+        assert_eq!(outcome.tried, [AccessStep::Default, AccessStep::JsRuntime]);
+
+        // Refused on every step: it ends as the bot wall, so the shell steps follow.
+        let refused = Fake::new();
+        refused.enable("default-refused-stream");
+        let outcome = refused.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                stream_check: Some(refuse_marked),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(matches!(
+            outcome.result,
+            Err(UrlResolveError::BotWall { .. })
+        ));
     }
 
     #[test]

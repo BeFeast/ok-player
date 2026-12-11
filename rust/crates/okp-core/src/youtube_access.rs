@@ -4,7 +4,10 @@
 //! The resolver walks one chain, in this order, and stops at the first step that
 //! yields a stream:
 //!
-//! 1. [`AccessStep::Default`]: the current `yt-dlp` with its own client choice.
+//! 1. [`AccessStep::Default`]: the current `yt-dlp` with its own client choice,
+//!    without a JavaScript runtime.
+//! 1. [`AccessStep::JsRuntime`]: the same with the player's own Deno, which
+//!    unlocks yt-dlp's JavaScript-backed clients.
 //! 2. [`AccessStep::AlternativeClients`]: the YouTube player clients that need no
 //!    sign-in ([`ALTERNATIVE_PLAYER_CLIENTS`]).
 //! 3. [`AccessStep::PoToken`]: a proof-of-origin token the shell minted in a
@@ -57,6 +60,7 @@ pub const ACCOUNT_COOKIE_DOMAINS: &[&str] = &["youtube.com", "google.com"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AccessStep {
     Default,
+    JsRuntime,
     AlternativeClients,
     PoToken,
     SignedIn,
@@ -64,8 +68,9 @@ pub enum AccessStep {
 
 impl AccessStep {
     /// Every step, in chain order.
-    pub const ORDER: [Self; 4] = [
+    pub const ORDER: [Self; 5] = [
         Self::Default,
+        Self::JsRuntime,
         Self::AlternativeClients,
         Self::PoToken,
         Self::SignedIn,
@@ -76,6 +81,7 @@ impl AccessStep {
     pub fn description(self) -> &'static str {
         match self {
             Self::Default => "the current yt-dlp",
+            Self::JsRuntime => "yt-dlp with its JavaScript runtime",
             Self::AlternativeClients => "alternative YouTube player clients",
             Self::PoToken => "a YouTube web token from the player's own web view",
             Self::SignedIn => "your YouTube sign-in",
@@ -232,6 +238,8 @@ fn is_video_id(value: &str) -> bool {
 
 /// The `yt-dlp` arguments that point it at the player's own Deno
 /// (`--js-runtimes deno:<path>`), which it needs for full YouTube support.
+/// Deno changes the clients yt-dlp asks, so it is a step of its own
+/// ([`AccessStep::JsRuntime`]) rather than part of every run.
 #[must_use]
 pub fn js_runtime_args(deno: &Path) -> Vec<String> {
     vec![
@@ -440,8 +448,12 @@ impl CookieFile {
 /// What the shell-assisted steps may use on this run.
 #[derive(Debug, Clone, Default)]
 pub struct AccessMaterial {
-    /// Options every run gets (the managed JavaScript runtime: [`js_runtime_args`]).
-    pub base_args: Vec<String>,
+    /// Points yt-dlp at the managed JavaScript runtime ([`js_runtime_args`]);
+    /// empty without one. Every step after the first uses it.
+    pub js_runtime: Vec<String>,
+    /// Checks that a resolved YouTube stream is actually served
+    /// ([`probe_stream`]); `None` accepts every resolved stream.
+    pub stream_check: Option<fn(&ResolvedUrlStream) -> StreamCheck>,
     pub po_token: Option<PoToken>,
     /// The signed-in web view's cookies; `None` when not to be used.
     pub cookies: Option<Vec<WebCookie>>,
@@ -462,6 +474,46 @@ pub struct RecoveryOutcome {
 /// True when the chain goes on after `error` at `step`. The first step goes on
 /// only past the bot wall; later steps go on past anything but a cancel, a
 /// timeout or a missing tool, since a client set may fail differently.
+/// Whether YouTube serves a resolved stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCheck {
+    Served,
+    /// YouTube refused the stream URL with this HTTP status.
+    Refused(u16),
+}
+
+/// Ask for the first bytes of the resolved video (and audio) URL with the
+/// headers yt-dlp reported. 403, 410 and 429 mean YouTube refuses to serve it
+/// (a client whose streams need a token this run did not have); anything else,
+/// network errors included, lets the stream through for the engine to try.
+#[must_use]
+pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build(),
+    );
+    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
+        let mut request = agent.get(url).header("Range", "bytes=0-1023");
+        if let Some(user_agent) = &stream.user_agent {
+            request = request.header("User-Agent", user_agent);
+        }
+        if let Some(referrer) = &stream.referrer {
+            request = request.header("Referer", referrer);
+        }
+        if let Ok(response) = request.call() {
+            let status = response.status().as_u16();
+            if matches!(status, 403 | 410 | 429) {
+                return StreamCheck::Refused(status);
+            }
+        }
+    }
+    StreamCheck::Served
+}
+
 fn continues_after(step: AccessStep, error: &UrlResolveError) -> bool {
     match error {
         UrlResolveError::BotWall { .. } => true,
@@ -485,13 +537,12 @@ pub fn resolve_with_recovery(
     start: AccessStep,
     material: &AccessMaterial,
 ) -> RecoveryOutcome {
-    let run = |extra: &[String]| {
-        let args: Vec<String> = material.base_args.iter().chain(extra).cloned().collect();
-        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, &args)
+    let plain = |extra: &[String]| {
+        url_resolver::resolve_with_yt_dlp_args(executable, url, format, timeout, control, extra)
     };
     if !youtube_open::is_youtube_url(url) {
         return RecoveryOutcome {
-            result: run(&[]),
+            result: plain(&[]),
             tried: vec![AccessStep::Default],
             rotated_cookies: Vec::new(),
         };
@@ -500,9 +551,32 @@ pub fn resolve_with_recovery(
     let mut rotated = Vec::new();
     let mut bot_wall: Option<String> = None;
     let mut last_error: Option<UrlResolveError> = None;
+    // Every step after the first runs with the JavaScript runtime, and a
+    // resolved stream YouTube refuses to serve counts as the bot wall.
+    let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
+        let stream = result?;
+        match material.stream_check.map(|check| check(&stream)) {
+            Some(StreamCheck::Refused(status)) => Err(UrlResolveError::BotWall {
+                detail: format!("YouTube refused the resolved stream (HTTP {status})"),
+                tried: Vec::new(),
+                sign_in: SignInOffer::Unavailable,
+            }),
+            _ => Ok(stream),
+        }
+    };
+    let run = |extra: &[String]| {
+        let args: Vec<String> = material.js_runtime.iter().chain(extra).cloned().collect();
+        checked(plain(&args))
+    };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
         let result = match step {
-            AccessStep::Default => run(&[]),
+            AccessStep::Default => checked(plain(&[])),
+            AccessStep::JsRuntime => {
+                if material.js_runtime.is_empty() {
+                    continue;
+                }
+                run(&[])
+            }
             AccessStep::AlternativeClients => run(&alternative_clients_args()),
             AccessStep::PoToken => {
                 let Some(token) = material.po_token.as_ref() else {

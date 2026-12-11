@@ -361,7 +361,8 @@ impl SessionUrlResolver {
         let notify = Arc::clone(&self.notify);
         let material = AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
-            base_args: self
+            stream_check: Some(youtube_access::probe_stream),
+            js_runtime: self
                 .managed_js_runtime()
                 .map(|deno| youtube_access::js_runtime_args(&deno))
                 .unwrap_or_default(),

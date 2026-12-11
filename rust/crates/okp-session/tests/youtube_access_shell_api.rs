@@ -366,7 +366,7 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
     // The managed yt-dlp logs its arguments and refuses, so the run shows them.
     let log = data_dir.join("args.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'ERROR: nope' >&2\nexit 1\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho \"ERROR: [youtube] x: Sign in to confirm you're not a bot\" >&2\nexit 1\n",
         log.display()
     );
     resolver.set_release_source(Arc::new(FakeRelease {
@@ -385,15 +385,18 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
     let deno = resolver.managed_js_runtime().expect("deno installed");
     assert!(deno.starts_with(&data_dir));
 
-    // Every yt-dlp run is pointed at the managed Deno.
-    resolver.start(managed, "https://example.com/page".to_owned(), None, 1);
+    // After the plain first run, the chain points yt-dlp at the managed Deno.
+    resolver.start(managed, URL.to_owned(), None, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     while resolver.poll().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     let args = fs::read_to_string(&log).unwrap_or_default();
+    let runs: Vec<&str> = args.lines().collect();
+    assert!(runs.len() >= 2, "{args}");
+    assert!(!runs[0].contains("--js-runtimes"), "{args}");
     assert!(
-        args.contains(&format!("--js-runtimes deno:{}", deno.display())),
+        runs[1].contains(&format!("--js-runtimes deno:{}", deno.display())),
         "{args}"
     );
 }
