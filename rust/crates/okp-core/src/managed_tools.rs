@@ -102,7 +102,12 @@ impl ToolSpec {
         let (asset, packaging) = match (os, arch) {
             // The unpacked build: the single-file one spends seconds unpacking
             // itself on every run (module docs).
-            ("macos", _) => ("yt-dlp_macos", Packaging::Binary),
+            ("macos", _) => (
+                "yt-dlp_macos.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_macos",
+                },
+            ),
             ("linux", "x86_64") => ("yt-dlp_linux", Packaging::Binary),
             ("linux", "aarch64") => ("yt-dlp_linux_aarch64", Packaging::Binary),
             ("windows", "x86_64") => ("yt-dlp.exe", Packaging::Binary),

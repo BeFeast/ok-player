@@ -372,7 +372,11 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
-        let kept: Option<ResolvedUrlStream> = None;
+        let kept = if self.private {
+            None
+        } else {
+            self.streams.get(&original_url, &format, unix_now())
+        };
         let job = Job {
             executable,
             original_url,
