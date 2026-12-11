@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child};
+use std::process::{self, Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -81,15 +81,17 @@ pub fn run() -> Result<()> {
         return Err("The channel changed. Check for updates again.".into());
     }
     let old = adapter::installation(&target, &build, &source, fixture)?;
+    // Create and register the staging directory under one lock, so the player's
+    // exit cannot land in between and leave it behind.
+    let mut preparing = staging_guard.lock().unwrap_or_else(PoisonError::into_inner);
     let staging = tempfile::Builder::new()
         .prefix(".okp-update-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(old.directory())?;
-    if let Stage::Preparing(path) =
-        &mut *staging_guard.lock().unwrap_or_else(PoisonError::into_inner)
-    {
+    if let Stage::Preparing(path) = &mut *preparing {
         *path = Some(staging.path().to_owned());
     }
+    drop(preparing);
     let payload = feed.stage(&release, staging.path())?;
     let prepared = old.prepare(&payload, &release)?;
     // From here the player's commands decide; closing stdin no longer aborts at once.
@@ -97,29 +99,40 @@ pub fn run() -> Result<()> {
     println!("ready");
     io::stdout().flush()?;
     loop {
-        match commands.recv() {
-            // The first-generation protocol: relaunch at once.
-            Ok(command) if command == "relaunch" => break,
-            // Restart Now: install only if the channel still offers exactly this release.
-            Ok(command) if command == "confirm" => {
-                let fresh = match feed.check(adapter::PLATFORM, channel, &build, &source) {
-                    Ok(fresh) => fresh,
-                    Err(error) => {
-                        // A transient failure keeps the stage; the player may ask again.
-                        say(&format!("retry {}", error.to_string().replace('\n', " ")));
-                        continue;
-                    }
-                };
-                let outcome = Revalidation::of(fresh.as_ref(), &release);
-                say(outcome.line());
-                if outcome != Revalidation::Current {
-                    return Ok(());
-                }
-                break;
-            }
+        // Every install is authorized by a fresh signed check that still points at
+        // exactly the staged release. `confirm` waits for the verdict before the
+        // player quits. `relaunch` (first-generation shells) quits at once, so a
+        // refusal reopens the installed app instead of leaving the user without one.
+        let legacy = match commands.recv() {
+            Ok(command) if command == "confirm" => false,
+            Ok(command) if command == "relaunch" => true,
             // Quit, a crash or an unknown command: leave the app untouched.
             _ => return Ok(()),
+        };
+        let refusal = match feed.check(adapter::PLATFORM, channel, &build, &source) {
+            Ok(fresh) => {
+                let outcome = Revalidation::of(fresh.as_ref(), &release);
+                say(outcome.line());
+                match outcome {
+                    Revalidation::Current => break,
+                    Revalidation::Superseded => "A newer build replaced this update.".to_owned(),
+                    Revalidation::Withdrawn => "This update was withdrawn.".to_owned(),
+                }
+            }
+            Err(error) => {
+                let detail = error.to_string().replace('\n', " ");
+                say(&format!("retry {detail}"));
+                // A transient failure keeps the stage; the player may ask again.
+                if !legacy {
+                    continue;
+                }
+                format!("Could not confirm the update. {detail}")
+            }
+        };
+        if legacy && adapter::wait_for_exit(&player)? {
+            old.reopen_after_failure(&refusal)?;
         }
+        return if legacy { Err(refusal.into()) } else { Ok(()) };
     }
     if !adapter::wait_for_exit(&player)? {
         return Err("OK Player did not quit in time. The update was left untouched.".into());
@@ -156,8 +169,17 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
             }
             let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
             if let Stage::Preparing(path) = &*stage {
+                // Stop any tool still writing into the stage, then remove it.
+                let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+                for &pid in children.iter() {
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                }
                 if let Some(path) = path {
                     let _ = fs::remove_dir_all(path);
+                    if !children.is_empty() {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let _ = fs::remove_dir_all(path);
+                    }
                 }
                 process::exit(0);
             }
@@ -165,6 +187,31 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
         }
     });
     (receiver, stage)
+}
+
+/// Tools the updater is running; cancelled with the stage when the player exits.
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// `Command::output`, with the child registered for cancellation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn run_child(command: &mut Command) -> io::Result<std::process::Output> {
+    let child = {
+        let mut children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        children.push(child.id());
+        child
+    };
+    let pid = child.id();
+    let output = child.wait_with_output();
+    CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&running| running != pid);
+    output
 }
 
 /// Report to the player; it may already have gone, which is not an error here.

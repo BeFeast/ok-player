@@ -282,7 +282,7 @@ fn launch(app: &Path, receipt: Option<&Path>) -> Result<Child> {
 }
 
 fn run(command: &mut Command) -> Result<String> {
-    let output = command.output()?;
+    let output = run_child(command)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(format!(

@@ -51,7 +51,8 @@ class SignedAppImage(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.gpg_home = cls.root / "gpg"
         cls.gpg_home.mkdir(mode=0o700)
-        cls.gpg = ("gpg", "--homedir", cls.gpg_home, "--batch", "--pinentry-mode", "loopback", "--passphrase", "")
+        cls.gpg = ("gpg", "--homedir", cls.gpg_home, "--batch", "--yes", "--pinentry-mode", "loopback",
+                   "--passphrase", "")
         cls.addClassCleanup(subprocess.run, ["gpgconf", "--homedir", cls.gpg_home, "--kill", "all"])
         subprocess.run([*cls.gpg, "--quick-generate-key", "OK Player fixture <test@example.invalid>",
                         "rsa2048", "sign", "1d"], check=True, capture_output=True)
@@ -195,6 +196,38 @@ int main(void) {
         self.assertEqual(helper.stdout.readline(), "superseded\n")
         self.assert_untouched(helper)
         self.assertIsNone(player.poll())
+
+    def test_legacy_relaunch_is_revalidated_and_never_installs_a_withdrawn_release(self):
+        # A first-generation shell sends `relaunch` and quits at once.
+        for change in ("withdraw", "replace", "offline"):
+            with self.subTest(change=change):
+                release = self.release()
+                player, helper = self.stage(release)
+                self.assertEqual(helper.stdout.readline(), "ready\n")
+                manifest = self.feed / "ok-player/linux/beta/latest.json"
+                if change == "withdraw":
+                    manifest.unlink()
+                    self.release(build=OLD_BUILD)
+                elif change == "replace":
+                    self.release(build=NEW_BUILD + 1)
+                else:
+                    manifest.unlink()
+                helper.stdin.write("relaunch\n")
+                helper.stdin.flush()
+                reply = helper.stdout.readline()
+                expected = {"withdraw": "withdrawn\n", "replace": "superseded\n"}.get(change)
+                if expected:
+                    self.assertEqual(reply, expected)
+                else:
+                    self.assertTrue(reply.startswith("retry "), reply)
+                player.terminate()
+                player.wait(timeout=5)
+                self.assertNotEqual(helper.wait(timeout=60), 0)
+                self.assertEqual(self.stages(), [])
+                self.assertEqual(self.target.readlink(), self.previous)
+                for path in (self.feed / "ok-player").glob("linux/beta/manifests/*.sig"):
+                    path.unlink()
+                manifest.unlink(missing_ok=True)
 
     def test_failed_recheck_keeps_the_stage_and_waits_for_another_request(self):
         release = self.release()

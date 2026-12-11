@@ -179,6 +179,77 @@ final class ZipUpdateTests: XCTestCase {
         XCTAssertEqual(notices, [])
     }
 
+    /// A packaged bundle whose okp-updater is SCRIPT's install step; its check step
+    /// offers build 42.8.
+    private func scriptedUpdates(_ install: String, root: URL) throws -> PlayerUpdates {
+        let contents = root.appendingPathComponent("OK Player.app/Contents")
+        try FileManager.default.createDirectory(at: contents.appendingPathComponent("MacOS"),
+                                                withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleIdentifier": "invalid.example.updates", "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "42.7", "CFBundleShortVersionString": "0.11.0",
+            "OKPPackageKind": "ZIP preview", "OKPUpdateSigningMode": "self-signed",
+        ], format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        let offerJSON = String(decoding: try JSONSerialization.data(withJSONObject: offer), as: UTF8.self)
+        let helper = contents.appendingPathComponent("MacOS/okp-updater")
+        try """
+            #!/bin/sh
+            case "$1" in
+              fixture-check) echo '\(offerJSON)' ;;
+              fixture-install) \(install) ;;
+            esac
+            """.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let updates = PlayerUpdates(bundle: try XCTUnwrap(Bundle(url: contents.deletingLastPathComponent())),
+                                    defaults: nil)
+        updates.configureFixture(.init(port: 43123, key: root.path, allowsInstall: true))
+        return updates
+    }
+
+    private func spin(until condition: () -> Bool, timeout: TimeInterval = 10) {
+        let limit = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    func testRetryFromAnUpdaterThatExitsNeverBringsBackRestartNow() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Both orders: the reply first and the exit later, and the exit first with
+        // the reply still buffered in a pipe a background child holds open.
+        for (name, install) in [
+            ("reply first", #"echo ready; read -r command; echo "retry Offline"; sleep 1"#),
+            ("exit first", #"echo ready; read -r command; (sleep 1; echo "retry Offline") & exit 0"#),
+        ] {
+            let updates = try scriptedUpdates(install, root: root.appendingPathComponent(UUID().uuidString))
+            updates.check()
+            spin { updates.view.phase == .ready }
+            XCTAssertEqual(updates.view.phase, .ready, name)
+            updates.restart()
+            XCTAssertEqual(updates.view.phase, .confirming, name)
+            spin { updates.view.phase == .installFailed }
+            XCTAssertEqual(updates.view.phase, .installFailed, name)
+            XCTAssertFalse(updates.view.canRestart, name)
+            XCTAssertTrue(updates.view.problem?.hasPrefix("The downloaded update was lost.") == true, name)
+            // Nothing later revives it.
+            spin(until: { false }, timeout: 1.5)
+            XCTAssertFalse(updates.view.canRestart, name)
+        }
+    }
+
+    func testRetryFromALiveUpdaterKeepsTheStage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let updates = try scriptedUpdates(
+            #"echo ready; read -r command; echo "retry Offline"; read -r again"#, root: root)
+        updates.check()
+        spin { updates.view.phase == .ready }
+        updates.restart()
+        spin { updates.view.phase == .ready && updates.view.problem != nil }
+        XCTAssertEqual(updates.view.phase, .ready)
+        XCTAssertTrue(updates.view.canRestart)
+        XCTAssertEqual(updates.view.problem, "Could not confirm the update. Offline")
+    }
+
     func testZipDeliveryMarkerAndBuildChannelAreIndependentOfSelectedChannel() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

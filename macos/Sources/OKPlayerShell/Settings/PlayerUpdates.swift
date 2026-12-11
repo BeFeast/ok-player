@@ -21,6 +21,8 @@ final class PlayerUpdates {
         let process: Process
         let input: FileHandle
         let output: FileHandle
+        /// Set on the main queue once the process has ended.
+        var exited = false
 
         init(process: Process, input: FileHandle, output: FileHandle) {
             self.process = process
@@ -222,6 +224,8 @@ final class PlayerUpdates {
                 }
                 self.staged = current
                 if !self.dispatch("staged") { self.discardStaged() }
+                // It may have ended before the handler was installed.
+                if !current.process.isRunning { self.stagedUpdaterExited(current) }
             case .failure(let error):
                 self.dispatch("install_failed", ["detail": error.localizedDescription])
             }
@@ -241,6 +245,7 @@ final class PlayerUpdates {
     /// The updater holding the stage exited on its own. While a confirmation is
     /// pending, its reply (or the end of it) decides instead.
     private func stagedUpdaterExited(_ helper: Helper?) {
+        helper?.exited = true
         guard let helper, staged === helper, confirming !== helper else { return }
         staged = nil
         dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
@@ -278,7 +283,15 @@ final class PlayerUpdates {
             staged = nil
             dispatch("restart_refused", ["withdrawn": reply == "withdrawn"])
         case let line? where line.hasPrefix("retry "):
-            dispatch("confirm_failed", ["detail": String(line.dropFirst("retry ".count))])
+            // The stage survives a failed re-check only while its updater still runs.
+            // If the process already ended (whichever callback came first), the
+            // stage is gone and Restart Now must not come back.
+            if helper.exited || !helper.process.isRunning {
+                staged = nil
+                dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
+            } else {
+                dispatch("confirm_failed", ["detail": String(line.dropFirst("retry ".count))])
+            }
         default:
             staged = nil
             dispatch("stage_lost", ["detail": "The updater stopped before the restart."])

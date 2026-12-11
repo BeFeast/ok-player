@@ -1273,6 +1273,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_lost_while_confirming_or_after_a_retry_ends_restart() {
+        // The updater exited while Restart Now waited for its re-check.
+        let mut model = staged(None);
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::StageLost {
+            detail: "gone".into()
+        }));
+        let view = model.view();
+        assert_eq!(view.phase, Phase::InstallFailed);
+        assert!(!view.can_restart);
+        assert!(!model.dispatch(Action::ConfirmFailed {
+            detail: "Offline".into()
+        }));
+        assert!(!model.dispatch(Action::Confirmed));
+
+        // A retry restored Ready, then the updater exited.
+        let mut model = staged(None);
+        assert!(model.dispatch(Action::Restart));
+        assert!(model.dispatch(Action::ConfirmFailed {
+            detail: "Offline".into()
+        }));
+        assert!(model.view().can_restart);
+        assert!(model.dispatch(Action::StageLost {
+            detail: "gone".into()
+        }));
+        assert!(!model.view().can_restart);
+        assert!(!model.dispatch(Action::Restart));
+    }
+
+    #[test]
     fn revalidation_accepts_only_the_exact_staged_release() {
         let staged = offer("42.8");
         assert_eq!(
