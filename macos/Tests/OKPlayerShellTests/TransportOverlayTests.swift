@@ -136,6 +136,24 @@ final class TransportOverlayTests: XCTestCase {
         }
     }
 
+    func testFailureCardAtEOFKeepsPlaybackUnavailableUntilTheCardClears() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let status = StatusOverlay(frame: root.bounds)
+        root.addSubview(status)
+        var ended = snapshot(.ended, duration: 4000)
+        ended.endReason = .eof
+        status.show(.failure(StatusTests.card))
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        XCTAssertFalse(status.cardPanel.isHidden)
+        status.show(.clear)
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertTrue(overlay.playButton.isEnabled)
+    }
+
     func testFailedLoadCancelsAnActiveScrubEvenWithoutANewTransportReply() throws {
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
         overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))

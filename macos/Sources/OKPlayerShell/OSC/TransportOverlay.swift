@@ -244,8 +244,15 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     // switches between remaining and total time while a query is unavailable.
     private var showsClockPlaceholder = false
 
+    // The session can present a decoder failure at EOF. Follow the card that
+    // the status layer already presented, without inferring failure from time.
+    private var failureCardShown: Bool {
+        superview?.subviews.contains { ($0 as? StatusOverlay)?.cardPanel.isHidden == false } == true
+    }
+
     private func refresh() {
-        let placeholder = snapshot.status == .opening || (snapshot.status == .ended && snapshot.endReason == .error)
+        let placeholder = snapshot.status == .opening
+            || (snapshot.status == .ended && (snapshot.endReason == .error || failureCardShown))
         playButton.isEnabled = snapshot.source != nil && !placeholder
         if placeholder {
             showsClockPlaceholder = true

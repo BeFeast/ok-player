@@ -140,6 +140,10 @@ final class PlayerWindowControllerTests: XCTestCase {
         controller.sessionChanged(state)
         XCTAssertEqual(controller.titleChrome.title, "Winter tide")
         XCTAssertEqual(window.title, "Winter tide — OK Player")
+        state.title = "https:///watch Live performance"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "https:///watch Live performance")
+        XCTAssertEqual(window.title, "https:///watch Live performance — OK Player")
 
         controller.sessionChanged(SessionSnapshot(status: .opening,
                                                   source: MediaSource(kind: .local, location: "film.mkv")))

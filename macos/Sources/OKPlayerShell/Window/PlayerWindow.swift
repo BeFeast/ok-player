@@ -10,11 +10,15 @@ class PlayerWindow: NSWindow {
     // controller. Keep a source address out of the Window menu during that gap.
     override var title: String {
         get { super.title }
-        set { super.title = Self.isSourceAddress(newValue) ? "OK Player" : newValue }
+        set {
+            let suffix = " — OK Player"
+            let name = newValue.hasSuffix(suffix) ? String(newValue.dropLast(suffix.count)) : newValue
+            super.title = Self.isSourceAddress(name) ? "OK Player" : newValue
+        }
     }
 
     fileprivate static func isSourceAddress(_ name: String) -> Bool {
-        guard let separator = name.range(of: "://") else { return false }
+        guard let separator = name.range(of: "://"), !name.contains(where: { $0.isWhitespace }) else { return false }
         let scheme = name[..<separator.lowerBound]
         return scheme.first?.isLetter == true && scheme.allSatisfy { $0.isLetter || $0.isNumber || "+-.".contains($0) }
     }
