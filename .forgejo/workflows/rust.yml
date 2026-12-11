@@ -153,6 +153,9 @@ jobs:
       - name: macOS update-capable bundle check tests
         run: python3 -B scripts/tests/macos-update-bundle.Tests.py
 
+      - name: macOS local signed release and pinned runtime tests
+        run: python3 -B scripts/tests/macos-local-release.Tests.py
+
       - name: macOS verification shard planner and aggregator tests
         env:
           PYTHONDONTWRITEBYTECODE: 1

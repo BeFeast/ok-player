@@ -108,8 +108,13 @@ jobs:
           set -euo pipefail
           test -s mac-ci-artifact/ok-player-macos-arm64.zip
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-boto3
-          /usr/bin/python3 scripts/publish-macos-beta.py --artifact mac-ci-artifact --source "$HEAD_SHA"
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-venv
+          # The distro's python3-boto3 predates put_object's IfNoneMatch, which the
+          # publisher uses for immutable objects; scripts/macos-local-release.py MIN_BOTO3
+          # is the floor and scripts/tests/macos-local-release.Tests.py checks this pin.
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/publish-venv"
+          "$RUNNER_TEMP/publish-venv/bin/pip" install --quiet --disable-pip-version-check boto3==1.40.0
+          "$RUNNER_TEMP/publish-venv/bin/python" scripts/publish-macos-beta.py --artifact mac-ci-artifact --source "$HEAD_SHA"
 
       - name: Publish the Mac build
         if: always() && steps.scope.outputs.relevant == 'true'

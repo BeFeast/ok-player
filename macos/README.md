@@ -314,7 +314,8 @@ path set, and on pushes to `mac-ci/**` branches, which is how the Forgejo check 
 it. Pull requests build their head commit, not the merge preview. Its inputs come from
 public sources, each pinned by SHA-256:
 
-- The runtime is assembled from the upstream media-kit v0.7.2 release archive and the
+- The runtime is assembled by `scripts/generate-macos-runtime.py`, which holds the pins,
+  from the upstream media-kit v0.7.2 release archive and the
   mpv 0.36.0 source archive (for the headers). Its `provenance.json` is regenerated from
   the dylibs and has to hash to the value of the Forgejo runtime package's copy. That
   file records every dylib's SHA-256, so a match means the app bundles the same dylibs.
@@ -836,3 +837,76 @@ digest, quarantine attribute and relaunched process in light and dark. It
 also checks refusal of a different signing certificate and rollback after the
 candidate exits before startup confirmation. Add `--negative-control`
 for the separate run with a corrupt manifest signature.
+
+## Local signed release (showstopper path)
+
+When a critical fix cannot wait for the hosted build, a Mac build machine builds and
+signs the Beta itself and a Linux build host publishes it.
+`scripts/macos-local-release.py` does both halves; nothing runs in CI. The result
+is the same signed Beta the CI path publishes: the installed app in Background mode
+finds it on its next check. The local build runs the Rust and Swift unit tests
+inside `scripts/build-macos-preview.sh`, but not the hosted smoke or the
+verification shards.
+
+On the Mac, from a checkout of this repository whose `origin` has `main`:
+
+```sh
+~/.venvs/okp-release/bin/python scripts/macos-local-release.py build --source main --stage
+```
+
+On the build host, with the source SHA the Mac printed:
+
+```sh
+python3 scripts/macos-local-release.py publish --source <full source SHA>
+```
+
+`build` resolves the source after fetching `main` (`--source` also takes a SHA;
+`--stage` refuses one that is not on the first-parent history of `main`), checks it
+out in a worktree under `--work` (default `~/Library/Caches/ok-player-local-release`,
+which also keeps the Cargo target dir, so a repeat build takes about four minutes),
+assembles the runtime with `scripts/generate-macos-runtime.py` (the hosted
+workflow's pins), installs the Rust toolchain the workflow pins, and runs
+`scripts/build-macos-preview.sh` with the persistent identity. It then checks the
+result as the publisher will: `codesign --verify --deep --strict`, the
+`signing.txt` mode, identity and designated requirement, the update-capable bundle
+and Info.plist `OKPSourceSHA`. It prints version, build and SHA-256. `--stage`
+uploads the receipt (ZIP, checksums, `source-sha.txt`, `signing.txt`, logs) to
+`ok-player/macos/staging/<SHA>/receipt.tar` in the updates bucket, followed by a
+`receipt.tar.sha256` sidecar. CFBundleVersion is `<commit count>.0` unless
+`--build-number` says otherwise; the channel refuses a build older than the
+current one.
+
+`publish` downloads the staged receipt, refuses it unless it matches the sidecar,
+runs `scripts/publish-macos-beta.py` on it and deletes the staging objects
+(`--keep-staging` leaves them).
+
+Prerequisites on the Mac (one time):
+
+- Xcode with the macOS SDK, `rustup`, and the persistent signing keychain
+  `~/Library/Keychains/ok-player-signing.keychain-db` holding the identity whose
+  SHA-1 `scripts/publish-macos-beta.py` names. Its password is a generic-password
+  item in the login keychain, service `ok-player-signing-keychain`, account
+  `ok-player-signing`. The key's partition list must allow `codesign:`, so signing
+  needs no prompt. The keychain does not need to be in the search list: the script
+  unlocks it and passes it to `codesign` explicitly.
+- For `--stage`, boto3 1.35.6 or newer (older releases reject the conditional
+  writes the publisher uses):
+  `python3 -m venv ~/.venvs/okp-release && ~/.venvs/okp-release/bin/pip install boto3==1.40.0`.
+- For `--stage`, the R2 credentials. Each comes from its environment variable
+  (`R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`) or, when that is
+  unset, from a generic-password item in the signing keychain, service
+  `ok-player-r2`. Add them once, typing each value at the hidden prompt:
+
+  ```sh
+  kc=~/Library/Keychains/ok-player-signing.keychain-db
+  for account in endpoint access-key-id secret-access-key; do
+    printf '%s: ' "$account"; IFS= read -rs value; echo
+    security add-generic-password -U -s ok-player-r2 -a "$account" -w "$value" "$kc"
+  done; unset value
+  ```
+
+Prerequisites on the build host: `gpg`, `gpgv`, boto3 1.35.6 or newer for the
+Python that runs the script, and `OKP_GPG_PRIVATE_KEY`, `OKP_GPG_PASSPHRASE`,
+`R2_ENDPOINT`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` in the environment.
+Both commands stop before building, downloading or uploading anything when a
+credential is missing, and print names, never values.
