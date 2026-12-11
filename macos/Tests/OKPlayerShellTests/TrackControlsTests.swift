@@ -289,6 +289,18 @@ final class TrackControlsTests: XCTestCase {
         XCTAssertEqual(cue.frame.height, 16)
         XCTAssertFalse(cue.frame.intersects(scroll.frame))
         XCTAssertFalse(cue.stringValue.isEmpty)
+
+        func finishScroll(at offset: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
+            NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+            panel.layoutSubtreeIfNeeded()
+        }
+        finishScroll(at: 0)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0)
+        finishScroll(at: 12)
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 12)
+        let second = try XCTUnwrap(panel.choiceButtons.dropFirst().first)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, second.frame.minY)
     }
 
     func testTrackKeysSkipDisabledSecondaryRowsAndTabToAdjustments() throws {
