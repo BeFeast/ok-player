@@ -252,10 +252,10 @@ extension VerifyRun {
             let slowUrl = "https://www.youtube.com/watch?v=slowstale"
             app.openURL(slowUrl)
             try await wait("Resolving status visible for slow YouTube URL") {
-                guard case .statusSurface(.loading(let label))? = self.app.client?.query(.statusSurface) else {
+                guard case .statusSurface(.urlOpening(let view))? = self.app.client?.query(.statusSurface) else {
                     return false
                 }
-                return label.contains("Resolving")
+                return view.progress.step == .resolve(access: .default) || view.progress.step == .gettingDirect
             }
             let directUrl = endpoint("direct.mp4")
             app.openURL(directUrl)

@@ -63,7 +63,8 @@ pub use crate::settings::{
     SettingsSearchHit, SettingsView,
 };
 pub use crate::status::{
-    FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface,
+    FailureAction, FailureActionView, FailureCard, FailureKind, StatusSurface, UrlOpenProgress,
+    UrlOpenStep, UrlOpenView,
 };
 pub use crate::subtitles::{
     SecondaryTrackChoice, SubtitleAction, SubtitleActionResult, SubtitleCueContext,
@@ -191,6 +192,10 @@ pub enum Command {
     },
     /// Stop and unload the current media.
     Close {},
+    /// Cancel this URL open if it is still the one in progress.
+    CancelUrlOpen {
+        request_id: u64,
+    },
     SetPaused {
         paused: bool,
     },
@@ -892,6 +897,12 @@ pub enum Event {
     YoutubeAccess {
         event: YoutubeAccessEvent,
     },
+    /// A URL open entered a new phase. Query the status surface for its view.
+    UrlOpenProgress {
+        progress: UrlOpenProgress,
+    },
+    /// A title is ready to show in the status surface.
+    UrlOpenPreviewChanged {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1199,7 +1210,9 @@ impl Command {
             | Self::SetUriSchemeHandling { .. } => {
                 return Route::Settings;
             }
-            Self::ConfigureUrlResolver { .. } | Self::PrefetchUrl { .. } => {
+            Self::ConfigureUrlResolver { .. }
+            | Self::PrefetchUrl { .. }
+            | Self::CancelUrlOpen { .. } => {
                 return Route::UrlResolver;
             }
             Self::HandleLink { .. } | Self::HandleLaunchArgs { .. } => return Route::Integration,

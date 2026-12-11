@@ -476,8 +476,10 @@ impl Engine for MpvEngine {
             Command::Karaoke { .. } => {
                 return Err("a karaoke action is not an engine command".to_owned());
             }
-            Command::ConfigureUrlResolver { .. } | Command::PrefetchUrl { .. } => {
-                return Err("url resolver configuration is not an engine command".to_owned());
+            Command::ConfigureUrlResolver { .. }
+            | Command::PrefetchUrl { .. }
+            | Command::CancelUrlOpen { .. } => {
+                return Err("the session handles URL resolver commands".to_owned());
             }
             Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }

@@ -436,6 +436,7 @@ impl SessionHistory {
             | Command::Karaoke { .. }
             | Command::ConfigureUrlResolver { .. }
             | Command::PrefetchUrl { .. }
+            | Command::CancelUrlOpen { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }

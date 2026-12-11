@@ -41,10 +41,12 @@ use okp_core::youtube_access::{
 };
 use okp_core::youtube_direct::GuestPlayer;
 
+use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 type ResolveGuest = Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
+type GuestResolution = (Job, Option<ResolvedUrlStream>);
 
 /// How long the resolver waits for the shell to answer a request before it
 /// goes on without that step.
@@ -72,7 +74,12 @@ struct Prefetch {
     executable: PathBuf,
     started: Instant,
     control: Arc<ResolveControl>,
-    result: Receiver<RecoveryOutcome>,
+    result: Receiver<PrefetchUpdate>,
+}
+
+enum PrefetchUpdate {
+    Step(AccessStep),
+    Finished(Box<RecoveryOutcome>),
 }
 
 /// One open request as it moves along the recovery chain.
@@ -84,10 +91,17 @@ struct Job {
     request_id: u64,
     format: String,
     video_id: Option<String>,
+    max_attempts: usize,
     /// Every step run so far, across resumes.
     tried: Vec<AccessStep>,
     asked_po_token: bool,
     asked_cookies: bool,
+}
+
+pub(crate) enum UrlOpenUpdate {
+    Step(TimedUrlStep),
+    DirectUnavailable(TimedUrlStep),
+    Title(String),
 }
 
 struct WorkerResult {
@@ -129,10 +143,11 @@ pub struct SessionUrlResolver {
     active: Option<ActiveResolution>,
     prefetch: Option<Prefetch>,
     resolve_guest: Option<ResolveGuest>,
-    guest_result: Option<Receiver<(Job, ResolvedUrlStream)>>,
+    guest_result: Option<Receiver<GuestResolution>>,
     guest_started: bool,
     guest_metadata: Option<ResolvedUrlStream>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
+    updates: Arc<Mutex<Vec<UrlOpenUpdate>>>,
     notify: Notify,
     /// A completion decided on the session's thread (a shell answer ended the chain).
     ready: Option<ResolveCompletion>,
@@ -173,6 +188,7 @@ impl SessionUrlResolver {
             guest_started: false,
             guest_metadata: None,
             inbox: Arc::new(Mutex::new(None)),
+            updates: Arc::default(),
             notify,
             ready: None,
             pending: None,
@@ -450,8 +466,11 @@ impl SessionUrlResolver {
                     &worker_control,
                     AccessStep::Default,
                     &material,
+                    |step| {
+                        let _ = sender.send(PrefetchUpdate::Step(step));
+                    },
                 );
-                let _ = sender.send(outcome);
+                let _ = sender.send(PrefetchUpdate::Finished(Box::new(outcome)));
             });
         if worker.is_ok() {
             self.prefetch = Some(Prefetch {
@@ -486,6 +505,14 @@ impl SessionUrlResolver {
         let po_token = video_id
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let can_ask = video_id.is_some() && self.web_view;
+        let max_attempts = if okp_core::youtube_open::is_youtube_url(&original_url) {
+            2 + usize::from(self.managed_js_runtime().is_some())
+                + usize::from(can_ask || po_token.is_some())
+                + usize::from(can_ask && !self.private)
+        } else {
+            1
+        };
         let page = resolved_stream_cache::page_key(&original_url);
         let retry = self.retry_hint.take().filter(|(hinted, _)| hinted == &page);
         let kept = if self.private || retry.as_ref().is_some_and(|(_, fresh)| *fresh) {
@@ -515,6 +542,7 @@ impl SessionUrlResolver {
             request_id,
             format,
             video_id,
+            max_attempts,
             tried: Vec::new(),
             asked_po_token: false,
             asked_cookies: false,
@@ -529,7 +557,6 @@ impl SessionUrlResolver {
             && job.video_id.is_some()
             && kept.is_none()
             && prefetch.is_none();
-        let guest_job = race_guest.then(|| job.clone());
         self.spawn_with(
             job,
             AccessStep::Default,
@@ -539,12 +566,8 @@ impl SessionUrlResolver {
             },
             kept,
             prefetch,
+            race_guest,
         );
-        if let Some(guest_job) = guest_job
-            && let Some(active) = &self.active
-        {
-            self.start_guest(guest_job, Arc::clone(&active.control));
-        }
     }
 
     fn start_guest(&mut self, job: Job, control: Arc<ResolveControl>) {
@@ -553,25 +576,48 @@ impl SessionUrlResolver {
         };
         let (sender, receiver) = mpsc::channel();
         let notify = Arc::clone(&self.notify);
+        let step = TimedUrlStep::new(job.request_id, UrlOpenStep::GettingDirect {}, None);
         let worker = thread::Builder::new()
             .name("okp-youtube-guest".to_owned())
             .spawn(move || {
-                if let Some(stream) = resolve(&job.original_url, &control)
-                    && !control.is_cancelled()
-                    && youtube_access::probe_stream(&stream) == StreamCheck::Served
-                    && !control.is_cancelled()
-                    && sender.send((job, stream)).is_ok()
-                {
+                let stream = resolve(&job.original_url, &control).filter(|stream| {
+                    !control.is_cancelled()
+                        && youtube_access::probe_stream(stream) == StreamCheck::Served
+                });
+                if !control.is_cancelled() && sender.send((job, stream)).is_ok() {
                     notify();
                 }
             });
         if worker.is_ok() {
             self.guest_result = Some(receiver);
+            publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
         }
     }
 
+    /// Start a best-effort title lookup. Its mailbox belongs to this open only.
+    pub(crate) fn lookup_title(&self, video_id: String) {
+        let updates = Arc::clone(&self.updates);
+        let notify = Arc::clone(&self.notify);
+        let _ = thread::Builder::new()
+            .name("okp-url-preview".to_owned())
+            .spawn(move || {
+                if let Some(title) = youtube_access::preview_title(&video_id) {
+                    publish_update(&updates, UrlOpenUpdate::Title(title), &notify);
+                }
+            });
+    }
+
+    pub(crate) fn take_open_updates(&mut self) -> Vec<UrlOpenUpdate> {
+        std::mem::take(
+            &mut *self
+                .updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
-        self.spawn_with(job, start, material, None, None);
+        self.spawn_with(job, start, material, None, None, false);
     }
 
     fn worker_material(&self, material: AccessMaterial) -> AccessMaterial {
@@ -596,6 +642,7 @@ impl SessionUrlResolver {
         material: AccessMaterial,
         kept: Option<ResolvedUrlStream>,
         prefetch: Option<Prefetch>,
+        race_guest: bool,
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -606,10 +653,15 @@ impl SessionUrlResolver {
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
+        let updates = Arc::clone(&self.updates);
         let notify = Arc::clone(&self.notify);
         let material = self.worker_material(material);
         let worker_job = job.clone();
 
+        if race_guest {
+            self.start_guest(job.clone(), Arc::clone(&control));
+        }
+        let guest_started = race_guest && self.guest_result.is_some();
         self.active = Some(ActiveResolution {
             generation,
             control,
@@ -625,36 +677,74 @@ impl SessionUrlResolver {
                         tried: Vec::new(),
                         rotated_cookies: Vec::new(),
                     },
-                    None => prefetched
-                        .and_then(|receiver| receiver.recv().ok())
-                        .filter(|outcome| {
-                            matches!(outcome.result, Ok(_) | Err(UrlResolveError::BotWall { .. }))
-                        })
-                        .unwrap_or_else(|| {
-                            youtube_access::resolve_with_recovery(
-                                &worker_job.executable,
-                                &worker_job.original_url,
-                                &worker_job.format,
-                                timeout,
-                                &worker_control,
-                                start,
-                                &material,
-                            )
-                        }),
+                    None => {
+                        let mut attempt = worker_job.tried.len();
+                        let report = |access, attempt| {
+                            let step = TimedUrlStep::new(
+                                worker_job.request_id,
+                                UrlOpenStep::Resolve { access },
+                                Some((attempt, worker_job.max_attempts)),
+                            );
+                            publish_update(&updates, UrlOpenUpdate::Step(step), &notify);
+                        };
+                        if let Some(receiver) = prefetched {
+                            for update in receiver {
+                                match update {
+                                    PrefetchUpdate::Step(access) => {
+                                        attempt += 1;
+                                        report(access, attempt);
+                                    }
+                                    PrefetchUpdate::Finished(outcome) => {
+                                        if matches!(
+                                            outcome.result,
+                                            Ok(_) | Err(UrlResolveError::BotWall { .. })
+                                        ) {
+                                            return finish_worker(
+                                                &inbox,
+                                                &worker_control,
+                                                &notify,
+                                                WorkerResult {
+                                                    generation,
+                                                    job: worker_job,
+                                                    outcome: *outcome,
+                                                    from_cache,
+                                                },
+                                            );
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            attempt = worker_job.tried.len();
+                        }
+                        youtube_access::resolve_with_recovery(
+                            &worker_job.executable,
+                            &worker_job.original_url,
+                            &worker_job.format,
+                            timeout,
+                            &worker_control,
+                            start,
+                            &material,
+                            |access| {
+                                attempt += 1;
+                                if !guest_started || access != AccessStep::Default {
+                                    report(access, attempt);
+                                }
+                            },
+                        )
+                    }
                 };
-                let mut slot = inbox
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !worker_control.is_cancelled() {
-                    *slot = Some(WorkerResult {
+                finish_worker(
+                    &inbox,
+                    &worker_control,
+                    &notify,
+                    WorkerResult {
                         generation,
                         job: worker_job,
                         outcome,
                         from_cache,
-                    });
-                }
-                drop(slot);
-                notify();
+                    },
+                );
             });
 
         if let Err(error) = spawned {
@@ -687,15 +777,13 @@ impl SessionUrlResolver {
         self.guest_result = None;
         self.guest_started = false;
         self.guest_metadata = None;
+        self.access_events.clear();
+        self.updates = Arc::default();
         self.check_inbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        let mut slot = self
-            .inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.take();
+        self.inbox = Arc::default();
     }
 
     /// The requests and write-backs for the shell since the last call.
@@ -714,7 +802,11 @@ impl SessionUrlResolver {
         {
             // The shell did not answer: go on as if it could not help.
             let pending = self.pending.take()?;
-            return self.advance(pending.generation, pending.job);
+            return self.advance(
+                pending.generation,
+                pending.job,
+                pending.awaiting == Awaiting::PoToken,
+            );
         }
         let result = {
             let mut slot = self
@@ -726,6 +818,21 @@ impl SessionUrlResolver {
         let Some(result) = result else {
             let (job, stream) = self.guest_result.as_ref()?.try_recv().ok()?;
             self.guest_result = None;
+            let Some(stream) = stream else {
+                let step = TimedUrlStep::new(
+                    job.request_id,
+                    UrlOpenStep::Resolve {
+                        access: AccessStep::Default,
+                    },
+                    Some((1, job.max_attempts)),
+                );
+                publish_update(
+                    &self.updates,
+                    UrlOpenUpdate::DirectUnavailable(step),
+                    &self.notify,
+                );
+                return None;
+            };
             self.guest_started = true;
             self.pending = None;
             self.served = Some(Served {
@@ -783,7 +890,7 @@ impl SessionUrlResolver {
                 }
                 // A bot wall may mean the extractor is behind: look for a release.
                 self.check_managed(managed_tools::BOT_WALL_RECHECK);
-                let completion = self.advance(generation, job);
+                let completion = self.advance(generation, job, false);
                 if completion.is_some() {
                     self.guest_result = None;
                 }
@@ -870,7 +977,12 @@ impl SessionUrlResolver {
 
     /// After a bot wall: ask the shell for the next step's material, or end
     /// the chain with what was tried.
-    fn advance(&mut self, generation: u64, mut job: Job) -> Option<ResolveCompletion> {
+    fn advance(
+        &mut self,
+        generation: u64,
+        mut job: Job,
+        verification_timed_out: bool,
+    ) -> Option<ResolveCompletion> {
         let next = if !self.web_view || job.video_id.is_none() {
             None
         } else if !job.asked_po_token && !job.tried.contains(&AccessStep::PoToken) {
@@ -882,6 +994,11 @@ impl SessionUrlResolver {
             None
         };
         let Some(awaiting) = next else {
+            if verification_timed_out {
+                let step =
+                    TimedUrlStep::new(job.request_id, UrlOpenStep::VerificationTimedOut {}, None);
+                publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
+            }
             let sign_in = self.sign_in_offer(&job);
             return Some(completion(
                 generation,
@@ -905,6 +1022,16 @@ impl SessionUrlResolver {
                 YoutubeAccessEvent::ExportCookies {}
             }
         };
+        let step = TimedUrlStep::new(
+            job.request_id,
+            match awaiting {
+                Awaiting::PoToken => UrlOpenStep::WaitingForVerification {},
+                Awaiting::Cookies if verification_timed_out => UrlOpenStep::VerificationTimedOut {},
+                Awaiting::Cookies => UrlOpenStep::CheckingSignIn {},
+            },
+            Some((job.tried.len() + 1, job.max_attempts)),
+        );
+        publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
         self.access_events.push(event);
         // A guest web view can keep minting after the current open moves on.
         // A late token goes into the usual per-video cache for another open.
@@ -986,7 +1113,7 @@ impl SessionUrlResolver {
             }
             YoutubeAccessAction::PoTokenUnavailable { video_id } => {
                 if let Some(pending) = self.take_pending(Awaiting::PoToken, Some(video_id)) {
-                    self.ready = self.advance(pending.generation, pending.job);
+                    self.ready = self.advance(pending.generation, pending.job, false);
                     (self.notify)();
                 }
                 Ok(())
@@ -1002,7 +1129,7 @@ impl SessionUrlResolver {
                     .collect();
                 if self.private || account.is_empty() {
                     // Private, or not signed in: the card says so instead.
-                    self.ready = self.advance(pending.generation, pending.job);
+                    self.ready = self.advance(pending.generation, pending.job, false);
                     (self.notify)();
                 } else {
                     self.spawn(
@@ -1041,6 +1168,30 @@ impl SessionUrlResolver {
     pub fn managed_executable(&self) -> Option<&Path> {
         self.config.managed_executable.as_deref()
     }
+}
+
+fn publish_update(updates: &Mutex<Vec<UrlOpenUpdate>>, update: UrlOpenUpdate, notify: &Notify) {
+    updates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(update);
+    notify();
+}
+
+fn finish_worker(
+    inbox: &Mutex<Option<WorkerResult>>,
+    control: &ResolveControl,
+    notify: &Notify,
+    result: WorkerResult,
+) {
+    let mut slot = inbox
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !control.is_cancelled() {
+        *slot = Some(result);
+    }
+    drop(slot);
+    notify();
 }
 
 fn completion(
@@ -1100,6 +1251,11 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             .ok()
         }));
         resolver.start(executable.clone(), url.to_owned(), Some(2.0), 17);
+        assert!(matches!(
+            resolver.take_open_updates().as_slice(),
+            [UrlOpenUpdate::Step(step)] if step.progress.step == UrlOpenStep::GettingDirect {}
+                && step.progress.request_id == 17
+        ));
         let guest = wait_for(|| resolver.poll());
         assert_eq!(guest.request_id, 17);
         assert_eq!(guest.resume_from, Some(2.0));
@@ -1127,6 +1283,42 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             1,
             "reuse the parallel extractor result"
         );
+    }
+
+    #[test]
+    fn expiring_the_po_token_budget_publishes_the_next_recovery_step() {
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.web_view = true;
+        let job = Job {
+            executable: PathBuf::new(),
+            original_url: "https://youtu.be/fixture0001".to_owned(),
+            resume_from: None,
+            request_id: 19,
+            format: "best".to_owned(),
+            video_id: Some("fixture0001".to_owned()),
+            max_attempts: 4,
+            tried: vec![AccessStep::Default, AccessStep::AlternativeClients],
+            asked_po_token: true,
+            asked_cookies: false,
+        };
+        resolver.pending = Some(Pending {
+            generation: resolver.generation,
+            job,
+            awaiting: Awaiting::PoToken,
+            deadline: Instant::now(),
+        });
+        assert!(resolver.poll().is_none());
+        assert_eq!(
+            resolver.take_access_events(),
+            [YoutubeAccessEvent::ExportCookies {}]
+        );
+        assert!(matches!(
+            resolver.take_open_updates().as_slice(),
+            [UrlOpenUpdate::Step(step)]
+                if step.progress.step == UrlOpenStep::VerificationTimedOut {}
+                    && step.progress.request_id == 19
+                    && step.progress.attempt == Some(3)
+        ));
     }
 
     fn wait_for<T>(mut result: impl FnMut() -> Option<T>) -> T {
