@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import OKPlayerShell
 
@@ -21,6 +22,40 @@ final class PaletteTests: XCTestCase {
         for role in PaletteRole.allCases {
             XCTAssertEqual(try resolved(role.color, in: .aqua), role.srgb.light, "\(role) in light")
             XCTAssertEqual(try resolved(role.color, in: .darkAqua), role.srgb.dark, "\(role) in dark")
+        }
+    }
+
+    @MainActor
+    func testKaraokeMarkerRendersTextContrastOnCanvasInBothAppearances() throws {
+        func luminance(_ color: NSColor) -> Double {
+            func linear(_ component: CGFloat) -> Double {
+                let value = Double(component)
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent)
+                + 0.0722 * linear(color.blueComponent)
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            let marker = KaraokeBadge().padding(2).background(PaletteRole.canvas.swiftUI)
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: marker)
+            renderer.scale = 3
+            let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            let canvas = luminance(try XCTUnwrap(image.colorAt(x: 1, y: 1)?.usingColorSpace(.sRGB)))
+            func contrast(_ ink: Double) -> Double { (max(canvas, ink) + 0.05) / (min(canvas, ink) + 0.05) }
+            // Look for solid ink inside a glyph, avoiding its antialiased edges.
+            var strongest = 1.0
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    if let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        strongest = max(strongest, contrast(luminance(pixel)))
+                    }
+                }
+            }
+            let text = PaletteRole.text.srgb
+            let expected = NSColor.fromSRGB(scheme == .light ? text.light : text.dark)
+            XCTAssertGreaterThanOrEqual(strongest, 4.5, "\(scheme)")
+            XCTAssertEqual(strongest, contrast(luminance(expected)), accuracy: 0.5, "\(scheme)")
         }
     }
 
