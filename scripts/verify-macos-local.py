@@ -1862,9 +1862,17 @@ def feedback_fixture(folder, appearance):
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
                 assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
                 meta = json.loads(parts["meta"])
-                assert set(meta) == {"version", "build", "source", "os", "os_version", "arch", "channel"}
+                assert set(meta) == {
+                    "version", "build", "source", "os", "os_version", "arch", "channel",
+                    "install_kind", "update_channel", "mpv_version", "ffmpeg_version",
+                }
                 assert meta["os"] == "macOS" and meta["arch"] == "aarch64" and len(meta["source"]) == 40
-                assert json.loads(parts["log"])["playback"] == "paused"
+                assert all(meta[key] for key in ("install_kind", "update_channel", "mpv_version", "ffmpeg_version"))
+                diagnostics = json.loads(parts["log"])
+                assert diagnostics["schema_version"] == 1
+                assert diagnostics["state"]["playback"] == "paused"
+                assert {"opening", "loaded"} <= set(diagnostics["recent_logs"])
+                assert "media" not in diagnostics
                 assert parts["screenshot"].startswith(b"\x89PNG\r\n\x1a\n")
                 requests.append({
                     "source_sha": meta["source"], "build": meta["build"], "issue_number": 123,
