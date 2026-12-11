@@ -314,13 +314,14 @@ impl AppImageUpdates {
             "Downloading and verifying update…",
             move || stage_and_confirm(spawn_detached(&command, &root).map_err(|e| e.to_string())?),
             |updates, result| {
-                let result = result.and_then(|_confirmed| {
+                let result = result.and_then(|mut child| {
                     let player = updates
                         .player
                         .borrow()
                         .upgrade()
                         .ok_or("The player window has closed.")?;
                     save_current_progress(&player);
+                    commit(&mut child)?;
                     if !close_player_window() {
                         return Err("Could not close OK Player for restart.".into());
                     }
@@ -443,8 +444,9 @@ impl AppImageUpdates {
 }
 
 /// Wait for the updater to stage the verified download, then ask it to check
-/// the signed channel again. Only `confirmed` lets the caller close the player;
-/// the updater then installs once the player has quit. Any other reply closes
+/// the signed channel again. Only `confirmed` lets the caller go on to `commit`
+/// and close the player; the updater installs once the player has quit after
+/// that `commit`, and nothing if the player goes away before sending it. Any other reply closes
 /// the updater's input, and it exits without touching the installed app.
 fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
     let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -482,6 +484,14 @@ fn stage_and_confirm(mut child: Child) -> Result<Child, String> {
     Err(problem)
 }
 
+/// Authorize the install the updater confirmed; the caller closes the player next.
+fn commit(child: &mut Child) -> Result<(), String> {
+    let mut input = child.stdin.take().ok_or("The updater input is closed.")?;
+    input
+        .write_all(b"commit\n")
+        .map_err(|error| error.to_string())
+}
+
 fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
     // The old runtime can finish unmounting as soon as the player exits.
     // Execute from the managed filesystem, separate from the AppImage mount.
@@ -517,11 +527,14 @@ mod tests {
 
     #[test]
     fn install_closes_the_player_only_after_the_updater_confirms_the_channel() {
-        // The updater sees `confirm`, not the first-generation `relaunch`.
-        let confirmed = stage_and_confirm(fake_updater(
-            r#"echo ready; read -r command; [ "$command" = confirm ] && echo confirmed; sleep 1"#,
-        ));
-        assert!(confirmed.is_ok());
+        // The updater sees `confirm`, then `commit` only after it answered
+        // `confirmed`; never the first-generation `relaunch`.
+        let mut confirmed = stage_and_confirm(fake_updater(
+            r#"echo ready; read -r a; [ "$a" = confirm ] && echo confirmed; read -r b; [ "$b" = commit ]"#,
+        ))
+        .unwrap();
+        commit(&mut confirmed).unwrap();
+        assert!(confirmed.wait().unwrap().success());
 
         for (reply, problem) in [
             (

@@ -114,7 +114,14 @@ pub fn run() -> Result<()> {
                 let outcome = Revalidation::of(fresh.as_ref(), &release);
                 say(outcome.line());
                 match outcome {
-                    Revalidation::Current => break,
+                    Revalidation::Current if legacy => break,
+                    // The new protocol commits only on the player's `commit`, sent
+                    // after it received `confirmed`. A quit or crash while the
+                    // re-check ran closes stdin instead, and nothing is installed.
+                    Revalidation::Current => match commands.recv() {
+                        Ok(command) if command == "commit" => break,
+                        _ => return Ok(()),
+                    },
                     Revalidation::Superseded => "A newer build replaced this update.".to_owned(),
                     Revalidation::Withdrawn => "This update was withdrawn.".to_owned(),
                 }

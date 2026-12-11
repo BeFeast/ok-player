@@ -40,6 +40,8 @@ class Feed(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.endswith(".AppImage") and getattr(self.server, "delay", 0):
             time.sleep(self.server.delay)
+        if self.path.endswith("/latest.json") and getattr(self.server, "manifest_delay", 0):
+            time.sleep(self.server.manifest_delay)
         super().do_GET()
 
 
@@ -66,6 +68,14 @@ class SignedAppImage(unittest.TestCase):
 
 int main(void) {
     const char *receipt = getenv("OKP_UPDATE_RESTART_RECEIPT");
+    const char *reopened = getenv("OKP_UPDATE_RESTART_ERROR");
+    const char *record = getenv("OKP_TEST_REOPEN_RECORD");
+    if (reopened && record) {
+        FILE *out = fopen(record, "w");
+        if (!out) return 3;
+        fprintf(out, "%d\\n%s\\n", BUILD, reopened);
+        fclose(out);
+    }
     if (!receipt) return 0;
     if (!PUBLISH_RECEIPT) return 1;
     FILE *file = fopen(receipt, "wx");
@@ -156,11 +166,14 @@ int main(void) {
                 if player.poll() is None:
                     player.terminate()
 
-    def stage(self, release):
+    def stage(self, release, reopen_record=None):
         """Start a player and an updater, and wait until the updater holds the stage."""
         player = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: player.poll() is None and player.kill())
-        helper = subprocess.Popen(self.command("install", release["sha256"], str(player.pid)),
+        env = dict(os.environ)
+        if reopen_record:
+            env["OKP_TEST_REOPEN_RECORD"] = str(reopen_record)
+        helper = subprocess.Popen(self.command("install", release["sha256"], str(player.pid)), env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: helper.poll() is None and helper.kill())
         return player, helper
@@ -181,6 +194,8 @@ int main(void) {
         helper.stdin.write("confirm\n")
         helper.stdin.flush()
         self.assertEqual(helper.stdout.readline(), "confirmed\n")
+        helper.stdin.write("commit\n")
+        helper.stdin.close()
         player.terminate()
         player.wait(timeout=5)
         self.assertEqual(helper.wait(timeout=35), 0, helper.stderr.read())
@@ -197,12 +212,13 @@ int main(void) {
         self.assert_untouched(helper)
         self.assertIsNone(player.poll())
 
-    def test_legacy_relaunch_is_revalidated_and_never_installs_a_withdrawn_release(self):
-        # A first-generation shell sends `relaunch` and quits at once.
-        for change in ("withdraw", "replace", "offline"):
+    def test_legacy_relaunch_is_revalidated_and_reopens_the_unchanged_app(self):
+        # A first-generation shell sends `relaunch`, stops listening and quits at once.
+        for change in ("withdraw", "replace", "republish", "offline"):
             with self.subTest(change=change):
+                record = self.work / f"reopened-{change}"
                 release = self.release()
-                player, helper = self.stage(release)
+                player, helper = self.stage(release, reopen_record=record)
                 self.assertEqual(helper.stdout.readline(), "ready\n")
                 manifest = self.feed / "ok-player/linux/beta/latest.json"
                 if change == "withdraw":
@@ -210,24 +226,42 @@ int main(void) {
                     self.release(build=OLD_BUILD)
                 elif change == "replace":
                     self.release(build=NEW_BUILD + 1)
+                elif change == "republish":
+                    # Same build number, different signed artifact.
+                    manifest.unlink()
+                    self.release(publish_startup=False)
                 else:
                     manifest.unlink()
                 helper.stdin.write("relaunch\n")
-                helper.stdin.flush()
-                reply = helper.stdout.readline()
-                expected = {"withdraw": "withdrawn\n", "replace": "superseded\n"}.get(change)
-                if expected:
-                    self.assertEqual(reply, expected)
-                else:
-                    self.assertTrue(reply.startswith("retry "), reply)
+                helper.stdin.close()
+                helper.stdout.close()
                 player.terminate()
                 player.wait(timeout=5)
                 self.assertNotEqual(helper.wait(timeout=60), 0)
                 self.assertEqual(self.stages(), [])
                 self.assertEqual(self.target.readlink(), self.previous)
+                deadline = time.monotonic() + 10
+                while not record.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                build, _, error = record.read_text().partition("\n")
+                self.assertEqual(build, str(OLD_BUILD))
+                self.assertTrue(error.strip(), "the reopened app got no reason")
                 for path in (self.feed / "ok-player").glob("linux/beta/manifests/*.sig"):
                     path.unlink()
                 manifest.unlink(missing_ok=True)
+
+    def test_player_leaving_while_the_channel_is_rechecked_installs_nothing(self):
+        # Restart Now sent `confirm`, then the player quit or crashed before it
+        # read `confirmed` and sent `commit`.
+        release = self.release()
+        player, helper = self.stage(release)
+        self.assertEqual(helper.stdout.readline(), "ready\n")
+        self.server.manifest_delay = 2
+        helper.stdin.write("confirm\n")
+        helper.stdin.close()
+        player.terminate()
+        player.wait(timeout=5)
+        self.assert_untouched(helper, within=30)
 
     def test_failed_recheck_keeps_the_stage_and_waits_for_another_request(self):
         release = self.release()

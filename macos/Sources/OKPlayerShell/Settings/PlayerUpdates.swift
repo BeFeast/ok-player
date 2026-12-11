@@ -5,7 +5,8 @@ import AppKit
 /// A download runs the updater's install operation up to its `ready` line: the
 /// verified bundle is staged next to the app and the updater waits on stdin.
 /// Restart Now sends `confirm`: the updater re-checks the signed channel and
-/// answers `confirmed` (the app quits and the updater installs), `superseded` or
+/// answers `confirmed` (the app sends `commit` and quits; the updater installs
+/// only after that `commit`, so a quit during the re-check installs nothing), `superseded` or
 /// `withdrawn` (it drops the stage), or `retry <reason>` (it keeps the stage).
 /// Anything else (quitting, a crash, a superseded offer) closes stdin, and the
 /// updater exits without touching the app.
@@ -186,7 +187,9 @@ final class PlayerUpdates {
 
     func check(automatic: Bool = false) {
         guard dispatch("check", ["now": Date().timeIntervalSince1970, "automatic": automatic]) else { return }
-        run("check") { [weak self] result in self?.finishCheck(result) }
+        if case .failure(let error) = run("check", finish: { [weak self] result in self?.finishCheck(result) }) {
+            finishCheck(.failure(error))
+        }
     }
 
     func finishCheck(_ result: Result<Data, Error>) {
@@ -207,15 +210,10 @@ final class PlayerUpdates {
     private func download(_ offer: ZipUpdateOffer?) {
         guard let offer else { return }
         var launched: Helper?
-        var launchFailure: Error?
-        launched = run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) {
+        let launch = run("install", extra: [offer.sha256, String(ProcessInfo.processInfo.processIdentifier)]) {
             [weak self] result in
-            guard let current = launched else {
-                // The updater did not start; run reports that before it returns.
-                if case .failure(let error) = result { launchFailure = error }
-                return
-            }
-            guard let self, self.downloading === current else { return }
+            // `run` reports only on the main queue, after it returned the helper.
+            guard let self, let current = launched, self.downloading === current else { return }
             self.downloading = nil
             switch result {
             case .success:
@@ -230,11 +228,13 @@ final class PlayerUpdates {
                 self.dispatch("install_failed", ["detail": error.localizedDescription])
             }
         }
-        guard let launched else {
-            dispatch("install_failed", ["detail": launchFailure?.localizedDescription ?? ""])
-            return
+        switch launch {
+        case .success(let helper):
+            launched = helper
+            downloading = helper
+        case .failure(let error):
+            dispatch("install_failed", ["detail": error.localizedDescription])
         }
-        downloading = launched
     }
 
     private func discardStaged() {
@@ -275,7 +275,13 @@ final class PlayerUpdates {
         switch reply {
         case "confirmed"?:
             staged = nil
-            try? helper.input.close()
+            do {
+                try helper.input.write(contentsOf: Data("commit\n".utf8))
+                try helper.input.close()
+            } catch {
+                dispatch("stage_lost", ["detail": error.localizedDescription])
+                return
+            }
             dispatch("confirmed")
             willRelaunch?()
             NSApp.terminate(nil)
@@ -312,9 +318,11 @@ final class PlayerUpdates {
         dispatch("relaunch_failed", ["detail": error, "now": Date().timeIntervalSince1970])
     }
 
+    /// Start the updater. A launch failure is returned; `finish` is called only
+    /// for a started updater, always later on the main queue.
     @discardableResult
     private func run(_ action: String, extra: [String] = [],
-                     finish: @escaping (Result<Data, Error>) -> Void) -> Helper? {
+                     finish: @escaping (Result<Data, Error>) -> Void) -> Result<Helper, Error> {
         let process = Process()
         let output = Pipe()
         let input = Pipe()
@@ -330,7 +338,7 @@ final class PlayerUpdates {
         process.standardInput = input
         do {
             try process.run()
-        } catch { finish(.failure(error)); return nil }
+        } catch { return .failure(error) }
         DispatchQueue.global(qos: .utility).async {
             let result = Result<Data, Error> {
                 let reader = output.fileHandleForReading
@@ -354,7 +362,8 @@ final class PlayerUpdates {
                 finish(result)
             }
         }
-        return Helper(process: process, input: input.fileHandleForWriting, output: output.fileHandleForReading)
+        return .success(Helper(process: process, input: input.fileHandleForWriting,
+                               output: output.fileHandleForReading))
     }
 
     private struct UpdateError: LocalizedError {
