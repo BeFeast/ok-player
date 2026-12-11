@@ -9092,6 +9092,43 @@ fn x_load_keeps_the_original_page_url_as_history_identity() {
 }
 
 #[test]
+fn history_keeps_the_resolved_page_title_without_engine_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(root.path().join("history.json")),
+        ..PlayerState::default()
+    }));
+    let page = "https://example.com/watch/fixture";
+
+    load_media_url(&state, format!("{page}?t=4"));
+    {
+        let mut state = state.borrow_mut();
+        state.resolved_url_title = Some("Resolved fixture".to_owned());
+        state.media_load_state = network_media::MediaLoadState::Playing;
+    }
+    history_media_loaded(&state);
+
+    // Reopening the same page without a metadata result must preserve its title.
+    load_media_url(&state, format!("{page}#t=6"));
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    {
+        let rows = state.borrow().history.search("");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source(), PlaylistItem::Url(page.to_owned()));
+        assert_eq!(rows[0].title, "Resolved fixture");
+    }
+
+    let other_page = "https://example.com/watch/other";
+    load_media_url(&state, other_page.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    let rows = state.borrow().history.search("other");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "other");
+}
+
+#[test]
 fn confirmed_url_final_save_survives_failure_but_not_a_failed_reopen() {
     let root = tempfile::tempdir().expect("temporary history directory");
     let url = "https://example.com/watch?v=same";

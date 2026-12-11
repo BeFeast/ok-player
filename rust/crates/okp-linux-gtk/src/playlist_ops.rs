@@ -706,6 +706,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) {
             });
             if matches!(result, Some(Ok(()))) {
                 state.resolved_engine_url = Some(resolved.media_url);
+                state.resolved_url_title = resolved.title;
                 let private = state.private_session;
                 let posters = state.url_posters.get_or_insert_with(|| {
                     okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
@@ -1216,6 +1217,7 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
 fn advance_source_generation(state: &mut PlayerState) {
     state.url_resolver.cancel();
     state.resolved_engine_url = None;
+    state.resolved_url_title = None;
     state.deferred_url_poster = false;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
@@ -1488,12 +1490,25 @@ fn history_title_update(
             okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
         }
         PlaylistItem::Url(_) => {
-            let title = current_media_title(state);
-            if title.trim().is_empty() {
-                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve
-            } else {
-                okp_core::nfo_metadata::HistoryTitleUpdate::Set(title)
-            }
+            // The engine's metadata snapshot can be absent at load or shutdown.
+            // The URL's display name is only a UI fallback, not a title update.
+            let title = state
+                .resolved_url_title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    state
+                        .mpv
+                        .as_ref()
+                        .and_then(Mpv::observed_media_info)
+                        .map(|info| info.title)
+                        .filter(|title| !title.trim().is_empty())
+                });
+            title.map_or(
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Set,
+            )
         }
         PlaylistItem::Local(_) => state
             .current_nfo_title

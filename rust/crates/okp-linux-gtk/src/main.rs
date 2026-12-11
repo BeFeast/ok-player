@@ -373,6 +373,7 @@ struct PlayerState {
     url_resolver: ShellUrlResolver,
     /// Resolved stream identity for matching engine events. History keeps the page URL.
     resolved_engine_url: Option<String>,
+    resolved_url_title: Option<String>,
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
     /// A frame is ready but page thumbnail fetching has first claim on the poster.
     deferred_url_poster: bool,
