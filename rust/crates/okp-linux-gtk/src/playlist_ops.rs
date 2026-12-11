@@ -879,8 +879,8 @@ pub(crate) fn save_m3u_playlist(
     path: PathBuf,
     status_toast: &StatusToast,
 ) -> bool {
-    let items = state.borrow().playlist.list().items().to_vec();
-    match m3u::save_items(path.clone(), &items) {
+    let result = state.borrow().playlist.save_m3u(path.clone());
+    match result {
         Ok(saved) => {
             status_toast.show(&format!(
                 "Playlist saved: {} item{}",
@@ -948,10 +948,6 @@ pub(crate) fn queue_media_paths(
     };
     status_toast.show(&format!("{action}: {count} item{}", plural_s(count)));
     true
-}
-
-pub(crate) fn playlist_save_path(path: PathBuf) -> PathBuf {
-    m3u::normalize_save_path(path)
 }
 
 pub(crate) fn plural_s(count: usize) -> &'static str {
