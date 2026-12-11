@@ -15,6 +15,14 @@ SPEC.loader.exec_module(publisher)
 SOURCE = "1" * 40
 
 
+def entry(name, mode):
+    """A ZIP member with Unix permissions, as ditto writes them."""
+    info = zipfile.ZipInfo(name)
+    info.create_system = 3
+    info.external_attr = (0o100000 | mode) << 16
+    return info
+
+
 class MacReleaseAdmission(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="okp-publisher-test-")
@@ -22,7 +30,7 @@ class MacReleaseAdmission(unittest.TestCase):
         self.root = Path(temp.name)
 
     def make_receipt(self, *, certificate=publisher.SIGNING_CERTIFICATE, source=SOURCE,
-                     build="10.9", helper=True):
+                     build="10.9", helper=True, helper_mode=0o755, stamped="self-signed"):
         (self.root / "source-sha.txt").write_text(SOURCE + "\n")
         requirement = f'identifier "{publisher.BUNDLE_ID}" and certificate leaf = H"{certificate.lower()}"'
         (self.root / "signing.txt").write_text(
@@ -35,11 +43,12 @@ class MacReleaseAdmission(unittest.TestCase):
                 "CFBundleVersion": build,
                 "CFBundleShortVersionString": "0.11.0",
                 "OKPSourceSHA": source,
-                "OKPUpdateSigningMode": "self-signed",
+                "OKPPackageKind": "ZIP preview",
+                "OKPUpdateSigningMode": stamped,
             }))
-            bundle.writestr("OK Player.app/Contents/MacOS/ok-player", b"player fixture" * 80)
+            bundle.writestr(entry("OK Player.app/Contents/MacOS/ok-player", 0o755), b"player fixture" * 80)
             if helper:
-                bundle.writestr("OK Player.app/Contents/MacOS/okp-updater", b"updater fixture")
+                bundle.writestr(entry("OK Player.app/Contents/MacOS/okp-updater", helper_mode), b"updater fixture")
         image = archive.read_bytes()
         (self.root / "SHA256SUMS.txt").write_text(
             f"{hashlib.sha256(image).hexdigest()}  {publisher.FILENAME}\n"
@@ -76,6 +85,17 @@ class MacReleaseAdmission(unittest.TestCase):
 
     def test_legacy_bundle_without_helper_cannot_publish(self):
         self.make_receipt(helper=False)
+        with self.assertRaisesRegex(ValueError, "expected update-capable bundle"):
+            publisher.describe(self.root, SOURCE)
+
+    def test_helper_without_execute_permission_cannot_publish(self):
+        # The app looks for an executable okp-updater; a plain file means manual updates.
+        self.make_receipt(helper_mode=0o644)
+        with self.assertRaisesRegex(ValueError, "expected update-capable bundle"):
+            publisher.describe(self.root, SOURCE)
+
+    def test_bundle_stamped_ad_hoc_but_signed_with_the_identity_cannot_publish(self):
+        self.make_receipt(stamped="ad-hoc")
         with self.assertRaisesRegex(ValueError, "expected update-capable bundle"):
             publisher.describe(self.root, SOURCE)
 

@@ -7,10 +7,22 @@ set -Eeuo pipefail
 #   OKP_CODESIGN_IDENTITY, OKP_CODESIGN_KEYCHAIN
 #                           the identity scripts/macos-signing-identity.sh import chose;
 #                           without them the app is signed ad hoc
+#   OKP_SIGNING_MODE        optional; when set it must agree with OKP_CODESIGN_IDENTITY
+#
+# Info.plist OKPUpdateSigningMode follows the identity that actually signs the app.
+# The app offers in-app updates only when it reads `self-signed` there and finds
+# Contents/MacOS/okp-updater, so a stamp that disagrees with the signature would turn
+# an updatable build into "manual updates"; scripts/check-macos-update-bundle.py
+# checks the finished ZIP for both.
 : "${OKP_MPV_PREFIX:?Set the extracted runtime prefix}"
 : "${OKP_MACOS_OUTPUT:?Set an empty output directory}"
 : "${CARGO_TARGET_DIR:?Set an isolated Cargo target directory}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+if test "${OKP_CODESIGN_IDENTITY:--}" = -; then signing_mode=ad-hoc; else signing_mode=self-signed; fi
+if test -n "${OKP_SIGNING_MODE:-}" && test "$OKP_SIGNING_MODE" != "$signing_mode"; then
+  echo "build-macos-preview: OKP_SIGNING_MODE=$OKP_SIGNING_MODE disagrees with the signing identity ($signing_mode)" >&2
+  exit 1
+fi
 package="$root/macos"
 mkdir -p "$OKP_MACOS_OUTPUT"
 output="$(cd "$OKP_MACOS_OUTPUT" && pwd)"
@@ -82,7 +94,7 @@ python3 "$root/scripts/generate-macos-info-plist.py" "$package/Info.plist" "$app
   --repo "$root" --build-number "${OKP_MACOS_BUILD_NUMBER:-0}" \
   --document-types "$work/document-types.plist" | tee "$output/version.txt"
 plutil -insert OKPPackageKind -string "ZIP preview" "$app/Contents/Info.plist"
-plutil -insert OKPUpdateSigningMode -string "${OKP_SIGNING_MODE:-ad-hoc}" "$app/Contents/Info.plist"
+plutil -insert OKPUpdateSigningMode -string "$signing_mode" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" | tee -a "$output/tests.log"
 icon_file="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")"
 cp "$package/Resources/$icon_file" "$package/Resources/WelcomeIcon.png" "$app/Contents/Resources/"
@@ -97,7 +109,7 @@ for binary in "$app/Contents/Frameworks/"*.dylib "$app/Contents/MacOS/"*; do
 done
 bash "$signing" sign "$app"
 {
-  if test "${OKP_CODESIGN_IDENTITY:--}" = -; then
+  if test "$signing_mode" = ad-hoc; then
     echo "mode=ad-hoc"
   else
     echo "mode=self-signed identity=$OKP_CODESIGN_IDENTITY"
@@ -116,3 +128,6 @@ bash "$signing" sign "$app"
 (cd "$output" && ditto -c -k --sequesterRsrc --keepParent 'OK Player.app' ok-player-macos-arm64.zip)
 # Name the file relative to the checksum list, so `shasum -c` works wherever both land.
 (cd "$output" && shasum -a 256 ok-player-macos-arm64.zip) | tee "$output/SHA256SUMS.txt"
+# The archive itself must carry what the app reads to offer in-app updates.
+python3 "$root/scripts/check-macos-update-bundle.py" "$output/ok-player-macos-arm64.zip" "$output/signing.txt" \
+  | tee "$output/update-bundle.txt"
