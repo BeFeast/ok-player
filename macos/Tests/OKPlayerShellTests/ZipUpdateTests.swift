@@ -254,12 +254,13 @@ final class ZipUpdateTests: XCTestCase {
     func testTheFirstAttemptsTimerDoesNotEndASecondAttempt() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        // First Restart Now: `retry` at once. Second: answered after 2.5 s, which
-        // is after the first attempt's 2 s timer and before the second's.
+        // First Restart Now (t=0): `retry` at once; its timer fires at t=3. The
+        // second attempt starts at about t=1 and is answered at about t=3.6:
+        // after the first timer, before its own at about t=4.
         let updates = try scriptedUpdates(
             #"echo ready; read -r a; echo "retry Offline"; read -r b; sleep 2.5; echo withdrawn; read -r c"#,
             root: root)
-        updates.confirmationTimeout = 2
+        updates.confirmationTimeout = 3
         updates.check()
         spin { updates.view.phase == .ready }
         updates.restart()
@@ -268,8 +269,8 @@ final class ZipUpdateTests: XCTestCase {
         spin(until: { false }, timeout: 1)
         updates.restart()
         XCTAssertEqual(updates.view.phase, .confirming)
-        // The first timer fires about 1 s into the second attempt.
-        spin(until: { false }, timeout: 1.5)
+        // Past the first attempt's timer, before the second attempt's answer.
+        spin(until: { false }, timeout: 2.2)
         XCTAssertEqual(updates.view.phase, .confirming, "the first attempt's timer ended the second")
         // The second attempt ends with its own answer: the withdrawal (which
         // then checks again), not a timeout.
