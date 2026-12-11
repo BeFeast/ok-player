@@ -101,13 +101,14 @@ final class TransportOverlayTests: XCTestCase {
     }
 
     func testOpeningAndFailedLoadsCannotExposeThePreviousClockOrSeek() {
-        // The query can still carry the previous duration, even for the same URL.
+        // The query can still carry the previous duration, even for the same source.
         focusScrubber()
         XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
         for status in [Status.opening, .ended] {
             var state = snapshot(status, duration: 4000)
             if status == .ended { state.endReason = .error }
             overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.transport, reply, "Only the displayed controls should change")
             XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
             XCTAssertEqual(overlay.trailingLabel.title, "--:--")
             overlay.trailingLabel.performClick(nil)
