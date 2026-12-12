@@ -232,6 +232,7 @@ enum Query: Codable, Equatable {
     case queueView
     /// Chapters, current chapter, OSC chapter step eligibility, and bookmarks.
     case chapters
+    case chapterFrames
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
     case seekDetails
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction`.
@@ -303,6 +304,7 @@ enum QueryResult: Codable, Equatable {
     case playlist(playlist: PlaylistState)
     case queueView(view: UpNextList)
     case chapters(view: ChaptersView)
+    case chapterFrames(replayPath: String?, frames: [ChapterFrame])
     case seekDetails(view: SeekDetailsView)
     case seekPreview(preview: SeekPreviewView)
     case clipExport(view: ClipExportView)
@@ -542,6 +544,7 @@ enum Event: Codable, Equatable {
     case karaokeChanged
     /// Replay-cache status, progress, or storage changed; query `replayCache` again.
     case replayCacheChanged
+    case chapterFramesChanged
     case audioSettingsChanged
     /// A–B loop, source generation, or seek details changed; query `seek_details` again.
     case seekDetailsChanged

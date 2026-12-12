@@ -15,6 +15,7 @@ final class BookmarkThumbnails: @unchecked Sendable {
     private let lock = NSLock()
     private var directory: URL?
     private var isPrivate = false
+    private var allowPersistence = true
     private var activeSource: String?
     private var generation: UInt64 = 0
 
@@ -31,13 +32,17 @@ final class BookmarkThumbnails: @unchecked Sendable {
         lock.withLock {
             guard value != isPrivate else { return }
             isPrivate = value
+            generation &+= 1
+            images.removeAllObjects()
         }
     }
 
-    func setActiveSource(_ path: String?) {
+    func setActiveSource(_ path: String?, persist: Bool = true) {
         lock.withLock {
-            guard activeSource != path else { return }
+            guard activeSource != path || allowPersistence != persist else { return }
+            if !allowPersistence { images.removeAllObjects() }
             activeSource = path
+            allowPersistence = persist
             generation &+= 1
         }
     }
@@ -54,10 +59,6 @@ final class BookmarkThumbnails: @unchecked Sendable {
         }
         let expected = lock.withLock { (source: activeSource, generation: generation) }
         guard expected.source == path else { return }
-        if let cached = cachedImage(path: path, time: time) {
-            DispatchQueue.main.async { completion(cached) }
-            return
-        }
         queue.async { [weak self] in
             guard let self else { return }
             let image = self.resolve(path: path, time: time, expectedGeneration: expected.generation)
@@ -83,18 +84,20 @@ final class BookmarkThumbnails: @unchecked Sendable {
     }
 
     private func resolve(path: String, time: Double, expectedGeneration: UInt64) -> NSImage? {
-        guard let key = cacheKey(path: path, time: time) else { return nil }
+        let (cacheDir, privateNow, currentGen) = lock.withLock {
+            (allowPersistence ? directory : nil, isPrivate, generation)
+        }
+        guard currentGen == expectedGeneration, let key = cacheKey(path: path, time: time) else { return nil }
         let nsKey = key as NSString
         if let cached = images.object(forKey: nsKey) { return cached }
-
-        let (cacheDir, privateNow, currentGen) = lock.withLock { (directory, isPrivate, generation) }
-        guard currentGen == expectedGeneration else { return nil }
 
         let fileURL = cacheDir?.appendingPathComponent("bookmark-\(key).png")
         if let fileURL, let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
             let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
-            images.setObject(image, forKey: nsKey)
+            lock.withLock {
+                if generation == expectedGeneration { images.setObject(image, forKey: nsKey) }
+            }
             return image
         }
 
@@ -105,7 +108,11 @@ final class BookmarkThumbnails: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             try? png.write(to: fileURL, options: .atomic)
         }
-        images.setObject(image, forKey: nsKey)
+        // A decode may have overlapped a source or privacy change. Never
+        // reinsert its image into a cache that the panel has already cleared.
+        lock.withLock {
+            if generation == expectedGeneration { images.setObject(image, forKey: nsKey) }
+        }
         return image
     }
 

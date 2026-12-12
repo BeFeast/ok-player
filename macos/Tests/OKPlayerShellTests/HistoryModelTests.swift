@@ -278,6 +278,70 @@ final class HistoryModelTests: XCTestCase {
     }
 
     @MainActor
+    func testWelcomeShelfHasAVisiblePlayTargetBeforeHover() throws {
+        let (cards, controls) = try mountedShelf(width: 960, height: 580, count: 3)
+        let preview = try XCTUnwrap(controls["featured-preview"])
+        let mark = try XCTUnwrap(controls["play:\(cards[0].id)"]?.frame)
+        XCTAssertGreaterThanOrEqual(mark.width, 40)
+        XCTAssertTrue(preview.frame.contains(mark))
+        XCTAssertLessThan(mark.maxX, preview.frame.midX)
+        XCTAssertGreaterThan(mark.minY, preview.frame.midY)
+        try XCTUnwrap(preview.activate)()
+        XCTAssertEqual(opened, [Opened(source: cards[0].source, resumeFrom: nil)])
+    }
+
+    @MainActor
+    func testHistoryCoversReflowIntoRowsAtTheWindowFloor() throws {
+        _ = NSApplication.shared
+        var section = try XCTUnwrap(HistoryFixtures.pageSections().first)
+        let first = try HistoryFixtures.localEntry()
+        var second = first
+        second.source.location = "Another clip.mp4"
+        section.entries = [first, second]
+        let reply = HistoryFixtures.page(sections: [section])
+        session.answer = { _ in reply }
+        let model = pageModel()
+        model.refresh()
+        var controls: [String: HistoryControl] = [:]
+        let view = HistoryView(model: model, posters: HistoryPosters(canDecode: false)) { controls = $0 }
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        host.frame = CGRect(x: 0, y: 0, width: 860, height: 580)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderFront(nil)
+        func settle(cover: Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while (controls[first.id] == nil || controls[second.id] == nil ||
+                     (controls["resume:\(second.id)"] != nil) != cover) && Date() < deadline
+        }
+        settle(cover: true)
+        let left = try XCTUnwrap(controls[first.id]?.frame)
+        let right = try XCTUnwrap(controls[second.id]?.frame)
+        XCTAssertEqual(left.minY, right.minY, accuracy: 1)
+        XCTAssertLessThan(left.maxX, right.minX)
+        let poster = try XCTUnwrap(controls["resume:\(second.id)"])
+        XCTAssertEqual(poster.frame.height, poster.frame.width * 9 / 16, accuracy: 1)
+        try XCTUnwrap(poster.activate)()
+        XCTAssertEqual(opened, [Opened(source: second.source, resumeFrom: nil)])
+        window.setContentSize(NSSize(width: 440, height: 252))
+        settle(cover: false)
+        let top = try XCTUnwrap(controls[first.id]?.frame)
+        let bottom = try XCTUnwrap(controls[second.id]?.frame)
+        XCTAssertLessThanOrEqual(top.maxY, bottom.minY)
+        XCTAssertGreaterThan(top.width, left.width)
+        XCTAssertNil(controls["resume:\(second.id)"])
+        XCTAssertNotNil(controls["actions:\(first.id)"])
+    }
+
+    @MainActor
     func testWelcomeShelfPreviewAndResumeRowsOpenTheirOwnSources() throws {
         let (cards, controls) = try mountedShelf(width: 960, height: 580, count: 2)
         for id in ["featured-preview", cards[0].id, cards[1].id, "open-file-button", "open-url-button",

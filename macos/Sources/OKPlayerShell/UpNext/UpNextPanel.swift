@@ -8,6 +8,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         didSet { chaptersPane.dispatch = dispatch }
     }
     var onClose: (() -> Void)?
+    var onSelectChapters: (() -> Void)?
     var onAddFiles: (() -> Void)?
     var onSavePlaylist: (() -> Void)?
     var onDragInvalidated: (() -> Void)?
@@ -22,9 +23,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let chaptersButton = NSButton(title: "Chapters", target: nil, action: nil)
     let upNextButton = NSButton(title: "Up Next", target: nil, action: nil)
     let closeButton = TransportOverlay.iconButton("xmark", "Close Chapters & Up Next")
-    let nowPlayingCard = PalettePanel(fill: NSColor.labelColor.withAlphaComponent(0.045), border: .clear, radius: 8)
+    let nowPlayingCard = PalettePanel(fill: .labelColor.withAlphaComponent(0.055), border: .clear, radius: 14)
     let nowPlayingTitle = UpNextMaterial.title(weight: .semibold)
-    let nowPlayingState = UpNextMaterial.label("NOW PLAYING", size: 11, weight: .medium, color: UpNextMaterial.muted)
+    let nowPlayingState = UpNextMaterial.label("Now playing", size: 12, weight: .medium, color: UpNextMaterial.link)
     let headingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
     let emptyLabel = UpNextMaterial.label("Just this file", size: 13, weight: .semibold)
     let addFilesButton = AccentButton(label: "Add files…", target: nil, action: nil)
@@ -35,19 +36,14 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let tableView = UpNextTableView()
     let insertionLine = NSView()
 
-    // The standard panel meets the right edge of the video. Compact Music
-    // insets the whole panel and shows all four of its corners.
-    var usesMusicSurface = false {
-        didSet { backdropTrailing.constant = usesMusicSurface ? 0 : 12 }
-    }
-    private let backdrop = PalettePanel(fill: NSColor.panelTint(opacity: 0.72),
-                                        border: .separatorColor, radius: 12)
-    private lazy var backdropTrailing = backdrop.trailingAnchor.constraint(equalTo: trailingAnchor, constant: 12)
+    private let backdrop = PalettePanel(fill: NSColor.panelTint(opacity: 0.52),
+                                        border: .separatorColor, radius: 20)
     private let queue = NSView()
     private let footerBar = NSView()
     private let footerDivider = NSView()
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
-    private let nowPlayingIcon = NSImageView()
+    let nowPlayingIcon = NSImageView()
+    private lazy var artworkWidth = nowPlayingIcon.widthAnchor.constraint(equalToConstant: 32)
     private let scrollView = NSScrollView()
     private var fullLayout: [NSLayoutConstraint] = []
     private var compactLayout: [NSLayoutConstraint] = []
@@ -76,7 +72,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private func updateLayerColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             for button in [chaptersButton, upNextButton] {
-                button.layer?.backgroundColor = button.state == .on ? NSColor.controlColor.cgColor : nil
+                button.layer?.backgroundColor = button.state == .on ? NSColor.labelColor.withAlphaComponent(0.105).cgColor : nil
             }
             for button in [repeatButton, shuffleButton, autoAdvanceButton] {
                 button.layer?.backgroundColor = button.state == .on ? UpNextMaterial.tint(0.14).cgColor : nil
@@ -94,6 +90,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             onDragInvalidated?()
         }
         let selection = self.list.row(at: tableView.selectedRow)
+        if self.list.nowPlaying?.source != list.nowPlaying?.source { showArtwork(nil, for: nil) }
         self.list = list
         refreshQueue()
         if let selection,
@@ -105,8 +102,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil) {
-        chaptersPane.show(view, source: source, thumbnails: thumbnails)
+    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil,
+                      previews: ChapterPreviews = ChapterPreviews()) {
+        chaptersPane.show(view, source: source, thumbnails: thumbnails, previews: previews)
     }
 
     func showBookmarkError(_ message: String?) {
@@ -121,6 +119,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         selectedTab = tab
         refreshTabs()
+        if tab == .chapters { onSelectChapters?() }
     }
 
     func returnFocus() {
@@ -135,7 +134,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             button.state = selected ? .on : .off
             button.contentTintColor = selected ? UpNextMaterial.ink : UpNextMaterial.muted
             button.attributedTitle = NSAttributedString(string: button.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .medium),
+                .font: NSFont.systemFont(ofSize: 14, weight: selected ? .semibold : .medium),
                 .foregroundColor: selected ? UpNextMaterial.ink : UpNextMaterial.muted,
             ])
         }
@@ -150,6 +149,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let needsCompact = bounds.height < 270
         if compact != needsCompact {
             compact = needsCompact
+            tableView.rowHeight = compact ? 40 : 48
             NSLayoutConstraint.deactivate(compact ? fullLayout : compactLayout)
             NSLayoutConstraint.activate(compact ? compactLayout : fullLayout)
             updateSummaryVisibility()
@@ -163,12 +163,24 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         emptyDetail.isHidden = compact || list.heading != nil
     }
 
+    func showArtwork(_ image: CGImage?, for source: MediaSource?) {
+        guard source == nil || source == list.nowPlaying?.source else { return }
+        if let image, source != nil {
+            artworkWidth.constant = image.width > image.height ? 80 : 46
+            nowPlayingIcon.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            nowPlayingIcon.contentTintColor = nil
+        } else {
+            artworkWidth.constant = 32
+            nowPlayingIcon.image = UpNextMaterial.symbol("waveform", size: 22)
+            nowPlayingIcon.contentTintColor = UpNextMaterial.link
+        }
+    }
+
     private func refreshQueue() {
         let now = list.nowPlaying
         updateSummaryVisibility()
         nowPlayingTitle.stringValue = now?.title ?? ""
-        nowPlayingIcon.image = UpNextMaterial.symbol("waveform", size: 20)
-        nowPlayingCard.toolTip = now?.location
+        nowPlayingCard.toolTip = now?.source.kind == .local ? now?.location : now?.title
         headingLabel.stringValue = list.heading ?? ""
         scrollView.isHidden = list.heading == nil
         emptyLabel.isHidden = list.heading != nil
@@ -352,15 +364,19 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
             backdrop.topAnchor.constraint(equalTo: topAnchor),
             backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
-            backdropTrailing,
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
 
-        let tabs = PalettePanel(fill: NSColor.labelColor.withAlphaComponent(0.07), border: .clear, radius: 9)
+        let tabs = NSView()
         for button in [chaptersButton, upNextButton] {
             button.setButtonType(.pushOnPushOff)
             button.isBordered = false
             button.wantsLayer = true
-            button.layer?.cornerRadius = 6
+            button.layer?.cornerRadius = 15
+            button.layer?.cornerCurve = .continuous
+            button.image = UpNextMaterial.symbol(button === chaptersButton ? "film.stack" : "text.line.first.and.arrowtriangle.forward")
+            button.imagePosition = .imageLeading
+            button.imageHugsTitle = true
             button.target = self
             button.action = #selector(tabChosen(_:))
             button.translatesAutoresizingMaskIntoConstraints = false
@@ -372,7 +388,14 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         buildRows()
         buildFooter()
-        nowPlayingIcon.contentTintColor = UpNextMaterial.link
+        nowPlayingIcon.wantsLayer = true
+        nowPlayingIcon.layer?.cornerRadius = 8
+        nowPlayingIcon.layer?.cornerCurve = .continuous
+        nowPlayingIcon.layer?.masksToBounds = true
+        nowPlayingIcon.imageScaling = .scaleProportionallyUpOrDown
+        nowPlayingIcon.setAccessibilityElement(false)
+        showArtwork(nil, for: nil)
+        nowPlayingTitle.font = .systemFont(ofSize: 14, weight: .semibold)
         emptyDetail.textColor = UpNextMaterial.muted
         emptyDetail.font = .systemFont(ofSize: 12)
         addFilesButton.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -400,24 +423,24 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scrollView.setContentCompressionResistancePriority(.dragThatCannotResizeWindow, for: .vertical)
         queue.clipsToBounds = true
         NSLayoutConstraint.activate([
-            tabs.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            chaptersButton.leadingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: 3),
-            chaptersButton.topAnchor.constraint(equalTo: tabs.topAnchor, constant: 3),
-            chaptersButton.bottomAnchor.constraint(equalTo: tabs.bottomAnchor, constant: -3),
-            chaptersButton.heightAnchor.constraint(equalToConstant: 28),
-            upNextButton.leadingAnchor.constraint(equalTo: chaptersButton.trailingAnchor),
+            tabs.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            chaptersButton.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
+            chaptersButton.topAnchor.constraint(equalTo: tabs.topAnchor),
+            chaptersButton.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
+            chaptersButton.heightAnchor.constraint(equalToConstant: 30),
+            upNextButton.leadingAnchor.constraint(equalTo: chaptersButton.trailingAnchor, constant: 4),
             upNextButton.widthAnchor.constraint(equalTo: chaptersButton.widthAnchor),
             upNextButton.topAnchor.constraint(equalTo: chaptersButton.topAnchor),
             upNextButton.bottomAnchor.constraint(equalTo: chaptersButton.bottomAnchor),
-            upNextButton.trailingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: -3),
+            upNextButton.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
             closeButton.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             closeButton.leadingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: 10),
             closeButton.widthAnchor.constraint(equalToConstant: 28),
             closeButton.heightAnchor.constraint(equalToConstant: 28),
 
-            queue.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 12),
+            queue.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 8),
             queue.leadingAnchor.constraint(equalTo: leadingAnchor),
             queue.trailingAnchor.constraint(equalTo: trailingAnchor),
             queue.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -432,8 +455,8 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             nowPlayingHeight,
             nowPlayingIcon.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor, constant: 12),
             nowPlayingIcon.centerYAnchor.constraint(equalTo: nowPlayingCard.centerYAnchor),
-            nowPlayingIcon.widthAnchor.constraint(equalToConstant: 26),
-            nowPlayingIcon.heightAnchor.constraint(equalToConstant: 34),
+            artworkWidth,
+            nowPlayingIcon.heightAnchor.constraint(equalToConstant: 46),
             nowPlayingTitle.leadingAnchor.constraint(equalTo: nowPlayingIcon.trailingAnchor, constant: 10),
             nowPlayingTitle.trailingAnchor.constraint(equalTo: nowPlayingCard.trailingAnchor, constant: -10),
             nowPlayingState.leadingAnchor.constraint(equalTo: nowPlayingTitle.leadingAnchor),
@@ -533,7 +556,7 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableView.headerView = nil
         tableView.style = .plain
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 44
+        tableView.rowHeight = 48
         tableView.intercellSpacing = NSSize(width: 0, height: 2)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.allowsMultipleSelection = false

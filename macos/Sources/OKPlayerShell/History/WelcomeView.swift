@@ -10,8 +10,8 @@ struct WatchedBar: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                Capsule().fill(PaletteRole.borderSubtle.swiftUI)
-                Capsule().fill(PaletteRole.accent.swiftUI)
+                Capsule().fill(.white.opacity(0.35))
+                Capsule().fill(Color.accentColor)
                     .frame(width: proxy.size.width * CGFloat(min(max(fraction, 0), 1)))
             }
         }
@@ -30,6 +30,7 @@ struct WelcomeView: View {
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
 
     @State private var hoveredEntry: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let compactThumbnail = CGSize(width: 128, height: 72)
     private static let rowGap: CGFloat = 12
@@ -42,13 +43,13 @@ struct WelcomeView: View {
                 // On larger windows the header, videos and controls move as a unit.
                 let available = max(0, viewport.size.width - 48)
                 let single = model.entries.count == 1
-                let preferred = single ? min(available, 432) : min(available, max(632, viewport.size.width - 96), 784)
+                let preferred = single ? min(available, 432) : min(available, max(632, viewport.size.width - 108), 808)
                 let narrow = preferred < 540
                 let compact = viewport.size.height < (narrow ? 480 : 456)
                     || (preferred < 632 && !single)
                 // Reserve enough height for both rows of actions, the heading and
                 // their insets before sizing media. Keep short windows balanced.
-                let heightLimit = max(84, viewport.size.height - (narrow ? 126 : 104))
+                let heightLimit = max(80, viewport.size.height - (narrow ? 130 : 104))
                 let width = compact ? min(preferred, max(432, heightLimit * 4.5)) : preferred
                 VStack(spacing: 0) {
                     heading(compact: compact)
@@ -61,7 +62,7 @@ struct WelcomeView: View {
                             .padding(.top, 14)
                             .padding(.bottom, 20)
                     }
-                    actions(narrow: narrow)
+                    actions(narrow: narrow, compact: compact)
                 }
                 .padding(.vertical, compact ? 8 : 0)
                 .frame(width: width, height: viewport.size.height)
@@ -87,7 +88,8 @@ struct WelcomeView: View {
     private func heading(compact: Bool) -> some View {
         HStack(spacing: 12) {
             Text("Continue watching")
-                .font(.system(size: compact ? 17 : 20, weight: .semibold))
+                .font(.system(size: compact ? 18 : 26, weight: .bold))
+                .tracking(compact ? -0.3 : -0.65)
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -95,10 +97,17 @@ struct WelcomeView: View {
                 .historyBounds("shelf-title")
             Spacer(minLength: 0)
             HistoryButton("shelf-arrow", action: model.showHistory) {
-                Label("History", systemImage: "clock.arrow.circlepath")
-                    .labelStyle(.titleAndIcon)
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                    Text("History")
+                    Image(systemName: "chevron.forward").font(.caption.weight(.semibold))
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Color(nsColor: .linkColor))
+                .frame(height: 30)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
             .accessibilityLabel("Open History")
             .help("Show History (⌘Y)")
             .fixedSize()
@@ -118,8 +127,8 @@ struct WelcomeView: View {
             } else {
                 let height = floor(min(heightLimit, width * 0.45 * 9 / 16) / 2) * 2
                 let cover = CGSize(width: (height * 16 / 9).rounded(), height: height)
-                let sideWidth = width - cover.width - 12
-                let rowHeight = (height - 6) / 2
+                let sideWidth = max(0, width - cover.width - 12)
+                let rowHeight = max(0, (height - 6) / 2)
                 let thumbnail = CGSize(width: (rowHeight * 16 / 9).rounded(), height: rowHeight)
                 HStack(alignment: .center, spacing: 12) {
                     compactLead(latest, size: cover)
@@ -176,7 +185,7 @@ struct WelcomeView: View {
 
     private func featuredShelf(_ latest: HistoryEntry, width: CGFloat) -> some View {
         let single = model.entries.count == 1
-        let column = single ? width : floor(width * 0.52)
+        let column = single ? width : floor(width * 0.53)
         let sideWidth = width - column - Self.columnGap
         // Round to an even height so the two smaller frames have equal whole-point heights.
         let previewHeight = (column * 9 / 32).rounded() * 2
@@ -187,7 +196,7 @@ struct WelcomeView: View {
                 // The artwork is an additional pointer target. Its caption below
                 // provides the same action and menu to the keyboard and VoiceOver.
                 HistoryButton("featured-preview", action: { model.resume(latest) }) {
-                    artwork(latest, size: CGSize(width: column, height: previewHeight))
+                    artwork(latest, size: CGSize(width: column, height: previewHeight), lead: true)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -209,20 +218,28 @@ struct WelcomeView: View {
         }
     }
 
-    private func artwork(_ entry: HistoryEntry, size: CGSize) -> some View {
-        HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
-                      width: size.width, height: size.height)
-            .overlay {
-                if hoveredEntry == entry.id && entry.isAvailable {
+    private func artwork(_ entry: HistoryEntry, size: CGSize, lead: Bool = false) -> some View {
+        let hovered = hoveredEntry == entry.id
+        return HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                             width: size.width, height: size.height, spotlight: lead)
+            .overlay(alignment: lead ? .bottomLeading : .center) {
+                if entry.isAvailable && (lead || hovered) {
+                    let diameter: CGFloat = lead ? 44 : min(32, size.height * 0.7)
                     Image(systemName: "play.fill")
-                        .font(.system(size: size.width > 240 ? 20 : 13))
-                        .foregroundStyle(.primary)
-                        .padding(10)
-                        .background(.regularMaterial, in: Circle())
+                        .font(.system(size: diameter * 0.39, weight: .bold))
+                        .padding(.leading, 2)
+                        .foregroundStyle(.black.opacity(0.85))
+                        .frame(width: diameter, height: diameter)
+                        .background(.white.opacity(hovered ? 1 : 0.93), in: Circle())
+                        .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                        .scaleEffect(hovered && !reduceMotion ? 1.06 : 1)
+                        .historyBounds("play:\(entry.id)")
+                        .padding(lead ? 16 : 0)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovered)
     }
 
     private func hover(_ inside: Bool, over entry: HistoryEntry) {
@@ -240,7 +257,7 @@ struct WelcomeView: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.title)
-                        .font(.system(size: featured ? 17 : compact ? 13 : 14, weight: .semibold))
+                        .font(.system(size: featured ? 19 : compact ? 13 : 15, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .labelColor))
                         .lineLimit(compact ? 1 : 2)
                         .historyBounds("title:\(entry.id)")
@@ -274,32 +291,35 @@ struct WelcomeView: View {
         }
     }
 
-    // The folder and link symbols have different intrinsic heights. Constrain
-    // the content inside the native bezel so both controls get the same size.
     private func openLabel(_ title: LocalizedStringKey, symbol: String) -> some View {
         Label(title, systemImage: symbol)
             .labelStyle(.titleAndIcon)
-            .frame(minWidth: 108)
-            .frame(height: 20)
+            .font(.system(size: 13, weight: .medium))
+            .frame(minWidth: 112)
     }
 
-    private func actions(narrow: Bool) -> some View {
+    private func actions(narrow: Bool, compact: Bool) -> some View {
         let layout = narrow ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
         return layout {
             HStack(spacing: 8) {
                 HistoryButton("open-file-button", action: model.openFile) {
                     openLabel("Open File…", symbol: "folder")
                 }
+                .buttonStyle(.borderedProminent)
+                .help("Choose a file to play")
                 HistoryButton("open-url-button", action: model.openURL) {
                     openLabel("Open URL…", symbol: "link")
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(nsColor: .systemGray))
+                .help("Play a link")
             }
-            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             .controlSize(.large)
             .fixedSize()
             .frame(minHeight: 32)
             Label("Drop a video here", systemImage: "tray.and.arrow.down")
-                .font(.callout)
+                .font(compact ? .caption : .callout)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: narrow ? .center : .trailing)
                 .accessibilityHint("You can also drop a folder or link.")

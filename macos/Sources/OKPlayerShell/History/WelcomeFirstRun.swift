@@ -12,8 +12,9 @@ final class WelcomeFirstRun: NSView {
         mark.image = BrandIcon.welcome
         mark.imageScaling = .scaleProportionallyUpOrDown
         mark.setAccessibilityElement(false)
-        let heading = NSTextField(labelWithString: "Welcome to OK Player")
-        heading.font = .systemFont(ofSize: 20, weight: .semibold)
+        let heading = NSTextField(labelWithString: "OK Player")
+        heading.font = .systemFont(ofSize: 26, weight: .bold)
+        openButton.bezelColor = .controlAccentColor
         let hint = NSTextField(labelWithString: WelcomeOpenButton.dropHint)
         hint.font = .systemFont(ofSize: 12)
         hint.textColor = .secondaryLabelColor
@@ -24,19 +25,19 @@ final class WelcomeFirstRun: NSView {
 
         let actions = NSStackView(views: [openButton, urlButton])
         actions.orientation = .horizontal
-        actions.spacing = 8
+        actions.spacing = 12
         actions.distribution = .fillEqually
         let stack = NSStackView(views: [mark, heading, actions, hint, problem])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 10
-        stack.setCustomSpacing(16, after: heading)
+        stack.spacing = 9
+        stack.setCustomSpacing(20, after: heading)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            mark.widthAnchor.constraint(equalToConstant: 64),
+            mark.widthAnchor.constraint(equalToConstant: 80),
             mark.heightAnchor.constraint(equalTo: mark.widthAnchor),
             openButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
             problem.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
@@ -47,6 +48,21 @@ final class WelcomeFirstRun: NSView {
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
     override func draw(_ dirtyRect: NSRect) {
+        // Carry the rising bars in the application mark out into the empty stage.
+        let center = convert(mark.bounds, from: mark)
+        let spacing = min(13, max(8, bounds.width / 62))
+        let count = max(0, Int((bounds.width * 0.45 - center.width / 2 - 14) / spacing))
+        for index in 0..<count {
+            let fraction = 1 - CGFloat(index) / CGFloat(count)
+            let offset = center.width / 2 + 18 + CGFloat(index) * spacing
+            let length = 3 + fraction * (28 + 23 * cos(CGFloat(index) * 1.28))
+            NSColor.controlAccentColor.withAlphaComponent(0.22 * fraction).setFill()
+            for side: CGFloat in [-1, 1] {
+                let bar = NSRect(x: center.midX + side * offset - 1.5, y: center.midY - length / 2,
+                                 width: 3, height: length)
+                NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+            }
+        }
         guard openButton.dragActive else { return }
         let target = NSBezierPath(roundedRect: bounds.insetBy(dx: 7, dy: 7), xRadius: 12, yRadius: 12)
         NSColor.controlAccentColor.setStroke()

@@ -106,8 +106,25 @@ final class UpNextPanelTests: XCTestCase {
         XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 0))])
     }
 
+    func testQueueDiscardsArtworkWhenTheCurrentItemChanges() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 160, height: 90, bitsPerComponent: 8,
+                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try XCTUnwrap(context.makeImage())
+        let current = try XCTUnwrap(panel.list.nowPlaying?.source)
+        panel.showArtwork(image, for: current)
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.nowPlayingIcon.frame.width, 80)
+        XCTAssertLessThan(panel.nowPlayingIcon.frame.maxX, panel.nowPlayingTitle.frame.minX)
+        panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv", "c.mkv"], current: 2)))
+        panel.showArtwork(image, for: current)
+        window.layoutIfNeeded()
+        XCTAssertLessThan(panel.nowPlayingIcon.frame.width, 46)
+        XCTAssertNotNil(panel.nowPlayingIcon.image)
+    }
+
     func testShortPanelKeepsTheQueueAndAddFilesAboveTheFooter() throws {
-        panel.setFrameSize(NSSize(width: 316, height: 172))
+        panel.setFrameSize(NSSize(width: 299, height: 148))
         window.layoutIfNeeded()
         let clip = try XCTUnwrap(panel.tableView.enclosingScrollView)
         XCTAssertGreaterThanOrEqual(clip.contentSize.height, panel.tableView.rowHeight)

@@ -441,9 +441,9 @@ extension VerifyRun {
             let rect = self.sidePanel.convert(self.sidePanel.bounds, to: root)
             let bar = self.app.osc.panel.convert(self.app.osc.panel.bounds, to: root)
             return !self.sidePanel.isHidden && self.sidePanel.selectedTab == .chapters
-                && abs(rect.maxX - root.bounds.maxX) <= 0.5
-                && abs(rect.minY - bar.maxY - 2) <= 0.5
-                && abs(rect.width - 316) <= 0.5 && rect.height > 0
+                && abs(rect.maxX - root.bounds.maxX + 14) <= 0.5
+                && abs(rect.minY - bar.maxY - 10) <= 0.5
+                && abs(rect.width - min(352, root.bounds.width * 0.68)) <= 0.5 && rect.height > 0
         }
         root.layoutSubtreeIfNeeded()
         app.window.displayIfNeeded()

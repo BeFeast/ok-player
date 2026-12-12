@@ -5,28 +5,38 @@ struct HistoryView: View {
     let model: HistoryPageModel
     let posters: HistoryPosters
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
+    @State private var prefersCovers = true
+
+    /// The same items and actions stay mounted as a list in narrow windows.
+    static func columns(width: CGFloat, height: CGFloat, prefersCovers: Bool) -> Int {
+        guard prefersCovers, width >= 582, height >= 420 else { return 1 }
+        return min(4, max(2, Int((min(width - 56, 1040) + 20) / 236)))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                header
-                if model.privateSession {
-                    banner("Private session is on. New items won’t be added to this history.",
-                           symbol: "eye.slash", role: .secondary)
+            GeometryReader { viewport in
+                let wide = Self.columns(width: viewport.size.width, height: viewport.size.height, prefersCovers: true)
+                VStack(spacing: 0) {
+                    header(canSwitch: wide > 1)
+                    if model.privateSession {
+                        banner("Private session is on. New items won’t be added to this history.",
+                               symbol: "eye.slash", role: .secondary)
+                    }
+                    if let readFailure = model.readFailure {
+                        banner(readFailure, symbol: "exclamationmark.triangle", role: .orange)
+                    }
+                    if let notice = model.notice {
+                        banner(notice, symbol: "exclamationmark.circle", role: .red)
+                    }
+                    content(columns: prefersCovers ? wide : 1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if let readFailure = model.readFailure {
-                    banner(readFailure, symbol: "exclamationmark.triangle", role: .orange)
-                }
-                if let notice = model.notice {
-                    banner(notice, symbol: "exclamationmark.circle", role: .red)
-                }
-                Divider()
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: 1040)
+                .padding(.horizontal, wide > 1 ? 28 : 20)
+                .padding(.top, wide > 1 ? 14 : 6)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 740)
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
             HistoryFooter(privateSession: model.privateSession, onBack: model.onBack, settings: model.onShowSettings)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -35,19 +45,34 @@ struct HistoryView: View {
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
     }
 
-    private var header: some View {
+    private func header(canSwitch: Bool) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
                 HistoryButton("back", action: model.onBack) {
                     Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(.quaternary, in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
                 .accessibilityLabel("Back to Continue watching")
                 .help("Back to Continue watching")
                 Text("History")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: canSwitch ? 26 : 20, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
+                if canSwitch {
+                    Picker("History layout", selection: $prefersCovers) {
+                        Image(systemName: "square.grid.2x2").accessibilityLabel("Covers").tag(true)
+                        Image(systemName: "list.bullet").accessibilityLabel("List").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 78)
+                    .help("Show covers or a list")
+                    Divider().frame(height: 16).padding(.horizontal, 4)
+                }
                 Toggle("Private session", isOn: Binding(get: { model.privateSession },
                                                         set: { model.setPrivate($0) }))
                     .toggleStyle(.switch)
@@ -57,7 +82,7 @@ struct HistoryView: View {
                     .historyBounds("private-toggle", action: { model.setPrivate(!model.privateSession) })
             }
             .foregroundStyle(.primary)
-            if !model.summary.isEmpty {
+            if canSwitch && !model.summary.isEmpty {
                 Text(model.summary)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -80,10 +105,11 @@ struct HistoryView: View {
                     .help("Clear search")
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
+            .padding(.horizontal, 12)
+            .padding(.vertical, canSwitch ? 9 : 6)
+            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
+            .accessibilityHint(model.summary)
         }
         .padding(.bottom, 12)
     }
@@ -105,7 +131,7 @@ struct HistoryView: View {
         .padding(.bottom, 10)
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(columns: Int) -> some View {
         switch model.content {
         case .loading:
             ProgressView("Loading history…")
@@ -121,24 +147,37 @@ struct HistoryView: View {
             HistoryStateCard(symbol: "magnifyingglass", title: "No matches",
                              message: "Nothing in your history matches “\(search)”.")
         case .sections(let sections):
-            rows(sections).id(model.search)
+            rows(sections, columns: columns).id(model.search)
         }
     }
 
-    private func rows(_ sections: [HistorySection]) -> some View {
+    private func rows(_ sections: [HistorySection], columns: Int) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(sections, id: \.bucket) { section in
-                    Text(section.header)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
-                        .padding(.bottom, 6)
-                        .accessibilityAddTraits(.isHeader)
-                    ForEach(section.entries) { entry in
-                        HistoryRow(entry: entry, model: model, posters: posters)
-                            .historyBounds(entry.id)
+                    HStack(spacing: 10) {
+                        Text(section.header)
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                        Rectangle().fill(.quaternary).frame(height: 1)
+                    }
+                    .padding(.top, columns > 1 ? 16 : 6)
+                    .padding(.bottom, columns > 1 ? 12 : 4)
+                    if columns > 1 {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 20), count: columns),
+                                  alignment: .leading, spacing: 20) {
+                            ForEach(section.entries) { entry in
+                                HistoryRow(entry: entry, model: model, posters: posters, cover: true)
+                                    .historyBounds(entry.id)
+                            }
+                        }
+                    } else {
+                        ForEach(section.entries) { entry in
+                            HistoryRow(entry: entry, model: model, posters: posters)
+                                .historyBounds(entry.id)
+                        }
                     }
                 }
                 Group {
@@ -196,9 +235,70 @@ struct HistoryRow: View {
     let entry: HistoryEntry
     let model: HistoryPageModel
     let posters: HistoryPosters
+    var cover = false
     @State private var hovering = false
 
     var body: some View {
+        Group {
+            if cover { coverItem } else { listItem }
+        }
+        .onHover { hovering = $0 }
+        .contextMenu { actions }
+    }
+
+    private var coverItem: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HistoryButton("resume:\(entry.id)", action: { model.open(entry, .resume) }) {
+                Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        GeometryReader { size in
+                            HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                                          width: size.size.width, height: size.size.height)
+                        }
+                    }
+                    .overlay {
+                        if hovering && entry.isAvailable {
+                            Image(systemName: "play.fill")
+                                .font(.title3.bold())
+                                .foregroundStyle(.black.opacity(0.8))
+                                .frame(width: 40, height: 40)
+                                .background(.white, in: Circle())
+                                .shadow(radius: 8)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        Text(entry.isAvailable ? historyStateText(entry) : "Missing")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
+                            .padding(10)
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!entry.isAvailable)
+            .accessibilityLabel("Resume \(entry.title)")
+            HStack(spacing: 5) {
+                Button { model.open(entry, .resume) } label: {
+                    Text(entry.title).font(.body.weight(.semibold)).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .disabled(!entry.isAvailable)
+                .help(entry.title)
+                menu
+            }
+            HStack(spacing: 6) {
+                HistorySourceLine(entry: entry)
+                Spacer(minLength: 0)
+                Text(entry.whenLabel).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(height: 16)
+        }
+    }
+
+    private var listItem: some View {
         HStack(spacing: 8) {
             Button { model.open(entry, .resume) } label: {
                 HStack(spacing: 12) {
@@ -228,32 +328,34 @@ struct HistoryRow: View {
             }
             .disabled(!entry.isAvailable)
             .buttonStyle(.plain)
-            .help(entry.source.location)
-            Menu {
-                actions
-            } label: {
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.button)
-            .buttonStyle(.borderless)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Actions for \(entry.title)")
-            .help("History actions")
-            .historyBounds("actions:\(entry.id)")
+            .help(entry.source.kind == .local ? entry.source.location : entry.location)
+            menu
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
         .frame(height: 54)
         .background {
             if hovering {
                 RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06))
             }
         }
-        .onHover { hovering = $0 }
-        .contextMenu { actions }
+    }
+
+    private var menu: some View {
+        Menu {
+            actions
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Actions for \(entry.title)")
+        .help("History actions")
+        .historyBounds("actions:\(entry.id)")
     }
 
     @ViewBuilder private var actions: some View {

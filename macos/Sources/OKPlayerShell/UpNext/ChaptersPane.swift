@@ -1,5 +1,38 @@
 import AppKit
 
+/// A completed download can supply precise frames without replacing the
+/// playing source. Use millisecond keys, as in the page chapter metadata.
+struct ChapterPreviews: Equatable {
+    let replayPath: String?
+    var duration: Double?
+    private var images: [Int64: Data] = [:]
+
+    init(replayPath: String? = nil, frames: [ChapterFrame] = []) {
+        self.replayPath = replayPath.flatMap { $0.hasPrefix("/") ? $0 : nil }
+        for frame in frames {
+            if let key = Self.key(frame.time) { images[key] = frame.jpeg }
+        }
+    }
+
+    private static func key(_ time: Double) -> Int64? {
+        Int64(exactly: (time * 1000).rounded())
+    }
+
+    func image(at time: Double) -> NSImage? {
+        guard let key = Self.key(time), let data = images[key] else { return nil }
+        return NSImage(data: data)
+    }
+
+    /// Skip opening fades in replay previews. The chapter key and seek target
+    /// stay at zero. Even a very short first scene keeps its own picture.
+    func sampleTime(for time: Double, in view: ChaptersView) -> Double {
+        guard replayPath != nil, time == 0 else { return time }
+        let next = view.chapters.dropFirst().first?.time ?? view.markers.dropFirst().first?.time
+        let end = [next, duration].compactMap { $0 }.filter { $0.isFinite && $0 > 0 }.min()
+        return min(1.5, (end ?? 0) / 2)
+    }
+}
+
 /// The Chapters & Bookmarks tab inside the side panel. Renders the session's projected
 /// `ChaptersView` verbatim: embedded chapters with current-chapter highlight, the Detect
 /// chapters section for media without chapters, the session's interval markers (a click
@@ -33,7 +66,9 @@ final class ChaptersPane: NSView {
     private let chaptersContainer = NSStackView()
     private let markersContainer = NSStackView()
     private let bookmarksContainer = NSStackView()
+    private var activeSource: MediaSource?
     private var activeSourcePath: String?
+    private var previews = ChapterPreviews()
     private weak var thumbnails: BookmarkThumbnails?
 
     init() {
@@ -45,13 +80,18 @@ final class ChaptersPane: NSView {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func show(_ next: ChaptersView, source: MediaSource?, thumbnails: BookmarkThumbnails?) {
-        let sourcePath = source?.kind == .local ? source?.location : nil
-        let sourceChanged = sourcePath != activeSourcePath
+    func show(_ next: ChaptersView, source: MediaSource?, thumbnails: BookmarkThumbnails?,
+              previews nextPreviews: ChapterPreviews = ChapterPreviews()) {
+        let available = source?.kind == .url && !next.privateSession ? nextPreviews : ChapterPreviews()
+        let previewsChanged = previews != available
+        previews = available
+        let sourcePath = source?.kind == .local ? source?.location : available.replayPath
+        let sourceChanged = source != activeSource
+        activeSource = source
         activeSourcePath = sourcePath
         self.thumbnails = thumbnails
         thumbnails?.setPrivate(next.privateSession)
-        thumbnails?.setActiveSource(sourcePath)
+        thumbnails?.setActiveSource(sourcePath, persist: source?.kind == .local)
 
         if sourceChanged {
             editingBookmarkTime = nil
@@ -59,13 +99,27 @@ final class ChaptersPane: NSView {
         }
         let previousCurrent = view.currentIndex
         let changed = view != next || sourceChanged
+        // Playback updates can arrive with the pointer still over the selected
+        // row. Keep the document mounted while only the current index changes.
+        let reuse = changed && !sourceChanged && view.differsOnlyInSelection(from: next)
         view = next
-        if changed {
+        if reuse {
+            for (row, item) in zip(chapterRows, next.chapters) { row.setCurrent(item.isCurrent) }
+        } else if changed {
             apply()
+        }
+        if previewsChanged && (!changed || reuse) {
+            // Preserve scroll position, focus and the existing seek targets.
+            for (row, item) in zip(chapterRows, view.chapters) { loadPreview(row, time: item.time) }
+            for (row, item) in zip(markerRows, view.markers) { loadPreview(row, time: item.time) }
         }
         if let current = view.currentIndex, current != previousCurrent,
            chapterRows.indices.contains(current) {
-            chapterRows[current].scrollToVisible(chapterRows[current].bounds.insetBy(dx: 0, dy: -8))
+            layoutSubtreeIfNeeded()
+            let row = chapterRows[current]
+            if !row.visibleRect.contains(row.bounds) {
+                row.scrollToVisible(row.bounds.insetBy(dx: 0, dy: -8))
+            }
         }
     }
 
@@ -125,6 +179,23 @@ final class ChaptersPane: NSView {
             : "Save a bookmark at the current position"
     }
 
+    private func loadPreview(_ row: ChapterRowView, time: Double) {
+        let fallback = previews.image(at: time)
+        guard let path = activeSourcePath, let thumbnails else {
+            row.setThumbnail(fallback)
+            return
+        }
+        let sample = previews.sampleTime(for: time, in: view)
+        if let cached = thumbnails.cachedImage(path: path, time: sample) {
+            row.setThumbnail(cached)
+        } else {
+            row.setThumbnail(fallback)
+            thumbnails.request(path: path, time: sample) { [weak row] image in
+                if let image { row?.setThumbnail(image) }
+            }
+        }
+    }
+
     private func rebuildChapters() {
         for existing in chaptersContainer.arrangedSubviews {
             chaptersContainer.removeArrangedSubview(existing)
@@ -137,15 +208,7 @@ final class ChaptersPane: NSView {
             rowView.onActivate = { [weak self] index in
                 self?.dispatch?(.chapters(action: .select(index: index)))
             }
-            if let path = activeSourcePath, let thumbnails {
-                if let cached = thumbnails.cachedImage(path: path, time: row.time) {
-                    rowView.setThumbnail(cached)
-                } else {
-                    thumbnails.request(path: path, time: row.time) { [weak rowView] image in
-                        rowView?.setThumbnail(image)
-                    }
-                }
-            }
+            loadPreview(rowView, time: row.time)
             chapterRows.append(rowView)
             chaptersContainer.addArrangedSubview(rowView)
             rowView.widthAnchor.constraint(equalTo: chaptersContainer.widthAnchor).isActive = true
@@ -169,15 +232,7 @@ final class ChaptersPane: NSView {
             rowView.onActivate = { [weak self] _ in
                 self?.dispatch?(.seek(seconds: time, mode: .absolute, precision: .exact))
             }
-            if let path = activeSourcePath, let thumbnails {
-                if let cached = thumbnails.cachedImage(path: path, time: time) {
-                    rowView.setThumbnail(cached)
-                } else {
-                    thumbnails.request(path: path, time: time) { [weak rowView] image in
-                        rowView?.setThumbnail(image)
-                    }
-                }
-            }
+            loadPreview(rowView, time: time)
             markerRows.append(rowView)
             markersContainer.addArrangedSubview(rowView)
             rowView.widthAnchor.constraint(equalTo: markersContainer.widthAnchor).isActive = true
@@ -384,11 +439,28 @@ final class NoticeBannerView: NSView {
     }
 }
 
+private extension ChaptersView {
+    func differsOnlyInSelection(from other: ChaptersView) -> Bool {
+        guard chapters.count == other.chapters.count else { return false }
+        var revised = self
+        revised.currentIndex = other.currentIndex
+        revised.canPrevious = other.canPrevious
+        revised.canNext = other.canNext
+        for index in chapters.indices {
+            revised.chapters[index].isCurrent = other.chapters[index].isCurrent
+        }
+        return revised == other
+    }
+}
+
 final class ChapterRowView: NSView {
-    let row: ChapterRow
+    private(set) var row: ChapterRow
+    private let indicator = NSImageView()
     var onActivate: ((Int) -> Void)?
 
-    private let thumbnail = ChapterThumbnail()
+    private let thumbnail = ChapterThumbnail(width: 80)
+    private var textLayout: [NSLayoutConstraint] = []
+    private var filmLayout: [NSLayoutConstraint] = []
     let titleLabel: NSTextField
     let timeLabel: NSTextField
     private var tracking: NSTrackingArea?
@@ -396,9 +468,9 @@ final class ChapterRowView: NSView {
 
     init(row: ChapterRow) {
         self.row = row
-        titleLabel = UpNextMaterial.title(row.title, weight: row.isCurrent ? .semibold : .regular)
+        titleLabel = UpNextMaterial.title(row.title)
         timeLabel = UpNextMaterial.label(row.timeLabel, size: 12, color: UpNextMaterial.muted)
-        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         timeLabel.alignment = .right
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -407,8 +479,6 @@ final class ChapterRowView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityIdentifier("chapter-row-\(row.index)")
-        let prefix = row.isCurrent ? "Current chapter, " : ""
-        setAccessibilityLabel("\(prefix)\(row.title), \(row.timeLabel)")
         toolTip = row.title
 
         for view in [thumbnail, titleLabel, timeLabel] as [NSView] {
@@ -416,29 +486,48 @@ final class ChapterRowView: NSView {
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 44),
+            heightAnchor.constraint(equalToConstant: 60),
             thumbnail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             thumbnail.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: 10),
+        ])
+        textLayout = [
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: row.isCurrent ? -30 : -10),
             timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ]
+        filmLayout = [
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -9),
+            timeLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor, constant: row.isCurrent ? 21 : 0),
+            timeLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
+        ]
+        NSLayoutConstraint.activate(textLayout)
+        indicator.image = UpNextMaterial.symbol("waveform", size: 12)
+        indicator.contentTintColor = UpNextMaterial.link
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(indicator)
+        NSLayoutConstraint.activate([
+            indicator.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -7),
+            indicator.centerYAnchor.constraint(equalTo: timeLabel.centerYAnchor),
         ])
-        if row.isCurrent {
-            let indicator = NSImageView()
-            indicator.image = UpNextMaterial.symbol("waveform", size: 12)
-            indicator.contentTintColor = UpNextMaterial.link
-            indicator.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(indicator)
-            NSLayoutConstraint.activate([
-                indicator.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -7),
-                indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
-            ])
-        }
+        setCurrent(row.isCurrent)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(row:)") }
+
+    func setCurrent(_ current: Bool) {
+        row.isCurrent = current
+        titleLabel.font = .systemFont(ofSize: 14, weight: current ? .semibold : .medium)
+        timeLabel.textColor = current ? UpNextMaterial.link : UpNextMaterial.muted
+        indicator.isHidden = !current
+        textLayout[1].constant = current ? -30 : -10
+        filmLayout[2].constant = current ? 21 : 0
+        let prefix = current ? "Current chapter, " : ""
+        setAccessibilityLabel("\(prefix)\(row.title), \(row.timeLabel)")
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -454,9 +543,14 @@ final class ChapterRowView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard row.isCurrent || hovered else { return }
-        let fill = row.isCurrent ? UpNextMaterial.tint(hovered ? 0.18 : 0.12) : NSColor.labelColor.withAlphaComponent(0.06)
+        let fill = row.isCurrent ? UpNextMaterial.tint(hovered ? 0.23 : 0.16) : NSColor.labelColor.withAlphaComponent(0.06)
         fill.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: 13, yRadius: 13).fill()
+        if row.isCurrent && !hasDecodedThumbnail {
+            UpNextMaterial.accent.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 5, y: bounds.midY - 10, width: 3, height: 20),
+                         xRadius: 1.5, yRadius: 1.5).fill()
+        }
     }
 
     // The thumbnail, time and text are all part of the same seek target.
@@ -482,31 +576,39 @@ final class ChapterRowView: NSView {
     var decodedImage: NSImage? { thumbnail.image }
 
     func setThumbnail(_ image: NSImage?) {
+        let hasFrame = image != nil
+        if hasFrame != hasDecodedThumbnail {
+            NSLayoutConstraint.deactivate(hasFrame ? textLayout : filmLayout)
+            NSLayoutConstraint.activate(hasFrame ? filmLayout : textLayout)
+            needsDisplay = true
+        }
         thumbnail.showFrame(image)
     }
 }
 
-/// Streams and unavailable frames use the full title column. Loading a local frame
-/// only changes the horizontal layout, keeping the click targets in place.
+/// The row keeps its height when a frame arrives, so subsequent seek targets stay put.
 final class ChapterThumbnail: NSImageView {
     private lazy var imageWidth = widthAnchor.constraint(equalToConstant: 0)
+    private let frameWidth: CGFloat
 
-    init() {
+    init(width: CGFloat = 56) {
+        frameWidth = width
         super.init(frame: .zero)
         setAccessibilityElement(false)
         wantsLayer = true
-        layer?.cornerRadius = 5
+        layer?.cornerRadius = width > 56 ? 8 : 5
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         imageScaling = .scaleAxesIndependently
         isHidden = true
-        NSLayoutConstraint.activate([imageWidth, heightAnchor.constraint(equalToConstant: 32)])
+        NSLayoutConstraint.activate([imageWidth, heightAnchor.constraint(equalToConstant: (width * 9 / 16).rounded())])
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
     func showFrame(_ frame: NSImage?) {
         image = frame
-        imageWidth.constant = frame == nil ? 0 : 56
+        imageWidth.constant = frame == nil ? 0 : frameWidth
         isHidden = frame == nil
     }
 }

@@ -25,6 +25,8 @@ final class SystemIntegration: NSObject {
     /// The open item's own picture: embedded cover art of a song, a poster frame of a
     /// local video. The app sets it; `nil` keeps the fallback for everything.
     var artworkLoader: (@MainActor (NowPlayingArtworkRequest) async -> CGImage?)?
+    /// Let the queue reuse the image already decoded for Now Playing.
+    var onArtwork: ((MediaSource?, CGImage?) -> Void)?
     private var artworkRequest: NowPlayingArtworkRequest?
     private var artworkGeneration: UInt64 = 0
     private var artworkTask: Task<Void, Never>?
@@ -111,7 +113,10 @@ final class SystemIntegration: NSObject {
         artworkTask = nil
         artworkRequest = request
         artworkGeneration &+= 1
-        if !sameItem { nowPlaying.setArtwork(fallbackArtwork) }
+        if !sameItem {
+            nowPlaying.setArtwork(fallbackArtwork)
+            onArtwork?(nil, nil)
+        }
         guard let request, request.lookup.ready, let loader = artworkLoader else { return }
         let generation = artworkGeneration
         artworkTask = Task { @MainActor [weak self] in
@@ -119,6 +124,7 @@ final class SystemIntegration: NSObject {
             guard !Task.isCancelled, let self, self.artworkGeneration == generation else { return }
             self.artworkTask = nil
             if let image { self.nowPlaying.setArtwork(NowPlayingArtwork.make(image)) }
+            if !request.privateSession { self.onArtwork?(request.source, image) }
         }
     }
 
@@ -127,6 +133,7 @@ final class SystemIntegration: NSObject {
         artworkTask?.cancel()
         artworkTask = nil
         artworkRequest = nil
+        onArtwork?(nil, nil)
         isStarted = false
         remote.stop()
         displaySleep.release()

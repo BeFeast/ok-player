@@ -209,7 +209,10 @@ struct HistoryPoster: View {
     let privateSession: Bool
     let width: CGFloat
     let height: CGFloat
+    var spotlight = false
     @State private var picture: CGImage?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
 
     private struct Request: Equatable {
         let id: String
@@ -219,6 +222,7 @@ struct HistoryPoster: View {
     }
 
     var body: some View {
+        let mask = RoundedRectangle(cornerRadius: spotlight ? 16 : width > 85 ? 10 : 6, style: .continuous)
         Color.clear
             .frame(width: width, height: height)
             .overlay {
@@ -229,20 +233,40 @@ struct HistoryPoster: View {
                         .opacity(entry.state == .finished ? 0.68 : 1)
                         .historyBounds("poster:\(entry.id)")
                 } else {
-                    Color.primary.opacity(0.065)
+                    LinearGradient(colors: [Color.accentColor.opacity(0.17), Color.primary.opacity(0.06)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
                     Image(systemName: entry.isAvailable ? (entry.hasKaraoke ? "music.mic" : "film") : "exclamationmark.triangle")
-                        .font(.system(size: width >= 100 ? 22 : 12))
+                        .font(.system(size: spotlight ? 40 : width >= 100 ? 22 : 12, weight: .light))
                         .foregroundStyle(.secondary)
                 }
             }
             .overlay(alignment: .bottom) {
-                if entry.state == .progress { WatchedBar(fraction: entry.progress) }
+                if entry.state == .progress {
+                    WatchedBar(fraction: entry.progress)
+                        .padding(.horizontal, spotlight ? 14 : 6)
+                        .padding(.bottom, spotlight ? 7 : 3)
+                        .shadow(color: .black.opacity(0.3), radius: 1)
+                }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .clipShape(mask)
+            .overlay(mask.strokeBorder(.primary.opacity(0.09), lineWidth: 0.5))
+            .background {
+                // Diffuse light from the same decoded still. No extra media read,
+                // no stored image and no crossfade from a previous session.
+                if spotlight, !privateSession, !reduceTransparency, let picture {
+                    Image(decorative: picture, scale: 1)
+                        .resizable()
+                        .saturation(1.6)
+                        .blur(radius: 32)
+                        .opacity(scheme == .dark ? 0.6 : 0.42)
+                        .offset(y: 7)
+                        .allowsHitTesting(false)
+                }
+            }
             .accessibilityHidden(true)
             .task(id: Request(id: entry.id, available: entry.isAvailable, revision: entry.updatedAtUnix,
                               privateSession: privateSession)) {
-                if !entry.isAvailable { picture = nil }
+                picture = nil
                 let resolved = await posters.image(for: entry, privateSession: privateSession)
                 if !Task.isCancelled { picture = resolved }
             }

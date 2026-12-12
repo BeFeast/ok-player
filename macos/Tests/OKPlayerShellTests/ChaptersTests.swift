@@ -108,6 +108,38 @@ final class ChaptersTests: XCTestCase {
         XCTAssertTrue(pane.errorBanner.isHidden)
     }
 
+    func testSelectingAVisibleChapterKeepsTheListAndItsFramesInPlace() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 360),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let pane = ChaptersPane()
+        window.contentView = pane
+        var view = ChaptersView(chapters: (0..<12).map {
+            ChapterRow(index: $0, time: Double($0 * 60), title: "Section \($0)",
+                       timeLabel: "\($0):00", isCurrent: $0 == 0)
+        }, currentIndex: 0, canNext: true, chaptersHeading: "CHAPTERS · 12")
+        pane.show(view, source: nil, thumbnails: nil)
+        window.layoutIfNeeded()
+        let target = pane.chapterRows[2]
+        target.setThumbnail(NSImage(size: NSSize(width: 160, height: 90)))
+        window.layoutIfNeeded()
+        let initial = pane.scrollView.documentVisibleRect
+        view.currentIndex = 2
+        view.canPrevious = true
+        view.chapters[0].isCurrent = false
+        view.chapters[2].isCurrent = true
+        pane.show(view, source: nil, thumbnails: nil)
+        window.layoutIfNeeded()
+        XCTAssertTrue(target === pane.chapterRows[2])
+        XCTAssertTrue(target.row.isCurrent)
+        XCTAssertFalse(pane.chapterRows[0].row.isCurrent)
+        XCTAssertTrue(target.hasDecodedThumbnail)
+        XCTAssertEqual(initial, pane.scrollView.documentVisibleRect)
+        XCTAssertTrue(target.visibleRect.contains(target.bounds))
+    }
+
     func testStreamChapterRowsUseTheMissingFrameSpaceAndWrapLongTitles() throws {
         _ = NSApplication.shared
         let frame = NSRect(x: 0, y: 0, width: 316, height: 460)
@@ -145,7 +177,7 @@ final class ChaptersTests: XCTestCase {
 
     func testChapterThumbnailArrivalAndRemovalPreserveTheSeekTarget() throws {
         _ = NSApplication.shared
-        let frame = NSRect(x: 0, y: 0, width: 288, height: 44)
+        let frame = NSRect(x: 0, y: 0, width: 288, height: 60)
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         defer { window.close() }
@@ -159,13 +191,19 @@ final class ChaptersTests: XCTestCase {
         row.setThumbnail(image)
         window.layoutIfNeeded()
         XCTAssertTrue(row.decodedImage === image)
-        XCTAssertGreaterThan(initialWidth - row.titleLabel.frame.width, 50)
-        XCTAssertEqual(row.timeLabel.frame, initialTime)
+        let preview = try XCTUnwrap(row.subviews.compactMap { $0 as? ChapterThumbnail }.first)
+        XCTAssertEqual(preview.bounds.size, CGSize(width: 80, height: 45))
+        XCTAssertLessThan(preview.frame.maxX, row.titleLabel.frame.minX)
+        XCTAssertEqual(row.timeLabel.frame.minX, row.titleLabel.frame.minX, accuracy: 1)
+        XCTAssertLessThan(row.timeLabel.frame.maxY, row.titleLabel.frame.minY)
+        XCTAssertTrue(row.bounds.contains(row.timeLabel.frame))
+        XCTAssertTrue(row.hitTest(CGPoint(x: preview.frame.midX, y: preview.frame.midY)) === row)
         XCTAssertEqual(row.bounds.size, frame.size)
         row.setThumbnail(nil)
         window.layoutIfNeeded()
         XCTAssertFalse(row.hasDecodedThumbnail)
         XCTAssertEqual(row.titleLabel.frame.width, initialWidth, accuracy: 1)
+        XCTAssertEqual(row.timeLabel.frame, initialTime)
     }
 
     func testUpNextControllerRoutesChapterStepsAndBookmarkFeedback() {

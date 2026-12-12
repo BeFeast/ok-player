@@ -405,6 +405,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if shouldRunSystemIntegration {
             system.acceptsRemotePlaylistModes = verification?.control != "remote_playlist_modes_disabled"
             system.playlist = playlist
+            system.onArtwork = { [weak self] source, image in
+                self?.upNext.panel.showArtwork(image, for: source)
+            }
             system.artworkLoader = { [weak self] request in
                 switch request.mediaKind {
                 case .audio: return await EmbeddedMusicArtwork.load(request.source)
@@ -820,7 +823,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return false
         }
         upNext.sessionChanged(playlist: client.store.playlist, snapshot: client.store.snapshot,
-                              playlistChanged: playlistChanged)
+                              playlistChanged: playlistChanged,
+                              framesChanged: batch.events.contains(.chapterFramesChanged))
         // An error against a track surface's own request (a subtitle file libmpv
         // cannot read) shows in the track readout, and an open that found nothing
         // leaves what plays alone and comes with the session's notice

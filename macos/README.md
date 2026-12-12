@@ -271,6 +271,12 @@ tint keeps text legible without altering the video surface. The backdrop is
 excluded from hit testing. File and folder pickers, alerts, share destinations
 and the sign-in page retain their system or provider controls.
 
+In **Settings → Appearance**, Light and Dark set the window appearance
+immediately. Auto follows macOS. The player preview uses the same setting.
+**Subtitles** renders a sample using the confirmed position, size and style.
+Long pages have a section menu that scrolls the current page without rebuilding
+fields or losing unsaved edits. Search and keyboard navigation remain available.
+
 Use the scenarios under `macos/verification` with the packaged app to check the
 corresponding views. Run both appearances with the same fixture and a fresh
 profile for each build. For visual comparisons keep the window size, playback
@@ -413,9 +419,11 @@ creates another GL context. Nothing draws on the main thread.
 ## Transport controls
 
 The transport controls (`Sources/OKPlayerShell/OSC/`) float at the bottom of the
-video on the same dark neutral scrim in both appearances: play/pause, previous and next item,
-the scrubber and time labels, the time readout, the speed menu, mute, the volume slider and the
-fullscreen button. Every string, fraction and rule they show comes from the
+video. The time labels flank a full-width seek bar above a centered transport
+group. Volume and speed sit to its left, with tracks, chapters, capture and
+window actions to the right. The overflow menu holds actions that do not fit.
+The right-click menu provides a row of common commands and a searchable list.
+Every string, fraction and rule the playback controls show comes from the
 session's `transport` query (`docs/session-abi.md`, "Transport controls"), which
 applies the core's time, buffered-range, chapter, volume and visibility rules; the
 Swift side only turns input into commands and keeps the hide timer.
@@ -575,6 +583,16 @@ Chapters tab shares the panel with Up Next. A row uses its available width for
 the title and timestamp until a real frame arrives. Long titles wrap to two
 lines and the full title remains available as a tooltip.
 
+For YouTube chapters the open panel requests `chapter_frames` from the
+session. If the resolver supplied a storyboard, the session fetches the
+required sheets and publishes individual frames by chapter timestamp.
+When Replay Cache finishes a download, the panel can decode frames from
+the local file and replace the samples without reopening playback. A seek
+always uses the chapter start, even when its preview skips an opening fade.
+Text and timestamps remain usable when neither source is available. Private
+Session suppresses online chapter previews. Changing the current chapter
+preserves the scroll position when the new selection is already visible.
+
 - **Show and hide:** the list button on the transport controls and the menu bar's
   **Playback → Chapters & Up Next** run the registry command `chapters-up-next`, which
   this shell registers with `PlayerCommands` (so its `shell_commands` list it). The
@@ -615,7 +633,10 @@ and `history.private_session` events while they are on screen.
   opens it without a `resume_from`, so the session decides the position.
 - **History.** The shelf's History link and **File → History…** (Command-Y)
   show History in place while idle. During playback the menu opens a separate
-  `NSHostingController` window. The registry has no command for it, so
+  window. Wide windows can switch between cover grids and a list. At narrow
+  widths or short heights History uses the list automatically. Both views
+  offer the same actions and day groups. History uses an
+  `NSHostingController`. The registry has no command for it, so
   the menu bar places the history integration's own item after Open Recent
   (`StandardMenuItem.history`). It shows the `page` query: the search
   field (every change asks the session again), the private-session switch with its

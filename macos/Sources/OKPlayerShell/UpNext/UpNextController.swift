@@ -49,6 +49,9 @@ final class UpNextController: NSObject {
     private var shownPlaylist = PlaylistState()
     private var shownTitle: String?
     private var shownSource: MediaSource?
+    private var shownDuration: Double?
+    private var previews = ChapterPreviews()
+    private var canRequestFrames = false
 
     override init() {
         super.init()
@@ -74,6 +77,7 @@ final class UpNextController: NSObject {
         panel.onSavePlaylist = { [weak self] in self?.presentSavePlaylist() }
         panel.onDragInvalidated = { [weak self] in self?.onQueueError?("Queue changed. Drag the item again.") }
         panel.onClose = { [weak self] in self?.hide() }
+        panel.onSelectChapters = { [weak self] in self?.refreshChapters(framesChanged: true) }
         button.target = self
         button.action = #selector(toggleUpNext(_:))
     }
@@ -84,16 +88,17 @@ final class UpNextController: NSObject {
     func install(in root: NSView, below strip: NSView? = nil, above bar: NSView) {
         panel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(panel)
-        // Narrower than this only in a window too small to hold it.
-        let width = panel.widthAnchor.constraint(equalToConstant: 316)
+        // Leave the playing video visible even at the window floor.
+        let width = panel.widthAnchor.constraint(equalToConstant: 352)
         width.priority = .defaultHigh
         standardRoot = root
         standardBar = bar
         standardLayout = [
             panel.topAnchor.constraint(equalTo: strip?.bottomAnchor ?? root.safeAreaLayoutGuide.topAnchor, constant: 4),
-            panel.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -2),
+            panel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor),
+            panel.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, multiplier: 0.68),
             width,
         ]
         NSLayoutConstraint.activate(standardLayout)
@@ -103,7 +108,6 @@ final class UpNextController: NSObject {
         NSLayoutConstraint.deactivate(standardLayout + musicLayout)
         panel.removeFromSuperview()
         musicLayout.removeAll()
-        panel.usesMusicSurface = host != nil
         if let host {
             host.addSubview(panel)
             musicLayout = [
@@ -159,9 +163,15 @@ final class UpNextController: NSObject {
 
     /// The session reported a batch; `playlist` and `snapshot` are the store's state
     /// after it.
-    func sessionChanged(playlist: PlaylistState, snapshot: SessionSnapshot, playlistChanged: Bool = false) {
+    func sessionChanged(playlist: PlaylistState, snapshot: SessionSnapshot, playlistChanged: Bool = false,
+                        framesChanged: Bool = false) {
+        let eligible = snapshot.source?.kind == .url && (snapshot.status == .playing || snapshot.status == .paused)
+        let changed = shownSource != snapshot.source || canRequestFrames != eligible
+        if changed { previews = ChapterPreviews() }
         shownSource = snapshot.source
-        refreshChapters(source: snapshot.source)
+        shownDuration = snapshot.duration
+        canRequestFrames = eligible
+        refreshChapters(source: snapshot.source, framesChanged: changed || framesChanged)
         guard playlistChanged || playlist != shownPlaylist || snapshot.title != shownTitle else { return }
         if case .queueView(let view)? = query?(.queueView) {
             shownPlaylist = playlist
@@ -170,7 +180,7 @@ final class UpNextController: NSObject {
         }
     }
 
-    func refreshChapters(source: MediaSource? = nil) {
+    func refreshChapters(source: MediaSource? = nil, framesChanged: Bool = false) {
         guard case .chapters(var view)? = query?(.chapters) else { return }
         if verifyIntervalMarkersDisabled {
             view.markers = []
@@ -179,7 +189,18 @@ final class UpNextController: NSObject {
             view.markerTicks = []
         }
         let resolvedSource = source ?? shownSource
-        panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails)
+        if view.privateSession || !canRequestFrames || resolvedSource != shownSource {
+            previews = ChapterPreviews()
+        } else if isShown, panel.selectedTab == .chapters,
+                  !view.chapters.isEmpty || !view.markers.isEmpty,
+                  framesChanged || panel.chaptersView.privateSession
+                    || panel.chaptersView.chapters.count != view.chapters.count
+                    || panel.chaptersView.markers.count != view.markers.count,
+                  case .chapterFrames(let path, let frames)? = query?(.chapterFrames) {
+            previews = ChapterPreviews(replayPath: path, frames: frames)
+        }
+        if previews.replayPath != nil { previews.duration = shownDuration }
+        panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails, previews: previews)
         onChaptersChange?(view)
     }
 
@@ -299,6 +320,7 @@ final class UpNextController: NSObject {
             panel.dismissRowMenu()
         }
         panel.isHidden = !shown
+        if shown && canRequestFrames { refreshChapters(framesChanged: true) }
         if shown, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.wantsLayer = true
             let slide = CABasicAnimation(keyPath: "transform.translation.x")

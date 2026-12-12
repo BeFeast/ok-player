@@ -46,6 +46,9 @@ final class SessionStore {
             case .karaokeChanged:
                 // Handled by KaraokeController; nothing to keep in the store.
                 break
+            case .chapterFramesChanged:
+                // UpNextController requests the new frames only while Chapters is visible.
+                break
             case .replayCacheChanged, .audioSettingsChanged:
                 // Handled by PlayerSettings; nothing to keep in the store.
                 break

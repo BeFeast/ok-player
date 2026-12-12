@@ -31,7 +31,8 @@ final class UpNextCellView: NSTableCellView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("UpNextCell")
 
     private let handle = NSImageView()
-    private let lane = UpNextMaterial.label(size: 11, weight: .medium, color: UpNextMaterial.muted)
+    private let position = UpNextMaterial.label(size: 12, weight: .medium, color: UpNextMaterial.muted)
+    private let stateIcon = NSImageView()
     private let title = UpNextMaterial.title()
     let actions = TransportOverlay.iconButton("ellipsis", "Queue actions")
     var onActions: (() -> Void)?
@@ -43,11 +44,13 @@ final class UpNextCellView: NSTableCellView {
         handle.image = UpNextMaterial.dragHandle()
         handle.contentTintColor = .tertiaryLabelColor
         handle.toolTip = "Drag to reorder"
-        lane.alignment = .center
+        position.alignment = .center
+        position.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        stateIcon.setAccessibilityElement(false)
         actions.contentTintColor = UpNextMaterial.muted
         actions.target = self
         actions.action = #selector(actionsChosen)
-        for view in [handle, lane, title, actions] as [NSView] {
+        for view in [handle, position, stateIcon, title, actions] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
             view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
@@ -55,9 +58,11 @@ final class UpNextCellView: NSTableCellView {
         NSLayoutConstraint.activate([
             handle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             handle.widthAnchor.constraint(equalToConstant: 12),
-            lane.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 4),
-            lane.widthAnchor.constraint(equalToConstant: 32),
-            title.leadingAnchor.constraint(equalTo: lane.trailingAnchor, constant: 8),
+            position.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 4),
+            position.widthAnchor.constraint(equalToConstant: 30),
+            stateIcon.centerXAnchor.constraint(equalTo: position.centerXAnchor),
+            stateIcon.widthAnchor.constraint(equalToConstant: 24),
+            title.leadingAnchor.constraint(equalTo: position.trailingAnchor, constant: 6),
             title.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -4),
             actions.widthAnchor.constraint(equalToConstant: 28),
             actions.heightAnchor.constraint(equalToConstant: 28),
@@ -69,18 +74,22 @@ final class UpNextCellView: NSTableCellView {
 
     func show(_ row: UpNextRow) {
         handle.isHidden = row.isCurrent
-        switch row.state {
-        case .current: lane.stringValue = "Now"
-        case .next: lane.stringValue = "Next"
-        case .behind: lane.stringValue = "✓"
-        case .upcoming: lane.stringValue = row.number
+        position.stringValue = row.number
+        position.isHidden = row.state != .upcoming
+        stateIcon.isHidden = !position.isHidden
+        stateIcon.contentTintColor = row.state == .behind ? UpNextMaterial.muted : UpNextMaterial.link
+        stateIcon.image = switch row.state {
+        case .current: UpNextMaterial.symbol("waveform", size: 17)
+        case .next: UpNextMaterial.symbol("play.fill", size: 11)
+        case .behind: UpNextMaterial.symbol("checkmark", size: 11)
+        case .upcoming: nil
         }
-        lane.textColor = row.isCurrent || row.state == .next ? UpNextMaterial.link : UpNextMaterial.muted
+        stateIcon.toolTip = row.isCurrent ? "Now playing" : row.state == .next ? "Next" : "Played"
         title.stringValue = row.title
-        title.font = .systemFont(ofSize: 13, weight: row.isCurrent ? .semibold : .regular)
+        title.font = .systemFont(ofSize: 13, weight: row.isCurrent ? .semibold : .medium)
         title.textColor = row.state == .behind ? UpNextMaterial.muted : UpNextMaterial.ink
-        toolTip = row.location
-        let state = row.state == .current ? "Now playing" : row.state == .next ? "Next" : ""
+        toolTip = row.source.kind == .local ? row.location : row.title
+        let state = row.state == .upcoming ? row.number : stateIcon.toolTip ?? ""
         setAccessibilityLabel([state, row.title].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
