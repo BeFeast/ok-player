@@ -15,11 +15,15 @@ struct HistoryFooter: View {
                 HistoryButton("footer-navigation", action: navigate) {
                     Label(returnsToWelcome ? "Continue watching" : "History",
                           systemImage: returnsToWelcome ? "chevron.left" : "clock.arrow.circlepath")
+                        .contentShape(Rectangle())
                 }
                 Spacer()
                 Button(action: settings) {
+                    // A plain-style button hit-tests only the symbol's opaque
+                    // strokes; the whole 28-point square must take the click.
                     Image(systemName: "gearshape")
-                        .frame(width: 24, height: 24)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Settings")
                 .help("Settings")

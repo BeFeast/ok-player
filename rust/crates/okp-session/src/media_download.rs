@@ -31,7 +31,8 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROCESS_TERM_GRACE: Duration = Duration::from_millis(300);
-const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Same bound as the playback resolver: long YouTube videos exceed 8 MiB of metadata.
+const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const PROGRESS_PREFIX: &str = "OKP-PROGRESS\t";
 const OUTPUT_PREFIX: &str = "OKP-OUTPUT\t";

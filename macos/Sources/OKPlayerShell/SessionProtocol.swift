@@ -81,6 +81,7 @@ enum TrackKind: String, Codable, CaseIterable {
 enum Command: Codable, Equatable {
     case open(source: MediaSource, resumeFrom: Double? = nil, audioTrack: Int64? = nil, subtitleTrack: Int64? = nil)
     case close
+    case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)
     case togglePause
     case seek(seconds: Double, mode: SeekMode, precision: SeekPrecision)
@@ -119,6 +120,7 @@ enum Command: Codable, Equatable {
     case karaoke(action: KaraokeAction)
     /// Configure how `yt-dlp` is discovered or overridden for this session.
     case configureUrlResolver(mode: UrlResolverMode, executable: String? = nil, timeoutMs: UInt64? = nil)
+    case prefetchUrl(url: String?)
     /// Validate and execute an `ok-player://` link off the caller's thread.
     case handleLink(uri: String, origin: LinkOrigin)
     /// Route a command-line / companion / browser handoff argv.
@@ -556,6 +558,8 @@ enum Event: Codable, Equatable {
     case saveVideo(event: SaveVideoEvent)
     /// The session needs the player's YouTube web view, or hands back rotated sign-in cookies.
     case youtubeAccess(event: YoutubeAccessEvent)
+    case urlOpenProgress(progress: UrlOpenProgress)
+    case urlOpenPreviewChanged
 }
 
 extension Event {
