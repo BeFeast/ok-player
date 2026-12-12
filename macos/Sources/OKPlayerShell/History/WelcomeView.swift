@@ -10,7 +10,7 @@ struct AccentButtonStyle: ButtonStyle {
             .font(.system(size: NSFont.systemFontSize, weight: .semibold))
             .foregroundStyle(PaletteRole.onAccent.swiftUI)
             .padding(.horizontal, 16)
-            .frame(height: 28)
+            .frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 6).fill(PaletteRole.accent.swiftUI))
             .overlay(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(configuration.isPressed ? 0.18 : 0)))
             .contentShape(Rectangle())
@@ -24,7 +24,7 @@ struct SecondaryButtonStyle: ButtonStyle {
             .font(.system(size: NSFont.systemFontSize, weight: .medium))
             .foregroundStyle(PaletteRole.text.swiftUI)
             .padding(.horizontal, 14)
-            .frame(height: 28)
+            .frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 6).fill(PaletteRole.surfaceRaised.swiftUI))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PaletteRole.borderSubtle.swiftUI, lineWidth: 1))
             .overlay(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(configuration.isPressed ? 0.08 : 0)))
@@ -61,15 +61,33 @@ struct WelcomeView: View {
     static let cardWidth: CGFloat = 194
 
     var body: some View {
-        ScrollView {
-            shelf
-                .frame(maxWidth: 680, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.top, 27)
-                .padding(.bottom, 12)
-                .frame(maxWidth: .infinity)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        VStack(spacing: 0) {
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Continue watching")
+                                .font(.system(size: 30, weight: .semibold))
+                                .foregroundStyle(PaletteRole.text.swiftUI)
+                            Text("Pick up where you left off — or open something new.")
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .historyBounds("shelf-heading")
+                        .padding(.top, 27)
+                        // Center the cards and actions between the heading and footer.
+                        // In a short window the gaps collapse before the view scrolls.
+                        Spacer(minLength: 14)
+                        shelf(compact: viewport.size.width < 480)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .historyBounds("shelf")
+                        Spacer(minLength: 14)
+                    }
+                    .frame(maxWidth: 680, minHeight: viewport.size.height, alignment: .topLeading)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity)
+                }
+            }
             HistoryFooter(privateSession: model.privateSession, returnsToWelcome: false,
                           navigate: model.showHistory, settings: model.showSettings)
         }
@@ -77,15 +95,10 @@ struct WelcomeView: View {
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
     }
 
-    private var shelf: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Continue watching")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(PaletteRole.text.swiftUI)
-                Text("Pick up where you left off — or open something new.")
-                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
-            }
+    private func shelf(compact: Bool) -> some View {
+        let actions = compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 14))
+        let buttons = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
+        return VStack(alignment: .leading, spacing: 14) {
             // As many cards as the width takes, newest first.
             ViewThatFits(in: .horizontal) {
                 cards(3, width: Self.cardWidth)
@@ -93,13 +106,14 @@ struct WelcomeView: View {
                 cards(1, width: Self.cardWidth)
                 cards(1, width: 134)
             }
-            HStack(spacing: 14) {
-                VStack(spacing: 8) {
+            actions {
+                buttons {
                     Button { model.openFile() } label: {
                         Label("Open File…", systemImage: "folder")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(AccentButtonStyle())
+                    .historyBounds("open-file-button")
                     Button { model.openURL() } label: {
                         Label("Open URL…", systemImage: "link")
                             .frame(maxWidth: .infinity)
@@ -107,7 +121,7 @@ struct WelcomeView: View {
                     .buttonStyle(SecondaryButtonStyle())
                     .historyBounds("open-url-button")
                 }
-                .frame(width: 136)
+                .frame(width: compact ? nil : 136)
                 VStack(spacing: 6) {
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 18))
@@ -172,14 +186,6 @@ struct ContinueWatchingCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 HistoryPoster(entry: entry, posters: posters, privateSession: privateSession,
                               width: width, height: width * 9 / 16)
-                    .overlay(alignment: .topLeading) {
-                        if entry.hasKaraoke {
-                            KaraokeBadge()
-                                .background(.black.opacity(0.55), in: Capsule())
-                                .padding(6)
-                                .historyBounds("karaoke-badge:\(entry.id)")
-                        }
-                    }
                     .overlay(alignment: .bottomTrailing) {
                         Text(historyStateText(entry))
                             .font(.caption2.weight(.semibold))
@@ -190,19 +196,16 @@ struct ContinueWatchingCard: View {
                             .padding(6)
                     }
                 Text(entry.title)
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(PaletteRole.text.swiftUI)
-                    .lineLimit(1)
-                Text(entry.location)
-                    .font(.caption)
-                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .lineLimit(2, reservesSpace: true)
+                    .historyBounds("title:\(entry.id)")
+                HistorySourceLine(entry: entry, compact: width <= 134)
             }
             .frame(width: width, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(entry.source.location)
+        .help("\(entry.title)\n\(entry.source.location)")
     }
 }
