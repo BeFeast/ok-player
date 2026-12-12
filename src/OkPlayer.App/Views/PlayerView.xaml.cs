@@ -1935,6 +1935,8 @@ public sealed partial class PlayerView : UserControl
         {
             PrimeThumbnails(path);
             WarmTimeline();
+            // A manually selected tab stays selected, so SetPanelTab won't refresh its artwork.
+            if (UpNextTab.IsChecked == true) RefreshPlayingPoster();
         }
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
@@ -3208,8 +3210,9 @@ public sealed partial class PlayerView : UserControl
 
     private void RefreshPlayingPoster()
     {
-        var image = _history.Private ? null : Recents.FirstOrDefault(item => item.Path == _currentPath)?.Poster
-            ?? (_audioArtForPath == _currentPath && _currentPath is not null ? AudioArtBrush.ImageSource : null);
+        var image = UpNextPoster.Select(_history.Private, _currentPath,
+            path => Recents.FirstOrDefault(item => item.Path == path)?.Poster,
+            _audioArtForPath, AudioArtBrush.ImageSource);
         PlayingPoster.Source = image;
         PlayingPoster.Visibility = VisIf(image is not null);
         PlayingIcon.Visibility = VisIf(image is null);

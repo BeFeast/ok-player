@@ -24,6 +24,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\OkPlayer.App\PlayerLayout.cs" Link="Windows\PlayerLayout.cs" />
     <Compile Include="..\..\src\OkPlayer.App\PlayerText.cs" Link="Windows\PlayerText.cs" />
+    <Compile Include="..\..\src\OkPlayer.App\UpNextPoster.cs" Link="Windows\UpNextPoster.cs" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
   </ItemGroup>
 
