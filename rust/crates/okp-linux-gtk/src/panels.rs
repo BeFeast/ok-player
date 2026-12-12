@@ -120,6 +120,7 @@ pub(crate) fn update_up_next_panel(
     // non-positive value means the duration is not known yet.
     let media_duration = snapshot.duration.unwrap_or(0.0);
 
+    thumbnails::sync_chapter_frames(controls, state, &snapshot);
     controls.chapters_button.set_sensitive(snapshot.has_media);
     if !snapshot.has_media {
         set_side_panel_user_visible(
@@ -173,6 +174,26 @@ pub(crate) fn update_up_next_panel(
 
     let mode = controls.side_panel_mode.get();
     update_side_panel_tab_state(&controls.chapters_tab, &controls.up_next_tab, mode);
+    if mode == SidePanelMode::Chapters
+        && previous_snapshot.has_media
+        && !snapshot.chapters.is_empty()
+        && previous_snapshot.current_file == snapshot.current_file
+        && previous_snapshot.current_url == snapshot.current_url
+        && previous_snapshot.chapters == snapshot.chapters
+        && previous_snapshot.chapters_view.bookmarks == snapshot.chapters_view.bookmarks
+        && previous_snapshot.chapters_view.private_session == snapshot.chapters_view.private_session
+        && controls.side_panel_stack.visible_child_name().as_deref()
+            == Some(SIDE_PANEL_PAGE_CHAPTERS)
+    {
+        // Crossing a chapter boundary must not replace the focused button or
+        // reset the scroller. Only the active stripe needs to move.
+        for chapter in &snapshot.chapters_view.chapters {
+            if let Some(row) = chapter_list_row(&controls.up_next_list, chapter) {
+                set_active_chapter(&row, chapter);
+            }
+        }
+        return;
+    }
     clear_list_box(&controls.up_next_list);
     let mut actions = Vec::new();
 
@@ -283,14 +304,11 @@ pub(crate) fn update_snapshot_timeline_marks(
     );
 }
 
-pub(crate) fn render_chapters_panel(
-    controls: &Controls,
-    state: &Rc<RefCell<PlayerState>>,
-    snapshot: &SidePanelSnapshot,
-    actions: &mut Vec<SidePanelAction>,
-) {
+fn chapters_with_cached_frames(snapshot: &SidePanelSnapshot) -> ChaptersView {
     let mut view = snapshot.chapters_view.clone();
-    if let Some(path) = snapshot.current_file.as_ref() {
+    if !view.private_session
+        && let Some(path) = snapshot.current_file.as_ref()
+    {
         // The cached frame lookup is platform I/O; the session view only carries the result.
         view.attach_thumbnails(|row| {
             snapshot
@@ -306,13 +324,26 @@ pub(crate) fn render_chapters_panel(
         // What the panel renders, exactly as okp-session projected it, for Xvfb smokes.
         eprintln!("interaction: chapters-panel={json}");
     }
+    view
+}
+
+pub(crate) fn render_chapters_panel(
+    controls: &Controls,
+    state: &Rc<RefCell<PlayerState>>,
+    snapshot: &SidePanelSnapshot,
+    actions: &mut Vec<SidePanelAction>,
+) {
+    let view = chapters_with_cached_frames(snapshot);
     if let Some(heading) = view.chapters_heading.as_deref() {
         // Embedded metadata remains the authoritative, read-only chapter spine.
         controls.up_next_list.append(&panel_heading_row(heading));
         actions.push(SidePanelAction::None);
 
         for row in &view.chapters {
-            controls.up_next_list.append(&chapter_row(row));
+            controls.up_next_list.append(&chapter_row(
+                row,
+                snapshot.current_file.is_none().then_some(state),
+            ));
             actions.push(SidePanelAction::Chapter(row.time));
         }
     }
@@ -490,14 +521,36 @@ pub(crate) fn bookmark_row(
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
-    if controls.thumbnail_events.borrow().try_iter().count() > 0 {
-        controls
-            .side_panel_snapshot
-            .replace(SidePanelSnapshot::default());
+    if controls.thumbnail_events.borrow().try_iter().count() > 0
+        && !state.borrow().private_session
+        && controls.side_panel_mode.get() == SidePanelMode::Chapters
+    {
+        // A delayed event only requests a refresh of the *current* file.
+        // Read its cache key afresh and fill the existing pictures in place.
+        let snapshot = controls.side_panel_snapshot.borrow();
+        if snapshot.current_file.is_some() && snapshot.current_file == state.borrow().current_file {
+            for chapter in chapters_with_cached_frames(&snapshot).chapters {
+                if let Some(path) = chapter.thumbnail.as_deref()
+                    && let Some(row) = chapter_list_row(&controls.up_next_list, &chapter)
+                    && let Some(picture) = row
+                        .child()
+                        .and_then(|content| content.first_child())
+                        .and_then(|frame| frame.last_child())
+                        .and_downcast::<gtk::Picture>()
+                    && picture.paintable().is_none()
+                {
+                    set_cached_chapter_frame(&picture, path);
+                }
+            }
+        }
     }
-    controls
-        .seek_hover_preview
-        .sync_frames(state.borrow().current_file.as_deref());
+    let current = state.borrow();
+    controls.seek_hover_preview.sync_frames(
+        current
+            .current_file
+            .as_deref()
+            .filter(|_| !current.private_session),
+    );
 }
 
 pub(crate) fn request_chapter_thumbnail_warm(
@@ -508,7 +561,7 @@ pub(crate) fn request_chapter_thumbnail_warm(
     let Some(media_path) = snapshot.current_file.as_ref() else {
         return;
     };
-    if snapshot.chapters.is_empty() {
+    if snapshot.chapters.is_empty() || snapshot.chapters_view.private_session {
         return;
     }
 
@@ -746,66 +799,84 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
     row
 }
 
-pub(crate) fn chapter_row(chapter: &ChapterRow) -> gtk::ListBoxRow {
-    let is_current = chapter.is_current;
+/// Embedded chapters are always the first section and follow one heading.
+fn chapter_list_row(list: &gtk::ListBox, chapter: &ChapterRow) -> Option<gtk::ListBoxRow> {
+    list.row_at_index(i32::try_from(chapter.index).ok()?.checked_add(1)?)
+        .filter(|row| row.has_css_class("okp-chapter-row"))
+}
+
+fn set_active_chapter(row: &gtk::ListBoxRow, chapter: &ChapterRow) {
+    if chapter.is_current {
+        row.add_css_class("is-current");
+    } else {
+        row.remove_css_class("is-current");
+    }
+    row.update_state(&[gtk::accessible::State::Selected(Some(chapter.is_current))]);
+}
+
+fn set_cached_chapter_frame(picture: &gtk::Picture, path: &str) {
+    picture.set_filename(Some(path));
+    picture.set_visible(picture.paintable().is_some());
+}
+
+pub(crate) fn chapter_row(
+    chapter: &ChapterRow,
+    stream: Option<&Rc<RefCell<PlayerState>>>,
+) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
     row.add_css_class("okp-chapter-row");
     row.set_selectable(false);
-    if is_current {
-        row.add_css_class("is-current");
-    }
+    row.set_tooltip_text(Some(&chapter.title));
+    row.update_property(&[gtk::accessible::Property::Label(&format!(
+        "{}, {}",
+        chapter.title, chapter.time_label
+    ))]);
+    set_active_chapter(&row, chapter);
 
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row_box.set_hexpand(true);
+    row_box.set_height_request(45);
 
-    let current_rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    current_rail.add_css_class("okp-chapter-current-rail");
-    current_rail.set_size_request(3, 34);
-    current_rail.set_valign(gtk::Align::Center);
-    if is_current {
-        current_rail.add_css_class("is-current");
-    }
-
-    let thumbnail_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    thumbnail_box.add_css_class("okp-chapter-thumb");
-    thumbnail_box.set_size_request(56, 32);
-    thumbnail_box.set_valign(gtk::Align::Center);
+    // Exclude the bitmap's intrinsic dimensions from the row measurement.
+    // Until a frame actually decodes, the title can use this entire column.
+    let frame = gtk::Overlay::new();
+    frame.add_css_class("okp-chapter-thumb");
+    frame.set_size_request(80, 45);
+    frame.set_valign(gtk::Align::Center);
+    frame.set_overflow(gtk::Overflow::Hidden);
+    frame.set_can_target(false);
+    let picture = gtk::Picture::new();
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_can_shrink(true);
+    picture.set_visible(false);
+    picture
+        .bind_property("visible", &frame, "visible")
+        .sync_create()
+        .build();
+    frame.add_overlay(&picture);
     if let Some(thumbnail) = chapter.thumbnail.as_deref() {
-        let picture = gtk::Picture::for_filename(thumbnail);
-        picture.set_size_request(56, 32);
-        picture.set_can_shrink(true);
-        thumbnail_box.append(&picture);
-    } else {
-        // No frame is cached yet (thumbnails warm asynchronously), so show a calm
-        // placeholder glyph rather than a bare grey rectangle — the row reads as
-        // "preview pending" instead of broken.
-        thumbnail_box.add_css_class("is-pending");
-        let placeholder = gtk::Image::from_icon_name("okp-image-x-generic-symbolic");
-        placeholder.add_css_class("okp-chapter-thumb-placeholder");
-        placeholder.set_pixel_size(18);
-        placeholder.set_hexpand(true);
-        placeholder.set_vexpand(true);
-        placeholder.set_halign(gtk::Align::Center);
-        placeholder.set_valign(gtk::Align::Center);
-        thumbnail_box.append(&placeholder);
+        set_cached_chapter_frame(&picture, thumbnail);
+    } else if let Some(state) = stream {
+        thumbnails::bind_chapter_picture(state, chapter.time, &picture);
     }
 
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    labels.set_hexpand(true);
+    labels.set_valign(gtk::Align::Center);
     let title = gtk::Label::new(Some(&chapter.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
-    title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
-
+    title.set_single_line_mode(true);
     let time = gtk::Label::new(Some(&chapter.time_label));
     time.add_css_class("okp-up-next-marker");
-    time.set_xalign(1.0);
-    time.set_valign(gtk::Align::Center);
+    time.set_xalign(0.0);
 
-    row_box.append(&current_rail);
-    row_box.append(&thumbnail_box);
-    row_box.append(&title);
-    row_box.append(&time);
+    labels.append(&title);
+    labels.append(&time);
+    row_box.append(&frame);
+    row_box.append(&labels);
     row.set_child(Some(&row_box));
     row
 }

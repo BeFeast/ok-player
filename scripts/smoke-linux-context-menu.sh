@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-context-menu-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
@@ -32,6 +33,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
+source "$OKP_OSC_TARGET_HELPER"
 
 BINARY="$1"
 FIXTURE="$2"
@@ -249,8 +251,9 @@ sleep 1
 # A real OSC button remains an interaction owner. Its secondary click is
 # suppressed instead of leaking through to the player menu.
 before_control="$(context_count)"
-for point in '48 638' '400 638' '610 638' '675 638'; do
-  read -r control_x control_y <<<"$point"
+xdotool mousemove --window "$window_id" 550 330
+for control in play timeline duration volume; do
+  read -r control_x control_y < <(osc_target "$OUT_DIR/app.log" "$control")
   xdotool mousemove --window "$window_id" "$control_x" "$control_y" click 3
 done
 sleep 1
@@ -266,7 +269,8 @@ grep -q 'interaction: player-context-menu-suppressed' "$OUT_DIR/app.log" || {
 
 # The existing More popover is a separate native interaction surface. A
 # secondary click inside it must not create the player context menu.
-xdotool mousemove --window "$window_id" 1070 638 click 1
+read -r more_x more_y < <(osc_target "$OUT_DIR/app.log" overflow)
+xdotool mousemove --window "$window_id" "$more_x" "$more_y" click 1
 sleep 1
 import -window root "$OUT_DIR/more-popover.png"
 grep -q 'player-command-home surface=More core-actions=8 submenus=4 close-media-top-level=true' "$OUT_DIR/app.log" || {

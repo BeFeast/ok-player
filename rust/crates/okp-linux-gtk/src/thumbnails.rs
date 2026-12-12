@@ -21,6 +21,9 @@ use okp_core::poster_frame::{
 use okp_core::recents_shelf::HistoryItem;
 use okp_mpv::Chapter;
 
+mod chapter_frames;
+pub(crate) use chapter_frames::{ChapterFrames, bind_chapter_picture, sync_chapter_frames};
+
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
 

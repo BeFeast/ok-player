@@ -45,8 +45,8 @@ pub enum OscControlId {
 }
 
 impl OscControlId {
-    /// Canonical bar order. The shell appends its widgets in this order and the
-    /// policy preserves it, so visual order and collapse math never diverge.
+    /// Original single-row order used by the linear planner. The split
+    /// layout groups these same controls by identity before fitting each row.
     pub const CANONICAL_ORDER: [OscControlId; 14] = [
         OscControlId::Play,
         OscControlId::Previous,
@@ -92,6 +92,11 @@ impl OscControlId {
             // the mandated floor can fit.
             OscControlId::Elapsed => 1,
         }
+    }
+
+    /// The upper row is for seeking. The lower row carries transport and actions.
+    pub fn is_seek_row(self) -> bool {
+        matches!(self, Self::Elapsed | Self::Timeline | Self::Duration)
     }
 
     /// Whether the slot absorbs horizontal slack. Exactly the timeline grows
@@ -473,6 +478,116 @@ fn next_collapse_victim(slots: &[OscSlot], visible: &[bool]) -> Option<usize> {
     best.map(|(index, _)| index)
 }
 
+/// Minimum width for the split transport. Reserve the wider of the two
+/// sides twice, so a wider Previous or a wider audio control never moves Play.
+pub fn split_floor_width(slots: &[OscSlot], gap: i32, pad: i32) -> i32 {
+    use OscControlId::*;
+    let side = |a, b| slot_width(slots, a) + slot_width(slots, b) + gap * 2;
+    let transport = slot_width(slots, Play) + 2 * side(Previous, Volume).max(side(Next, Overflow));
+    transport.max(slot_width(slots, Timeline)) + 2 * pad
+}
+
+fn slot_width(slots: &[OscSlot], id: OscControlId) -> i32 {
+    slots
+        .iter()
+        .find(|slot| slot.id == id)
+        .map_or(0, |slot| slot.min_width.max(0))
+}
+
+/// Position the complete player bar. A seek strip across the full width has
+/// its own folding budget. Below it, two independent groups fold towards the
+/// edges, leaving the centre of Play fixed during resize and clock changes.
+/// Coordinates are relative to the content box, as in [`plan`]. Use
+/// [`OscControlId::is_seek_row`] to choose the vertical allocation.
+pub fn plan_split(slots: &[OscSlot], width: i32, gap: i32, pad: i32) -> OscLayout {
+    use OscControlId::*;
+    let (gap, pad) = if width >= split_floor_width(slots, gap, pad) {
+        (gap, pad)
+    } else {
+        (gap.min(COMPACT_SPACING), pad.min(COMPACT_PADDING))
+    };
+    let available = (width - 2 * pad).max(0);
+    let play_x = (available - slot_width(slots, Play)) / 2;
+    let previous_x = play_x - gap - slot_width(slots, Previous);
+    let next_x = play_x + slot_width(slots, Play) + gap;
+    let left_room = previous_x - gap;
+    let right_room = available - next_x - slot_width(slots, Next) - gap;
+    let group = |ids: &[OscControlId]| {
+        ids.iter()
+            .filter_map(|id| slots.iter().find(|slot| slot.id == *id).copied())
+            .collect::<Vec<_>>()
+    };
+
+    let mut times = group(&[Elapsed, Timeline, Duration]);
+    if row_width(times.iter().map(|slot| slot.min_width), gap) <= available {
+        for slot in &mut times {
+            slot.required = true;
+        }
+    }
+    let seek = plan(&times, available, gap, 0, 0);
+    let left = plan(
+        &group(&[Volume, Speed, Subtitles, Audio]),
+        left_room,
+        gap,
+        0,
+        0,
+    );
+    let mut actions = group(&[Chapters, Screenshot, Fullscreen, Overflow]);
+    // Keep the panel a single click away in narrow tiles. Fullscreen and
+    // Screenshot have dedicated keyboard shortcuts in addition to More.
+    if slot_width(slots, Chapters) + gap + slot_width(slots, Overflow) <= right_room
+        && let Some(chapters) = actions.iter_mut().find(|slot| slot.id == Chapters)
+    {
+        chapters.required = true;
+    }
+    let right = plan(&actions, right_room, gap, 0, 0);
+    let end = right
+        .placements
+        .iter()
+        .filter(|p| p.visible)
+        .map(SlotPlacement::right)
+        .max()
+        .unwrap_or_default();
+
+    let placements = slots
+        .iter()
+        .map(|slot| {
+            let id = slot.id;
+            let x = match id {
+                Play => play_x,
+                Previous => previous_x,
+                Next => next_x,
+                _ => {
+                    if let Some(placement) = right.placement(id) {
+                        let mut placement = *placement;
+                        if placement.visible {
+                            placement.x += available - end;
+                        }
+                        return placement;
+                    }
+                    return *seek
+                        .placement(id)
+                        .or_else(|| left.placement(id))
+                        .expect("every OSC action has one group");
+                }
+            };
+            SlotPlacement {
+                id,
+                x,
+                visible: true,
+                width: slot.min_width,
+            }
+        })
+        .collect();
+
+    OscLayout {
+        placements,
+        pad_start: pad,
+        pad_end: pad,
+        spacing: gap,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +640,57 @@ mod tests {
             .filter(|slot| slot.visible)
             .map(|slot| slot.id)
             .collect()
+    }
+
+    #[test]
+    fn split_transport_centres_play_and_keeps_hit_targets_disjoint_at_every_width() {
+        use OscControlId::*;
+        let mut slots = canonical_slots();
+        for slot in &mut slots {
+            slot.min_width = match slot.id {
+                Play => 42,
+                Previous => 36,
+                Volume => 34,
+                Duration => 80,
+                _ => slot.min_width,
+            };
+        }
+        let floor = split_floor_width(&slots, COMPACT_SPACING, COMPACT_PADDING);
+        assert!(floor <= 280);
+        for width in floor..=1600 {
+            let layout = plan_split(&slots, width, 8, PAD);
+            let play = layout.placement(Play).unwrap();
+            assert!((2 * (layout.pad_start + play.x) + play.width - width).abs() <= 1);
+            for id in [Previous, Play, Next, Volume, Timeline, Overflow] {
+                assert!(layout.is_visible(id), "{id:?} at {width}");
+            }
+            if width >= 347 {
+                // 381px portrait clip, less the outer margins and border
+                for id in [Elapsed, Duration, Chapters] {
+                    assert!(layout.is_visible(id), "{id:?} at {width}");
+                }
+            }
+            if width >= 800 {
+                assert!(layout.collapsed().is_empty());
+            }
+            for seek_row in [true, false] {
+                let mut row = layout.clone();
+                row.placements
+                    .retain(|s| s.visible && s.id.is_seek_row() == seek_row);
+                row.placements.sort_by_key(|slot| slot.x);
+                assert_disjoint(&row);
+                assert!(
+                    row.placements
+                        .iter()
+                        .all(|slot| slot.x >= 0 && slot.right() <= width - 2 * row.pad_start)
+                );
+                assert_eq!(row.placements.first().unwrap().x, 0);
+                assert_eq!(
+                    row.placements.last().unwrap().right(),
+                    width - 2 * row.pad_start
+                );
+            }
+        }
     }
 
     #[test]

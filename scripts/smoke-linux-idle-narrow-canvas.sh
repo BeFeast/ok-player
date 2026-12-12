@@ -30,30 +30,19 @@ ISOLATED_DBUS="$ROOT/scripts/run-linux-isolated-dbus-session.sh"
 # shelf's column count, so the check covers a reflow rather than one lucky width.
 NARROWER_STEP=80
 
-# Every part of the idle canvas that has to stay inside the window. The two footer buttons
-# are indexed in on-screen order: 0 opens History, 1 is the settings button the operator's
-# screenshot showed cut in half.
+# Include the History action in the heading and Settings in the footer.
 IDLE_PLANES=(
   welcome
   idle-headline-0
-  idle-subtitle-0
   idle-shelf-0
   idle-actions-0
   idle-footer-0
   idle-footer-button-0
-  idle-footer-button-1
   recent-card-0
   recent-card-1
   recent-card-2
   recents-more-0
 )
-
-# Card geometry the shelf lays out on, from history_view.rs. Used to work out how many
-# columns a given shelf width has room for, which is the difference between a shelf that
-# uses its width and one that abandons it.
-RECENT_CARD_WIDTH=194
-RECENT_GAP=14
-WELCOME_ITEM_LIMIT=3
 
 # The narrowest window a portrait clip can legitimately produce on hardware this player
 # supports, and therefore the widest the idle canvas' own minimum is allowed to be. A
@@ -244,52 +233,24 @@ if [[ "${1:-}" == "--inner" ]]; then
     printf '%s\n' "${label}_window_width=${window_w}" "${label}_planes_inside=${present}" >>"$RESULTS"
   }
 
-  # Fail unless the shelf laid out every column its width had room for, and unless those
-  # cards are still the uniform tiles #702 established. A shelf that drops to one column
-  # while two fit is the "wide empty gutter" side of the report.
+  # A long title must not displace the second column or leave an empty gutter.
   assert_shelf_uses_its_width() {
-    local label="$1"
-    local shelf_w row_y first_width index=0 on_row=0
+    local label="$1" shelf_w left right lead side
     shelf_w="$(field idle-shelf-0 w)"
-    row_y="$(field recent-card-0 local-y)"
-    first_width="$(field recent-card-0 w)"
-    [[ -n "$shelf_w" && -n "$row_y" && -n "$first_width" ]] || {
-      echo "$label: the shelf published no rectangle" >&2
-      return 1
-    }
-
-    while (( index < WELCOME_ITEM_LIMIT )); do
-      local w y
-      w="$(field "recent-card-$index" w)"
-      y="$(field "recent-card-$index" local-y)"
-      [[ -n "$w" && -n "$y" ]] || break
-      (( w >= first_width - 1 && w <= first_width + 1 )) || {
-        echo "$label: card $index is ${w}px wide but card 0 is ${first_width}px" >&2
-        dump_idle_planes
-        return 1
-      }
-      (( y == row_y )) && on_row=$((on_row + 1))
-      index=$((index + 1))
-    done
-
-    local fits=0 used=0
-    while :; do
-      local next=$(( used == 0 ? RECENT_CARD_WIDTH : used + RECENT_GAP + RECENT_CARD_WIDTH ))
-      (( next <= shelf_w )) || break
-      used="$next"
-      fits=$((fits + 1))
-      (( fits >= WELCOME_ITEM_LIMIT )) && break
-    done
-
-    (( on_row == fits )) || {
-      echo "$label: ${on_row} card(s) share the top row but a ${shelf_w}px shelf has room for ${fits}" >&2
+    left="$(field recent-card-0 local-x)"
+    lead="$(field recent-card-0 w)"
+    right="$(field recent-card-1 local-x)"
+    side="$(field recent-card-1 w)"
+    (( lead > side && side > 0 && right > left + lead &&
+       right + side - left >= shelf_w - 1 && right + side - left <= shelf_w + 1 &&
+       right == $(field recent-card-2 local-x) && side == $(field recent-card-2 w) &&
+       $(field recent-card-2 local-y) > $(field recent-card-1 local-y) )) || {
+      echo "$label: the two poster columns do not fill the ${shelf_w}px shelf" >&2
       dump_idle_planes
       return 1
     }
-    printf '%s\n' \
-      "${label}_shelf_width=${shelf_w}" \
-      "${label}_cards_on_row=${on_row}" \
-      "${label}_card_width=${first_width}" >>"$RESULTS"
+    printf '%s\n' "${label}_shelf_width=${shelf_w}" "${label}_lead_width=${lead}" \
+      "${label}_secondary_width=${side}" >>"$RESULTS"
   }
 
   capture() {

@@ -3,6 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-volume-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
@@ -154,6 +155,7 @@ JSON
       "$BINARY" "$FIXTURE" "$OUT_DIR" \
       >"$log" 2>&1 <<'INTERACTION'
 set -euo pipefail
+source "$OKP_OSC_TARGET_HELPER"
 BINARY="$1"
 FIXTURE="$2"
 OUT_DIR="$3"
@@ -284,18 +286,24 @@ wait_for_settled_range() {
   return 1
 }
 
+move_to_control() {
+  local x y
+  read -r x y < <(osc_target "$OUT_DIR/app-interaction.log" "$@")
+  xdotool mousemove --window "$window_id" "$x" "$y"
+}
+
 : >"$REPORT"
 wait_for_volume 78.0 initial
 
 xdotool mousemove --sync --window "$window_id" 100 100
 capture_window "$OUT_DIR/interaction-rest.png"
-xdotool mousemove --sync --window "$window_id" 660 629
+move_to_control volume
 sleep 0.4
 capture_window "$OUT_DIR/interaction-open.png"
 
 # Ctrl-click on the volume affordance must reset to audible unity instead of
 # activating the underlying speaker/track action (Windows parity contract).
-xdotool mousemove --sync --window "$window_id" 678 629
+move_to_control volume
 xdotool keydown Control_L
 xdotool click 1
 xdotool keyup Control_L
@@ -314,7 +322,7 @@ wait_for_volume 105.1 shift-fine-wheel
 # Enter exact-value editing through the real readout, replace the selected text with
 # a changed decimal, and press Return. This proves keyboard events reach GtkEntry's
 # internal editable child and activation persists through mpv/MPRIS.
-xdotool mousemove --sync --window "$window_id" 745 587
+move_to_control volume-readout
 xdotool click 1
 # Xvfb finalizes the popup's native focus on the next seat event. Prime it with a
 # modifier so the first editable key is never sacrificed to that transition.
@@ -329,24 +337,24 @@ wait_for_volume 54.7 exact-input-return-commit
 # Reopen the editor, type a different decimal, and click Play directly. The changed
 # value must commit on blur without reclaiming focus; Play retains the click target
 # and the capsule completes its timed collapse.
-xdotool mousemove --sync --window "$window_id" 676 638
+move_to_control volume
 sleep 0.4
-xdotool mousemove --sync --window "$window_id" 745 587
+move_to_control volume-readout
 xdotool click 1
 sleep 0.5
 xdotool key --clearmodifiers Shift_R
 sleep 0.5
 xdotool key --clearmodifiers ctrl+a
 xdotool type --clearmodifiers --delay 40 '88.4'
-xdotool mousemove --sync --window "$window_id" 52 629
+move_to_control play
 xdotool click 1
 wait_for_volume 88.4 exact-input-blur-commit
 sleep 0.5
 
 # Pointer selection establishes a high real value before wheel and keyboard clamp checks.
-xdotool mousemove --sync --window "$window_id" 676 638
+move_to_control volume
 sleep 0.4
-xdotool mousemove --sync --window "$window_id" 702 579
+move_to_control volume-slider 0.93
 xdotool click 1
 upper_selected="$(wait_for_settled_range)"
 if ! awk -v level="$upper_selected" 'BEGIN { exit !(level > 120.0) }'; then
@@ -389,7 +397,7 @@ wait_for_volume 0.0 keyboard-lower-clamp
 xdotool key --clearmodifiers --repeat 3 --delay 20 Left
 wait_for_volume 0.0 keyboard-repeat-lower-clamp
 
-xdotool mousemove --sync --window "$window_id" 678 629
+move_to_control volume
 sleep 0.5
 xdotool keydown Shift_L
 xdotool click 4
@@ -484,9 +492,8 @@ if [[ "$INTERACTION_ONLY" != "1" ]]; then
       exit 1
     fi
 
-    # The speed button and every command to its right are downstream of volume.
-    # Their pixels must remain fixed when the capsule opens; the seek thumb to the
-    # left is intentionally excluded because separate launches can pause a frame apart.
+    # The command group at the trailing edge must remain fixed when the volume
+    # capsule opens. Exclude the independent seek row, which can pause a frame apart.
     magick "$OUT_DIR/$background-rest.png" -crop 382x49+706+613 "$OUT_DIR/$background-rest-row.png"
     magick "$OUT_DIR/$background-focus.png" -crop 382x49+706+613 "$OUT_DIR/$background-focus-row.png"
     set +e

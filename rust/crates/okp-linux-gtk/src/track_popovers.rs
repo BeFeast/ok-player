@@ -67,6 +67,7 @@ pub(crate) fn populate_subtitle_popover(
         primary_subtitle_preset_applicability(&tracks, secondary_subtitle_id);
 
     let off_button = track_button("Off", !has_primary);
+    off_button.update_property(&[gtk::accessible::Property::Label("Subtitles off")]);
     let off_state = Rc::clone(&state);
     let off_popover = popover.clone();
     off_button.connect_clicked(move |_| {
@@ -390,11 +391,14 @@ fn searchable_player_command_content(
 
     let activate_rows = Rc::clone(&focus_rows);
     search.connect_activate(move |_| {
-        if let Some(button) = activate_rows
+        // An action can immediately replace this list (opening a submenu).
+        // Release the borrow before dispatching it.
+        let first = activate_rows
             .borrow()
             .iter()
             .find(|button| button.is_sensitive())
-        {
+            .cloned();
+        if let Some(button) = first {
             button.emit_clicked();
         }
     });
@@ -419,7 +423,7 @@ fn searchable_player_command_content(
             }
             glib::Propagation::Stop
         }
-        gdk::Key::Down if key_search.has_focus() => {
+        gdk::Key::Down if key_search.has_focus() || key_search.focus_child().is_some() => {
             if let Some(button) = key_rows
                 .borrow()
                 .iter()
@@ -498,6 +502,10 @@ fn render_player_command_rows(
                 );
             }
         } else {
+            let quick = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            quick.add_css_class("okp-command-quick");
+            quick.set_homogeneous(true);
+            rows_host.append(&quick);
             for entry in player_commands::PLAYER_COMMAND_MENU_TOP_LEVEL {
                 match entry {
                     PlayerCommandMenuEntry::Command(id) => {
@@ -505,8 +513,18 @@ fn render_player_command_rows(
                         command.label = player_commands::player_command_menu_top_level_label(*id)
                             .expect("top-level command must have a curated label")
                             .to_owned();
+                        let container = if matches!(
+                            id,
+                            PlayerCommandId::PlayPause
+                                | PlayerCommandId::Subtitles
+                                | PlayerCommandId::AudioTrack
+                        ) {
+                            &quick
+                        } else {
+                            rows_host
+                        };
                         append_player_command_button(
-                            rows_host,
+                            container,
                             focus_rows,
                             &command,
                             popover,
@@ -578,30 +596,41 @@ fn render_player_command_rows(
         }
     }
 
-    let row_snapshot = focus_rows.borrow().clone();
-    for (index, button) in row_snapshot.iter().enumerate() {
-        let navigation_rows = Rc::clone(focus_rows);
-        let navigation_search = search.clone();
+    // Up/Down traverse visual rows. GTK handles Left/Right inside the
+    // horizontal group, including the desktop's right-to-left direction.
+    let rows = focus_rows.borrow();
+    let quick_count = rows
+        .iter()
+        .take_while(|button| button.has_css_class("okp-quick-command"))
+        .count();
+    for (index, button) in rows.iter().enumerate() {
+        let previous = if index < quick_count {
+            None
+        } else {
+            rows[..index].iter().rev().find(|row| row.is_sensitive())
+        };
+        let next = rows[(index + 1).max(quick_count)..]
+            .iter()
+            .find(|row| row.is_sensitive());
+        let above = previous
+            .map(|row| row.upcast_ref::<gtk::Widget>())
+            .unwrap_or_else(|| search.upcast_ref())
+            .downgrade();
+        let below = next.map(|row| row.downgrade());
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |_, key, _, _| {
-            let rows = navigation_rows.borrow();
-            let target = match key {
-                gdk::Key::Down => rows
-                    .iter()
-                    .skip(index + 1)
-                    .find(|button| button.is_sensitive())
-                    .cloned(),
-                gdk::Key::Up => rows[..index]
-                    .iter()
-                    .rev()
-                    .find(|button| button.is_sensitive())
-                    .cloned(),
+            match key {
+                gdk::Key::Up => {
+                    if let Some(row) = above.upgrade() {
+                        row.grab_focus();
+                    }
+                }
+                gdk::Key::Down => {
+                    if let Some(row) = below.as_ref().and_then(|row| row.upgrade()) {
+                        row.grab_focus();
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
-            };
-            if let Some(target) = target {
-                target.grab_focus();
-            } else if key == gdk::Key::Up {
-                navigation_search.grab_focus();
             }
             glib::Propagation::Stop
         });
@@ -631,7 +660,11 @@ fn append_player_command_button(
     reach: &PlayerCommandReach,
     surface: PlayerCommandSurface,
 ) {
-    let button = player_command_button(command);
+    let button = if rows_host.has_css_class("okp-command-quick") {
+        quick_command_button(command, reach)
+    } else {
+        player_command_button(command)
+    };
     let activate_popover = popover.clone();
     let activate_parent = parent.clone();
     let activate_reach = reach.clone();
@@ -652,15 +685,53 @@ fn append_player_command_button(
     focus_rows.borrow_mut().push(button);
 }
 
+fn quick_command_button(
+    command: &ResolvedPlayerCommand,
+    reach: &PlayerCommandReach,
+) -> gtk::Button {
+    let (icon, label) = match command.id {
+        PlayerCommandId::PlayPause => {
+            if reach.play.icon_name().as_deref() == Some("okp-media-playback-pause-symbolic") {
+                ("okp-media-playback-pause-symbolic", "Pause")
+            } else {
+                ("okp-media-playback-start-symbolic", "Play")
+            }
+        }
+        PlayerCommandId::Subtitles => ("okp-media-view-subtitles-symbolic", command.label.as_str()),
+        PlayerCommandId::AudioTrack => ("okp-audio-x-generic-symbolic", command.label.as_str()),
+        _ => return player_command_button(command),
+    };
+    let button = gtk::Button::new();
+    button.set_sensitive(command.enabled);
+    button.add_css_class("okp-quick-command");
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    let description = command
+        .shortcut
+        .as_ref()
+        .map_or_else(|| label.to_owned(), |key| format!("{label}  ·  {key}"));
+    button.set_tooltip_text(Some(&description));
+    let contents = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    contents.append(&gtk::Image::from_icon_name(icon));
+    let caption = gtk::Label::new(Some(label));
+    caption.set_ellipsize(pango::EllipsizeMode::End);
+    contents.append(&caption);
+    button.set_child(Some(&contents));
+    button
+}
+
 fn player_command_submenu_button(page: PlayerCommandMenuPage) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("okp-command-row");
     button.add_css_class("okp-command-submenu-row");
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let spacer = selection_check_icon();
-    spacer.set_opacity(0.0);
-    row.append(&spacer);
+    let icon = match page {
+        PlayerCommandMenuPage::Video => "okp-video-x-generic-symbolic",
+        PlayerCommandMenuPage::Playback => "okp-media-seek-forward-symbolic",
+        PlayerCommandMenuPage::Window => "okp-view-restore-symbolic",
+        PlayerCommandMenuPage::ToolsAdvanced => "okp-view-more-symbolic",
+    };
+    row.append(&gtk::Image::from_icon_name(icon));
     let label = gtk::Label::new(Some(page.label()));
     label.add_css_class("okp-command-row-label");
     label.set_xalign(0.0);
@@ -711,9 +782,22 @@ fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
     }
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let check = selection_check_icon();
-    check.set_opacity(if command.checked { 1.0 } else { 0.0 });
-    row.append(&check);
+    let icon = match command.id {
+        PlayerCommandId::ChaptersUpNext => Some("okp-view-list-symbolic"),
+        PlayerCommandId::SaveFrame => Some("okp-camera-photo-symbolic"),
+        PlayerCommandId::Fullscreen => Some("okp-view-fullscreen-symbolic"),
+        PlayerCommandId::OpenSettings => Some("okp-emblem-system-symbolic"),
+        PlayerCommandId::CloseMedia => Some("okp-window-close-symbolic"),
+        PlayerCommandId::SendFeedback => Some("okp-document-send-symbolic"),
+        _ => None,
+    };
+    if let Some(icon) = icon.filter(|_| !command.checked) {
+        row.append(&gtk::Image::from_icon_name(icon));
+    } else {
+        let check = selection_check_icon();
+        check.set_opacity(if command.checked { 1.0 } else { 0.0 });
+        row.append(&check);
+    }
 
     let label = gtk::Label::new(Some(&command.label));
     label.add_css_class("okp-command-row-label");
@@ -726,6 +810,9 @@ fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
         let shortcut = gtk::Label::new(Some(shortcut));
         shortcut.add_css_class("okp-command-shortcut");
         shortcut.set_xalign(1.0);
+        shortcut.set_max_width_chars(18);
+        shortcut.set_ellipsize(pango::EllipsizeMode::End);
+        shortcut.set_tooltip_text(Some(&shortcut.text()));
         row.append(&shortcut);
     }
 
@@ -1008,6 +1095,56 @@ pub(crate) fn set_track_popover_child(
     scroll.set_max_content_width(kind.width());
     scroll.set_max_content_height(520);
     scroll.set_propagate_natural_height(true);
+    // Long lists should open on the chosen track. Grabbing it once the
+    // scroller maps lets GTK reveal it using its actual text metrics.
+    let mut child = content.first_child();
+    while let Some(row) = child {
+        if row.has_css_class("is-selected") && row.is_sensitive() {
+            row.connect_map(|row| {
+                let weak = row.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(row) = weak.upgrade().filter(|row| row.is_mapped()) {
+                        row.grab_focus();
+                    }
+                });
+            });
+            break;
+        }
+        child = row.next_sibling();
+    }
+    if popover.has_css_class("okp-command-popover")
+        && let Some(previous) = popover
+            .child()
+            .filter(|child| child.has_css_class("okp-command-surface"))
+    {
+        // More and the context menu share these pickers. Escape returns one
+        // level, restoring the query, results and scroll position.
+        let weak = popover.downgrade();
+        let restore = move || {
+            if let Some(popover) = weak.upgrade() {
+                popover.set_child(Some(&previous));
+                if let Some(search) = previous.first_child() {
+                    search.grab_focus();
+                }
+            }
+        };
+        let back = menu_action_button("okp-go-previous-symbolic", "All commands");
+        back.add_css_class("okp-command-row");
+        let go_back = restore.clone();
+        back.connect_clicked(move |_| go_back());
+        content.prepend(&back);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                restore();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        scroll.add_controller(keys);
+    }
     scroll.set_child(Some(&content));
     popover.set_child(Some(&scroll));
 }
@@ -1203,11 +1340,17 @@ pub(crate) fn subtitle_action_icon(kind: SubtitleActionIcon, muted: bool) -> gtk
     icon.add_css_class("okp-subtitle-action-icon");
     icon.set_content_width(16);
     icon.set_content_height(16);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        let alpha = if muted { 0.34 } else { 0.78 };
-        cr.set_source_rgba(0.10, 0.12, 0.14, alpha);
+        let color = area.color();
+        let alpha = if muted { 0.44 } else { 0.90 };
+        cr.set_source_rgba(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+            alpha,
+        );
         cr.set_line_width(1.45);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
@@ -1457,10 +1600,16 @@ pub(crate) fn quick_control_icon(kind: QuickControlIcon) -> gtk::DrawingArea {
     let icon = gtk::DrawingArea::new();
     icon.set_content_width(12);
     icon.set_content_height(12);
-    icon.set_draw_func(move |_, cr, width, height| {
+    icon.set_draw_func(move |area, cr, width, height| {
         let width = f64::from(width);
         let height = f64::from(height);
-        cr.set_source_rgba(0.10, 0.12, 0.14, 0.78);
+        let color = area.color();
+        cr.set_source_rgba(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+            0.90,
+        );
         cr.set_line_width(1.35);
         cr.set_line_cap(cairo::LineCap::Round);
         match kind {
@@ -2098,6 +2247,8 @@ pub(crate) fn track_button(text: &str, selected: bool) -> gtk::Button {
         button.add_css_class("is-selected");
     }
 
+    button.update_property(&[gtk::accessible::Property::Label(text)]);
+    button.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 
     // A reserved leading column carries the accent check for the selected row.
@@ -2123,6 +2274,11 @@ pub(crate) fn audio_track_button(name: &str, detail: &str, selected: bool) -> gt
     let button = gtk::Button::new();
     button.add_css_class("okp-track-row");
     button.add_css_class("okp-audio-track-row");
+    button.update_property(&[
+        gtk::accessible::Property::Label(name),
+        gtk::accessible::Property::Description(detail),
+    ]);
+    button.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
     if selected {
         button.add_css_class("is-selected");
     }

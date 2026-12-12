@@ -12,6 +12,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-chapters-panel-smoke}"
 if [[ "$BINARY" == */* ]]; then
@@ -69,6 +70,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
+source "$OKP_OSC_TARGET_HELPER"
 
 BINARY="$1"
 OUT_DIR="$2"
@@ -151,13 +153,13 @@ app_pid=$!
 if wait_for_line "$OUT_DIR/plain.log" 40 'interaction: chapters-panel=' '"title":"Detect chapters"'; then
   window_id="$(xdotool search --name "OK Player" | head -n1 || true)"
   if [[ -n "$window_id" ]]; then
-    width="$(xwininfo -id "$window_id" | awk '/Width:/ { print $2; exit }')"
+    xdotool mousemove --window "$window_id" 80 80
     for _ in 1 2 3; do
-      # Wake the chrome first so the panel is shown, then activate the Detect row: the
-      # second row under the panel's 44 px top inset, as in the side panel smoke.
-      xdotool mousemove --window "$window_id" "$((width - 170))" 145
+      # Let the panel finish its reveal and aim at the mapped row for the
+      # active font and display scale.
       sleep 0.6
-      xdotool click 1
+      read -r x y < <(player_geometry "$OUT_DIR/plain.log" panel-detect-0 0.5)
+      xdotool mousemove --window "$window_id" "$x" "$y" click 1
       wait_for_line "$OUT_DIR/plain.log" 3 'interaction: chapter-detection=unavailable' && break
     done
     wait_for_line "$OUT_DIR/plain.log" 5 'interaction: chapters-panel=' "isn't available yet" || true

@@ -24,6 +24,7 @@ fn main() {
     bindings.write_to_file(out_dir.join("okp_core.h"));
 
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src/chapter_frames.rs");
     println!("cargo:rerun-if-changed=src/session.rs");
     println!("cargo:rerun-if-changed=src/signed_updates.rs");
     println!("cargo:rerun-if-changed=src/c_text.rs");

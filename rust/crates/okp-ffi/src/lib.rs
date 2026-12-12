@@ -33,6 +33,9 @@ pub use signed_updates::*;
 mod feedback;
 pub use feedback::*;
 
+mod chapter_frames;
+pub use chapter_frames::*;
+
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
 

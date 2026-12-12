@@ -1114,6 +1114,7 @@ fn track_selection_id(selection: launch_args::TrackSelection) -> Option<i64> {
 }
 
 fn advance_source_generation(state: &mut PlayerState) {
+    state.chapter_frames.clear();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();

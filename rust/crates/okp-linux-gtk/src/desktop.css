@@ -1,0 +1,234 @@
+/* The desktop supplies the accent and text font. Artwork and its caption
+   always share a dark scrim, independent of the surrounding color scheme. */
+.okp-welcome-page { padding: 4px 18px; }
+.okp-welcome-recents-title, .okp-first-run-title {
+    font-size: 1.6em;
+    font-weight: 750;
+    letter-spacing: -0.65px;
+}
+button.okp-recents-history-button, button.okp-idle-footer-button {
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-weight: 600;
+    box-shadow: none;
+}
+button.okp-recents-history-button image {
+    color: @theme_selected_bg_color;
+}
+button.okp-recents-history-button:hover, button.okp-idle-footer-button:hover {
+    background: alpha(@theme_fg_color, 0.08);
+}
+button.okp-recent-card {
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    border-radius: 11px;
+    border: none;
+    background: none;
+    box-shadow: none;
+    color: white;
+    text-shadow: none;
+}
+button.okp-recent-card .okp-history-thumbnail { border-radius: 11px; }
+button.okp-recent-card.lead .okp-history-thumbnail { border-radius: 14px; }
+button.okp-recent-card .okp-history-thumbnail-placeholder {
+    background: linear-gradient(130deg, @okp_dark_surface_raised, @okp_dark_canvas);
+    color: rgba(255,255,255,0.55);
+    border: none;
+}
+.okp-poster-caption {
+    background: linear-gradient(to bottom, transparent, rgba(0,0,0,0.24) 36%, rgba(0,0,0,0.89));
+    padding: 0 12px 10px;
+}
+.lead .okp-poster-caption {
+    padding: 0 18px 15px;
+    background: linear-gradient(to bottom, transparent 28%, rgba(0,0,0,0.07) 47%, rgba(0,0,0,0.86));
+}
+.okp-recent-card:hover .okp-poster-caption {
+    background: linear-gradient(to bottom, rgba(255,255,255,0.09), rgba(0,0,0,0.19) 35%, rgba(0,0,0,0.92));
+}
+.okp-recent-card .okp-recent-title {
+    color: white;
+    font-weight: 700;
+    font-size: 1.06em;
+    text-shadow: 0 1px 3px black;
+}
+.okp-recent-card.lead .okp-recent-title { font-size: 1.45em; letter-spacing: -0.5px; }
+.okp-recent-card .okp-recent-time-left {
+    color: rgba(255,255,255,0.9);
+    font-size: 0.92em;
+    font-feature-settings: "tnum";
+    text-shadow: 0 1px 2px black;
+}
+progressbar.okp-recent-progress progress, progressbar.okp-history-thumb-progress progress {
+    border-radius: 0;
+    background: @theme_selected_bg_color;
+}
+.okp-idle-canvas button:focus-visible {
+    outline: 2px solid @theme_selected_bg_color;
+    outline-offset: 2px;
+}
+.okp-idle-canvas button.okp-recent-card:focus-visible {
+    box-shadow: 0 0 0 2px @theme_bg_color;
+}
+button.okp-idle-primary-button, button.okp-idle-secondary-button {
+    min-height: 34px;
+    padding: 0 14px;
+    border: none;
+    border-radius: 8px;
+    font-weight: 600;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.okp-idle-primary-button {
+    color: @theme_selected_fg_color;
+    background: @theme_selected_bg_color;
+}
+button.okp-idle-primary-button:hover { background: shade(@theme_selected_bg_color, 0.92); }
+button.okp-idle-secondary-button { color: inherit; background: alpha(@theme_fg_color, 0.09); }
+button.okp-idle-secondary-button:hover { background: alpha(@theme_fg_color, 0.16); }
+.okp-idle-footer { min-height: 34px; padding: 0 10px 0 16px; }
+.okp-idle-footer-status, .okp-drop-hint { font-size: 0.94em; }
+.okp-idle-footer image, .okp-idle-footer-status, .okp-drop-hint { opacity: 0.74; }
+.okp-idle-footer-status.is-private { font-weight: 700; opacity: 1; }
+.okp-idle-canvas.is-high-contrast .okp-recent-card .okp-poster-caption {
+    background: linear-gradient(to bottom, transparent, black 58%);
+}
+.okp-idle-canvas.is-high-contrast button { outline: 1px solid currentColor; }
+.okp-idle-canvas.is-high-contrast button:focus-visible { outline: 3px solid @theme_selected_bg_color; }
+.okp-idle-canvas.is-high-contrast label { opacity: 1; }
+.okp-empty-surface.is-drop-target .okp-welcome-page {
+    outline: 2px dashed @theme_selected_bg_color;
+    border-radius: 12px;
+}
+.okp-history-page .okp-history-title { font-size: 1.65em; letter-spacing: -0.6px; }
+.okp-history-page .okp-history-bucket { margin-top: 14px; }
+.okp-history-page .okp-history-row-wrap { margin: 2px 0; }
+.okp-history-page button.okp-history-row {
+    border-radius: 10px;
+    padding: 7px 8px;
+}
+.okp-history-page .okp-history-row-title { font-size: 1.06em; font-weight: 650; }
+.okp-history-page .okp-history-row-when, .okp-history-page .okp-history-progress-label {
+    font-feature-settings: "tnum";
+}
+.okp-history-page .okp-history-search { margin-top: 12px; }
+
+/* A sample is also the control. GTK toggle semantics give keyboard and
+   assistive technology the same selection as a pointer click. */
+button.okp-scheme-choice {
+    padding: 7px;
+    border-radius: 11px;
+    border: 2px solid transparent;
+    color: inherit;
+    background: alpha(@theme_fg_color, 0.05);
+    text-shadow: none;
+    box-shadow: none;
+}
+button.okp-scheme-choice:hover { background: alpha(@theme_fg_color, 0.10); }
+button.okp-scheme-choice:checked {
+    border-color: @theme_selected_bg_color;
+    background: alpha(@theme_selected_bg_color, 0.09);
+    font-weight: 700;
+}
+.okp-scheme-sample {
+    min-height: 52px;
+    padding: 11px 7px 7px;
+    border-radius: 6px;
+    box-shadow: inset 0 0 0 1px rgba(128,128,128,0.20);
+}
+.okp-scheme-sample.light { background: @okp_light_canvas; }
+.okp-scheme-sample.dark { background: @okp_dark_canvas; }
+.okp-scheme-sample.auto { background: linear-gradient(115deg, @okp_light_canvas 50%, @okp_dark_canvas 50%); }
+.okp-scheme-sample .poster {
+    background: linear-gradient(155deg, @theme_selected_bg_color, @okp_dark_surface);
+    color: white;
+    border-radius: 5px;
+    padding-top: 15px;
+}
+.okp-scheme-sample .tile { min-width: 23px; background: alpha(@theme_selected_bg_color,0.50); border-radius: 4px; }
+window.okp-settings-window .okp-settings-page { padding: 22px 26px; }
+window.okp-settings-window .okp-settings-nav-row { border-radius: 8px; min-height: 32px; }
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-nav-row.is-selected {
+    background: alpha(@theme_selected_bg_color, 0.15);
+    color: inherit;
+    font-weight: 700;
+}
+window.okp-settings-window .okp-settings-page .okp-info-section { border-radius: 12px; }
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-page .okp-info-section-title {
+    font-size: 1.18em;
+    font-weight: 700;
+    color: inherit;
+    letter-spacing: -0.25px;
+}
+window.okp-settings-window .okp-settings-row { min-height: 38px; }
+window.okp-settings-window .okp-settings-page .okp-settings-hint { font-size: 0.94em; }
+window.okp-media-info-window .okp-media-info-card .okp-media-info-title { font-size: 1.35em; }
+window.okp-media-info-window .okp-media-info-card .okp-info-section { border-radius: 12px; }
+window.okp-media-info-window .okp-media-info-card .okp-info-value { font-feature-settings: "tnum"; }
+.okp-resume-play {
+    padding: 10px;
+    border-radius: 50%;
+    background: rgba(255,255,255,0.94);
+    color: #16181c;
+}
+.okp-recent-card:hover .okp-resume-play { background: white; }
+.okp-recent-card:active .okp-resume-play { background: @theme_selected_bg_color; color: @theme_selected_fg_color; }
+
+menubutton.okp-sections-button { margin: 4px 0 0 6px; }
+menubutton.okp-sections-button > button { min-width: 30px; min-height: 30px; padding: 1px; }
+.okp-settings-window-controls windowcontrols { padding: 4px 6px; }
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-root,
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-body,
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-titlebar,
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-stack,
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-scroller,
+window.okp-settings-window:not(.is-high-contrast) .okp-settings-page,
+window.okp-settings-window:not(.is-high-contrast) .okp-about-pane {
+    background: mix(#fafafa, @okp_light_canvas, 0.2);
+}
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-root,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-body,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-titlebar,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-stack,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-scroller,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-page,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-about-pane {
+    background: mix(#18191b, @okp_dark_canvas, 0.12);
+}
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-rail,
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-rail-frame {
+    background: #212226;
+}
+window.okp-settings-window.is-dark:not(.is-high-contrast) .okp-settings-page .okp-settings-hint {
+    color: rgba(255,255,255,0.72);
+}
+window.okp-settings-window:not(.is-dark):not(.is-high-contrast) .okp-settings-page .okp-settings-hint {
+    color: rgba(0,0,0,0.65);
+}
+window.okp-command-dialog, window.okp-command-dialog > contents {
+    background: @theme_bg_color;
+    color: @theme_fg_color;
+}
+window.okp-command-dialog .okp-command-dialog-title,
+window.okp-command-dialog .okp-info-label:not(.okp-clip-export-error) { color: @theme_fg_color; }
+window.okp-command-dialog entry {
+    background: @theme_base_color;
+    color: @theme_text_color;
+    border: 1px solid alpha(@theme_fg_color, 0.18);
+}
+window.okp-command-dialog button {
+    background: alpha(@theme_fg_color, 0.09);
+    color: @theme_fg_color;
+    border-radius: 8px;
+}
+window.okp-command-dialog button:hover { background: alpha(@theme_fg_color, 0.14); }
+window.okp-command-dialog button.suggested-action {
+    background: @theme_selected_bg_color;
+    color: @theme_selected_fg_color;
+}

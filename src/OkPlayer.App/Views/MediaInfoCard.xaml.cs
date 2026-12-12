@@ -1,15 +1,11 @@
 using System;
-using Microsoft.UI;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
-using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 
 namespace OkPlayer.App.Views;
 
-/// <summary>The Media-info card (design band 13) — two tabs (Streams · Stats for nerds). Bound to a
+/// <summary>The Media-info card (design band 13) — two tabs (Streams · Statistics). Bound to a
 /// <see cref="MediaInfoViewModel"/> via DataContext; raises Close/Copy for the host to handle.</summary>
 public sealed partial class MediaInfoCard : UserControl
 {
@@ -30,22 +26,10 @@ public sealed partial class MediaInfoCard : UserControl
     private void OnClose(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnCopyAll(object sender, RoutedEventArgs e) => CopyRequested?.Invoke(this, EventArgs.Empty);
 
-    private static readonly SolidColorBrush ActivePill = new(Colors.White);
-    private static readonly SolidColorBrush ActiveText = new(AccentManager.ToColor(AccentPalette.Brand.TextLight)); // light-only card
-    private static readonly SolidColorBrush InactiveText = new(Windows.UI.Color.FromArgb(0x80, 0, 0, 0));
-    private static readonly SolidColorBrush Transparent = new(Colors.Transparent);
-
     private void UpdateTabs()
     {
         bool streams = Vm?.StreamsActive ?? true;
-        StyleTab(StreamsTab, streams);
-        StyleTab(StatsTab, !streams);
-    }
-
-    private static void StyleTab(Button b, bool active)
-    {
-        b.Background = active ? ActivePill : Transparent;
-        b.Foreground = active ? ActiveText : InactiveText;
-        b.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+        StreamsTab.IsChecked = streams;
+        StatsTab.IsChecked = !streams;
     }
 }

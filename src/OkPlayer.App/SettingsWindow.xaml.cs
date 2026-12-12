@@ -15,29 +15,25 @@ using Microsoft.Win32;
 using OkPlayer.Core;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
-using OkPlayer.Core;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Windows.UI;
 
 namespace OkPlayer.App;
 
-/// <summary>The Settings window — a left nav-rail + content pane over Mica (design band 9).
-/// Appearance is the fully-built panel; the others are reserved slots for now.</summary>
+/// <summary>Native, searchable settings navigation over Mica.</summary>
 public sealed partial class SettingsWindow : Window
 {
     private static readonly string[] PanelNames =
         { "Appearance", "Playback", "Subtitles", "Video", "Audio", "Shortcuts", "Integration", "Advanced", "About" };
 
+    private static string _lastPanel = "Appearance";
     private bool _loaded;
     private bool _closed; // set in Closed; gate dispatcher-queued callbacks so they don't touch a dead window
 
     // Reads the live Windows personalization accent so the "System accent" card can preview the real colour.
     private readonly Windows.UI.ViewManagement.UISettings _ui = new();
 
-    /// <summary>Opens Settings on <paramref name="initialPanel"/> (by display name, e.g. "Subtitles"), or on
-    /// About when null/unknown — About is the default landing page. The name argument is the deep-link seam:
-    /// a caller that wants to jump straight to a specific panel passes its name.</summary>
     public SettingsWindow(string? initialPanel = null)
     {
         InitializeComponent();
@@ -65,19 +61,19 @@ public sealed partial class SettingsWindow : Window
         LoadAppearance();
         ShowVersion();
         _loaded = true;
-        SelectInitialPanel(initialPanel); // land on About by default (or the deep-linked panel)
+        NavigateTo(initialPanel ?? _lastPanel);
     }
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
-    /// <summary>Size the window in LOGICAL pixels. The design's 760×560 is logical, but
+    /// <summary>Size the window in LOGICAL pixels. The design's 880×640 is logical, but
     /// <see cref="Microsoft.UI.Windowing.AppWindow.Resize"/> takes physical pixels, so an unscaled call comes
-    /// out cramped at >100% display scaling. Scale by the live window DPI; fall back to the raw 760×560 if the
+    /// out cramped at >100% display scaling. Scale by the live window DPI; fall back to the raw 880×640 if the
     /// DPI can't be read.</summary>
     private void ResizeForDpi()
     {
-        int width = 760, height = 560;
+        int width = 880, height = 640;
         try
         {
             IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -85,34 +81,57 @@ public sealed partial class SettingsWindow : Window
             if (dpi > 0)
             {
                 double scale = dpi / 96.0;
-                width = (int)Math.Round(760 * scale);
-                height = (int)Math.Round(560 * scale);
+                width = (int)Math.Round(width * scale);
+                height = (int)Math.Round(height * scale);
             }
         }
         catch { /* DPI query failed — keep the safe unscaled logical size */ }
         AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
     }
 
-    /// <summary>Drive the initial rail selection (rather than just toggling visibility) so the chosen panel's
-    /// load hook runs via <see cref="OnNavChanged"/>. Defaults to About; an unknown name also falls back to it.</summary>
-    private void SelectInitialPanel(string? panelName)
+    internal void NavigateTo(string name, bool privacy = false)
     {
-        int index = ResolvePanelIndex(panelName);
-        if (index == 8)
-            NavFooterList.SelectedIndex = 0; // About lives in the bottom-pinned footer list
-        else
-            NavList.SelectedIndex = index;
+        var nav = SettingsNavigation;
+        var item = nav.MenuItems.Concat(nav.FooterMenuItems).OfType<NavigationViewItem>()
+            .FirstOrDefault(n => string.Equals(n.Tag as string, name, StringComparison.OrdinalIgnoreCase));
+        nav.SelectedItem = item ?? nav.MenuItems[0];
+        if (privacy) DispatcherQueue.TryEnqueue(() => { if (!_closed) PrivacyHeading.StartBringIntoView(); });
     }
 
-    private static int ResolvePanelIndex(string? name)
+    private static readonly string[] SearchTerms =
     {
-        if (!string.IsNullOrWhiteSpace(name))
-        {
-            int i = Array.FindIndex(PanelNames, p => string.Equals(p, name, StringComparison.OrdinalIgnoreCase));
-            if (i >= 0)
-                return i;
-        }
-        return 8; // About — the default landing panel
+        "theme dark light auto accent colour color system",
+        "resume speed hide controls skip pause",
+        "captions position raised size style",
+        "hardware decoding picture brightness contrast saturation gamma",
+        "volume loudness normalization",
+        "keyboard keys bindings",
+        "file associations default apps privacy history retention",
+        "mpv configuration options",
+        "updates version diagnostics",
+    };
+
+    private static IEnumerable<string> SearchSettings(string query)
+        => PanelNames.Where((name, index) =>
+            name.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            SearchTerms[index].Contains(query.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    private void OnFindSettings(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+            sender.ItemsSource = SearchSettings(sender.Text).ToList();
+    }
+
+    private void OnSelectSettings(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        string? choice = args.ChosenSuggestion as string ?? SearchSettings(args.QueryText).FirstOrDefault();
+        if (choice is null) return;
+        NavigateTo(choice, choice == "Integration" &&
+            (args.QueryText.Contains("hist", StringComparison.OrdinalIgnoreCase) ||
+             args.QueryText.Contains("priv", StringComparison.OrdinalIgnoreCase)));
+        sender.Text = string.Empty;
+        if (SettingsNavigation.DisplayMode != NavigationViewDisplayMode.Expanded)
+            SettingsNavigation.IsPaneOpen = false;
     }
 
     /// <summary>The Advanced editor rows — one per mpv.conf option. <see cref="LoadMpvConf"/> repopulates it
@@ -440,32 +459,14 @@ public sealed partial class SettingsWindow : Window
             LoadAudio();
     }
 
-    private bool _navSyncing; // guards the cross-list deselect from re-entering this handler
-
-    // The rail is split: the main list holds Appearance..Advanced, and About is a bottom-pinned one-item
-    // footer list. Selecting in one clears the other so only one row is ever highlighted. Index 8 == About.
-    private void OnNavChanged(object sender, SelectionChangedEventArgs e)
+    private void OnNavChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
-        if (AppearancePanel is null) // SelectedIndex=0 fires during InitializeComponent, before the pane exists
-            return;
-        if (_navSyncing)
-            return; // a deselection we just triggered on the other list — ignore it
-        int i;
-        if (ReferenceEquals(sender, NavFooterList))
-        {
-            if (NavFooterList.SelectedIndex < 0)
-                return;
-            i = 8; // About
-            _navSyncing = true; NavList.SelectedIndex = -1; _navSyncing = false;
-        }
-        else
-        {
-            if (NavList.SelectedIndex < 0)
-                return;
-            i = NavList.SelectedIndex;
-            _navSyncing = true; NavFooterList.SelectedIndex = -1; _navSyncing = false;
-        }
-        ShowPanel(i);
+        if (!_loaded || args.SelectedItem is not NavigationViewItem { Tag: string name }) return;
+        int index = Array.IndexOf(PanelNames, name);
+        if (index < 0) return;
+        _lastPanel = name;
+        ShowPanel(index);
+        SettingsScroll.ChangeView(0, 0, null, disableAnimation: true);
     }
 
     private void ShowPanel(int i)
@@ -893,6 +894,12 @@ public sealed partial class SettingsWindow : Window
         StyleSegment(SubStyleBold, style == "Bold");
         StyleSegment(SubStyleClassic, style == "Classic");
         StyleSegment(SubStyleContrast, style == "Contrast");
+        SubtitlePreview.FontSize = 17 * Math.Clamp(s.SubtitleScale, 0.5, 2);
+        SubtitlePreview.FontWeight = style == "Bold" ? FontWeights.Bold : FontWeights.SemiBold;
+        SubtitlePreview.Foreground = new SolidColorBrush(style == "Classic" ? Colors.Yellow : Colors.White);
+        SubtitlePreviewBox.Background = style == "Contrast"
+            ? new SolidColorBrush(Color.FromArgb(184, 0, 0, 0)) : Transparent;
+        SubtitlePreviewBox.Margin = new Thickness(0, 0, 0, s.SubtitlePosition == 90 ? 16 : 0);
     }
 
     private void OnSubSize(object sender, RoutedEventArgs e)

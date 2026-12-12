@@ -28,18 +28,36 @@ public sealed partial class MediaInfoWindow : Window
             p.IsMinimizable = false;
             p.IsResizable = false; // fixed-size inspector; the card scrolls internally for long track lists
         }
-        // Dark caption glyphs on the light card surface.
         var tb = AppWindow.TitleBar;
         tb.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
         tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-        tb.ButtonForegroundColor = Windows.UI.Color.FromArgb(0x8C, 0, 0, 0);
-        tb.ButtonHoverForegroundColor = Windows.UI.Color.FromArgb(0xFF, 0, 0, 0);
-        tb.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(0x14, 0, 0, 0);
-        tb.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(0x22, 0, 0, 0);
+        ApplyTheme();
+        App.Settings.Changed += ApplyTheme;
+        Card.ActualThemeChanged += OnThemeChanged;
+        Closed += (_, _) =>
+        {
+            App.Settings.Changed -= ApplyTheme;
+            Card.ActualThemeChanged -= OnThemeChanged;
+        };
         ResizeForDpi();
         Card.DataContext = model;
         Card.CloseRequested += (_, _) => Close();
         Card.CopyRequested += (_, _) => CopyRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ApplyTheme()
+    {
+        if (Content is FrameworkElement root)
+            root.RequestedTheme = SettingsWindow.ThemeFor(App.Settings.Current.Theme);
+        ApplyCaption();
+    }
+
+    private void OnThemeChanged(FrameworkElement sender, object args) => ApplyCaption();
+
+    private void ApplyCaption()
+    {
+        var glyph = Card.ActualTheme == ElementTheme.Dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+        AppWindow.TitleBar.ButtonForegroundColor = glyph;
     }
 
     [DllImport("user32.dll")]

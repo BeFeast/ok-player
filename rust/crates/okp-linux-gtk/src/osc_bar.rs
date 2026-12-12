@@ -1,25 +1,9 @@
 //! Adaptive OSC control bar container (issue #328).
 //!
-//! The bottom control strip has to keep its primary transport, timeline,
-//! volume, and the `…` overflow entry usable at every window width, folding
-//! lower-priority actions into the overflow menu *before* any two controls
-//! overlap. A plain `GtkBox` cannot do this: its horizontal minimum is the sum
-//! of every child, so when the window is narrower the box is still allocated
-//! its full minimum and simply clips the trailing controls — which is exactly
-//! why the previous layout floated the overflow button as a separate overlay
-//! that then painted over its neighbour.
-//!
-//! This custom widget reports a *low* horizontal minimum — the never-collapsing
-//! floor at the compact metrics, which is the narrowest row it can actually lay
-//! out inside, since GTK hands back any minimum it is told and the surplus is
-//! then clipped by the window (#729) — so GTK gives it the real, narrow
-//! allocation, and then in
-//! `size_allocate` it runs the pure [`okp_core::osc_overflow`] policy to decide
-//! which controls stay and where each one sits. Collapsed controls are marked
-//! child-invisible, so they are unmapped — not painted, not focusable, not
-//! hit-testable — and the overflow entry keeps an exclusive, reserved band as
-//! the final in-flow action. The collapse decision itself lives in okp-core;
-//! this shell widget only measures children and performs the allocation.
+//! One full-width seek strip and a transport row with Play pinned to centre.
+//! The core lays out both rows from GTK's measurements and marks commands
+//! that only fit in More. Unmap those controls so they cannot intercept a
+//! click, grab focus or force a narrow tile wider than the visible content.
 
 use super::*;
 use gtk::graphene;
@@ -34,7 +18,7 @@ pub(crate) const PAD_HORIZONTAL: i32 = 14;
 /// Vertical inset of the control content from the pill edge.
 pub(crate) const PAD_VERTICAL: i32 = 7;
 /// Gap between adjacent visible controls.
-pub(crate) const SPACING: i32 = 16;
+pub(crate) const SPACING: i32 = 8;
 
 /// Measure each child's baseline width. Fixed controls render at their natural
 /// width; the flexible timeline reports its minimum so the policy can grow it
@@ -52,6 +36,20 @@ fn measure_slots(children: &[(gtk::Widget, OscControlId)]) -> Vec<OscSlot> {
             OscSlot::new(*id, baseline.max(0))
         })
         .collect()
+}
+
+fn row_heights(children: &[(gtk::Widget, OscControlId)]) -> (i32, i32) {
+    let (mut seek, mut transport) = (0, 0);
+    for (child, id) in children {
+        let (min, nat, _, _) = child.measure(gtk::Orientation::Vertical, -1);
+        let row = if id.is_seek_row() {
+            &mut seek
+        } else {
+            &mut transport
+        };
+        *row = (*row).max(nat.max(min));
+    }
+    (seek, transport)
 }
 
 mod imp {
@@ -98,18 +96,17 @@ mod imp {
                     // bar cannot lay out inside is handed back verbatim in a
                     // narrower window and the tail is clipped rather than
                     // reflowed (#729).
-                    let min = osc_overflow::compact_floor_width(&slots);
+                    let min = osc_overflow::split_floor_width(
+                        &slots,
+                        SPACING,
+                        osc_overflow::COMPACT_PADDING,
+                    );
                     let nat = osc_overflow::natural_min_width(&slots, SPACING) + PAD_HORIZONTAL * 2;
                     (min, nat.max(min), -1, -1)
                 }
                 gtk::Orientation::Vertical => {
-                    let mut height = 0;
-                    for (child, _) in children.iter() {
-                        let (child_min, child_nat, _, _) =
-                            child.measure(gtk::Orientation::Vertical, -1);
-                        height = height.max(child_nat.max(child_min));
-                    }
-                    let total = height + PAD_VERTICAL * 2;
+                    let (seek, transport) = row_heights(&children);
+                    let total = seek + transport + PAD_VERTICAL * 2;
                     (total, total, -1, -1)
                 }
                 _ => (0, 0, -1, -1),
@@ -122,8 +119,8 @@ mod imp {
                 return;
             }
             let slots = measure_slots(&children);
-            let layout = osc_overflow::plan(&slots, width, SPACING, PAD_HORIZONTAL, PAD_HORIZONTAL);
-            let content_height = (height - PAD_VERTICAL * 2).max(0);
+            let layout = osc_overflow::plan_split(&slots, width, SPACING, PAD_HORIZONTAL);
+            let (seek_height, transport_height) = row_heights(&children);
             let log_layout = env::var_os("OKP_DEBUG_OSC_LAYOUT").is_some()
                 && self.debug_last_size.replace(Some((width, height))) != Some((width, height));
 
@@ -134,7 +131,7 @@ mod imp {
                 }
             }
             // Mirror the whole row for right-to-left locales so the visual order
-            // (play … overflow) reverses, keeping the layout RTL-safe.
+            // of actions follows the text direction while Play stays centred.
             let rtl = self.obj().direction() == gtk::TextDirection::Rtl;
             for ((child, id), placement) in children.iter().zip(layout.placements.iter()) {
                 debug_assert_eq!(
@@ -161,15 +158,20 @@ mod imp {
                 } else {
                     layout.pad_start + placement.x
                 };
-                let transform = gsk::Transform::new()
-                    .translate(&graphene::Point::new(x as f32, PAD_VERTICAL as f32));
+                let (y, content_height) = if id.is_seek_row() {
+                    (PAD_VERTICAL, seek_height)
+                } else {
+                    (PAD_VERTICAL + seek_height, transport_height)
+                };
+                let transform =
+                    gsk::Transform::new().translate(&graphene::Point::new(x as f32, y as f32));
                 // Each control is allocated the content height and centres
                 // itself with its own valign, matching the previous GtkBox.
                 child.allocate(placement.width, content_height, -1, Some(transform));
                 if log_layout {
                     eprintln!(
                         "osc-layout: id={id:?} visible=true x={} y={} width={} height={} bar_width={width} bar_height={height}",
-                        x, PAD_VERTICAL, placement.width, content_height
+                        x, y, placement.width, content_height
                     );
                 }
             }

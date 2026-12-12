@@ -8,7 +8,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using Windows.ApplicationModel.DataTransfer;
@@ -17,10 +16,7 @@ using Windows.System;
 
 namespace OkPlayer.App.Views;
 
-/// <summary>The full History surface (Claude Design "OK Player — History"): a canvas-takeover idle state
-/// listing everything ever opened, grouped by day, with search, per-row resume/remove and the welcome
-/// footer reused with its left slot flipped. Reads <see cref="App.History"/>; raises events the host
-/// (<see cref="PlayerView"/>) turns into opens, a close, or Settings navigation.</summary>
+/// <summary>History grid and list share one query, day grouping and command surface.</summary>
 public sealed partial class HistoryView : UserControl
 {
     /// <summary>A request to play a history row: resume from the saved position, or restart from 0.</summary>
@@ -29,6 +25,7 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler<OpenRequest>? OpenRequested;
     public event EventHandler? CloseRequested;
     public event EventHandler? SettingsRequested;
+    public event EventHandler? PrivacySettingsRequested;
     public event EventHandler<string>? ToastRequested;
 
     private readonly HistoryService _history = App.History;
@@ -42,9 +39,15 @@ public sealed partial class HistoryView : UserControl
     {
         InitializeComponent();
         KeyDown += OnViewKeyDown;
+        SizeChanged += (_, _) => UpdateLayoutMode();
+        App.Settings.Changed += UpdateRetention;
         // Reflect out-of-band history changes (Settings "Clear history" / retention prune) while open.
         _history.Changed += OnHistoryChanged;
-        Unloaded += (_, _) => _history.Changed -= OnHistoryChanged; // shared instance outlives the view
+        Unloaded += (_, _) =>
+        {
+            _history.Changed -= OnHistoryChanged;
+            App.Settings.Changed -= UpdateRetention;
+        };
     }
 
     private void OnHistoryChanged()
@@ -61,7 +64,7 @@ public sealed partial class HistoryView : UserControl
         SearchBox.Text = string.Empty;
         _suppressSearch = false;
         _query = string.Empty;
-        SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
+        UpdateRetention();
 
         _allRows.Clear();
         DateTime now = DateTime.Now;
@@ -82,9 +85,8 @@ public sealed partial class HistoryView : UserControl
             };
             if (!string.IsNullOrEmpty(rec.PosterPath) && File.Exists(rec.PosterPath))
             {
-                // Decode to ~thumbnail size, not the poster's native frame size — a long history would
-                // otherwise hold hundreds of full-res bitmaps for 64px rows.
-                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: 128); }
+                // Limit memory even when a large history uses the grid layout.
+                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: 320); }
                 catch { /* unreadable poster -> gradient */ }
             }
             _allRows.Add((row, HistoryFormat.BucketFor(opened, now)));
@@ -92,9 +94,54 @@ public sealed partial class HistoryView : UserControl
 
         if (_allRows.Count > 0)
             _sawItems = true;
+        UpdateLayoutMode();
         Rebuild();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
+
+    private void UpdateRetention()
+    {
+        int days = App.Settings.Current.HistoryRetentionDays;
+        RetentionText.Text = days switch
+        {
+            0 => "Keep history forever",
+            365 => "Keep history for one year",
+            _ => $"Keep history for {days} days",
+        };
+    }
+
+    private WeakReference<FrameworkElement>? _lastItem;
+
+    private void OnRowFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement item) _lastItem = new(item);
+    }
+
+    private void OnLayoutClick(object sender, RoutedEventArgs e)
+    {
+        UpdateLayoutMode();
+        if (_lastItem is { } weak && weak.TryGetTarget(out var last))
+            DispatcherQueue.TryEnqueue(() => { if (last.IsLoaded) last.StartBringIntoView(); });
+    }
+
+    private void UpdateLayoutMode()
+    {
+        var (columns, width) = PlayerLayout.HistoryGrid(ActualWidth);
+        bool narrow = columns == 1;
+        GridMode.Visibility = Vis(!narrow && _allRows.Count > 0);
+        Grid.SetRow(SearchWrap, narrow ? 1 : 0);
+        Grid.SetColumn(SearchWrap, narrow ? 0 : 2);
+        Grid.SetColumnSpan(SearchWrap, narrow ? 4 : 1);
+        SearchWrap.Width = narrow ? double.NaN : 236;
+        bool tiles = !narrow && GridMode.IsChecked == true;
+        foreach (var item in _allRows)
+        {
+            item.Row.IsGrid = tiles;
+            item.Row.ItemWidth = tiles ? width : Math.Max(0, Math.Min(1008, ActualWidth) - 80);
+        }
+    }
+
+    private static Visibility Vis(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>Rebuild the visible groups/state for the current query without re-reading history.</summary>
     private void Rebuild()
@@ -104,7 +151,7 @@ public sealed partial class HistoryView : UserControl
 
         if (_allRows.Count == 0)
         {
-            SearchWrap.Visibility = Visibility.Collapsed;
+            SearchWrap.Visibility = GridMode.Visibility = Visibility.Collapsed;
             PrivateBanner.Visibility = Visibility.Collapsed;
             if (_sawItems)
                 ShowState("", "History cleared", "Nothing left to show. New files you open will start a fresh history.", clearButton: false);
@@ -178,7 +225,6 @@ public sealed partial class HistoryView : UserControl
         if (_suppressSearch)
             return;
         _query = SearchBox.Text;
-        SearchClear.Visibility = string.IsNullOrEmpty(_query) ? Visibility.Collapsed : Visibility.Visible;
         Rebuild();
     }
 
@@ -218,29 +264,16 @@ public sealed partial class HistoryView : UserControl
     // ---- navigation / footer ----
 
     private void OnBackClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
-    private void OnFooterLeftClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnSettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
     private void OnRetentionClick(Microsoft.UI.Xaml.Documents.Hyperlink sender, Microsoft.UI.Xaml.Documents.HyperlinkClickEventArgs args)
-        => SettingsRequested?.Invoke(this, EventArgs.Empty);
+        => PrivacySettingsRequested?.Invoke(this, EventArgs.Empty);
 
     // ---- row interaction ----
 
-    private void OnRowPointerEntered(object sender, PointerRoutedEventArgs e)
+    private void OnRowClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
-            row.Hovered = true;
-    }
-
-    private void OnRowPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
-            row.Hovered = false;
-    }
-
-    private void OnRowTapped(object sender, TappedRoutedEventArgs e)
-    {
-        if ((sender as FrameworkElement)?.DataContext is HistoryRow row)
-            OpenRequested?.Invoke(this, new OpenRequest(row.Path, FromStart: false));
+        if (sender is FrameworkElement { DataContext: HistoryRow row })
+            Open(row, fromStart: false);
     }
 
     private void OnRowContextRequested(UIElement sender, ContextRequestedEventArgs e)
@@ -257,12 +290,6 @@ public sealed partial class HistoryView : UserControl
         if (sender is FrameworkElement fe && fe.DataContext is HistoryRow row)
             ShowRowMenu(row, fe, null);
     }
-
-    /// <summary>The overflow button opens its menu via <see cref="OnRowMenuClick"/> (Click). Swallow the
-    /// Tapped that bubbles up from the same press so the row's <see cref="OnRowTapped"/> doesn't also fire and
-    /// open the file — which would dismiss the just-opened menu and make the button look like it only works on
-    /// right-click.</summary>
-    private void OnRowMenuButtonTapped(object sender, TappedRoutedEventArgs e) => e.Handled = true;
 
     /// <summary>Swallow the surface-level right-click so the player's context menu never shows over
     /// History; rows that want a menu handle ContextRequested themselves (and mark it handled first).</summary>

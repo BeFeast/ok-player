@@ -797,12 +797,11 @@ fn area_video_plane_geometry(area: &gtk::DrawingArea) -> fullscreen_toggle::Vide
 }
 
 /// The radius the rounded shell is currently drawn with, logical px, or 0
-/// when the window is square. Maximized and fullscreen windows are square:
-/// GTK sets the `maximized`/`fullscreen` style classes that switch off the
-/// stylesheet's `border-radius`, so the plane must follow them exactly (#778).
+/// when the window is square. The retained video plane must match the GTK
+/// surface in fullscreen, maximized and edge-tiled windows (#778).
 pub(crate) fn shell_corner_radius(window: &impl IsA<gtk::Window>) -> i32 {
     let window = window.as_ref();
-    if window.is_maximized() || window.is_fullscreen() {
+    if window.is_maximized() || window.is_fullscreen() || window.has_css_class("is-tiled") {
         0
     } else {
         crate::css::SHELL_CORNER_RADIUS_PX
@@ -1798,11 +1797,14 @@ pub(crate) fn connect_state_poll(
         };
         compact_mode.update(has_media, playback, &media_title);
         window_chrome.set_title(&media_title);
+        if controls.side_panel_user_visible.get() {
+            sync_panel_geometry(&window, &controls);
+        }
         if has_media {
             let lift = if chrome.is_revealed() {
                 okp_core::subtitle_lift::for_surface(
                     f64::from(window.height()),
-                    OSC_CLEARANCE_DIP,
+                    f64::from(playback_clearance(&controls)).max(OSC_CLEARANCE_DIP),
                     OSC_SUBTITLE_LIFT_PERCENT,
                 )
             } else {

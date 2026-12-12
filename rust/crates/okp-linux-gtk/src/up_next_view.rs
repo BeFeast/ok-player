@@ -91,7 +91,12 @@ impl UpNextEntry {
 
     fn tooltip(&self) -> Option<String> {
         match self {
-            Self::Pinned { item, .. } | Self::Item { item, .. } => Some(item.display_location()),
+            Self::Pinned { item, row } | Self::Item { item, row, .. } => Some(match item {
+                PlaylistItem::Local(_) => item.display_location(),
+                // A signed stream address can contain access credentials. A
+                // tooltip only needs the full title hidden by ellipsization.
+                PlaylistItem::Url(_) => row.title.clone(),
+            }),
             Self::AddFiles => Some("Append local media files to Up Next".to_owned()),
             Self::Heading(_) => None,
         }
@@ -112,8 +117,8 @@ const UP_NEXT_ROW_CLASSES: &[&str] = &[
 /// Marks a list view row whose drop target is already installed (rows are recycled).
 const WIRED_ROW_NAME: &str = "okp-up-next-row";
 
-/// Project the shared queue into Up Next rows: the pinned now-playing card, then the
-/// section heading and one row per item, or the "Add files" affordance of a short queue.
+/// Each item appears once. A single stream gets a Now Playing card and Add files.
+/// Longer queues keep the current item in place, complete with its reorder actions.
 pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> {
     let current_index = snapshot.queue_current.or_else(|| {
         snapshot.playlist.iter().position(|item| {
@@ -131,17 +136,13 @@ pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> 
         false,
     );
     let mut entries = Vec::with_capacity(queue.rows.len() + 2);
-    let pinned = queue
-        .current_index
-        .or_else(|| (queue.heading.is_none() && !queue.rows.is_empty()).then_some(0));
-    if let Some(index) = pinned {
-        entries.push(UpNextEntry::Pinned {
-            item: snapshot.playlist[index].clone(),
-            row: queue.rows[index].clone(),
-        });
-    }
-
     let Some(heading) = queue.heading else {
+        if let Some(row) = queue.rows.first() {
+            entries.push(UpNextEntry::Pinned {
+                item: snapshot.playlist[row.index].clone(),
+                row: row.clone(),
+            });
+        }
         entries.push(UpNextEntry::AddFiles);
         return entries;
     };
@@ -587,7 +588,7 @@ fn playlist_row_content(
     let is_next = entry.state == QueueRowState::Next;
     let is_behind = entry.state == QueueRowState::Behind;
 
-    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row_box.set_hexpand(true);
 
     // A fixed-width lane keeps the now/next badge or queue number in a single
@@ -637,10 +638,10 @@ fn playlist_row_content(
 
     let actions = playlist_actions_menu(entry, can_move_down, has_peers, Rc::clone(state));
 
-    row_box.append(&drag_handle);
     row_box.append(&lane);
     row_box.append(&icon);
     row_box.append(&title);
+    row_box.append(&drag_handle);
     row_box.append(&actions);
     row_box
 }

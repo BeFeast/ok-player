@@ -33,7 +33,7 @@ pub const fn companion_window_policy(kind: CompanionWindowKind) -> CompanionWind
             retain_on_close: true,
             parent_input_enabled: true,
             minimum_size: WindowSize {
-                width: 760,
+                width: 360,
                 height: 480,
             },
             natural_size: WindowSize {
@@ -168,6 +168,18 @@ mod tests {
                 width: 1280,
                 height: 852,
             }
+        );
+    }
+
+    #[test]
+    fn settings_accepts_the_width_of_a_narrow_tile() {
+        let requested = WindowSize {
+            width: 525,
+            height: 660,
+        };
+        assert_eq!(
+            companion_window_size(CompanionWindowKind::Settings, Some(requested), WORK_AREA),
+            requested,
         );
     }
 

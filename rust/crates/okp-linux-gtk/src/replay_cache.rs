@@ -66,6 +66,10 @@ impl ReplayCacheRuntime {
         self.cache.is_downloading()
     }
 
+    pub(crate) fn preview_path(&self, url: &str, selector: Option<&str>) -> Option<PathBuf> {
+        self.cache.preview_path(url, selector)
+    }
+
     pub(crate) fn offer_stream(
         &mut self,
         url: String,
@@ -354,6 +358,33 @@ mod tests {
             .complete_download(staging, DownloadedMedia::new(media, 8).unwrap(), 1)
             .unwrap()
             .path
+    }
+
+    #[test]
+    fn chapter_previews_accept_only_the_matching_complete_public_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://youtu.be/0123456789a";
+        let format = Some("best");
+        let path = complete(&root.path().join("replay-cache"), url, format);
+        let mut runtime = ReplayCacheRuntime::without_tool_for_tests(root.path().to_owned());
+        drop(runtime.history_replay(url, format, true, false).unwrap());
+        assert_eq!(runtime.preview_path(url, format).as_ref(), Some(&path));
+        assert!(runtime.preview_path(url, Some("worst")).is_none());
+        assert!(
+            runtime
+                .preview_path("https://youtu.be/1123456789a", format)
+                .is_none()
+        );
+        runtime.set_private(true);
+        assert!(runtime.preview_path(url, format).is_none());
+        runtime.set_private(false);
+        runtime.set_enabled(false);
+        assert!(runtime.preview_path(url, format).is_none());
+        runtime.set_enabled(true);
+        assert!(runtime.preview_path(url, format).is_some());
+        runtime.clear().unwrap();
+        assert!(!path.exists(), "previews do not pin files against Clear");
+        assert!(runtime.preview_path(url, format).is_none());
     }
 
     #[test]

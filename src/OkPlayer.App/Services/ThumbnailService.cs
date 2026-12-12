@@ -154,8 +154,8 @@ public sealed class ThumbnailService : IDisposable
                 _seekPending = false; // a late restart must not complete the next caller's wait
             }
 
-            if (!restarted)
-                return null;          // frame not ready in time — don't cache a stale frame; allow retry
+            if (!restarted || _disposed || gen != _generation || isStale?.Invoke() == true)
+                return null;          // a source or privacy change can occur during the seek
 
             mpv.Command("screenshot-to-file", file, "video");
             if (!File.Exists(file))

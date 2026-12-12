@@ -1,28 +1,8 @@
 #!/usr/bin/env bash
-# Visual smoke guard for the PRD §14 narrow-width acceptance (issue #235): the
-# OSC bar and side panel can crowd at small window widths, so text/buttons must
-# not clip or overlap. This script loads real media (to hide the welcome surface
-# and give a clean dark video plane), opens the Up Next side panel (which pins
-# the OSC visible for the duration), resizes the window down to a narrow floor
-# where the side panel still fits without clipping, and asserts on regions that
-# the OSC controls and side-panel rows render without clipping and that the
-# panel does not slide down over the bar. Guards use regions and derived layout
-# boundaries rather than any exact decorative pixel.
-#
-# Needs real media plus a window resize, which is why it is tracked separately
-# from the preview-fixture smokes. The smoke uses a long dark H.264 stream so the
-# delayed capture cannot outlive the video track and accidentally measure the
-# idle surface. A near-black maximum in an OSC control band means a control was
-# clipped or covered by the panel; a bright maximum means the white icon glyph
-# drew.
-#
-# Readiness is a published condition, not a sleep (#704). The shell reports every
-# plane's rectangle under OKP_DEBUG_INTERACTIONS (#690), so this waits until the
-# app has published a settled record at the narrow width with the OSC and the
-# side panel in it, and then re-captures a bounded number of times: layout being
-# done is not the same fact as the X server having painted it, and a capture of
-# an unpainted window used to read as a layout failure. Every rejected capture is
-# kept next to the accepted one so a failure carries its own evidence.
+# PRD §14 narrow-width acceptance (#235). Pin Up Next over a real file,
+# shrink the player and check the mapped hit targets in the same settled GTK
+# geometry record. The screenshot is the visual baseline. Opening More proves
+# the independent transport row remains clickable below the panel.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -78,11 +58,7 @@ export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export LIBGL_ALWAYS_SOFTWARE=1
 
-# Narrow floor the window is resized to. Well below the default 1120x680 (so the
-# narrow-width surface is actually exercised) but wide enough that the side panel
-# (316 px) still fits without its rows clipping off the left edge — the
-# acceptance is "side-panel rows do not clip", so the floor must stay just clear
-# of the panel's own minimum.
+# Below the breakpoint where the panel fills the tile between the two insets.
 NARROW_WIDTH=480
 NARROW_HEIGHT=540
 
@@ -279,40 +255,27 @@ if (( width < 400 )); then
   exit 1
 fi
 
-# The OSC bar lives at the bottom (valign End, 18 px margins, ~50 px tall); its
-# interior row sits roughly at y = height-66 .. height-18.
-osc_top=$((height - 66))
-osc_h=$((height - 18 - osc_top))
-
-# The side panel is anchored flush to the right at the canonical 316 px width,
-# so its horizontal extent is [width-316, width].
-panel_left=$((width - 316))
-panel_right=$width
-panel_w=$((panel_right - panel_left))
-panel_bottom=$((height - 80))
-
-if (( panel_left < 0 || panel_right > width || panel_bottom > osc_top - 12 )); then
-  echo "derived narrow layout overlaps: panel=[${panel_left},${panel_right}] bottom=${panel_bottom}, osc-top=${osc_top}" >&2
+# The pill and the panel must fit independently. The OSC revealer also
+# contains a non-interactive gradient, so use the actual pill rectangle.
+for part in osc-pill-0 osc-play-0 osc-next-0 osc-volume-0 osc-overflow-0 osc-timeline-0 \
+            osc-chapters-0 panel-tab-0 panel-tab-1 panel-close-0; do
+  if ! plane_is_current "$part"; then
+    echo "$part is missing from the settled layout" >&2
+    exit 1
+  fi
+done
+osc_top="$(geometry_field osc-pill-0 local-y)"
+panel_left="$(geometry_field side-panel local-x)"
+panel_top="$(geometry_field side-panel local-y)"
+panel_right=$((panel_left + $(geometry_field side-panel w)))
+panel_bottom=$((panel_top + $(geometry_field side-panel h)))
+if (( panel_left < 0 || panel_right > width || panel_top < 42 || panel_bottom > osc_top - 12 )); then
+  echo "narrow layout overlaps: panel=[${panel_left},${panel_right}] bottom=${panel_bottom}, osc-top=${osc_top}" >&2
   exit 1
 fi
 
-left_w=$((panel_left - 20))
-panel_header_x=$((panel_left + 28))
-panel_header_w=$((panel_right - panel_header_x))
-# Overflow entry (issue #328): the adaptive OSC folds lower-priority controls
-# into the `…` menu, keeping the overflow entry as the final in-flow action at
-# the far right; a dark seam must separate it from its neighbour.
-#
-# Both the entry and the seam are read from the rectangles the bar publishes,
-# not computed from the window width. The bar spends two levers as the window
-# narrows - gaps 16->8 and pill inset 14->8 (#730) - so an offset measured from
-# the right edge lands on a glyph rather than in the gap at exactly the widths
-# this smoke exercises, and then reports a missing seam that is really a
-# mis-aimed crop.
-#
-# The record publishes window-local `local-x` and `w` (not `x`/`width`, which are
-# screen coordinates), and the planes are indexed - `osc-overflow-0`. The capture
-# below is `import -window`, so window-local is the frame the crops need.
+# The nearest visible neighbour of More belongs to the same transport
+# row. The scrubber and both clocks now occupy a separate row.
 overflow_x="$(geometry_field osc-overflow-0 local-x)"
 overflow_w="$(geometry_field osc-overflow-0 w)"
 if [[ -z "$overflow_x" || -z "$overflow_w" ]]; then
@@ -323,7 +286,8 @@ fi
 # The seam is the gap the bar actually left: from the right edge of the nearest
 # control left of the overflow entry to the entry itself, sampled in the middle.
 neighbour_right=0
-for plane in osc-play-0 osc-timeline-0 osc-volume-0 osc-slot-0; do
+for plane in osc-play-0 osc-volume-0 osc-next-0 osc-chapters-0 osc-screenshot-0 osc-fullscreen-0; do
+  [[ "$(geometry_field "$plane" seq)" == "$(geometry_field window seq)" ]] || continue
   nx="$(geometry_field "$plane" local-x)"
   nw="$(geometry_field "$plane" w)"
   [[ -n "$nx" && -n "$nw" ]] || continue
@@ -349,101 +313,44 @@ fi
 seam_x=$(( neighbour_right + (gap - seam_w) / 2 ))
 echo "overflow=${overflow_x}+${overflow_w} neighbour-right=${neighbour_right} gap=${gap}px seam=${seam_x}+${seam_w}"
 
-# --- The narrow-width acceptance, over one capture ----------------------------
-#
-# Prints the measured metrics and returns 0 when the capture satisfies every
-# region guard; otherwise prints the first violated guard and returns 1. Every
-# threshold and message here is the acceptance itself — only *which* capture it
-# reads changed (#704).
+# Retry an incomplete X11 capture or a mid-resize record. Use each
+# widget's allocation and targetability, independent of icon color.
 evaluate_capture() {
-  local image="$1"
-  local osc_mean left_max panel_osc_max panel_max overflow_max seam_max
-
-  # The unified OSC is one continuous elevated surface. Its full-width region
-  # must be visibly separated from the near-black video plane without relying on
-  # a single corner/background color.
-  osc_mean="$(
-    magick "$image" \
-      -crop "$((width - 28))x${osc_h}+14+${osc_top}" \
-      -colorspace gray \
-      -format '%[fx:mean]' info:
-  )"
-  if ! awk -v mean="$osc_mean" 'BEGIN { exit !(mean > 0.055) }'; then
-    echo "OSC surface lacks contrast at narrow width: mean=${osc_mean}"
+  local image="$1" part x y w h seq
+  seq="$(geometry_field window seq)"
+  if [[ "$(magick identify -format '%wx%h' "$image")" != "${width}x${height}" ]]; then
+    echo "capture does not cover the resized window"
     return 1
   fi
-
-  # Left controls not clipped: the primary group (open + transport) sits at the
-  # far left of the bar, left of the side panel. A bright glyph there means the
-  # leftmost controls drew and were not squeezed off-screen.
-  left_max="$(
-    magick "$image" \
-      -crop ${left_w}x${osc_h}+20+${osc_top} \
-      -colorspace gray \
-      -format '%[fx:maxima]' info:
-  )"
-  if ! awk -v max="$left_max" 'BEGIN { exit !(max > 0.4) }'; then
-    echo "OSC left controls clipped at narrow width: maxima=${left_max}"
+  for part in osc-volume-0 osc-play-0 osc-chapters-0 osc-overflow-0 osc-timeline-0 \
+              panel-tab-0 panel-tab-1 panel-close-0; do
+    if [[ "$(geometry_field "$part" seq)" != "$seq" || "$(geometry_field "$part" interactive)" != 1 ]]; then
+      echo "$part is absent or not targetable"
+      return 1
+    fi
+    x="$(geometry_field "$part" local-x)"
+    y="$(geometry_field "$part" local-y)"
+    w="$(geometry_field "$part" w)"
+    h="$(geometry_field "$part" h)"
+    if (( w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width || y + h > height )); then
+      echo "$part clipped at $x $y $w $h"
+      return 1
+    fi
+    if [[ "$part" == panel-* ]]; then
+      if (( x < panel_left || y < panel_top || x + w > panel_right || y + h > panel_bottom )); then
+        echo "$part clipped by its panel"
+        return 1
+      fi
+    elif (( y < osc_top )); then
+      echo "$part protrudes above the bar"
+      return 1
+    fi
+  done
+  if [[ "$(geometry_field window seq)" != "$seq" ]]; then
+    echo "geometry changed during capture"
     return 1
   fi
-
-  # No panel-over-OSC overlap: the side panel renders above the bar (z-order)
-  # with an 80 px bottom inset, so the OSC controls in the panel's horizontal
-  # extent stay visible. If that margin regresses the panel slides over the bar
-  # and dims/covers these glyphs — so this same band guards the overlap. It also
-  # catches the controls being clipped out of the panel's horizontal extent.
-  panel_osc_max="$(
-    magick "$image" \
-      -crop ${panel_w}x${osc_h}+${panel_left}+${osc_top} \
-      -colorspace gray \
-      -format '%[fx:maxima]' info:
-  )"
-  if ! awk -v max="$panel_osc_max" 'BEGIN { exit !(max > 0.4) }'; then
-    echo "OSC controls covered by side panel or clipped at narrow width: maxima=${panel_osc_max}"
-    return 1
-  fi
-
-  # Side-panel rows not clipped: the panel header (title + tabs) sits at the
-  # top-right of the panel. A bright maximum there means the panel rows rendered
-  # and were not squeezed off-screen by the narrow width.
-  panel_max="$(
-    magick "$image" \
-      -crop ${panel_header_w}x76+${panel_header_x}+44 \
-      -colorspace gray \
-      -format '%[fx:maxima]' info:
-  )"
-  if ! awk -v max="$panel_max" 'BEGIN { exit !(max > 0.5) }'; then
-    echo "side panel rows clipped at narrow width: maxima=${panel_max}"
-    return 1
-  fi
-
-  # Overflow entry reachable and unobstructed at narrow width: it must render a
-  # bright glyph (not be clipped) and must not share bounds with its neighbour —
-  # a dark seam separates them.
-  overflow_max="$(
-    magick "$image" \
-      -crop ${overflow_w}x${osc_h}+${overflow_x}+${osc_top} \
-      -colorspace gray \
-      -format '%[fx:maxima]' info:
-  )"
-  if ! awk -v max="$overflow_max" 'BEGIN { exit !(max > 0.4) }'; then
-    echo "overflow entry clipped or occluded at narrow width: maxima=${overflow_max}"
-    return 1
-  fi
-  seam_max="$(
-    magick "$image" \
-      -crop ${seam_w}x${osc_h}+${seam_x}+${osc_top} \
-      -colorspace gray \
-      -format '%[fx:maxima]' info:
-  )"
-  if ! awk -v max="$seam_max" 'BEGIN { exit !(max < 0.35) }'; then
-    echo "no disjoint seam left of the overflow entry (neighbour shares bounds): maxima=${seam_max}"
-    return 1
-  fi
-
-  printf 'osc-mean=%s osc-left=%s osc-panel=%s panel=%s\n' \
-    "$osc_mean" "$left_max" "$panel_osc_max" "$panel_max"
-  printf 'overflow-glyph=%s overflow-seam=%s\n' "$overflow_max" "$seam_max"
+  printf 'panel-bottom=%s osc-top=%s overflow-gap=%s\n' "$panel_bottom" "$osc_top" "$gap"
 }
 
 : >"$OUT_DIR/capture-attempts.txt"
@@ -487,6 +394,20 @@ cp "$accepted" "$OUT_DIR/narrow.png"
 echo "narrow floor: ${width}x${height}"
 echo "capture attempts: ${attempt}"
 printf '%s\n' "$metrics"
+
+overflow_y="$(geometry_field osc-overflow-0 local-y)"
+overflow_h="$(geometry_field osc-overflow-0 h)"
+xdotool mousemove --window "$window_id" "$((overflow_x + overflow_w / 2))" "$((overflow_y + overflow_h / 2))" click 1
+for _ in {1..20}; do
+  if grep -q 'interaction: player-command-menu-fit surface=More ' "$OUT_DIR/app.log"; then
+    break
+  fi
+  sleep 0.1
+done
+grep -q 'interaction: player-command-menu-fit surface=More ' "$OUT_DIR/app.log" || {
+  echo "More did not open from its published position" >&2
+  exit 1
+}
 SMOKE
 session_status=$?
 set -e

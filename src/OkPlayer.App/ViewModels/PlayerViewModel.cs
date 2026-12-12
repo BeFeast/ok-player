@@ -254,6 +254,7 @@ public partial class PlayerViewModel : ObservableObject
         // so the stale last video frame stays on screen behind the new audio track.
         VideoWidth = 0;
         VideoHeight = 0;
+        MediaTitle = string.Empty;
         _nfoTitle = null; // a .nfo title belongs only to its file; the view re-resolves it per open (async)
         CurrentChapterIndex = -1;
         _fileChapters = new();
@@ -291,7 +292,6 @@ public partial class PlayerViewModel : ObservableObject
             MediaTitle = string.Empty;
             _nfoTitle = null; // so a late media-title after the failure can't restore the dead file's .nfo title
             LoadFailed?.Invoke();
-            ToastRequested?.Invoke("Couldn't play this file");
         });
     }
 
@@ -327,7 +327,7 @@ public partial class PlayerViewModel : ObservableObject
                 case "volume": if (value is double vo) Volume = vo; break;
                 case "mute": if (value is bool mu) IsMuted = mu; break;
                 case "speed": if (value is double sp) Speed = sp; break;
-                case "media-title": MediaTitle = _nfoTitle ?? value as string ?? string.Empty; break;
+                case "media-title": MediaTitle = _nfoTitle ?? PlayerText.Title(value as string); break;
                 case "metadata": MetadataChanged?.Invoke(); break; // tags changed (or arrived late) — see the event
                 case "sub-delay": if (value is double sd) SubDelayMs = (int)System.Math.Round(sd * 1000); break;
                 case "sub-scale": if (value is double ss) SubScale = ss; break;

@@ -358,7 +358,7 @@ fn media_info_preview_tab() -> MediaInfoTab {
 fn media_info_scroller(content: &gtk::Box) -> gtk::ScrolledWindow {
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-media-info-scroller");
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroller.set_propagate_natural_width(false);
     scroller.set_propagate_natural_height(true);
     scroller.set_hexpand(true);

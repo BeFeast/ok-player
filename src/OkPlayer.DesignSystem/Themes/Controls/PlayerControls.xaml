@@ -5,6 +5,20 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
+    <DataTemplate x:Key="OkBrandMark">
+        <Viewbox Stretch="Uniform">
+            <Canvas Width="124" Height="96">
+                <Rectangle Canvas.Left="14" Canvas.Top="43.5" Width="5.5" Height="9" RadiusX="3" RadiusY="3" Fill="{ThemeResource OkAccentBrush}" Opacity=".10" />
+                <Rectangle Canvas.Left="22" Canvas.Top="41" Width="5.5" Height="14" RadiusX="3" RadiusY="3" Fill="{ThemeResource OkAccentBrush}" Opacity=".18" />
+                <Rectangle Canvas.Left="31" Canvas.Top="38" Width="5.5" Height="20" RadiusX="3" RadiusY="3" Fill="{ThemeResource OkAccentBrush}" Opacity=".30" />
+                <Rectangle Canvas.Left="40.5" Canvas.Top="34" Width="5.5" Height="28" RadiusX="3" RadiusY="3" Fill="{ThemeResource OkAccentBrush}" Opacity=".44" />
+                <Rectangle Canvas.Left="51" Canvas.Top="30" Width="5.5" Height="36" RadiusX="3" RadiusY="3" Fill="{ThemeResource OkAccentBrush}" Opacity=".62" />
+                <Path Data="M64 22 L108 48 L64 74 Z" Fill="{ThemeResource OkAccentBrush}"
+                      Stroke="{ThemeResource OkAccentBrush}" StrokeThickness="6" StrokeLineJoin="Round" />
+            </Canvas>
+        </Viewbox>
+    </DataTemplate>
+
     <!-- OSC icon button: transparent, white glyph, subtle hover fill. -->
     <Style x:Key="OkOscIconButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="Transparent" />
@@ -57,7 +71,6 @@
 
     <!-- Context / overflow menu surface — light popover material per the design (radius 9, padded, comfortable width). -->
     <Style x:Key="OkMenuFlyoutPresenterStyle" TargetType="MenuFlyoutPresenter">
-        <Setter Property="Background" Value="{ThemeResource OkPopoverBrush}" />
         <Setter Property="BorderBrush" Value="{ThemeResource OkCardStrokeBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="9" />
@@ -68,6 +81,8 @@
 
     <!-- Tight OSC button hosting a vector (Viewbox/Path) icon — matches the design's compact icon row. -->
     <Style x:Key="OkOscSvgButtonStyle" TargetType="Button">
+        <Setter Property="Width" Value="40" />
+        <Setter Property="Height" Value="40" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="White" />
         <Setter Property="Padding" Value="6" />
@@ -105,7 +120,6 @@
 
     <!-- Popover container (subtitle/audio/speed switchers) — off-video Mica-ish surface. -->
     <Style x:Key="OkPopoverFlyoutStyle" TargetType="FlyoutPresenter">
-        <Setter Property="Background" Value="{ThemeResource OkPopoverBrush}" />
         <Setter Property="CornerRadius" Value="11" />
         <Setter Property="Padding" Value="6" />
         <Setter Property="BorderThickness" Value="1" />

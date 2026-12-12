@@ -4,6 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-track-popovers-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
@@ -37,6 +38,7 @@ if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp -extension G
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
+source "$OKP_OSC_TARGET_HELPER"
 
 BINARY="$1"
 FIXTURE="$2"
@@ -85,15 +87,10 @@ popup_window() {
 }
 
 capture() {
-  local shot="$1" substrate="$2" popover="$3" anchor_x="$4" requested_width="$5"
-  local preview_state="${6:-}"
-  local click_button="${7:-1}"
-  local anchor_y="${8:-630}"
-  local verify_anchor="${9:-yes}"
-  local query="${10:-}"
-  local target_width="${11:-1120}"
-  local target_height="${12:-680}"
-  local narrow_fixture="${13:-no}"
+  local shot="$1" substrate="$2" popover="$3" requested_width="$4"
+  local preview_state="${5:-}" query="${6:-}"
+  local target_width="${7:-1120}" target_height="${8:-680}"
+  local anchor_x anchor_y click_button=1 verify_anchor=yes
   local state_dir="$OUT_DIR/state-$shot"
   local config_dir="$OUT_DIR/config-$shot"
   mkdir -p "$state_dir" "$config_dir/ok-player"
@@ -101,6 +98,7 @@ capture() {
     >"$config_dir/ok-player/settings.json"
 
   local env_args=(
+    "OKP_DEBUG_INTERACTIONS=1"
     "XDG_STATE_HOME=$state_dir"
     "XDG_CONFIG_HOME=$config_dir"
     "OKP_GTK_THEME_PREVIEW=$([[ "$substrate" == dark ]] && echo dark || echo light)"
@@ -118,12 +116,7 @@ capture() {
     env_args+=("OKP_COMMAND_SEARCH_QUERY=$query")
   fi
 
-  local launch_env=(env)
-  local app_args=()
-  if [[ "$target_width" == 1120 && "$target_height" == 680 || "$narrow_fixture" == yes ]]; then
-    app_args+=("$FIXTURE")
-  fi
-  "${launch_env[@]}" "${env_args[@]}" timeout 20s "$BINARY" "${app_args[@]}" \
+  env "${env_args[@]}" timeout 20s "$BINARY" "$FIXTURE" \
     >"$OUT_DIR/$shot-app.log" 2>&1 &
   app_pid=$!
 
@@ -152,7 +145,7 @@ capture() {
     sleep 1
   fi
   xdotool key --clearmodifiers space
-  xdotool mousemove --window "$window_id" 560 340
+  xdotool mousemove --window "$window_id" "$((target_width / 2))" "$((target_height / 2))"
   sleep 1
 
   xwininfo -id "$window_id" >"$OUT_DIR/$shot-window.xwininfo"
@@ -165,6 +158,19 @@ capture() {
     exit 1
   fi
 
+  if [[ "$popover" == context ]]; then
+    anchor_x=$((window_width / 2))
+    anchor_y=$((window_height / 2))
+    click_button=3
+    verify_anchor=no
+  else
+    local control="$popover"
+    if [[ "$popover" == more ]]; then
+      control=overflow
+      verify_anchor=no
+    fi
+    read -r anchor_x anchor_y < <(osc_target "$OUT_DIR/$shot-app.log" "$control")
+  fi
   xdotool mousemove --window "$window_id" "$anchor_x" "$anchor_y" click "$click_button"
   sleep 1
   import -window root "$OUT_DIR/$shot-window.png"
@@ -202,7 +208,7 @@ capture() {
   material_mean="$(magick "$OUT_DIR/$shot-popover.png" -colorspace gray -format '%[fx:mean]' info:)"
   edge_mean="$(magick "$OUT_DIR/$shot-popover.png" -colorspace gray -edge 1 -format '%[fx:mean]' info:)"
   local material_ok
-  if [[ "$substrate" == dark && ( "$popover" == more || "$popover" == context ) ]]; then
+  if [[ "$substrate" == dark ]]; then
     material_ok="$(awk -v mean="$material_mean" -v edge="$edge_mean" 'BEGIN {print (mean > 0.08 && mean < 0.45 && edge > 0.003) ? "yes" : "no"}')"
   else
     material_ok="$(awk -v mean="$material_mean" -v edge="$edge_mean" 'BEGIN {print (mean > 0.72 && edge > 0.003) ? "yes" : "no"}')"
@@ -251,38 +257,38 @@ capture() {
 capture_set="${OKP_COMMAND_CAPTURE_SET:-all}"
 
 if [[ "${OKP_COMMAND_SURFACES_ONLY:-0}" != 1 && "$capture_set" == subtitles ]]; then
-  capture subtitle-srt-selected-dark dark subtitles 822 262 subtitle-srt-selected
+  capture subtitle-srt-selected-dark dark subtitles 262 subtitle-srt-selected
 fi
 
 if [[ "${OKP_COMMAND_SURFACES_ONLY:-0}" != 1 && "$capture_set" == all ]]; then
-  capture subtitle-srt-selected-dark dark subtitles 822 262 subtitle-srt-selected
+  capture subtitle-srt-selected-dark dark subtitles 262 subtitle-srt-selected
   for substrate in bright dark; do
-    capture "speed-selected-$substrate" "$substrate" speed 749 120
-    capture "subtitle-selected-$substrate" "$substrate" subtitles 822 262 subtitle-selected
-    capture "audio-selected-$substrate" "$substrate" audio 874 248 audio-selected
+    capture "speed-selected-$substrate" "$substrate" speed 120
+    capture "subtitle-selected-$substrate" "$substrate" subtitles 262 subtitle-selected
+    capture "audio-selected-$substrate" "$substrate" audio 248 audio-selected
   done
-  capture subtitle-empty-dark dark subtitles 822 262 subtitle-empty
-  capture subtitle-searchable-dark dark subtitles 822 262 subtitle-searchable
-  capture audio-empty-dark dark audio 874 248 audio-empty
+  capture subtitle-empty-dark dark subtitles 262 subtitle-empty
+  capture subtitle-searchable-dark dark subtitles 262 subtitle-searchable
+  capture audio-empty-dark dark audio 248 audio-empty
 fi
 
 if [[ "$capture_set" == all || "$capture_set" == more ]]; then
   for substrate in bright dark; do
-    capture "more-$substrate" "$substrate" more 1072 340 "" 1 630 no
+    capture "more-$substrate" "$substrate" more 340 ""
   done
-  capture more-disabled-bright bright more 1072 340 more-disabled 1 630 no
-  capture more-search-window-dark dark more 1072 340 "" 1 630 no window
-  capture more-no-results-light bright more 1072 340 "" 1 630 no zzz-no-command
+  capture more-disabled-bright bright more 340 more-disabled
+  capture more-search-window-dark dark more 340 "" window
+  capture more-no-results-light bright more 340 "" zzz-no-command
 fi
 # Right-click is a second presentation of the same command registry, geometry,
 # search, and action dispatcher.
 if [[ "$capture_set" == all || "$capture_set" == context ]]; then
-  capture context-right-click-bright bright context 560 340 "" 3 340 no
-  capture context-search-window-dark dark context 560 340 "" 3 340 no window
-  capture context-no-results-light bright context 560 340 "" 3 340 no zzz-no-command
+  capture context-right-click-bright bright context 340 ""
+  capture context-search-window-dark dark context 340 "" window
+  capture context-no-results-light bright context 340 "" zzz-no-command
 fi
 if [[ "$capture_set" == all || "$capture_set" == narrow ]]; then
-  capture more-narrow-light bright more 432 340 "" 1 220 no "" 480 270 yes
+  capture more-narrow-light bright more 340 "" "" 480 270
 fi
 
 kill "$wm_pid" 2>/dev/null || true

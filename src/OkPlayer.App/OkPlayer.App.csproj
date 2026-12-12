@@ -106,6 +106,29 @@
           SkipUnchangedFiles="true" />
   </Target>
 
+  <!-- This bridge uses the existing video engine's metadata. Leave live-mpv
+       disabled so it cannot open another player or require an import library.
+       A .NET-only development machine keeps the text and seekable timestamps. -->
+  <Target Name="BuildChapterFrameBridge" BeforeTargets="AssignTargetPaths"
+          Condition="'$(OS)' == 'Windows_NT' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_RustWorkspace>$(MSBuildProjectDirectory)\..\..\rust</_RustWorkspace>
+      <_ChapterBridge>$(_RustWorkspace)\target\x86_64-pc-windows-msvc\release\okp_ffi.dll</_ChapterBridge>
+    </PropertyGroup>
+    <Exec Command="where.exe cargo.exe" IgnoreExitCode="true" StandardOutputImportance="Low"
+          StandardErrorImportance="Low">
+      <Output TaskParameter="ExitCode" PropertyName="_CargoProbeExitCode" />
+    </Exec>
+    <Exec Condition="'$(_CargoProbeExitCode)' == '0'" WorkingDirectory="$(_RustWorkspace)"
+          Command="cargo build --locked --release -p okp-ffi --target x86_64-pc-windows-msvc --target-dir target" />
+    <Message Condition="'$(_CargoProbeExitCode)' != '0'" Importance="High"
+             Text="Cargo is unavailable. Building with text-only online chapters." />
+    <ItemGroup Condition="'$(_CargoProbeExitCode)' == '0'">
+      <Content Include="$(_ChapterBridge)" Link="okp_ffi.dll"
+               CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
   <!-- Bundle the libmpv engine next to the exe (fetched into native/, gitignored).
        Conditional so a clone without the native binaries still builds (it just fails at
        runtime with a clear DllNotFound until you run the fetch script). -->
@@ -124,6 +147,8 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <!-- ship the icon next to the exe too so AppWindow.SetIcon can set the window/taskbar icon at runtime -->
+    <Content Include="..\..\macos\Resources\WelcomeIcon.png" Link="Assets\WelcomeIcon.png"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\OkPlayer.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

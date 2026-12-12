@@ -104,10 +104,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 400;
         }
 
-        .okp-window-media-icon {
-            color: rgba(255, 255, 255, 0.90);
-        }
-
         .okp-window-media-title {
             color: rgba(255, 255, 255, 0.95);
             font-size: 12.5px;
@@ -360,190 +356,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-size: 11.5px;
         }
 
-        .okp-welcome-scroller,
-        .okp-welcome-scroller > viewport {
-            background: transparent;
-        }
-
-        .okp-welcome-first-run,
-        .okp-welcome-private {
-            min-width: 320px;
-        }
-
-        /* One Continue-watching card, which is the widest thing on this surface that cannot
-         * be reflowed - everything else wraps or ellipsizes. A wider floor than that is a
-         * minimum window width in disguise: the canvas gets it allocated inside a narrower
-         * window and the overflow is cropped rather than compressed (#716). */
-        .okp-welcome-recents {
-            min-width: 194px;
-        }
-
-        .okp-welcome-recents-heading {
-            min-height: 48px;
-        }
-
-        .okp-recents-mark {
-            margin-top: 2px;
-        }
-
-        .okp-welcome-recents-title {
-            color: rgba(255, 255, 255, 0.97);
-            font-size: 30px;
-            font-weight: 760;
-        }
-
-        .okp-welcome-recents-subtitle {
-            margin-top: 6px;
-            color: rgba(255, 255, 255, 0.70);
-            font-size: 13.5px;
-        }
-
-        .okp-recents-shelf {
-            margin-top: 18px;
-        }
-
-        .okp-recents-shelf > flowboxchild {
-            padding: 0;
-            border: none;
-            background: transparent;
-        }
-
-        button.okp-recent-card {
-            min-width: 194px;
-            padding: 0;
-            border: none;
-            border-radius: 8px;
-            background: transparent;
-            box-shadow: none;
-            color: rgba(255, 255, 255, 0.94);
-        }
-
-        button.okp-recent-card:hover {
-            background: rgba(255, 255, 255, 0.055);
-        }
-
-        button.okp-recent-card:focus-visible {
-            outline: none;
-            box-shadow: 0 0 0 2px alpha(@okp_dark_focus, 0.58);
-        }
-
-        .okp-history-thumbnail {
-            border-radius: 8px;
-            background: rgba(255, 255, 255, 0.05);
-        }
-
-        .okp-history-thumbnail-placeholder {
-            border-radius: 8px;
-            background: linear-gradient(135deg, @okp_dark_surface_raised, @okp_dark_surface);
-            border: 1px solid rgba(255, 255, 255, 0.07);
-        }
-
-        .okp-history-thumbnail-icon {
-            color: rgba(255, 255, 255, 0.30);
-        }
-
-        .okp-history-thumbnail-picture {
-            border-radius: 8px;
-        }
-
-        progressbar.okp-recent-progress {
-            min-height: 4px;
-            margin: 0;
-        }
-
-        progressbar.okp-recent-progress trough {
-            min-height: 4px;
-            border: none;
-            border-radius: 0 0 8px 8px;
-            background: rgba(255, 255, 255, 0.24);
-        }
-
-        progressbar.okp-recent-progress progress {
-            min-width: 0;
-            min-height: 4px;
-            border: none;
-            border-radius: 0 0 0 8px;
-            background: @okp_dark_accent;
-        }
-
-        .okp-recent-time-left {
-            padding: 3px 7px;
-            border-radius: 5px;
-            background: rgba(0, 0, 0, 0.72);
-            color: #ffffff;
-            font-size: 10px;
-            font-weight: 700;
-        }
-
-        .okp-recent-title {
-            margin-top: 8px;
-            color: rgba(255, 255, 255, 0.94);
-            font-size: 13px;
-            font-weight: 650;
-        }
-
-        .okp-recent-location {
-            margin-top: 2px;
-            color: rgba(255, 255, 255, 0.60);
-            font-size: 11px;
-        }
-
-        .okp-recent-context {
-            margin-top: 3px;
-            color: rgba(255, 255, 255, 0.68);
-            font-size: 11px;
-        }
-
-        .okp-welcome-footer {
-            min-height: 38px;
-            margin-top: 18px;
-            padding-top: 10px;
-            border-top: 1px solid rgba(255, 255, 255, 0.08);
-        }
-
-        button.okp-welcome-footer-button {
-            min-height: 30px;
-            padding: 4px 7px;
-            border: none;
-            border-radius: 7px;
-            background: transparent;
-            box-shadow: none;
-            color: rgba(255, 255, 255, 0.62);
-        }
-
-        button.okp-welcome-footer-button:hover {
-            background: rgba(255, 255, 255, 0.08);
-            color: rgba(255, 255, 255, 0.90);
-        }
-
-        .okp-welcome-footer-status {
-            color: rgba(255, 255, 255, 0.54);
-            font-size: 11px;
-        }
-
-        .okp-welcome-private-icon {
-            margin-bottom: 12px;
-            color: alpha(@okp_dark_link, 0.88);
-        }
-
-        .okp-welcome-private-title {
-            color: rgba(255, 255, 255, 0.96);
-            font-size: 22px;
-            font-weight: 740;
-        }
-
-        .okp-welcome-private-body {
-            margin-top: 8px;
-            margin-bottom: 20px;
-            color: rgba(255, 255, 255, 0.56);
-            font-size: 13px;
-            line-height: 1.45;
-        }
-
-        .okp-welcome-private .okp-empty-actions {
-            margin-top: 12px;
-        }
-
         .okp-history-page {
             background: transparent;
         }
@@ -679,17 +491,13 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-idle-canvas {
-            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
-        }
-
         .okp-idle-canvas.is-light {
-            background: linear-gradient(135deg, @okp_light_canvas, @okp_light_surface_raised);
+            background: mix(#fafafa, @okp_light_canvas, 0.2);
             color: @okp_light_text;
         }
 
         .okp-idle-canvas.is-dark {
-            background: linear-gradient(135deg, @okp_dark_surface, @okp_dark_canvas);
+            background: mix(#18191b, @okp_dark_canvas, 0.12);
             color: rgba(255, 255, 255, 0.94);
         }
 
@@ -705,9 +513,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-height: 34px;
             padding-left: 15px;
         }
-
-        .is-light .okp-idle-titlebar-mark { color: @okp_light_accent; }
-        .is-dark .okp-idle-titlebar-mark { color: @okp_dark_link; }
 
         .okp-idle-titlebar-text {
             font-size: 12.5px;
@@ -725,161 +530,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-brand-tile {
+        .okp-welcome-brand-tile {
             padding: 0;
             border-radius: 11px;
             background: transparent;
             box-shadow: 0 8px 22px alpha(@okp_light_accent, 0.24);
         }
-
-        .okp-welcome-first-run {
-            padding: 34px 24px;
-        }
-
-        .okp-welcome-brand-tile { margin-bottom: 13px; }
-
-        .okp-first-run-title {
-            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
-            font-size: 17px;
-            font-weight: 600;
-        }
-
-        .is-light .okp-first-run-title { color: @okp_light_text; }
-        .is-dark .okp-first-run-title { color: rgba(255, 255, 255, 0.94); }
-
-        .okp-first-run-copy {
-            margin-top: 5px;
-            font-size: 12.5px;
-        }
-
-        .is-light .okp-first-run-copy { color: rgba(0, 0, 0, 0.52); }
-        .is-dark .okp-first-run-copy { color: rgba(255, 255, 255, 0.58); }
-
-        button.okp-first-run-drop-target,
-        button.okp-welcome-drop-target {
-            border: 1.5px dashed rgba(128, 128, 128, 0.48);
-            box-shadow: none;
-        }
-
-        button.okp-first-run-drop-target {
-            min-width: 280px;
-            min-height: 70px;
-            margin-top: 13px;
-            padding: 12px 16px;
-            border-radius: 10px;
-        }
-
-        /* The welcome drop target is allocated explicitly by the action row, so its width
-         * at the canonical desktop layout comes from that allocation and not from this
-         * floor. Keeping the first-run target's 280px here instead would make this button
-         * the widest thing on the idle canvas and put a 378px floor under the whole window
-         * - wider than a portrait fit on a 1366x768 laptop, which is how the canvas came to
-         * be cropped inside its own window (#716). */
-        button.okp-welcome-drop-target {
-            min-width: 148px;
-            min-height: 82px;
-            padding: 0 16px;
-            border-radius: 9px;
-        }
-
-        .is-light button.okp-first-run-drop-target,
-        .is-light button.okp-welcome-drop-target {
-            background: rgba(255, 255, 255, 0.52);
-            color: rgba(0, 0, 0, 0.56);
-        }
-
-        .is-dark button.okp-first-run-drop-target,
-        .is-dark button.okp-welcome-drop-target {
-            background: rgba(255, 255, 255, 0.035);
-            color: rgba(255, 255, 255, 0.58);
-        }
-
-        .okp-empty-surface.is-drop-target button.okp-first-run-drop-target,
-        .okp-empty-surface.is-drop-target button.okp-welcome-drop-target {
-            border-color: @okp_dark_accent;
-            background: alpha(@okp_dark_accent, 0.12);
-        }
-
-        .okp-drop-primary {
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-
-        .is-light .okp-first-run-drop-target .okp-drop-primary { color: @okp_light_link; }
-        .is-dark .okp-first-run-drop-target .okp-drop-primary { color: @okp_dark_link; }
-
-        .okp-drop-secondary {
-            font-size: 11px;
-        }
-
-        .okp-welcome-recents {
-            padding: 34px 32px 0;
-        }
-
-        .okp-welcome-recents-title {
-            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
-            font-size: 30px;
-            font-weight: 600;
-            letter-spacing: 0;
-        }
-
-        .is-light .okp-welcome-recents-title { color: @okp_light_text; }
-        .is-dark .okp-welcome-recents-title { color: rgba(255, 255, 255, 0.94); }
-
-        .okp-welcome-recents-subtitle {
-            margin-top: 6px;
-            font-size: 13.5px;
-        }
-
-        .is-light .okp-welcome-recents-subtitle { color: rgba(0, 0, 0, 0.52); }
-        .is-dark .okp-welcome-recents-subtitle { color: rgba(255, 255, 255, 0.58); }
-
-        .okp-recents-shelf {
-            margin-top: 20px;
-        }
-
-        .okp-recents-shelf > flowboxchild {
-            padding: 0;
-            border: none;
-            background: transparent;
-        }
-
-        button.okp-recent-card {
-            min-width: 194px;
-            padding: 0;
-            border: none;
-            border-radius: 8px;
-            background: transparent;
-            box-shadow: none;
-        }
-
-        button.okp-recents-history-button {
-            min-width: 36px;
-            min-height: 36px;
-            padding: 0;
-            border: none;
-            border-radius: 18px;
-            box-shadow: none;
-        }
-
-        .is-light button.okp-recents-history-button {
-            background: rgba(0, 0, 0, 0.045);
-            color: rgba(0, 0, 0, 0.52);
-        }
-
-        .is-dark button.okp-recents-history-button {
-            background: rgba(255, 255, 255, 0.055);
-            color: rgba(255, 255, 255, 0.58);
-        }
-
-        .is-light button.okp-recents-history-button:hover { background: rgba(0, 0, 0, 0.08); }
-        .is-dark button.okp-recents-history-button:hover { background: rgba(255, 255, 255, 0.10); }
-
-        .is-light button.okp-recent-card { color: @okp_light_text; }
-        .is-dark button.okp-recent-card { color: rgba(255, 255, 255, 0.94); }
-
-        .is-light button.okp-recent-card:hover { background: rgba(0, 0, 0, 0.045); }
-        .is-dark button.okp-recent-card:hover { background: rgba(255, 255, 255, 0.055); }
 
         .okp-history-thumbnail { border-radius: 8px; }
 
@@ -915,79 +571,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         progressbar.okp-recent-progress progress,
         progressbar.okp-history-thumb-progress progress {
-            min-width: 0;
+            margin: 0;
+            min-width: 2px;
             min-height: 4px;
             border: none;
             background: @okp_dark_accent;
-        }
-
-        .okp-recent-time-left {
-            padding: 2px 6px;
-            border-radius: 5px;
-            background: rgba(0, 0, 0, 0.58);
-            color: #ffffff;
-            font-size: 10px;
-            font-weight: 600;
-        }
-
-        .okp-recent-title {
-            margin-top: 9px;
-            font-size: 13px;
-            font-weight: 500;
-        }
-
-        .is-light .okp-recent-title { color: @okp_light_text; }
-        .is-dark .okp-recent-title { color: rgba(255, 255, 255, 0.92); }
-
-        .okp-recent-location {
-            margin-top: 2px;
-            font-size: 11.5px;
-        }
-
-        .is-light .okp-recent-location { color: rgba(0, 0, 0, 0.46); }
-        .is-dark .okp-recent-location { color: rgba(255, 255, 255, 0.48); }
-
-        .okp-welcome-action-row {
-            margin-top: 24px;
-        }
-
-        .okp-welcome-action-column {
-            min-width: 132px;
-            min-height: 84px;
-        }
-
-        button.okp-idle-primary-button,
-        button.okp-idle-secondary-button {
-            min-height: 36px;
-            padding: 0 12px;
-            border-radius: 7px;
-            box-shadow: none;
-            font-size: 12.5px;
-            font-weight: 600;
-        }
-
-        button.okp-idle-primary-button {
-            background: @okp_light_accent;
-            border: 1px solid @okp_light_accent;
-            color: @okp_light_on_accent;
-        }
-
-        button.okp-idle-primary-button:hover { background: @okp_light_accent_hover; }
-
-        .is-light button.okp-idle-secondary-button {
-            background: rgba(0, 0, 0, 0.045);
-            border: 1px solid rgba(0, 0, 0, 0.08);
-            color: @okp_light_text;
-        }
-
-        .is-dark button.okp-idle-secondary-button {
-            background: rgba(255, 255, 255, 0.055);
-            border: 1px solid rgba(255, 255, 255, 0.09);
-            color: rgba(255, 255, 255, 0.90);
-        }
-
-        .okp-welcome-private {
-            padding: 36px 24px;
         }
 
         .okp-private-hero-icon { color: @okp_dark_link; }
@@ -1009,36 +597,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-private-actions { margin-top: 20px; }
 
-        .okp-idle-footer {
-            min-height: 42px;
-            padding: 0 24px;
-            border-top: 1px solid rgba(128, 128, 128, 0.18);
-        }
-
-        button.okp-idle-footer-button {
-            min-height: 30px;
-            padding: 4px 7px;
-            border: none;
-            border-radius: 7px;
-            background: transparent;
-            box-shadow: none;
-        }
-
-        .is-light button.okp-idle-footer-button { color: rgba(0, 0, 0, 0.52); }
-        .is-dark button.okp-idle-footer-button { color: rgba(255, 255, 255, 0.56); }
-        .is-light button.okp-idle-footer-button:hover { background: rgba(0, 0, 0, 0.05); }
-        .is-dark button.okp-idle-footer-button:hover { background: rgba(255, 255, 255, 0.06); }
-
-        .okp-idle-footer-status {
-            font-size: 11px;
-        }
-
-        .is-light .okp-idle-footer-status { color: rgba(0, 0, 0, 0.40); }
-        .is-dark .okp-idle-footer-status { color: rgba(255, 255, 255, 0.42); }
-        .okp-idle-footer-status:not(.is-private) { color: @okp_light_accent; }
-
         .okp-history-page {
-            padding: 30px 26px 40px;
+            padding: 26px 18px 28px;
         }
 
         .okp-history-header { min-height: 44px; }
@@ -1179,10 +739,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .is-light .okp-history-row-location,
         .is-light .okp-history-row-when,
-        .is-light .okp-history-barely-label { color: rgba(0, 0, 0, 0.42); }
+        .is-light .okp-history-barely-label { color: rgba(0, 0, 0, 0.62); }
         .is-dark .okp-history-row-location,
         .is-dark .okp-history-row-when,
-        .is-dark .okp-history-barely-label { color: rgba(255, 255, 255, 0.42); }
+        .is-dark .okp-history-barely-label { color: rgba(255, 255, 255, 0.67); }
 
         .okp-history-progress-label { color: @okp_light_accent; font-weight: 600; }
 
@@ -4844,7 +4404,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-light .okp-welcome-private-icon { color: alpha(@okp_light_link, 0.88); }
         .is-light .okp-history-row-progress-label { color: alpha(@okp_light_link, 0.86); }
         .is-light .okp-private-hero-icon { color: @okp_light_accent; }
-        .is-dark .okp-idle-footer-status:not(.is-private),
         .is-dark .okp-history-progress-label,
         .is-dark .okp-history-state-icon-wrap { color: @okp_dark_link; }
 
@@ -4869,7 +4428,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
 /// The complete application stylesheet: the colour roles generated from
 /// brand/palette.json, followed by the rules that name them.
 pub(crate) fn stylesheet() -> String {
-    format!("{}{OKP_STYLESHEET}", palette::css_definitions())
+    format!(
+        "{}{OKP_STYLESHEET}{}{}",
+        palette::css_definitions(),
+        include_str!("desktop.css"),
+        include_str!("playback.css")
+    )
 }
 
 pub(crate) fn install_css() {
@@ -5060,43 +4624,6 @@ mod tests {
         assert_ne!(video, value("okp_dark_canvas"));
         assert_ne!(value("okp_light_canvas"), value("okp_light_surface"));
         assert_ne!(value("okp_dark_canvas"), value("okp_dark_surface"));
-    }
-
-    #[test]
-    fn canonical_idle_and_history_geometry_stays_pinned() {
-        for geometry in [
-            "min-height: 34px;",
-            "min-width: 280px;",
-            "min-width: 194px;",
-            "min-width: 36px;",
-            "min-height: 82px;",
-            "min-height: 84px;",
-            "font-size: 30px;",
-            "font-size: 13.5px;",
-            "min-width: 64px;",
-            "min-height: 36px;",
-            "min-height: 4px;",
-            "border-radius: 8px;",
-        ] {
-            assert!(
-                OKP_STYLESHEET.contains(geometry),
-                "canonical idle/history geometry missing `{geometry}`"
-            );
-        }
-        assert!(OKP_STYLESHEET.contains(".okp-idle-canvas.is-light"));
-        assert!(OKP_STYLESHEET.contains(".okp-idle-canvas.is-dark"));
-        assert!(OKP_STYLESHEET.contains(".okp-idle-canvas.is-preview-substrate"));
-        assert!(OKP_STYLESHEET.contains(".okp-idle-footer"));
-        assert!(OKP_STYLESHEET.contains(".okp-history-bucket"));
-        assert!(OKP_STYLESHEET.contains("padding: 34px 32px 0;"));
-        assert!(OKP_STYLESHEET.contains("margin-top: 20px;"));
-        assert!(OKP_STYLESHEET.contains("margin-top: 24px;"));
-        assert!(OKP_STYLESHEET.contains("button.okp-recents-history-button"));
-        assert!(OKP_STYLESHEET.contains("border-radius: 18px;"));
-        assert!(OKP_STYLESHEET.contains(".okp-welcome-action-column"));
-        assert!(OKP_STYLESHEET.contains("min-width: 132px;"));
-        assert!(OKP_STYLESHEET.contains("padding: 0 12px;"));
-        assert!(OKP_STYLESHEET.contains("padding: 0 16px;"));
     }
 
     #[test]

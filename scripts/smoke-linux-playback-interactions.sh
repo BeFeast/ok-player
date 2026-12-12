@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
@@ -33,6 +34,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
+source "$OKP_OSC_TARGET_HELPER"
 
 BINARY="$1"
 FIXTURE="$2"
@@ -83,7 +85,8 @@ awk -v value="$paused_bottom_max" 'BEGIN { exit !(value > 0.50) }' || {
 }
 
 # The trailing label is a real click target and toggles remaining -> total.
-xdotool mousemove --window "$window_id" 610 638 click 1
+read -r x y < <(osc_target "$OUT_DIR/app.log" duration)
+xdotool mousemove --window "$window_id" "$x" "$y" click 1
 sleep 1
 grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
   echo "time label click did not toggle to total" >&2
@@ -93,10 +96,13 @@ grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
 # Seek and panel actions live above the GLArea. They must not schedule a video
 # click while remaining functional targets of their own.
 commits_before="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-xdotool mousemove --window "$window_id" 400 638 click 1
-xdotool mousemove --window "$window_id" 914 638 click 1
+read -r x y < <(osc_target "$OUT_DIR/app.log" timeline)
+xdotool mousemove --window "$window_id" "$x" "$y" click 1
+read -r x y < <(osc_target "$OUT_DIR/app.log" chapters)
+xdotool mousemove --window "$window_id" "$x" "$y" click 1
 sleep 1
-xdotool mousemove --window "$window_id" 914 638 click 1
+read -r x y < <(osc_target "$OUT_DIR/app.log" chapters)
+xdotool mousemove --window "$window_id" "$x" "$y" click 1
 sleep 1
 commits_after="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before" == "$commits_after" ]] || {
@@ -174,7 +180,8 @@ fi
 
 # The canonical pin is a real EWMH above-state action on X11.
 import -window "$window_id" "$OUT_DIR/always-on-top-off.png"
-xdotool mousemove --window "$window_id" 959 21 click 1
+read -r x y < <(player_geometry "$OUT_DIR/app.log" window-pin-0 0.5)
+xdotool mousemove --window "$window_id" "$x" "$y" click 1
 sleep 1
 xprop -id "$window_id" _NET_WM_STATE >"$OUT_DIR/window-state.txt"
 grep -q '_NET_WM_STATE_ABOVE' "$OUT_DIR/window-state.txt" || {

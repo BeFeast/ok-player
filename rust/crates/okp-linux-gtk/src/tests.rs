@@ -404,80 +404,14 @@ fn about_channel_separates_linux_release_track_from_version() {
 
 #[test]
 fn launcher_identity_resolves_without_replacing_the_about_illustration() {
-    // Welcome, MPRIS, and desktop packaging share the launcher mark. About is
-    // deliberately bespoke: five graduated frame ticks resolve into playback.
+    // Welcome, MPRIS, and desktop packaging share the launcher mark. About retains
+    // the same five graduated frame ticks in the current theme.
     let path = app_icon_path().expect("shared app icon should resolve");
     assert!(path.is_file(), "resolved icon path should exist: {path:?}");
     assert_eq!(
         path.file_name().and_then(|name| name.to_str()),
         Some("com.befeast.okplayer.svg")
     );
-    assert_eq!(ABOUT_FRAME_TICKS.len(), 5);
-    assert_eq!(ABOUT_FRAME_TICK_OPACITY, [0.10, 0.18, 0.30, 0.44, 0.62]);
-}
-
-#[test]
-fn linux_identity_preserves_launcher_tile_and_separate_about_illustration() {
-    let packaging = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux");
-    let icon = fs::read_to_string(packaging.join("com.befeast.okplayer.svg"))
-        .expect("shared app icon should be readable");
-    assert!(icon.contains("<rect"));
-    assert!(icon.contains("#15a89d"));
-    assert!(icon.contains("cx=\"46\" cy=\"48\" r=\"33\""));
-    assert!(icon.contains("x=\"92\" y=\"12\" width=\"15\" height=\"72\" rx=\"4\""));
-    assert!(icon.contains("M111 14 L111 82 L161 48 Z"));
-    assert!(!icon.contains("<text"));
-
-    let fixed_icons = packaging.join("icons/hicolor");
-    for (size, expected_path, expected_transform, forbidden_shape) in [
-        (
-            64,
-            "M111 13 L111 83 L162 48 Z",
-            "translate(11 20.5454545) scale(0.2386363636)",
-            "M9 7 L9 17",
-        ),
-        (
-            48,
-            "M111 12 L111 84 L163 48 Z",
-            "translate(8.4166667 15.5) scale(0.1770833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            32,
-            "M111 11 L111 85 L164 48 Z",
-            "translate(5.9166667 10.5) scale(0.1145833333)",
-            "M9 7 L9 17",
-        ),
-        (
-            24,
-            "M9 7 L9 17 L17 12 Z",
-            "translate(4.5 4.5) scale(0.625)",
-            "<circle",
-        ),
-        (
-            16,
-            "M9 7 L9 17 L16 12 Z",
-            "translate(3 3) scale(0.4166666667)",
-            "<circle",
-        ),
-    ] {
-        let icon = fs::read_to_string(
-            fixed_icons
-                .join(format!("{size}x{size}/apps"))
-                .join("com.befeast.okplayer.svg"),
-        )
-        .expect("fixed-size app icon should be readable");
-        assert!(icon.contains(expected_path), "wrong {size}px icon variant");
-        assert!(
-            icon.contains(expected_transform),
-            "wrong {size}px optical fit"
-        );
-        assert!(
-            !icon.contains(forbidden_shape),
-            "forbidden geometry in {size}px icon"
-        );
-        assert!(!icon.contains("<text"), "{size}px icon uses a font glyph");
-    }
     assert_eq!(ABOUT_FRAME_TICKS.len(), 5);
     assert_eq!(ABOUT_FRAME_TICK_OPACITY, [0.10, 0.18, 0.30, 0.44, 0.62]);
 }
@@ -837,31 +771,6 @@ fn real_velopack_pack_resolves_candidate_channel_artifact_identities() {
 }
 
 #[test]
-fn gtk_identity_uses_vector_widgets_instead_of_host_font_marks() {
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let history = fs::read_to_string(source.join("history_view.rs"))
-        .expect("history view source should be readable");
-    let window =
-        fs::read_to_string(source.join("window.rs")).expect("window source should be readable");
-    let branding =
-        fs::read_to_string(source.join("branding.rs")).expect("branding source should be readable");
-
-    assert!(history.contains("launcher_brand_tile(48"));
-    assert!(history.contains("canonical_brand_mark(20, 11"));
-    assert!(!history.contains("gtk::Label::new(Some(\"▶\"))"));
-    assert!(!history.contains("gtk::Label::new(Some(\"OK\"))"));
-    assert!(window.contains("canonical_brand_mark(20, 11"));
-    assert!(!window.contains("okp-media-playback-start-symbolic"));
-    assert!(branding.contains("full_mark_for_icon_size"));
-    assert!(branding.contains("CANONICAL_FULL_MARK"));
-    assert!(branding.contains("draw_launcher_brand_tile"));
-    assert!(branding.contains("cairo::LinearGradient::new"));
-    assert!(branding.contains("gdk::MemoryTexture::new"));
-    assert!(branding.contains("gtk::Picture::for_paintable"));
-    assert!(window.contains("apply_gtk_theme_preview();"));
-}
-
-#[test]
 fn volume_and_audio_track_actions_use_distinct_icon_identities() {
     let controls = include_str!("controls.rs");
 
@@ -952,37 +861,76 @@ fn settings_stays_in_the_width_safe_bottom_more_menu() {
 }
 
 #[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
-    let osc = include_str!("osc_bar.rs");
-    let controls = include_str!("controls.rs");
-    let css = include_str!("css.rs");
-
-    // The bar reports the floor at the compact metrics as its horizontal
-    // minimum - the narrowest row it can actually honour - so a narrow window
-    // hands it the real allocation instead of forcing back a minimum it cannot
-    // lay out inside and clipping the trailing controls (#729).
-    assert!(osc.contains("osc_overflow::compact_floor_width(&slots)"));
-    assert!(osc.contains("osc_overflow::plan(&slots, width, SPACING"));
-    // Collapsed controls are unmapped: not painted, focusable, or hit-testable.
-    assert!(osc.contains("child.set_child_visible(false)"));
-    // The row mirrors for right-to-left locales, keeping the layout RTL-safe.
-    assert!(osc.contains("gtk::TextDirection::Rtl"));
-    // The overflow entry is the final in-flow action, not a floating overlay.
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(controls.contains("bar.set_collapsed_sink("));
-    // The custom container owns the pill inset, so the `.okp-controls` CSS
-    // padding is zeroed to avoid double-insetting the controls.
-    let controls_block = css
-        .split_once(".okp-controls {")
-        .expect("controls pill block")
-        .1
-        .split_once('}')
-        .expect("controls pill block close")
-        .0;
-    assert!(controls_block.contains("padding: 0;"));
-    assert!(!controls_block.contains("padding: 7px 14px;"));
-    assert!(osc.contains("pub(crate) const PAD_HORIZONTAL: i32 = 14;"));
-    assert!(osc.contains("pub(crate) const PAD_VERTICAL: i32 = 7;"));
+    use okp_core::osc_overflow::OscControlId::*;
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let controls = build_controls(
+            &window,
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(PlayerState::default())),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+            Rc::new(StatusToast::new()),
+            Rc::new(ChromeVisibility::new()),
+        );
+        let overlay = controls_bar(&controls);
+        window.set_child(Some(&overlay));
+        window.set_default_size(1120, 360);
+        window.present();
+        for (width, direction) in [
+            (1120, gtk::TextDirection::Ltr),
+            (440, gtk::TextDirection::Ltr),
+            (381, gtk::TextDirection::Rtl),
+        ] {
+            controls
+                .play_button
+                .parent()
+                .unwrap()
+                .set_direction(direction);
+            window.set_default_size(width, 360);
+            settle_main_loop(20);
+            let rect = |widget: &gtk::Widget| {
+                assert!(
+                    widget.is_mapped(),
+                    "unmapped control {:?}",
+                    widget.css_classes()
+                );
+                let bounds = widget.compute_bounds(&overlay).unwrap();
+                assert!(
+                    bounds.x() >= 0.0
+                        && bounds.x() + bounds.width() <= overlay.width() as f32 + 1.0
+                );
+                bounds
+            };
+            let play = rect(controls.play_button.upcast_ref());
+            let previous = rect(controls.previous_button.upcast_ref());
+            let next = rect(controls.next_button.upcast_ref());
+            assert!((2.0 * play.x() + play.width() - overlay.width() as f32).abs() <= 1.0);
+            assert_eq!(
+                previous.x() < play.x() && next.x() > play.x(),
+                direction == gtk::TextDirection::Ltr
+            );
+            let timeline = rect(controls.timeline.upcast_ref());
+            assert!(timeline.y() + timeline.height() <= play.y());
+            assert!(timeline.width() >= 144.0);
+            rect(controls.elapsed_label.upcast_ref());
+            rect(controls.duration_label.upcast_ref());
+            rect(controls.volume.widget().upcast_ref());
+            rect(controls.chapters_button.upcast_ref());
+            rect(controls.more_button.upcast_ref());
+            let collapsed = controls.overflow_collapsed.borrow();
+            if width == 1120 {
+                assert!(collapsed.is_empty());
+            } else {
+                assert!(collapsed.contains(&Screenshot));
+                assert!(!controls.screenshot_button.is_mapped());
+            }
+        }
+        window.close();
+    });
 }
 
 #[test]
@@ -3867,15 +3815,88 @@ fn more_and_context_menu_share_one_registry_renderer_and_dispatcher() {
 }
 
 #[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn shared_command_renderer_uses_the_curated_two_level_core_model() {
-    let source = include_str!("track_popovers.rs");
-    assert!(source.contains("player_commands::PLAYER_COMMAND_MENU_TOP_LEVEL"));
-    assert!(source.contains("PlayerCommandMenuEntry::Command(id)"));
-    assert!(source.contains("PlayerCommandMenuEntry::Submenu(page)"));
-    assert!(source.contains("PlayerCommandMenuEntry::Separator"));
-    assert!(source.contains("page.commands()"));
-    assert!(source.contains("close-media-top-level=true"));
-    assert!(source.contains("OKP_ASSERT_COMMAND_MENU_FIT"));
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let menu = gtk::MenuButton::new();
+        window.set_child(Some(&menu));
+        window.set_default_size(440, 280);
+        window.present();
+        let state = Rc::new(RefCell::new(PlayerState {
+            current_file: Some(PathBuf::from("sample.mkv")),
+            ..PlayerState::default()
+        }));
+        let reach = PlayerCommandReach {
+            play: gtk::Button::from_icon_name("okp-media-playback-pause-symbolic"),
+            screenshot: gtk::Button::new(),
+            fullscreen: gtk::Button::new(),
+            chapters: gtk::Button::new(),
+            window_bounds: Rc::new(RefCell::new(None)),
+        };
+        for (kind, surface) in [
+            (PlayerPopoverKind::More, PlayerCommandSurface::More),
+            (
+                PlayerPopoverKind::AdvancedCommands,
+                PlayerCommandSurface::ContextMenu,
+            ),
+        ] {
+            let popover = gtk::Popover::new();
+            prepare_track_popover(&popover, kind);
+            menu.set_popover(Some(&popover));
+            populate_command_popover(
+                &popover,
+                &window,
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+                &reach,
+                surface,
+            );
+            menu.popup();
+            settle_main_loop(20);
+            let home = popover.child().unwrap();
+            let quick = descendants_with_class(&home, "okp-quick-command");
+            assert_eq!(quick.len(), 3);
+            assert_eq!(row_labels(&quick[0]), ["Pause"]);
+            assert_eq!(row_labels(&quick[1]), ["Subtitles"]);
+            assert_eq!(row_labels(&quick[2]), ["Audio"]);
+            assert!(row_labels(&home).iter().any(|label| label == "Close Media"));
+            let submenus = descendants_with_class(&home, "okp-command-submenu-row");
+            assert_eq!(submenus.len(), 4);
+            submenus[0]
+                .downcast_ref::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(
+                row_labels(&home)
+                    .iter()
+                    .any(|label| label == "Aspect ratio: Auto")
+            );
+            descendants_with_class(&home, "okp-command-back-row")[0]
+                .downcast_ref::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert_eq!(
+                descendants_with_class(&home, "okp-command-submenu-row").len(),
+                4
+            );
+
+            let search = find_descendant::<gtk::Entry>(&home).unwrap();
+            search.set_text("playback speed");
+            search.emit_activate();
+            let picker = popover.child().unwrap();
+            assert_ne!(picker, home);
+            let back = find_descendant::<gtk::Button>(&picker).unwrap();
+            assert_eq!(row_labels(back.upcast_ref()), ["All commands"]);
+            back.emit_clicked();
+            assert_eq!(popover.child().as_ref(), Some(&home));
+            assert_eq!(search.text().as_str(), "playback speed");
+            menu.popdown();
+            settle_main_loop(10);
+        }
+        window.close();
+    });
 }
 
 #[test]
@@ -9190,6 +9211,7 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
         let toast = Rc::new(StatusToast::new());
         let modest = recent_card(
             &recents_fixture_item("Short", "Videos"),
+            false,
             Rc::clone(&state),
             Rc::clone(&toast),
         );
@@ -9200,6 +9222,7 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
         let long_location = "Season 04 - Remastered Edition \u{203a} ".repeat(12);
         let hostile = recent_card(
             &recents_fixture_item(&long_title, &long_location),
+            false,
             Rc::clone(&state),
             toast,
         );
@@ -9208,7 +9231,7 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
         let (hostile_min, hostile_natural, _, _) =
             hostile.measure(gtk::Orientation::Horizontal, -1);
 
-        // The card is a fixed tile: its natural width is its floor, and the text it holds
+        // A card gets its width from the shelf, and the text it holds
         // makes no difference to either. A shelf of these lays out on a grid; a shelf of
         // text-shaped cards is the uneven row of #702.
         assert_eq!(
@@ -9221,11 +9244,14 @@ fn a_long_title_or_path_cannot_widen_a_recents_card() {
             modest_min, modest_natural,
             "the card must ask for exactly its own width, not more"
         );
-        assert!(modest_min >= RECENT_CARD_WIDTH);
+        assert!(
+            modest_min < 90,
+            "even the smallest poster must fit the secondary column"
+        );
 
         // The mechanism the card is bounded against, shown to be real: an ellipsized label
         // still reports its whole text as its natural width, so an unbounded one inside a
-        // card would hand that width straight to the flow box.
+        // card would hand that width straight to the shelf.
         let unbounded = gtk::Label::new(Some(&long_title));
         unbounded.set_ellipsize(pango::EllipsizeMode::End);
         let (_, unbounded_natural, _, _) = unbounded.measure(gtk::Orientation::Horizontal, -1);
@@ -9540,7 +9566,7 @@ fn idle_canvas_copy_stops_setting_a_floor_under_the_window() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn the_idle_footer_gives_up_its_status_text_before_its_buttons() {
     on_gtk_thread(|| {
-        let (footer, _left, _icon, _label, status) = idle_footer_widgets();
+        let (footer, status) = idle_footer_widgets();
         let (min, natural, _, _) = footer.measure(gtk::Orientation::Horizontal, -1);
 
         assert!(
@@ -9587,33 +9613,34 @@ fn queue_row_state(entry: &UpNextEntry) -> Option<okp_session::queue::QueueRowSt
 }
 
 #[test]
-fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
+fn up_next_projects_the_playing_item_exactly_once_in_a_folder_queue() {
     use okp_session::queue::QueueRowState;
 
     let entries = up_next_entries(&folder_queue_snapshot(5000, 0));
 
-    assert_eq!(entries.len(), 5002, "card + heading + 5,000 items");
-    let UpNextEntry::Pinned { row: pinned, .. } = &entries[0] else {
-        panic!("the now-playing card leads the panel, got {:?}", entries[0]);
-    };
-    assert_eq!(pinned.title, "Clip 0000.mkv");
-    assert_eq!(pinned.state, QueueRowState::Current);
+    assert_eq!(entries.len(), 5001, "heading + 5,000 items");
     assert_eq!(
-        entries[1],
+        entries
+            .iter()
+            .filter(|entry| entry.accessible_label() == "Clip 0000.mkv, now playing")
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries[0],
         UpNextEntry::Heading("FROM THIS FOLDER · 5000".to_owned())
     );
-    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Current));
-    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Next));
-    assert_eq!(queue_row_state(&entries[4]), Some(QueueRowState::Upcoming));
-    assert_eq!(current_entry_position(&entries), Some(2));
+    assert_eq!(queue_row_state(&entries[1]), Some(QueueRowState::Current));
+    assert_eq!(queue_row_state(&entries[2]), Some(QueueRowState::Next));
+    assert_eq!(queue_row_state(&entries[3]), Some(QueueRowState::Upcoming));
+    assert_eq!(current_entry_position(&entries), Some(1));
 
-    // Activation: the playing row and the non-item rows do nothing, other rows jump.
+    // Activation: the playing row and the heading do nothing, other rows jump.
     assert!(!entries[0].is_activatable());
     assert!(!entries[1].is_activatable());
-    assert!(!entries[2].is_activatable());
-    assert!(matches!(entries[3].action(), SidePanelAction::Playlist(1)));
+    assert!(matches!(entries[2].action(), SidePanelAction::Playlist(1)));
     assert!(matches!(
-        entries[5001].action(),
+        entries[5000].action(),
         SidePanelAction::Playlist(4999)
     ));
 
@@ -9622,7 +9649,7 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
         can_move_down: first_moves_down,
         has_peers,
         ..
-    } = &entries[2]
+    } = &entries[1]
     else {
         unreachable!();
     };
@@ -9630,15 +9657,15 @@ fn up_next_projects_a_folder_queue_into_card_heading_and_one_entry_per_item() {
     let UpNextEntry::Item {
         can_move_down: last_moves_down,
         ..
-    } = &entries[5001]
+    } = &entries[5000]
     else {
         unreachable!();
     };
     assert!(!last_moves_down);
 
-    assert_eq!(entries[0].accessible_label(), "Clip 0000.mkv, now playing");
-    assert_eq!(entries[3].accessible_label(), "Clip 0001.mkv, next");
-    assert_eq!(entries[4].accessible_label(), "Clip 0002.mkv");
+    assert_eq!(entries[1].accessible_label(), "Clip 0000.mkv, now playing");
+    assert_eq!(entries[2].accessible_label(), "Clip 0001.mkv, next");
+    assert_eq!(entries[3].accessible_label(), "Clip 0002.mkv");
 }
 
 #[test]
@@ -9659,8 +9686,8 @@ fn up_next_marks_played_items_behind_the_current_one() {
         ]
         .concat()
     );
-    assert_eq!(current_entry_position(&entries), Some(6));
-    assert_eq!(entries[2].accessible_label(), "Clip 0000.mkv, played");
+    assert_eq!(current_entry_position(&entries), Some(5));
+    assert_eq!(entries[1].accessible_label(), "Clip 0000.mkv, played");
 }
 
 #[test]
@@ -9693,22 +9720,15 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         "no change, no edit"
     );
 
-    // Moving on to the next item changes the card and the old/new NOW and NEXT rows.
+    // Advancing changes only the old/new NOW and NEXT rows.
     let advanced = up_next_entries(&folder_queue_snapshot(5000, 1));
     assert_eq!(
         entry_splices(&before, &advanced),
-        vec![
-            EntrySplice {
-                position: 0,
-                removed: 1,
-                added: 0..1,
-            },
-            EntrySplice {
-                position: 2,
-                removed: 3,
-                added: 2..5,
-            },
-        ]
+        vec![EntrySplice {
+            position: 1,
+            removed: 3,
+            added: 1..4,
+        }]
     );
 
     // A grown queue updates the heading and the former last row, then appends.
@@ -9717,14 +9737,14 @@ fn up_next_splices_only_the_rows_a_playlist_change_touches() {
         entry_splices(&before, &grown),
         vec![
             EntrySplice {
-                position: 1,
+                position: 0,
                 removed: 1,
-                added: 1..2,
+                added: 0..1,
             },
             EntrySplice {
-                position: 5001,
+                position: 5000,
                 removed: 1,
-                added: 5001..5003,
+                added: 5000..5002,
             },
         ]
     );
@@ -9847,6 +9867,69 @@ fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
     None
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn chapter_frame_arrives_without_moving_the_next_chapter_or_focus() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let list = gtk::ListBox::new();
+        list.add_css_class("okp-up-next-list");
+        let chapter = ChapterRow {
+            index: 0,
+            time: 0.0,
+            title: "A long first chapter that initially uses the entire row".to_owned(),
+            time_label: "00:00".to_owned(),
+            is_current: true,
+            thumbnail: None,
+        };
+        let first = chapter_row(&chapter, None);
+        let second = chapter_row(
+            &ChapterRow {
+                index: 1,
+                time: 12.0,
+                title: "Second chapter".to_owned(),
+                time_label: "00:12".to_owned(),
+                is_current: false,
+                thumbnail: None,
+            },
+            None,
+        );
+        list.append(&first);
+        list.append(&second);
+        let window = gtk::Window::new();
+        window.set_default_size(SIDE_PANEL_WIDTH, 180);
+        window.set_child(Some(&list));
+        window.present();
+        settle_main_loop(20);
+        let picture = find_descendant::<gtk::Picture>(first.upcast_ref()).unwrap();
+        let frame = picture.parent().unwrap();
+        let title = find_descendant::<gtk::Label>(first.upcast_ref()).unwrap();
+        assert_eq!(title.text().as_str(), chapter.title);
+        assert!(!picture.is_visible());
+        assert!(!frame.is_visible());
+        assert!(find_descendant::<gtk::Image>(first.upcast_ref()).is_none());
+        assert!(second.grab_focus());
+        let position = || second.compute_bounds(&list).unwrap().y();
+        let before = (first.height(), position());
+        let initial_title_width = title.width();
+        let pixels = glib::Bytes::from_owned(vec![255u8; 320 * 180 * 4]);
+        let texture =
+            gdk::MemoryTexture::new(320, 180, gdk::MemoryFormat::R8g8b8a8, &pixels, 320 * 4);
+        picture.set_paintable(Some(&texture));
+        picture.set_visible(true);
+        settle_main_loop(20);
+        assert!(frame.is_mapped());
+        assert_eq!((picture.width(), picture.height()), (80, 45));
+        assert!(title.width() < initial_title_width);
+        assert_eq!((first.height(), position()), before);
+        assert_eq!(
+            gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+            Some(second.upcast_ref::<gtk::Widget>())
+        );
+        window.close();
+    });
+}
+
 /// A side-panel-sized window holding the Up Next list, as the player lays it out.
 fn up_next_window(state: &Rc<RefCell<PlayerState>>) -> (gtk::Window, UpNextList) {
     let list = UpNextList::new(state);
@@ -9877,19 +9960,19 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
             "UPNEXT 5000 items: model={model_len} rows={} widgets={widgets} splice={spliced:?}",
             rows.len()
         );
-        assert_eq!(model_len, 5002);
-        assert_eq!(list.len(), 5002);
-        assert_eq!(touched, 5002);
-        // A one-row-per-item list realizes 5,002 rows and ~60,000 widgets here.
+        assert_eq!(model_len, 5001);
+        assert_eq!(list.len(), 5001);
+        assert_eq!(touched, 5001);
+        // A one-row-per-item list realizes 5,001 rows and ~60,000 widgets here.
         assert!(
             !rows.is_empty() && rows.len() <= 250,
-            "the list realized {} rows for 5,002 entries",
+            "the list realized {} rows for 5,001 entries",
             rows.len()
         );
         assert!(widgets <= 4000, "the list holds {widgets} widgets");
 
         // Scrolling to the far end binds the rows there instead of growing the list.
-        list.scroll_to(5001);
+        list.scroll_to(5000);
         settle_main_loop(20);
         let rows = up_next_rows(&list);
         assert!(rows.len() <= 250, "{} rows after scrolling", rows.len());
@@ -9898,7 +9981,7 @@ fn up_next_of_five_thousand_items_realizes_rows_only_for_the_visible_part() {
                 .any(|row| row_labels(row).contains(&"Clip 4999.mkv".to_owned())),
             "the last item is on screen after scrolling to it"
         );
-        // GTK recycles the row nodes it scrolled away from (the card, the heading, the
+        // GTK recycles the row nodes it scrolled away from (the heading, the
         // playing row): every row must carry the classes of what it shows now.
         let mut queue_rows = 0;
         for row in &rows {
@@ -9953,10 +10036,17 @@ fn up_next_rows_carry_the_list_box_classes_badges_and_tooltips() {
                 .unwrap_or_else(|| panic!("no row shows {text:?}"))
         };
 
-        let card = row_with("NOW PLAYING");
-        assert!(card.has_css_class("okp-now-playing-pinned-row"));
-        assert!(card.has_css_class("is-current"));
-        assert!(!card.has_css_class("okp-up-next-row"));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.has_css_class("okp-now-playing-pinned-row"))
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row_labels(row).iter().any(|label| label == "Clip 0003.mkv"))
+                .count(),
+            1
+        );
 
         let heading = row_with("FROM THIS FOLDER · 20");
         assert!(heading.has_css_class("okp-panel-heading-row"));
@@ -10044,7 +10134,7 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
         let (window, list) = up_next_window(&state);
         list.set_entries(up_next_entries(&folder_queue_snapshot(5000, 2500)));
         let current = list.current_position().expect("a playing row");
-        assert_eq!(current, 2502);
+        assert_eq!(current, 2501);
         list.scroll_to(current);
         settle_main_loop(30);
 
@@ -10069,9 +10159,9 @@ fn up_next_keeps_its_rows_and_scroll_position_when_now_playing_moves() {
             "scroll moved from {offset} to {}",
             adjustment.value()
         );
-        assert_eq!(list.current_position(), Some(2501));
+        assert_eq!(list.current_position(), Some(2500));
         assert_eq!(
-            list.entry(2501).map(|entry| entry.accessible_label()),
+            list.entry(2500).map(|entry| entry.accessible_label()),
             Some("Clip 2499.mkv, now playing".to_owned())
         );
         window.close();
@@ -10221,7 +10311,7 @@ fn up_next_opened_on_a_playing_row_deep_in_the_queue_shows_rows_around_it() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() {
+fn up_next_enter_activates_queue_rows_but_not_the_playing_row_or_heading() {
     on_gtk_thread(|| {
         let state = Rc::new(RefCell::new(PlayerState::default()));
         let (window, list) = up_next_window(&state);
@@ -10246,15 +10336,14 @@ fn up_next_enter_activates_queue_rows_but_not_the_playing_row_card_or_heading() 
             move |row: &gtk::Widget| row_labels(row).iter().any(|label| label == text)
         };
 
-        press_enter(&shows("NOW PLAYING"));
         press_enter(&shows("FROM THIS FOLDER · 20"));
         press_enter(&shows("NOW"));
         assert!(activated.borrow().is_empty(), "{:?}", activated.borrow());
 
         press_enter(&shows("NEXT"));
         press_enter(&shows("Clip 0000.mkv"));
-        // Card, heading, then items: Clip 0004 (next) sits at 6, Clip 0000 (played) at 2.
-        assert_eq!(*activated.borrow(), vec![6, 2]);
+        // Heading, then items: Clip 0004 (next) sits at 5, Clip 0000 (played) at 1.
+        assert_eq!(*activated.borrow(), vec![5, 1]);
         let actions = activated
             .borrow()
             .iter()
@@ -10555,7 +10644,7 @@ fn a_recents_card_whose_file_is_gone_says_so_instead_of_doing_nothing() {
 
         let state = Rc::new(RefCell::new(PlayerState::default()));
         let toast = Rc::new(StatusToast::new());
-        let card = recent_card(&item, Rc::clone(&state), Rc::clone(&toast));
+        let card = recent_card(&item, true, Rc::clone(&state), Rc::clone(&toast));
         // Listed while present, then deleted before the click (another app, a rename).
         fs::remove_file(&path).expect("remove the fixture file");
 
@@ -10786,5 +10875,69 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
 
         window.close();
         drop(css);
+    });
+}
+
+#[test]
+#[ignore = "requires GTK display"]
+fn welcome_leads_with_the_last_video_and_keeps_one_history_action() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        };
+        for title in ["First", "Second", "Latest"] {
+            let file = root.path().join(format!("{title}.mkv"));
+            fs::write(&file, b"fixture").unwrap();
+            player.history.record_source_with_title(
+                &PlaylistItem::Local(file),
+                60.,
+                240.,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+        }
+        player.history.save();
+        let window = gtk::ApplicationWindow::builder().build();
+        let surface = build_empty_surface(
+            &window,
+            Rc::new(RefCell::new(player)),
+            Rc::new(StatusToast::new()),
+        );
+        window.set_child(Some(surface.widget()));
+        window.set_default_size(440, 280);
+        window.present();
+        settle_main_loop(15);
+        let canvas = surface.canvas.upcast_ref::<gtk::Widget>();
+        let cards = descendants_with_class(canvas, "okp-recent-card");
+        assert_eq!(cards.len(), 3);
+        let bounds = |w: &gtk::Widget| w.compute_bounds(canvas).unwrap();
+        let lead = bounds(&cards[0]);
+        let top = bounds(&cards[1]);
+        let bottom = bounds(&cards[2]);
+        assert!(
+            lead.width() > top.width() && lead.height() > top.height(),
+            "latest video should lead: {lead:?} and {top:?}"
+        );
+        assert!(top.x() >= lead.x() + lead.width() && top.y() == lead.y());
+        assert_eq!(bottom.x(), top.x());
+        assert!(bottom.y() >= top.y() + top.height());
+        assert_eq!(bottom.y() + bottom.height(), lead.y() + lead.height());
+        assert!(bottom.x() + bottom.width() <= 440. && bottom.y() + bottom.height() <= 280.);
+        let history = descendants_with_class(canvas, "okp-recents-history-button");
+        assert_eq!(history.len(), 1);
+        assert!(bounds(&history[0]).y() < lead.y());
+        let file = bounds(&descendants_with_class(canvas, "okp-idle-primary-button")[0]);
+        let url = bounds(&descendants_with_class(canvas, "okp-idle-secondary-button")[0]);
+        assert_eq!(file.y(), url.y());
+        assert!(url.x() >= file.x() + file.width() && url.y() + url.height() <= 280.);
+        history[0]
+            .downcast_ref::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert_eq!(surface.page.get(), IdlePage::History);
+        window.close();
     });
 }

@@ -164,7 +164,13 @@ public sealed partial class VolumeControl : UserControl
     {
         if (CapsuleBorder.ActualWidth <= 0)
             return;
-        Capsule.HorizontalOffset = (Root.ActualWidth - CapsuleBorder.ActualWidth) / 2;
+        double x = (Root.ActualWidth - CapsuleBorder.ActualWidth) / 2;
+        if (XamlRoot?.Content is UIElement client)
+        {
+            double origin = Root.TransformToVisual(client).TransformPoint(new Windows.Foundation.Point()).X;
+            x = Math.Clamp(x, 8 - origin, Math.Max(8, XamlRoot.Size.Width - CapsuleBorder.ActualWidth - 8) - origin);
+        }
+        Capsule.HorizontalOffset = x;
         Capsule.VerticalOffset = -(CapsuleBorder.ActualHeight + 10);
     }
 

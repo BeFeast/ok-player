@@ -8,38 +8,14 @@ const WELCOME_ITEM_LIMIT: usize = 3;
 const HISTORY_LOADING_MILLIS: u64 = 180;
 const HISTORY_SEARCH_THRESHOLD: usize = 5;
 
-const WELCOME_WRAPPER_WIDTH: i32 = 744;
-const WELCOME_HORIZONTAL_PADDING: i32 = 32;
-pub(crate) const RECENT_CARD_WIDTH: i32 = 194;
-const RECENT_CARD_HEIGHT: i32 = 110;
-const RECENT_SHELF_ROW_HEIGHT: i32 = 148;
-const RECENT_GAP: i32 = 14;
-const HISTORY_COLUMN_WIDTH: i32 = 48;
-const HISTORY_BUTTON_SIZE: i32 = 36;
-const HISTORY_BUTTON_INSET: i32 = (HISTORY_COLUMN_WIDTH - HISTORY_BUTTON_SIZE) / 2;
-const WELCOME_CONTENT_WIDTH: i32 = WELCOME_WRAPPER_WIDTH - 2 * WELCOME_HORIZONTAL_PADDING;
-const WELCOME_SHELF_TRAILING_SPACE: i32 = WELCOME_WRAPPER_WIDTH
-    - 2 * WELCOME_HORIZONTAL_PADDING
-    - 3 * RECENT_CARD_WIDTH
-    - HISTORY_COLUMN_WIDTH
-    - 3 * RECENT_GAP;
-const WELCOME_ACTION_COLUMN_WIDTH: i32 = 132;
-const WELCOME_ACTION_GAP: i32 = 14;
 #[cfg(test)]
-const WELCOME_DROP_TARGET_WIDTH: i32 =
-    WELCOME_CONTENT_WIDTH - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP;
-const WELCOME_ACTION_ROW_HEIGHT: i32 = 84;
-const WELCOME_ACTION_BUTTON_GAP: i32 = 8;
+pub(crate) const RECENT_CARD_WIDTH: i32 = 194;
 const HISTORY_WRAPPER_WIDTH: i32 = 792;
 const HISTORY_ROW_MIN_HEIGHT: i32 = 60;
 const HISTORY_METADATA_WIDTH: i32 = 104;
 
 fn history_page_width(viewport_width: i32) -> i32 {
     viewport_width.clamp(0, HISTORY_WRAPPER_WIDTH)
-}
-
-fn welcome_action_row_stacks(width: i32) -> bool {
-    width < WELCOME_CONTENT_WIDTH
 }
 
 /// Let a run of idle-canvas prose reflow instead of setting a floor under the window.
@@ -140,17 +116,14 @@ impl EmptySurface {
         }
         if self.model.borrow().as_ref() != Some(&welcome_model) {
             *self.model.borrow_mut() = Some(welcome_model.clone());
-            let (page, history_button) = welcome_page(
+            let page = welcome_page(
                 self.clone(),
                 parent,
                 Rc::clone(state),
                 Rc::clone(&status_toast),
                 &welcome_model,
             );
-            *self.welcome_history_button.borrow_mut() = history_button;
             replace_box_child(&self.welcome_host, &page);
-            self.footer
-                .set_visible(!matches!(welcome_model, WelcomeShelf::Empty));
         }
         self.sync_footer(state.borrow().private_session);
 
@@ -185,9 +158,6 @@ impl EmptySurface {
             return;
         }
         self.footer.set_visible(true);
-        self.footer_left_icon
-            .set_icon_name(Some("okp-go-previous-symbolic"));
-        self.footer_left_label.set_text("Continue watching");
         self.sync_footer(state.borrow().private_session);
         replace_box_child(&self.history_host, &history_loading_page());
         self.stack.set_visible_child_name("history");
@@ -215,13 +185,6 @@ impl EmptySurface {
             return;
         }
         self.stack.set_visible_child_name("welcome");
-        self.footer_left_icon
-            .set_icon_name(Some("okp-document-open-recent-symbolic"));
-        self.footer_left_label.set_text("History");
-        self.footer.set_visible(!matches!(
-            self.model.borrow().as_ref(),
-            Some(WelcomeShelf::Empty)
-        ));
     }
 
     fn sync_footer(&self, private_session: bool) {
@@ -244,147 +207,91 @@ fn welcome_page(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
     model: &WelcomeShelf,
-) -> (gtk::ScrolledWindow, Option<gtk::Button>) {
+) -> gtk::ScrolledWindow {
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-idle-scroller");
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroller.set_hexpand(true);
     scroller.set_vexpand(true);
 
-    let center = gtk::CenterBox::new();
-    center.set_hexpand(true);
-    center.set_vexpand(true);
-    let (page, history_button) = match model {
-        WelcomeShelf::Empty => (
-            first_run_welcome(parent, Rc::clone(&state), Rc::clone(&status_toast)),
-            None,
-        ),
-        WelcomeShelf::Items(items) => {
-            let (page, button) = continue_watching_welcome(
-                surface.clone(),
-                parent,
-                Rc::clone(&state),
-                Rc::clone(&status_toast),
-                items,
-            );
-            (page, Some(button))
-        }
-    };
-    center.set_center_widget(Some(&page));
-    scroller.set_child(Some(&center));
-    (scroller, history_button)
-}
-
-fn first_run_welcome(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> gtk::Box {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.add_css_class("okp-welcome-first-run");
-    content.set_halign(gtk::Align::Center);
-    content.set_valign(gtk::Align::Center);
-
-    content.append(&launcher_brand_tile(48, "okp-welcome-brand-tile"));
-    let title = gtk::Label::new(Some("Welcome to OK Player"));
-    title.add_css_class("okp-first-run-title");
-    title.set_justify(gtk::Justification::Center);
-    reflowing_copy(&title);
-    content.append(&title);
-
-    let copy = gtk::Label::new(Some("Open a file to start playing."));
-    copy.add_css_class("okp-first-run-copy");
-    copy.set_justify(gtk::Justification::Center);
-    reflowing_copy(&copy);
-    content.append(&copy);
-
-    content.append(&welcome_drop_target(parent, state, status_toast, true));
-    content
-}
-
-fn continue_watching_welcome(
-    surface: EmptySurface,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-    items: &[HistoryItem],
-) -> (gtk::Box, gtk::Button) {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.add_css_class("okp-welcome-recents");
-    content.set_halign(gtk::Align::Center);
-    content.set_valign(gtk::Align::Start);
-
-    let title = gtk::Label::new(Some("Continue watching"));
-    title.add_css_class("okp-welcome-recents-title");
-    title.set_xalign(0.0);
-    reflowing_copy(&title);
-    content.append(&title);
-    let subtitle = gtk::Label::new(Some("Pick up where you left off — or open something new."));
-    subtitle.add_css_class("okp-welcome-recents-subtitle");
-    subtitle.set_xalign(0.0);
-    reflowing_copy(&subtitle);
-    content.append(&subtitle);
-
-    let shelf = gtk::FlowBox::new();
-    shelf.add_css_class("okp-recents-shelf");
-    shelf.set_selection_mode(gtk::SelectionMode::None);
-    shelf.set_homogeneous(false);
-    shelf.set_min_children_per_line(1);
-    shelf.set_max_children_per_line(4);
-    shelf.set_column_spacing(RECENT_GAP as u32);
-    shelf.set_row_spacing(RECENT_GAP as u32);
-    // The shelf fills its column so the flow box decides the column count from the width it
-    // actually has. Sizing it to its own natural width instead would put the row at the
-    // mercy of what a given GTK reports a flow box's natural width to be, which is one
-    // column on some versions and the whole line on others. Uniform cards are guaranteed by
-    // the card itself (see `recent_card`), not by starving the box of width.
-    shelf.set_hexpand(true);
-    shelf.set_halign(gtk::Align::Fill);
-    for item in items {
-        shelf.insert(
-            &recent_card(item, Rc::clone(&state), Rc::clone(&status_toast)),
-            -1,
-        );
-    }
-    let (history_child, history_button) = recent_history_column(
-        surface.clone(),
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    page.add_css_class("okp-welcome-page");
+    page.set_hexpand(false);
+    page.set_valign(gtk::Align::Center);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.add_css_class("okp-welcome-action-row");
+    actions.append(&open_file_button(
         parent,
         Rc::clone(&state),
         Rc::clone(&status_toast),
-    );
-    shelf.insert(&history_child, -1);
-    content.append(&shelf);
+    ));
+    actions.append(&open_url_button(
+        parent,
+        Rc::clone(&state),
+        Rc::clone(&status_toast),
+    ));
 
-    let action_column = gtk::Box::new(gtk::Orientation::Vertical, WELCOME_ACTION_BUTTON_GAP);
-    action_column.add_css_class("okp-welcome-action-column");
-    action_column.set_size_request(WELCOME_ACTION_COLUMN_WIDTH, WELCOME_ACTION_ROW_HEIGHT);
-    action_column.set_hexpand(false);
-    action_column.set_halign(gtk::Align::Start);
-    let open_file = open_file_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
-    open_file.set_hexpand(true);
-    action_column.append(&open_file);
-    let open_url = open_url_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
-    open_url.set_hexpand(true);
-    action_column.append(&open_url);
-    let drop_target = welcome_drop_target(parent, state, status_toast, false);
-    drop_target.set_size_request(-1, WELCOME_ACTION_ROW_HEIGHT);
-    drop_target.set_hexpand(true);
-    let actions = WelcomeActionRow::new(&action_column, &drop_target);
-    actions.add_css_class("okp-welcome-action-row");
-    actions.set_hexpand(true);
-    actions.set_halign(gtk::Align::Fill);
-    content.append(&actions);
-    (content, history_button)
+    match model {
+        WelcomeShelf::Empty => {
+            page.set_halign(gtk::Align::Center);
+            page.append(&launcher_brand_tile(48, "okp-welcome-brand-tile"));
+            let title = gtk::Label::new(Some("OK Player"));
+            title.add_css_class("okp-first-run-title");
+            page.append(&title);
+            actions.set_halign(gtk::Align::Center);
+        }
+        WelcomeShelf::Items(items) => {
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title = gtk::Label::new(Some("Continue watching"));
+            title.add_css_class("okp-welcome-recents-title");
+            title.set_xalign(0.);
+            title.set_hexpand(true);
+            title.set_ellipsize(pango::EllipsizeMode::End);
+            heading.append(&title);
+            let history = icon_text_button("okp-document-open-recent-symbolic", "History");
+            history.add_css_class("okp-recents-history-button");
+            let parent = parent.clone();
+            let history_state = Rc::clone(&state);
+            let toast = Rc::clone(&status_toast);
+            history.connect_clicked(move |_| {
+                surface.show_history(&parent, Rc::clone(&history_state), Rc::clone(&toast));
+            });
+            heading.append(&history);
+            page.append(&heading);
+            page.append(&welcome::ResumeShelf::with_cards(
+                items.iter().enumerate().map(|(index, item)| {
+                    recent_card(
+                        item,
+                        index == 0,
+                        Rc::clone(&state),
+                        Rc::clone(&status_toast),
+                    )
+                }),
+            ));
+        }
+    }
+    page.append(&actions);
+    let drop = gtk::Label::new(Some("Drop to play"));
+    drop.set_tooltip_text(Some("Drop a file, folder or link"));
+    drop.add_css_class("okp-drop-hint");
+    drop.set_ellipsize(pango::EllipsizeMode::End);
+    if matches!(model, WelcomeShelf::Empty) {
+        page.append(&drop);
+    } else {
+        drop.set_hexpand(true);
+        drop.set_xalign(1.);
+        actions.append(&drop);
+    }
+
+    let center = gtk::CenterBox::new();
+    center.set_center_widget(Some(&page));
+    scroller.set_child(Some(&center));
+    scroller
 }
 
-/// One Continue-watching card: a fixed-width tile, never a text-shaped one.
-///
-/// Every part of the card is bounded to [`RECENT_CARD_WIDTH`] so the shelf can lay the cards
-/// out on a grid. The thumbnail is a sized frame with its poster as a non-measured overlay
-/// child, and both labels carry a Pango bound - see the comment on the title. Layout dictates
-/// the text here; the text never dictates layout (#702).
 pub(crate) fn recent_card(
     item: &HistoryItem,
+    lead: bool,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Button {
@@ -392,63 +299,47 @@ pub(crate) fn recent_card(
     button.add_css_class("okp-recent-card");
     button.set_has_frame(false);
     button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
-    // A card is exactly this wide however wide its cell turns out to be, so the row stays
-    // uniform even where the flow box has leftover width to hand out. This is the invariant
-    // the shelf's grid rests on: `scripts/smoke-linux-recents-shelf.sh` asserts it.
-    button.set_size_request(RECENT_CARD_WIDTH, -1);
-    button.set_hexpand(false);
-    // Centered rather than start-aligned inside that cell. The flow box hands every column
-    // on a line the same width, so at narrow widths - where only one column fits - a
-    // start-aligned card pushed all the leftover into one dead gutter on the right (#716).
-    // Centering shares it around the column instead, and at the canonical desktop width the
-    // line has no leftover at all, so the designed layout is unchanged.
-    button.set_halign(gtk::Align::Center);
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.set_size_request(RECENT_CARD_WIDTH, -1);
-    let thumbnail = history_thumbnail(item, RECENT_CARD_WIDTH, RECENT_CARD_HEIGHT, false);
-    let progress = gtk::ProgressBar::new();
-    progress.add_css_class("okp-recent-progress");
-    progress.set_size_request(RECENT_CARD_WIDTH, -1);
-    progress.set_fraction(item.progress);
-    progress.set_valign(gtk::Align::End);
-    progress.set_halign(gtk::Align::Fill);
-    thumbnail.add_overlay(&progress);
-    // One visual language for the state (#776): a finished card says exactly what its
-    // History row says, instead of a time-left countdown. The chip container stays the
-    // shelf's own so it remains legible over a poster.
-    let remaining = gtk::Label::new(Some(if item.state_kind == HistoryStateKind::Finished {
-        "✓ Finished"
+    let status = if item.state_kind == HistoryStateKind::Finished {
+        "Finished"
     } else {
         item.state_label.as_str()
-    }));
-    remaining.add_css_class("okp-recent-time-left");
-    remaining.set_halign(gtk::Align::End);
-    remaining.set_valign(gtk::Align::End);
-    remaining.set_margin_end(7);
-    remaining.set_margin_bottom(9);
-    thumbnail.add_overlay(&remaining);
-    content.append(&thumbnail);
-
-    let title = gtk::Label::new(Some(&item.title));
-    title.add_css_class("okp-recent-title");
-    title.set_xalign(0.0);
-    title.set_width_chars(1);
-    // An ellipsized label still reports its whole text as its natural width - the ellipsis
-    // only appears once it is allocated less - so without this Pango bound a long title, or
-    // the long path below it, would set the card's width and every card in the shelf would
-    // come out a different size (#702).
-    title.set_max_width_chars(1);
-    title.set_ellipsize(pango::EllipsizeMode::End);
-    content.append(&title);
-    let location = gtk::Label::new(Some(&item.location));
-    location.add_css_class("okp-recent-location");
-    location.set_xalign(0.0);
-    location.set_width_chars(1);
-    location.set_max_width_chars(1);
-    location.set_ellipsize(pango::EllipsizeMode::Middle);
-    content.append(&location);
-    button.set_child(Some(&content));
+    };
+    let description = format!("{}, {status}", item.title);
+    button.update_property(&[gtk::accessible::Property::Label(&description)]);
+    let poster = history_thumbnail(item, -1, -1, false);
+    let shade = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    shade.add_css_class("okp-poster-caption");
+    shade.set_valign(gtk::Align::Fill);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    text.set_valign(gtk::Align::End);
+    text.set_hexpand(true);
+    for (value, class) in [
+        (item.title.as_str(), "okp-recent-title"),
+        (status, "okp-recent-time-left"),
+    ] {
+        let label = gtk::Label::new(Some(value));
+        label.add_css_class(class);
+        label.set_xalign(0.);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        text.append(&label);
+    }
+    if lead {
+        button.add_css_class("lead");
+        let play = gtk::Image::from_icon_name("okp-media-playback-start-symbolic");
+        play.set_pixel_size(18);
+        play.set_valign(gtk::Align::End);
+        play.add_css_class("okp-resume-play");
+        shade.append(&play);
+    }
+    shade.append(&text);
+    poster.add_overlay(&shade);
+    // Draw the playback position above the gradient, once, even on finished videos.
+    let progress = gtk::ProgressBar::new();
+    progress.add_css_class("okp-recent-progress");
+    progress.set_fraction(item.progress);
+    progress.set_valign(gtk::Align::End);
+    poster.add_overlay(&progress);
+    button.set_child(Some(&poster));
 
     let source = item.source();
     button.connect_clicked(move |_| {
@@ -473,44 +364,6 @@ pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: Play
         }
         PlaylistItem::Url(url) => load_history_url(state, url),
     }
-}
-
-fn recent_history_column(
-    surface: EmptySurface,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> (gtk::FlowBoxChild, gtk::Button) {
-    let button = gtk::Button::from_icon_name("okp-go-next-symbolic");
-    button.add_css_class("okp-recents-history-button");
-    button.set_tooltip_text(Some("History"));
-    button.set_size_request(HISTORY_BUTTON_SIZE, HISTORY_BUTTON_SIZE);
-    // The round affordance keeps its own size inside the cell the shelf gives it. Filling
-    // would turn it into the cell-sized grey slab #702 reported next to the cards.
-    button.set_hexpand(false);
-    button.set_vexpand(false);
-    button.set_halign(gtk::Align::Center);
-    button.set_valign(gtk::Align::Center);
-    button.set_margin_start(HISTORY_BUTTON_INSET);
-    button.set_margin_end(HISTORY_BUTTON_INSET + WELCOME_SHELF_TRAILING_SPACE);
-    let vertical_margin = (RECENT_SHELF_ROW_HEIGHT - HISTORY_BUTTON_SIZE) / 2;
-    button.set_margin_top(vertical_margin);
-    button.set_margin_bottom(vertical_margin);
-    let button_surface = surface.clone();
-    let button_parent = parent.clone();
-    let button_state = Rc::clone(&state);
-    let button_toast = Rc::clone(&status_toast);
-    button.connect_clicked(move |_| {
-        button_surface.show_history(
-            &button_parent,
-            Rc::clone(&button_state),
-            Rc::clone(&button_toast),
-        );
-    });
-
-    let child = gtk::FlowBoxChild::new();
-    child.set_child(Some(&button));
-    (child, button)
 }
 
 fn open_file_button(
@@ -541,55 +394,10 @@ fn open_url_button(
     button
 }
 
-fn welcome_drop_target(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-    first_run: bool,
-) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class(if first_run {
-        "okp-first-run-drop-target"
-    } else {
-        "okp-welcome-drop-target"
-    });
-    button.set_has_frame(false);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    content.set_halign(gtk::Align::Center);
-    content.set_valign(gtk::Align::Center);
-    if !first_run {
-        let icon = gtk::Image::from_icon_name("okp-document-send-symbolic");
-        icon.set_pixel_size(22);
-        content.append(&icon);
-    }
-    let primary = gtk::Label::new(Some(if first_run {
-        "Open file…"
-    } else {
-        "Drop a video, folder, or link"
-    }));
-    primary.add_css_class("okp-drop-primary");
-    primary.set_justify(gtk::Justification::Center);
-    reflowing_copy(&primary);
-    content.append(&primary);
-    if first_run {
-        let secondary = gtk::Label::new(Some("or drop a file, folder, or link"));
-        secondary.add_css_class("okp-drop-secondary");
-        secondary.set_justify(gtk::Justification::Center);
-        reflowing_copy(&secondary);
-        content.append(&secondary);
-    }
-    button.set_child(Some(&content));
-    let parent = parent.clone();
-    button.connect_clicked(move |_| {
-        open_media_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast))
-    });
-    button
-}
-
 pub(crate) fn idle_titlebar() -> gtk::Box {
     let titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     titlebar.add_css_class("okp-idle-titlebar");
-    let mark = canonical_brand_mark(20, 11, "okp-idle-titlebar-mark");
+    let mark = launcher_brand_tile(20, "okp-idle-titlebar-mark");
     titlebar.append(&mark);
     let title = gtk::Label::new(Some("OK Player"));
     title.add_css_class("okp-idle-titlebar-text");
@@ -597,33 +405,21 @@ pub(crate) fn idle_titlebar() -> gtk::Box {
     titlebar
 }
 
-pub(crate) fn idle_footer_widgets() -> (gtk::Box, gtk::Button, gtk::Image, gtk::Label, gtk::Label) {
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+pub(crate) fn idle_footer_widgets() -> (gtk::Box, gtk::Label) {
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 7);
     footer.add_css_class("okp-idle-footer");
-    let left = gtk::Button::new();
-    left.add_css_class("okp-idle-footer-button");
-    let left_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let icon = gtk::Image::from_icon_name("okp-document-open-recent-symbolic");
-    icon.set_pixel_size(13);
-    let label = gtk::Label::new(Some("History"));
-    // The label swaps to "Continue watching" on the History page, so bound it: a footer
-    // whose minimum width follows its own caption pushes the settings button on the far
-    // right past the window edge at narrow widths (#716).
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    left_content.append(&icon);
-    left_content.append(&label);
-    left.set_child(Some(&left_content));
-    footer.append(&left);
-
+    icon.set_pixel_size(14);
+    footer.append(&icon);
     let status = gtk::Label::new(Some("Recording history"));
     status.add_css_class("okp-idle-footer-status");
     status.set_hexpand(true);
-    status.set_halign(gtk::Align::Center);
+    status.set_halign(gtk::Align::Start);
     // Ambient status prose is the first thing that should give way when the bar runs out
     // of room; the affordances on either side of it are not (#716).
     status.set_ellipsize(pango::EllipsizeMode::End);
     footer.append(&status);
-    (footer, left, icon, label, status)
+    (footer, status)
 }
 
 pub(crate) fn idle_footer_settings_button(
@@ -743,6 +539,7 @@ fn history_page(
     let subtitle = gtk::Label::new(Some(&history_format::retention_summary(model.retention)));
     subtitle.add_css_class("okp-history-subtitle");
     subtitle.set_xalign(0.0);
+    reflowing_copy(&subtitle);
     content.append(&subtitle);
     let divider = gtk::Separator::new(gtk::Orientation::Horizontal);
     divider.add_css_class("okp-history-divider");
@@ -779,7 +576,6 @@ fn history_page(
         let state = Rc::clone(&state);
         let parent = parent.clone();
         let status_toast = Rc::clone(&status_toast);
-        let retention = model.retention;
         move |query: &str| {
             render_history_rows(
                 &rows_host,
@@ -789,7 +585,6 @@ fn history_page(
                 Rc::clone(&state),
                 &parent,
                 Rc::clone(&status_toast),
-                retention,
             );
         }
     };
@@ -798,8 +593,9 @@ fn history_page(
         let search = chrome_search_entry();
         search.add_css_class("okp-history-search");
         search.set_placeholder_text(Some("Search…"));
-        search.set_width_chars(24);
-        header.append(&search);
+        search.set_width_chars(12);
+        search.set_hexpand(true);
+        content.append(&search);
         let render = Rc::new(render_rows);
         let render_changed = Rc::clone(&render);
         search.connect_search_changed(move |entry| render_changed(entry.text().as_str()));
@@ -826,7 +622,6 @@ fn history_page_shell() -> (gtk::ScrolledWindow, gtk::Box) {
     (scroller, content)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_history_rows(
     host: &gtk::Box,
     items: &[HistoryPageRow],
@@ -835,7 +630,6 @@ fn render_history_rows(
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
     status_toast: Rc<StatusToast>,
-    retention: HistoryRetention,
 ) {
     clear_box(host);
     let query = query.trim().to_lowercase();
@@ -904,9 +698,6 @@ fn render_history_rows(
             ));
         }
     }
-    let end = gtk::Label::new(Some(&history_format::retention_end_cap(retention)));
-    end.add_css_class("okp-history-end-cap");
-    host.append(&end);
 }
 
 fn history_row(
@@ -926,9 +717,9 @@ fn history_row(
 
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 13);
     content.append(&if row.available {
-        history_thumbnail(item, 64, 36, item.state_kind == HistoryStateKind::Finished)
+        history_thumbnail(item, 96, 54, item.state_kind == HistoryStateKind::Finished)
     } else {
-        missing_thumbnail(64, 36)
+        missing_thumbnail(96, 54)
     });
     let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
     text.set_hexpand(true);
@@ -1107,6 +898,7 @@ pub(crate) fn history_action_button(icon_name: &str, label: &str) -> gtk::Button
 fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-history-thumbnail");
+    overlay.set_overflow(gtk::Overflow::Hidden);
     if finished {
         overlay.add_css_class("is-finished");
     }
@@ -1131,12 +923,11 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
         picture.add_css_class("okp-history-thumbnail-picture");
         picture.set_size_request(width, height);
         picture.set_can_shrink(true);
-        // Both the welcome card and the History row fill their (16:9) frame with the same
-        // cover crop, so a poster reads identically on either surface.
+        // Cover the whole allocation without stretching the artwork.
         picture.set_content_fit(gtk::ContentFit::Cover);
         overlay.add_overlay(&picture);
     }
-    if item.state_kind == HistoryStateKind::Progress {
+    if width > 0 && item.state_kind == HistoryStateKind::Progress {
         let progress = gtk::ProgressBar::new();
         progress.add_css_class("okp-history-thumb-progress");
         progress.set_size_request(width, -1);
@@ -1152,6 +943,7 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
 fn missing_thumbnail(width: i32, height: i32) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-history-thumbnail");
+    overlay.set_overflow(gtk::Overflow::Hidden);
     overlay.add_css_class("is-missing");
     overlay.set_size_request(width, height);
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1279,141 +1071,6 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
-// FlowBox gives both columns equal tracks. This widget keeps the canonical asymmetric wide
-// allocation while still reporting height-for-width stacking for narrow windows.
-mod welcome_action_row {
-    use super::*;
-    use gtk::subclass::prelude::*;
-    use gtk::{graphene, gsk};
-
-    #[derive(Default)]
-    pub(super) struct WelcomeActionRow {
-        pub(super) action: RefCell<Option<gtk::Widget>>,
-        pub(super) drop_target: RefCell<Option<gtk::Widget>>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for WelcomeActionRow {
-        const NAME: &'static str = "OkpWelcomeActionRow";
-        type Type = super::WelcomeActionRow;
-        type ParentType = gtk::Widget;
-    }
-
-    impl ObjectImpl for WelcomeActionRow {
-        fn dispose(&self) {
-            for child in [self.action.take(), self.drop_target.take()]
-                .into_iter()
-                .flatten()
-            {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for WelcomeActionRow {
-        fn request_mode(&self) -> gtk::SizeRequestMode {
-            gtk::SizeRequestMode::HeightForWidth
-        }
-
-        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let action = self.action.borrow();
-            let drop_target = self.drop_target.borrow();
-            let Some(action) = action.as_ref() else {
-                return (0, 0, -1, -1);
-            };
-            let Some(drop_target) = drop_target.as_ref() else {
-                return (0, 0, -1, -1);
-            };
-
-            match orientation {
-                gtk::Orientation::Horizontal => {
-                    let (action_min, _, _, _) = action.measure(orientation, -1);
-                    let (drop_min, _, _, _) = drop_target.measure(orientation, -1);
-                    (action_min.max(drop_min), WELCOME_CONTENT_WIDTH, -1, -1)
-                }
-                gtk::Orientation::Vertical => {
-                    let height = if for_size < 0 || !welcome_action_row_stacks(for_size) {
-                        WELCOME_ACTION_ROW_HEIGHT
-                    } else {
-                        2 * WELCOME_ACTION_ROW_HEIGHT + WELCOME_ACTION_GAP
-                    };
-                    (height, height, -1, -1)
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        fn size_allocate(&self, width: i32, _height: i32, baseline: i32) {
-            let action = self.action.borrow();
-            let drop_target = self.drop_target.borrow();
-            let (Some(action), Some(drop_target)) = (action.as_ref(), drop_target.as_ref()) else {
-                return;
-            };
-
-            action.allocate(
-                WELCOME_ACTION_COLUMN_WIDTH.min(width),
-                WELCOME_ACTION_ROW_HEIGHT,
-                baseline,
-                None,
-            );
-            let (drop_width, drop_y) = if welcome_action_row_stacks(width) {
-                (width, WELCOME_ACTION_ROW_HEIGHT + WELCOME_ACTION_GAP)
-            } else {
-                (width - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP, 0)
-            };
-            let transform = gsk::Transform::new().translate(&graphene::Point::new(
-                if drop_y == 0 {
-                    (WELCOME_ACTION_COLUMN_WIDTH + WELCOME_ACTION_GAP) as f32
-                } else {
-                    0.0
-                },
-                drop_y as f32,
-            ));
-            drop_target.allocate(
-                drop_width,
-                WELCOME_ACTION_ROW_HEIGHT,
-                baseline,
-                Some(transform),
-            );
-        }
-
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let widget = self.obj();
-            for child in [
-                self.action.borrow().clone(),
-                self.drop_target.borrow().clone(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                widget.snapshot_child(&child, snapshot);
-            }
-        }
-    }
-}
-
-glib::wrapper! {
-    struct WelcomeActionRow(ObjectSubclass<welcome_action_row::WelcomeActionRow>)
-        @extends gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-impl WelcomeActionRow {
-    fn new(action: &impl IsA<gtk::Widget>, drop_target: &impl IsA<gtk::Widget>) -> Self {
-        use gtk::subclass::prelude::ObjectSubclassIsExt;
-
-        let row: Self = glib::Object::builder().build();
-        let imp = row.imp();
-        let action = action.clone().upcast::<gtk::Widget>();
-        let drop_target = drop_target.clone().upcast::<gtk::Widget>();
-        action.set_parent(&row);
-        drop_target.set_parent(&row);
-        imp.action.replace(Some(action));
-        imp.drop_target.replace(Some(drop_target));
-        row
-    }
-}
-
 // GtkScrolledWindow otherwise gives a centered child only its compact natural width. This
 // wrapper reports the canonical desktop width while allocating the page down to the viewport
 // on narrow windows, preserving the same 26px inner gutter at every supported size.
@@ -1509,24 +1166,6 @@ impl HistoryPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gtk_continue_watching_geometry_matches_the_design_artifact() {
-        let shelf_width = 3 * RECENT_CARD_WIDTH + HISTORY_COLUMN_WIDTH + 3 * RECENT_GAP;
-
-        assert_eq!(WELCOME_CONTENT_WIDTH, 680);
-        assert_eq!(shelf_width, 672);
-        assert_eq!(WELCOME_SHELF_TRAILING_SPACE, 8);
-        assert_eq!(RECENT_CARD_HEIGHT, 110);
-        assert_eq!(RECENT_SHELF_ROW_HEIGHT, 148);
-        assert_eq!(HISTORY_BUTTON_INSET, 6);
-        assert_eq!(WELCOME_ACTION_COLUMN_WIDTH, 132);
-        assert_eq!(WELCOME_DROP_TARGET_WIDTH, 534);
-        assert_eq!(WELCOME_ACTION_ROW_HEIGHT, 84);
-        assert!(!welcome_action_row_stacks(680));
-        assert!(welcome_action_row_stacks(679));
-        assert!(welcome_action_row_stacks(416));
-    }
 
     #[test]
     fn gtk_history_geometry_uses_the_desktop_canvas_and_shrinks_to_the_viewport() {

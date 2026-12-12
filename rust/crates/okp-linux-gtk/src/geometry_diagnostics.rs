@@ -267,10 +267,24 @@ fn plane_bounds(widget: &gtk::Widget, window: &gtk::ApplicationWindow) -> Option
     if !widget.is_mapped() {
         return None;
     }
-    let bounds = widget.compute_bounds(window)?;
+    // A popover has its own native surface. Its compositor can slide or
+    // flip it, so the allocation in the parent widget tree is not a usable
+    // pointer target. Follow its actual position in the parent surface.
+    let (bounds, dx, dy) = if let Some(popover) = widget.native().and_downcast::<gtk::Popover>() {
+        let popup = popover.surface().and_downcast::<gdk::Popup>()?;
+        let (px, py) = popover.surface_transform();
+        let (wx, wy) = window.surface_transform();
+        (
+            widget.compute_bounds(&popover)?,
+            f64::from(popup.position_x()) + wx - px,
+            f64::from(popup.position_y()) + wy - py,
+        )
+    } else {
+        (widget.compute_bounds(window)?, 0.0, 0.0)
+    };
     let rect = Rect::new(
-        f64::from(bounds.x()),
-        f64::from(bounds.y()),
+        f64::from(bounds.x()) + dx,
+        f64::from(bounds.y()) + dy,
         f64::from(bounds.width()),
         f64::from(bounds.height()),
     );

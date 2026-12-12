@@ -773,10 +773,19 @@ impl SessionReplayCache {
     }
 
     fn has_cached_entry(&self, url: &str, format_selector: Option<&str>) -> bool {
-        self.preview_path(url, format_selector).is_some()
+        self.cached_path(url, format_selector).is_some()
     }
 
-    pub(crate) fn preview_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
+    /// A non-pinning, read-only lookup for chapter decoders. It never starts a
+    /// download. A subsequent Clear may remove the file before decoding.
+    pub fn preview_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
+        if self.private_session || !self.enabled {
+            return None;
+        }
+        self.cached_path(url, format_selector)
+    }
+
+    fn cached_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
         let cache = self.cache.as_ref()?;
         let key = replay_source_key(url);
         cache.preview_path(&key, format_selector).or_else(|| {

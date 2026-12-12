@@ -504,6 +504,9 @@ pub(crate) fn open_current_file_location(
 
 pub(crate) fn seek_to_chapter(state: &Rc<RefCell<PlayerState>>, time: f64) {
     if time.is_finite() && time >= 0.0 {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: chapter-seek-ms={:.0}", time * 1000.0);
+        }
         seek_absolute(state, time);
     }
 }
@@ -956,6 +959,9 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    if enabled {
+        state.chapter_frames.clear();
+    }
     state.private_session = enabled;
     state.history.set_private(enabled);
 }
@@ -973,6 +979,9 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
     };
 
     set_replay_cache_private_session(state, enabled);
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        eprintln!("interaction: private-session={enabled}");
+    }
 
     status_toast.show(if enabled {
         "Private session on — not saving history"

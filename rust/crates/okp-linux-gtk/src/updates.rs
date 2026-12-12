@@ -2672,105 +2672,104 @@ pub(crate) fn settings_appearance_section(
 ) -> gtk::Box {
     let section = settings_section("Appearance");
 
-    let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    theme_row.add_css_class("okp-settings-row");
-    let theme_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    theme_text.set_hexpand(true);
-    let theme_label = gtk::Label::new(Some("App theme"));
-    theme_label.add_css_class("okp-info-label");
-    theme_label.set_xalign(0.0);
-    theme_text.append(&theme_label);
-    let theme_detail = gtk::Label::new(Some("Auto follows the desktop color scheme."));
-    theme_detail.add_css_class("okp-update-status");
-    theme_detail.set_xalign(0.0);
-    theme_text.append(&theme_detail);
-    theme_row.append(&theme_text);
-
+    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    choices.set_homogeneous(true);
     let current = state.borrow().settings.appearance_theme();
-    let choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    choices.add_css_class("okp-settings-segmented");
-    let light = appearance_theme_button("Light", current == AppearanceTheme::Light);
-    let auto = appearance_theme_button("Auto", current != AppearanceTheme::Light);
-
-    let light_window = window.clone();
-    let light_state = Rc::clone(&state);
-    let light_toast = Rc::clone(&status_toast);
-    let light_button = light.clone();
-    let light_auto = auto.clone();
-    light.connect_clicked(move |_| {
-        set_appearance_theme(
-            AppearanceTheme::Light,
-            &light_window,
-            &light_state,
-            &light_toast,
-            &light_button,
-            &light_auto,
-        );
-    });
-    choices.append(&light);
-
-    let auto_window = window.clone();
-    let auto_state = state;
-    let auto_toast = status_toast;
-    let auto_button = auto.clone();
-    let auto_light = light.clone();
-    auto.connect_clicked(move |_| {
-        set_appearance_theme(
-            AppearanceTheme::Auto,
-            &auto_window,
-            &auto_state,
-            &auto_toast,
-            &auto_button,
-            &auto_light,
-        );
-    });
-    choices.append(&auto);
-    theme_row.append(&choices);
-    section.append(&theme_row);
-
-    section.append(&settings_value_row("Player surface", "Dark video plane"));
-    section.append(&settings_value_row(
-        "Window chrome",
-        "Custom captionless controls",
-    ));
-    section.append(&settings_value_row("Fullscreen caption", "Hidden"));
-    section.append(&settings_value_row("Accent", "BeFeast blue"));
-    section
-}
-
-fn appearance_theme_button(label: &str, selected: bool) -> gtk::Button {
-    let button = gtk::Button::with_label(label);
-    button.add_css_class("okp-settings-segment-button");
-    button.set_has_frame(false);
-    button.set_size_request(72, 30);
-    if selected {
-        button.add_css_class("is-selected");
-    }
-    button
-}
-
-fn set_appearance_theme(
-    theme: AppearanceTheme,
-    window: &gtk::Window,
-    state: &Rc<RefCell<PlayerState>>,
-    status_toast: &StatusToast,
-    selected: &gtk::Button,
-    other: &gtk::Button,
-) {
-    {
-        let mut state = state.borrow_mut();
-        state.settings.set_appearance_theme(theme);
-        if let Err(error) = state.settings.save() {
-            eprintln!("Failed to save appearance theme: {error}");
-            status_toast.show("Could not save appearance theme");
-            return;
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (theme, name) in [
+        (AppearanceTheme::Auto, "Auto"),
+        (AppearanceTheme::Light, "Light"),
+        (AppearanceTheme::Dark, "Dark"),
+    ] {
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("okp-scheme-choice");
+        button.set_group(first.as_ref());
+        first.get_or_insert_with(|| button.clone());
+        button.set_active(current == theme);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 7);
+        let sample = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        sample.add_css_class("okp-scheme-sample");
+        sample.add_css_class(match theme {
+            AppearanceTheme::Auto => "auto",
+            AppearanceTheme::Light => "light",
+            AppearanceTheme::Dark => "dark",
+        });
+        let poster = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        poster.set_hexpand(true);
+        poster.add_css_class("poster");
+        poster.append(&gtk::Image::from_icon_name(
+            "okp-media-playback-start-symbolic",
+        ));
+        sample.append(&poster);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        list.set_homogeneous(true);
+        for _ in 0..2 {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            tile.add_css_class("tile");
+            list.append(&tile);
         }
+        sample.append(&list);
+        body.append(&sample);
+        body.append(&gtk::Label::new(Some(name)));
+        button.set_child(Some(&body));
+        button.update_property(&[gtk::accessible::Property::Label(name)]);
+        let state = Rc::clone(&state);
+        let toast = Rc::clone(&status_toast);
+        let weak = window.downgrade();
+        let row = choices.downgrade();
+        button.connect_toggled(move |button| {
+            if !button.is_active() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else { return };
+            let previous = state.borrow().settings.appearance_theme();
+            if previous == theme {
+                return;
+            }
+            let saved = {
+                let mut player = state.borrow_mut();
+                player.settings.set_appearance_theme(theme);
+                if player.settings.save().is_err() {
+                    player.settings.set_appearance_theme(previous);
+                    false
+                } else {
+                    true
+                }
+            };
+            if !saved {
+                if let Some(row) = row.upgrade() {
+                    let mut option = row.first_child();
+                    for value in [
+                        AppearanceTheme::Auto,
+                        AppearanceTheme::Light,
+                        AppearanceTheme::Dark,
+                    ] {
+                        let Some(candidate) = option else { break };
+                        if value == previous {
+                            candidate
+                                .downcast_ref::<gtk::ToggleButton>()
+                                .unwrap()
+                                .set_active(true);
+                            break;
+                        }
+                        option = candidate.next_sibling();
+                    }
+                }
+                toast.show("Could not save appearance theme");
+                return;
+            }
+            apply_desktop_theme(theme);
+            apply_settings_window_theme(&window, theme);
+        });
+        choices.append(&button);
     }
-    selected.add_css_class("is-selected");
-    other.remove_css_class("is-selected");
-    apply_settings_window_theme(window, theme);
-    status_toast.show(match theme {
-        AppearanceTheme::Light => "Light theme selected",
-        AppearanceTheme::Auto | AppearanceTheme::Dark => "Automatic theme selected",
-    });
+    section.append(&choices);
+    let hint = gtk::Label::new(Some(
+        "Auto follows the desktop. Video colours stay unchanged.",
+    ));
+    hint.set_xalign(0.);
+    hint.add_css_class("okp-settings-hint");
+    reflowing_copy(&hint);
+    section.append(&hint);
+    section
 }

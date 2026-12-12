@@ -1,0 +1,356 @@
+/* GTK supplies the surface, foreground and accent. The film itself always
+ * gets a dark scrim so the transport stays legible over bright footage. */
+window.okp-player-window.is-tiled:not(.fullscreen),
+window.okp-player-window.is-tiled:not(.fullscreen) .okp-root,
+window.okp-player-window.is-tiled.fullscreen,
+window.okp-player-window.is-tiled.fullscreen .okp-root {
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.okp-leading-controls.is-hidden { opacity: 0; }
+.okp-window-chrome windowcontrols { padding: 0 6px; }
+.okp-window-chrome windowcontrols.empty { padding: 0; }
+.okp-window-chrome windowcontrols button {
+    min-width: 32px;
+    min-height: 32px;
+    margin: 5px 2px;
+    padding: 0;
+    border-radius: 100%;
+    background: rgba(0, 0, 0, 0.22);
+    color: white;
+}
+.okp-window-chrome windowcontrols button:hover { background: rgba(255, 255, 255, 0.22); }
+.okp-window-chrome windowcontrols button.close:hover { background: @okp_danger_fill; }
+.okp-window-media-title {
+    font-size: 1em;
+    font-weight: 600;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+}
+.okp-window-title-scrim {
+    min-height: 42px;
+    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.63), rgba(0, 0, 0, 0));
+}
+
+/* Keep the idle canvas uninterrupted, even through a system theme switch. */
+.okp-idle-chrome .okp-window-title-scrim { background: none; }
+.okp-idle-chrome .okp-window-title-scrim,
+.okp-idle-chrome .okp-window-chrome,
+.okp-idle-chrome .okp-window-drag-zone,
+.okp-idle-chrome .okp-player-window-controls,
+.okp-idle-chrome button.okp-player-window-control { min-height: 34px; }
+.okp-idle-chrome .okp-window-chrome windowcontrols button {
+    min-height: 28px;
+    min-width: 28px;
+    margin: 3px 2px;
+}
+.okp-window-chrome .okp-idle-titlebar { padding: 0; }
+.okp-idle-chrome .okp-idle-titlebar-text,
+.okp-idle-chrome .okp-window-chrome button,
+.okp-idle-chrome .okp-window-chrome .okp-player-window-control-glyph {
+    color: @theme_fg_color;
+    text-shadow: none;
+}
+.okp-idle-chrome .okp-window-chrome windowcontrols button { background: alpha(@theme_fg_color, 0.08); }
+.okp-idle-chrome .okp-window-chrome button:hover { background: alpha(@theme_fg_color, 0.13); }
+.okp-idle-chrome .okp-window-chrome button.is-selected { background: alpha(@theme_selected_bg_color, 0.23); }
+.okp-idle-chrome .okp-window-chrome button.close:hover,
+.okp-idle-chrome .okp-window-chrome button.okp-player-window-close:hover,
+.okp-idle-chrome .okp-window-chrome button.okp-player-window-close:hover .okp-player-window-control-glyph {
+    background: @okp_danger_fill;
+    color: white;
+}
+
+.okp-bottom-scrim {
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.69), rgba(0, 0, 0, 0.20) 56%, transparent);
+}
+.okp-controls {
+    background: rgba(18, 18, 21, 0.84);
+    border-color: rgba(255, 255, 255, 0.15);
+    border-radius: 16px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+}
+window.is-tiled .okp-controls { border-radius: 10px; box-shadow: none; }
+.okp-controls button.okp-play-button {
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 100%;
+    background: @theme_selected_bg_color;
+    color: @theme_selected_fg_color;
+    -gtk-icon-size: 22px;
+}
+.okp-controls button.okp-play-button:hover { background: shade(@theme_selected_bg_color, 1.15); }
+.okp-controls button.okp-play-button:active { background: shade(@theme_selected_bg_color, 0.87); }
+.okp-controls button.okp-play-button:disabled { opacity: 0.55; }
+.okp-controls button.okp-transport-button { -gtk-icon-size: 18px; }
+.okp-controls .okp-timeline-rail { color: @theme_selected_bg_color; }
+.okp-controls scale.okp-seek highlight { min-width: 0; padding: 0; margin: 0; }
+.okp-controls .okp-time-label { font-size: 0.93em; font-weight: 600; }
+.okp-controls .okp-remaining-time { color: rgba(255, 255, 255, 0.77); border-radius: 6px; }
+.okp-controls .okp-remaining-time:hover { color: white; }
+.okp-controls menubutton.okp-speed-chip > button {
+    min-width: 48px;
+    padding: 0 6px;
+    background: transparent;
+    font-size: 0.93em;
+}
+.okp-controls menubutton.okp-speed-chip > button:hover { background: rgba(255, 255, 255, 0.12); }
+.okp-controls button.is-selected,
+.okp-controls menubutton.okp-control-button > button:checked {
+    background: alpha(@theme_selected_bg_color, 0.38);
+    border-color: transparent;
+    color: white;
+}
+.okp-controls button:focus-visible,
+.okp-controls .okp-remaining-time:focus-visible,
+.okp-controls scale:focus-visible {
+    outline: 2px solid white;
+    outline-offset: 1px;
+}
+window.is-high-contrast .okp-controls,
+window.is-reduced-transparency .okp-controls { background: black; border-color: white; }
+
+/* The page switcher, active row and secondary role text use the same accent
+ * and contrast in Chapters and the virtualized Up Next list. */
+.okp-up-next-panel {
+    border: 1px solid alpha(@theme_fg_color, 0.16);
+    border-radius: 14px;
+    color: @theme_fg_color;
+    background: @theme_bg_color;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.23);
+}
+window.is-tiled .okp-up-next-panel { border-radius: 10px; }
+.okp-side-panel-header { padding: 10px 10px 8px; }
+.okp-side-panel-tabs { background: alpha(@theme_fg_color, 0.07); border-radius: 10px; }
+.okp-side-panel-header button.okp-side-panel-tab {
+    min-height: 32px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 0.95em;
+    font-weight: 600;
+    color: alpha(@theme_fg_color, 0.78);
+}
+.okp-side-panel-header button.okp-side-panel-tab:hover { background: alpha(@theme_fg_color, 0.08); }
+.okp-side-panel-header button.okp-side-panel-tab.is-selected {
+    background: @theme_base_color;
+    color: @theme_fg_color;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+.okp-side-panel-header button.okp-side-panel-close,
+.okp-up-next-list button.okp-up-next-action-button,
+.okp-up-next-list menubutton.okp-up-next-actions-menu > button {
+    min-width: 32px;
+    min-height: 32px;
+    color: alpha(@theme_fg_color, 0.74);
+    border-radius: 8px;
+}
+.okp-side-panel-header button.okp-side-panel-close:hover,
+.okp-up-next-list button.okp-up-next-action-button:hover,
+.okp-up-next-list menubutton.okp-up-next-actions-menu > button:hover {
+    background: alpha(@theme_fg_color, 0.10);
+    color: @theme_fg_color;
+}
+.okp-up-next-list row.okp-up-next-row {
+    color: @theme_fg_color;
+    min-height: 38px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    border-color: transparent;
+}
+.okp-up-next-list row.okp-up-next-row.is-behind { color: alpha(@theme_fg_color, 0.67); }
+.okp-up-next-list row.okp-up-next-row:hover { background: alpha(@theme_fg_color, 0.075); color: @theme_fg_color; }
+.okp-up-next-list row.okp-up-next-row.is-current {
+    color: @theme_fg_color;
+    background: alpha(@theme_selected_bg_color, 0.14);
+    box-shadow: inset 3px 0 @theme_selected_bg_color;
+}
+.okp-up-next-list row.okp-up-next-row.is-current:dir(rtl) { box-shadow: inset -3px 0 @theme_selected_bg_color; }
+.okp-up-next-list row.okp-up-next-row.is-current:hover { background: alpha(@theme_selected_bg_color, 0.22); }
+.okp-up-next-list row.okp-up-next-row.is-drop-target { border-color: @theme_selected_bg_color; }
+.okp-up-next-list row.okp-up-next-row.is-current .okp-up-next-file { font-weight: 650; }
+.okp-up-next-list row.okp-up-next-row .okp-up-next-file { font-size: 1em; }
+.okp-up-next-list row.okp-up-next-row .okp-up-next-marker,
+.okp-up-next-list row.okp-up-next-row .okp-up-next-index {
+    color: alpha(@theme_fg_color, 0.72);
+    font-size: 0.87em;
+    font-weight: 500;
+}
+.okp-up-next-list row.okp-up-next-row .okp-chapter-thumb {
+    border: none;
+    background: transparent;
+    border-radius: 6px;
+}
+.okp-up-next-list .okp-panel-heading,
+.okp-up-next-list .okp-panel-caption,
+.okp-up-next-list .okp-panel-empty,
+.okp-up-next-list .okp-detect-subtitle,
+.okp-up-next-list .okp-detect-status,
+.okp-up-next-list .okp-detect-status-icon,
+.okp-up-next-list .okp-interval-row .okp-interval-icon,
+.okp-up-next-list .okp-up-next-row .okp-up-next-drag-handle,
+.okp-up-next-list .okp-up-next-row .okp-up-next-source-icon {
+    color: alpha(@theme_fg_color, 0.70);
+}
+.okp-panel-heading { font-size: 0.78em; font-weight: 650; letter-spacing: 0.05em; }
+.okp-up-next-list row.okp-panel-empty-row,
+.okp-up-next-list row.okp-detect-status-row {
+    background: alpha(@theme_fg_color, 0.045);
+    border: none;
+}
+.okp-up-next-list row.okp-interval-row { background: transparent; border: none; }
+.okp-up-next-list row.okp-up-next-row.okp-add-files-row,
+.okp-up-next-list row.okp-up-next-row.okp-add-bookmark-row,
+.okp-up-next-list row.okp-up-next-row.okp-detect-row,
+.okp-up-next-list row.okp-now-playing-pinned-row {
+    background: alpha(@theme_selected_bg_color, 0.10);
+    border: none;
+    color: @theme_fg_color;
+}
+.okp-up-next-list row.okp-up-next-row.okp-add-files-row:hover,
+.okp-up-next-list row.okp-up-next-row.okp-add-bookmark-row:hover,
+.okp-up-next-list row.okp-up-next-row.okp-detect-row:hover { background: alpha(@theme_selected_bg_color, 0.20); }
+.okp-up-next-list .okp-now-playing-title,
+.okp-up-next-list .okp-now-playing-state,
+.okp-up-next-list .okp-up-next-row .okp-add-bookmark-icon,
+.okp-up-next-list .okp-up-next-row .okp-bookmark-icon,
+.okp-up-next-list .okp-up-next-row .okp-detect-icon,
+.okp-up-next-list .okp-up-next-row .okp-add-files-icon,
+.okp-up-next-list .okp-up-next-watched-icon { color: @theme_fg_color; }
+.okp-up-next-list .okp-now-playing-thumb { background: alpha(@theme_fg_color, 0.08); }
+.okp-up-next-list .okp-now-badge,
+.okp-up-next-list .okp-next-badge { padding: 3px 5px; border-radius: 5px; }
+.okp-up-next-list .okp-now-badge { background: @theme_selected_bg_color; color: @theme_selected_fg_color; }
+.okp-up-next-list .okp-next-badge { background: alpha(@theme_selected_bg_color, 0.14); color: @theme_fg_color; }
+.okp-up-next-panel scrollbar slider { background: alpha(@theme_fg_color, 0.34); }
+.okp-up-next-panel.is-short .okp-side-panel-header { padding: 3px 6px; }
+.okp-up-next-panel.is-short .okp-panel-heading-row { padding: 1px 8px; }
+.okp-up-next-panel.is-short row.okp-up-next-row { padding: 2px 6px; }
+.okp-up-next-panel.is-short .okp-up-next-list { margin-bottom: 3px; }
+.okp-up-next-panel button:focus-visible,
+.okp-up-next-panel row:focus-visible {
+    outline: 2px solid @theme_selected_bg_color;
+    outline-offset: -2px;
+}
+.okp-up-next-actions-popover,
+.okp-up-next-actions-popover button.okp-up-next-menu-action {
+    background: @theme_bg_color;
+    color: @theme_fg_color;
+}
+.okp-up-next-actions-popover button.okp-up-next-menu-action:hover { background: alpha(@theme_fg_color, 0.09); }
+
+/* More, the context menu and the standalone track pickers share one GTK
+ * surface. In particular the page opened from More must follow the theme
+ * even though its parent still carries the command-menu class. */
+popover.okp-track-popover > contents,
+popover.okp-track-popover.okp-command-popover.is-dark > contents,
+popover.okp-track-popover .okp-command-surface,
+popover.okp-track-popover.okp-command-popover.is-dark .okp-command-surface,
+popover.okp-track-popover .okp-track-popover-scroll,
+popover.okp-track-popover .okp-track-popover-content {
+    background: @theme_bg_color;
+    color: @theme_fg_color;
+    border-color: alpha(@theme_fg_color, 0.16);
+    border-radius: 12px;
+}
+popover.okp-track-popover .okp-command-surface { padding: 8px; }
+popover.okp-command-popover:not(.is-high-contrast) entry.okp-command-search {
+    min-height: 26px;
+    margin: 0 0 6px;
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: alpha(@theme_fg_color, 0.07);
+    color: @theme_fg_color;
+    border: 1px solid transparent;
+    font-size: 0.98em;
+}
+popover.okp-command-popover:not(.is-high-contrast) entry.okp-command-search > image,
+popover.okp-command-popover:not(.is-high-contrast) entry.okp-command-search > text > placeholder {
+    color: alpha(@theme_fg_color, 0.68);
+}
+popover.okp-command-popover:not(.is-high-contrast) entry.okp-command-search:focus-within {
+    background: @theme_base_color;
+    color: @theme_text_color;
+    border-color: @theme_selected_bg_color;
+    box-shadow: inset 0 0 0 1px @theme_selected_bg_color;
+}
+.okp-command-quick { margin: 2px 0 5px; }
+button.okp-quick-command {
+    min-height: 42px;
+    padding: 5px 2px;
+    color: @theme_fg_color;
+    background: alpha(@theme_fg_color, 0.065);
+    border: none;
+    border-radius: 8px;
+    font-size: 0.87em;
+    font-weight: 600;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-size: 18px;
+}
+button.okp-quick-command:hover { background: alpha(@theme_selected_bg_color, 0.16); }
+button.okp-quick-command:active { background: alpha(@theme_selected_bg_color, 0.27); }
+button.okp-quick-command:disabled { color: alpha(@theme_fg_color, 0.42); }
+popover.okp-track-popover .okp-command-results button.okp-command-row,
+popover.okp-track-popover button.okp-track-row,
+popover.okp-track-popover .okp-track-popover-content button.okp-command-row {
+    color: @theme_fg_color;
+    min-height: 28px;
+    padding: 2px 8px;
+    font-size: 0.96em;
+    border: none;
+    border-radius: 7px;
+}
+popover.okp-track-popover .okp-command-results button.okp-command-row:hover,
+popover.okp-track-popover button.okp-track-row:hover { background: alpha(@theme_fg_color, 0.08); color: @theme_fg_color; }
+popover.okp-track-popover .okp-command-results button.okp-command-row.is-selected,
+popover.okp-track-popover button.okp-track-row.is-selected {
+    background: alpha(@theme_selected_bg_color, 0.13);
+    color: @theme_fg_color;
+}
+popover.okp-track-popover button.okp-track-row:disabled,
+popover.okp-track-popover .okp-command-results button.okp-command-row:disabled { color: alpha(@theme_fg_color, 0.46); }
+popover.okp-track-popover button:focus-visible,
+popover.okp-track-popover button.okp-command-row:focus-visible,
+popover.okp-track-popover button.okp-track-row:focus-visible {
+    outline: 2px solid @theme_selected_bg_color;
+    outline-offset: -2px;
+    box-shadow: none;
+}
+popover.okp-track-popover .okp-command-results .okp-command-shortcut {
+    color: alpha(@theme_fg_color, 0.68);
+    font-size: 0.87em;
+    font-feature-settings: "tnum";
+}
+popover.okp-track-popover .okp-command-results .okp-command-group-title,
+popover.okp-track-popover .okp-command-results .okp-command-submenu-arrow,
+popover.okp-track-popover .okp-command-results .okp-command-no-results-hint,
+popover.okp-track-popover .okp-track-group-title,
+popover.okp-track-popover .okp-track-subgroup-title,
+popover.okp-track-popover .okp-track-empty,
+popover.okp-track-popover .okp-audio-track-detail,
+popover.okp-track-popover .okp-quick-preference-footer,
+popover.okp-track-popover .okp-subtitle-preset-status,
+popover.okp-track-popover button.okp-track-row .okp-subtitle-action-badge {
+    color: alpha(@theme_fg_color, 0.72);
+    font-size: 0.86em;
+    border-color: alpha(@theme_fg_color, 0.13);
+}
+popover.okp-track-popover .okp-command-results .okp-command-no-results-title,
+popover.okp-track-popover .okp-track-popover-title,
+popover.okp-track-popover .okp-quick-delay-label,
+popover.okp-track-popover .okp-quick-delay-value,
+popover.okp-track-popover button.okp-quick-delay-button,
+popover.okp-track-popover button.okp-quick-style-button { color: @theme_fg_color; }
+popover.okp-track-popover .okp-track-popover-title { font-size: 1.05em; margin: 4px 7px 6px; }
+popover.okp-track-popover button.okp-audio-track-row { padding: 6px 8px; min-height: 36px; }
+popover.okp-track-popover .okp-audio-track-name { font-size: 1em; }
+popover.okp-track-popover button.okp-quick-delay-button { min-height: 30px; min-width: 30px; }
+popover.okp-track-popover button.okp-quick-delay-button:hover,
+popover.okp-track-popover button.okp-quick-style-button { background: alpha(@theme_fg_color, 0.08); }
+popover.okp-track-popover button.okp-quick-style-button:hover { background: alpha(@theme_fg_color, 0.14); }
+popover.okp-track-popover button.okp-quick-style-button:disabled { opacity: 0.55; }
+popover.okp-track-popover .okp-track-check,
+popover.okp-track-popover .okp-scribe-icon,
+popover.okp-track-popover .okp-scribe-spinner { color: @theme_selected_bg_color; }
+popover.okp-track-popover .okp-track-divider,
+popover.okp-track-popover .okp-command-results separator.okp-command-separator { background: alpha(@theme_fg_color, 0.15); }

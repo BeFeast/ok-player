@@ -11,31 +11,31 @@
         <!-- label -> value row inside a section's column -->
         <DataTemplate x:Key="RowTemplate">
             <Grid ColumnDefinitions="Auto,*" Margin="0,0,0,9" ColumnSpacing="12">
-                <TextBlock Text="{Binding Label}" FontSize="12.5" Foreground="#80000000" />
-                <TextBlock Grid.Column="1" Text="{Binding Value}" FontSize="12.5"
-                           FontWeight="{Binding ValueWeight}" Foreground="{Binding ValueForeground}"
+                <TextBlock Text="{Binding Label}" FontSize="13" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                <TextBlock Grid.Column="1" Text="{Binding Value}" FontSize="13"
+                           FontWeight="{Binding ValueWeight}" Foreground="{ThemeResource OkTextPrimaryBrush}"
                            FontFamily="{Binding ValueFontFamily}" HorizontalAlignment="Right"
-                           TextAlignment="Right" TextWrapping="NoWrap" />
+                           TextAlignment="Right" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
             </Grid>
         </DataTemplate>
 
         <!-- a Streams/Stats section card: eyebrow (+ id-chip / badge) + two columns of rows -->
         <DataTemplate x:Key="SectionTemplate">
-            <Border Background="White" BorderThickness="1" BorderBrush="#0F000000" CornerRadius="8"
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" BorderBrush="{ThemeResource OkCardStrokeBrush}" CornerRadius="8"
                     Padding="16,13" Margin="0,0,0,12">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,11" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Eyebrow}" FontSize="11" FontWeight="SemiBold"
                                    CharacterSpacing="70" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" VerticalAlignment="Center" />
-                        <Border Visibility="{Binding IdChipVisibility}" Background="#0D000000" CornerRadius="4"
+                        <Border Visibility="{Binding IdChipVisibility}" Background="{ThemeResource OkSubtleFillBrush}" CornerRadius="4"
                                 Padding="6,1" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding IdChip}" FontFamily="Cascadia Code, Consolas" FontSize="10"
-                                       Foreground="#66000000" />
+                            <TextBlock Text="{Binding IdChip}" FontFamily="Cascadia Code, Consolas" FontSize="11"
+                                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
                         </Border>
-                        <Border Visibility="{Binding BadgeVisibility}" Background="#1FC88C00" CornerRadius="5"
+                        <Border Visibility="{Binding BadgeVisibility}" Background="{ThemeResource OkAccentTintBrush}" CornerRadius="5"
                                 Padding="7,2" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding Badge}" FontSize="9" FontWeight="SemiBold"
-                                       CharacterSpacing="40" Foreground="#FF9A6A00" />
+                            <TextBlock Text="{Binding Badge}" FontSize="11" FontWeight="SemiBold"
+                                       CharacterSpacing="40" Foreground="{ThemeResource OkAccentTextBrush}" />
                         </Border>
                     </StackPanel>
                     <Grid ColumnDefinitions="*,28,*">
@@ -48,60 +48,50 @@
 
         <!-- one audio/subtitle track row -->
         <DataTemplate x:Key="TrackTemplate">
-            <Border Background="{Binding RowBackground}" BorderBrush="{Binding RowBorder}" BorderThickness="1"
+            <Border Background="{ThemeResource OkSubtleFillBrush}" BorderBrush="{ThemeResource OkStrokeBrush}" BorderThickness="1"
                     CornerRadius="7" Padding="11,9" Margin="0,0,0,9">
                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="11">
-                    <TextBlock Text="{Binding IdChip}" FontFamily="Cascadia Code, Consolas" FontSize="10"
-                               Foreground="#66000000" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding IdChip}" FontFamily="Cascadia Code, Consolas" FontSize="11"
+                               Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center" />
                     <StackPanel Grid.Column="1">
-                        <TextBlock Text="{Binding Title}" FontSize="12.5" FontWeight="{Binding TitleWeight}"
-                                   Foreground="#FF1A1A1A" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="#80000000" Margin="0,2,0,0"
+                        <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="{Binding TitleWeight}"
+                                   Foreground="{ThemeResource OkTextBodyBrush}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,2,0,0"
                                    TextTrimming="CharacterEllipsis" />
                     </StackPanel>
                     <Border Grid.Column="2" Visibility="{Binding BadgeVisibility}" Background="{ThemeResource OkAccentSelectionFillBrush}"
                             CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Badge}" FontSize="9" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" />
+                        <TextBlock Text="{Binding Badge}" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" />
                     </Border>
                 </Grid>
             </Border>
         </DataTemplate>
     </UserControl.Resources>
 
-    <!-- Fills its host window (a movable inspector). Force Light so the themed Ok* accent brushes resolve to
-         their light shades (matching the hardcoded light surface) while still following the live accent. -->
-    <Border CornerRadius="0" Background="#FFF7F7F5" BorderThickness="0" RequestedTheme="Light">
+    <Border>
         <Grid RowDefinitions="Auto,Auto,*,Auto">
 
             <!-- header -->
             <Grid Grid.Row="0" Padding="20,16,20,14" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="13"
-                  BorderThickness="0,0,0,1" BorderBrush="#12000000">
+                  BorderThickness="0,0,0,1" BorderBrush="{ThemeResource OkStrokeBrush}">
                 <Border Width="36" Height="36" CornerRadius="9" VerticalAlignment="Top"
                         Background="{ThemeResource OkAccentBrush}">
                     <FontIcon Glyph="&#xE946;" FontSize="18" Foreground="{ThemeResource OkOnAccentBrush}" />
                 </Border>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="Media information" FontSize="16" FontWeight="SemiBold" Foreground="#FF161616" />
+                    <TextBlock Text="Media information" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource OkTextPrimaryBrush}" />
                     <TextBlock Text="{Binding FileName}" FontFamily="Cascadia Code, Consolas" FontSize="11.5"
-                               Foreground="#80000000" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                               Foreground="{ThemeResource OkTextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
                 </StackPanel>
                 <!-- Reserve the top-right corner for the window's native close button (the card no longer draws
                      its own X; the footer "Done" and the OS close both dismiss the window). -->
                 <Border Grid.Column="2" Width="32" Height="28" VerticalAlignment="Top" Background="Transparent" />
             </Grid>
 
-            <!-- tabs -->
-            <Border Grid.Row="1" Background="#0D000000" CornerRadius="8" Padding="3" Width="280"
-                    HorizontalAlignment="Left" Margin="20,13,20,0">
-                <Grid ColumnDefinitions="*,*">
-                    <Button x:Name="StreamsTab" Grid.Column="0" Click="OnStreamsTab" Content="Streams"
-                            HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,7" BorderThickness="0"
-                            Background="Transparent" FontSize="12.5" />
-                    <Button x:Name="StatsTab" Grid.Column="1" Click="OnStatsTab" Content="Stats for nerds"
-                            HorizontalAlignment="Stretch" CornerRadius="6" Padding="0,7" BorderThickness="0"
-                            Background="Transparent" FontSize="12.5" />
-                </Grid>
-            </Border>
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="20,14,20,0">
+                <ToggleButton x:Name="StreamsTab" Click="OnStreamsTab" Content="Streams" MinWidth="112" />
+                <ToggleButton x:Name="StatsTab" Click="OnStatsTab" Content="Statistics" MinWidth="112" />
+            </StackPanel>
 
             <!-- content -->
             <ScrollViewer Grid.Row="2" Padding="20,16,20,20" VerticalScrollBarVisibility="Auto">
@@ -109,8 +99,8 @@
                     <StackPanel Visibility="{Binding StreamsVisibility}">
                         <ItemsControl ItemsSource="{Binding StreamSections}" ItemTemplate="{StaticResource SectionTemplate}" />
                         <!-- AUDIO -->
-                        <Border Visibility="{Binding AudioSection.Visibility}" Background="White" BorderThickness="1"
-                                BorderBrush="#0F000000" CornerRadius="8" Padding="16,13" Margin="0,0,0,12">
+                        <Border Visibility="{Binding AudioSection.Visibility}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1"
+                                BorderBrush="{ThemeResource OkCardStrokeBrush}" CornerRadius="8" Padding="16,13" Margin="0,0,0,12">
                             <StackPanel>
                                 <TextBlock Text="{Binding AudioSection.Eyebrow}" FontSize="11" FontWeight="SemiBold"
                                            CharacterSpacing="70" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" Margin="0,0,0,11" />
@@ -118,8 +108,8 @@
                             </StackPanel>
                         </Border>
                         <!-- SUBTITLES -->
-                        <Border Visibility="{Binding SubtitleSection.Visibility}" Background="White" BorderThickness="1"
-                                BorderBrush="#0F000000" CornerRadius="8" Padding="16,13">
+                        <Border Visibility="{Binding SubtitleSection.Visibility}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1"
+                                BorderBrush="{ThemeResource OkCardStrokeBrush}" CornerRadius="8" Padding="16,13">
                             <StackPanel>
                                 <TextBlock Text="{Binding SubtitleSection.Eyebrow}" FontSize="11" FontWeight="SemiBold"
                                            CharacterSpacing="70" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" Margin="0,0,0,11" />
@@ -133,13 +123,13 @@
             </ScrollViewer>
 
             <!-- footer -->
-            <Grid Grid.Row="3" Padding="20,12" ColumnDefinitions="*,Auto" BorderThickness="0,1,0,0" BorderBrush="#12000000">
+            <Grid Grid.Row="3" Padding="20,12" ColumnDefinitions="*,Auto" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}">
                 <TextBlock Text="{Binding DirectoryPath}" FontFamily="Cascadia Code, Consolas" FontSize="11"
-                           Foreground="#66000000" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                           Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                     <Button Click="OnCopyAll" Content="Copy all" CornerRadius="7" Padding="14,8" FontSize="12"
-                            FontWeight="SemiBold" Background="#0D000000" Foreground="#FF1A1A1A"
-                            BorderThickness="1" BorderBrush="#14000000" />
+                            FontWeight="SemiBold" Background="{ThemeResource OkSubtleFillBrush}" Foreground="{ThemeResource OkTextBodyBrush}"
+                            BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" />
                     <Button Click="OnClose" Content="Done" CornerRadius="7" Padding="18,8" FontSize="12"
                             FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" />
                 </StackPanel>

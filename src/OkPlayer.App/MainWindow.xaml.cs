@@ -20,13 +20,13 @@ public sealed partial class MainWindow : Window
         Title = "OK Player";
         try { AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "OkPlayer.ico")); } catch { }
 
-        // Immersive: extend content under the title-bar band so the video reaches the top edge; the auto-hiding
-        // top bar is the drag region. We hide the NATIVE min/max/close and draw our own in that auto-hiding chrome
-        // (PlayerView.CaptionBar) so they vanish over video like the rest of the controls — the native buttons
-        // can't. The host owns the AppWindow/presenter actions they invoke.
+        // Use Windows caption buttons (including Snap Layouts) on the idle Mica surfaces.
+        // Playback keeps the auto-hiding strip so no window controls are burned over the video.
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(Player.TitleBarElement);
-        HideNativeCaption();
+        Player.SetNativeCaption(true);
+        Player.MediaPresenceChanged += (_, immersive) => UpdateCaption(immersive);
+        Player.ActualThemeChanged += (_, _) => ApplyCaptionColors();
         UpdateMaxRestoreGlyph(); // seed the maximize/restore glyph for the window's starting state
         Player.CaptionMinimizeRequested += (_, _) => { if (AppWindow.Presenter is OverlappedPresenter p) p.Minimize(); };
         Player.CaptionMaximizeRestoreRequested += (_, _) => ToggleMaximize();
@@ -48,6 +48,7 @@ public sealed partial class MainWindow : Window
         Player.FitToVideoRequested += (_, size) => FitToVideo(size.Width, size.Height);
         Player.AlwaysOnTopRequested += (_, on) => SetAlwaysOnTop(on);
         Player.SettingsRequested += (_, _) => OpenSettings();
+        Player.PrivacySettingsRequested += (_, _) => OpenSettings(privacy: true);
         Player.SavePlaylistRequested += (_, content) => SavePlaylist(content);
         // Drag the window by the video / welcome backdrop, like the title bar. handledEventsToo=true so the
         // ScrollViewer's own move handling can't swallow the drag.
@@ -89,6 +90,7 @@ public sealed partial class MainWindow : Window
     {
         if (Content is FrameworkElement root)
             root.RequestedTheme = SettingsWindow.ThemeFor(App.Settings.Current.Theme);
+        ApplyCaptionColors();
     }
 
     /// <summary>Open a file a second launch forwarded into this single instance (see <see cref="App"/>), then
@@ -118,23 +120,35 @@ public sealed partial class MainWindow : Window
 
     private SettingsWindow? _settingsWindow;
 
-    private void OpenSettings()
+    private void OpenSettings(bool privacy = false)
     {
         if (_settingsWindow is null)
         {
             _settingsWindow = new SettingsWindow();
             _settingsWindow.Closed += (_, _) => _settingsWindow = null; // single instance; clear on close
         }
+        if (privacy) _settingsWindow.NavigateTo("Integration", privacy: true);
         _settingsWindow.Activate();
     }
 
-    /// <summary>Hide the native min/max/close so the custom caption buttons (in the auto-hiding chrome) are the
-    /// only ones — keeping the resize border. Must be re-applied after a presenter swap back to Overlapped
-    /// (leaving fullscreen / mini-player), which restores the native title bar.</summary>
-    private void HideNativeCaption()
+    private void ApplyCaptionColors()
     {
-        if (AppWindow.Presenter is OverlappedPresenter p)
-            p.SetBorderAndTitleBar(hasBorder: true, hasTitleBar: false);
+        var title = AppWindow.TitleBar;
+        title.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+        title.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+        title.ButtonForegroundColor = Player.ActualTheme == ElementTheme.Dark
+            ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+    }
+
+    private bool _immersiveCaption;
+    private void UpdateCaption(bool immersive, bool presenterChanged = false)
+    {
+        if (!presenterChanged && immersive == _immersiveCaption) return;
+        _immersiveCaption = immersive;
+        bool native = !immersive && !_fullscreen && !_miniPlayer;
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+            presenter.SetBorderAndTitleBar(hasBorder: true, hasTitleBar: native);
+        Player.SetNativeCaption(native);
     }
 
     /// <summary>Maximize ⇄ restore — the custom maximize button's action.</summary>
@@ -215,9 +229,9 @@ public sealed partial class MainWindow : Window
         }
         _miniPlayer = on; // commit the flag only once the presenter actually switched
         Services.Log.Step("SetPresenter done [mini-player]");
-        if (!on) // back to the overlapped presenter — it restores the native title bar, so re-hide it
+        UpdateCaption(_immersiveCaption, presenterChanged: true);
+        if (!on)
         {
-            HideNativeCaption();
             UpdateMaxRestoreGlyph();
             if (_alwaysOnTop && AppWindow.Presenter is OverlappedPresenter p)
                 p.IsAlwaysOnTop = true;
@@ -253,9 +267,9 @@ public sealed partial class MainWindow : Window
         }
         _fullscreen = on; // commit the flag only once the presenter actually switched
         Services.Log.Step("SetPresenter done [fullscreen]");
-        if (!on) // back to the overlapped presenter — it restores the native title bar, so re-hide it
+        UpdateCaption(_immersiveCaption, presenterChanged: true);
+        if (!on)
         {
-            HideNativeCaption();
             UpdateMaxRestoreGlyph();
             if (_alwaysOnTop && AppWindow.Presenter is OverlappedPresenter p)
                 p.IsAlwaysOnTop = true; // the new overlapped presenter starts un-pinned — restore the user's choice
@@ -404,10 +418,9 @@ public sealed partial class MainWindow : Window
     private const uint WM_GETMINMAXINFO = 0x0024;
     private const int VK_SHIFT = 0x10;
 
-    // Smallest window we let the user drag to. Logical (DPI-independent) pixels — scaled to physical in the
-    // WM_GETMINMAXINFO handler. Below this the welcome shelf and chrome start clipping their content.
-    private const int MinWindowLogicalWidth = 720;
-    private const int MinWindowLogicalHeight = 480;
+    // The normal window floor is in logical pixels. CompactOverlay keeps its OS-managed size.
+    private const int MinWindowLogicalWidth = 440;
+    private const int MinWindowLogicalHeight = 280;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);

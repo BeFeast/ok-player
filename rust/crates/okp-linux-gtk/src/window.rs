@@ -148,6 +148,50 @@ pub(crate) fn startup_id_from_platform_data(data: Option<&glib::Variant>) -> Opt
         .filter(|id| !id.is_empty())
 }
 
+fn tiled_surface(state: gdk::ToplevelState) -> bool {
+    use gdk::ToplevelState as State;
+    state.intersects(
+        State::TILED
+            | State::LEFT_TILED
+            | State::RIGHT_TILED
+            | State::TOP_TILED
+            | State::BOTTOM_TILED,
+    )
+}
+
+/// Wayland may report attachment per edge without a global TILED bit. Follow
+/// the surface, not the desktop's name: a floating window still has corners.
+fn connect_tiled_chrome(window: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerState>>) {
+    let state = Rc::downgrade(state);
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface().and_downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let weak_window = window.downgrade();
+        let state = state.clone();
+        let sync = move |surface: &gdk::Toplevel| {
+            let (Some(window), Some(state)) = (weak_window.upgrade(), state.upgrade()) else {
+                return;
+            };
+            let tiled = tiled_surface(surface.state());
+            if window.has_css_class("is-tiled") == tiled {
+                return;
+            }
+            if tiled {
+                window.add_css_class("is-tiled");
+            } else {
+                window.remove_css_class("is-tiled");
+            }
+            mpv_bridge::sync_native_plane_corner_radius(
+                &state,
+                mpv_bridge::shell_corner_radius(&window),
+            );
+        };
+        sync(&surface);
+        surface.connect_state_notify(sync);
+    });
+}
+
 pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) -> AppRuntime {
     apply_gtk_theme_preview();
     // Before any widget exists: the chrome's icons come out of the binary, and
@@ -220,6 +264,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             );
         });
     }
+    connect_tiled_chrome(&window, &state);
     connect_aspect_resize_shift(&window, &aspect_resize_state);
 
     let video_host = VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
@@ -246,6 +291,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         Rc::clone(&chrome),
     );
     let control_bar = controls_bar(&controls);
+    pin_transport_focus(&window, &controls, &chrome);
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
@@ -502,7 +548,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             .collect(),
             // The Continue-watching shelf is rebuilt whenever the welcome model changes, so
             // its cards are resolved per snapshot. Reporting them is what lets a headless
-            // check assert the shelf is a uniform grid instead of a text-shaped row (#702).
+            // check assert the shelf is independent of the lengths of titles (#702).
             // The rest of the idle canvas is reported for the same reason: a headless check
             // can only assert that nothing is cropped at a narrow width if it can see where
             // each part of the surface ended up (#716).
@@ -513,6 +559,16 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     host: "lyrics",
                     prefix: "lyrics-action",
                     css_class: "okp-lyrics-action",
+                },
+                NestedPlanes {
+                    host: "welcome",
+                    prefix: "welcome-icon",
+                    css_class: "okp-welcome-brand-tile",
+                },
+                NestedPlanes {
+                    host: "titlebar",
+                    prefix: "title-icon",
+                    css_class: "okp-idle-titlebar-mark",
                 },
                 NestedPlanes {
                     host: "welcome",
@@ -531,11 +587,6 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 },
                 NestedPlanes {
                     host: "welcome",
-                    prefix: "idle-subtitle",
-                    css_class: "okp-welcome-recents-subtitle",
-                },
-                NestedPlanes {
-                    host: "welcome",
                     prefix: "idle-shelf",
                     css_class: "okp-recents-shelf",
                 },
@@ -549,8 +600,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     prefix: "idle-footer",
                     css_class: "okp-idle-footer",
                 },
-                // Index 0 is the History affordance and index 1 the settings button - the
-                // one the operator's screenshot showed cut in half.
+                // The footer keeps Settings reachable even at portrait widths.
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-footer-button",
@@ -587,8 +637,93 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                 },
                 NestedPlanes {
                     host: "osc",
+                    prefix: "osc-volume-readout",
+                    css_class: "okp-volume-readout",
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-volume-slider",
+                    css_class: "okp-volume-slider",
+                },
+                NestedPlanes {
+                    host: "osc",
                     prefix: "osc-overflow",
                     css_class: OscControlId::Overflow.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-duration",
+                    css_class: OscControlId::Duration.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-chapters",
+                    css_class: OscControlId::Chapters.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-speed",
+                    css_class: OscControlId::Speed.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-audio",
+                    css_class: OscControlId::Audio.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-subtitles",
+                    css_class: OscControlId::Subtitles.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-fullscreen",
+                    css_class: OscControlId::Fullscreen.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-screenshot",
+                    css_class: OscControlId::Screenshot.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-next",
+                    css_class: OscControlId::Next.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "osc",
+                    prefix: "osc-previous",
+                    css_class: OscControlId::Previous.slot_css_class(),
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "chapter-row",
+                    css_class: "okp-chapter-row",
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "chapter-frame",
+                    css_class: "okp-chapter-thumb",
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "panel-tab",
+                    css_class: "okp-side-panel-tab",
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "panel-detect",
+                    css_class: "okp-detect-row",
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "panel-close",
+                    css_class: "okp-side-panel-close",
+                },
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "queue-menu",
+                    css_class: "okp-up-next-actions-menu",
                 },
                 // The always-on-top control. Reporting it is what lets a harness press
                 // the real button instead of guessing at titlebar coordinates.
@@ -1496,6 +1631,11 @@ impl PlayerWindowChrome {
 
     pub(crate) fn set_title(&self, title: &str) {
         self.title_label.set_text(title);
+        if title.is_empty() {
+            self.revealer.add_css_class("okp-idle-chrome");
+        } else {
+            self.revealer.remove_css_class("okp-idle-chrome");
+        }
         self.media_icon.set_visible(!title.is_empty());
         self.title_label.set_visible(!title.is_empty());
     }
@@ -1519,6 +1659,7 @@ pub(crate) fn build_player_window_chrome(
 ) -> PlayerWindowChrome {
     let revealer = gtk::Revealer::new();
     revealer.add_css_class("okp-top-chrome-motion");
+    revealer.add_css_class("okp-idle-chrome");
     revealer.set_halign(gtk::Align::Fill);
     revealer.set_valign(gtk::Align::Start);
     revealer.set_transition_duration(0);
@@ -1532,27 +1673,33 @@ pub(crate) fn build_player_window_chrome(
     bar.set_valign(gtk::Align::Start);
     bar.set_margin_top(0);
 
-    let drag_zone = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    drag_zone.add_css_class("okp-window-drag-zone");
-    drag_zone.set_hexpand(true);
-    drag_zone.set_can_target(true);
-    drag_zone.set_margin_start(14);
+    // Honor both sides of gtk-decoration-layout on Wayland. The pin is
+    // separate: X11 can set EWMH, Wayland explains the compositor limit.
+    let use_native = is_wayland_display(gtk::prelude::WidgetExt::display(window).type_().name());
+    let leading = gtk::WindowControls::new(gtk::PackType::Start);
+    leading.add_css_class("okp-leading-controls");
 
     let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     title_content.add_css_class("okp-top-chrome-motion");
     title_content.add_css_class("okp-window-title-content");
-    let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
+    let media_icon = launcher_brand_tile(20, "okp-window-media-icon");
     media_icon.set_visible(false);
     let title_label = gtk::Label::new(None);
     title_label.add_css_class("okp-window-media-title");
     title_label.set_ellipsize(pango::EllipsizeMode::End);
     title_label.set_xalign(0.0);
     title_label.set_visible(false);
+    // Keep the idle identity between the two decoration groups, including
+    // desktops configured with close/minimize on the leading edge.
+    let identity = idle_titlebar();
+    title_label
+        .bind_property("visible", &identity, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    title_content.append(&identity);
     title_content.append(&media_icon);
     title_content.append(&title_label);
-    drag_zone.append(&title_content);
-    connect_player_window_drag(&drag_zone, window);
-    bar.append(&drag_zone);
 
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     controls.add_css_class("okp-player-window-controls");
@@ -1562,17 +1709,20 @@ pub(crate) fn build_player_window_chrome(
     transient_controls.add_css_class("okp-top-chrome-motion");
     transient_controls.add_css_class("okp-player-transient-window-controls");
 
+    let pinned = Rc::new(Cell::new(false));
     let pin = gtk::Button::from_icon_name("okp-view-pin-symbolic");
     pin.add_css_class("okp-player-window-control");
     pin.add_css_class("okp-player-window-pin");
     pin.set_has_frame(false);
-    pin.set_tooltip_text(Some("Always on top"));
+    pin.set_tooltip_text(Some(if use_native {
+        "Always on top is managed by your Wayland compositor"
+    } else {
+        "Always on top"
+    }));
     let pin_window = window.clone();
-    let pin_button = pin.clone();
     let pin_toast = Rc::clone(&status_toast);
-    let pinned = Rc::new(Cell::new(false));
     let pin_state = Rc::clone(&pinned);
-    pin.connect_clicked(move |_| {
+    pin.connect_clicked(move |pin_button| {
         let enabled = !pin_state.get();
         let result = set_window_always_on_top(&pin_window, enabled);
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
@@ -1605,37 +1755,61 @@ pub(crate) fn build_player_window_chrome(
     });
     transient_controls.append(&pin);
 
-    let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
-    let minimize_window = window.clone();
-    minimize.connect_clicked(move |_| minimize_window.minimize());
-    transient_controls.append(&minimize);
+    if use_native {
+        transient_controls.append(&gtk::WindowControls::new(gtk::PackType::End));
+    } else {
+        let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
+        let minimize_window = window.clone();
+        minimize.connect_clicked(move |_| minimize_window.minimize());
+        transient_controls.append(&minimize);
 
-    let maximize = player_window_control(WindowControlKind::Maximize, "Maximize");
-    sync_player_maximize_icon(&maximize, window);
-    let maximize_window = window.clone();
-    let maximize_button = maximize.clone();
-    maximize.connect_clicked(move |_| {
-        if maximize_window.is_maximized() {
-            maximize_window.unmaximize();
-        } else {
-            maximize_window.maximize();
-        }
-        sync_player_maximize_icon(&maximize_button, &maximize_window);
-    });
-    let notify_button = maximize.clone();
-    window.connect_maximized_notify(move |window| {
-        sync_player_maximize_icon(&notify_button, window);
-    });
-    transient_controls.append(&maximize);
+        let maximize = player_window_control(WindowControlKind::Maximize, "Maximize");
+        sync_player_maximize_icon(&maximize, window);
+        let maximize_window = window.clone();
+        let maximize_button = maximize.clone();
+        maximize.connect_clicked(move |_| {
+            if maximize_window.is_maximized() {
+                maximize_window.unmaximize();
+            } else {
+                maximize_window.maximize();
+            }
+            sync_player_maximize_icon(&maximize_button, &maximize_window);
+        });
+        let notify_button = maximize.clone();
+        window.connect_maximized_notify(move |window| {
+            sync_player_maximize_icon(&notify_button, window);
+        });
+        transient_controls.append(&maximize);
 
-    let close = player_window_control(WindowControlKind::Close, "Close");
-    close.add_css_class("okp-player-window-close");
-    let close_window = window.clone();
-    close.connect_clicked(move |_| close_window.close());
-    transient_controls.append(&close);
+        let close = player_window_control(WindowControlKind::Close, "Close");
+        close.add_css_class("okp-player-window-close");
+        let close_window = window.clone();
+        close.connect_clicked(move |_| close_window.close());
+        transient_controls.append(&close);
+    }
     controls.append(&transient_controls);
 
-    bar.append(&controls);
+    if use_native {
+        // Center relative to the whole window, even if all decorations are
+        // packed on one side. GTK moves the title aside only when necessary.
+        let layout = gtk::CenterBox::new();
+        layout.set_start_widget(Some(&leading));
+        layout.set_center_widget(Some(&title_content));
+        layout.set_end_widget(Some(&controls));
+        let handle = gtk::WindowHandle::new();
+        handle.set_hexpand(true);
+        handle.set_child(Some(&layout));
+        bar.append(&handle);
+    } else {
+        let drag_zone = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        drag_zone.add_css_class("okp-window-drag-zone");
+        drag_zone.set_hexpand(true);
+        drag_zone.set_margin_start(14);
+        drag_zone.append(&title_content);
+        connect_player_window_drag(&drag_zone, window);
+        bar.append(&drag_zone);
+        bar.append(&controls);
+    }
 
     let scrim = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     scrim.add_css_class("okp-top-chrome-motion");
@@ -1652,6 +1826,7 @@ pub(crate) fn build_player_window_chrome(
             scrim.upcast(),
             title_content.upcast(),
             transient_controls.upcast(),
+            leading.upcast(),
         ],
         persistent_widgets: Vec::new(),
         media_icon,
@@ -2654,17 +2829,10 @@ pub(crate) fn build_empty_surface(
 ) -> EmptySurface {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("okp-idle-canvas");
-    root.add_css_class(if idle_theme_is_dark() {
-        "is-dark"
-    } else {
-        "is-light"
-    });
-    if idle_theme_is_high_contrast() {
-        root.add_css_class("is-high-contrast");
-    }
-    root.append(&idle_titlebar());
-
+    watch_idle_theme(&root, &state);
+    // The identity shares the draggable title row with the window controls.
     let stack = gtk::Stack::new();
+    stack.set_margin_top(34);
     stack.add_css_class("okp-idle-stack");
     stack.set_hexpand(true);
     stack.set_vexpand(true);
@@ -2687,8 +2855,7 @@ pub(crate) fn build_empty_surface(
     stack.set_visible_child_name("welcome");
     root.append(&stack);
 
-    let (footer, footer_left, footer_left_icon, footer_left_label, footer_status) =
-        idle_footer_widgets();
+    let (footer, footer_status) = idle_footer_widgets();
     idle_footer_settings_button(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
     root.append(&footer);
 
@@ -2712,65 +2879,14 @@ pub(crate) fn build_empty_surface(
         welcome_host,
         history_host,
         footer,
-        footer_left_icon,
-        footer_left_label,
         footer_status,
         page: Rc::new(Cell::new(IdlePage::Welcome)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
-        welcome_history_button: Rc::new(RefCell::new(None)),
         is_preview_substrate: Rc::new(Cell::new(false)),
         stale: Rc::new(Cell::new(true)),
         inputs: Rc::new(Cell::new(None)),
     };
-    // FlowBox can paint the margin-sized arrow column beyond its pointer allocation. Keep the
-    // native button for keyboard/accessibility activation, and route pointer presses through the
-    // window using the button's live bounds so wrapped narrow layouts remain correct.
-    let history_arrow_click = gtk::GestureClick::new();
-    history_arrow_click.set_button(gdk::BUTTON_PRIMARY);
-    history_arrow_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let history_arrow_surface = surface.clone();
-    let history_arrow_parent = window.clone();
-    let history_arrow_state = Rc::clone(&state);
-    let history_arrow_toast = Rc::clone(&status_toast);
-    history_arrow_click.connect_pressed(move |_, _, x, y| {
-        if history_arrow_surface.page.get() != IdlePage::Welcome
-            || !history_arrow_surface.revealer.can_target()
-        {
-            return;
-        }
-        let history_button = history_arrow_surface.welcome_history_button.borrow();
-        let Some(history_button) = history_button.as_ref() else {
-            return;
-        };
-        let Some(bounds) = history_button.compute_bounds(&history_arrow_parent) else {
-            return;
-        };
-        if x >= f64::from(bounds.x())
-            && x <= f64::from(bounds.x() + bounds.width())
-            && y >= f64::from(bounds.y())
-            && y <= f64::from(bounds.y() + bounds.height())
-        {
-            history_arrow_surface.show_history(
-                &history_arrow_parent,
-                Rc::clone(&history_arrow_state),
-                Rc::clone(&history_arrow_toast),
-            );
-        }
-    });
-    window.add_controller(history_arrow_click);
-    let toggle_surface = surface.clone();
-    let toggle_parent = window.clone();
-    let toggle_state = Rc::clone(&state);
-    let toggle_toast = Rc::clone(&status_toast);
-    footer_left.connect_clicked(move |_| match toggle_surface.page.get() {
-        IdlePage::Welcome => toggle_surface.show_history(
-            &toggle_parent,
-            Rc::clone(&toggle_state),
-            Rc::clone(&toggle_toast),
-        ),
-        IdlePage::History => toggle_surface.show_welcome(),
-    });
     surface.refresh(window, &state, Rc::clone(&status_toast));
     surface
 }
@@ -2804,15 +2920,85 @@ pub(crate) fn idle_theme_is_high_contrast() -> bool {
 }
 
 fn apply_gtk_theme_preview() {
-    // Drive the same GtkSettings property GNOME uses so visual smoke exercises
-    // production theme resolution instead of only swapping app CSS classes.
-    let prefer_dark = match env::var("OKP_GTK_THEME_PREVIEW").ok().as_deref() {
-        Some("light") => Some(false),
-        Some("dark") => Some(true),
-        _ => None,
+    if let Ok(preview) = env::var("OKP_GTK_THEME_PREVIEW") {
+        apply_desktop_theme(AppearanceTheme::from_setting(Some(&preview)));
+    }
+}
+
+/// GTK4 applications using a custom titlebar also need to follow the desktop's
+/// color-scheme preference on GNOME and on compositors exposing GNOME settings.
+fn desktop_preferences() -> Option<gtk::gio::Settings> {
+    let schema =
+        gtk::gio::SettingsSchemaSource::default()?.lookup("org.gnome.desktop.interface", true)?;
+    schema
+        .has_key("color-scheme")
+        .then(|| gtk::gio::Settings::new_full(&schema, gtk::gio::SettingsBackend::NONE, None))
+}
+
+pub(crate) fn apply_desktop_theme(theme: AppearanceTheme) {
+    let Some(settings) = gtk::Settings::default() else {
+        return;
     };
-    if let (Some(settings), Some(prefer_dark)) = (gtk::Settings::default(), prefer_dark) {
-        settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+    let preferred = match theme {
+        AppearanceTheme::Light => Some(false),
+        AppearanceTheme::Dark => Some(true),
+        AppearanceTheme::Auto => {
+            desktop_preferences().and_then(|prefs| match prefs.string("color-scheme").as_str() {
+                "prefer-dark" => Some(true),
+                "prefer-light" => Some(false),
+                _ => None,
+            })
+        }
+    };
+    match preferred {
+        Some(dark) => settings.set_gtk_application_prefer_dark_theme(dark),
+        None => settings.reset_property("gtk-application-prefer-dark-theme"),
+    }
+}
+
+fn watch_idle_theme(root: &gtk::Box, state: &Rc<RefCell<PlayerState>>) {
+    if env::var_os("OKP_GTK_THEME_PREVIEW").is_none() {
+        apply_desktop_theme(state.borrow().settings.appearance_theme());
+    }
+    let update = |root: &gtk::Box| {
+        let dark = idle_theme_is_dark();
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!(
+                "interaction: idle-theme={}",
+                if dark { "dark" } else { "light" }
+            );
+        }
+        root.remove_css_class(if dark { "is-light" } else { "is-dark" });
+        root.add_css_class(if dark { "is-dark" } else { "is-light" });
+        if idle_theme_is_high_contrast() {
+            root.add_css_class("is-high-contrast");
+        } else {
+            root.remove_css_class("is-high-contrast");
+        }
+    };
+    update(root);
+    if let Some(settings) = gtk::Settings::default() {
+        for property in ["gtk-application-prefer-dark-theme", "gtk-theme-name"] {
+            let weak = root.downgrade();
+            let id = settings.connect_notify_local(Some(property), move |_, _| {
+                if let Some(root) = weak.upgrade() {
+                    update(&root);
+                }
+            });
+            let owner = settings.clone();
+            root.add_weak_ref_notify_local(move || owner.disconnect(id));
+        }
+    }
+    if let Some(prefs) = desktop_preferences() {
+        let state = Rc::downgrade(state);
+        let id = prefs.connect_changed(Some("color-scheme"), move |_, _| {
+            if let Some(state) = state.upgrade()
+                && state.borrow().settings.appearance_theme() == AppearanceTheme::Auto
+            {
+                apply_desktop_theme(AppearanceTheme::Auto);
+            }
+        });
+        root.add_weak_ref_notify_local(move || prefs.disconnect(id));
     }
 }
 
@@ -2832,4 +3018,25 @@ pub(crate) fn app_icon_path() -> Option<PathBuf> {
             .join("../../packaging/linux/com.befeast.okplayer.svg"),
     );
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tiled_tests {
+    use super::tiled_surface;
+    use gtk::gdk::ToplevelState as State;
+
+    #[test]
+    fn honours_global_and_independent_attachment_edges_but_not_plain_resize_flags() {
+        for edge in [
+            State::TILED,
+            State::LEFT_TILED,
+            State::RIGHT_TILED,
+            State::TOP_TILED,
+            State::BOTTOM_TILED,
+        ] {
+            assert!(tiled_surface(edge | State::FOCUSED));
+        }
+        assert!(!tiled_surface(State::FOCUSED | State::LEFT_RESIZABLE));
+        assert!(!tiled_surface(State::empty()));
+    }
 }

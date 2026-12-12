@@ -24,6 +24,7 @@ OUT_DIR="$2"
 export GDK_BACKEND=x11
 export GSK_RENDERER=cairo
 export OKP_SKIP_UPDATE_CHECK=1
+export OKP_DEBUG_INTERACTIONS=1
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
@@ -59,7 +60,7 @@ capture() {
   app_pid=$!
   sleep 5
 
-  window_id="$(xdotool search --name 'OK Player' | head -n1 || true)"
+  window_id="$(xdotool search --onlyvisible --name 'OK Player' | head -n1 || true)"
   if [[ -z "$window_id" ]]; then
     echo "$label: main window did not appear" >&2
     exit 1
@@ -68,7 +69,7 @@ capture() {
   kill "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   app_pid=""
-  if xdotool search --name 'OK Player' >/dev/null 2>&1; then
+  if xdotool search --onlyvisible --name 'OK Player' >/dev/null 2>&1; then
     echo "$label: app window remained after its process exited" >&2
     exit 1
   fi
@@ -94,40 +95,30 @@ for capture in light:light dark:dark light-after-dark:light; do
     exit 1
   fi
 
-  tile="$OUT_DIR/tile-$label.png"
-  titlebar="$OUT_DIR/titlebar-mark-$label.png"
-  magick "$shot" -crop 48x48+536+252 +repage "$tile"
-  magick "$shot" -crop 24x16+12+5 +repage "$titlebar"
-
-  tile_green="$(magick "$tile" -format '%[fx:mean.g]' info:)"
-  tile_red="$(magick "$tile" -format '%[fx:mean.r]' info:)"
-  tile_white="$(magick "$tile" -colorspace Gray -threshold 90% -format '%[fx:mean]' info:)"
-  canvas_luma="$(magick "$shot" -crop 80x80+100+100 +repage -colorspace Gray -format '%[fx:mean]' info:)"
-  titlebar_green="$(magick "$titlebar" -format '%[fx:mean.g]' info:)"
-  titlebar_red="$(magick "$titlebar" -format '%[fx:mean.r]' info:)"
-  if ! awk -v r="$tile_red" -v g="$tile_green" 'BEGIN { exit !(g-r > 0.08) }'; then
-    echo "$label: canonical 48 px gradient tile is missing" >&2
+  # Theme and geometry come from the active GTK widgets. Keep the captures
+  # for appearance review without assuming a title position or wallpaper.
+  log="$OUT_DIR/app-$label.log"
+  [[ "$(grep '^interaction: idle-theme=' "$log" | tail -1)" == "interaction: idle-theme=$theme" ]] || {
+    echo "$label: incorrect effective theme" >&2
     exit 1
-  fi
-  if ! awk -v white="$tile_white" 'BEGIN { exit !(white > 0.04) }'; then
-    echo "$label: canonical white full mark is missing: white fraction=$tile_white" >&2
-    exit 1
-  fi
-  if [[ "$theme" == "light" ]]; then
-    awk -v luma="$canvas_luma" 'BEGIN { exit !(luma > 0.75) }' || {
-      echo "light: GTK light preference did not resolve: canvas luma=$canvas_luma" >&2
+  }
+  for icon in welcome-icon-0:48 title-icon-0:20; do
+    awk -v part="${icon%:*}" -v size="${icon#*:}" '
+      $2 == "geometry" && $3 == ("part=" part) {
+        for (i=4; i<=NF; ++i) {
+          split($i, field, "=")
+          data[field[1]] = field[2]
+        }
+        x = data["local-x"]; y = data["local-y"]
+        ok = (x >= 0 && y >= 0 && x+size <= 1120 && y+size <= 680 &&
+              data["w"] == size && data["h"] == size)
+      }
+      END { exit !ok }
+    ' "$log" || {
+      echo "$label: missing or clipped $icon" >&2
       exit 1
     }
-  else
-    awk -v luma="$canvas_luma" 'BEGIN { exit !(luma < 0.30) }' || {
-      echo "dark: GTK dark preference did not resolve: canvas luma=$canvas_luma" >&2
-      exit 1
-    }
-  fi
-  if ! awk -v r="$titlebar_red" -v g="$titlebar_green" 'BEGIN { exit !(g-r > 0.015) }'; then
-    echo "$label: canonical full titlebar mark is missing" >&2
-    exit 1
-  fi
+  done
 done
 
 echo "Linux branding smoke passed: $OUT_DIR/first-run-light.png $OUT_DIR/first-run-dark.png $OUT_DIR/first-run-light-after-dark.png"

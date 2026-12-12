@@ -46,7 +46,7 @@ pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
 /// The `-J` metadata of one long YouTube video with every format and every
 /// automatic-caption language runs past 11 MiB with current yt-dlp; 8 MiB
 /// rejected such videos as "more metadata than OK Player can safely inspect".
-const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const TERM_GRACE: Duration = Duration::from_millis(300);
@@ -787,7 +787,7 @@ fn extract_thumbnail(entry: &Value) -> Option<String> {
 
 /// Read yt-dlp's `chapters` array: entries with a finite, non-negative
 /// `start_time`, sorted, at most one per start.
-fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
+pub(crate) fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
     let mut chapters: Vec<ResolvedChapter> = value
         .and_then(Value::as_array)
         .into_iter()

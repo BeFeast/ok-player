@@ -129,6 +129,7 @@ mod toast_text;
 mod track_popovers;
 mod up_next_view;
 mod updates;
+mod welcome;
 mod window;
 pub(crate) use about::*;
 pub(crate) use branding::*;
@@ -358,6 +359,7 @@ struct PlayerState {
     next_launch_directives: Option<LaunchDirectives>,
     pending_preferences: Option<(PlaylistItem, history::PlaybackPreferences)>,
     thumbnail_request_key: Option<String>,
+    chapter_frames: thumbnails::ChapterFrames,
     chapters_snapshot: Vec<Chapter>,
     private_session: bool,
     progress_reporter: progress_report::ProgressReporter,
@@ -1021,7 +1023,7 @@ struct PlayerWindowChrome {
     revealer: gtk::Revealer,
     auto_hide_widgets: Vec<gtk::Widget>,
     persistent_widgets: Vec<gtk::Widget>,
-    media_icon: gtk::DrawingArea,
+    media_icon: gtk::Image,
     title_label: gtk::Label,
     always_on_top: Rc<Cell<bool>>,
 }
@@ -1163,13 +1165,10 @@ struct EmptySurface {
     welcome_host: gtk::Box,
     history_host: gtk::Box,
     footer: gtk::Box,
-    footer_left_icon: gtk::Image,
-    footer_left_label: gtk::Label,
     footer_status: gtk::Label,
     page: Rc<Cell<IdlePage>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
-    welcome_history_button: Rc<RefCell<Option<gtk::Button>>>,
     is_preview_substrate: Rc<Cell<bool>>,
     /// Something Welcome and History show has changed since they were built.
     stale: Rc<Cell<bool>>,

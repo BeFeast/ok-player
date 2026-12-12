@@ -184,7 +184,7 @@ pub(crate) fn open_settings_window(
     let initial_page = env::var("OKP_OPEN_SETTINGS_PAGE_ON_STARTUP")
         .ok()
         .and_then(|page| normalized_settings_page(&page))
-        .unwrap_or(SettingsPage::About);
+        .unwrap_or(SettingsPage::Appearance);
     let page_id = initial_page.id();
 
     if let Some(window) = existing_companion_window(&state, CompanionWindowKind::Settings) {
@@ -256,13 +256,12 @@ pub(crate) fn open_settings_window(
 
     stack.set_visible_child_name(initial_page.id());
     let (rail, search) = settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
-    connect_settings_search_shortcut(&window, &search);
     let rail_frame = settings_nav_rail_frame(rail, max_body_height.get());
     body.append(&rail_frame);
 
-    stack.set_size_request(SETTINGS_CONTENT_WIDTH, -1);
+    stack.set_size_request(-1, -1);
     stack.set_hexpand(true);
-    stack.set_vexpand(false);
+    stack.set_vexpand(true);
     body.append(&stack);
     root.append(&body);
 
@@ -271,6 +270,19 @@ pub(crate) fn open_settings_window(
     window_overlay.add_overlay(&captionless_window_drag_layer(&window));
     add_companion_window_resize_zones(&window_overlay, &window);
     window_overlay.add_overlay(&settings_window_controls(&window));
+    let sections = gtk::MenuButton::builder()
+        .icon_name("okp-view-list-symbolic")
+        .tooltip_text("Settings sections")
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Start)
+        .visible(false)
+        .build();
+    sections.set_has_frame(false);
+    sections.add_css_class("okp-sections-button");
+    window_overlay.add_overlay(&sections);
+    attach_settings_sections(&window, &body, &rail_frame, &title, &sections);
+    connect_settings_search_shortcut(&window, &search, &sections);
+    stack.connect_visible_child_name_notify(move |_| sections.popdown());
     window.set_child(Some(&window_overlay));
     connect_companion_play_pause_space(&window, Rc::clone(&state));
 
@@ -546,8 +558,9 @@ pub(crate) fn settings_scroller<T: IsA<gtk::Widget>>(
 ) -> gtk::ScrolledWindow {
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-settings-scroller");
-    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroller.set_min_content_width(SETTINGS_CONTENT_WIDTH);
+    // Some pages include lists of keyboard chords or device names. Allow
+    // horizontal scrolling when even an unbreakable control cannot shrink.
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     scroller.set_max_content_width(-1);
     scroller.set_propagate_natural_width(false);
     scroller.set_max_content_height(max_content_height);
@@ -683,12 +696,76 @@ pub(crate) fn settings_nav_rail(
     (rail, search)
 }
 
-pub(crate) fn connect_settings_search_shortcut(window: &gtk::Window, search: &gtk::SearchEntry) {
+/// Move the same navigation and search controls between the sidebar and a
+/// popover. On Wayland a tile may be much smaller than the requested size.
+fn attach_settings_sections(
+    window: &gtk::Window,
+    body: &gtk::Box,
+    rail: &gtk::ScrolledWindow,
+    title: &gtk::Label,
+    button: &gtk::MenuButton,
+) {
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(false);
+    button.set_popover(Some(&popover));
+    let body = body.downgrade();
+    let button = button.downgrade();
+    let title = title.downgrade();
+    let rail = rail.downgrade();
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        let (body, button, title, rail, popover) = (
+            body.clone(),
+            button.clone(),
+            title.clone(),
+            rail.clone(),
+            popover.downgrade(),
+        );
+        surface.connect_layout(move |_, width, _| {
+            let (Some(body), Some(button), Some(title), Some(rail), Some(popover)) = (
+                body.upgrade(),
+                button.upgrade(),
+                title.upgrade(),
+                rail.upgrade(),
+                popover.upgrade(),
+            ) else {
+                return;
+            };
+            let compact = width < SETTINGS_RAIL_WIDTH + SETTINGS_CONTENT_WIDTH;
+            if compact == button.is_visible() {
+                return;
+            }
+            if compact {
+                body.remove(&rail);
+                popover.set_child(Some(&rail));
+                title.set_margin_start(34);
+            } else {
+                button.popdown();
+                popover.set_child(gtk::Widget::NONE);
+                body.prepend(&rail);
+                title.set_margin_start(0);
+            }
+            button.set_visible(compact);
+        });
+    });
+}
+
+pub(crate) fn connect_settings_search_shortcut(
+    window: &gtk::Window,
+    search: &gtk::SearchEntry,
+    sections: &gtk::MenuButton,
+) {
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let search = search.clone();
+    let sections = sections.clone();
     controller.connect_key_pressed(move |_, key, _, modifiers| {
         if modifiers.contains(gdk::ModifierType::CONTROL_MASK) && key == gdk::Key::f {
+            if sections.is_visible() {
+                sections.popup();
+            }
             search.grab_focus();
             search.select_region(0, -1);
             return glib::Propagation::Stop;
@@ -718,6 +795,11 @@ pub(crate) fn settings_window_controls(window: &gtk::Window) -> gtk::Box {
     controls.add_css_class("okp-settings-window-controls");
     controls.set_halign(gtk::Align::End);
     controls.set_valign(gtk::Align::Start);
+    if is_wayland_display(gtk::prelude::WidgetExt::display(window).type_().name()) {
+        let native = gtk::WindowControls::new(gtk::PackType::End);
+        controls.append(&native);
+        return controls;
+    }
 
     let minimize = settings_window_control(WindowControlKind::Minimize, "Minimize");
     let minimize_window = window.clone();

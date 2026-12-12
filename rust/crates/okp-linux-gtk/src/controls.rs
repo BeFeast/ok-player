@@ -101,10 +101,11 @@ impl TimelineRail {
         let draw_loading = Rc::clone(&loading);
         let draw_loading_phase = Rc::clone(&loading_phase);
         let draw_marks = Rc::clone(&marks);
-        area.set_draw_func(move |_, cr, width, height| {
+        area.set_draw_func(move |area, cr, width, height| {
             let marks = draw_marks.borrow();
             let snapshot = TimelineDrawSnapshot {
                 adjustment: &draw_adjustment,
+                accent: area.color(),
                 buffered_fraction: draw_buffered_fraction.get(),
                 loading: draw_loading.get(),
                 loading_phase: draw_loading_phase.get(),
@@ -158,6 +159,7 @@ impl TimelineRail {
 }
 
 struct TimelineDrawSnapshot<'a> {
+    accent: gdk::RGBA,
     adjustment: &'a gtk::Adjustment,
     buffered_fraction: f64,
     loading: bool,
@@ -200,8 +202,17 @@ fn draw_timeline_rail(
     } else {
         fill_timeline_layer(cr, geometry.buffered, (1.0, 1.0, 1.0, 0.46));
     }
-    let (red, green, blue) = palette::color(palette::Scheme::Dark, "accent").unit();
-    fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
+    let accent = snapshot.accent;
+    fill_timeline_layer(
+        cr,
+        geometry.played,
+        (
+            f64::from(accent.red()),
+            f64::from(accent.green()),
+            f64::from(accent.blue()),
+            1.0,
+        ),
+    );
 
     for mark in snapshot.marks {
         if !range.is_finite() || range <= 0.0 {
@@ -1055,6 +1066,7 @@ pub(crate) fn build_controls(
     previous_button.set_sensitive(false);
 
     let elapsed_label = gtk::Label::new(Some("00:00"));
+    elapsed_label.set_xalign(0.0);
     elapsed_label.add_css_class("okp-time-label");
     elapsed_label.add_css_class("okp-elapsed-time");
 
@@ -1107,19 +1119,22 @@ pub(crate) fn build_controls(
     more_button.set_tooltip_text(Some("More commands"));
 
     let duration_label = gtk::Label::new(Some("-00:00"));
+    duration_label.set_xalign(1.0);
     duration_label.add_css_class("okp-time-label");
     duration_label.add_css_class("okp-remaining-time");
     duration_label.set_tooltip_text(Some("Show total time"));
     duration_label.set_can_target(true);
     let trailing_time_mode = Rc::new(Cell::new(time_code::TrailingTimeMode::Remaining));
+    duration_label.set_focusable(true);
+    duration_label.set_accessible_role(gtk::AccessibleRole::Button);
     let time_click = gtk::GestureClick::new();
     time_click.set_button(gdk::BUTTON_PRIMARY);
     let time_mode = Rc::clone(&trailing_time_mode);
-    let time_label = duration_label.clone();
-    time_click.connect_released(move |_, press_count, _, _| {
-        if press_count != 1 {
+    let time_label = duration_label.downgrade();
+    let toggle_time = move || {
+        let Some(time_label) = time_label.upgrade() else {
             return;
-        }
+        };
         let mode = time_mode.get().toggled();
         time_mode.set(mode);
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
@@ -1129,7 +1144,23 @@ pub(crate) fn build_controls(
             time_code::TrailingTimeMode::Total => "Show remaining time",
             time_code::TrailingTimeMode::Remaining => "Show total time",
         }));
+    };
+    let time_keys = gtk::EventControllerKey::new();
+    let keyboard_toggle = toggle_time.clone();
+    time_keys.connect_key_pressed(move |_, key, _, _| {
+        if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+            keyboard_toggle();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
     });
+    time_click.connect_released(move |_, press_count, _, _| {
+        if press_count == 1 {
+            toggle_time();
+        }
+    });
+    duration_label.add_controller(time_keys);
     duration_label.add_controller(time_click);
 
     let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
@@ -1161,7 +1192,8 @@ pub(crate) fn build_controls(
     let side_panel_mode = Rc::new(Cell::new(SidePanelMode::Chapters));
     let side_panel_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     side_panel_tabs.add_css_class("okp-side-panel-tabs");
-    side_panel_tabs.set_halign(gtk::Align::Start);
+    side_panel_tabs.set_homogeneous(true);
+    side_panel_tabs.set_halign(gtk::Align::Fill);
     side_panel_tabs.set_hexpand(true);
     side_panel_tabs.append(&chapters_tab);
     side_panel_tabs.append(&up_next_tab);
@@ -1215,7 +1247,7 @@ pub(crate) fn build_controls(
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
-    up_next_revealer.set_margin_end(0);
+    up_next_revealer.set_margin_end(12);
     up_next_revealer.set_margin_bottom(SIDE_PANEL_BOTTOM_INSET);
     up_next_revealer.set_transition_duration(if playback_animations_enabled() {
         SIDE_PANEL_TRANSITION_MS
@@ -1539,9 +1571,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.set_margin_end(16);
     bar.set_margin_bottom(18);
 
-    bar.push(&controls.play_button, OscControlId::Play);
-    bar.push(&controls.previous_button, OscControlId::Previous);
-    bar.push(&controls.next_button, OscControlId::Next);
+    // GTK walks children in insertion order for Tab. Follow the visual rows.
     bar.push(&controls.elapsed_label, OscControlId::Elapsed);
     bar.push(&controls.timeline, OscControlId::Timeline);
     bar.push(&controls.duration_label, OscControlId::Duration);
@@ -1549,6 +1579,9 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.push(&controls.speed_button, OscControlId::Speed);
     bar.push(&controls.subtitle_button, OscControlId::Subtitles);
     bar.push(&controls.audio_button, OscControlId::Audio);
+    bar.push(&controls.previous_button, OscControlId::Previous);
+    bar.push(&controls.play_button, OscControlId::Play);
+    bar.push(&controls.next_button, OscControlId::Next);
     bar.push(&controls.chapters_button, OscControlId::Chapters);
     bar.push(&controls.screenshot_button, OscControlId::Screenshot);
     bar.push(&controls.fullscreen_button, OscControlId::Fullscreen);
@@ -1558,7 +1591,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     scrim.add_css_class("okp-bottom-scrim");
     scrim.set_halign(gtk::Align::Fill);
     scrim.set_valign(gtk::Align::End);
-    scrim.set_height_request(220);
+    scrim.set_height_request(252);
     scrim.set_can_target(false);
 
     let chrome = gtk::Overlay::new();
@@ -1569,6 +1602,86 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.add_overlay(&bar);
     chrome.add_overlay(controls.seek_hover_preview.widget());
     chrome
+}
+
+/// Keep subtitles and the panel clear of the measured bar, including text
+/// scaling. During the first frame GTK may not have allocated the bar yet.
+pub(crate) fn playback_clearance(controls: &Controls) -> i32 {
+    let Some(bar) = controls.play_button.parent() else {
+        return SIDE_PANEL_BOTTOM_INSET;
+    };
+    let height = if bar.height() > 0 {
+        bar.height()
+    } else {
+        bar.measure(gtk::Orientation::Vertical, -1).1
+    };
+    // height() is the content box. Reserve both border pixels and leave
+    // twelve logical pixels between the two interactive surfaces.
+    (height + bar.margin_bottom() + 14).max(SIDE_PANEL_BOTTOM_INSET)
+}
+
+pub(crate) fn sync_panel_geometry(window: &gtk::ApplicationWindow, controls: &Controls) {
+    let panel = &controls.up_next_revealer;
+    let Some(content) = controls.side_panel_fade_revealer.child() else {
+        return;
+    };
+    let (width, height) = (window.width(), window.height());
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let inset = if width < 520 { 8 } else { 16 };
+    let panel_width = if width < 520 {
+        (width - 2 * inset).max(1)
+    } else {
+        (width / 3).clamp(SIDE_PANEL_WIDTH, 380)
+    };
+    let top = if window.is_fullscreen() {
+        inset
+    } else {
+        SIDE_PANEL_TOP_INSET
+    };
+    let bottom = playback_clearance(controls);
+    set_state_class(&content, "is-short", height - top - bottom < 240);
+    panel.set_margin_top(top);
+    panel.set_margin_bottom(bottom);
+    panel.set_margin_end(inset);
+    if content.width_request() != panel_width {
+        content.set_width_request(panel_width);
+    }
+}
+
+/// Pointer clicks do not pin controls. Keyboard navigation must never leave
+/// focus on an action that disappears while its shortcut is being read.
+pub(crate) fn pin_transport_focus(
+    window: &gtk::ApplicationWindow,
+    controls: &Controls,
+    chrome: &Rc<ChromeVisibility>,
+) {
+    let Some(bar) = controls.play_button.parent() else {
+        return;
+    };
+    let bar = bar.downgrade();
+    let pinned = Rc::new(Cell::new(false));
+    let chrome = Rc::downgrade(chrome);
+    let update = move |window: &gtk::ApplicationWindow| {
+        let Some(chrome) = chrome.upgrade() else {
+            return;
+        };
+        let keyboard = window.gets_focus_visible()
+            && bar.upgrade().is_some_and(|bar| {
+                gtk::prelude::GtkWindowExt::focus(window)
+                    .is_some_and(|focus| focus.is_ancestor(&bar))
+            });
+        if pinned.replace(keyboard) != keyboard {
+            if keyboard {
+                chrome.pin();
+            } else {
+                chrome.unpin();
+            }
+        }
+    };
+    window.connect_focus_visible_notify(update.clone());
+    window.connect_focus_widget_notify(update);
 }
 
 pub(crate) fn connect_chrome_activity(overlay: &gtk::Overlay, chrome: Rc<ChromeVisibility>) {
@@ -1608,6 +1721,7 @@ pub(crate) fn side_panel_segment_button(label: &str, selected: bool) -> gtk::But
     let button = gtk::Button::with_label(label);
     button.add_css_class("okp-side-panel-tab");
     button.set_has_frame(false);
+    button.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
     if selected {
         button.add_css_class("is-selected");
     }
@@ -1633,6 +1747,12 @@ pub(crate) fn update_side_panel_tab_state(
     up_next_tab: &gtk::Button,
     mode: SidePanelMode,
 ) {
+    chapters_tab.update_state(&[gtk::accessible::State::Selected(Some(
+        mode == SidePanelMode::Chapters,
+    ))]);
+    up_next_tab.update_state(&[gtk::accessible::State::Selected(Some(
+        mode == SidePanelMode::UpNext,
+    ))]);
     match mode {
         SidePanelMode::Chapters => {
             chapters_tab.add_css_class("is-selected");
@@ -1768,7 +1888,10 @@ fn seek_hover_view(
 ) -> SeekPreviewView {
     use okp_core::seek_preview::PreviewChapter;
 
-    let path = state.current_file.as_deref();
+    let path = state
+        .current_file
+        .as_deref()
+        .filter(|_| !state.private_session);
     preview.sync_frames(path);
     let duration = state
         .mpv

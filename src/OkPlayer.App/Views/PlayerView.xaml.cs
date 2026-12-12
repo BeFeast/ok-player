@@ -11,7 +11,6 @@ using Microsoft.UI.Xaml.Input;
 using OkPlayer.Core;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
-using OkPlayer.Core;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 using Windows.System;
@@ -33,6 +32,9 @@ public sealed partial class PlayerView : UserControl
     private bool _panelOpen;
     private bool _panelTabUserChosen; // the user tapped a panel tab for this file -> stop auto-defaulting it
     private bool _syncingChapter;
+    private readonly ChapterFrameService _streamFrames = new();
+    private int _thumbnailGeneration;
+    private bool _chapterRefreshQueued;
     private readonly ThumbnailService _thumbs = new();
     private readonly ThumbnailService _posterThumbs = new(); // decode-only engine for continue-watching posters
     private readonly HistoryService _history = App.History; // shared instance; Settings' "Clear history" reflects here
@@ -54,30 +56,11 @@ public sealed partial class PlayerView : UserControl
     /// <summary>The full resumable continue-watching pool (most-recent first).</summary>
     public ObservableCollection<RecentEntry> Recents { get; } = new();
 
-    /// <summary>The leading slice of <see cref="Recents"/> actually shown on the welcome shelf — as many cards
-    /// as fit the row width, so the shelf never needs a horizontal scrollbar. Recomputed in
-    /// <see cref="RebuildVisibleRecents"/> on load and on resize.</summary>
-    public ObservableCollection<RecentEntry> VisibleRecents { get; } = new();
-
-    /// <summary>The remainder of <see cref="Recents"/> that didn't fit the row, listed in the "+N more" flyout
-    /// so every resumable file stays reachable without a horizontal scrollbar.</summary>
-    public ObservableCollection<RecentEntry> OverflowRecents { get; } = new();
-
-    // Continue-watching card geometry, matched to the DataTemplate (194px card, 14px inter-card spacing), used
-    // to work out how many fit the current row width.
-    private const double RecentCardWidth = 194;
-    private const double RecentCardSpacing = 14;
-    // Welcome-shelf geometry, matched to the XAML (StackPanel MaxWidth 920, Padding 44 each side). The visible
-    // count is computed from the available *viewport* width, not the content-sized RecentsRow — see
-    // RebuildVisibleRecents.
-    private const double RecentsShelfMaxWidth = 920;
-    private const double RecentsShelfPadding = 44;
-
     /// <summary>Bookmarks for the current file, shown in the Chapters panel (bound from XAML).</summary>
     public ObservableCollection<BookmarkEntry> Bookmarks { get; } = new();
     private int _previewToken; // ignores stale async thumbnail results
     private bool _viewUnloaded; // guards against duplicate Unloaded disposing the thumbnail engine twice
-    private int _openGeneration;      // bumps per file open; a stale chapter-warm pass bails on mismatch
+    private int _openGeneration;      // invalidates async playlist work when the source changes
     private bool _chapterWarmBusy;     // a chapter-thumbnail warm pass is running (single-flight)
     private bool _chapterWarmDirty;    // the chapter set changed (or a retry is wanted) — re-walk it
     private int _timelineWarmGen = -1; // the open generation a coarse seek-preview warm is already running for
@@ -98,6 +81,9 @@ public sealed partial class PlayerView : UserControl
     /// <summary>The window's title-bar drag region — the top bar minus the right caption strip, so the custom
     /// caption buttons sit outside the drag element and reliably receive clicks.</summary>
     public FrameworkElement TitleBarElement => TitleDragRegion;
+
+    internal void SetNativeCaption(bool native)
+        => CaptionBar.Visibility = VisIf(!native);
 
     /// <summary>Surfaces that double as window-drag handles — just the video plane. A press-drag on empty
     /// video space moves the window like the title bar; a plain click still falls through to play/pause.
@@ -125,7 +111,7 @@ public sealed partial class PlayerView : UserControl
     internal event EventHandler? MediaControlMetadataChanged;
 
     /// <summary>x:Bind helper: bool -> Visibility (for icon state toggles in XAML).</summary>
-    public static Visibility VisIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility VisIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>F / the fullscreen button: toggle fullscreen (the window owns the presenter).</summary>
     public event EventHandler? ToggleFullscreenRequested;
@@ -135,12 +121,13 @@ public sealed partial class PlayerView : UserControl
     public event EventHandler? OpenFileRequested;
     /// <summary>Ask the host for local media to append or insert immediately after the current item.</summary>
     public event Action<OkPlayer.Core.QueueInsertMode>? QueueFilesRequested;
-    /// <summary>True when media is loaded (chrome is over video); false on the light welcome shell. Host adapts caption buttons.</summary>
+    /// <summary>Ask the window for an immersive caption while loading and playing.</summary>
     public event EventHandler<bool>? MediaPresenceChanged;
     /// <summary>Resize the window to the video's native pixel size (clamped to the screen). Host owns the AppWindow.</summary>
     public event EventHandler<(int Width, int Height)>? FitToVideoRequested;
     /// <summary>Open the Settings window. The host owns the single SettingsWindow instance.</summary>
     public event EventHandler? SettingsRequested;
+    public event EventHandler? PrivacySettingsRequested;
     /// <summary>Custom caption buttons (the native min/max/close are hidden so they can auto-hide over video).
     /// The host owns the AppWindow/presenter that actually minimizes, maximizes/restores, and closes.</summary>
     public event EventHandler? CaptionMinimizeRequested;
@@ -179,6 +166,7 @@ public sealed partial class PlayerView : UserControl
         Video.SubtitleAdded += (_, ok) => DispatcherQueue.TryEnqueue(() => OnSubtitleAdded(ok));
         HistorySurface.OpenRequested += OnHistoryOpenRequested;
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
+        HistorySurface.PrivacySettingsRequested += (_, _) => PrivacySettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
         VolumeCtl.Vm = Vm;
@@ -194,6 +182,8 @@ public sealed partial class PlayerView : UserControl
         {
             if (_viewUnloaded) return;
             _viewUnloaded = true;
+            _thumbnailGeneration++;
+            _streamFrames.Dispose();
             _saveTimer.Stop();
             _history.Changed -= OnHistoryChanged; // shared instance outlives the view — don't leak the handler
             App.Settings.Changed -= OnSettingsChanged; // shared instance outlives the view — don't leak the handler
@@ -224,15 +214,27 @@ public sealed partial class PlayerView : UserControl
         Vm.Chapters.CollectionChanged += (_, _) =>
         {
             UpdateChaptersEmpty(); // seek-bar ticks bind Vm.ChapterFractions
-            RefreshPanelTabs();    // chapters arriving/clearing changes whether the Chapters tab is offered at all
             // Re-warm when the chapter set changes (embedded chapters arriving after user ones, edits, …).
             // Defer so a multi-step rebuild (clear + N adds) settles before we snapshot the list.
-            DispatcherQueue.TryEnqueue(WarmChapterThumbnails);
+            if (!_chapterRefreshQueued)
+            {
+                _chapterRefreshQueued = true;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_viewUnloaded) return;
+                    RefreshPanelTabs();
+                    _chapterRefreshQueued = false;
+                    WarmChapterThumbnails();
+                });
+            }
         };
-        PanelHideSb.Completed += (_, _) => ChaptersPanel.Visibility = Visibility.Collapsed;
+        PanelHideSb.Completed += (_, _) => { if (!_panelOpen) ChaptersPanel.Visibility = Visibility.Collapsed; };
+        Transport.SizeChanged += (_, _) => UpdateOverlayInsets();
+        BottomChrome.GotFocus += (_, _) => RevealChrome();
         // Handle keys on the UserControl itself (a Control holds focus reliably, unlike a Grid).
         KeyDown += OnRootKeyDown;
         Loaded += OnLoaded;
+        SizeChanged += (_, _) => UpdateLayoutForViewport();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -254,6 +256,7 @@ public sealed partial class PlayerView : UserControl
         bool has = Vm.HasMedia;
         if (has)
         {
+            PlaybackError.IsOpen = false;
             _loading = false;       // the file is ready — drop the loading spinner
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
@@ -266,20 +269,23 @@ public sealed partial class PlayerView : UserControl
         VideoBackdrop.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
         LoadingOverlay.Visibility = _loading ? Visibility.Visible : Visibility.Collapsed;
         ApplyAudioSurface(has); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
-        ApplyCaptionPalette(has); // white caption glyphs over video; theme-aware on the welcome shell
-        MediaPresenceChanged?.Invoke(this, has);
+        ApplyCaptionPalette(has || _loading);
+        WindowBrand.Visibility = VisIf(idle);
+        MediaPresenceChanged?.Invoke(this, has || _loading);
         if (has)
         {
+            BottomChrome.Visibility = Visibility.Visible;
             RevealChrome();
+            WarmChapterThumbnails();
         }
         else
         {
             _idleTimer.Stop();
             _chromeVisible = false;
-            // Keep the title bar hit-testable on the welcome shell so the custom caption buttons stay clickable
-            // (the scrim/title behind them is non-interactive and faded to 0); only the OSC drops out.
+            // The idle shell retains the system caption and drag region.
             TitleChrome.IsHitTestVisible = true;
             BottomChrome.IsHitTestVisible = false;
+            BottomChrome.Visibility = Visibility.Collapsed;
             CaptionBar.IsHitTestVisible = true;
             ChromeHideSb.Begin();
             CaptionShowSb.Begin(); // caption buttons are always available on the idle welcome/History surface
@@ -306,7 +312,7 @@ public sealed partial class PlayerView : UserControl
         {
             AudioTitle.Text = !string.IsNullOrWhiteSpace(Vm.MediaTitle)
                 ? Vm.MediaTitle // the file's metadata title (mpv media-title); fall back to the bare file name
-                : (_currentPath is { } cp ? System.IO.Path.GetFileNameWithoutExtension(cp) : string.Empty);
+                : (_currentPath is { } cp ? System.IO.Path.GetFileNameWithoutExtension(PlayerText.SourceName(cp)) : string.Empty);
             if (_audioArtForPath != _currentPath) // kick the extraction once per file, not on every refresh
             {
                 _audioArtForPath = _currentPath;
@@ -338,6 +344,7 @@ public sealed partial class PlayerView : UserControl
             AudioArtBrush.ImageSource = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(png));
             AudioArtHost.Visibility = Visibility.Visible;
             AudioArtFallback.Visibility = Visibility.Collapsed;
+            if (UpNextTab.IsChecked == true) RefreshPlayingPoster();
         }
         catch { /* leave the fallback tile up if the bitmap can't be loaded */ }
     }
@@ -530,7 +537,10 @@ public sealed partial class PlayerView : UserControl
 
     private void OnLoadFailed()
     {
-        _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
+        _loading = false;
+        if (_panelOpen) TogglePanel();
+        InvalidateThumbnails();
+        if (_currentPath is { } path) ShowOpenFailure(path);
         _loadWatchdog.Stop();
         ApplyMediaPresence();  // back to the idle welcome surface
     }
@@ -542,13 +552,25 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
-        _loading = false;
-        ApplyMediaPresence();
-        ShowToast("Couldn't play this file");
+        OnLoadFailed();
     }
 
-    private void OnWelcomeOpenTapped(object sender, TappedRoutedEventArgs e)
-        => OpenFileRequested?.Invoke(this, EventArgs.Empty);
+    private string? _failedPath;
+
+    private void ShowOpenFailure(string path)
+    {
+        _failedPath = path;
+        PlaybackError.Title = "Couldn’t open " + PlayerText.SourceName(path);
+        PlaybackError.Message = path.Contains("://", StringComparison.Ordinal)
+            ? "Check the address and connection, then try again."
+            : "Check that the file is available and in a supported format.";
+        PlaybackError.IsOpen = true;
+    }
+
+    private void OnRetryClick(object sender, RoutedEventArgs e)
+    {
+        if (_failedPath is { } path) OpenMedia(path);
+    }
 
     private void OnWelcomeOpenClick(object sender, RoutedEventArgs e)
         => OpenFileRequested?.Invoke(this, EventArgs.Empty);
@@ -567,6 +589,8 @@ public sealed partial class PlayerView : UserControl
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
         };
+        dialog.IsPrimaryButtonEnabled = false;
+        input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = MediaFormats.IsPlayableUrl(input.Text);
         // Pre-fill from the clipboard when it holds a link, so "Open URL" doubles as paste-a-URL: copy a link in
         // the browser, click here, press Enter. Fire-and-forget so a slow/large clipboard provider can't delay
         // the dialog appearing — the field populates a moment later if the text is a URL.
@@ -612,7 +636,7 @@ public sealed partial class PlayerView : UserControl
     /// Idle-only: a file must be closed first (the OSC's Close file / X), so History never sits over video.</summary>
     private void OpenHistory()
     {
-        if (Vm.HasMedia || _historyOpen)
+        if (Vm.HasMedia || _loading || _historyOpen)
             return;
         _historyOpen = true;
         HistorySurface.Load();
@@ -752,6 +776,8 @@ public sealed partial class PlayerView : UserControl
         double maxLeft = Math.Max(8, RootGrid.ActualWidth - pw - 8);
         PreviewTransform.X = Math.Clamp(xInRoot - pw / 2, 8, maxLeft);
         PreviewPanel.Opacity = 1;
+        if (_history.Private || _thumbReady is not { IsCompletedSuccessfully: true, Result: true })
+            return; // no local decoder for URLs, private sessions or a file still opening
 
         // Instant placeholder: show the nearest already-cached frame immediately so scrubbing feels instant,
         // then refine to the exact second below (which keyframe-seeks only if the cursor settles). Capped
@@ -827,18 +853,46 @@ public sealed partial class PlayerView : UserControl
         ResetIdleTimer();
     }
 
-    /// <summary>The sub-pos lift (percentage points) that clears the OSC for the current surface size. sub-pos
-    /// is a percentage of render height but the OSC pill is a fixed device-independent height, so a constant
-    /// percentage is too few pixels on a small surface (mini-player, a tiny window). Convert the OSC's fixed
-    /// DIP clearance into the needed percentage, floored at the tuned large-window value. See
-    /// <see cref="OkPlayer.Core.SubtitleLift"/>.</summary>
-    private double ComputeOscLift()
-        => OkPlayer.Core.SubtitleLift.ForSurface(ActualHeight, OscClearanceDip, PlayerViewModel.OscSubtitleLift);
+    private void UpdatePlaybackLayout(PlayerLayout layout)
+    {
+        AudioButton.Visibility = VisIf(layout.ShowAudio);
+        CaptureButton.Visibility = VisIf(layout.ShowCapture);
+        SubtitlesButton.Visibility = VisIf(layout.ShowSubtitles);
+        ChaptersButton.Visibility = VisIf(layout.ShowChapters);
+        PreviousButton.Visibility = NextButton.Visibility = VisIf(layout.ShowSkip);
+        SpeedChip.Visibility = VisIf(layout.ShowSpeed);
+        ChaptersPanel.Width = Math.Clamp(ActualWidth - 24, 0, 368);
+        UpdateOverlayInsets();
+    }
 
-    // The OSC pill is anchored to the bottom of the player surface at a fixed device-independent height
-    // (Margin 16,0,16,18 + Padding 18,11 + the ~32px control row → its top is ~72 DIP up); lift captions a
-    // little past that so they never touch the controls.
-    private const double OscClearanceDip = 88;
+    private double TransportClearance => Math.Max(84, Transport.ActualHeight) + Transport.Margin.Bottom + 8;
+
+    private void UpdateOverlayInsets()
+    {
+        bool compact = ActualHeight < 394;
+        bool overlay = compact && _panelOpen;
+        Transport.Visibility = VisIf(!overlay);
+        double bottom = overlay ? 10 : TransportClearance;
+        double top = Math.Max(TitleChrome.ActualHeight, 42) + 4;
+        ChaptersPanel.Margin = new Thickness(12, top, 12, bottom);
+        NowPlayingCard.Visibility = VisIf(!compact);
+        ChaptersSectionHeader.Visibility = VisIf(!compact && Vm.Chapters.Count > 0 && ChapterList.Visibility == Visibility.Visible);
+        LyricsOverlay.Margin = new Thickness(0, top, 0, bottom);
+        PreviewPanel.Margin = new Thickness(0, 0, 0, bottom);
+        UpdateBanner.Margin = new Thickness(10, 0, 10, bottom);
+        double room = Math.Clamp(ActualHeight - top - bottom - 12, 80, 560);
+        SubtitleFlyoutRoot.MaxHeight = AudioFlyoutRoot.MaxHeight = room;
+        AudioContent.Margin = new Thickness(0, top, 0, bottom);
+        AudioContent.Spacing = compact ? 4 : 16;
+        AudioContent.Padding = new Thickness(compact ? 4 : 16);
+        AudioArtTile.Visibility = VisIf(room >= 200);
+        AudioArtTile.Width = AudioArtTile.Height = Math.Clamp(room - 132, 64, 220);
+        if (_chromeVisible && Vm.HasMedia)
+            Vm.ApplySubtitlePosition(App.Settings.Current.SubtitlePosition, ComputeOscLift());
+    }
+
+    private double ComputeOscLift()
+        => SubtitleLift.ForSurface(ActualHeight, TransportClearance, PlayerViewModel.OscSubtitleLift);
 
     // True when the OSC should auto-hide on pause as well as during playback (Settings -> Playback). The same
     // 2.5s idle timeout applies; any pointer move re-reveals it.
@@ -852,7 +906,9 @@ public sealed partial class PlayerView : UserControl
         // An open flyout/menu (volume, speed, subtitle, audio, overflow) renders in a popup; pointer
         // moves inside it don't reset the idle timer, so pin chrome while any popup is open.
         if (XamlRoot is not null &&
-            Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(XamlRoot).Count > 0)
+            (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(XamlRoot).Count > 0 ||
+             FocusManager.GetFocusedElement(XamlRoot) is Control { FocusState: FocusState.Keyboard } focused &&
+             !ReferenceEquals(focused, this)))
         {
             _idleTimer.Start(); // re-check after the popup closes
             return;
@@ -930,6 +986,21 @@ public sealed partial class PlayerView : UserControl
         {
             _shortcutBindings = ShortcutModel.DefaultBindings();
         }
+        string Hint(ShortcutAction action) => _shortcutBindings.FirstOrDefault(b => b.Action == action)?.Chord.Label ?? "";
+        ToolTipService.SetToolTip(PlayButton, $"Play / Pause ({Hint(ShortcutAction.PlayPause)})");
+        ToolTipService.SetToolTip(FullscreenButton, $"Fullscreen ({Hint(ShortcutAction.Fullscreen)})");
+        ToolTipService.SetToolTip(CaptureButton, $"Screenshot ({Hint(ShortcutAction.SaveScreenshot)})");
+        void ApplyLabels(IEnumerable<MenuFlyoutItemBase> items)
+        {
+            foreach (var item in items)
+            {
+                if (item is MenuFlyoutSubItem submenu) ApplyLabels(submenu.Items);
+                if (item is MenuFlyoutItem { Tag: string id } command &&
+                    Enum.TryParse<ShortcutAction>(id, out var action))
+                    command.KeyboardAcceleratorTextOverride = Hint(action);
+            }
+        }
+        if (RootGrid.ContextFlyout is MenuFlyout menu) ApplyLabels(menu.Items);
     }
 
     private bool _updateBannerShown; // session guard: surface a ready update once, not on every Changed tick
@@ -1028,6 +1099,13 @@ public sealed partial class PlayerView : UserControl
             return; // Subtitle flyout owns track-list scrolling and delay-field editing while open
         if (IsEditableInputFocused())
             return; // NumberBox/TextBox flyouts own typing, arrows, Enter, Esc, etc.
+        if (e.Key == VirtualKey.Tab && Vm.HasMedia) RevealChrome();
+        if (_panelOpen && e.Key == VirtualKey.Escape)
+        {
+            TogglePanel();
+            e.Handled = true;
+            return;
+        }
         string? keyName = WindowsShortcutKeys.CanonicalName(e.Key);
         ShortcutModifiers modifiers = WindowsShortcutKeys.CurrentModifiers();
         ShortcutAction? action = keyName is null
@@ -1273,6 +1351,8 @@ public sealed partial class PlayerView : UserControl
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
         };
+        dialog.IsPrimaryButtonEnabled = false;
+        input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = TimeCode.Parse(input.Text) is not null;
         try
         {
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
@@ -1429,6 +1509,7 @@ public sealed partial class PlayerView : UserControl
         SaveProgress();          // persist the outgoing file's position before we unload it
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
+        InvalidateThumbnails();
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
         _currentPath = null;
         _reachedEnd = false;
@@ -1471,7 +1552,7 @@ public sealed partial class PlayerView : UserControl
             catch { }
         }
         TrackMetadata tags = await Vm.ReadMetadataAsync(cancellationToken).ConfigureAwait(false);
-        return MediaControls.ResolveMetadata(displayTitle, tags.Artist, tags.Title, tags.Album, fileStem);
+        return MediaControls.ResolveMetadata(displayTitle, tags.Artist, PlayerText.Title(tags.Title), tags.Album, fileStem);
     }
 
     /// <summary>Resolve sidecar/embedded audio art or an early video frame without disturbing playback.</summary>
@@ -1479,24 +1560,21 @@ public sealed partial class PlayerView : UserControl
         string path,
         System.Threading.CancellationToken cancellationToken)
     {
-        if (path.Contains("://", StringComparison.Ordinal))
+        if (_history.Private || path.Contains("://", StringComparison.Ordinal))
             return null;
         if (MediaFormats.IsAudio(path))
             return await CoverArtService.GetAsync(path, cancellationToken).ConfigureAwait(false);
 
-        Task<bool>? ready = _thumbReady;
-        if (ready is not null)
-        {
-            bool opened = await ready.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (!opened)
-                return null;
-        }
-        if (!_thumbs.IsReady)
+        int generation = _thumbnailGeneration;
+        bool Stale() => generation != _thumbnailGeneration || cancellationToken.IsCancellationRequested;
+        if (_thumbReady is not { } ready || !await ready.WaitAsync(cancellationToken).ConfigureAwait(false) ||
+            Stale() || !_thumbs.IsReady)
             return null;
 
         double target = MediaControls.ArtworkPosition(Vm.Duration);
         string? cached = _thumbs.PeekNearestCached(target, 60);
-        return cached ?? await _thumbs.GetThumbnailAsync(target).ConfigureAwait(false);
+        var result = cached ?? await _thumbs.GetThumbnailAsync(target, Stale).ConfigureAwait(false);
+        return Stale() ? null : result;
     }
 
     private void TryResume()
@@ -1566,51 +1644,46 @@ public sealed partial class PlayerView : UserControl
         // Mixed or any video keeps "Continue watching" (there's something to watch).
         bool allAudio = hasRecents && Recents.All(r => OkPlayer.Core.MediaFormats.IsAudio(r.Path));
         ContinueHeader.Text = allAudio ? "Continue listening" : "Continue watching";
-        WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
-        WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
-        RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
-        _ = GeneratePostersAsync(); // fill any missing posters in the background
+        if (!hasRecents) ContinueHeader.Text = "Welcome";
+        WelcomeShelf.Visibility = VisIf(hasRecents);
+        WelcomeFirstRun.Visibility = VisIf(!hasRecents);
+        LeadCard.DataContext = Recents.FirstOrDefault();
+        LeadProgress.ScaleX = Recents.FirstOrDefault()?.Progress ?? 0;
+        SecondaryCards.ItemsSource = Recents.Skip(1).Take(2).ToArray();
+        RefreshPrivacy();
+        UpdateLayoutForViewport();
+        if (!_history.Private) _ = GeneratePostersAsync();
     }
 
-    /// <summary>Split <see cref="Recents"/> into <see cref="VisibleRecents"/> (as many cards as fit the row
-    /// width — never overflowing into a horizontal scrollbar) and <see cref="OverflowRecents"/> (the rest,
-    /// reached through the "+N more" flyout so nothing becomes unreachable). Idempotent and flicker-free: each
-    /// collection is only mutated when its slice actually differs.</summary>
-    private void RebuildVisibleRecents()
+    private void UpdateLayoutForViewport()
     {
-        // Measure the available width from the *viewport*, not RecentsRow.ActualWidth. The row is a Grid inside
-        // a centred, content-sized StackPanel, so its width tracks the cards it currently holds — once the
-        // window shrinks it down to a single card it can never grow back (it would only ever measure one card
-        // wide). The viewport width is the true space the shelf may use, capped at the StackPanel's MaxWidth
-        // and inset by its horizontal padding. 0 before first layout → VisibleCount falls back to its default.
-        double viewport = VariationAScroll?.ViewportWidth ?? 0;
-        double avail = viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
-        int want = OkPlayer.Core.RecentsShelf.VisibleCount(
-            avail, Recents.Count, RecentCardWidth, RecentCardSpacing);
-
-        SyncSlice(VisibleRecents, 0, want);
-        SyncSlice(OverflowRecents, want, Recents.Count);
-
-        int more = Recents.Count - want;
-        MoreRecentsText.Text = more > 0 ? $"+{more} more" : string.Empty;
-        MoreRecentsLink.Visibility = more > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (ActualWidth <= 0 || ActualHeight <= 0) return;
+        var layout = PlayerLayout.Measure(ActualWidth, ActualHeight, Recents.Count);
+        double available = Math.Min(ActualWidth - 32, 960);
+        WelcomeContent.Width = Math.Max(0, Math.Min(available, Math.Max(layout.ContentWidth, 360)));
+        WelcomeContent.Spacing = layout.Gap;
+        WelcomeFirstRun.Width = layout.Compact ? 48 : 72;
+        ContinueHeader.FontSize = layout.Compact ? 20 : 28;
+        WelcomeShelf.Width = layout.ContentWidth;
+        WelcomeShelf.ColumnSpacing = Recents.Count > 1 ? layout.Gap : 0;
+        LeadCard.Width = layout.HeroWidth;
+        LeadCard.Height = layout.HeroHeight;
+        LeadPlay.Visibility = VisIf(layout.HeroWidth >= 276);
+        LeadCaption.Padding = new Thickness(layout.Compact ? 9 : 18);
+        LeadCaption.ColumnSpacing = layout.HeroWidth < 276 ? 0 : 12;
+        LeadTitle.FontSize = layout.Compact ? 14 : 20;
+        DropHint.Text = WelcomeContent.Width >= 450 ? "or drop a file, folder or link" : "or drop here";
+        for (int i = 1; i < Math.Min(3, Recents.Count); i++)
+        {
+            var entry = Recents[i];
+            entry.Inset = new Thickness(0, i == 1 ? 0 : layout.Gap, 0, 0);
+            entry.FrameWidth = layout.SecondaryWidth;
+            entry.FrameHeight = layout.SecondaryHeight;
+            entry.TitleSize = layout.Compact ? 13 : 16;
+            entry.TitleLines = layout.SecondaryHeight < 68 ? 1 : 2;
+        }
+        UpdatePlaybackLayout(layout);
     }
-
-    /// <summary>Make <paramref name="target"/> equal Recents[start..end), touching it only if it differs.</summary>
-    private void SyncSlice(ObservableCollection<RecentEntry> target, int start, int end)
-    {
-        int count = end - start;
-        bool same = target.Count == count;
-        for (int i = 0; same && i < count; i++)
-            if (!ReferenceEquals(target[i], Recents[start + i])) same = false;
-        if (same)
-            return;
-        target.Clear();
-        for (int i = start; i < end; i++)
-            target.Add(Recents[i]);
-    }
-
-    private void OnRecentsViewportSizeChanged(object sender, SizeChangedEventArgs e) => RebuildVisibleRecents();
 
     private void OnRecentClick(object sender, RoutedEventArgs e)
     {
@@ -1681,8 +1754,9 @@ public sealed partial class PlayerView : UserControl
             const double minUsableLuma = 22; // below this a thumbnail reads as a black block — show the gradient
             foreach (var entry in Recents.ToList())
             {
-                if (Vm.HasMedia) // playback started — stop the background pass
+                if (Vm.HasMedia || _history.Private || _viewUnloaded) // stop background work while playing or private
                     break;
+                if (entry.Path.Contains("://", StringComparison.Ordinal)) continue;
                 var rec = _history.Get(entry.Path);
                 string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
                 if (OkPlayer.Core.MediaFormats.IsAudio(entry.Path))
@@ -1853,7 +1927,29 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        RefreshPrivacy();
+        InvalidateThumbnails();
+        ResetLyricsData();
+        ReloadOpenLyricsIf(metadataChanged: false);
+        if (!_history.Private && _currentPath is { } path && (Vm.HasMedia || _loading))
+        {
+            PrimeThumbnails(path);
+            WarmTimeline();
+        }
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
+    }
+
+    private void OnPrivacyClick(object sender, RoutedEventArgs e)
+    {
+        PrivateModeToggle.IsChecked = !_history.Private;
+        OnPrivateModeClick(sender, e);
+    }
+
+    private void RefreshPrivacy()
+    {
+        PrivateModeToggle.IsChecked = _history.Private;
+        PrivacyLabel.Text = _history.Private ? "Private session" : "Recording history";
+        PrivacyIcon.Glyph = _history.Private ? "\uE72E" : "\uE81C";
     }
 
     /// <summary>Show (or toggle) the Media-info card. The ~40 property reads run OFF the UI thread (each is a
@@ -1901,8 +1997,8 @@ public sealed partial class PlayerView : UserControl
     {
         var m = new MediaInfoViewModel
         {
-            FileName = string.IsNullOrEmpty(path) ? (e.GetPropertyString("media-title") ?? string.Empty) : System.IO.Path.GetFileName(path),
-            DirectoryPath = string.IsNullOrEmpty(path) ? string.Empty : System.IO.Path.GetDirectoryName(path) + "\\",
+            FileName = string.IsNullOrEmpty(path) ? PlayerText.Title(e.GetPropertyString("media-title")) : PlayerText.SourceName(path),
+            DirectoryPath = string.IsNullOrEmpty(path) || path.Contains("://", StringComparison.Ordinal) ? string.Empty : System.IO.Path.GetDirectoryName(path) + "\\",
         };
 
         var file = new InfoSection { Eyebrow = "FILE · CONTAINER" };
@@ -2181,8 +2277,7 @@ public sealed partial class PlayerView : UserControl
     private void OnSubtitleFlyoutOpened(object? sender, object e)
     {
         _subtitleFlyoutOpen = true;
-        double available = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight - 132 : 520;
-        SubtitleFlyoutRoot.MaxHeight = Math.Clamp(available, 280, 560);
+        UpdateOverlayInsets();
         SyncSubDelayBox(force: true);
     }
 
@@ -2341,20 +2436,26 @@ public sealed partial class PlayerView : UserControl
     private void TogglePanel()
     {
         _panelOpen = !_panelOpen;
+        UpdateOverlayInsets();
         if (_panelOpen)
         {
             UpdateChaptersEmpty();
-            RefreshPanelTabs();      // land on the right default tab (audio/no-chapters -> Up Next) and hide an empty Chapters tab
+            RefreshPanelTabs();      // default audio and unchaptered movies to Up Next
             LoadBookmarks();
             ChaptersPanel.Visibility = Visibility.Visible;
             PanelBackdrop.Visibility = Visibility.Visible; // arm light-dismiss: a click outside the panel closes it
             PanelShowSb.Begin();
             RevealChrome(); // an open panel pins the chrome
-            WarmChapterThumbnails(); // ensure previews are filling (usually already warmed on open)
+            WarmChapterThumbnails();
+            (UpNextTab.IsChecked == true ? UpNextTab : ChaptersTab).Focus(FocusState.Programmatic);
+            if (ChapterList.Visibility == Visibility.Visible && ChapterList.SelectedItem is { } active)
+                ChapterList.ScrollIntoView(active);
         }
         else
         {
+            _streamFrames.Reset();
             PanelBackdrop.Visibility = Visibility.Collapsed;
+            Focus(FocusState.Programmatic);
             PanelHideSb.Begin(); // the Completed handler collapses it
             ResetIdleTimer();
         }
@@ -2379,20 +2480,48 @@ public sealed partial class PlayerView : UserControl
     {
         int n = Vm.Chapters.Count;
         ChaptersEmpty.Visibility = n == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ChaptersSectionHeader.Visibility = n == 0 ? Visibility.Collapsed : Visibility.Visible;
-        ChaptersSectionHeader.Text = $"CHAPTERS · {n}";
+        ChaptersSectionHeader.Visibility = VisIf(ActualHeight >= 394 && n > 0 && ChapterList.Visibility == Visibility.Visible);
+        ChaptersSectionHeader.Text = $"{n} chapter{(n == 1 ? "" : "s")}";
     }
 
-    /// <summary>Request a background chapter-thumbnail warm for the current file. Coalesces: marks the
-    /// chapter set dirty and starts a pass only if one isn't already running. Runs whether or not the panel
-    /// is open, so the cache fills preemptively and a reopened file — or a freshly opened panel — shows its
-    /// chapter previews instantly. Re-fired on open, on chapter changes, and on panel open.</summary>
+    private void InvalidateThumbnails()
+    {
+        _thumbnailGeneration++;
+        _thumbReady = null;
+        _streamFrames.Reset();
+        foreach (var chapter in Vm.Chapters) chapter.Thumbnail = null;
+        OnSeekHoverEnded();
+        PreviewImage.Source = null;
+        PlayingPoster.Source = null;
+        PlayingPoster.Visibility = Visibility.Collapsed;
+        PlayingIcon.Visibility = Visibility.Visible;
+    }
+
+    private void PrimeThumbnails(string path)
+    {
+        if (_history.Private) return;
+        if (!path.Contains("://", StringComparison.Ordinal))
+            _thumbReady = _thumbs.OpenAsync(path);
+        WarmChapterThumbnails();
+    }
+
+    // Local files can use the seek decoder. Stream previews use the *playing* engine's
+    // metadata and an in-memory storyboard only while the chapter list is visible.
     private void WarmChapterThumbnails()
     {
+        if (_viewUnloaded || _history.Private || _currentPath is not { } path) return;
+        if (path.Contains("://", StringComparison.Ordinal))
+        {
+            if (_panelOpen && Vm.HasMedia && ChapterList.Visibility == Visibility.Visible &&
+                Video.Engine is { } engine && Vm.Chapters.Count > 0)
+                _streamFrames.Show(path, engine, Vm.Chapters);
+            return;
+        }
+        if (_thumbReady is null) return;
         _chapterWarmDirty = true;
         if (_chapterWarmBusy)
             return; // a pass is running; it will pick up the dirty flag and re-walk the list
-        _ = RunChapterWarmAsync(_openGeneration);
+        _ = RunChapterWarmAsync(_thumbnailGeneration);
     }
 
     private async System.Threading.Tasks.Task RunChapterWarmAsync(int gen)
@@ -2407,7 +2536,7 @@ public sealed partial class PlayerView : UserControl
             var ready = _thumbReady;
             if (ready is { IsCompleted: false })
                 await ready;
-            if (gen != _openGeneration)
+            if (gen != _thumbnailGeneration)
                 return; // a different file is loading
             // If the engine didn't come up (transient open failure / timeout), re-arm it once so a stuck
             // not-ready state can't blank this file's previews for the whole session. Bounded: a warm only
@@ -2417,7 +2546,7 @@ public sealed partial class PlayerView : UserControl
                 var rearm = _thumbs.OpenAsync(filePath);
                 _thumbReady = rearm;
                 await rearm;
-                if (gen != _openGeneration)
+                if (gen != _thumbnailGeneration)
                     return;
             }
             if (!_thumbs.IsReady)
@@ -2425,24 +2554,24 @@ public sealed partial class PlayerView : UserControl
 
             // Re-walk while the chapter set keeps changing (embedded chapters land after user ones; edits) or a
             // transient miss wants a retry. Bounded by a pass cap so a frame that always fails can't spin.
-            for (int pass = 0; _chapterWarmDirty && gen == _openGeneration && pass < 4; pass++)
+            for (int pass = 0; _chapterWarmDirty && gen == _thumbnailGeneration && pass < 4; pass++)
             {
                 _chapterWarmDirty = false;
                 bool missed = false;
                 foreach (var ch in Vm.Chapters.ToList())
                 {
-                    if (gen != _openGeneration)
+                    if (gen != _thumbnailGeneration)
                         return; // a different file is loading — its own pass takes over
                     if (ch.Thumbnail is not null)
                         continue;
                     // a hair past the boundary so the frame is the chapter's content, not the cut
-                    string? path = await _thumbs.GetThumbnailAsync(ch.Time + 0.5, () => gen != _openGeneration);
-                    if (gen != _openGeneration)
+                    string? path = await _thumbs.GetThumbnailAsync(ch.Time + 0.5, () => gen != _thumbnailGeneration);
+                    if (gen != _thumbnailGeneration)
                         return;
                     if (path is null) { missed = true; continue; } // transient miss — retried below
                     ch.Thumbnail = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(path));
                 }
-                if (missed && gen == _openGeneration)
+                if (missed && gen == _thumbnailGeneration)
                 {
                     _chapterWarmDirty = true;                  // retry the frames that transiently failed
                     await System.Threading.Tasks.Task.Delay(400); // brief backoff so a hard failure can't spin
@@ -2455,7 +2584,7 @@ public sealed partial class PlayerView : UserControl
             _chapterWarmBusy = false;
             // A newer file arrived while we were busy and our pass bailed on the generation check — hand off
             // to it. Guarded by the generation change so this can't loop on the same file's transient misses.
-            if (_chapterWarmDirty && _openGeneration != gen)
+            if (_chapterWarmDirty && _thumbnailGeneration != gen)
                 WarmChapterThumbnails();
         }
     }
@@ -2466,7 +2595,8 @@ public sealed partial class PlayerView : UserControl
     /// hover requests, releasing the gate between frames so a live hover interleaves. Single-flight per open.</summary>
     private void WarmTimeline()
     {
-        int gen = _openGeneration;
+        if (_history.Private || _thumbReady is null) return;
+        int gen = _thumbnailGeneration;
         if (_timelineWarmGen == gen)
             return;
         _timelineWarmGen = gen;
@@ -2481,19 +2611,19 @@ public sealed partial class PlayerView : UserControl
             var ready = _thumbReady;
             if (ready is { IsCompleted: false })
                 await ready;
-            if (gen != _openGeneration || !_thumbs.IsReady)
+            if (gen != _thumbnailGeneration || !_thumbs.IsReady)
                 return;
             // Let playback (and any resume seek + chapter warm) settle before pulling the CPU-decode engine
             // through the whole timeline, so this background work doesn't contend with a smooth start.
             await System.Threading.Tasks.Task.Delay(3000);
-            if (gen != _openGeneration || !_thumbs.IsReady)
+            if (gen != _thumbnailGeneration || !_thumbs.IsReady)
                 return;
             // Read the duration here (not at claim time): the file is loaded, so this is the real, stable value
             // for THIS media — a stale duration notification from the previous file can't drive the grid.
             double duration = Vm.Duration;
             if (!double.IsFinite(duration) || duration <= 0)
             {
-                if (gen == _openGeneration)
+                if (gen == _thumbnailGeneration)
                     _timelineWarmGen = -1; // no usable duration yet — let a later Duration update retry
                 return;
             }
@@ -2502,9 +2632,9 @@ public sealed partial class PlayerView : UserControl
             // ~140 frames evenly across the file, clamped so a long film stays coarse and a short clip isn't dense.
             double step = Math.Clamp(duration / 140.0, 10.0, 60.0);
             int consecutiveNull = 0;
-            for (double t = 0; t < duration && gen == _openGeneration; t += step)
+            for (double t = 0; t < duration && gen == _thumbnailGeneration; t += step)
             {
-                string? f = await _thumbs.GetThumbnailAsync(t, () => gen != _openGeneration); // caches; bails if superseded
+                string? f = await _thumbs.GetThumbnailAsync(t, () => gen != _thumbnailGeneration); // caches; bails if superseded
                 if (f is null && ++consecutiveNull >= 3)
                     return; // the engine isn't producing frames (no video / unseekable) — stop wasting seeks
                 if (f is not null)
@@ -2527,8 +2657,35 @@ public sealed partial class PlayerView : UserControl
     // streams aren't on disk, so exclude them here too (Greptile P2).
     private void OnContextMenuOpening(object sender, object e)
     {
-        OpenFileLocationItem.IsEnabled =
-            _currentPath is { } path && !path.Contains("://", StringComparison.Ordinal);
+        HistoryMenuItem.Visibility = VisIf(!Vm.HasMedia);
+        TransportMenuItem.Text = Vm.IsPaused ? "Play" : "Pause";
+        TransportMenuIcon.Glyph = Vm.PlayPauseGlyph;
+        OpenFileLocationItem.Visibility = VisIf(_currentPath is { } path && !path.Contains("://", StringComparison.Ordinal));
+    }
+
+    private void OnMoreClick(object sender, RoutedEventArgs e) => RootGrid.ContextFlyout?.ShowAt(MoreButton);
+
+    private void ShowSwitcher(Flyout flyout, Button anchor)
+    {
+        RevealChrome();
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_viewUnloaded && Vm.HasMedia)
+                flyout.ShowAt(anchor.Visibility == Visibility.Visible ? anchor : MoreButton);
+        });
+    }
+
+    private void OnShowSpeedClick(object sender, RoutedEventArgs e) => ShowSwitcher(SpeedFlyout, SpeedChip);
+    private void OnShowAudioClick(object sender, RoutedEventArgs e) => ShowSwitcher(AudioFlyout, AudioButton);
+    private void OnShowSubtitlesClick(object sender, RoutedEventArgs e) => ShowSwitcher(SubtitleFlyout, SubtitlesButton);
+    private void OnShowChaptersClick(object sender, RoutedEventArgs e) => ShowPanelTab(false);
+    private void OnShowQueueClick(object sender, RoutedEventArgs e) => ShowPanelTab(true);
+
+    private void ShowPanelTab(bool queue)
+    {
+        _panelTabUserChosen = true;
+        SetPanelTab(queue);
+        if (!_panelOpen) TogglePanel();
     }
 
     private void OnOpenFileLocationClick(object sender, RoutedEventArgs e)
@@ -2701,14 +2858,17 @@ public sealed partial class PlayerView : UserControl
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
+            PlaybackError.IsOpen = false;
+            _failedPath = null;
             Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
+            InvalidateThumbnails();
+            _loading = true;
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
-            _loading = true;
-            LoadingName.Text = DisplayNameFor(pathOrUrl);
+            LoadingName.Text = PlayerText.SourceName(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
             ApplyMediaPresence();
@@ -2716,7 +2876,7 @@ public sealed partial class PlayerView : UserControl
             _explicitResume = null; // a launch resume belongs only to its launch file (the two launch paths set it
                                     // again right after this call); clearing here drops a stale value if that file
                                     // never reported a Duration, so the next normal open isn't force-seeked.
-            _openGeneration++;     // invalidate any in-flight chapter-warm pass for the previous file
+            _openGeneration++;     // invalidate async playlist work for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
             ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
             // resume only when the user keeps that on (Settings -> Playback) and didn't ask to start over
@@ -2737,8 +2897,7 @@ public sealed partial class PlayerView : UserControl
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)
             RevealChrome();        // show the controls when a file opens (drag-drop / picker)
-            _thumbReady = _thumbs.OpenAsync(pathOrUrl); // arm the seek-preview engine; the warm awaits this task
-            WarmChapterThumbnails();           // preemptively fill the chapter-thumbnail cache in the background
+            PrimeThumbnails(pathOrUrl);
             UpdatePlaylist(pathOrUrl);        // (re)build the folder-as-playlist around this file
             _ = LoadNfoTitleAsync(pathOrUrl); // prefer a curated title from a local .nfo sidecar (Kodi/Jellyfin)
         }
@@ -2755,20 +2914,10 @@ public sealed partial class PlayerView : UserControl
             }
             else
             {
-                ShowToast("Couldn't open this file");
+                ShowOpenFailure(pathOrUrl);
             }
             ApplyMediaPresence(); // restore the idle surface (e.g. the welcome shelf after a failed History resume)
         }
-    }
-
-    /// <summary>The label shown under the loading spinner: a stream URL in full (trimming handles overflow),
-    /// or just the file name for a local path.</summary>
-    private static string DisplayNameFor(string pathOrUrl)
-    {
-        if (pathOrUrl.Contains("://", StringComparison.Ordinal))
-            return pathOrUrl;
-        try { return System.IO.Path.GetFileName(pathOrUrl); }
-        catch { return pathOrUrl; }
     }
 
     // ---- folder-as-playlist (PRD 10.3): opening a file makes its folder the active playlist ----
@@ -2857,7 +3006,7 @@ public sealed partial class PlayerView : UserControl
             {
                 Index = i,
                 Path = p,
-                Title = System.IO.Path.GetFileNameWithoutExtension(p),
+                Title = p.Contains("://", StringComparison.Ordinal) ? PlayerText.SourceName(p) : System.IO.Path.GetFileNameWithoutExtension(p),
                 IsCurrent = i == cur,
                 IsNext = string.Equals(p, nextPath, StringComparison.OrdinalIgnoreCase),
                 IsWatched = _history.Get(p) is { Finished: true } or { Position: > 60 }, // watched to end, or seen a minute in
@@ -2867,7 +3016,7 @@ public sealed partial class PlayerView : UserControl
             });
         }
         bool hasFolder = count > 1;
-        UpNextFolderHeader.Text = hasFolder ? $"FROM THIS FOLDER · {count}" : string.Empty;
+        UpNextFolderHeader.Text = hasFolder ? $"Queue · {count}" : string.Empty;
         UpNextFolderHeader.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextList.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextEmpty.Visibility = hasFolder ? Visibility.Collapsed : Visibility.Visible;
@@ -2963,7 +3112,7 @@ public sealed partial class PlayerView : UserControl
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
         _loading = true;
-        LoadingName.Text = DisplayNameFor(m3uPath);
+        LoadingName.Text = PlayerText.SourceName(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
@@ -3019,8 +3168,8 @@ public sealed partial class PlayerView : UserControl
         ApplyMediaPresence();
     }
 
-    private void OnChaptersTab(object sender, TappedRoutedEventArgs e) { _panelTabUserChosen = true; SetPanelTab(false); }
-    private void OnUpNextTab(object sender, TappedRoutedEventArgs e) { _panelTabUserChosen = true; SetPanelTab(true); }
+    private void OnChaptersTab(object sender, RoutedEventArgs e) { _panelTabUserChosen = true; SetPanelTab(false); }
+    private void OnUpNextTab(object sender, RoutedEventArgs e) { _panelTabUserChosen = true; SetPanelTab(true); }
 
     /// <summary>True when the open file is audio (by extension) — used to default the side panel to Up Next,
     /// since chapters are meaningless for music.</summary>
@@ -3042,17 +3191,28 @@ public sealed partial class PlayerView : UserControl
     private void SetPanelTab(bool upNext)
     {
         UpNextView.Visibility = upNext ? Visibility.Visible : Visibility.Collapsed;
-        ChaptersSectionHeader.Visibility = upNext ? Visibility.Collapsed : Visibility.Visible;
-        ChapterList.Visibility = upNext ? Visibility.Collapsed : Visibility.Visible;
-        ChaptersFooter.Visibility = upNext ? Visibility.Collapsed : Visibility.Visible;
+        ChapterList.Visibility = VisIf(!upNext);
+        ChaptersTab.IsChecked = !upNext;
+        UpNextTab.IsChecked = upNext;
+        UpdateChaptersEmpty();
+        if (upNext)
+        {
+            _streamFrames.Reset();
+            RefreshPlayingPoster();
+        }
+        else if (_panelOpen && !_chapterRefreshQueued)
+        {
+            WarmChapterThumbnails();
+        }
+    }
 
-        var accent = PanelBrush("OkAccentTextBrush", AccentManager.ToColor(AccentPalette.Brand.TextDark));
-        var secondary = PanelBrush("OkTextSecondaryBrush", Windows.UI.Color.FromArgb(0xB3, 0xFF, 0xFF, 0xFF));
-        var pill = PanelBrush("OkPopoverBrush", Windows.UI.Color.FromArgb(0xF7, 0x1F, 0x1F, 0x1F));
-        ChaptersTab.Background = upNext ? null : pill;
-        ChaptersTabText.Foreground = upNext ? secondary : accent;
-        UpNextTab.Background = upNext ? pill : null;
-        UpNextTabText.Foreground = upNext ? accent : secondary;
+    private void RefreshPlayingPoster()
+    {
+        var image = _history.Private ? null : Recents.FirstOrDefault(item => item.Path == _currentPath)?.Poster
+            ?? (_audioArtForPath == _currentPath && _currentPath is not null ? AudioArtBrush.ImageSource : null);
+        PlayingPoster.Source = image;
+        PlayingPoster.Visibility = VisIf(image is not null);
+        PlayingIcon.Visibility = VisIf(image is null);
     }
 
     private static Microsoft.UI.Xaml.Media.Brush PanelBrush(string key, Windows.UI.Color fallback) =>

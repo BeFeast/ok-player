@@ -1810,6 +1810,13 @@ impl Mpv {
             .unwrap_or_default()
     }
 
+    /// Ask the event pump for the current ytdl_hook metadata once. Receive
+    /// off the UI thread. Earlier libmpv builds may not expose this property.
+    /// Treat the response as sensitive and never persist it or log it.
+    pub fn request_ytdl_json(&self) -> Option<mpsc::Receiver<Option<String>>> {
+        self.pump.as_ref().map(EventPump::request_ytdl_json)
+    }
+
     /// Replace the chapter list of the loaded media without reopening it.
     pub fn set_chapters(&self, chapters: &[(f64, Option<&str>)]) -> Result<(), MpvError> {
         let titles: Vec<_> = chapters
@@ -3997,6 +4004,59 @@ mod tests {
             ("pause".to_owned(), "yes".to_owned()),
         ];
         Mpv::new_with_options("no", &options).expect("libmpv must be loadable for okp-mpv tests")
+    }
+
+    #[test]
+    fn chapter_metadata_is_read_once_on_the_event_pump() {
+        if !enter_real_mpv_case(
+            "chapter-metadata",
+            "player::tests::chapter_metadata_is_read_once_on_the_event_pump",
+        ) {
+            return;
+        }
+        let mut mpv = test_mpv();
+        assert!(mpv.request_ytdl_json().is_none());
+        // No extractor or internet needed. Emulate the one string the mpv
+        // script stores on a successful YouTube open, on builds with user-data.
+        let data = cr#"{"id":"0123456789a","duration":4,"chapters":[{"start_time":0}],
+            "formats":[{"format_id":"sb0","protocol":"mhtml","width":16,"height":8,
+            "rows":1,"columns":2,"fps":0.5,
+            "fragments":[{"url":"https://i.ytimg.com/sb/0123456789a/L0/M0.jpg"}]}]}"#;
+        let mut node = ffi::mpv_node {
+            value: ffi::mpv_node_value {
+                string: data.as_ptr().cast_mut(),
+            },
+            format: ffi::MPV_FORMAT_STRING,
+        };
+        // SAFETY: the node and its string outlive this synchronous call.
+        let result = unsafe {
+            ffi::mpv_set_property(
+                mpv.handle.as_ptr(),
+                c"user-data/mpv/ytdl/json-subprocess-result/stdout".as_ptr(),
+                ffi::MPV_FORMAT_NODE,
+                (&mut node as *mut ffi::mpv_node).cast(),
+            )
+        };
+        mpv.start_event_pump_without_audio_devices();
+        mpv.mark_ui_thread();
+        let reply = mpv.request_ytdl_json().unwrap();
+        let json = reply.recv_timeout(Duration::from_secs(3)).unwrap();
+        if result == -8 {
+            // MPV_ERROR_PROPERTY_NOT_FOUND on older libmpv.
+            assert!(json.is_none());
+        } else {
+            check(result).unwrap();
+            assert!(
+                okp_core::youtube_storyboard::Storyboard::from_mpv_hook(
+                    "https://youtu.be/0123456789a",
+                    &json.unwrap()
+                )
+                .is_some()
+            );
+        }
+        assert!(reply.recv().is_err());
+        #[cfg(debug_assertions)]
+        assert_eq!(mpv.blocking_read_violations(), 0);
     }
 
     #[test]

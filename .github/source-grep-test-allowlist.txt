@@ -66,7 +66,6 @@ rust/crates/okp-linux-gtk/src/tests.rs::floating_volume_css_pins_capsule_geometr
 rust/crates/okp-linux-gtk/src/tests.rs::player_space_capture_precedes_button_activation_and_preserves_editors
 rust/crates/okp-linux-gtk/src/tests.rs::volume_and_audio_track_actions_use_distinct_icon_identities
 rust/crates/okp-linux-gtk/src/tests.rs::settings_stays_in_the_width_safe_bottom_more_menu
-rust/crates/okp-linux-gtk/src/tests.rs::adaptive_osc_bar_collapses_into_overflow_without_overlap
 rust/crates/okp-linux-gtk/src/tests.rs::media_presence_is_the_single_owner_of_standard_osc_mapping
 rust/crates/okp-linux-gtk/src/tests.rs::screenshot_surfaces_share_the_same_capture_implementation
 rust/crates/okp-linux-gtk/src/tests.rs::settings_updates_has_one_dedicated_content_owner
@@ -76,7 +75,6 @@ rust/crates/okp-linux-gtk/src/tests.rs::media_info_window_classes_have_scoped_cs
 rust/crates/okp-linux-gtk/src/tests.rs::long_lived_surfaces_share_non_modal_single_instance_window_semantics
 rust/crates/okp-linux-gtk/src/tests.rs::command_confirmations_and_file_pickers_remain_modal
 rust/crates/okp-linux-gtk/src/tests.rs::more_and_context_menu_share_one_registry_renderer_and_dispatcher
-rust/crates/okp-linux-gtk/src/tests.rs::shared_command_renderer_uses_the_curated_two_level_core_model
 rust/crates/okp-linux-gtk/src/tests.rs::command_menu_search_is_a_single_shared_compact_entry_with_icon
 rust/crates/okp-linux-gtk/src/tests.rs::compact_mode_keeps_the_render_surface_and_restores_standard_chrome
 rust/crates/okp-linux-gtk/src/tests.rs::player_context_menu_preserves_control_and_popover_interactions

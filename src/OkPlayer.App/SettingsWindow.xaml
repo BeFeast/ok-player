@@ -12,195 +12,72 @@
         <media:MicaBackdrop Kind="Base" />
     </Window.SystemBackdrop>
 
-    <!-- Root: no opaque Background, so the MicaBackdrop shows through the inter-card base (the rail and every
-         card paint their own surfaces). MicaBackdrop supplies its own solid fallback when transparency is off. -->
-    <Grid>
+    <Grid RowDefinitions="42,*">
+        <Grid x:Name="AppTitleBar" Background="Transparent" Padding="16,0,0,0">
+            <TextBlock Text="Settings" VerticalAlignment="Center" Style="{StaticResource OkBodyStrongTextStyle}" />
+        </Grid>
+        <NavigationView Grid.Row="1" x:Name="SettingsNavigation" PaneDisplayMode="Auto" IsBackButtonVisible="Collapsed"
+                        IsSettingsVisible="False" IsTitleBarAutoPaddingEnabled="False" OpenPaneLength="224"
+                        CompactModeThresholdWidth="560" ExpandedModeThresholdWidth="780" SelectionChanged="OnNavChanged">
+            <NavigationView.AutoSuggestBox>
+                <AutoSuggestBox PlaceholderText="Find a setting" QueryIcon="Find" AutomationProperties.Name="Find a setting"
+                                TextChanged="OnFindSettings" QuerySubmitted="OnSelectSettings" />
+            </NavigationView.AutoSuggestBox>
+            <NavigationView.MenuItems>
+                <NavigationViewItem Content="Appearance" Tag="Appearance">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE706;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Playback" Tag="Playback">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE768;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Subtitles" Tag="Subtitles">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xED1E;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Video" Tag="Video">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE7F4;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Audio" Tag="Audio">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE767;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Shortcuts" Tag="Shortcuts">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE765;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Integration" Tag="Integration">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE71B;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="Advanced" Tag="Advanced">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE943;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+            <NavigationView.FooterMenuItems>
+                <NavigationViewItem Content="About" Tag="About">
+                    <NavigationViewItem.Icon><FontIcon Glyph="&#xE946;" /></NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.FooterMenuItems>
 
-        <Grid.Resources>
-            <ResourceDictionary>
-                <ResourceDictionary.ThemeDictionaries>
-                    <!-- Window-scoped rail tints, matched to the design's barely-there rail surface
-                         (rgba(0,0,0,.015) / rgba(255,255,255,.02)) and .72/.74 label colour. Kept local so no
-                         global brush is added. -->
-                    <ResourceDictionary x:Key="Light">
-                        <SolidColorBrush x:Key="OkRailFillBrush" Color="#04000000" />
-                        <SolidColorBrush x:Key="OkRailTextBrush" Color="#B8000000" />
-                    </ResourceDictionary>
-                    <ResourceDictionary x:Key="Dark">
-                        <SolidColorBrush x:Key="OkRailFillBrush" Color="#05FFFFFF" />
-                        <SolidColorBrush x:Key="OkRailTextBrush" Color="#BDFFFFFF" />
-                    </ResourceDictionary>
-                    <ResourceDictionary x:Key="HighContrast">
-                        <SolidColorBrush x:Key="OkRailFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
-                        <SolidColorBrush x:Key="OkRailTextBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
-                    </ResourceDictionary>
-                </ResourceDictionary.ThemeDictionaries>
-
-                <!-- Shared rail-item container style for BOTH the main nav list and the About footer list.
-                     Replaces the stock WinUI selection visual with the design's treatment: an accent-soft
-                     fill, a full-height 3px accent left bar, and accent SemiBold label/icon — all driven off
-                     the Ok* accent brushes (theme + System/app accent aware), never the OS accent. -->
-                <Style x:Key="OkRailItemStyle" TargetType="ListViewItem">
-                    <Setter Property="Background" Value="Transparent" />
-                    <Setter Property="Foreground" Value="{ThemeResource OkRailTextBrush}" />
-                    <Setter Property="Padding" Value="10,8" />
-                    <Setter Property="Margin" Value="0,0,0,2" />
-                    <Setter Property="MinHeight" Value="34" />
-                    <Setter Property="CornerRadius" Value="7" />
-                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                    <Setter Property="VerticalContentAlignment" Value="Center" />
-                    <Setter Property="UseSystemFocusVisuals" Value="True" />
-                    <Setter Property="Template">
-                        <Setter.Value>
-                            <ControlTemplate TargetType="ListViewItem">
-                                <Grid Background="Transparent" CornerRadius="{TemplateBinding CornerRadius}">
-                                    <Border x:Name="SelectionFill" CornerRadius="{TemplateBinding CornerRadius}"
-                                            Background="{ThemeResource OkAccentSelectionFillBrush}" Opacity="0" />
-                                    <Rectangle x:Name="AccentBar" Width="3" RadiusX="1.5" RadiusY="1.5"
-                                               HorizontalAlignment="Left" Fill="{ThemeResource OkAccentRailBrush}" Opacity="0" />
-                                    <ContentPresenter x:Name="ContentPresenter"
-                                                      Content="{TemplateBinding Content}"
-                                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                                      Padding="{TemplateBinding Padding}"
-                                                      Foreground="{TemplateBinding Foreground}"
-                                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                                      VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
-                                    <VisualStateManager.VisualStateGroups>
-                                        <VisualStateGroup x:Name="CommonStates">
-                                            <VisualState x:Name="Normal" />
-                                            <VisualState x:Name="PointerOver">
-                                                <VisualState.Setters>
-                                                    <Setter Target="SelectionFill.Background" Value="{ThemeResource OkSubtleFillBrush}" />
-                                                    <Setter Target="SelectionFill.Opacity" Value="1" />
-                                                </VisualState.Setters>
-                                            </VisualState>
-                                            <VisualState x:Name="Pressed">
-                                                <VisualState.Setters>
-                                                    <Setter Target="SelectionFill.Background" Value="{ThemeResource OkSubtleFillStrongBrush}" />
-                                                    <Setter Target="SelectionFill.Opacity" Value="1" />
-                                                </VisualState.Setters>
-                                            </VisualState>
-                                            <VisualState x:Name="Selected">
-                                                <VisualState.Setters>
-                                                    <Setter Target="SelectionFill.Opacity" Value="1" />
-                                                    <Setter Target="AccentBar.Opacity" Value="1" />
-                                                    <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource OkAccentTextBrush}" />
-                                                    <Setter Target="ContentPresenter.FontWeight" Value="SemiBold" />
-                                                </VisualState.Setters>
-                                            </VisualState>
-                                            <VisualState x:Name="PointerOverSelected">
-                                                <VisualState.Setters>
-                                                    <Setter Target="SelectionFill.Background" Value="{ThemeResource OkAccentTintBrush}" />
-                                                    <Setter Target="SelectionFill.Opacity" Value="1" />
-                                                    <Setter Target="AccentBar.Opacity" Value="1" />
-                                                    <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource OkAccentTextBrush}" />
-                                                    <Setter Target="ContentPresenter.FontWeight" Value="SemiBold" />
-                                                </VisualState.Setters>
-                                            </VisualState>
-                                            <VisualState x:Name="PressedSelected">
-                                                <VisualState.Setters>
-                                                    <Setter Target="SelectionFill.Background" Value="{ThemeResource OkAccentTintBrush}" />
-                                                    <Setter Target="SelectionFill.Opacity" Value="1" />
-                                                    <Setter Target="AccentBar.Opacity" Value="1" />
-                                                    <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource OkAccentTextBrush}" />
-                                                    <Setter Target="ContentPresenter.FontWeight" Value="SemiBold" />
-                                                </VisualState.Setters>
-                                            </VisualState>
-                                        </VisualStateGroup>
-                                    </VisualStateManager.VisualStateGroups>
-                                </Grid>
-                            </ControlTemplate>
-                        </Setter.Value>
-                    </Setter>
-                </Style>
-            </ResourceDictionary>
-        </Grid.Resources>
-
-        <!-- body: 192px nav rail + content pane. It fills the whole window so the nav rail runs full
-             height to the top edge; the caption strip below is a transparent overlay, so there's no
-             separate full-width title band cutting the rail off. -->
-        <Grid ColumnDefinitions="192,*">
-
-            <Border Grid.Column="0" BorderThickness="0,0,1,0" BorderBrush="{ThemeResource OkCardStrokeBrush}" Background="{ThemeResource OkRailFillBrush}">
-                <Grid Padding="10,54,10,12" RowDefinitions="*,Auto,Auto">
-                <StackPanel Grid.Row="0">
-                    <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1"
-                            BorderBrush="{ThemeResource OkStrokeBrush}" CornerRadius="7" Padding="10,7" Margin="0,0,0,6">
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <FontIcon Glyph="&#xE721;" FontSize="13" Foreground="{ThemeResource OkTextTertiaryBrush}" />
-                            <TextBlock Text="Search" FontSize="12" Foreground="{ThemeResource OkTextTertiaryBrush}" />
-                        </StackPanel>
-                    </Border>
-
-                    <ListView x:Name="NavList" SelectionMode="Single" SelectedIndex="-1" SelectionChanged="OnNavChanged"
-                              Padding="0" ItemContainerStyle="{StaticResource OkRailItemStyle}">
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE706;" FontSize="16" /><TextBlock Text="Appearance" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE768;" FontSize="16" /><TextBlock Text="Playback" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xED1E;" FontSize="16" /><TextBlock Text="Subtitles" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE7F4;" FontSize="16" /><TextBlock Text="Video" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE767;" FontSize="16" /><TextBlock Text="Audio" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE765;" FontSize="16" /><TextBlock Text="Shortcuts" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE71B;" FontSize="16" /><TextBlock Text="Integration" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                        <ListViewItem>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <FontIcon Glyph="&#xE943;" FontSize="16" /><TextBlock Text="Advanced" VerticalAlignment="Center" FontSize="12.5" />
-                            </StackPanel>
-                        </ListViewItem>
-                    </ListView>
-                </StackPanel>
-
-                <!-- About is pinned to the bottom of the rail under a flexible spacer (the * row above) and a
-                     hairline divider, per the design. It lives in its own one-item list so the selection
-                     coordinates with the main list (OnNavChanged clears the other when one is picked). -->
-                <Border Grid.Row="1" Height="1" Background="{ThemeResource OkCardStrokeBrush}" Margin="9,6,9,8" />
-                <ListView x:Name="NavFooterList" Grid.Row="2" SelectionMode="Single" SelectedIndex="-1"
-                          SelectionChanged="OnNavChanged" Padding="0" ItemContainerStyle="{StaticResource OkRailItemStyle}">
-                    <ListViewItem>
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE946;" FontSize="16" /><TextBlock Text="About" VerticalAlignment="Center" FontSize="12.5" />
-                        </StackPanel>
-                    </ListViewItem>
-                </ListView>
-                </Grid>
-            </Border>
-
-            <ScrollViewer Grid.Column="1" Padding="24,70,44,28" VerticalScrollBarVisibility="Auto">
-                <Grid>
+            <ScrollViewer x:Name="SettingsScroll" Padding="24,20,24,32" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Auto">
+                <Grid MinWidth="420" MaxWidth="720" HorizontalAlignment="Stretch">
                     <!-- Appearance (real) -->
                     <StackPanel x:Name="AppearancePanel">
                         <TextBlock Text="Appearance" Style="{StaticResource OkSettingsTitleTextStyle}" />
 
-                        <!-- THEME -->
-                        <TextBlock Text="THEME" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <Border Margin="0,18,0,0" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource OkStrokeBrush}" BorderThickness="1" CornerRadius="10" Padding="18,16">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                                    <Border Background="{ThemeResource OkAccentBrush}" Width="40" Height="40" CornerRadius="20">
+                                        <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="{ThemeResource OkOnAccentBrush}" />
+                                    </Border>
+                                    <TextBlock Grid.Column="1" Text="OK Player" Style="{StaticResource OkTitleTextStyle}" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="2" Text="01:24" Style="{StaticResource OkTimecodeTextStyle}" VerticalAlignment="Center" />
+                                </Grid>
+                                <Grid Height="4" CornerRadius="2" Background="{ThemeResource OkSubtleFillStrongBrush}" ColumnDefinitions="2*,3*">
+                                    <Border CornerRadius="2" Background="{ThemeResource OkAccentBrush}" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Text="Theme" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3"
                                 Width="240" HorizontalAlignment="Left">
                             <Grid ColumnDefinitions="*,*,*">
@@ -215,12 +92,11 @@
                                         Background="Transparent" BorderThickness="0" />
                             </Grid>
                         </Border>
-                        <TextBlock Text="Auto follows the system &#x2014; dark renders most evenings." FontSize="11.5"
+                        <TextBlock Text="Auto follows the Windows theme." FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
 
                         <!-- ACCENT -->
-                        <TextBlock Text="ACCENT" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,12" />
+                        <TextBlock Text="Accent" Style="{StaticResource OkTitleTextStyle}" Margin="0,24,0,12" />
                         <StackPanel Orientation="Horizontal" Spacing="12">
                             <Button x:Name="AccentSystemBtn" Click="OnAccentSystem" CornerRadius="8" Padding="10,12"
                                     Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
@@ -243,22 +119,19 @@
                     <StackPanel x:Name="PlaybackPanel" Visibility="Collapsed">
                         <TextBlock Text="Playback" Style="{StaticResource OkSettingsTitleTextStyle}" />
 
-                        <TextBlock Text="RESUME" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,8" />
+                        <TextBlock Text="Resume" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,8" />
                         <ToggleSwitch x:Name="ResumeToggle" OnContent="Resume where you left off"
                                       OffContent="Always start from the beginning" Toggled="OnResumeToggled" />
                         <TextBlock Text="Reopens a file at the position you stopped (skips the first 5% and the last 30s)."
-                                   FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
+                                   FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
 
-                        <TextBlock Text="ON-SCREEN CONTROLS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,8" />
+                        <TextBlock Text="On-screen controls" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,8" />
                         <ToggleSwitch x:Name="HidePausedToggle" OnContent="Hide controls when paused"
                                       OffContent="Keep controls visible when paused" Toggled="OnHidePausedToggled" />
                         <TextBlock Text="Auto-hides the controls 2.5s after you pause, the same as during playback. Move the mouse to show them again."
-                                   FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
+                                   FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
 
-                        <TextBlock Text="DEFAULT SPEED" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
+                        <TextBlock Text="Default speed" Style="{StaticResource OkTitleTextStyle}" Margin="0,24,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="Speed075" Tag="0.75" Content="0.75&#x00D7;" Click="OnSpeedDefault" Width="58" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -269,8 +142,7 @@
                             </StackPanel>
                         </Border>
 
-                        <TextBlock Text="ARROW-KEY SKIP" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
+                        <TextBlock Text="Arrow-key skip" Style="{StaticResource OkTitleTextStyle}" Margin="0,24,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="Skip5"  Tag="5"  Content="5s"  Click="OnSkipStep" Width="52" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -278,15 +150,26 @@
                                 <Button x:Name="Skip30" Tag="30" Content="30s" Click="OnSkipStep" Width="52" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="The Left / Right arrows seek by this amount (J / L always jump 10s)." FontSize="11.5"
+                        <TextBlock Text="Used by the seek back and seek forward shortcuts." FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
                     </StackPanel>
 
                     <!-- Subtitles (real) -->
                     <StackPanel x:Name="SubtitlesPanel" Visibility="Collapsed">
                         <TextBlock Text="Subtitles" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                        <TextBlock Text="SIZE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <Grid MinHeight="136" Margin="0,18,0,0" CornerRadius="10" Padding="12">
+                            <Grid.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                    <GradientStop Color="#365463" Offset="0" />
+                                    <GradientStop Color="#161B2B" Offset="1" />
+                                </LinearGradientBrush>
+                            </Grid.Background>
+                            <Border x:Name="SubtitlePreviewBox" VerticalAlignment="Bottom" HorizontalAlignment="Center" CornerRadius="4" Padding="8,4">
+                                <TextBlock x:Name="SubtitlePreview" Text="The last ferry leaves&#x0A;before the tide turns."
+                                           TextAlignment="Center" TextWrapping="Wrap" Foreground="White" />
+                            </Border>
+                        </Grid>
+                        <TextBlock Text="Size" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="SubSmall"  Tag="0.8" Content="Small"  Click="OnSubSize" Width="74" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -294,16 +177,14 @@
                                 <Button x:Name="SubLarge"  Tag="1.4" Content="Large"  Click="OnSubSize" Width="74" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="POSITION" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
+                        <TextBlock Text="Position" Style="{StaticResource OkTitleTextStyle}" Margin="0,24,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="SubBottom" Tag="100" Content="Standard" Click="OnSubPos" Width="84" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                                 <Button x:Name="SubRaised" Tag="90"  Content="Raised"   Click="OnSubPos" Width="84" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="STYLE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
+                        <TextBlock Text="Style" Style="{StaticResource OkTitleTextStyle}" Margin="0,24,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="SubStyleDefault"  Tag="Default"  Content="Default"       Click="OnSubStyle" Width="96" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -313,18 +194,17 @@
                             </StackPanel>
                         </Border>
                         <TextBlock Text="Style affects text subtitles (SRT); ASS/SSA tracks keep their own built-in styling."
-                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5"
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
                         <TextBlock Text="Defaults for newly opened files. Tweak the current file (size, delay) from the subtitles button on the controls."
-                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5"
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
                     </StackPanel>
 
                     <!-- Video (real) -->
                     <StackPanel x:Name="VideoPanel" Visibility="Collapsed">
                         <TextBlock Text="Video" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                        <TextBlock Text="HARDWARE DECODING" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <TextBlock Text="Hardware decoding" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="Hwdec1" Tag="1" Content="Auto" Click="OnHwdec" Width="74" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -332,13 +212,12 @@
                             </StackPanel>
                         </Border>
                         <TextBlock Text="Decode video on the GPU where it's safely supported (recommended). Turn off to force software decoding. Restart OK Player to apply."
-                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5"
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
 
-                        <TextBlock Text="PICTURE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,28,0,8" />
+                        <TextBlock Text="Picture" Style="{StaticResource OkTitleTextStyle}" Margin="0,28,0,8" />
                         <TextBlock Text="Global picture adjustments for every video. Zero is the neutral mpv value; changes apply immediately and persist across restarts."
-                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5"
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,0,0,12" />
                         <StackPanel Spacing="10" MaxWidth="520" HorizontalAlignment="Stretch">
                             <Grid ColumnDefinitions="86,*,38,66" ColumnSpacing="10">
@@ -348,7 +227,7 @@
                                         AutomationProperties.Name="Brightness"
                                         ValueChanged="OnBrightnessChanged" />
                                 <TextBlock x:Name="BrightnessValue" Grid.Column="2" FontFamily="{StaticResource OkMonoFontFamily}"
-                                           FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                           FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                 <Button Grid.Column="3" Content="Reset" Click="OnBrightnessReset" HorizontalAlignment="Stretch"
                                         AutomationProperties.Name="Reset brightness"
                                         CornerRadius="6" Padding="8,4" FontSize="12" />
@@ -360,7 +239,7 @@
                                         AutomationProperties.Name="Contrast"
                                         ValueChanged="OnContrastChanged" />
                                 <TextBlock x:Name="ContrastValue" Grid.Column="2" FontFamily="{StaticResource OkMonoFontFamily}"
-                                           FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                           FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                 <Button Grid.Column="3" Content="Reset" Click="OnContrastReset" HorizontalAlignment="Stretch"
                                         AutomationProperties.Name="Reset contrast"
                                         CornerRadius="6" Padding="8,4" FontSize="12" />
@@ -372,7 +251,7 @@
                                         AutomationProperties.Name="Saturation"
                                         ValueChanged="OnSaturationChanged" />
                                 <TextBlock x:Name="SaturationValue" Grid.Column="2" FontFamily="{StaticResource OkMonoFontFamily}"
-                                           FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                           FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                 <Button Grid.Column="3" Content="Reset" Click="OnSaturationReset" HorizontalAlignment="Stretch"
                                         AutomationProperties.Name="Reset saturation"
                                         CornerRadius="6" Padding="8,4" FontSize="12" />
@@ -384,7 +263,7 @@
                                         AutomationProperties.Name="Gamma"
                                         ValueChanged="OnGammaChanged" />
                                 <TextBlock x:Name="GammaValue" Grid.Column="2" FontFamily="{StaticResource OkMonoFontFamily}"
-                                           FontSize="11.5" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                           FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                 <Button Grid.Column="3" Content="Reset" Click="OnGammaReset" HorizontalAlignment="Stretch"
                                         AutomationProperties.Name="Reset gamma"
                                         CornerRadius="6" Padding="8,4" FontSize="12" />
@@ -395,8 +274,7 @@
                     <!-- Audio (real) -->
                     <StackPanel x:Name="AudioPanel" Visibility="Collapsed">
                         <TextBlock Text="Audio" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                        <TextBlock Text="DEFAULT VOLUME" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <TextBlock Text="Default volume" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <Border Background="{ThemeResource ControlFillColorTertiaryBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="Vol50"  Tag="50"  Content="50%"  Click="OnDefaultVolume" Width="60" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
@@ -404,15 +282,14 @@
                                 <Button x:Name="Vol100" Tag="100" Content="100%" Click="OnDefaultVolume" Width="60" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="The volume OK Player starts at when it launches." FontSize="11.5"
+                        <TextBlock Text="The volume OK Player starts at when it launches." FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
 
-                        <TextBlock Text="LOUDNESS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,28,0,10" />
+                        <TextBlock Text="Loudness" Style="{StaticResource OkTitleTextStyle}" Margin="0,28,0,10" />
                         <ToggleSwitch x:Name="NormalizeToggle" OnContent="Even out loud and quiet parts"
                                       OffContent="Off" Toggled="OnNormalizeToggled" />
                         <TextBlock Text="Night mode: smooths the gap between quiet dialogue and loud effects so you don't keep reaching for the volume."
-                                   TextWrapping="Wrap" MaxWidth="460" HorizontalAlignment="Left" FontSize="11.5"
+                                   TextWrapping="Wrap" MaxWidth="460" HorizontalAlignment="Left" FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
                     </StackPanel>
 
@@ -430,7 +307,7 @@
                                 <StackPanel x:Name="ShortcutsHost" />
                                 <Grid Margin="0,14,0,0" ColumnDefinitions="*,Auto">
                                     <TextBlock x:Name="ShortcutStatus" Text="Ready" VerticalAlignment="Center"
-                                               FontSize="11.5" TextWrapping="Wrap"
+                                               FontSize="12" TextWrapping="Wrap"
                                                Foreground="{ThemeResource OkTextSecondaryBrush}" />
                                     <Button x:Name="ResetAllShortcutsButton" Grid.Column="1" Content="Reset all"
                                             Click="OnResetAllShortcuts" CornerRadius="7" Padding="11,6"
@@ -445,8 +322,7 @@
                     <StackPanel x:Name="AdvancedPanel" Visibility="Collapsed">
                         <TextBlock Text="Advanced" Style="{StaticResource OkSettingsTitleTextStyle}" />
 
-                        <TextBlock Text="MPV CONFIGURATION" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <TextBlock Text="mpv configuration" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}"
                                    Text="OK Player ships smart defaults. Power users can pass raw options straight to the mpv engine &#x2014; one key=value per row, like an mpv.conf. Engine-critical options (video output, the on-screen controls, the keyboard map) are protected and ignored here." />
@@ -514,34 +390,14 @@
                             <TextBlock x:Name="MpvConfStatus" VerticalAlignment="Center" FontSize="12"
                                        Foreground="{ThemeResource OkAccentTextBrush}" />
                         </StackPanel>
-                        <TextBlock Text="Restart OK Player to apply changes." FontSize="11.5"
+                        <TextBlock Text="Restart OK Player to apply changes." FontSize="12"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,10,0,0" />
                     </StackPanel>
 
-                    <!-- About — bespoke brand illustration + App/Engine/Host spec sheet + footer (its own nav tab,
-                         below Advanced). Replaces the former brand-badge box. The triangle illustration is FIXED
-                         brand teal (it is the logo); only incidental chrome (the channel/ON tags, footer links,
-                         the stale-build tag) follows the live accent via the Ok* brushes. Spec values are a static
-                         snapshot populated in code-behind (PopulateAbout); the libmpv line and the stale-build tag
-                         fill in live. -->
+                    <!-- About keeps the active versions, update status and diagnostics. -->
                     <StackPanel x:Name="AboutPanel" Visibility="Collapsed">
                         <StackPanel.Resources>
                             <ResourceDictionary>
-                                <!-- Theme-specific fixed colours with no shared-brush equivalent: the illustration's
-                                     trailing ticks and the amber "behind main" build-state. Scoped to About so no
-                                     new global brush is added; ThemeResource resolves them per Light/Dark/HC. -->
-                                <ResourceDictionary.ThemeDictionaries>
-                                    <ResourceDictionary x:Key="Light">
-                                        <SolidColorBrush x:Key="AboutTickBrush" Color="#FF10938A" />
-                                    </ResourceDictionary>
-                                    <ResourceDictionary x:Key="Dark">
-                                        <SolidColorBrush x:Key="AboutTickBrush" Color="#FF28B3AA" />
-                                    </ResourceDictionary>
-                                    <ResourceDictionary x:Key="HighContrast">
-                                        <SolidColorBrush x:Key="AboutTickBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
-                                    </ResourceDictionary>
-                                </ResourceDictionary.ThemeDictionaries>
-
                                 <Style x:Key="AboutCardStyle" TargetType="Border">
                                     <Setter Property="Background" Value="{ThemeResource OkSurfaceCardBrush}" />
                                     <Setter Property="BorderBrush" Value="{ThemeResource OkCardStrokeBrush}" />
@@ -595,44 +451,8 @@
 
                         <!-- 1 · Identity hero -->
                         <Grid ColumnDefinitions="Auto,*">
-                            <!-- Bespoke illustration: a gradient play-triangle resolving from a sweep of frame-ticks.
-                                 Recreated from the design SVG (viewBox 124x96, shown 116x90) as native shapes; FIXED
-                                 brand teal in both themes (only the faint trailing ticks shade per theme). -->
-                            <Grid Grid.Column="0" Width="118" Height="94" Margin="0,0,22,0" VerticalAlignment="Center">
-                                <Viewbox Width="116" Height="90" Stretch="Uniform">
-                                    <Canvas Width="124" Height="96">
-                                        <Rectangle Canvas.Left="14"   Canvas.Top="43.5" Width="5.5" Height="9"  RadiusX="2.75" RadiusY="2.75" Fill="{ThemeResource AboutTickBrush}" Opacity="0.10" />
-                                        <Rectangle Canvas.Left="22"   Canvas.Top="41"   Width="5.5" Height="14" RadiusX="2.75" RadiusY="2.75" Fill="{ThemeResource AboutTickBrush}" Opacity="0.18" />
-                                        <Rectangle Canvas.Left="31"   Canvas.Top="38"   Width="5.5" Height="20" RadiusX="2.75" RadiusY="2.75" Fill="{ThemeResource AboutTickBrush}" Opacity="0.30" />
-                                        <Rectangle Canvas.Left="40.5" Canvas.Top="34"   Width="5.5" Height="28" RadiusX="2.75" RadiusY="2.75" Fill="{ThemeResource AboutTickBrush}" Opacity="0.44" />
-                                        <Rectangle Canvas.Left="51"   Canvas.Top="30"   Width="5.5" Height="36" RadiusX="2.75" RadiusY="2.75" Fill="{ThemeResource AboutTickBrush}" Opacity="0.62" />
-                                        <!-- soft drop shadow: an offset translucent copy of the triangle silhouette -->
-                                        <Path Data="M64 22 L108 48 L64 74 Z" Fill="#0A655F" Stroke="#0A655F" StrokeThickness="6"
-                                              StrokeLineJoin="Round" Opacity="0.34">
-                                            <Path.RenderTransform>
-                                                <TranslateTransform Y="6" />
-                                            </Path.RenderTransform>
-                                        </Path>
-                                        <Path Data="M64 22 L108 48 L64 74 Z" StrokeThickness="6" StrokeLineJoin="Round">
-                                            <Path.Fill>
-                                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                                    <GradientStop Color="#1CAFA2" Offset="0" />
-                                                    <GradientStop Color="#118A80" Offset="0.55" />
-                                                    <GradientStop Color="#0A655F" Offset="1" />
-                                                </LinearGradientBrush>
-                                            </Path.Fill>
-                                            <Path.Stroke>
-                                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                                                    <GradientStop Color="#1CAFA2" Offset="0" />
-                                                    <GradientStop Color="#118A80" Offset="0.55" />
-                                                    <GradientStop Color="#0A655F" Offset="1" />
-                                                </LinearGradientBrush>
-                                            </Path.Stroke>
-                                        </Path>
-                                    </Canvas>
-                                </Viewbox>
-                            </Grid>
-
+                            <ContentControl Content="OK Player" ContentTemplate="{StaticResource OkBrandMark}" Width="116" Height="90" Margin="0,0,22,0"
+                                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="30" LineHeight="30"
                                            CharacterSpacing="-20" Foreground="{ThemeResource OkTextPrimaryBrush}">
@@ -640,7 +460,7 @@
                                 </TextBlock>
                                 <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,10,0,0">
                                     <Border Background="{ThemeResource OkSubtleFillBrush}" CornerRadius="6" Padding="9,3" VerticalAlignment="Center">
-                                        <TextBlock x:Name="AboutHeroVersionChip" FontFamily="Cascadia Code, Consolas" FontSize="11.5"
+                                        <TextBlock x:Name="AboutHeroVersionChip" FontFamily="Cascadia Code, Consolas" FontSize="12"
                                                    FontWeight="SemiBold" Foreground="{ThemeResource OkTextPrimaryBrush}" />
                                     </Border>
                                     <Border Background="{ThemeResource OkAccentTintBrush}" CornerRadius="6" Padding="9,4" VerticalAlignment="Center">
@@ -650,7 +470,7 @@
                                 </StackPanel>
                                 <TextBlock Text="The most elegant media player on Windows." FontFamily="Segoe UI" FontSize="13"
                                            LineHeight="18.2" TextWrapping="Wrap" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,11,0,0" />
-                                <TextBlock Text="Open source &#x00B7; by Oleg Kossoy" FontFamily="Segoe UI" FontSize="11.5"
+                                <TextBlock Text="Open source &#x00B7; by Oleg Kossoy" FontFamily="Segoe UI" FontSize="12"
                                            Foreground="{ThemeResource OkTextTertiaryBrush}" Margin="0,3,0,0" />
                             </StackPanel>
                         </Grid>
@@ -732,15 +552,6 @@
                                             <TextBlock Grid.Column="1" x:Name="AboutEngineMpv" Style="{StaticResource AboutValueStyle}" />
                                         </Grid>
                                         <Grid ColumnDefinitions="*,Auto">
-                                            <TextBlock Text="FFmpeg" Style="{StaticResource AboutRowLabelStyle}" />
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                                <TextBlock Text="&#x2014;" Style="{StaticResource AboutValueStyle}" />
-                                                <Border Style="{StaticResource AboutTagBorderStyle}" Background="{ThemeResource OkSubtleFillBrush}">
-                                                    <TextBlock Text="PLANNED" Style="{StaticResource AboutTagTextStyle}" Foreground="{ThemeResource OkTextTertiaryBrush}" />
-                                                </Border>
-                                            </StackPanel>
-                                        </Grid>
-                                        <Grid ColumnDefinitions="*,Auto">
                                             <TextBlock Text="Render API" Style="{StaticResource AboutRowLabelStyle}" />
                                             <TextBlock Grid.Column="1" Text="libmpv render" Style="{StaticResource AboutValueStyle}" />
                                         </Grid>
@@ -782,15 +593,6 @@
                                         <Grid Grid.Row="1" Grid.Column="1" ColumnDefinitions="*,Auto">
                                             <TextBlock Text="CPU" Style="{StaticResource AboutRowLabelStyle}" />
                                             <TextBlock Grid.Column="1" x:Name="AboutHostCpu" Style="{StaticResource AboutValueStyle}" />
-                                        </Grid>
-                                        <Grid Grid.Row="2" Grid.Column="0" ColumnDefinitions="*,Auto">
-                                            <TextBlock Text="GPU" Style="{StaticResource AboutRowLabelStyle}" />
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                                <TextBlock Text="&#x2014;" Style="{StaticResource AboutValueStyle}" />
-                                                <Border Style="{StaticResource AboutTagBorderStyle}" Background="{ThemeResource OkSubtleFillBrush}">
-                                                    <TextBlock Text="PLANNED" Style="{StaticResource AboutTagTextStyle}" Foreground="{ThemeResource OkTextTertiaryBrush}" />
-                                                </Border>
-                                            </StackPanel>
                                         </Grid>
                                     </Grid>
                                 </StackPanel>
@@ -834,8 +636,7 @@
                     <StackPanel x:Name="IntegrationPanel" Visibility="Collapsed">
                         <TextBlock Text="Integration" Style="{StaticResource OkSettingsTitleTextStyle}" />
 
-                        <TextBlock Text="FILE ASSOCIATIONS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,10" />
+                        <TextBlock Text="File associations" Style="{StaticResource OkTitleTextStyle}" Margin="0,22,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}"
                                    Text="Tick the file types OK Player should handle &#x2014; they then appear in Explorer's Open with and in Windows' Default apps. Windows decides which app is the default, so use the button below to set OK Player as the default for the types you ticked." />
@@ -859,8 +660,7 @@
                                        Foreground="{ThemeResource OkAccentTextBrush}" />
                         </StackPanel>
 
-                        <TextBlock Text="PRIVACY" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
-                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
+                        <TextBlock x:Name="PrivacyHeading" Text="Privacy" Style="{StaticResource OkTitleTextStyle}" Margin="0,30,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}"
                                    Text="OK Player remembers what you watched so it can resume and show Continue Watching. Use a private session (right-click menu) to watch without recording, set how long history is kept, or clear it now." />
@@ -886,13 +686,6 @@
 
                 </Grid>
             </ScrollViewer>
-        </Grid>
-
-        <!-- transparent drag strip over the very top: the OS caption buttons sit at the right, the title at
-             the left. It overlays the full-height body, so the nav rail's background reaches the top edge. -->
-        <Grid x:Name="AppTitleBar" Height="42" VerticalAlignment="Top" Background="Transparent" Padding="16,0,0,0">
-            <TextBlock Text="Settings" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"
-                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
-        </Grid>
+        </NavigationView>
     </Grid>
 </Window>

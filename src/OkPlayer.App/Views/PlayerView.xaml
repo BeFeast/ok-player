@@ -10,7 +10,7 @@
     IsTabStop="True">
 
     <UserControl.Resources>
-        <!-- Custom window caption buttons: they replace the native min/max/close so they live in the
+        <!-- During playback, replace the native min/max/close so they live in the
              auto-hiding chrome (the native ones can't hide over video). The three brushes are mutated live
              by ApplyCaptionPalette for the over-video (white) vs light/dark welcome-shell palette. -->
         <SolidColorBrush x:Key="OkCaptionGlyphBrush" Color="#F2FFFFFF" />
@@ -149,7 +149,7 @@
         </Storyboard>
         <Storyboard x:Name="PanelHideSb">
             <DoubleAnimation Storyboard.TargetName="ChaptersPanel" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.2" />
-            <DoubleAnimation Storyboard.TargetName="PanelTransform" Storyboard.TargetProperty="X" To="316" Duration="0:0:0.25">
+            <DoubleAnimation Storyboard.TargetName="PanelTransform" Storyboard.TargetProperty="X" To="384" Duration="0:0:0.25">
                 <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseIn" /></DoubleAnimation.EasingFunction>
             </DoubleAnimation>
         </Storyboard>
@@ -159,42 +159,44 @@
           PointerMoved="OnRootPointerMoved" PointerPressed="OnRootPointerPressed"
           DragOver="OnDragOver" DragLeave="OnDragLeave" Drop="OnDrop">
 
-        <!-- right-click context menu (design band 11 — light material) -->
+        <!-- Right-click and More share commands, current shortcuts and enabled state. -->
         <Grid.ContextFlyout>
             <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}" Opening="OnContextMenuOpening">
-                <MenuFlyoutItem Text="Play / Pause" Click="OnPlayClick">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
+                <MenuFlyoutItem x:Name="TransportMenuItem" Text="Play" Tag="PlayPause" Click="OnPlayClick"
+                                Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon x:Name="TransportMenuIcon" Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
-                <MenuFlyoutSubItem Text="Screenshot">
-                    <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE722;" /></MenuFlyoutSubItem.Icon>
-                    <MenuFlyoutItem Text="Save frame" Click="OnScreenshotClick" />
-                    <MenuFlyoutItem Text="Save frame with subtitles" Click="OnScreenshotWithSubsClick" />
-                    <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
-                </MenuFlyoutSubItem>
-                <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8EE;" /></MenuFlyoutItem.Icon>
-                </MenuFlyoutItem>
-                <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE840;" /></MenuFlyoutItem.Icon>
-                </MenuFlyoutItem>
-                <MenuFlyoutItem Text="Go to time&#x2026;" Click="OnGoToTimeClick">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE823;" /></MenuFlyoutItem.Icon>
-                </MenuFlyoutItem>
-                <MenuFlyoutItem Text="Copy current time" Click="OnCopyTimeClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
-                </MenuFlyoutItem>
-                <MenuFlyoutSeparator />
-                <MenuFlyoutItem Text="Chapters" Click="OnChaptersClick">
+                <MenuFlyoutItem Text="Chapters" Click="OnShowChaptersClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
-                <MenuFlyoutSubItem Text="Window">
+                <MenuFlyoutItem Text="Up Next" Click="OnShowQueueClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8A5;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Subtitles" Click="OnShowSubtitlesClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE7F0;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Audio" Click="OnShowAudioClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutSubItem Text="Playback" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE823;" /></MenuFlyoutSubItem.Icon>
+                    <MenuFlyoutItem Text="Playback speed" Click="OnShowSpeedClick" />
+                    <MenuFlyoutItem Text="Previous chapter" Click="OnPrevClick" />
+                    <MenuFlyoutItem Text="Next chapter" Click="OnNextClick" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="A&#x2013;B loop" Tag="AbLoop" Click="OnAbLoopClick" />
+                    <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick" />
+                    <MenuFlyoutItem Text="Go to time&#x2026;" Tag="GoToTime" Click="OnGoToTimeClick" />
+                    <MenuFlyoutItem Text="Copy current time" Click="OnCopyTimeClick" />
+                </MenuFlyoutSubItem>
+                <MenuFlyoutSubItem Text="Window" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
                     <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE740;" /></MenuFlyoutSubItem.Icon>
-                    <MenuFlyoutItem Text="Fullscreen" Click="OnFullscreenClick" />
+                    <MenuFlyoutItem Text="Fullscreen" Tag="Fullscreen" Click="OnFullscreenClick" />
                     <MenuFlyoutItem Text="Mini player" Click="OnMiniPlayerClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                     <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
                     <ToggleMenuFlyoutItem x:Name="AlwaysOnTopToggle" Text="Always on top" Click="OnAlwaysOnTopClick" />
                 </MenuFlyoutSubItem>
-                <MenuFlyoutSubItem Text="Video" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
+                <MenuFlyoutSubItem Text="Video" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
                     <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE7F4;" /></MenuFlyoutSubItem.Icon>
                     <MenuFlyoutSubItem Text="Aspect ratio">
                         <MenuFlyoutItem Text="Auto" Tag="no" Click="OnAspectClick" />
@@ -206,21 +208,36 @@
                     <MenuFlyoutItem Text="Fill screen (crop bars)" Click="OnFillScreenClick" />
                     <MenuFlyoutItem Text="Reset video" Click="OnResetVideoClick" />
                 </MenuFlyoutSubItem>
-                <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu">
-                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8E5;" /></MenuFlyoutItem.Icon>
+                <MenuFlyoutSubItem Text="Screenshot" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE722;" /></MenuFlyoutSubItem.Icon>
+                    <MenuFlyoutItem Text="Save frame" Tag="SaveScreenshot" Click="OnScreenshotClick" />
+                    <MenuFlyoutItem Text="Save frame with subtitles" Click="OnScreenshotWithSubsClick" />
+                    <MenuFlyoutItem Text="Copy frame to clipboard" Tag="CopyFrame" Click="OnCopyFrameClick" />
+                </MenuFlyoutSubItem>
+                <MenuFlyoutItem Text="Media information" Tag="MediaInfo" Click="OnMediaInfoClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE946;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutSeparator Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}" />
+                <MenuFlyoutItem Text="Open File&#x2026;" Tag="OpenFile" Click="OnOpenFromMenu">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B7;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Open URL&#x2026;" Tag="OpenUrl" Click="OnOpenUrlClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE71B;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="HistoryMenuItem" Text="History" Click="OnHistoryClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE81C;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
-                <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
+                <MenuFlyoutItem Text="Close file" Tag="CloseMedia" Click="OnCloseFileClick" Visibility="{x:Bind VisIf(Vm.HasMedia), Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <ToggleMenuFlyoutItem x:Name="PrivateModeToggle" Text="Private session" Click="OnPrivateModeClick">
                     <ToggleMenuFlyoutItem.Icon><FontIcon Glyph="&#xE72E;" /></ToggleMenuFlyoutItem.Icon>
                 </ToggleMenuFlyoutItem>
-                <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
-                <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick">
+                <MenuFlyoutItem Text="Settings&#x2026;" Tag="OpenSettings" Click="OnSettingsClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE713;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
             </MenuFlyout>
@@ -241,8 +258,8 @@
              has any, else a music-note tile. The OSC composites on top. Sits over the black VideoBackdrop, so it
              uses the over-content brushes. -->
         <Grid x:Name="AudioNowPlaying" Visibility="Collapsed">
-            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="20" Padding="32" MaxWidth="560">
-                <Grid Width="220" Height="220" HorizontalAlignment="Center">
+            <StackPanel x:Name="AudioContent" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="16" Padding="16" MaxWidth="560">
+                <Grid x:Name="AudioArtTile" Width="220" Height="220" HorizontalAlignment="Center">
                     <!-- fallback tile shown until/unless cover art is available -->
                     <Border x:Name="AudioArtFallback" CornerRadius="16" Background="{ThemeResource OkOverVideoAccentTintBrush}"
                             BorderThickness="1" BorderBrush="{ThemeResource OkOverVideoHairlineBrush}">
@@ -260,8 +277,6 @@
                 <TextBlock x:Name="AudioTitle" HorizontalAlignment="Center" TextAlignment="Center" FontSize="19"
                            FontWeight="SemiBold" Foreground="{ThemeResource OkOverVideoTextBrush}"
                            TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
-                <TextBlock Text="Audio" HorizontalAlignment="Center" FontSize="12" CharacterSpacing="40"
-                           Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
                 <!-- on-demand synced lyrics (karaoke) for the playing track -->
                 <Button x:Name="LyricsButton" HorizontalAlignment="Center" Click="OnLyricsToggle"
                         Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6" Margin="0,2,0,0"
@@ -281,7 +296,7 @@
         <Grid x:Name="LyricsOverlay" Visibility="Collapsed" Background="#E6101014"
               Margin="0,40,0,84" RowDefinitions="Auto,*">
             <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto">
-                <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                <TextBlock x:Name="LyricsHeader" Text="Lyrics" FontSize="16" FontWeight="SemiBold"
                            VerticalAlignment="Center" Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
                 <Button Grid.Column="1" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
                         Foreground="{ThemeResource OkOverVideoTextBrush}" Click="OnLyricsClose"
@@ -298,8 +313,8 @@
                 </ListView.ItemContainerStyle>
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="vm:LyricRow">
-                        <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" TextAlignment="Center" FontSize="16.5"
-                                   LineHeight="24" Margin="0,5"
+                        <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" TextAlignment="Center" FontSize="21"
+                                   LineHeight="29" Margin="0,5"
                                    Foreground="{ThemeResource OkOverVideoTextBrush}"
                                    Opacity="{x:Bind LineOpacity, Mode=OneWay}"
                                    FontWeight="{x:Bind LineWeight, Mode=OneWay}" />
@@ -310,209 +325,149 @@
                        Foreground="{ThemeResource OkOverVideoTextFaintBrush}" FontSize="13" Visibility="Collapsed" />
         </Grid>
 
-        <!-- light-first empty / welcome state (over Mica) — hero + continue-watching shelf (PRD 2.2).
-             Scrollable + min-height-locked to the viewport: the hero centres when short, scrolls (never
-             clips the title) when the recents shelf makes it tall. -->
-        <!-- light-first empty / welcome state (over Mica). Two layouts (design 2.2): a recents-forward
-             "Continue watching" view when there are recents, and a centred first-run hero when there aren't. -->
-        <Grid x:Name="WelcomeCard">
-
-            <!-- FIRST RUN / no recents: centred hero. Scrollable + min-height-locked to the viewport so the
-                 hero centres when the window is tall and scrolls (never clips) when it is short. -->
-            <ScrollViewer x:Name="WelcomeFirstRun" Visibility="Collapsed"
-                          VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" ZoomMode="Disabled">
-                <Grid MinHeight="{Binding ViewportHeight, ElementName=WelcomeFirstRun}">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="13" Padding="24">
-                    <Border Width="52" Height="52" CornerRadius="14" HorizontalAlignment="Center">
-                        <Border.Background>
-                            <LinearGradientBrush StartPoint="0.1,0" EndPoint="0.9,1">
-                                <GradientStop Color="#15A89D" Offset="0" />
-                                <GradientStop Color="#0A655F" Offset="1" />
-                            </LinearGradientBrush>
-                        </Border.Background>
-                        <Viewbox Margin="11,15">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="OK" FontFamily="Segoe UI" FontSize="36" FontWeight="Bold" Foreground="White" LineHeight="36" />
-                                <Path Fill="White" Stretch="Fill" Width="15" Height="22" Margin="3,1,0,0"
-                                      VerticalAlignment="Center" Data="M0,0 L0,22 L15,11 Z" />
-                            </StackPanel>
-                        </Viewbox>
-                    </Border>
-                    <TextBlock Text="Welcome to OK Player" FontSize="17" FontWeight="SemiBold"
-                               Foreground="{ThemeResource TextFillColorPrimaryBrush}" HorizontalAlignment="Center" />
-                    <Grid Width="280" HorizontalAlignment="Center" Background="Transparent" Tapped="OnWelcomeOpenTapped">
-                        <Rectangle RadiusX="10" RadiusY="10" StrokeThickness="1.5" StrokeDashArray="4,3"
-                                   Stroke="{ThemeResource TextFillColorTertiaryBrush}" Fill="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
-                        <StackPanel Padding="16" Spacing="4" HorizontalAlignment="Center">
-                            <TextBlock Text="Open file&#x2026;" Foreground="{ThemeResource OkAccentTextBrush}" FontSize="12.5"
-                                       FontWeight="SemiBold" HorizontalAlignment="Center" />
-                            <TextBlock Text="or drop a file, folder, or link" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                       FontSize="11" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Grid>
-                </StackPanel>
-                </Grid>
-            </ScrollViewer>
-
-            <!-- VARIATION A / has recents: recents-forward, left-aligned, footer pinned bottom -->
-            <Grid x:Name="WelcomeVariationA" Visibility="Collapsed" RowDefinitions="*,Auto">
-                <ScrollViewer x:Name="VariationAScroll" Grid.Row="0" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollMode="Disabled" ZoomMode="Disabled"
-                              SizeChanged="OnRecentsViewportSizeChanged">
-                    <Grid MinHeight="{Binding ViewportHeight, ElementName=VariationAScroll}">
-                    <StackPanel MaxWidth="920" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="44,36">
-                        <TextBlock x:Name="ContinueHeader" Text="Continue watching" FontSize="30" FontWeight="SemiBold" CharacterSpacing="-15"
-                                   Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                        <TextBlock Text="Pick up where you left off &#x2014; or open something new." FontSize="13.5" Margin="0,6,0,0"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-
-                        <!-- recents row: show as many cards as fit the available width (no horizontal scroll —
-                             the design's elegance bar). Older files stay reachable via History. The
-                             visible count is recomputed from the viewport width in OnRecentsViewportSizeChanged
-                             (not this row's own width, which is content-sized and can't grow back once shrunk). -->
-                        <Grid x:Name="RecentsRow" Margin="0,22,0,0">
-                            <ItemsControl ItemsSource="{x:Bind VisibleRecents}">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="14" /></ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
+        <!-- One full-window drop target. Only the middle section scrolls at large text sizes. -->
+        <Grid x:Name="WelcomeCard" RowDefinitions="*,Auto" Margin="0,42,0,0">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" ZoomMode="Disabled"
+                          x:Name="WelcomeScroll">
+                <Grid MinHeight="{Binding ViewportHeight, ElementName=WelcomeScroll}">
+                    <StackPanel x:Name="WelcomeContent" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="16">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                            <TextBlock x:Name="ContinueHeader" Style="{StaticResource OkPageTitleTextStyle}"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Click="OnHistoryClick" AutomationProperties.AutomationId="OpenHistory" AutomationProperties.Name="History"
+                                    Padding="12,7" CornerRadius="6">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE81C;" FontSize="15" />
+                                    <TextBlock Text="History" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <Image x:Name="WelcomeFirstRun" Source="ms-appx:///Assets/WelcomeIcon.png" Width="72"
+                               HorizontalAlignment="Center" Stretch="Uniform" />
+                        <Grid x:Name="WelcomeShelf" Visibility="Collapsed" ColumnDefinitions="Auto,*">
+                            <Button x:Name="LeadCard" Click="OnRecentClick" Tag="{Binding Path}"
+                                    AutomationProperties.AutomationId="ContinuePrimary" AutomationProperties.Name="{Binding AccessibleName}"
+                                    ToolTipService.ToolTip="{Binding Title}" HorizontalContentAlignment="Stretch"
+                                    VerticalContentAlignment="Stretch" CornerRadius="10" BorderThickness="0" Padding="0">
+                                <Grid CornerRadius="10">
+                                    <Border Background="{Binding PlaceholderGradient}" />
+                                    <Image Source="{Binding Poster}" Stretch="UniformToFill" />
+                                    <Border>
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                <GradientStop Offset="0.2" Color="#00000000" />
+                                                <GradientStop Offset="0.72" Color="#85000000" />
+                                                <GradientStop Offset="1" Color="#EA000000" />
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                    </Border>
+                                    <Grid x:Name="LeadCaption" VerticalAlignment="Bottom" ColumnDefinitions="Auto,*" ColumnSpacing="12" Padding="18">
+                                        <Border x:Name="LeadPlay" Width="40" Height="40" CornerRadius="20" Background="White">
+                                            <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="Black" Margin="2,0,0,0" />
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock x:Name="LeadTitle" Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Foreground="White" />
+                                            <TextBlock Text="{Binding TimeLeft}" FontSize="12" Foreground="White" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Grid Height="4" VerticalAlignment="Bottom" Background="#60FFFFFF">
+                                        <Border Background="{ThemeResource OkSeekFillBrush}">
+                                            <Border.RenderTransform><ScaleTransform x:Name="LeadProgress" /></Border.RenderTransform>
+                                        </Border>
+                                    </Grid>
+                                </Grid>
+                            </Button>
+                            <ItemsControl Grid.Column="1" x:Name="SecondaryCards" VerticalAlignment="Center" HorizontalContentAlignment="Stretch">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:RecentEntry">
-                                        <Button Click="OnRecentClick" Tag="{x:Bind Path}" Width="194" Padding="0"
-                                                Background="Transparent" BorderThickness="0" HorizontalContentAlignment="Stretch">
-                                            <StackPanel Spacing="7">
-                                                <Border Height="110" CornerRadius="8">
-                                                    <Grid>
-                                                        <Border Background="{x:Bind PlaceholderGradient}" />
-                                                        <Image Source="{x:Bind Poster, Mode=OneWay}" Stretch="UniformToFill" />
-                                                        <Grid VerticalAlignment="Bottom" Height="4" Background="#4DFFFFFF">
-                                                            <Border HorizontalAlignment="Left" Background="{ThemeResource OkSeekFillBrush}" Width="{x:Bind ProgressFillWidth}" />
-                                                        </Grid>
-                                                        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,7,9"
-                                                                CornerRadius="5" Padding="6,2" Background="#80000000">
-                                                            <TextBlock Text="{x:Bind TimeLeft}" FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                                        <Button Click="OnRecentClick" Tag="{x:Bind Path}" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="ContinueSecondary"
+                                                ToolTipService.ToolTip="{x:Bind Title}" AutomationProperties.Name="{x:Bind AccessibleName}"
+                                                Margin="{x:Bind Inset, Mode=OneWay}" HorizontalContentAlignment="Stretch"
+                                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                                CornerRadius="8" BorderThickness="0" Padding="0">
+                                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                                                <Grid CornerRadius="8" Width="{x:Bind FrameWidth, Mode=OneWay}" Height="{x:Bind FrameHeight, Mode=OneWay}">
+                                                    <Border Background="{x:Bind PlaceholderGradient}" />
+                                                    <Image Source="{x:Bind Poster, Mode=OneWay}" Stretch="UniformToFill" />
+                                                    <Grid VerticalAlignment="Bottom" Height="3" Background="#60FFFFFF">
+                                                        <Border Background="{ThemeResource OkSeekFillBrush}">
+                                                            <Border.RenderTransform><ScaleTransform ScaleX="{x:Bind Progress}" /></Border.RenderTransform>
                                                         </Border>
                                                     </Grid>
-                                                </Border>
-                                                <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="Medium" MaxLines="1"
-                                                           TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                                           ToolTipService.ToolTip="{x:Bind Title}" />
-                                                <TextBlock Text="{x:Bind Meta}" FontSize="11.5" Margin="0,-3,0,0"
-                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                            </StackPanel>
+                                                </Grid>
+                                                <StackPanel Grid.Column="1" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" FontSize="{x:Bind TitleSize, Mode=OneWay}"
+                                                               TextWrapping="Wrap" MaxLines="{x:Bind TitleLines, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{x:Bind TimeLeft}" FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+                                            </Grid>
                                         </Button>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
                         </Grid>
-                        <!-- recents that don't fit the row, opened in a flyout so every recent file stays
-                             reachable without a horizontal scrollbar (a full History view is separate work) -->
-                        <Button x:Name="MoreRecentsLink" Visibility="Collapsed" Margin="2,7,0,0" Padding="4,2"
-                                Background="Transparent" BorderThickness="0">
-                            <TextBlock x:Name="MoreRecentsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                            <Button.Flyout>
-                                <Flyout Placement="Top">
-                                    <StackPanel Width="300">
-                                        <TextBlock Text="MORE TO CONTINUE" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
-                                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,6" />
-                                        <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl ItemsSource="{x:Bind OverflowRecents}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate x:DataType="vm:RecentEntry">
-                                                        <Button Click="OnRecentClick" Tag="{x:Bind Path}" Style="{StaticResource OkSwitcherRowStyle}"
-                                                                HorizontalContentAlignment="Stretch">
-                                                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                                                                <TextBlock Grid.Column="0" Text="{x:Bind Title}" MaxLines="1" TextTrimming="CharacterEllipsis"
-                                                                           ToolTipService.ToolTip="{x:Bind Title}" />
-                                                                <TextBlock Grid.Column="1" Text="{x:Bind TimeLeft}" FontSize="11"
-                                                                           Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center" />
-                                                            </Grid>
-                                                        </Button>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </ScrollViewer>
-                                    </StackPanel>
-                                </Flyout>
-                            </Button.Flyout>
-                        </Button>
-
-                        <!-- actions + drop zone -->
-                        <Grid Margin="0,26,0,0" ColumnDefinitions="Auto,*" ColumnSpacing="14">
-                            <StackPanel Grid.Column="0" Spacing="9" VerticalAlignment="Center">
-                                <Button Click="OnWelcomeOpenClick" Background="{ThemeResource OkAccentBrush}" Foreground="White"
-                                        CornerRadius="7" Padding="20,11" BorderThickness="0">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <FontIcon Glyph="&#xE8B7;" FontSize="15" Foreground="White" />
-                                        <TextBlock Text="Open file&#x2026;" FontSize="13" FontWeight="SemiBold" />
-                                    </StackPanel>
-                                </Button>
-                                <Button Click="OnOpenUrlClick" Background="{ThemeResource OkSubtleFillStrongBrush}"
-                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" CornerRadius="7" Padding="18,10"
-                                        BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" HorizontalContentAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <FontIcon Glyph="&#xE71B;" FontSize="14" />
-                                        <TextBlock Text="Open URL&#x2026;" FontSize="12.5" FontWeight="SemiBold" />
-                                    </StackPanel>
-                                </Button>
-                            </StackPanel>
-                            <Grid Grid.Column="1" Background="Transparent" Tapped="OnWelcomeOpenTapped" MinHeight="92">
-                                <Rectangle RadiusX="9" RadiusY="9" StrokeThickness="1.5" StrokeDashArray="4,3"
-                                           Stroke="{ThemeResource TextFillColorTertiaryBrush}" Fill="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
-                                    <FontIcon Glyph="&#xE898;" FontSize="22" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                    <TextBlock Text="Drop a video, folder, or link" FontSize="12.5"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10">
+                            <Button Click="OnWelcomeOpenClick" Style="{StaticResource AccentButtonStyle}" Padding="14,8"
+                                    AutomationProperties.AutomationId="OpenFile" AutomationProperties.Name="Open File" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE8B7;" FontSize="15" />
+                                    <TextBlock Text="Open File" FontWeight="SemiBold" />
                                 </StackPanel>
-                            </Grid>
+                            </Button>
+                            <Button Grid.Column="1" Click="OnOpenUrlClick" Padding="14,8" AutomationProperties.AutomationId="OpenUrl" AutomationProperties.Name="Open URL">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE71B;" FontSize="15" />
+                                    <TextBlock Text="Open URL" />
+                                </StackPanel>
+                            </Button>
+                            <TextBlock Grid.Column="2" x:Name="DropHint" Text="or drop a file, folder or link"
+                                       VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis"
+                                       Style="{StaticResource OkSmallTextStyle}" />
                         </Grid>
                     </StackPanel>
-                    </Grid>
-                </ScrollViewer>
-
-                <!-- footer -->
-                <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
-                      ColumnDefinitions="Auto,*,Auto">
-                    <Button Grid.Column="0" Click="OnHistoryClick" Background="Transparent" BorderThickness="0" Padding="2,4"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE81C;" FontSize="13" />
-                            <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
-                        </StackPanel>
-                    </Button>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
-                        <TextBlock Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                    </StackPanel>
-                    <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">
-                        <FontIcon Glyph="&#xE713;" FontSize="15" />
-                    </Button>
                 </Grid>
+            </ScrollViewer>
+            <Grid Grid.Row="1" Padding="16,0" ColumnDefinitions="*,Auto">
+                <Button Click="OnPrivacyClick" ToolTipService.ToolTip="Toggle private session" Background="Transparent" BorderThickness="0" Padding="6,5">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon x:Name="PrivacyIcon" Glyph="&#xE81C;" FontSize="14" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                        <TextBlock x:Name="PrivacyLabel" Text="Recording history" Style="{StaticResource OkSmallTextStyle}" />
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="1" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="8"
+                        ToolTipService.ToolTip="Settings" AutomationProperties.Name="Settings">
+                    <FontIcon Glyph="&#xE713;" FontSize="16" />
+                </Button>
             </Grid>
 
             <!-- Engine-unavailable notice (#653): the machine has no usable OpenGL / WGL_NV_DX_interop, so
                  video output cannot initialise. The welcome shell stays fully usable; this states why
                  playback won't work instead of the app crashing or going silently video-less. -->
             <InfoBar x:Name="EngineNotice" IsOpen="False" Severity="Warning" IsClosable="True"
-                     VerticalAlignment="Top" HorizontalAlignment="Stretch" Margin="16,52,16,0"
+                     VerticalAlignment="Top" HorizontalAlignment="Stretch" Margin="16,4,16,0"
                      Title="Video output is unavailable on this machine" />
         </Grid>
 
-        <!-- ===== History surface: third idle-canvas state (over Mica), opened from the welcome footer / H ===== -->
+        <!-- ===== History surface: third idle-canvas state (over Mica), opened from Welcome / H ===== -->
         <views:HistoryView x:Name="HistorySurface" Visibility="Collapsed" />
 
         <!-- ===== top chrome: drag region + scrim/title (fade) + custom caption buttons ===== -->
         <!-- TitleChrome is the SetTitleBar drag region and the caption host (kept opacity 1); the scrim+title
              fade independently via TitleChromeFade so the caption buttons stay legible on the welcome shell. -->
-        <Grid x:Name="TitleChrome" VerticalAlignment="Top" Height="42">
+        <Grid x:Name="TitleChrome" VerticalAlignment="Top" Height="42" Canvas.ZIndex="1">
+            <StackPanel x:Name="WindowBrand" Orientation="Horizontal" Spacing="6" IsHitTestVisible="False"
+                        Margin="12,0" VerticalAlignment="Center">
+                <Image Source="ms-appx:///Assets/WelcomeIcon.png" Width="20" Height="20" />
+                <TextBlock Text="OK Player" Style="{StaticResource OkBodyStrongTextStyle}" VerticalAlignment="Center" />
+            </StackPanel>
             <Grid x:Name="TitleChromeFade" Opacity="0" IsHitTestVisible="False">
                 <Grid.RenderTransform><TranslateTransform x:Name="TitleTransform" Y="-10" /></Grid.RenderTransform>
                 <Border Background="{StaticResource OkTopScrimBrush}" />
-                <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center" Margin="14,0">
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9" VerticalAlignment="Center" Margin="14,0,144,0">
                     <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="#E6FFFFFF" />
-                    <TextBlock x:Name="TitleText" Text="{x:Bind Vm.MediaTitle, Mode=OneWay}"
+                    <TextBlock x:Name="TitleText" Grid.Column="1" TextTrimming="CharacterEllipsis" Text="{x:Bind Vm.MediaTitle, Mode=OneWay}"
                                Foreground="#F2FFFFFF" FontSize="12.5" FontWeight="Medium" VerticalAlignment="Center" />
-                </StackPanel>
+                </Grid>
             </Grid>
             <!-- The window drag region: the top bar minus the right caption strip (3×46px). Passed to SetTitleBar.
                  Reserving the strip keeps the caption buttons OUTSIDE the drag element so they reliably receive
@@ -540,222 +495,187 @@
             <Border VerticalAlignment="Bottom" Height="220" IsHitTestVisible="False"
                     Background="{StaticResource OkBottomScrimBrush}" />
 
-            <!-- OSC pill — one unified row (play · timeline · time · volume · speed · subs · audio · chapters · shot · fs · …) -->
-            <Border VerticalAlignment="Bottom" Margin="16,0,16,18" Padding="18,11" CornerRadius="18"
-                    Background="#C8161619" BorderThickness="0,1,0,0" BorderBrush="#24FFFFFF">
-                <Border.Shadow><ThemeShadow /></Border.Shadow>
-                <Grid ColumnSpacing="16" VerticalAlignment="Center">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" /> <!-- play -->
-                        <ColumnDefinition Width="Auto" /> <!-- prev -->
-                        <ColumnDefinition Width="Auto" /> <!-- next -->
-                        <ColumnDefinition Width="Auto" /> <!-- elapsed -->
-                        <ColumnDefinition Width="*" />    <!-- seekbar -->
-                        <ColumnDefinition Width="Auto" /> <!-- total -->
-                        <ColumnDefinition Width="Auto" /> <!-- volume -->
-                        <ColumnDefinition Width="Auto" /> <!-- speed -->
-                        <ColumnDefinition Width="Auto" /> <!-- subs -->
-                        <ColumnDefinition Width="Auto" /> <!-- audio -->
-                        <ColumnDefinition Width="Auto" /> <!-- chapters -->
-                        <ColumnDefinition Width="Auto" /> <!-- screenshot -->
-                        <ColumnDefinition Width="Auto" /> <!-- fullscreen -->
-                        <ColumnDefinition Width="Auto" /> <!-- overflow -->
-                    </Grid.ColumnDefinitions>
+            <Border x:Name="Transport" VerticalAlignment="Bottom" Margin="10,0,10,10" Padding="10,6"
+                    CornerRadius="14" Background="#DB15161A" BorderThickness="0,1,0,0" BorderBrush="#30FFFFFF">
+                <Grid RowDefinitions="Auto,Auto" RowSpacing="4">
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Margin="6,0" MinHeight="22">
+                        <TextBlock Grid.Column="0" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" VerticalAlignment="Center"
+                                   FontFamily="{StaticResource OkMonoFontFamily}" Foreground="#D9FFFFFF" FontSize="12" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
 
-                    <Button Grid.Column="0" x:Name="PlayButton" Style="{StaticResource OkOscSvgButtonStyle}"
-                            Click="OnPlayClick" ToolTipService.ToolTip="Play / Pause (Space)">
-                        <FontIcon Glyph="{x:Bind Vm.PlayPauseGlyph, Mode=OneWay}" FontSize="22" Foreground="White" />
-                    </Button>
-                    <Button Grid.Column="1" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnPrevClick" ToolTipService.ToolTip="Previous chapter">
-                        <FontIcon Glyph="&#xE892;" FontSize="17" Foreground="White" />
-                    </Button>
-                    <Button Grid.Column="2" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnNextClick" ToolTipService.ToolTip="Next chapter">
-                        <FontIcon Glyph="&#xE893;" FontSize="17" Foreground="White" />
-                    </Button>
-                    <TextBlock Grid.Column="3" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
+                        <ctl:SeekBar x:Name="Seek" Grid.Column="1" VerticalAlignment="Center"
+                                     Fraction="{x:Bind Vm.PositionFraction, Mode=OneWay}"
+                                     Buffered="{x:Bind Vm.BufferedFraction, Mode=OneWay}"
+                                     Chapters="{x:Bind Vm.ChapterFractions, Mode=OneWay}"
+                                     CurrentChapter="{x:Bind Vm.CurrentChapterIndex, Mode=OneWay}"
+                                     AbLoopA="{x:Bind Vm.AbLoopAFraction, Mode=OneWay}"
+                                     AbLoopB="{x:Bind Vm.AbLoopBFraction, Mode=OneWay}" />
 
-                    <ctl:SeekBar x:Name="Seek" Grid.Column="4" VerticalAlignment="Center"
-                                 Fraction="{x:Bind Vm.PositionFraction, Mode=OneWay}"
-                                 Buffered="{x:Bind Vm.BufferedFraction, Mode=OneWay}"
-                                 Chapters="{x:Bind Vm.ChapterFractions, Mode=OneWay}"
-                                 CurrentChapter="{x:Bind Vm.CurrentChapterIndex, Mode=OneWay}"
-                                 AbLoopA="{x:Bind Vm.AbLoopAFraction, Mode=OneWay}"
-                                 AbLoopB="{x:Bind Vm.AbLoopBFraction, Mode=OneWay}" />
+                        <TextBlock Grid.Column="2" Text="{x:Bind Vm.TrailingTimeText, Mode=OneWay}" VerticalAlignment="Center"
+                                   FontFamily="{StaticResource OkMonoFontFamily}" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12" FontWeight="Medium"
+                                   Tapped="OnTrailingTimeTapped" />
+                    </Grid>
+                    <Grid Grid.Row="1" ColumnDefinitions="*,Auto,*">
+                        <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Left">
+                            <views:VolumeControl x:Name="VolumeCtl" Width="40" VerticalAlignment="Center" />
 
-                    <TextBlock Grid.Column="5" Text="{x:Bind Vm.TrailingTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
-                               Tapped="OnTrailingTimeTapped" />
-
-                    <!-- volume: mute icon + inline bar + readout (scroll to adjust, click % to type; boost reads amber) -->
-                    <!-- volume: resting icon + level wick; hover/focus floats the full slider capsule (design v3) -->
-                    <views:VolumeControl x:Name="VolumeCtl" Grid.Column="6" VerticalAlignment="Center" Margin="3,0" />
-
-                    <!-- speed chip -->
-                    <Button Grid.Column="7" x:Name="SpeedChip" Style="{StaticResource OkSpeedChipStyle}"
-                            Content="{x:Bind Vm.SpeedText, Mode=OneWay}" ToolTipService.ToolTip="Playback speed">
-                        <Button.Flyout>
-                            <Flyout x:Name="SpeedFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}" Placement="Top">
-                                <StackPanel Width="120">
-                                    <TextBlock Text="Speed" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="0.5"  Content="0.5&#x00D7;"  Click="OnSpeedStepClick" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="0.75" Content="0.75&#x00D7;" Click="OnSpeedStepClick" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.0"  Content="1.0&#x00D7;"  Click="OnSpeedStepClick" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.25" Content="1.25&#x00D7;" Click="OnSpeedStepClick" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.5"  Content="1.5&#x00D7;"  Click="OnSpeedStepClick" />
-                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="2.0"  Content="2.0&#x00D7;"  Click="OnSpeedStepClick" />
-                                </StackPanel>
-                            </Flyout>
-                        </Button.Flyout>
-                    </Button>
-
-                    <Button Grid.Column="8" Style="{StaticResource OkOscSvgButtonStyle}" AllowFocusOnInteraction="True"
-                            ToolTipService.ToolTip="Subtitles">
-                        <FontIcon Glyph="&#xE7F0;" FontSize="19" Foreground="White" />
-                        <Button.Flyout>
-                            <Flyout x:Name="SubtitleFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}"
-                                    Placement="Top" ShowMode="Standard" Opened="OnSubtitleFlyoutOpened" Closed="OnSubtitleFlyoutClosed">
-                                <Grid x:Name="SubtitleFlyoutRoot" Width="286" RowSpacing="0">
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="*" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-
-                                    <TextBlock Grid.Row="0" Text="Subtitles" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
-
-                                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                                  HorizontalScrollMode="Disabled" Padding="0,0,3,0">
+                            <!-- speed chip -->
+                            <Button Width="52" Height="32" x:Name="SpeedChip" Style="{StaticResource OkSpeedChipStyle}"
+                                    Content="{x:Bind Vm.SpeedText, Mode=OneWay}" ToolTipService.ToolTip="Playback speed">
+                                <Button.Flyout>
+                                    <Flyout x:Name="SpeedFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}" Placement="Top">
+                                        <StackPanel Width="120">
+                                            <TextBlock Text="Speed" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="0.5"  Content="0.5&#x00D7;"  Click="OnSpeedStepClick" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="0.75" Content="0.75&#x00D7;" Click="OnSpeedStepClick" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.0"  Content="1.0&#x00D7;"  Click="OnSpeedStepClick" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.25" Content="1.25&#x00D7;" Click="OnSpeedStepClick" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="1.5"  Content="1.5&#x00D7;"  Click="OnSpeedStepClick" />
+                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Tag="2.0"  Content="2.0&#x00D7;"  Click="OnSpeedStepClick" />
+                                        </StackPanel>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2">
+                            <Button x:Name="PreviousButton" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnPrevClick"
+                                    ToolTipService.ToolTip="Previous chapter" AutomationProperties.Name="Previous chapter">
+                                <FontIcon Glyph="&#xE892;" FontSize="17" Foreground="White" />
+                            </Button>
+                            <Button x:Name="PlayButton" Width="48" Height="44" CornerRadius="22" Padding="0"
+                                    Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                                    AllowFocusOnInteraction="False" Click="OnPlayClick" AutomationProperties.Name="Play or pause">
+                                <FontIcon Glyph="{x:Bind Vm.PlayPauseGlyph, Mode=OneWay}" FontSize="21" />
+                            </Button>
+                            <Button x:Name="NextButton" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnNextClick"
+                                    ToolTipService.ToolTip="Next chapter" AutomationProperties.Name="Next chapter">
+                                <FontIcon Glyph="&#xE893;" FontSize="17" Foreground="White" />
+                            </Button>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button x:Name="SubtitlesButton" AutomationProperties.Name="Subtitles" Style="{StaticResource OkOscSvgButtonStyle}" AllowFocusOnInteraction="True"
+                                    ToolTipService.ToolTip="Subtitles">
+                                <FontIcon Glyph="&#xE7F0;" FontSize="19" Foreground="White" />
+                                <Button.Flyout>
+                                    <Flyout x:Name="SubtitleFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}"
+                                            Placement="Top" ShowMode="Standard" Opened="OnSubtitleFlyoutOpened" Closed="OnSubtitleFlyoutClosed">
+                                        <ScrollViewer x:Name="SubtitleFlyoutRoot" Width="286" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
                                         <StackPanel>
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Off" Click="OnSubtitleOffClick" />
-                                            <ItemsControl ItemsSource="{x:Bind Vm.SubtitleTracks, Mode=OneWay}">
+
+                                            <TextBlock Grid.Row="0" Text="Subtitles" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
+
+                                                <StackPanel>
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Off" Click="OnSubtitleOffClick" />
+                                                    <ItemsControl ItemsSource="{x:Bind Vm.SubtitleTracks, Mode=OneWay}">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate x:DataType="vm:TrackInfo">
+                                                                <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnSubtitleTrackClick" />
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                    <!-- Secondary subtitle (a second caption shown at once, top of frame) — only when the file has 2+ tracks -->
+                                                    <StackPanel Visibility="{x:Bind Vm.SecondarySubtitleVisibility, Mode=OneWay}">
+                                                        <Border Height="1" Margin="8,4" Background="{ThemeResource OkStrokeBrush}" />
+                                                        <TextBlock Text="Secondary subtitle" FontSize="11.5" FontWeight="SemiBold" CharacterSpacing="40"
+                                                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,4" />
+                                                        <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Off" Click="OnSecondarySubtitleOffClick" />
+                                                        <ItemsControl ItemsSource="{x:Bind Vm.SecondarySubtitleTracks, Mode=OneWay}">
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate x:DataType="vm:TrackInfo">
+                                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnSecondarySubtitleTrackClick" />
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </StackPanel>
+                                                </StackPanel>
+
+                                            <StackPanel Grid.Row="2">
+                                                <Border Height="1" Margin="8,6,8,4" Background="{ThemeResource OkStrokeBrush}" />
+                                                <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Add subtitle file&#x2026;" Click="OnAddSubtitleFile" />
+                                                <!-- Direct entry beats nudging: type a value (e.g. 3000), Enter/blur applies it.
+                                                     Up/Down buttons nudge by 50 ms; PageUp/Down in the field nudges by 500 ms. -->
+                                                <StackPanel Orientation="Horizontal" Spacing="6" Margin="10,6,10,2">
+                                                    <TextBlock Text="Delay" VerticalAlignment="Center" MinWidth="40" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    <TextBox x:Name="SubDelayBox" Width="82" MinWidth="82" Padding="8,3" FontSize="12.5"
+                                                             HorizontalContentAlignment="Right" InputScope="Number"
+                                                             GotFocus="OnSubDelayTextGotFocus" LostFocus="OnSubDelayTextLostFocus"
+                                                             KeyDown="OnSubDelayTextKeyDown"
+                                                             ToolTipService.ToolTip="Subtitle delay in ms. Type a value, then press Enter or leave the field." />
+                                                    <TextBlock Text="ms" VerticalAlignment="Center" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayMinus"
+                                                            ToolTipService.ToolTip="Move subtitles earlier by 50 ms">
+                                                        <FontIcon Glyph="&#xE70D;" FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayPlus"
+                                                            ToolTipService.ToolTip="Move subtitles later by 50 ms">
+                                                        <FontIcon Glyph="&#xE70E;" FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayReset"
+                                                            ToolTipService.ToolTip="Reset delay to 0">
+                                                        <FontIcon Glyph="&#xE7A7;" FontSize="13" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    </Button>
+                                                </StackPanel>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="10,2,10,4">
+                                                    <TextBlock Text="Size" VerticalAlignment="Center" MinWidth="40" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="9,3" FontFamily="Segoe UI" FontSize="14" Content="-" Click="OnSubScaleMinus" />
+                                                    <TextBlock Text="{x:Bind Vm.SubScaleText, Mode=OneWay}" VerticalAlignment="Center" MinWidth="56" TextAlignment="Center"
+                                                               FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentTextBrush}" />
+                                                    <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="9,3" FontFamily="Segoe UI" FontSize="14" Content="+" Click="OnSubScalePlus" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </StackPanel>
+                                        </ScrollViewer>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+
+                            <Button x:Name="AudioButton" AutomationProperties.Name="Audio" Style="{StaticResource OkOscSvgButtonStyle}" ToolTipService.ToolTip="Audio">
+                                <FontIcon Glyph="&#xE8D6;" FontSize="19" Foreground="White" />
+                                <Button.Flyout>
+                                    <Flyout x:Name="AudioFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}" Placement="Top"
+                                            Opened="OnAudioFlyoutOpened">
+                                        <ScrollViewer x:Name="AudioFlyoutRoot" Width="272" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel>
+                                            <TextBlock Text="Audio" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
+                                            <ItemsControl ItemsSource="{x:Bind Vm.AudioTracks, Mode=OneWay}">
                                                 <ItemsControl.ItemTemplate>
                                                     <DataTemplate x:DataType="vm:TrackInfo">
-                                                        <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnSubtitleTrackClick" />
+                                                        <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnAudioTrackClick" />
                                                     </DataTemplate>
                                                 </ItemsControl.ItemTemplate>
                                             </ItemsControl>
-                                            <!-- Secondary subtitle (a second caption shown at once, top of frame) — only when the file has 2+ tracks -->
-                                            <StackPanel Visibility="{x:Bind Vm.SecondarySubtitleVisibility, Mode=OneWay}">
-                                                <Border Height="1" Margin="8,4" Background="{ThemeResource OkStrokeBrush}" />
-                                                <TextBlock Text="Secondary subtitle" FontSize="11.5" FontWeight="SemiBold" CharacterSpacing="40"
-                                                           Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,4" />
-                                                <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Off" Click="OnSecondarySubtitleOffClick" />
-                                                <ItemsControl ItemsSource="{x:Bind Vm.SecondarySubtitleTracks, Mode=OneWay}">
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate x:DataType="vm:TrackInfo">
-                                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnSecondarySubtitleTrackClick" />
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
-                                            </StackPanel>
+                                            <Border Height="1" Margin="8,4" Background="{ThemeResource OkStrokeBrush}" />
+                                            <TextBlock Text="Output device" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                                                       Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,4" />
+                                            <ItemsControl ItemsSource="{x:Bind Vm.AudioDevices, Mode=OneWay}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:AudioDevice">
+                                                        <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnAudioDeviceClick" />
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
                                         </StackPanel>
-                                    </ScrollViewer>
+                                        </ScrollViewer>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
 
-                                    <StackPanel Grid.Row="2">
-                                        <Border Height="1" Margin="8,6,8,4" Background="{ThemeResource OkStrokeBrush}" />
-                                        <Button Style="{StaticResource OkSwitcherRowStyle}" Content="Add subtitle file&#x2026;" Click="OnAddSubtitleFile" />
-                                        <!-- Auto-sync: transcribe ~10s at the current position and align the loaded track. Reserved
-                                             slot — wired once the Scribe clip-transcribe endpoint lands (Core aligner + clip extractor done). -->
-                                        <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
-                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Auto-sync subtitles&#x2026;  (soon)" />
-                                        <Button Style="{StaticResource OkSwitcherRowStyle}" IsEnabled="False"
-                                                Foreground="{ThemeResource OkAccentTextBrush}" Content="Generate subtitles&#x2026;  (Scribe)" />
-                                        <!-- Direct entry beats nudging: type a value (e.g. 3000), Enter/blur applies it.
-                                             Up/Down buttons nudge by 50 ms; PageUp/Down in the field nudges by 500 ms. -->
-                                        <StackPanel Orientation="Horizontal" Spacing="6" Margin="10,6,10,2">
-                                            <TextBlock Text="Delay" VerticalAlignment="Center" MinWidth="40" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            <TextBox x:Name="SubDelayBox" Width="82" MinWidth="82" Padding="8,3" FontSize="12.5"
-                                                     HorizontalContentAlignment="Right" InputScope="Number"
-                                                     GotFocus="OnSubDelayTextGotFocus" LostFocus="OnSubDelayTextLostFocus"
-                                                     KeyDown="OnSubDelayTextKeyDown"
-                                                     ToolTipService.ToolTip="Subtitle delay in ms. Type a value, then press Enter or leave the field." />
-                                            <TextBlock Text="ms" VerticalAlignment="Center" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayMinus"
-                                                    ToolTipService.ToolTip="Move subtitles earlier by 50 ms">
-                                                <FontIcon Glyph="&#xE70D;" FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            </Button>
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayPlus"
-                                                    ToolTipService.ToolTip="Move subtitles later by 50 ms">
-                                                <FontIcon Glyph="&#xE70E;" FontSize="12" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            </Button>
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="7,3" Click="OnSubDelayReset"
-                                                    ToolTipService.ToolTip="Reset delay to 0">
-                                                <FontIcon Glyph="&#xE7A7;" FontSize="13" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            </Button>
-                                        </StackPanel>
-                                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="10,2,10,4">
-                                            <TextBlock Text="Size" VerticalAlignment="Center" MinWidth="40" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="9,3" FontFamily="Segoe UI" FontSize="14" Content="-" Click="OnSubScaleMinus" />
-                                            <TextBlock Text="{x:Bind Vm.SubScaleText, Mode=OneWay}" VerticalAlignment="Center" MinWidth="56" TextAlignment="Center"
-                                                       FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentTextBrush}" />
-                                            <Button Style="{StaticResource OkSwitcherRowStyle}" Padding="9,3" FontFamily="Segoe UI" FontSize="14" Content="+" Click="OnSubScalePlus" />
-                                        </StackPanel>
-                                    </StackPanel>
-                                </Grid>
-                            </Flyout>
-                        </Button.Flyout>
-                    </Button>
-
-                    <Button Grid.Column="9" Style="{StaticResource OkOscSvgButtonStyle}" ToolTipService.ToolTip="Audio">
-                        <FontIcon Glyph="&#xE8D6;" FontSize="19" Foreground="White" />
-                        <Button.Flyout>
-                            <Flyout x:Name="AudioFlyout" FlyoutPresenterStyle="{StaticResource OkPopoverFlyoutStyle}" Placement="Top"
-                                    Opened="OnAudioFlyoutOpened">
-                                <StackPanel Width="272">
-                                    <TextBlock Text="Audio" Style="{StaticResource OkBodyStrongTextStyle}" Margin="6,4" />
-                                    <ItemsControl ItemsSource="{x:Bind Vm.AudioTracks, Mode=OneWay}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="vm:TrackInfo">
-                                                <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnAudioTrackClick" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                    <Border Height="1" Margin="8,4" Background="{ThemeResource OkStrokeBrush}" />
-                                    <TextBlock Text="OUTPUT DEVICE" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
-                                               Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,4" />
-                                    <ItemsControl ItemsSource="{x:Bind Vm.AudioDevices, Mode=OneWay}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="vm:AudioDevice">
-                                                <Button Style="{StaticResource OkSwitcherRowStyle}" Content="{x:Bind Label}" Click="OnAudioDeviceClick" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </StackPanel>
-                            </Flyout>
-                        </Button.Flyout>
-                    </Button>
-
-                    <Button Grid.Column="10" x:Name="ChaptersButton" Style="{StaticResource OkOscSvgButtonStyle}"
-                            Click="OnChaptersClick" ToolTipService.ToolTip="Chapters (C)">
-                        <FontIcon Glyph="&#xE8FD;" FontSize="19" Foreground="White" />
-                    </Button>
-                    <Button Grid.Column="11" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnScreenshotClick" ToolTipService.ToolTip="Screenshot (S)">
-                        <FontIcon Glyph="&#xE722;" FontSize="19" Foreground="White" />
-                    </Button>
-                    <Button Grid.Column="12" x:Name="FullscreenButton" Style="{StaticResource OkOscSvgButtonStyle}"
-                            Click="OnFullscreenClick" ToolTipService.ToolTip="Fullscreen (F)">
-                        <FontIcon Glyph="&#xE740;" FontSize="19" Foreground="White" />
-                    </Button>
-                    <Button Grid.Column="13" Style="{StaticResource OkOscSvgButtonStyle}" ToolTipService.ToolTip="More">
-                        <FontIcon Glyph="&#xE712;" FontSize="19" Foreground="White" />
-                        <Button.Flyout>
-                            <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
-                                <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu" />
-                                <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
-                                <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
-                                <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
-                                <MenuFlyoutSeparator />
-                                <MenuFlyoutItem Text="Screenshot with subtitles" Click="OnScreenshotWithSubsClick" />
-                                <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
-                                <MenuFlyoutSeparator />
-                                <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
-                                <MenuFlyoutItem Text="Mini player" Click="OnMiniPlayerClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
-                                <MenuFlyoutItem Text="Media info&#x2026;" Click="OnMediaInfoClick" />
-                                <MenuFlyoutItem Text="Settings&#x2026;" Click="OnSettingsClick" />
-                            </MenuFlyout>
-                        </Button.Flyout>
-                    </Button>
+                            <Button AutomationProperties.Name="Chapters and Up Next" x:Name="ChaptersButton" Style="{StaticResource OkOscSvgButtonStyle}"
+                                    Click="OnChaptersClick" ToolTipService.ToolTip="Chapters and Up Next">
+                                <FontIcon Glyph="&#xE8FD;" FontSize="19" Foreground="White" />
+                            </Button>
+                            <Button x:Name="CaptureButton" AutomationProperties.Name="Screenshot" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnScreenshotClick" ToolTipService.ToolTip="Screenshot">
+                                <FontIcon Glyph="&#xE722;" FontSize="19" Foreground="White" />
+                            </Button>
+                            <Button AutomationProperties.Name="Fullscreen" x:Name="FullscreenButton" Style="{StaticResource OkOscSvgButtonStyle}"
+                                    Click="OnFullscreenClick" ToolTipService.ToolTip="Fullscreen">
+                                <FontIcon Glyph="&#xE740;" FontSize="19" Foreground="White" />
+                            </Button>
+                            <Button x:Name="MoreButton" Style="{StaticResource OkOscSvgButtonStyle}" Click="OnMoreClick"
+                                    ToolTipService.ToolTip="More" AutomationProperties.Name="More">
+                                <FontIcon Glyph="&#xE712;" FontSize="19" Foreground="White" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                 </Grid>
             </Border>
         </Grid>
@@ -789,33 +709,35 @@
         <!-- ===== right-docked Chapters / Up Next panel (slide-in Mica, design band 6) ===== -->
         <!-- inset as a floating card: clear of the window caption buttons (top) and the OSC (bottom), so the
              translucent panel never overlaps those controls (no double-close, no controls bleeding through) -->
-        <Grid x:Name="ChaptersPanel" HorizontalAlignment="Right" Width="316" Opacity="0" Visibility="Collapsed"
-              Margin="0,44,0,80" CornerRadius="12,0,0,12"
-              Background="{ThemeResource OkPanelOverVideoBrush}" BorderThickness="1,1,0,1" BorderBrush="{ThemeResource OkStrokeBrush}"
-              RowDefinitions="Auto,Auto,*,Auto">
-            <Grid.RenderTransform><TranslateTransform x:Name="PanelTransform" X="316" /></Grid.RenderTransform>
-
-            <!-- segmented header (Chapters | Up Next) + close -->
-            <Grid Grid.Row="0" Padding="14,14,8,6" ColumnDefinitions="*,Auto">
-                <Border Background="#14000000" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
-                    <StackPanel Orientation="Horizontal">
-                        <Border x:Name="ChaptersTab" CornerRadius="6" Tapped="OnChaptersTab">
-                            <TextBlock x:Name="ChaptersTabText" Text="Chapters" FontSize="12.5" FontWeight="SemiBold" Padding="16,6" />
-                        </Border>
-                        <Border x:Name="UpNextTab" CornerRadius="6" Tapped="OnUpNextTab">
-                            <TextBlock x:Name="UpNextTabText" Text="Up Next" FontSize="12.5" FontWeight="SemiBold" Padding="16,6" />
-                        </Border>
-                    </StackPanel>
-                </Border>
-                <Button Grid.Column="1" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
-                        Foreground="{ThemeResource OkTextSecondaryBrush}" Click="OnChaptersClick" ToolTipService.ToolTip="Close" />
+        <Grid x:Name="ChaptersPanel" HorizontalAlignment="Right" Width="368" Opacity="0" Visibility="Collapsed"
+              Margin="12,46,12,104" CornerRadius="12"
+              Background="{ThemeResource OkPanelOverVideoBrush}" BorderThickness="1" BorderBrush="{ThemeResource OkCardStrokeBrush}"
+              RowDefinitions="Auto,Auto,*">
+            <Grid.RenderTransform><TranslateTransform x:Name="PanelTransform" X="384" /></Grid.RenderTransform>
+            <Grid Padding="12,10,10,6" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="4">
+                    <ToggleButton x:Name="ChaptersTab" Content="Chapters" HorizontalAlignment="Stretch" Click="OnChaptersTab"
+                                  AutomationProperties.AutomationId="ChaptersTab" />
+                    <ToggleButton Grid.Column="1" x:Name="UpNextTab" Content="Up Next" HorizontalAlignment="Stretch" Click="OnUpNextTab"
+                                  AutomationProperties.AutomationId="UpNextTab" />
+                </Grid>
+                <Button Grid.Column="1" Padding="8" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Close panel"
+                        Click="OnChaptersClick" ToolTipService.ToolTip="Close">
+                    <FontIcon Glyph="&#xE711;" FontSize="13" />
+                </Button>
             </Grid>
 
-            <TextBlock x:Name="ChaptersSectionHeader" Grid.Row="1" Text="CHAPTERS" Margin="20,6,0,4"
-                       FontSize="11" FontWeight="SemiBold" CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            <TextBlock x:Name="ChaptersSectionHeader" Grid.Row="1" Margin="18,4,0,6" Style="{StaticResource OkSmallTextStyle}" />
 
-            <ListView x:Name="ChapterList" Grid.Row="2" SelectionMode="Single" Padding="8,0"
+            <ListView x:Name="ChapterList" Grid.Row="2" SelectionMode="Single" Padding="6,0,6,6"
                       ItemsSource="{x:Bind Vm.Chapters, Mode=OneWay}" SelectionChanged="OnChapterSelectionChanged">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="8,2" />
+                        <Setter Property="CornerRadius" Value="6" />
+                    </Style>
+                </ListView.ItemContainerStyle>
                 <ListView.Resources>
                     <StaticResource x:Key="ListViewItemBackgroundSelected" ResourceKey="OkAccentListSelectedBrush" />
                     <StaticResource x:Key="ListViewItemBackgroundSelectedPointerOver" ResourceKey="OkAccentListSelectedHoverBrush" />
@@ -823,18 +745,20 @@
                 </ListView.Resources>
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="vm:ChapterInfo">
-                        <Grid Padding="0,5" ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="10">
-                            <Border Grid.Column="0" Width="3" CornerRadius="2" Height="34"
+                        <Grid MinHeight="68" ColumnDefinitions="Auto,*,Auto" AutomationProperties.Name="{x:Bind AccessibleName}">
+                            <Border Width="3" CornerRadius="2" Height="36" HorizontalAlignment="Left" Margin="-6,0,0,0"
                                     Background="{ThemeResource OkAccentRailBrush}" Visibility="{x:Bind CurrentBarVisibility, Mode=OneWay}" />
-                            <Border Grid.Column="1" Width="56" Height="32" CornerRadius="4" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                            <Border Width="80" Height="45" CornerRadius="6" Margin="4,0,12,0"
+                                    Visibility="{x:Bind FrameVisibility, Mode=OneWay}">
                                 <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Stretch="UniformToFill" />
                             </Border>
-                            <TextBlock Grid.Column="2" Text="{x:Bind Title}" VerticalAlignment="Center"
-                                       TextTrimming="CharacterEllipsis" Style="{StaticResource OkBodyTextStyle}"
-                                       ToolTipService.ToolTip="{x:Bind Title}" />
-                            <TextBlock Grid.Column="3" Text="{x:Bind TimeText}" VerticalAlignment="Center" Style="{StaticResource OkSmallTextStyle}" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2" Margin="4,0">
+                                <TextBlock Text="{x:Bind Title}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                                           Style="{StaticResource OkBodyTextStyle}" ToolTipService.ToolTip="{x:Bind Title}" />
+                                <TextBlock Text="{x:Bind TimeText}" Style="{StaticResource OkTimecodeTextStyle}" />
+                            </StackPanel>
                             <!-- rename/delete: only on user-added chapters -->
-                            <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="0" VerticalAlignment="Center"
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="0" VerticalAlignment="Center"
                                         Visibility="{x:Bind EditVisibility}">
                                 <Button Click="OnChapterRename" Content="&#xE70F;" FontFamily="Segoe Fluent Icons" FontSize="12"
                                         Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="7,5"
@@ -846,68 +770,60 @@
                         </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>
+                <ListView.Footer>
+                    <Border x:Name="ChaptersFooter" Padding="14,10" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}">
+                        <StackPanel Spacing="8">
+                            <TextBlock x:Name="ChaptersEmpty" Text="No chapters in this file." HorizontalAlignment="Center"
+                                       Style="{StaticResource OkSmallTextStyle}" />
+                            <StackPanel x:Name="BookmarksSection" Spacing="1" Visibility="Collapsed">
+                                <TextBlock x:Name="BookmarksHeader" Text="BOOKMARKS" FontSize="11" FontWeight="SemiBold"
+                                           CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,0,0,3" />
+                                <ScrollViewer MaxHeight="128" VerticalScrollBarVisibility="Auto">
+                                    <ItemsControl ItemsSource="{x:Bind Bookmarks}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:BookmarkEntry">
+                                                <Grid ColumnDefinitions="*,Auto">
+                                                    <Button Grid.Column="0" Click="OnBookmarkJump" Style="{StaticResource OkSwitcherRowStyle}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="9">
+                                                            <FontIcon Glyph="&#xE840;" FontSize="13" Foreground="{ThemeResource OkAccentTextBrush}" />
+                                                            <TextBlock Text="{x:Bind TimeText}" VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button Grid.Column="1" Click="OnBookmarkDelete" Content="&#xE711;" FontFamily="Segoe Fluent Icons"
+                                                            FontSize="11" Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,6"
+                                                            Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center"
+                                                            ToolTipService.ToolTip="Remove bookmark" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </StackPanel>
+                            <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                                <Button Click="OnAddChapterClick" HorizontalAlignment="Stretch" Content="Add chapter" />
+                                <Button Grid.Column="1" Click="OnAddBookmarkClick" HorizontalAlignment="Stretch" Content="Bookmark" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </ListView.Footer>
             </ListView>
 
-            <Border x:Name="ChaptersFooter" Grid.Row="3" Padding="14,10" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}">
-                <StackPanel Spacing="8">
-                    <TextBlock x:Name="ChaptersEmpty" Text="No chapters in this file." HorizontalAlignment="Center"
-                               Style="{StaticResource OkSmallTextStyle}" />
-                    <StackPanel x:Name="BookmarksSection" Spacing="1" Visibility="Collapsed">
-                        <TextBlock x:Name="BookmarksHeader" Text="BOOKMARKS" FontSize="11" FontWeight="SemiBold"
-                                   CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,0,0,3" />
-                        <ScrollViewer MaxHeight="128" VerticalScrollBarVisibility="Auto">
-                            <ItemsControl ItemsSource="{x:Bind Bookmarks}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="vm:BookmarkEntry">
-                                        <Grid ColumnDefinitions="*,Auto">
-                                            <Button Grid.Column="0" Click="OnBookmarkJump" Style="{StaticResource OkSwitcherRowStyle}">
-                                                <StackPanel Orientation="Horizontal" Spacing="9">
-                                                    <FontIcon Glyph="&#xE840;" FontSize="13" Foreground="{ThemeResource OkAccentTextBrush}" />
-                                                    <TextBlock Text="{x:Bind TimeText}" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                            </Button>
-                                            <Button Grid.Column="1" Click="OnBookmarkDelete" Content="&#xE711;" FontFamily="Segoe Fluent Icons"
-                                                    FontSize="11" Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,6"
-                                                    Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center"
-                                                    ToolTipService.ToolTip="Remove bookmark" />
-                                        </Grid>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </ScrollViewer>
-                    </StackPanel>
-                    <Button Click="OnAddChapterClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                            Background="{ThemeResource OkSubtleFillStrongBrush}" Foreground="{ThemeResource OkTextBodyBrush}" CornerRadius="7" Padding="9"
-                            FontSize="12.5" FontWeight="SemiBold" Content="Add chapter here" />
-                    <Button Click="OnAddBookmarkClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                            Background="{ThemeResource OkAccentBrush}" Foreground="White" CornerRadius="7" Padding="9"
-                            FontSize="12.5" FontWeight="SemiBold" Content="Bookmark here" />
-                </StackPanel>
-            </Border>
-
-            <!-- Up Next tab — overlays the Chapters content (rows 1-3); SetPanelTab toggles which shows -->
-            <Grid x:Name="UpNextView" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed"
+            <!-- Up Next tab — overlays the Chapters content (rows 1-2); SetPanelTab toggles which shows -->
+            <Grid x:Name="UpNextView" Grid.Row="1" Grid.RowSpan="2" Visibility="Collapsed"
                   RowDefinitions="Auto,Auto,*,Auto" Padding="14,6,14,12">
-                <!-- now-playing card -->
-                <Border Grid.Row="0" CornerRadius="8" Padding="8" Background="{ThemeResource OkAccentSelectionFillBrush}" Margin="0,0,0,10">
-                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
-                        <Border Grid.Column="0" Width="54" Height="34" CornerRadius="5">
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0.1,0" EndPoint="0.9,1">
-                                    <GradientStop Color="#16352B" Offset="0" />
-                                    <GradientStop Color="#0C7C75" Offset="1" />
-                                </LinearGradientBrush>
-                            </Border.Background>
-                            <FontIcon Glyph="&#xE768;" FontSize="14" Foreground="#80FFFFFF" />
-                        </Border>
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock Text="{x:Bind Vm.MediaTitle, Mode=OneWay}" FontSize="12.5" FontWeight="SemiBold"
-                                       Foreground="{ThemeResource OkAccentTextBrush}" TextTrimming="CharacterEllipsis" MaxLines="1" />
-                            <TextBlock Text="NOW PLAYING" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="40"
-                                       Foreground="{ThemeResource OkAccentSecondaryTextBrush}" Margin="0,1,0,0" />
-                        </StackPanel>
-                    </Grid>
-                </Border>
+                <Grid x:Name="NowPlayingCard" ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="0,0,0,10"
+                      CornerRadius="8" Padding="10" Background="{ThemeResource OkAccentSelectionFillBrush}">
+                    <Border CornerRadius="6" VerticalAlignment="Center" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                        <Grid>
+                            <FontIcon x:Name="PlayingIcon" Glyph="&#xE768;" FontSize="16" Margin="10" Foreground="{ThemeResource OkAccentTextBrush}" />
+                            <Image x:Name="PlayingPoster" Width="80" Height="45" Visibility="Collapsed" Stretch="UniformToFill" />
+                        </Grid>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                        <TextBlock Text="Now playing" Style="{StaticResource OkSmallTextStyle}" Foreground="{ThemeResource OkAccentTextBrush}" />
+                        <TextBlock Text="{x:Bind Vm.MediaTitle, Mode=OneWay}" Style="{StaticResource OkBodyStrongTextStyle}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Grid>
                 <!-- FROM THIS FOLDER · N -->
                 <TextBlock x:Name="UpNextFolderHeader" Grid.Row="1" Text="FROM THIS FOLDER" FontSize="11" FontWeight="SemiBold"
                            CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,2,0,5" />
@@ -937,18 +853,18 @@
                                         </Grid>
                                         <Button Grid.Column="2" Click="OnUpNextRowClick" KeyDown="OnUpNextRowKeyDown" Tag="{x:Bind Index}"
                                                 Margin="0" Padding="2,2" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                                Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="{x:Bind Path}"
+                                                Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="{x:Bind Title}"
                                                 AutomationProperties.HelpText="Delete removes; Alt+Up or Alt+Down reorders">
                                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                                                 <TextBlock Text="{x:Bind Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                                            Style="{StaticResource OkBodyTextStyle}" />
                                                 <Border Grid.Column="1" Visibility="{x:Bind NextVisibility}" Background="{ThemeResource OkAccentSelectionFillBrush}"
                                                         CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
-                                                    <TextBlock Text="NEXT" FontSize="9" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" />
+                                                    <TextBlock Text="Next" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" />
                                                 </Border>
                                             </Grid>
                                         </Button>
-                                        <Button Grid.Column="3" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0"
+                                        <Button Grid.Column="3" Width="34" Height="34" Padding="0" Background="Transparent" BorderThickness="0"
                                                 ToolTipService.ToolTip="Queue actions" AutomationProperties.Name="Queue actions">
                                             <Button.Flyout>
                                                 <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
@@ -968,17 +884,18 @@
                     </ItemsControl>
                 </ScrollViewer>
                 <!-- empty: single URL / lone file -->
-                <StackPanel x:Name="UpNextEmpty" Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Center"
-                            Spacing="6" Visibility="Collapsed" Padding="20,0">
+                <ScrollViewer x:Name="UpNextEmpty" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6" Padding="20,6">
                     <FontIcon Glyph="&#xE8A5;" FontSize="24" Foreground="{ThemeResource OkTextSecondaryBrush}" HorizontalAlignment="Center" />
-                    <TextBlock Text="Just this file" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center"
+                    <TextBlock Text="Queue is empty" FontSize="13" FontWeight="SemiBold" HorizontalAlignment="Center"
                                Foreground="{ThemeResource OkTextBodyBrush}" />
-                    <TextBlock Text="No other media in this folder." FontSize="11.5" HorizontalAlignment="Center"
+                    <TextBlock Text="Add a file to play after this one." FontSize="11.5" HorizontalAlignment="Center"
                                TextAlignment="Center" Foreground="{ThemeResource OkTextSecondaryBrush}" />
                     <Button Content="Add files&#x2026;" Click="OnAddQueueFilesClick" HorizontalAlignment="Center" Margin="0,4,0,0"
                             CornerRadius="6" Padding="12,6" Background="{ThemeResource OkAccentSelectionFillBrush}"
                             Foreground="{ThemeResource OkAccentTextBrush}" BorderThickness="0" />
-                </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
 
                 <!-- footer: play-mode toggles (active = accent; SetPanelTab/RefreshModeButtons set colours) -->
                 <Border Grid.Row="3" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
@@ -1020,6 +937,13 @@
             </Grid>
         </Grid>
 
+        <InfoBar x:Name="PlaybackError" IsOpen="False" Severity="Error" IsClosable="True"
+                 VerticalAlignment="Top" HorizontalAlignment="Center" Margin="16,52,16,0" MaxWidth="640">
+            <InfoBar.ActionButton>
+                <Button Content="Retry" Click="OnRetryClick" />
+            </InfoBar.ActionButton>
+        </InfoBar>
+
         <!-- Shown while a file/URL is opening (until file-loaded or an error). Critical for slow network
              sources, which would otherwise sit on the welcome screen with no feedback. -->
         <Grid x:Name="LoadingOverlay" Visibility="Collapsed" Background="#CC000000">
@@ -1048,16 +972,16 @@
                 Background="{StaticResource OkOverVideoToastBrush}"
                 BorderThickness="0,1,0,0" BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
             <Border.RenderTransform><TranslateTransform x:Name="UpdateBannerTransform" Y="12" /></Border.RenderTransform>
-            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10" VerticalAlignment="Center">
                 <FontIcon Glyph="&#xE777;" FontSize="15" Margin="12,0,0,0" VerticalAlignment="Center"
                           Foreground="{ThemeResource OkAccentBrush}" />
-                <TextBlock x:Name="UpdateBannerText" VerticalAlignment="Center"
+                <TextBlock Grid.Column="1" x:Name="UpdateBannerText" TextWrapping="Wrap" VerticalAlignment="Center"
                            Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" />
-                <Button x:Name="UpdateRestartButton" Content="Restart now" Click="OnUpdateRestartClick"
+                <Button Grid.Column="2" x:Name="UpdateRestartButton" Content="Restart now" Click="OnUpdateRestartClick"
                         Background="{ThemeResource OkAccentBrush}" Style="{StaticResource OkUpdateAccentButtonStyle}" />
-                <Button Click="OnUpdateLaterClick" Style="{StaticResource OkOscIconButtonStyle}"
+                <Button Grid.Column="3" Click="OnUpdateLaterClick" Style="{StaticResource OkOscIconButtonStyle}"
                         Content="&#xE711;" ToolTipService.ToolTip="Later" />
-            </StackPanel>
+            </Grid>
         </Border>
 
         <!-- Media info now lives in its own movable inspector window (MediaInfoWindow), not an over-video overlay. -->

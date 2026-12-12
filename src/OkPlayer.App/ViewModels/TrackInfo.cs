@@ -34,6 +34,10 @@ public sealed partial class ChapterInfo : ObservableObject
     [ObservableProperty] private ImageSource? _thumbnail;
     [ObservableProperty] private bool _isCurrent; // the playing chapter (accent tint + inset bar)
 
+    public string AccessibleName => $"{Title}, {TimeText}";
+    public Visibility FrameVisibility => Thumbnail is null ? Visibility.Collapsed : Visibility.Visible;
+    partial void OnThumbnailChanged(ImageSource? value) => OnPropertyChanged(nameof(FrameVisibility));
+
     public Visibility CurrentBarVisibility => IsCurrent ? Visibility.Visible : Visibility.Collapsed;
     public Visibility EditVisibility => IsUserDefined ? Visibility.Visible : Visibility.Collapsed; // rename/delete affordances
     partial void OnIsCurrentChanged(bool value) => OnPropertyChanged(nameof(CurrentBarVisibility));

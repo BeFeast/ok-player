@@ -18,7 +18,7 @@ use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,7 @@ struct PumpShared {
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
     media_source: Mutex<Option<PathBuf>>,
+    ytdl_request: Mutex<Option<mpsc::Sender<Option<String>>>>,
     inspect_statistics: AtomicBool,
     /// The last finite duration observed for the current entry, so `EndFile` can
     /// report how long the ended source was even though mpv has already unloaded
@@ -234,6 +235,7 @@ impl EventPump {
             wayland_presentation_feedback: Mutex::new(Vec::new()),
             diagnostic_messages: Mutex::new(VecDeque::new()),
             media_source: Mutex::new(None),
+            ytdl_request: Mutex::new(None),
             inspect_statistics: AtomicBool::new(false),
             last_duration: Mutex::new(None),
             listener: Mutex::new(None),
@@ -329,6 +331,14 @@ impl EventPump {
 
     pub(crate) fn chapters(&self) -> Vec<Chapter> {
         lock(&self.shared.snapshot).chapters.clone()
+    }
+
+    pub(crate) fn request_ytdl_json(&self) -> mpsc::Receiver<Option<String>> {
+        let (send, receive) = mpsc::channel();
+        *lock(&self.shared.ytdl_request) = Some(send);
+        *lock(&self.shared.wake) = true;
+        self.shared.condvar.notify_one();
+        receive
     }
 
     pub(crate) fn tracks(&self) -> Vec<Track> {
@@ -477,6 +487,17 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
         recompute(shared, flags, loaded);
+        // Copy the (potentially large) extractor response only on demand.
+        // No signed URLs or cookies are kept in Snapshot or diagnostics.
+        let request = lock(&shared.ytdl_request).take();
+        if let Some(reply) = request {
+            let json = shared
+                .reader
+                .get_string("user-data/mpv/ytdl/json-subprocess-result/stdout")
+                .ok()
+                .flatten();
+            let _ = reply.send(json);
+        }
         if !lifecycle.events.is_empty() {
             lock(&shared.events).extend(lifecycle.events);
         }

@@ -1,24 +1,14 @@
 using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
-using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
-using OkPlayer.App.Services;
 
 namespace OkPlayer.App.ViewModels;
 
-/// <summary>Shared light-theme tokens for the Media-info card (design band 13). Kept here so the
-/// data rows can expose ready-to-bind brushes/fonts and the XAML stays declarative.</summary>
 internal static class MediaInfoTokens
 {
     public static readonly FontFamily Mono = new("Cascadia Code, Consolas");
     public static readonly FontFamily Segoe = new("Segoe UI Variable Text, Segoe UI");
-    public static readonly SolidColorBrush Value = new(Windows.UI.Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A));
-    // The card is always light-themed (RequestedTheme="Light"), so it uses the light accent slots.
-    public static readonly SolidColorBrush Accent = new(AccentManager.ToColor(AccentPalette.Brand.SecondaryLight));
-    public static readonly SolidColorBrush Transparent = new(Colors.Transparent);
-    public static readonly SolidColorBrush TrackTint = new(AccentManager.ToColor(AccentPalette.Brand.AccentLight.WithAlpha(0x12)));
-    public static readonly SolidColorBrush TrackBorder = new(AccentManager.ToColor(AccentPalette.Brand.AccentLight.WithAlpha(0x29)));
 }
 
 /// <summary>One label → value row in a Streams/Stats section.</summary>
@@ -30,7 +20,6 @@ public sealed class InfoRow
     public bool Accent { get; set; }
 
     public FontFamily ValueFontFamily => Mono ? MediaInfoTokens.Mono : MediaInfoTokens.Segoe;
-    public Brush ValueForeground => Accent ? MediaInfoTokens.Accent : MediaInfoTokens.Value;
     public Windows.UI.Text.FontWeight ValueWeight => Accent ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Medium;
 }
 
@@ -72,8 +61,6 @@ public sealed class TrackRow
 
     public Windows.UI.Text.FontWeight TitleWeight => Highlight ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Medium;
     public Visibility BadgeVisibility => string.IsNullOrEmpty(Badge) ? Visibility.Collapsed : Visibility.Visible;
-    public Brush RowBackground => Highlight ? MediaInfoTokens.TrackTint : MediaInfoTokens.Transparent;
-    public Brush RowBorder => Highlight ? MediaInfoTokens.TrackBorder : MediaInfoTokens.Transparent;
 }
 
 /// <summary>An audio or subtitle track section (eyebrow + rows). Hidden when there are no tracks.</summary>
@@ -84,7 +71,7 @@ public sealed class TrackSection
     public Visibility Visibility => Tracks.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
 }
 
-/// <summary>Backs the Media-info card (design band 13): two tabs — Streams and Stats for nerds.</summary>
+/// <summary>Backs the Media-info card (design band 13): two tabs — Streams and Statistics.</summary>
 public sealed partial class MediaInfoViewModel : ObservableObject
 {
     public string FileName { get; set; } = string.Empty;
