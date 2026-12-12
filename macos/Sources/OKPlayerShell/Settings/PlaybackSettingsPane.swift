@@ -83,11 +83,10 @@ final class PlaybackSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
-        let title = makeLabel("Playback", size: 11, weight: .semibold, muted: true)
         resumeSwitch.target = self
         resumeSwitch.action = #selector(resumeChanged)
         resumeSwitch.setAccessibilityLabel("Resume playback")
@@ -105,21 +104,21 @@ final class PlaybackSettingsPane: NSView {
         shuffleSwitch.action = #selector(shuffleChanged)
         shuffleSwitch.setAccessibilityLabel("Shuffle default")
 
-        gaplessStateLabel.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
-        gaplessStateLabel.textColor = PaletteRole.textMuted.color
+        gaplessStateLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        gaplessStateLabel.textColor = .secondaryLabelColor
         gaplessButton.bezelStyle = .rounded
         gaplessButton.target = self
         gaplessButton.action = #selector(gaplessClicked)
         gaplessButton.setAccessibilityLabel("Gapless playback")
         gaplessDetailLabel.font = .systemFont(ofSize: 12)
-        gaplessDetailLabel.textColor = PaletteRole.textMuted.color
+        gaplessDetailLabel.textColor = .secondaryLabelColor
 
         volumeSlider.target = self
         volumeSlider.action = #selector(volumeChanged)
         volumeSlider.isContinuous = false
         volumeSlider.setAccessibilityLabel("Default volume")
         volumeValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        volumeValueLabel.textColor = PaletteRole.text.color
+        volumeValueLabel.textColor = .labelColor
         volumeValueLabel.alignment = .right
 
         problemLabel.font = .systemFont(ofSize: 12)
@@ -128,46 +127,40 @@ final class PlaybackSettingsPane: NSView {
 
         let resumeRow = controlRow(
             title: "Resume playback",
-            detail: "Reopen files at the saved position, skipping the first 5% and final stretch.",
+            detail: "Skip the first 5% and the final stretch when resuming.",
             control: resumeSwitch
         )
         let autoAdvanceRow = controlRow(
             title: "Auto-advance",
-            detail: "Continue to the next item in the folder or playlist when a file ends.",
+            detail: "Play the next file when this one ends.",
             control: autoAdvanceSwitch
         )
         let repeatRow = controlRow(
             title: "Repeat default",
-            detail: "Choose how folders and playlists repeat when they reach the end.",
+            detail: "Applies to new folders and playlists.",
             control: repeatControl
         )
         let shuffleRow = controlRow(
             title: "Shuffle default",
-            detail: "Start folders and playlists in shuffled order, without immediate repeats.",
+            detail: "Play items in random order without immediate repeats.",
             control: shuffleSwitch
         )
 
-        let gaplessText = NSStackView(views: [makeLabel("Gapless playback", muted: false), gaplessDetailLabel])
-        gaplessText.orientation = .vertical
-        gaplessText.alignment = .leading
-        gaplessText.spacing = 2
-        gaplessText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let gaplessTrail = NSStackView(views: [gaplessStateLabel, gaplessButton])
         gaplessTrail.alignment = .centerY
         gaplessTrail.spacing = 8
         gaplessTrail.setContentHuggingPriority(.required, for: .horizontal)
         gaplessTrail.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let gaplessRow = NSStackView(views: [gaplessText, NSView(), gaplessTrail])
-        gaplessRow.alignment = .centerY
+        let gaplessRow = SettingsStyle.row([makeLabel("Gapless playback"), gaplessDetailLabel], control: gaplessTrail)
 
         let volumeTitle = NSTextField(labelWithString: "Default volume")
-        volumeTitle.font = .systemFont(ofSize: 12)
-        volumeTitle.textColor = PaletteRole.text.color
+        volumeTitle.font = .systemFont(ofSize: 13)
+        volumeTitle.textColor = .labelColor
         volumeValueLabel.setContentHuggingPriority(.required, for: .horizontal)
         volumeValueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         let volumeHead = NSStackView(views: [volumeTitle, NSView(), volumeValueLabel])
         volumeHead.alignment = .centerY
-        let volumeDetail = makeLabel("Starting volume for new sessions when a file has no remembered level.", muted: true)
+        let volumeDetail = makeLabel("Used when a file has no saved volume.", muted: true)
         let volumeRow = NSStackView(views: [volumeHead, volumeDetail, volumeSlider])
         volumeRow.orientation = .vertical
         volumeRow.alignment = .leading
@@ -175,12 +168,14 @@ final class PlaybackSettingsPane: NSView {
         volumeHead.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
         volumeSlider.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
 
-        let rows: [NSView] = [title, resumeRow, autoAdvanceRow, repeatRow, shuffleRow, gaplessRow, volumeRow, problemLabel]
+        let rows: [NSView] = [resumeRow, SettingsStyle.divider(), autoAdvanceRow, SettingsStyle.divider(),
+                              repeatRow, SettingsStyle.divider(), shuffleRow, SettingsStyle.divider(),
+                              gaplessRow, SettingsStyle.divider(), volumeRow, problemLabel]
         let stack = NSStackView(views: rows)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 18
+        stack.spacing = 11
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
         panel.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -199,21 +194,14 @@ final class PlaybackSettingsPane: NSView {
     }
 
     private func controlRow(title: String, detail: String, control: NSView) -> NSView {
-        let notes = NSStackView(views: [makeLabel(title, muted: false), makeLabel(detail, muted: true)])
-        notes.orientation = .vertical
-        notes.alignment = .leading
-        notes.spacing = 2
-        notes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [notes, NSView(), control])
-        row.alignment = .centerY
-        return row
+        SettingsStyle.row([makeLabel(title), makeLabel(detail, muted: true)], control: control)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

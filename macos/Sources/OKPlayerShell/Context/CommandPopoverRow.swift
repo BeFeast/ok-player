@@ -4,6 +4,11 @@ import AppKit
 final class CommandPopoverRow: NSButton {
     private let hint: String
     private let checked: Bool
+    private let leadingIcon = NSImageView()
+    private let chevron = NSImageView()
+    var symbol: NSImage? {
+        didSet { if !checked { leadingIcon.image = symbol } }
+    }
     private let onClick: () -> Void
     var keySelected = false { didSet { needsDisplay = true } }
     private var hovered = false { didSet { needsDisplay = true } }
@@ -13,10 +18,17 @@ final class CommandPopoverRow: NSButton {
          accessibilityLabel: String?, onClick: @escaping () -> Void) {
         self.checked = checked
         self.onClick = onClick
-        let keys = hints.map(\.macOSHint).joined(separator: " / ")
-        hint = [keys, hasPage ? "›" : ""].filter { !$0.isEmpty }.joined(separator: "   ")
+        hint = hints.map(\.macOSHint).joined(separator: " / ")
         super.init(frame: .zero)
         self.title = title
+        toolTip = title
+        if checked { leadingIcon.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) }
+        if hasPage { chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil) }
+        for icon in [leadingIcon, chevron] {
+            icon.setAccessibilityElement(false)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: icon === chevron ? 10 : 13, weight: .medium)
+            addSubview(icon)
+        }
         isBordered = false
         isEnabled = enabled
         focusRingType = .none
@@ -44,22 +56,34 @@ final class CommandPopoverRow: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
+    override func layout() {
+        super.layout()
+        leadingIcon.frame = NSRect(x: 8, y: bounds.midY - 9, width: 18, height: 18)
+        chevron.frame = NSRect(x: bounds.maxX - 20, y: bounds.midY - 7, width: 12, height: 14)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isEnabled && (hovered || keySelected || isHighlighted || window?.firstResponder === self) {
-                PaletteRole.selected.color.setFill()
-                NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 5, yRadius: 5).fill()
+            let selected = isEnabled && (hovered || keySelected || isHighlighted || window?.firstResponder === self)
+            if selected {
+                NSColor.selectedContentBackgroundColor.setFill()
+                NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 1), xRadius: 7, yRadius: 7).fill()
             }
-            let labelColor = isEnabled ? PaletteRole.text.color : PaletteRole.textMuted.color.withAlphaComponent(0.65)
-            let detailsColor = isEnabled ? PaletteRole.textMuted.color : PaletteRole.textMuted.color.withAlphaComponent(0.65)
-            let hint = NSAttributedString(string: hint, attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: detailsColor,
+            let ink: NSColor = !isEnabled ? .disabledControlTextColor : selected ? .selectedMenuItemTextColor : .labelColor
+            let detail: NSColor = selected || !isEnabled ? ink : .secondaryLabelColor
+            leadingIcon.contentTintColor = checked && !selected && isEnabled ? .controlAccentColor : ink
+            chevron.contentTintColor = detail
+            let keys = NSAttributedString(string: hint, attributes: [
+                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: detail,
             ])
-            let right = bounds.maxX - 10
-            let hintSize = hint.size()
-            hint.draw(at: NSPoint(x: right - hintSize.width, y: bounds.midY - hintSize.height / 2))
-            if checked { drawLabel("✓", color: labelColor, from: 8, to: 26) }
-            drawLabel(title, color: labelColor, from: 28, to: right - hintSize.width - 8)
+            let right = bounds.maxX - (chevron.image == nil ? 10 : 26)
+            let size = keys.size()
+            keys.draw(at: NSPoint(x: right - size.width, y: bounds.midY - size.height / 2))
+            drawLabel(title, color: ink, from: 32, to: right - size.width - (hint.isEmpty ? 0 : 10))
         }
     }
 

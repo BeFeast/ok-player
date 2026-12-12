@@ -35,11 +35,9 @@ The player returns to Welcome at the end of the queue or when the user closes
 the media (Command-W or **File → Close Media**). **File → History…**
 (Command-Y) opens the History window (see [Welcome and History](#welcome-and-history)).
 
-This preview is for local testing. It does not yet contain the Linux shell's URL
-resolver, saving/cache UI, subtitle styling or update service. Its chrome
-uses the shared BeFeast palette in light and dark, following the system appearance;
-the full macOS UI redesign is still ahead. The app needs macOS 14 or later on Apple
-Silicon. It is signed with a stable self-signed identity when one is configured (see
+The preview supports local files and online media. AppKit windows and controls
+follow the system appearance in Auto, with a Light override in Settings. The app
+needs macOS 14 or later on Apple Silicon. It is signed with a stable self-signed identity when one is configured (see
 [Signing](#signing)); Developer ID signing, notarization and a DMG remain separate
 distribution work. No global libmpv or package-manager installation is needed to run
 the packaged app.
@@ -257,39 +255,29 @@ the self-hosted Mac. It accepts an exact source SHA, a numeric-IP Forgejo endpoi
 an existing toolchain location, downloads the checksum-pinned ARM64 runtime and
 H.264/AAC fixture from Forgejo generic packages, and runs the same build script.
 
-## Colours
+## Appearance and UI verification
 
-The window chrome takes every colour from `brand/palette.json` at the repository
-root, the palette all three shells share. Before compiling, the build script runs
-`scripts/generate-macos-palette.py`, which turns each semantic role into a case of a
-generated Swift `PaletteRole` with its light and dark sRGB value; `Player.swift` keeps
-no colour values of its own. Each role becomes a dynamic `NSColor`, so the window
-follows the system light/dark switch while it is open. Over video, the neutral
-translucent OSC uses dark-appearance foreground roles in either theme:
+AppKit supplies the window background, text, separators, standard buttons and
+system accent. SwiftUI uses the same colours on Welcome and History. The build
+also generates `PaletteRole` from the light and dark sRGB pairs in
+`brand/palette.json` for shared semantic colours, including links, status,
+warnings and errors. A missing role fails the build. The generator is tested by
+`scripts/tests/macos-palette.Tests.py` and each appearance by `PaletteTests`.
 
-| Element | Role |
-|---|---|
-| Window background | `canvas` |
-| Open button | `accent` fill, `onAccent` label |
-| Keyboard focus ring on the Open button and the scrubber | `focus` |
-| Status text (the hint under the Open button) | `textMuted` |
-| Loading and buffering line, toast, failure card title | `text` |
-| Failure card message, icon | `textMuted`, `danger` |
-| Failure card Retry button | `accent` fill, `onAccent` label |
-| Transport icons, elapsed time, speed, chapter ticks | Dark `text` |
-| Trailing time label | `textMuted` |
-| Scrubber track, buffered range, progress and knob | `borderSubtle`, `border`, `accent`, `onAccent` |
-| Volume track, level up to 100 %, boost above it, 100 % mark | `borderSubtle`, `accent`, `warning`, `text` |
-| Volume level while muted | `textMuted` |
-| Up Next and track popovers over video | Light `surface`, `borderSubtle`, `text`, `selected` |
-| Up Next title, item titles; item numbers, heading, NOW PLAYING | `text`; `textMuted` |
-| Now Playing card and the current item's row | `selected` |
-| Play mark of the current item; Up Next button while the panel is open | `link` |
+The transport and volume controls stay dark over video. Other floating panels
+use the window appearance, including the command menu, Chapters, Up Next,
+Lyrics and track pickers. Their material blends inside the window. A neutral
+tint keeps text legible without altering the video surface. The backdrop is
+excluded from hit testing. File and folder pickers, alerts, share destinations
+and the sign-in page retain their system or provider controls.
 
-The video surface gets no tint. A malformed palette or a role missing from one
-appearance fails the build. `scripts/tests/macos-palette.Tests.py` checks that the
-generated table carries the JSON values, and the XCTest target checks that every role
-resolves to its light value in Aqua and its dark value in Dark Aqua.
+Use the scenarios under `macos/verification` with the packaged app to check the
+corresponding views. Run both appearances with the same fixture and a fresh
+profile for each build. For visual comparisons keep the window size, playback
+position, selected row and data identical. Inspect long titles, absent images,
+empty states and the smallest supported sizes as well as populated views.
+The tests in `OKPlayerShellTests` exercise mounted controls, keyboard focus,
+button targets and command routing independently of the PNG captures.
 
 The workflow uploads `ok-player-macos-arm64.zip`, source identity, SHA-256, version,
 signing mode, compiler and test logs, dylib/rpath/signature inspection and smoke
@@ -581,10 +569,11 @@ delay and size rows, each with the session's readout and a step down and up.
 
 The Up Next panel (`Sources/OKPlayerShell/UpNext/`) lists the session playlist
 (`SessionStore.playlist`, from `playlist_changed`) on the right of the video, between
-the title bar and the transport controls. A pinned Now Playing card names the current
-item (libmpv's media title, else the item's label); under it every item is listed in
-playlist order with its number, the current one marked with a play mark on the
-selected fill.
+the title bar and the transport controls. The Now Playing summary gives way to
+the list in short windows. The current row stays marked in either layout. The
+Chapters tab shares the panel with Up Next. A row uses its available width for
+the title and timestamp until a real frame arrives. Long titles wrap to two
+lines and the full title remains available as a tooltip.
 
 - **Show and hide:** the list button on the transport controls and the menu bar's
   **Playback → Chapters & Up Next** run the registry command `chapters-up-next`, which
@@ -602,7 +591,8 @@ selected fill.
   Hiding the panel gives focus back to the video. A scroll over the panel scrolls the
   list instead of changing the volume.
 
-Drag to reorder, Add to queue, Play next and saving the playlist come later.
+The queue also supports drag reordering, row actions, repeat, shuffle,
+auto-advance and saving an M3U playlist.
 
 ## Welcome and History
 
@@ -614,8 +604,9 @@ and `history.private_session` events while they are on screen.
 
 - **Welcome view.** Presented over the window's theme canvas while nothing is
   loaded, no folder is being read and no error is up. The content begins below
-  the native titlebar controls. With an empty history it is a first-run card:
-  Open… and a drop hint. Otherwise the `welcome_shelf` query supplies up to three
+  the native titlebar controls. With an empty history the first-run view
+  offers Open File and Open URL alongside a drop hint. Otherwise the
+  `welcome_shelf` query supplies up to three
   entries. The newest has a large preview with its title and watch state below,
   with the other entries on the right. In compact windows the entries scroll
   above Open File and Open URL. The History link stays in the heading, with

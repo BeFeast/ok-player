@@ -21,11 +21,11 @@ final class ChaptersPane: NSView {
     let detectionRow = DetectChaptersRowView()
     let markersHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
     let markersCaptionLabel = NSTextField(wrappingLabelWithString: "")
-    let emptyBox = EmptyChaptersCardView()
+    let emptyBox = NSView()
     let emptyLabel = NSTextField(wrappingLabelWithString: "")
     let bookmarksHeadingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
-    let privacyBanner = NoticeBannerView(tint: NSColor.fromSRGB(0xD97706), symbol: "lock.fill")
-    let errorBanner = NoticeBannerView(tint: NSColor.fromSRGB(0xDC2626), symbol: "exclamationmark.triangle.fill")
+    let privacyBanner = NoticeBannerView(tint: PaletteRole.warning.color, symbol: "lock.fill")
+    let errorBanner = NoticeBannerView(tint: PaletteRole.danger.color, symbol: "exclamationmark.triangle.fill")
     let addBookmarkButton = AddBookmarkButton()
 
     private let documentView = FlippedDocumentView()
@@ -254,12 +254,12 @@ final class ChaptersPane: NSView {
 
         chaptersContainer.orientation = .vertical
         chaptersContainer.alignment = .leading
-        chaptersContainer.spacing = 4
+        chaptersContainer.spacing = 2
         chaptersContainer.translatesAutoresizingMaskIntoConstraints = false
 
         markersContainer.orientation = .vertical
         markersContainer.alignment = .leading
-        markersContainer.spacing = 4
+        markersContainer.spacing = 2
         markersContainer.translatesAutoresizingMaskIntoConstraints = false
         markersCaptionLabel.font = .systemFont(ofSize: 11.5)
         markersCaptionLabel.textColor = UpNextMaterial.muted
@@ -269,7 +269,7 @@ final class ChaptersPane: NSView {
         bookmarksContainer.spacing = 4
         bookmarksContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyLabel.font = .systemFont(ofSize: 12.5)
+        emptyLabel.font = .systemFont(ofSize: 13)
         emptyLabel.textColor = UpNextMaterial.muted
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -341,20 +341,6 @@ private final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-final class EmptyChaptersCardView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 0.75, dy: 0.75)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        NSColor.white.withAlphaComponent(0.45).setFill()
-        path.fill()
-        NSColor.black.withAlphaComponent(0.16).setStroke()
-        path.lineWidth = 1
-        let pattern: [CGFloat] = [3, 3]
-        path.setLineDash(pattern, count: 2, phase: 0)
-        path.stroke()
-    }
-}
-
 final class NoticeBannerView: NSView {
     private let tint: NSColor
     private let icon = NSImageView()
@@ -371,7 +357,7 @@ final class NoticeBannerView: NSView {
         icon.image = UpNextMaterial.symbol(symbol, size: 12)
         icon.contentTintColor = tint
         label.font = .systemFont(ofSize: 11.5, weight: .medium)
-        label.textColor = tint.blended(withFraction: 0.35, of: .black) ?? tint
+        label.textColor = UpNextMaterial.ink
         for view in [icon, label] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
@@ -395,8 +381,6 @@ final class NoticeBannerView: NSView {
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
         tint.withAlphaComponent(0.11).setFill()
         path.fill()
-        tint.withAlphaComponent(0.32).setStroke()
-        path.stroke()
     }
 }
 
@@ -404,22 +388,17 @@ final class ChapterRowView: NSView {
     let row: ChapterRow
     var onActivate: ((Int) -> Void)?
 
-    private let rail = NSView()
-    private let thumbBox = ChapterThumbBox()
+    private let thumbnail = ChapterThumbnail()
     let titleLabel: NSTextField
     let timeLabel: NSTextField
+    private var tracking: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
 
     init(row: ChapterRow) {
         self.row = row
-        titleLabel = UpNextMaterial.label(
-            row.title, size: 13, weight: row.isCurrent ? .semibold : .regular,
-            color: row.isCurrent ? UpNextMaterial.link : UpNextMaterial.ink
-        )
-        timeLabel = UpNextMaterial.label(
-            row.timeLabel, size: 11, weight: row.isCurrent ? .semibold : .medium,
-            color: row.isCurrent ? UpNextMaterial.link : UpNextMaterial.muted
-        )
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: row.isCurrent ? .semibold : .medium)
+        titleLabel = UpNextMaterial.title(row.title, weight: row.isCurrent ? .semibold : .regular)
+        timeLabel = UpNextMaterial.label(row.timeLabel, size: 12, color: UpNextMaterial.muted)
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         timeLabel.alignment = .right
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -430,118 +409,105 @@ final class ChapterRowView: NSView {
         setAccessibilityIdentifier("chapter-row-\(row.index)")
         let prefix = row.isCurrent ? "Current chapter, " : ""
         setAccessibilityLabel("\(prefix)\(row.title), \(row.timeLabel)")
+        toolTip = row.title
 
-        rail.wantsLayer = true
-        rail.layer?.cornerRadius = 1.5
-        rail.layer?.backgroundColor = row.isCurrent ? UpNextMaterial.accent.cgColor : NSColor.clear.cgColor
-        thumbBox.isCurrent = row.isCurrent
-
-        for view in [rail, thumbBox, titleLabel, timeLabel] as [NSView] {
+        for view in [thumbnail, titleLabel, timeLabel] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 44),
-            rail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            rail.centerYAnchor.constraint(equalTo: centerYAnchor),
-            rail.widthAnchor.constraint(equalToConstant: 3),
-            rail.heightAnchor.constraint(equalToConstant: 34),
-
-            thumbBox.leadingAnchor.constraint(equalTo: rail.trailingAnchor, constant: 7),
-            thumbBox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            thumbBox.widthAnchor.constraint(equalToConstant: 56),
-            thumbBox.heightAnchor.constraint(equalToConstant: 32),
-
-            titleLabel.leadingAnchor.constraint(equalTo: thumbBox.trailingAnchor, constant: 10),
+            thumbnail.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            thumbnail.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: thumbnail.trailingAnchor, constant: 8),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -8),
-
-            timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: row.isCurrent ? -30 : -10),
+            timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        if row.isCurrent {
+            let indicator = NSImageView()
+            indicator.image = UpNextMaterial.symbol("waveform", size: 12)
+            indicator.contentTintColor = UpNextMaterial.link
+            indicator.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(indicator)
+            NSLayoutConstraint.activate([
+                indicator.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -7),
+                indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(row:)") }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
     override func draw(_ dirtyRect: NSRect) {
-        guard row.isCurrent else { return }
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        UpNextMaterial.tint(0.11).setFill()
-        path.fill()
-        UpNextMaterial.tint(0.24).setStroke()
-        path.stroke()
+        guard row.isCurrent || hovered else { return }
+        let fill = row.isCurrent ? UpNextMaterial.tint(hovered ? 0.18 : 0.12) : NSColor.labelColor.withAlphaComponent(0.06)
+        fill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+    }
+
+    // The thumbnail, time and text are all part of the same seek target.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
     }
 
     override func mouseUp(with event: NSEvent) {
-        let local = convert(event.locationInWindow, from: nil)
-        if bounds.contains(local) {
-            activate()
-        }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { activate() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard onActivate != nil else { return false }
+        activate()
+        return true
     }
 
     func activate() {
         onActivate?(row.index)
     }
 
-    var hasDecodedThumbnail: Bool { thumbBox.hasImage }
-    var decodedImage: NSImage? { thumbBox.image }
+    var hasDecodedThumbnail: Bool { thumbnail.image != nil }
+    var decodedImage: NSImage? { thumbnail.image }
 
     func setThumbnail(_ image: NSImage?) {
-        thumbBox.setImage(image)
+        thumbnail.showFrame(image)
     }
 }
 
-private final class ChapterThumbBox: NSView {
-    var isCurrent = false { didSet { needsDisplay = true } }
-    private let imageView = NSImageView()
-    private let icon = NSImageView()
-    private(set) var hasImage = false
-    var image: NSImage? { imageView.image }
+/// Streams and unavailable frames use the full title column. Loading a local frame
+/// only changes the horizontal layout, keeping the click targets in place.
+final class ChapterThumbnail: NSImageView {
+    private lazy var imageWidth = widthAnchor.constraint(equalToConstant: 0)
 
     init() {
         super.init(frame: .zero)
+        setAccessibilityElement(false)
         wantsLayer = true
-        layer?.cornerRadius = 4
+        layer?.cornerRadius = 5
         layer?.masksToBounds = true
-
-        imageView.imageScaling = .scaleAxesIndependently
-        imageView.isHidden = true
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(imageView)
-
-        icon.image = UpNextMaterial.symbol("photo", size: 13)
-        icon.contentTintColor = UpNextMaterial.muted
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon)
-        NSLayoutConstraint.activate([
-            imageView.topAnchor.constraint(equalTo: topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            icon.centerXAnchor.constraint(equalTo: centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+        imageScaling = .scaleAxesIndependently
+        isHidden = true
+        NSLayoutConstraint.activate([imageWidth, heightAnchor.constraint(equalToConstant: 32)])
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func setImage(_ image: NSImage?) {
-        hasImage = image != nil
-        imageView.image = image
-        imageView.isHidden = image == nil
-        icon.isHidden = image != nil
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard !hasImage else { return }
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        (isCurrent ? UpNextMaterial.tint(0.10) : NSColor.black.withAlphaComponent(0.06)).setFill()
-        path.fill()
-        (isCurrent ? UpNextMaterial.tint(0.45) : NSColor.black.withAlphaComponent(0.12)).setStroke()
-        path.stroke()
+    func showFrame(_ frame: NSImage?) {
+        image = frame
+        imageWidth.constant = frame == nil ? 0 : 56
+        isHidden = frame == nil
     }
 }
 
@@ -553,7 +519,7 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
     var onRenameCancel: (() -> Void)?
     var onRemove: ((Double) -> Void)?
 
-    let thumbnailView = BookmarkThumbView()
+    let thumbnailView = ChapterThumbnail()
     let titleLabel: NSTextField
     let renameField = NSTextField()
     let timeLabel: NSTextField
@@ -564,7 +530,7 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
 
     init(row: BookmarkRow) {
         self.row = row
-        titleLabel = UpNextMaterial.label(row.title, size: 12.5, weight: .medium, color: UpNextMaterial.ink)
+        titleLabel = UpNextMaterial.label(row.title, size: 13, color: UpNextMaterial.ink)
         timeLabel = UpNextMaterial.label(row.timeLabel, size: 11, weight: .medium, color: UpNextMaterial.muted)
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         super.init(frame: .zero)
@@ -573,8 +539,8 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
         setAccessibilityRole(.group)
         setAccessibilityLabel("\(row.title), \(row.timeLabel)")
 
-        renameField.appearance = NSAppearance(named: .aqua)
-        renameField.font = .systemFont(ofSize: 12.5, weight: .medium)
+        toolTip = row.title
+        renameField.font = .systemFont(ofSize: 13)
         renameField.textColor = UpNextMaterial.ink
         renameField.isBordered = true
         renameField.isBezeled = true
@@ -603,10 +569,8 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
             heightAnchor.constraint(equalToConstant: 44),
             thumbnailView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             thumbnailView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            thumbnailView.widthAnchor.constraint(equalToConstant: 56),
-            thumbnailView.heightAnchor.constraint(equalToConstant: 32),
 
-            titleLabel.leadingAnchor.constraint(equalTo: thumbnailView.trailingAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: thumbnailView.trailingAnchor, constant: 8),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: renameButton.leadingAnchor, constant: -4),
             titleLabel.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 0),
 
@@ -633,10 +597,10 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { fatalError("Use init(row:)") }
 
-    var hasDecodedThumbnail: Bool { thumbnailView.hasImage }
+    var hasDecodedThumbnail: Bool { thumbnailView.image != nil }
 
     func setThumbnail(_ image: NSImage?) {
-        thumbnailView.setImage(image)
+        thumbnailView.showFrame(image)
     }
 
     func beginEditing() {
@@ -666,6 +630,12 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
     func jump() {
         guard !isEditing else { return }
         onJump?(row.time)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let target = super.hitTest(point)
+        if target === titleLabel || target === timeLabel || target === thumbnailView { return self }
+        return target
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -703,58 +673,6 @@ final class BookmarkRowView: NSView, NSTextFieldDelegate {
         if isEditing {
             endEditing(commit: !cancelledEdit)
         }
-    }
-}
-
-final class BookmarkThumbView: NSView {
-    private let imageView = NSImageView()
-    private let fallbackIcon = NSImageView()
-    private(set) var hasImage = false
-
-    init() {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 4
-        layer?.masksToBounds = true
-
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.isHidden = true
-
-        fallbackIcon.image = UpNextMaterial.symbol("bookmark", size: 13)
-        fallbackIcon.contentTintColor = UpNextMaterial.accent
-
-        for view in [imageView, fallbackIcon] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            imageView.topAnchor.constraint(equalTo: topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            fallbackIcon.centerXAnchor.constraint(equalTo: centerXAnchor),
-            fallbackIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("Use init()") }
-
-    func setImage(_ image: NSImage?) {
-        hasImage = image != nil
-        imageView.image = image
-        imageView.isHidden = image == nil
-        fallbackIcon.isHidden = image != nil
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard !hasImage else { return }
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        UpNextMaterial.tint(0.10).setFill()
-        path.fill()
-        UpNextMaterial.tint(0.28).setStroke()
-        path.stroke()
     }
 }
 
@@ -822,10 +740,12 @@ final class DetectChaptersRowView: NSView {
         guard canDetect else { return }
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        NSColor.black.withAlphaComponent(0.04).setFill()
+        NSColor.labelColor.withAlphaComponent(0.05).setFill()
         path.fill()
-        NSColor.black.withAlphaComponent(0.10).setStroke()
-        path.stroke()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -850,20 +770,11 @@ final class DetectChaptersRowView: NSView {
 final class AddBookmarkButton: NSButton {
     init() {
         super.init(frame: .zero)
-        isBordered = false
-        wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.backgroundColor = UpNextMaterial.accent.cgColor
+        bezelStyle = .rounded
+        title = "Add bookmark at current position"
+        font = .systemFont(ofSize: 12, weight: .medium)
         image = UpNextMaterial.symbol("plus", size: 13)
         imagePosition = .imageLeft
-        contentTintColor = .white
-        attributedTitle = NSAttributedString(
-            string: " Add bookmark at current position",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
-        )
         setAccessibilityLabel("Add bookmark at current position")
         heightAnchor.constraint(equalToConstant: 36).isActive = true
     }

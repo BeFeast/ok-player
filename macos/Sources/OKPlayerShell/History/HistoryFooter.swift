@@ -14,7 +14,7 @@ struct HistoryFooter: View {
             if onBack != nil {
                 status
                     .font(.caption)
-                    .foregroundStyle((privateSession ? PaletteRole.textMuted : PaletteRole.link).swiftUI)
+                    .foregroundStyle(.secondary)
             }
             HStack {
                 if let onBack {
@@ -43,14 +43,12 @@ struct HistoryFooter: View {
                 .help("Settings")
             }
             .buttonStyle(.plain)
-            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+            .foregroundStyle(.secondary)
             .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 42)
-        .overlay(alignment: .top) {
-            Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1)
-        }
+        .overlay(alignment: .top) { Divider() }
         .historyBounds("footer")
     }
 }

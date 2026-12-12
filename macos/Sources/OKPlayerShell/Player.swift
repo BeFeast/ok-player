@@ -157,7 +157,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "OK Player"; window.delegate = self; window.isReleasedWhenClosed = false
         // Keep the video and essential playback controls usable at the window floor.
         window.minSize = NSSize(width: 440, height: 280)
-        window.backgroundColor = PaletteRole.canvas.color
+        window.backgroundColor = .windowBackgroundColor
         let root = PlayerCanvas(); window.contentView = makeDropTarget(content: root)
         // The video area keeps its place in the layout even when no renderer exists.
         let surface = GLSurface.make()
@@ -173,7 +173,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ])
         }
         let open = AccentButton(label: "Open…", target: self, action: #selector(openFile))
-        status.textColor = PaletteRole.textMuted.color
+        status.textColor = .secondaryLabelColor
         prompt.addArrangedSubview(open); prompt.addArrangedSubview(status)
         prompt.orientation = .vertical; prompt.alignment = .centerX; prompt.spacing = 10
         prompt.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(prompt)

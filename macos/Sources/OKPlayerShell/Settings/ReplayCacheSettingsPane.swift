@@ -108,7 +108,7 @@ final class ReplayCacheSettingsPane: NSView {
         case .downloading, .disabled, .private:
             statusBadgePanel.fill = PaletteRole.surfaceRaised.color
             statusBadgePanel.border = PaletteRole.borderSubtle.color
-            statusBadgeLabel.textColor = PaletteRole.text.color
+            statusBadgeLabel.textColor = .labelColor
         case .toolUnavailable, .error:
             statusBadgePanel.fill = PaletteRole.surfaceRaised.color
             statusBadgePanel.border = PaletteRole.danger.color.withAlphaComponent(0.45)
@@ -118,11 +118,11 @@ final class ReplayCacheSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
-        let title = makeLabel("Replay Cache", size: 11, weight: .semibold, muted: true)
+        let title = SettingsStyle.heading("Replay Cache")
         let intro = makeLabel(
             "First playback starts streaming immediately. When Replay cache is on, a complete local copy makes later History playback instant. Private sessions, live streams, and playlists are excluded.",
             muted: true
@@ -158,7 +158,7 @@ final class ReplayCacheSettingsPane: NSView {
         limitRow.alignment = .centerY
 
         statusBadgePanel.translatesAutoresizingMaskIntoConstraints = false
-        statusBadgeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+        statusBadgeLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         statusBadgePanel.addSubview(statusBadgeLabel)
         NSLayoutConstraint.activate([
@@ -171,7 +171,7 @@ final class ReplayCacheSettingsPane: NSView {
         statusBadgePanel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         coverageLabel.font = .systemFont(ofSize: 11.5)
-        coverageLabel.textColor = PaletteRole.textMuted.color
+        coverageLabel.textColor = .secondaryLabelColor
         let statusText = NSStackView(views: [
             makeLabel("Status & coverage", size: 12, weight: .medium, muted: false),
             coverageLabel,
@@ -185,7 +185,7 @@ final class ReplayCacheSettingsPane: NSView {
         statusRow.spacing = 12
 
         usageLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        usageLabel.textColor = PaletteRole.textMuted.color
+        usageLabel.textColor = .secondaryLabelColor
         let storageText = NSStackView(views: [
             makeLabel("Storage", size: 12, weight: .medium, muted: false),
             usageLabel,
@@ -208,7 +208,7 @@ final class ReplayCacheSettingsPane: NSView {
         clearButton.setAccessibilityLabel("Clear replay cache")
 
         feedbackLabel.font = .systemFont(ofSize: 12)
-        feedbackLabel.textColor = PaletteRole.textMuted.color
+        feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.isHidden = true
 
         let actions = NSStackView(views: [cancelButton, clearButton, feedbackLabel, NSView()])
@@ -246,8 +246,8 @@ final class ReplayCacheSettingsPane: NSView {
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

@@ -229,11 +229,10 @@ struct HistoryPoster: View {
                         .opacity(entry.state == .finished ? 0.68 : 1)
                         .historyBounds("poster:\(entry.id)")
                 } else {
-                    LinearGradient(colors: [PaletteRole.surfaceRaised.swiftUI, PaletteRole.borderSubtle.swiftUI],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: entry.isAvailable ? "play.fill" : "exclamationmark.triangle")
+                    Color.primary.opacity(0.065)
+                    Image(systemName: entry.isAvailable ? (entry.hasKaraoke ? "music.mic" : "film") : "exclamationmark.triangle")
                         .font(.system(size: width >= 100 ? 22 : 12))
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .foregroundStyle(.secondary)
                 }
             }
             .overlay(alignment: .bottom) {

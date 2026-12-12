@@ -42,13 +42,12 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
 
     init(commands: PlayerCommands) {
         self.commands = commands
-        let fill = NSColor(name: nil) { appearance in
-            let role: PaletteRole = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                ? .surfaceRaised : .surface
-            let colors = role.srgb
-            return .fromSRGB(role == .surfaceRaised ? colors.dark : colors.light)
-        }
-        super.init(fill: fill, radius: 8)
+        super.init(fill: NSColor.panelTint(opacity: 0.62),
+                   border: NSColor.labelColor.withAlphaComponent(0.12), radius: 16)
+        installBackdrop()
+        search.controlSize = .large
+        search.focusRingType = .none
+        search.font = .systemFont(ofSize: 14)
         search.placeholderString = "Search commands"
         search.setAccessibilityLabel("Search commands")
         search.delegate = self
@@ -103,8 +102,8 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
         model = initial
         let shadowHost = NSView()
         shadowHost.wantsLayer = true
-        shadowHost.layer?.shadowOpacity = 0.30
-        shadowHost.layer?.shadowRadius = 14
+        shadowHost.layer?.shadowOpacity = 0.22
+        shadowHost.layer?.shadowRadius = 20
         shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -9)
         shadowHost.addSubview(self)
         host.addSubview(shadowHost, positioned: .above, relativeTo: nil)
@@ -254,7 +253,9 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
             appendBack(command.label)
             for item in provider.submenuItems(for: command) {
                 if item.isSeparatorItem {
-                    rows.append(PaletteSurface(fill: .borderSubtle))
+                    let divider = NSBox()
+                    divider.boxType = .separator
+                    rows.append(divider)
                 } else {
                     appendRow(item.title, checked: item.state == .on, enabled: item.isEnabled) { [weak self] in
                         guard let self, self.commands.row(id)?.enabled == true, let action = item.action else { return }
@@ -278,22 +279,24 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
                         self?.run(row)
                     }
                 case .page(let page, let label):
-                    appendRow(label, hasPage: true) { [weak self] in self?.openPage(page, title: label) }
+                    appendRow(label, icon: CommandSymbols.image(for: page), hasPage: true) { [weak self] in self?.openPage(page, title: label) }
                 case .group(let label):
                     let heading = NSTextField(labelWithString: label)
                     heading.identifier = groupHeading
                     heading.font = .systemFont(ofSize: 11, weight: .semibold)
-                    heading.textColor = PaletteRole.textMuted.color
+                    heading.textColor = .secondaryLabelColor
                     rows.append(heading)
                 case .separator:
-                    rows.append(PaletteSurface(fill: .borderSubtle))
+                    let divider = NSBox()
+                    divider.boxType = .separator
+                    rows.append(divider)
                 }
             }
         }
         if rows.isEmpty {
             let empty = NSTextField(labelWithString: "No matching commands")
             empty.font = .systemFont(ofSize: 13)
-            empty.textColor = PaletteRole.textMuted.color
+            empty.textColor = .secondaryLabelColor
             empty.alignment = .center
             rows.append(empty)
         }
@@ -301,14 +304,17 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
     }
 
     private func appendBack(_ title: String) {
-        appendRow("‹  " + title, accessibilityLabel: "Back from " + title) { [weak self] in self?.goBack() }
+        appendRow(title, icon: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil),
+                  accessibilityLabel: "Back from " + title) { [weak self] in self?.goBack() }
     }
 
-    private func appendRow(_ title: String, commandID: String? = nil, hints: [ShortcutChord] = [], checked: Bool = false,
+    private func appendRow(_ title: String, commandID: String? = nil, icon: NSImage? = nil,
+                           hints: [ShortcutChord] = [], checked: Bool = false,
                            enabled: Bool = true, hasPage: Bool = false, accessibilityLabel: String? = nil,
                            action: @escaping () -> Void) {
         let button = CommandPopoverRow(title: title, hints: hints, checked: checked, enabled: enabled, hasPage: hasPage,
                                        accessibilityLabel: accessibilityLabel, onClick: action)
+        button.symbol = icon ?? commandID.flatMap { CommandSymbols.image(for: $0) }
         button.identifier = commandID.map { NSUserInterfaceItemIdentifier($0) }
         rows.append(button)
     }
@@ -348,31 +354,31 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
                                width: size.width, height: size.height)
         }
         shadowHost.frame = clampsToWindow ? placement.fitted(inside: area) : placement
-        shadowHost.layer?.shadowPath = CGPath(roundedRect: shadowHost.bounds, cornerWidth: 8, cornerHeight: 8,
+        shadowHost.layer?.shadowPath = CGPath(roundedRect: shadowHost.bounds, cornerWidth: 16, cornerHeight: 16,
                                               transform: nil)
         self.frame = shadowHost.bounds
-        search.frame = NSRect(x: 8, y: size.height - 44, width: max(0, size.width - 16), height: 36)
+        search.frame = NSRect(x: 10, y: size.height - 41, width: max(0, size.width - 20), height: 31)
         scroll.frame = NSRect(x: 8, y: 8, width: max(0, size.width - 16), height: max(0, size.height - 56))
         let width = scroll.contentSize.width
         list.frame = NSRect(x: 0, y: 0, width: width, height: max(height, scroll.contentSize.height))
         var y: CGFloat = 0
         for row in rows {
             let height = rowHeight(row)
-            row.frame = row is PaletteSurface
+            row.frame = row is NSBox
                 ? NSRect(x: 6, y: y + 5, width: max(0, width - 12), height: 1)
                 : NSRect(x: 0, y: y, width: width, height: height)
             if row.identifier == groupHeading {
                 row.frame = NSRect(x: 10, y: y + 6, width: max(0, width - 20), height: 16)
             } else if row is NSTextField {
-                row.frame.origin.y += 12
+                row.frame.origin.y += 6
             }
             y += height
         }
     }
 
     private func rowHeight(_ row: NSView) -> CGFloat {
-        if row is PaletteSurface { return 11 }
-        return row.identifier == groupHeading ? 24 : 36
+        if row is NSBox { return 11 }
+        return row.identifier == groupHeading ? 24 : 29
     }
 }
 

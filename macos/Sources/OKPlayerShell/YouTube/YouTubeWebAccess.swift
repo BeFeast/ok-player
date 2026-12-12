@@ -207,7 +207,30 @@ final class YouTubeSignInWindow: NSObject, WKNavigationDelegate, NSWindowDelegat
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "Sign in to YouTube"
         window.isReleasedWhenClosed = false
-        window.contentView = webView
+        let root = NSView()
+        window.contentView = root
+        let separator = NSBox()
+        separator.boxType = .separator
+        let notice = NSTextField(wrappingLabelWithString: "OK Player keeps this sign-in separate from your browser.")
+        notice.font = .systemFont(ofSize: 12)
+        notice.textColor = .secondaryLabelColor
+        notice.alignment = .center
+        for view in [webView, separator, notice] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: root.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: separator.topAnchor),
+            separator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            notice.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 10),
+            notice.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            notice.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            notice.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
+        ])
         super.init()
         webView.navigationDelegate = self
         window.delegate = self

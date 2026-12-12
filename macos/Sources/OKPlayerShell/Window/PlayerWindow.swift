@@ -341,7 +341,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         pinButton.image = NSImage(systemSymbolName: isPinned ? "pin.fill" : "pin", accessibilityDescription: label)
         pinButton.contentTintColor = isPinned
             ? (titleChrome.overVideo ? PaletteRole.link.overVideo : PaletteRole.link.color)
-            : (titleChrome.overVideo ? PaletteRole.onAccent.overVideo : PaletteRole.text.color)
+            : (titleChrome.overVideo ? PaletteRole.onAccent.overVideo : NSColor.labelColor)
     }
 
     /// The frame size a resize towards `frameSize` settles on: while video

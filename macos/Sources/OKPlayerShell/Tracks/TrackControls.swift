@@ -510,8 +510,10 @@ final class TrackReadoutView: PalettePanel {
     private var hideWork: DispatchWorkItem?
 
     init() {
-        super.init(fill: PaletteRole.surfaceRaised.color, radius: 8)
-        label.textColor = PaletteRole.text.color
+        super.init(fill: NSColor.panelTint(opacity: 0.72),
+                   border: NSColor.separatorColor, radius: 16)
+        installBackdrop()
+        label.textColor = .labelColor
         label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)

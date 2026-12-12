@@ -11,43 +11,42 @@ struct HistoryView: View {
             VStack(spacing: 0) {
                 header
                 if model.privateSession {
-                    banner("Private session: new opens aren’t recorded. Your existing history is still here.",
-                           symbol: "eye.slash", role: .info)
+                    banner("Private session is on. New items won’t be added to this history.",
+                           symbol: "eye.slash", role: .secondary)
                 }
                 if let readFailure = model.readFailure {
-                    banner(readFailure, symbol: "exclamationmark.triangle", role: .warning)
+                    banner(readFailure, symbol: "exclamationmark.triangle", role: .orange)
                 }
                 if let notice = model.notice {
-                    banner(notice, symbol: "exclamationmark.circle", role: .danger)
+                    banner(notice, symbol: "exclamationmark.circle", role: .red)
                 }
-                Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1)
+                Divider()
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: 740)
             .padding(.horizontal, 24)
-            .padding(.top, 22)
+            .padding(.top, 12)
             HistoryFooter(privateSession: model.privateSession, onBack: model.onBack, settings: model.onShowSettings)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-        .tint(PaletteRole.accent.swiftUI)
+        .background(Color(nsColor: .windowBackgroundColor))
         .coordinateSpace(name: "history-surface")
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 11) {
+            HStack(spacing: 10) {
                 HistoryButton("back", action: model.onBack) {
                     Image(systemName: "chevron.left")
-                        .frame(width: 32, height: 42)
-                        .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 8))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
                 .accessibilityLabel("Back to Continue watching")
                 .help("Back to Continue watching")
                 Text("History")
-                    .font(.system(size: 30, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Toggle("Private session", isOn: Binding(get: { model.privateSession },
                                                         set: { model.setPrivate($0) }))
@@ -57,15 +56,15 @@ struct HistoryView: View {
                     .fixedSize()
                     .historyBounds("private-toggle", action: { model.setPrivate(!model.privateSession) })
             }
-            .foregroundStyle(PaletteRole.text.swiftUI)
+            .foregroundStyle(.primary)
             if !model.summary.isEmpty {
                 Text(model.summary)
                     .font(.callout)
-                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    .foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 HistorySearchField(text: Binding(get: { model.search }, set: { model.setSearch($0) }))
                     .frame(maxWidth: .infinity)
@@ -74,33 +73,35 @@ struct HistoryView: View {
                 if !model.search.isEmpty {
                     HistoryButton("clear", action: { model.setSearch("") }) {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear search")
                     .help("Clear search")
                 }
             }
-            .padding(8)
-            .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PaletteRole.border.swiftUI))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
         }
         .padding(.bottom, 12)
     }
 
-    private func banner(_ text: String, symbol: String, role: PaletteRole) -> some View {
+    private func banner(_ text: String, symbol: String, role: Color) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: symbol)
-                .foregroundStyle(role.swiftUI)
+                .foregroundStyle(role)
+                .accessibilityHidden(true)
             Text(text)
                 .font(.callout)
-                .foregroundStyle(PaletteRole.text.swiftUI)
+                .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(PaletteRole.surfaceRaised.swiftUI))
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .padding(.bottom, 10)
     }
 
@@ -112,13 +113,10 @@ struct HistoryView: View {
             HistoryStateCard(symbol: "exclamationmark.triangle", title: "Couldn’t read your history just now",
                              message: message, retry: { model.retry() })
         case .empty:
-            if model.cleared {
-                HistoryStateCard(symbol: "clock.arrow.circlepath", title: "History cleared",
-                                 message: "Nothing left to show. New files you open will start a fresh history.")
-            } else {
-                HistoryStateCard(symbol: "clock.arrow.circlepath", title: "Nothing here yet",
-                                 message: "Files you open show up in History.")
-            }
+            HistoryStateCard(symbol: model.privateSession ? "eye.slash" : "clock.arrow.circlepath",
+                             title: model.cleared ? "History cleared" : "No history yet",
+                             message: model.privateSession ? "New items aren’t saved in a private session."
+                                 : "Files you open will appear here.")
         case .noMatch(let search):
             HistoryStateCard(symbol: "magnifyingglass", title: "No matches",
                              message: "Nothing in your history matches “\(search)”.")
@@ -132,11 +130,10 @@ struct HistoryView: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(sections, id: \.bucket) { section in
                     Text(section.header)
-                        .font(.caption.weight(.semibold))
-                        .tracking(1)
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 12)
-                        .padding(.top, 18)
+                        .padding(.top, 12)
                         .padding(.bottom, 6)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(section.entries) { entry in
@@ -150,15 +147,15 @@ struct HistoryView: View {
                     } else if !model.endCap.isEmpty {
                         Text(model.endCap)
                             .font(.caption)
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
                 .overlay(alignment: .top) {
-                    Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1)
+                    Divider()
                 }
-                .padding(.top, 18)
+                .padding(.top, 12)
             }
         }
     }
@@ -172,19 +169,17 @@ struct HistoryStateCard: View {
     var retry: (() -> Void)?
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 6) {
             Image(systemName: symbol)
-                .font(.system(size: 22))
-                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                .frame(width: 54, height: 54)
-                .background(Circle().fill(PaletteRole.surfaceRaised.swiftUI))
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.headline)
-                .foregroundStyle(PaletteRole.text.swiftUI)
+                .foregroundStyle(.primary)
             Text(message)
                 .font(.callout)
-                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
             if let retry {
@@ -192,7 +187,8 @@ struct HistoryStateCard: View {
                     .padding(.top, 4)
             }
         }
-        .padding(24)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 }
 
@@ -200,6 +196,7 @@ struct HistoryRow: View {
     let entry: HistoryEntry
     let model: HistoryPageModel
     let posters: HistoryPosters
+    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -209,8 +206,8 @@ struct HistoryRow: View {
                                   width: 64, height: 36)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.title)
-                            .font(.callout)
-                            .foregroundStyle(PaletteRole.text.swiftUI)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                         HistorySourceLine(entry: entry)
                     }
@@ -218,11 +215,11 @@ struct HistoryRow: View {
                     VStack(alignment: .trailing, spacing: 3) {
                         Text(entry.whenLabel)
                             .font(.caption)
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .foregroundStyle(.secondary)
                         Text(entry.isAvailable ? historyStateText(entry) : "Missing")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle((entry.state == .progress && entry.isAvailable
-                                               ? PaletteRole.link : PaletteRole.textMuted).swiftUI)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -236,8 +233,9 @@ struct HistoryRow: View {
                 actions
             } label: {
                 Image(systemName: "ellipsis")
-                    .rotationEffect(.degrees(90))
-                    .foregroundStyle(PaletteRole.text.swiftUI)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .menuStyle(.button)
             .buttonStyle(.borderless)
@@ -248,28 +246,34 @@ struct HistoryRow: View {
             .historyBounds("actions:\(entry.id)")
         }
         .padding(.horizontal, 12)
-        .frame(height: 64)
+        .frame(height: 54)
+        .background {
+            if hovering {
+                RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06))
+            }
+        }
+        .onHover { hovering = $0 }
         .contextMenu { actions }
     }
 
     @ViewBuilder private var actions: some View {
-        Button("Resume") { model.open(entry, .resume) }
+        Button("Resume", systemImage: "play.fill") { model.open(entry, .resume) }
             .disabled(!entry.isAvailable)
-        Button("Play from Start") { model.open(entry, .fromStart) }
+        Button("Play from Start", systemImage: "backward.end.fill") { model.open(entry, .fromStart) }
             .disabled(!entry.isAvailable)
         if entry.hasKaraoke {
-            Button("Open in Karaoke") { model.openInKaraoke(entry) }
+            Button("Open in Karaoke", systemImage: "music.mic") { model.openInKaraoke(entry) }
         }
         Divider()
-        Button("Remove from History") { model.remove(entry) }
+        Button("Remove from History", systemImage: "minus.circle") { model.remove(entry) }
         if model.canSaveVideo(entry) {
-            Button("Save Video…") { model.saveVideo(entry) }
+            Button("Save Video…", systemImage: "square.and.arrow.down") { model.saveVideo(entry) }
         }
-        Button("Reveal in Finder") { model.reveal(entry) }
+        Button("Reveal in Finder", systemImage: "folder") { model.reveal(entry) }
             .disabled(!model.canReveal(entry))
         if model.canMoveToTrash(entry) {
             Divider()
-            Button("Move to Trash…", role: .destructive) { model.requestMoveToTrash(entry) }
+            Button("Move to Trash…", systemImage: "trash", role: .destructive) { model.requestMoveToTrash(entry) }
         }
     }
 }
@@ -282,7 +286,7 @@ struct HistorySourceLine: View {
         HStack(spacing: 6) {
             Text(entry.location)
                 .font(.caption)
-                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             if entry.hasKaraoke {
@@ -304,7 +308,7 @@ struct KaraokeBadge: View {
             if !compact { Text("Karaoke") }
         }
         .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(PaletteRole.text.swiftUI)
+        .foregroundStyle(Color(nsColor: .labelColor))
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Karaoke ready")
@@ -322,7 +326,7 @@ private struct HistorySearchField: NSViewRepresentable {
         field.placeholderString = "Search history"
         field.setAccessibilityLabel("Search history")
         field.font = .systemFont(ofSize: NSFont.systemFontSize)
-        field.textColor = PaletteRole.text.color
+        field.textColor = .labelColor
         field.isEditable = true
         field.isSelectable = true
         field.isBezeled = false

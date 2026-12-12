@@ -138,6 +138,36 @@ final class KaraokeTests: XCTestCase {
         XCTAssertTrue(controller.strip.progressBar.isHidden)
     }
 
+    func testCompactKaraokeFitsTheStageAndAlignsTheModeAndBlendControls() {
+        _ = NSApplication.shared
+        let strip = KaraokeStripView()
+        strip.show(view(.processing, message: "Separating vocals and instruments", detail: "Separating stems",
+                        progress: 0.4, canCancel: true))
+        strip.frame = NSRect(x: 0, y: 0, width: 280, height: strip.preferredHeight)
+        strip.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(strip.titleLabel.frame.width, strip.titleLabel.intrinsicContentSize.width)
+        XCTAssertFalse(strip.titleLabel.frame.intersects(strip.actionButton.frame))
+        XCTAssertLessThan(strip.progressBar.frame.maxX, strip.actionButton.frame.minX)
+        XCTAssertLessThan(strip.progressBar.frame.maxY, strip.detailLabel.frame.minY)
+        XCTAssertTrue(strip.bounds.contains(strip.actionButton.frame))
+        var cancelled = false
+        strip.onCancel = { cancelled = true }
+        strip.actionButton.performClick(nil)
+        XCTAssertTrue(cancelled)
+
+        strip.show(view(.ready, mode: .instrumental, message: "Karaoke ready", hasLyrics: true,
+                        hasVocals: true, vocalLevel: 50, canBlend: true))
+        strip.setFrameSize(NSSize(width: 280, height: strip.preferredHeight))
+        strip.layoutSubtreeIfNeeded()
+        XCTAssertEqual(strip.titleLabel.frame.midY, strip.modeControl.frame.midY, accuracy: 1)
+        XCTAssertLessThan(strip.titleLabel.frame.maxX, strip.modeControl.frame.minX)
+        XCTAssertTrue(strip.bounds.contains(strip.modeControl.frame))
+        XCTAssertLessThan(strip.modeControl.frame.maxY, strip.vocalSlider.frame.minY)
+        XCTAssertLessThan(strip.vocalLabel.frame.maxX, strip.vocalSlider.frame.minX)
+        XCTAssertLessThan(strip.vocalSlider.frame.maxX, strip.vocalValueLabel.frame.minX)
+        XCTAssertEqual(strip.vocalSlider.frame.midY, strip.vocalValueLabel.frame.midY, accuracy: 1)
+    }
+
     func testVocalLevelRowFollowsTheSessionState() {
         _ = NSApplication.shared
         let controller = KaraokeController()

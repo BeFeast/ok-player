@@ -39,8 +39,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     let autoHide: AutoHide
     let scrim = TransportScrim()
-    let panel = PalettePanel(fill: NSColor.fromSRGB(0x161619).withAlphaComponent(0.50),
-                             border: NSColor.white.withAlphaComponent(0.12), radius: 14)
+    let panel = PalettePanel(fill: NSColor.black.withAlphaComponent(0.42),
+                             border: NSColor.white.withAlphaComponent(0.20), radius: 24)
     let scrubber = ScrubberView()
     let elapsedLabel = NSTextField(labelWithString: "00:00")
     let trailingLabel = NSButton(title: "-00:00", target: nil, action: nil)
@@ -52,8 +52,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     let volumeWick = VolumeWick()
     let volumeSlider = VolumeSliderView()
     let volumeReadout = VolumeReadoutField()
-    let volumeCapsule = PalettePanel(fill: NSColor.fromSRGB(0x1c1c20).withAlphaComponent(0.76),
-                                     border: PaletteRole.borderSubtle.overVideo, radius: 13)
+    let volumeCapsule = PalettePanel(fill: NSColor.black.withAlphaComponent(0.46),
+                                     border: NSColor.white.withAlphaComponent(0.20), radius: 20)
     let fullscreenButton = TransportOverlay.iconButton("arrow.up.left.and.arrow.down.right", "Enter Full Screen")
     let moreButton = TransportOverlay.iconButton("ellipsis", "More")
     let seekPreview = SeekPreviewTooltip()
@@ -682,16 +682,21 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     // MARK: Layout
 
     private func buildPanel() {
-        for view in [scrim, panel, volumeCapsule] {
+        for view in [scrim, panel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        for view in [abLoopBadge, seekPreview] as [NSView] {
+        // The capsule is positioned in its host by positionVolume(). A material
+        // subview can trigger an Auto Layout pass before the next mouse event.
+        for view in [volumeCapsule, abLoopBadge, seekPreview] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
         abLoopBadge.onClear = { [weak self] in self?.onClearAbLoop?() }
-        for view in [panel, volumeCapsule] { view.appearance = NSAppearance(named: .darkAqua) }
+        for view in [panel, volumeCapsule] {
+            view.appearance = NSAppearance(named: .darkAqua)
+            view.installBackdrop(.hudWindow)
+        }
         let fill = panel.widthAnchor.constraint(equalTo: widthAnchor, constant: -32)
         fill.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10)
         NSLayoutConstraint.activate([
@@ -838,10 +843,12 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     private static func symbol(_ name: String, _ label: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: label)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .medium))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(
+                pointSize: name == "play.fill" || name == "pause.fill" ? 17 : 14, weight: .medium
+            ))
     }
 
-    /// A borderless 26-point button showing the SF Symbol `name` in the text colour.
+    /// A borderless button showing the SF Symbol `name` in the text colour.
     static func iconButton(_ name: String, _ label: String) -> NSButton {
         let button = TransportIconButton()
         button.title = ""
@@ -874,10 +881,30 @@ private final class TransportIconButton: NSButton {
 
     override var intrinsicContentSize: NSSize { NSSize(width: 26, height: 26) }
 
+    private var hoverArea: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        hovered = false
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
-        if isHighlighted {
-            PaletteRole.selected.color.setFill()
+        let radius = min(bounds.width, bounds.height) / 2
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius)
+        if isEnabled && (isHighlighted || hovered) {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.23 : 0.13).setFill()
             shape.fill()
         }
         super.draw(dirtyRect)

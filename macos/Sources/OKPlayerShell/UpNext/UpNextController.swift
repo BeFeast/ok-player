@@ -103,6 +103,7 @@ final class UpNextController: NSObject {
         NSLayoutConstraint.deactivate(standardLayout + musicLayout)
         panel.removeFromSuperview()
         musicLayout.removeAll()
+        panel.usesMusicSurface = host != nil
         if let host {
             host.addSubview(panel)
             musicLayout = [

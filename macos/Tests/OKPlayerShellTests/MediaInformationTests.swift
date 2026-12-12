@@ -53,6 +53,33 @@ final class MediaInformationTests: XCTestCase {
     }
 
     @MainActor
+    func testLongMediaTitleSharesTheHeaderWithTheTabsAtMinimumSize() throws {
+        _ = NSApplication.shared
+        let title = String(repeating: "Chapter title ", count: 16)
+        let info = MediaInfoSheet(title: title, path: nil, streams: [], trackGroups: [], streamsEmpty: nil,
+                                  stats: [], statsEmpty: nil, clipboardText: title)
+        let panel = MediaInformationPanel { .init(generation: 1, status: .paused, information: info) }
+        defer { panel.close() }
+        panel.refresh()
+        panel.setContentSize(panel.contentMinSize)
+        let root = try XCTUnwrap(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+
+        func titleField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.stringValue == title { return field }
+            return view.subviews.lazy.compactMap { titleField(in: $0) }.first
+        }
+        let label = try XCTUnwrap(titleField(in: root))
+        let source = label.convert(label.bounds, to: root)
+        let tabs = panel.tabs.convert(panel.tabs.bounds, to: root)
+        XCTAssertEqual(source.midY, tabs.midY, accuracy: 2)
+        XCTAssertGreaterThan(source.width, 100)
+        XCTAssertLessThan(source.maxX, tabs.minX)
+        XCTAssertTrue(root.bounds.contains(tabs))
+        XCTAssertEqual(label.toolTip, title)
+    }
+
+    @MainActor
     func testPanelDrivesNativeControlsAndClearsItsCopyActionOnReplacement() throws {
         _ = NSApplication.shared
         let reply = try GoldenFixtures.decode(QueryReply.self, Self.fixtures[1])

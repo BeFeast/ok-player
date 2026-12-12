@@ -77,7 +77,7 @@ extension VerifyRun {
                   self.app.statusLayer.toastView.isHidden,
                   !self.app.history.welcomeView.isHidden,
                   !self.app.history.welcomeView.bounds.isEmpty else { return false }
-            return self.app.history.welcome.isFirstRun || !self.app.history.shelfBounds.isEmpty
+            return self.app.history.welcome.isFirstRun || self.app.history.shelfBounds["shelf-title"] != nil
         }
         guard let root = app.window.contentView, let video = app.video else {
             throw VerifyError("The Welcome window or video plane disappeared")
@@ -155,16 +155,18 @@ extension VerifyRun {
     }
 
     private func headingPixels(_ bitmap: NSBitmapImageRep, host: CGRect, appearance: NSAppearance) -> CGRect? {
-        let x = Int(max(24, (host.width - 680) / 2) * 2)
-        let y = bitmap.pixelsHigh - Int(host.maxY * 2)
-        // On the controlled wide viewport the 30pt heading occupies this box,
-        // above the smaller subtitle. Require complete ink, away from its edges.
-        let region = CGRect(x: x - 4, y: y + 52, width: 590, height: 74)
+        // Use the mounted title's top-origin bounds in the 2× capture. The shelf
+        // moves as a group and its width depends on the number of entries.
+        guard let title = app.history.shelfBounds["shelf-title"]?.frame, !title.isEmpty else { return nil }
+        let box = CGRect(x: (host.minX + title.minX) * 2,
+                         y: CGFloat(bitmap.pixelsHigh) - (host.maxY - title.minY) * 2,
+                         width: title.width * 2, height: title.height * 2)
+        let region = box.integral.insetBy(dx: -4, dy: -4)
         guard region.minX >= 0, region.maxX <= CGFloat(bitmap.pixelsWide),
               region.minY >= 0, region.maxY <= CGFloat(bitmap.pixelsHigh) else { return nil }
-        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let palette = PaletteRole.text.srgb
-        let ink = NSColor.fromSRGB(dark ? palette.dark : palette.light)
+        var resolved: NSColor?
+        appearance.performAsCurrentDrawingAppearance { resolved = NSColor.labelColor.usingColorSpace(.sRGB) }
+        guard let ink = resolved else { return nil }
         var painted = CGRect.null
         for row in stride(from: Int(region.minY), to: Int(region.maxY), by: 2) {
             for column in stride(from: Int(region.minX), to: Int(region.maxX), by: 2) {
@@ -173,7 +175,8 @@ extension VerifyRun {
                 }
             }
         }
-        guard painted.width >= 440, painted.height >= 38, region.insetBy(dx: 2, dy: 2).contains(painted) else {
+        guard painted.width >= box.width * 0.9, painted.height >= box.height * 0.55,
+              region.insetBy(dx: 2, dy: 2).contains(painted) else {
             return nil
         }
         return painted

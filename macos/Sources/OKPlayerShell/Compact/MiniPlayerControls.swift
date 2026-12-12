@@ -22,9 +22,9 @@ final class MiniPlayerControls: NSView {
     let mute = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
     let more = TransportOverlay.iconButton("ellipsis", "More commands")
     let seek = ScrubberView()
-    private let caption = MiniMaterial(radius: 12)
+    private let caption = MiniMaterial(radius: 17)
     private let playPlate = MiniMaterial(radius: 22)
-    private let rail = MiniMaterial(radius: 12)
+    private let rail = MiniMaterial(radius: 19)
     private let title = NSTextField(labelWithString: "")
     private let elapsed = NSTextField(labelWithString: "00:00")
     private var surfaces: [MiniMaterial] { [caption, playPlate, rail] }
@@ -55,7 +55,9 @@ final class MiniPlayerControls: NSView {
         [elapsed, seek, mute, more].forEach(rail.addSubview)
         [expand, play, closeMedia, mute, more].forEach { $0.refusesFirstResponder = false }
         title.font = .systemFont(ofSize: 12, weight: .semibold)
-        title.lineBreakMode = .byTruncatingTail
+        title.lineBreakMode = .byTruncatingMiddle
+        title.alignment = .center
+        play.image = play.image?.withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
         elapsed.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         updateMaterial()
     }
@@ -65,12 +67,12 @@ final class MiniPlayerControls: NSView {
     override func layout() {
         super.layout()
         let width = bounds.width
-        caption.frame = NSRect(x: 8, y: bounds.height - 50, width: width - 16, height: 42)
-        expand.frame = NSRect(x: 8, y: 7, width: 28, height: 28)
-        closeMedia.frame = NSRect(x: caption.bounds.width - 36, y: 7, width: 28, height: 28)
-        title.frame = NSRect(x: 46, y: 12, width: max(0, caption.bounds.width - 90), height: 17)
+        caption.frame = NSRect(x: 8, y: bounds.height - 42, width: width - 16, height: 34)
+        expand.frame = NSRect(x: 4, y: 3, width: 28, height: 28)
+        closeMedia.frame = NSRect(x: caption.bounds.width - 32, y: 3, width: 28, height: 28)
+        title.frame = NSRect(x: 36, y: 8, width: max(0, caption.bounds.width - 72), height: 17)
         playPlate.frame = NSRect(x: bounds.midX - 22, y: bounds.midY - 22, width: 44, height: 44)
-        rail.frame = NSRect(x: 10, y: 9, width: width - 20, height: 40)
+        rail.frame = NSRect(x: 8, y: 8, width: width - 16, height: 40)
         // A centered play button would cover the lifted cue on a short
         // video. Keep it in the rail while that subtitle track is selected.
         let playInRail = hasSubtitles && bounds.height < 220
@@ -96,14 +98,17 @@ final class MiniPlayerControls: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !usesSolidMaterial,
-              let fade = NSGradient(starting: NSColor.black.withAlphaComponent(0.5), ending: .clear) else { return }
+              let fade = NSGradient(starting: NSColor.black.withAlphaComponent(0.22), ending: .clear) else { return }
         for surface in surfaces where !surface.isHidden {
             fade.draw(in: surface.frame.insetBy(dx: -24, dy: -28), relativeCenterPosition: .zero)
         }
     }
 
     func update(_ view: TransportView, title name: String, playing: Bool) {
-        title.stringValue = name
+        if title.stringValue != name {
+            title.stringValue = name
+            title.toolTip = name
+        }
         if elapsed.stringValue != view.elapsed {
             elapsed.stringValue = view.elapsed
             needsLayout = true
@@ -120,7 +125,7 @@ final class MiniPlayerControls: NSView {
     private func updateSymbol(_ button: NSButton, _ symbol: String, label: String) {
         guard button.toolTip != label else { return }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: button === play ? 18 : 14, weight: .medium))
         button.toolTip = label
         button.setAccessibilityLabel(label)
     }
@@ -128,7 +133,7 @@ final class MiniPlayerControls: NSView {
     private func updateMaterial() {
         needsDisplay = true
         for view in surfaces { view.accessibility = accessibility }
-        let text = accessibility.increaseContrast ? NSColor.labelColor : PaletteRole.text.overVideo
+        let text = accessibility.increaseContrast ? NSColor.labelColor : NSColor.white
         [expand, play, closeMedia, mute, more].forEach { $0.contentTintColor = text }
         title.textColor = text
         elapsed.textColor = text
@@ -193,22 +198,13 @@ private final class MiniMaterial: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let body = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            NSGraphicsContext.saveGraphicsState()
-            if !isSolid {
-                let shadow = NSShadow()
-                shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
-                shadow.shadowOffset = NSSize(width: 0, height: -6)
-                shadow.shadowBlurRadius = 18
-                shadow.set()
-            }
             let fill = accessibility.increaseContrast ? NSColor.windowBackgroundColor
-                : NSColor(srgbRed: 0.09, green: 0.10, blue: 0.11, alpha: isSolid ? 1 : 0.82)
+                : NSColor(white: 0.09, alpha: isSolid ? 1 : 0.76)
             fill.setFill()
             body.fill()
-            NSGraphicsContext.restoreGraphicsState()
-            let stroke = accessibility.increaseContrast ? NSColor.labelColor : PaletteRole.borderSubtle.overVideo
+            let stroke = accessibility.increaseContrast ? NSColor.labelColor : NSColor.white.withAlphaComponent(0.18)
             stroke.setStroke()
-            body.lineWidth = 1
+            body.lineWidth = accessibility.increaseContrast ? 1 : 0.5
             body.stroke()
         }
     }

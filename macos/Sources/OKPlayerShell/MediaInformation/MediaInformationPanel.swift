@@ -73,6 +73,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         guard next != presentation else { return }
         presentation = next
         sourceLabel.stringValue = next?.information?.title ?? ""
+        sourceLabel.toolTip = next?.information?.title
         pathLabel.stringValue = next?.information?.path ?? ""
         pathLabel.toolTip = next?.information?.path
         copyButton.isEnabled = next?.information != nil
@@ -123,31 +124,19 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     }
 
     private func build() {
-        let root = PaletteSurface(fill: .canvas)
+        let root = PalettePanel(fill: .windowBackgroundColor, border: .clear, radius: 0)
         contentView = root
-
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "info.circle.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 28, weight: .regular))
-        icon.contentTintColor = PaletteRole.accent.color
-        icon.setAccessibilityElement(false)
-        let heading = NSTextField(labelWithString: title)
-        heading.font = .systemFont(ofSize: 19, weight: .semibold)
-        sourceLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        sourceLabel.textColor = PaletteRole.textMuted.color
+        backgroundColor = .windowBackgroundColor
+        sourceLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        sourceLabel.textColor = .labelColor
         sourceLabel.lineBreakMode = .byTruncatingMiddle
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let headerLabels = NSStackView(views: [heading, sourceLabel])
-        headerLabels.orientation = .vertical
-        headerLabels.alignment = .leading
-        headerLabels.spacing = 3
-        let header = NSStackView(views: [icon, headerLabels])
-        header.alignment = .centerY
-        header.spacing = 12
+        sourceLabel.setAccessibilityLabel("Media title")
 
         tabs.selectedSegment = MediaInformationTab.streams.rawValue
-        tabs.segmentStyle = .rounded
+        tabs.segmentStyle = .automatic
+        tabs.setContentHuggingPriority(.required, for: .horizontal)
+        tabs.setContentCompressionResistancePriority(.required, for: .horizontal)
         tabs.target = self
         tabs.action = #selector(changeTab)
         tabs.setAccessibilityLabel("Media information tabs")
@@ -157,8 +146,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         let done = NSButton(title: "Done", target: self, action: #selector(performClose(_:)))
         done.bezelStyle = .rounded
         done.keyEquivalent = "\u{1b}"
-        pathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        pathLabel.textColor = PaletteRole.textMuted.color
+        pathLabel.font = .systemFont(ofSize: 12)
+        pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.isSelectable = true
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -167,7 +156,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         footer.alignment = .centerY
         footer.spacing = 8
 
-        [header, tabs, body, pathLabel, footer].forEach {
+        [sourceLabel, tabs, body, pathLabel, footer].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -185,14 +174,12 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         root.addSubview(split)
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            header.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
-            icon.widthAnchor.constraint(equalToConstant: 32),
-            icon.heightAnchor.constraint(equalToConstant: 32),
-            tabs.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            tabs.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
-            body.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 7),
+            sourceLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            sourceLabel.trailingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: -14),
+            sourceLabel.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+            tabs.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            tabs.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            body.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 6),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             body.bottomAnchor.constraint(equalTo: split.topAnchor),
@@ -227,8 +214,10 @@ private struct MediaInformationBody: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if model.content.sections.isEmpty && model.content.tracks.isEmpty {
-                    Text(model.content.placeholder).foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        .padding(.vertical, 14)
+                    Text(model.content.placeholder)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
                 }
                 ForEach(model.content.sections, id: \.title) { section in
                     card(section.title) {
@@ -236,12 +225,13 @@ private struct MediaInformationBody: View {
                                   alignment: .leading, spacing: 8) {
                             ForEach(section.rows, id: \.label) { row in
                                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                    Text(row.label).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                                    Text(row.label).foregroundStyle(Color.secondary)
                                         .frame(width: 106, alignment: .leading)
                                     Text(row.value)
                                         .fontWeight(row.highlight ? .semibold : .regular)
-                                        .foregroundStyle(row.highlight ? PaletteRole.accent.swiftUI
-                                                         : PaletteRole.text.swiftUI)
+                                        .foregroundStyle(row.highlight ? Color.accentColor : Color.primary)
+                                        .monospacedDigit()
+                                        .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .accessibilityElement(children: .combine)
@@ -271,23 +261,20 @@ private struct MediaInformationBody: View {
             ForEach(Array(group.tracks.enumerated()), id: \.offset) { _, track in
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
                     Text(track.idLabel).monospacedDigit()
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .foregroundStyle(Color.secondary)
                         .frame(width: 44, alignment: .leading)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).fontWeight(track.selected ? .semibold : .regular)
                         if !track.detail.isEmpty {
                             Text(track.detail).font(.caption)
-                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                                .foregroundStyle(Color.secondary)
                         }
                     }
                     Spacer(minLength: 8)
                     if let badge = track.badge {
-                        Text(badge).font(.caption2.weight(.semibold))
-                            .foregroundStyle(PaletteRole.accent.swiftUI)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 4).strokeBorder(PaletteRole.accent.swiftUI)
-                            }
+                        Label(badge, systemImage: "checkmark").font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -298,16 +285,16 @@ private struct MediaInformationBody: View {
 
     private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.subheadline.weight(.semibold))
-                .foregroundStyle(PaletteRole.accent.swiftUI)
+            Text(title).font(.body.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            content().font(.callout).foregroundStyle(PaletteRole.text.swiftUI)
+            Divider()
+            content().font(.callout).foregroundStyle(.primary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(PaletteRole.surface.swiftUI, in: RoundedRectangle(cornerRadius: 8))
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay {
-            RoundedRectangle(cornerRadius: 8).strokeBorder(PaletteRole.borderSubtle.swiftUI)
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08))
                 .allowsHitTesting(false)
         }
     }

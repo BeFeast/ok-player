@@ -1,17 +1,16 @@
 import AppKit
 
-/// The theme canvas behind the player content.
+/// The app draws its own background so that the player and sheets also have
+/// the correct appearance when captured without the system window frame.
 final class PlayerCanvas: NSView {
     override func draw(_ dirtyRect: NSRect) {
         Self.drawCanvas(in: bounds, appearance: effectiveAppearance)
     }
 
     static func drawCanvas(in bounds: NSRect, appearance: NSAppearance) {
-        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         appearance.performAsCurrentDrawingAppearance {
-            let start = (dark ? PaletteRole.surface : PaletteRole.canvas).color
-            let end = (dark ? PaletteRole.canvas : PaletteRole.surfaceRaised).color
-            NSGradient(starting: start, ending: end)?.draw(in: bounds, angle: -45)
+            NSColor.windowBackgroundColor.setFill()
+            bounds.fill()
         }
     }
 

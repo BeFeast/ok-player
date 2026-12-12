@@ -102,14 +102,18 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         window.title = "Send Feedback"
         window.appearance = app.window.effectiveAppearance
         window.delegate = self
-        let root = NSView()
+        let root = PalettePanel(fill: .windowBackgroundColor, border: .clear, radius: 0)
         window.contentView = root
 
         let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 9
+        scroll.layer?.masksToBounds = true
         scroll.hasVerticalScroller = true
         scroll.documentView = descriptionView
         descriptionView.isRichText = false
+        descriptionView.textContainerInset = NSSize(width: 7, height: 10)
         descriptionView.setAccessibilityLabel("Description")
         descriptionView.font = .systemFont(ofSize: NSFont.systemFontSize)
         descriptionView.isVerticallyResizable = true
@@ -120,6 +124,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
 
         reportKind.addItems(withTitles: ["Bug report", "Feature request"])
         reportKind.setAccessibilityLabel("Feedback type")
+        name.bezelStyle = .roundedBezel
         name.placeholderString = "Name or GitHub (optional)"
         name.setAccessibilityLabel("Name or GitHub (optional)")
         includeDiagnostics.state = form.draft.map { $0.report.diagnostics == nil ? .off : .on } ?? .on
@@ -128,42 +133,67 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         reportKind.selectItem(at: form.draft?.report.kind == .feature ? 1 : 0)
 
         thumbnail.imageScaling = .scaleProportionallyDown
+        thumbnail.wantsLayer = true
+        thumbnail.layer?.cornerRadius = 6
+        thumbnail.layer?.masksToBounds = true
         thumbnail.setAccessibilityLabel("Attached player screenshot")
         thumbnail.widthAnchor.constraint(equalToConstant: 112).isActive = true
         thumbnail.heightAnchor.constraint(equalToConstant: 64).isActive = true
         setScreenshot(form.draft?.report.screenshot)
+        captureButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
+        captureButton.imagePosition = .imageLeading
         let attachments = horizontal([captureButton, thumbnail, remove])
 
         let privacy = NSTextField(wrappingLabelWithString: form.privacy)
+        privacy.font = .systemFont(ofSize: 12)
         privacy.textColor = .secondaryLabelColor
+        privacy.setContentCompressionResistancePriority(.required, for: .vertical)
         status.stringValue = form.draft?.message ?? ""
+        status.font = .systemFont(ofSize: 12, weight: .medium)
         status.textColor = .secondaryLabelColor
+        discard.hasDestructiveAction = true
         discard.isHidden = token == nil
         sendButton.title = token == nil ? "Send" : "Retry"
         cancel.keyEquivalent = "\u{1b}"
         sendButton.bezelStyle = .rounded
         sendButton.keyEquivalent = "\r"
-        let buttons = horizontal([discard, cancel, sendButton])
-        let body = NSStackView(views: [
-            NSTextField(labelWithString: "Description"), scroll, reportKind, name, includeDiagnostics,
-            attachments, privacy, status, buttons,
-        ])
+        let heading = NSTextField(labelWithString: "Description")
+        heading.font = .systemFont(ofSize: 15, weight: .semibold)
+        let header = horizontal([heading, NSView(), reportKind])
+        let buttons = horizontal([discard, NSView(), cancel, sendButton])
+        let body = NSStackView(views: [header, scroll, name, attachments, includeDiagnostics, privacy, status])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = 10
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(buttons)
+        let separator = NSBox()
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(separator)
         NSLayoutConstraint.activate([
             body.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -16),
+            body.bottomAnchor.constraint(lessThanOrEqualTo: separator.topAnchor, constant: -10),
+            header.widthAnchor.constraint(equalTo: body.widthAnchor),
+            buttons.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            separator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
             scroll.widthAnchor.constraint(equalTo: body.widthAnchor),
-            scroll.heightAnchor.constraint(equalToConstant: 114),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78),
             name.widthAnchor.constraint(equalTo: body.widthAnchor),
             privacy.widthAnchor.constraint(equalTo: body.widthAnchor),
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
         ])
+        let preferredHeight = scroll.heightAnchor.constraint(equalToConstant: 114)
+        preferredHeight.priority = .defaultLow
+        preferredHeight.isActive = true
         for (button, action) in [
             (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
             (cancel, #selector(close)), (discard, #selector(discardDraft)), (sendButton, #selector(send)),

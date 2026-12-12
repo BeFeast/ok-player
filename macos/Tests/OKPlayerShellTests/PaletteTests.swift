@@ -49,7 +49,7 @@ final class PaletteTests: XCTestCase {
             let appearance = try XCTUnwrap(NSAppearance(named: scheme == .light ? .aqua : .darkAqua))
             var rendered: CGImage?
             appearance.performAsCurrentDrawingAppearance {
-                let marker = content.padding(2).background(PaletteRole.canvas.swiftUI)
+                let marker = content.padding(2).background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.colorScheme, scheme)
                 let renderer = ImageRenderer(content: marker)
                 renderer.scale = 3
@@ -76,7 +76,7 @@ final class PaletteTests: XCTestCase {
             Text("Karaoke")
         }
         .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(PaletteRole.text.swiftUI)
+        .foregroundStyle(Color(nsColor: .labelColor))
         .fixedSize()
         for scheme in [ColorScheme.light, .dark] {
             let measured = try renderedContrast(KaraokeBadge(), in: scheme)

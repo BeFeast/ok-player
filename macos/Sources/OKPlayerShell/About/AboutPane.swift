@@ -84,7 +84,7 @@ final class AboutPane: NSView {
     }
 
     private func card(_ title: String, body: NSView) -> NSView {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         let heading = label(title, size: 11, weight: .semibold, muted: true)
         let stack = vertical([heading, body], spacing: 10)
         pin(stack, to: panel, horizontal: 16, vertical: 12)
@@ -168,7 +168,7 @@ final class AboutPane: NSView {
     }
 
     private func divider() -> NSView {
-        let line = SettingsBackdrop(.borderSubtle)
+        let line = SettingsStyle.divider()
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return line
     }
