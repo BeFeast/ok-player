@@ -245,7 +245,7 @@ final class TrackControlsTests: XCTestCase {
     override func record(_ issue: XCTIssue) {
         super.record(issue)
         if name.contains("testShortPanel") || name.contains("testTrackKeys") {
-            print("::error::Subtitle panel, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+            print("::error::\(name), line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
         }
     }
 
@@ -313,14 +313,19 @@ final class TrackControlsTests: XCTestCase {
     func testTrackKeysSkipDisabledSecondaryRowsAndTabToAdjustments() throws {
         let rig = try PlayerRig(controls: controls, commands: commands)
         defer { rig.close() }
-        // Production routes keys through the app monitor before the player
-        // shortcuts. The window callback alone must not make this test pass.
+        // Capture the actual monitor installed on open. XCTest has no running
+        // application event loop. Unconsumed events take the window's real route.
+        var monitor: ((NSEvent) -> NSEvent?)?
+        controls.monitorKeyDown = { handler in
+            monitor = handler
+            return nil
+        }
         rig.window.inputRouter = PlayerInputRouter(commands: commands, context: CommandPopover(commands: commands))
         rig.window.onPlayerInput = nil
-        rig.osc.frame = try XCTUnwrap(rig.window.contentView).bounds
-        rig.window.alphaValue = 0
-        rig.window.makeKeyAndOrderFront(nil)
-        XCTAssertTrue(rig.window.makeFirstResponder(rig.video))
+        func send(_ characters: String, keyCode: UInt16) throws {
+            let handle = try XCTUnwrap(monitor)
+            if let event = handle(try rig.key(characters, keyCode: keyCode)) { rig.window.sendEvent(event) }
+        }
         var subtitles = SubtitleSettingsView.default
         subtitles.hasMedia = true
         subtitles.primaryTracks = [TrackChoice(id: 1, label: "English", selected: true)]
@@ -332,17 +337,16 @@ final class TrackControlsTests: XCTestCase {
         controls.querySubtitles = { subtitles }
         controls.sessionChanged(SessionSnapshot(status: .paused))
         controls.subtitleButton.performClick(nil)
-        rig.window.layoutIfNeeded()
         XCTAssertTrue(controls.isPopoverShown)
-        NSApp.sendEvent(try rig.key("\u{f701}", keyCode: 125))
+        try send("\u{f701}", keyCode: 125)
         XCTAssertTrue(rig.window.firstResponder is TrackRowButton)
         XCTAssertTrue(dispatched.isEmpty)
-        NSApp.sendEvent(try rig.key("\r", keyCode: 36))
+        try send("\r", keyCode: 36)
         XCTAssertEqual(dispatched, [.subtitles(action: .selectSecondary(id: 2))])
-        NSApp.sendEvent(try rig.key("\t", keyCode: 48))
-        NSApp.sendEvent(try rig.key("\r", keyCode: 36))
+        try send("\t", keyCode: 48)
+        try send("\r", keyCode: 36)
         XCTAssertEqual(invoked, [TrackMenus.delayBack])
-        NSApp.sendEvent(try rig.key("\u{1b}", keyCode: WindowKeys.escapeKeyCode))
+        try send("\u{1b}", keyCode: WindowKeys.escapeKeyCode)
         XCTAssertFalse(controls.isPopoverShown)
         XCTAssertTrue(rig.window.firstResponder === rig.video)
     }
@@ -389,6 +393,7 @@ private final class PlayerRig {
         let root = NSView()
         window.contentView = root
         root.addSubview(video)
+        osc.frame = root.bounds
         root.addSubview(osc)
         osc.focusReturn = video
         controls.install(in: osc, over: root)
