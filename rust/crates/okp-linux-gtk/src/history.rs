@@ -82,6 +82,11 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
+    /// Get the remembered choices for a repeat from the start.
+    pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
+        self.0.repeat_choices(source)
+    }
+
     /// Report what the engine shows; see [`ShellHistory::refresh`].
     pub fn refresh(&mut self, report: EngineReport) -> Followed {
         self.0.refresh(report)

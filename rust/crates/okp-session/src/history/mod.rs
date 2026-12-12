@@ -33,7 +33,7 @@ mod writer;
 
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
-pub use shell::ShellHistory;
+pub use shell::{ShellHistory, apply_mpv_file_choices};
 pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
@@ -1264,72 +1264,92 @@ impl SessionHistory {
     }
 }
 
-/// Select the remembered tracks a loaded file has, and set its subtitle delay.
-/// A remembered "off" turns the kind off; a remembered track the file lacks
-/// leaves the engine's own choice.
+/// Remembered selections and settings to apply once the engine has loaded a file.
+/// A missing selection leaves the engine's own choice in place.
+#[derive(Debug, Default)]
+pub struct FileChoices {
+    pub audio: Option<Option<i64>>,
+    pub subtitle: Option<Option<i64>>,
+    pub secondary_subtitle: Option<Option<i64>>,
+    pub subtitle_delay: Option<f64>,
+    pub subtitle_scale: Option<f64>,
+    pub audio_delay: Option<f64>,
+    pub speed: Option<f64>,
+    pub video_geometry: Option<okp_core::video_geometry::VideoGeometry>,
+}
+
+impl FileChoices {
+    pub fn for_loaded_file(
+        choices: &Preferences,
+        mut has_track: impl FnMut(CoreTrackKind, i64) -> bool,
+    ) -> Self {
+        let mut select = |kind, enabled, id| match (enabled, id) {
+            (Some(false), _) => Some(None),
+            (Some(true), Some(id)) if has_track(kind, id) => Some(Some(id)),
+            _ => None,
+        };
+        Self {
+            audio: select(
+                CoreTrackKind::Audio,
+                choices.audio_enabled,
+                choices.audio_track_id,
+            ),
+            subtitle: select(
+                CoreTrackKind::Subtitle,
+                choices.subtitle_enabled,
+                choices.subtitle_track_id,
+            ),
+            secondary_subtitle: select(
+                CoreTrackKind::Subtitle,
+                choices.secondary_subtitle_enabled,
+                choices
+                    .secondary_subtitle_track_id
+                    .filter(|id| choices.subtitle_track_id != Some(*id)),
+            ),
+            subtitle_delay: choices.subtitle_delay.filter(|value| value.is_finite()),
+            subtitle_scale: choices.subtitle_scale.filter(|value| value.is_finite()),
+            audio_delay: choices.audio_delay.filter(|value| value.is_finite()),
+            speed: choices.speed.filter(|value| value.is_finite()),
+            video_geometry: choices.video_geometry,
+        }
+    }
+}
+
 fn apply_file_choices(
     choices: &Preferences,
     tracks: &[TrackInfo],
     engine: &dyn Engine,
     queue: &mut Coalescer,
 ) {
-    for (kind, core_kind, enabled, id) in [
-        (
-            TrackKind::Audio,
-            CoreTrackKind::Audio,
-            choices.audio_enabled,
-            choices.audio_track_id,
-        ),
-        (
-            TrackKind::Subtitle,
-            CoreTrackKind::Subtitle,
-            choices.subtitle_enabled,
-            choices.subtitle_track_id,
-        ),
+    let choices = FileChoices::for_loaded_file(choices, |kind, id| {
+        tracks
+            .iter()
+            .any(|track| track.kind == kind && track.id == id)
+    });
+    for (kind, selection) in [
+        (TrackKind::Audio, choices.audio),
+        (TrackKind::Subtitle, choices.subtitle),
     ] {
-        let select = match (enabled, id) {
-            (Some(false), _) => None,
-            (Some(true), Some(id))
-                if tracks
-                    .iter()
-                    .any(|track| track.kind == core_kind && track.id == id) =>
-            {
-                Some(id)
-            }
-            _ => continue,
-        };
-        forward(engine, &Command::SelectTrack { kind, id: select }, queue);
-    }
-    if let Some(enabled) = choices.secondary_subtitle_enabled {
-        let secondary = if !enabled {
-            Some(None)
-        } else if let Some(id) = choices.secondary_subtitle_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == CoreTrackKind::Subtitle && track.id == id)
-            && choices.subtitle_track_id != Some(id)
-        {
-            Some(Some(id))
-        } else {
-            None
-        };
-        if let Some(target) = secondary
-            && let Err(message) = engine.select_secondary_subtitle(target)
-        {
-            queue.push(Event::Error {
-                kind: ErrorKind::CommandFailed,
-                message,
-                request_id: None,
-            });
+        if let Some(id) = selection {
+            forward(engine, &Command::SelectTrack { kind, id }, queue);
         }
     }
-    if let Some(seconds) = choices.subtitle_delay.filter(|delay| delay.is_finite()) {
+    if let Some(target) = choices.secondary_subtitle
+        && let Err(message) = engine.select_secondary_subtitle(target)
+    {
+        queue.push(Event::Error {
+            kind: ErrorKind::CommandFailed,
+            message,
+            request_id: None,
+        });
+    }
+    if let Some(seconds) = choices.subtitle_delay {
         forward(engine, &Command::SetSubtitleDelay { seconds }, queue);
     }
-    if let Some(scale) = choices.subtitle_scale.filter(|scale| scale.is_finite()) {
+    if let Some(scale) = choices.subtitle_scale {
         forward(engine, &Command::SetSubtitleScale { scale }, queue);
     }
-    if let Some(seconds) = choices.audio_delay.filter(|delay| delay.is_finite()) {
+    if let Some(seconds) = choices.audio_delay {
         forward(
             engine,
             &Command::AudioSettings {

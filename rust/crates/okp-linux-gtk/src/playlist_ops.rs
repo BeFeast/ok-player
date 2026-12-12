@@ -1019,29 +1019,14 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         path
     };
 
-    let preferences = restart_current_file_preferences(state, &path);
+    let source = PlaylistItem::Local(path);
     let mut state = state.borrow_mut();
     state.pending_resume = None;
-    state.pending_preferences =
-        preferences.map(|preferences| (PlaylistItem::Local(path), preferences));
-    true
-}
-
-/// The remembered choices a repeat of `path` re-applies: as for any open, none in a
-/// private session. A repeat starts at zero, so no position is restored.
-fn restart_current_file_preferences(
-    state: &Rc<RefCell<PlayerState>>,
-    path: &Path,
-) -> Option<history::PlaybackPreferences> {
-    let state = state.borrow();
-    state
+    state.pending_preferences = state
         .history
-        .restore_for_open(
-            &PlaylistItem::Local(path.to_path_buf()),
-            state.private_session,
-            false,
-        )
-        .choices
+        .repeat_choices(&source)
+        .map(|choices| (source, choices));
+    true
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an
@@ -1167,10 +1152,9 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
             .and_then(Mpv::observed_video_dimensions)
             .is_some();
         (
-            state
-                .mpv
-                .as_ref()
-                .map(|mpv| apply_playback_preferences(mpv, &preferences, video_available)),
+            state.mpv.as_ref().map(|mpv| {
+                okp_session::history::apply_mpv_file_choices(mpv, &preferences, video_available)
+            }),
             video_available,
         )
     };
@@ -1188,68 +1172,6 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
         Some(Err(error)) => eprintln!("Failed to restore playback preferences: {error}"),
         None => {}
     }
-}
-
-pub(crate) fn apply_playback_preferences(
-    mpv: &Mpv,
-    preferences: &history::PlaybackPreferences,
-    video_available: bool,
-) -> Result<(), okp_mpv::MpvError> {
-    let tracks = mpv.observed_tracks();
-
-    if let Some(enabled) = preferences.audio_enabled {
-        if !enabled {
-            mpv.select_audio(None)?;
-        } else if let Some(track_id) = preferences.audio_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Audio && track.id == track_id)
-        {
-            mpv.select_audio(Some(track_id))?;
-        }
-    }
-
-    if let Some(enabled) = preferences.subtitle_enabled {
-        if !enabled {
-            mpv.select_subtitle(None)?;
-        } else if let Some(track_id) = preferences.subtitle_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Subtitle && track.id == track_id)
-        {
-            mpv.select_subtitle(Some(track_id))?;
-        }
-    }
-
-    if let Some(enabled) = preferences.secondary_subtitle_enabled {
-        if !enabled {
-            mpv.select_secondary_subtitle(None)?;
-        } else if let Some(track_id) = preferences.secondary_subtitle_track_id
-            && tracks
-                .iter()
-                .any(|track| track.kind == TrackKind::Subtitle && track.id == track_id)
-        {
-            mpv.select_secondary_subtitle(Some(track_id))?;
-        }
-    }
-
-    if let Some(delay) = preferences.subtitle_delay.and_then(finite_option) {
-        mpv.set_subtitle_delay(delay)?;
-    }
-    if let Some(scale) = preferences.subtitle_scale.and_then(finite_option) {
-        mpv.set_subtitle_scale(scale)?;
-    }
-    if let Some(delay) = preferences.audio_delay.and_then(finite_option) {
-        mpv.set_audio_delay(delay)?;
-    }
-    if let Some(speed) = preferences.speed.and_then(finite_option) {
-        mpv.set_speed(speed)?;
-    }
-    if video_available && let Some(geometry) = preferences.video_geometry {
-        apply_video_geometry_to_mpv(mpv, geometry)?;
-    }
-
-    Ok(())
 }
 
 pub(crate) fn apply_video_geometry_to_mpv(
@@ -2076,11 +1998,11 @@ mod queue_tests {
                 "a private open applies no remembered choices"
             );
         }
-        assert!(restart_current_file_preferences(&state, &path).is_none());
+        assert!(state.borrow().history.repeat_choices(&source).is_none());
 
         crate::playback::set_private_session(&mut state.borrow_mut(), false);
         assert_eq!(
-            restart_current_file_preferences(&state, &path),
+            state.borrow().history.repeat_choices(&source),
             Some(choices)
         );
     }

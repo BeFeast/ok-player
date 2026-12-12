@@ -7,8 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -272,99 +271,113 @@ fn real_mpv_frame_step_go_to_time_ab_loop_and_seek_preview_frames() {
     }));
 }
 
-#[test]
-fn real_mpv_unseekable_live_http_stream_suppresses_duration_and_hover_preview() {
-    let root = unique_temp_dir("okp-real-seek-live");
+/// Serve an open-ended HTTP response until the test drops its stop sender.
+fn with_live_y4m(test: impl FnOnce(String)) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_server = Arc::clone(&stop);
-
-    // Serve an open-ended Y4M HTTP stream with Accept-Ranges: none and no
-    // Content-Length so libmpv plays real frames with seekable=false.
-    let server = thread::spawn(move || {
-        let _ = listener.set_nonblocking(true);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !stop_server.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let Ok((mut stream, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req);
-            let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-raw-yuv\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\nYUV4MPEG2 W64 H36 F10:1 Ip A1:1 C420jpeg\n";
-            if stream.write_all(header).is_err() {
-                continue;
-            }
-            let mut frame = Vec::with_capacity(6 + 64 * 36 * 3 / 2);
-            frame.extend_from_slice(b"FRAME\n");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    thread::scope(|scope| {
+        let (stop, stopped) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut frame = b"FRAME\n".to_vec();
             frame.extend(std::iter::repeat_n(180u8, 64 * 36));
             frame.extend(std::iter::repeat_n(128u8, 64 * 36 / 2));
-            for _ in 0..80 {
-                if stop_server.load(Ordering::Relaxed) || stream.write_all(&frame).is_err() {
-                    break;
+            let initial_frames = frame.repeat(80);
+
+            while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    let _ = stopped.recv_timeout(Duration::from_millis(10));
+                    continue;
+                };
+                let timeout = Some(Duration::from_secs(1));
+                stream.set_read_timeout(timeout).expect("set read timeout");
+                stream.set_write_timeout(timeout).expect("set write timeout");
+                let mut request = [0; 1024];
+                if stream.read(&mut request).is_err() {
+                    continue;
                 }
-                let _ = stream.flush();
-                thread::sleep(Duration::from_millis(60));
+                let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-raw-yuv\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\nYUV4MPEG2 W64 H36 F10:1 Ip A1:1 C420jpeg\n";
+                if stream.write_all(header).is_err() {
+                    continue;
+                }
+
+                // Give format probing and initial buffering eight seconds of
+                // media immediately, then keep delivering live frames at 10 fps.
+                if stream.write_all(&initial_frames).is_err() {
+                    continue;
+                }
+                while stopped.recv_timeout(Duration::from_millis(100))
+                    == Err(RecvTimeoutError::Timeout)
+                {
+                    if stream.write_all(&frame).is_err() {
+                        break;
+                    }
+                }
             }
-        }
+        });
+        test(format!("http://{addr}/live.y4m"));
+        drop(stop);
     });
+}
 
-    let session = Session::new(&config_in(root.path())).expect("start live session");
-    let live_url = format!("http://{addr}/live.y4m");
-    assert!(matches!(
-        session.dispatch(&Command::Open {
-            source: MediaSource {
-                kind: SourceKind::Url,
-                location: live_url,
-                path_bytes: None
-            },
-            resume_from: None,
-            audio_track: None,
-            subtitle_track: None,
-        }),
-        DispatchResult::Accepted { .. }
-    ));
+#[test]
+fn real_mpv_unseekable_live_http_stream_suppresses_duration_and_hover_preview() {
+    with_live_y4m(|live_url| {
+        let root = unique_temp_dir("okp-real-seek-live");
+        let session = Session::new(&config_in(root.path())).expect("start live session");
+        assert!(matches!(
+            session.dispatch(&Command::Open {
+                source: MediaSource {
+                    kind: SourceKind::Url,
+                    location: live_url,
+                    path_bytes: None
+                },
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }),
+            DispatchResult::Accepted { .. }
+        ));
 
-    assert!(
-        wait_until(Duration::from_secs(6), || {
-            let snap = session.snapshot();
-            snap.status == Status::Playing && snap.video.is_some()
-        }),
-        "unseekable live HTTP stream should play real video frames"
-    );
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                let snap = session.snapshot();
+                snap.status == Status::Playing
+                    && snap.video.is_some()
+                    && snap.time_pos.is_some_and(|time| time > 0.0)
+                    && snap.cache_ahead.is_some_and(|seconds| seconds > 0.0)
+            }),
+            "live HTTP video should advance with media in the demuxer cache: {:?}",
+            session.snapshot()
+        );
 
-    // Wait briefly so libmpv's demuxer cache populates, confirming duration stays suppressed.
-    thread::sleep(Duration::from_millis(450));
-    let snap = session.snapshot();
-    assert_eq!(
-        snap.duration, None,
-        "unseekable live stream must suppress demuxer-cache duration"
-    );
+        let snap = session.snapshot();
+        assert_eq!(
+            snap.duration, None,
+            "unseekable live stream must suppress demuxer-cache duration"
+        );
 
-    let QueryResult::Transport { transport } = session.query(&Query::Transport { at: None }) else {
-        panic!("expected Transport");
-    };
-    assert!(!transport.seekable);
-    assert_eq!(transport.remaining, "--:--");
-    assert_eq!(transport.total, "--:--");
+        let QueryResult::Transport { transport } = session.query(&Query::Transport { at: None })
+        else {
+            panic!("expected Transport");
+        };
+        assert!(!transport.seekable);
+        assert_eq!(transport.remaining, "--:--");
+        assert_eq!(transport.total, "--:--");
 
-    let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) else {
-        panic!("expected SeekDetails");
-    };
-    assert!(view.live_unknown_duration);
-    assert!(!view.seekable);
-    assert_eq!(view.preview_capability, PreviewCapability::Unavailable);
+        let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) else {
+            panic!("expected SeekDetails");
+        };
+        assert!(view.live_unknown_duration);
+        assert!(!view.seekable);
+        assert_eq!(view.preview_capability, PreviewCapability::Unavailable);
 
-    let QueryResult::SeekPreview { preview } = session.query(&Query::SeekPreview { fraction: 0.5 })
-    else {
-        panic!("expected SeekPreview");
-    };
-    assert!(!preview.visible);
-    assert_eq!(preview.capability, PreviewCapability::Unavailable);
-
-    stop.store(true, Ordering::Relaxed);
-    drop(session);
-    let _ = server.join();
+        let QueryResult::SeekPreview { preview } =
+            session.query(&Query::SeekPreview { fraction: 0.5 })
+        else {
+            panic!("expected SeekPreview");
+        };
+        assert!(!preview.visible);
+        assert_eq!(preview.capability, PreviewCapability::Unavailable);
+    });
 }
