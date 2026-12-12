@@ -1508,22 +1508,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_warning;
         }
 
-        popover.okp-volume-popover,
-        popover.okp-volume-popover > contents {
-            padding: 0;
-            background: transparent;
-            border: none;
-            box-shadow: none;
-        }
-
-        popover.okp-volume-popover > arrow {
-            min-width: 0;
-            min-height: 0;
-            background: transparent;
-            border: none;
-            box-shadow: none;
-        }
-
         .okp-volume-capsule {
             padding: 9px 13px;
             border-radius: 13px;

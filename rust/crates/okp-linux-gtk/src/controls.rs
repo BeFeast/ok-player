@@ -343,7 +343,6 @@ pub(crate) struct VolumeControl {
     readout: gtk::Button,
     readout_input: gtk::Entry,
     capsule: gtk::Box,
-    popover: gtk::Popover,
     model: Rc<Cell<volume::VolumeState>>,
     state: Rc<RefCell<PlayerState>>,
     updating: Rc<Cell<bool>>,
@@ -453,16 +452,13 @@ impl VolumeControl {
         capsule.append(&track_stack);
         capsule.append(&readout_stack);
 
-        let popover = gtk::Popover::new();
-        popover.add_css_class("okp-volume-popover");
-        popover.set_autohide(false);
-        popover.set_has_arrow(false);
-        popover.set_position(gtk::PositionType::Top);
-        popover.set_halign(gtk::Align::Start);
-        popover.set_offset(0, -VOLUME_CAPSULE_OFFSET);
-        popover.set_child(Some(&capsule));
-        popover.set_parent(&root);
-        connect_popover_chrome_pin(&popover, chrome);
+        // Keep pointer events in the player's native surface. A second
+        // native popup can be mapped over the right pixels on X11 while
+        // input after resume still reaches the video underneath it.
+        capsule.set_visible(false);
+        let shown = Rc::clone(&chrome);
+        capsule.connect_show(move |_| shown.pin());
+        capsule.connect_hide(move |_| chrome.unpin());
 
         let animations_enabled =
             gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
@@ -480,7 +476,6 @@ impl VolumeControl {
             readout,
             readout_input,
             capsule,
-            popover,
             model,
             state,
             updating,
@@ -542,23 +537,25 @@ impl VolumeControl {
         // the volume affordance resets to audible unity instead of applying
         // the underlying mute/track click. Capture the sequence before the
         // child GtkButton/GtkScale gestures see it.
-        let reset_click = gtk::GestureClick::new();
-        reset_click.set_button(gdk::BUTTON_PRIMARY);
-        reset_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let reset = self.clone();
-        reset_click.connect_pressed(move |gesture, _, _, _| {
-            if gesture
-                .current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK)
-            {
-                reset.set_level_from_ui(volume::UNITY_VOLUME);
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                    eprintln!("interaction: volume-reset=100");
+        for target in [&self.root, &self.capsule] {
+            let reset_click = gtk::GestureClick::new();
+            reset_click.set_button(gdk::BUTTON_PRIMARY);
+            reset_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let reset = self.clone();
+            reset_click.connect_pressed(move |gesture, _, _, _| {
+                if gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+                {
+                    reset.set_level_from_ui(volume::UNITY_VOLUME);
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                        eprintln!("interaction: volume-reset=100");
+                    }
                 }
-            }
-        });
-        self.root.add_controller(reset_click);
+            });
+            target.add_controller(reset_click);
+        }
 
         let clicked = self.clone();
         self.button.connect_clicked(move |_| clicked.toggle_mute());
@@ -595,25 +592,32 @@ impl VolumeControl {
         });
         self.readout_input.add_controller(exact_focus);
         let dismiss = self.clone();
-        self.popover.connect_closed(move |_| {
+        self.root.connect_unmap(move |_| {
+            dismiss.cancel_close();
+            dismiss.capsule.set_visible(false);
+        });
+        let dismiss = self.clone();
+        self.capsule.connect_hide(move |_| {
             if dismiss.exact_input_active.get() {
                 dismiss.commit_exact_input_on_blur();
             }
         });
 
-        let motion = gtk::EventControllerMotion::new();
-        let enter = self.clone();
-        motion.connect_enter(move |_, _, _| enter.open());
-        let leave = self.clone();
-        motion.connect_leave(move |_| leave.schedule_close());
-        self.root.add_controller(motion);
-
-        let capsule_motion = gtk::EventControllerMotion::new();
-        let enter = self.clone();
-        capsule_motion.connect_enter(move |_, _, _| enter.open());
-        let leave = self.clone();
-        capsule_motion.connect_leave(move |_| leave.schedule_close());
-        self.capsule.add_controller(capsule_motion);
+        // Crossing back to the speaker cancels a pending close.
+        for target in [
+            self.button.upcast_ref::<gtk::Widget>(),
+            self.capsule.upcast_ref(),
+        ] {
+            let motion = gtk::EventControllerMotion::new();
+            motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let enter = self.clone();
+            motion.connect_enter(move |_, _, _| enter.open());
+            let over = self.clone();
+            motion.connect_motion(move |_, _, _| over.open());
+            let leave = self.clone();
+            motion.connect_leave(move |_| leave.schedule_close());
+            target.add_controller(motion);
+        }
 
         for widget in [
             self.button.clone().upcast::<gtk::Widget>(),
@@ -694,17 +698,13 @@ impl VolumeControl {
         self.readout_input.set_text(&format!("{level:.1}"));
         self.exact_input_active.set(true);
         self.exact_input_focused.set(false);
-        self.readout.set_visible(false);
         self.readout_input.set_visible(true);
+        // Transfer focus before hiding the button. Hiding the focused child
+        // first sends GTK looking for the next focusable transport control.
+        self.readout_input.grab_focus_without_selecting();
+        self.readout_input.select_region(0, -1);
+        self.readout.set_visible(false);
         self.open();
-        let input = self.readout_input.clone();
-        glib::idle_add_local_once(move || {
-            // Use GtkEntry's focus path so focus lands inside its editable child.
-            // Setting root focus directly targets only the composite entry widget,
-            // which reports focus while text input and activation are lost.
-            input.grab_focus_without_selecting();
-            input.select_region(0, -1);
-        });
     }
 
     fn apply_exact_input(&self) {
@@ -781,30 +781,21 @@ impl VolumeControl {
 
     fn open(&self) {
         self.cancel_close();
-        // The speaker lives on the lower row. Anchor the popup to the outer
-        // edge of the measured bar so its slider never overlaps the timeline.
-        if let Some(bar) = self.root.parent()
-            && let Some(anchor) = self.root.compute_bounds(&bar)
-        {
-            self.popover.set_offset(
-                -(anchor.x().round() as i32),
-                -(anchor.y().round() as i32) - VOLUME_CAPSULE_OFFSET,
-            );
+        if self.capsule.is_visible() && !self.capsule.has_css_class("is-closing") {
+            return;
         }
         self.capsule.remove_css_class("is-closing");
-        if !self.capsule.has_css_class("is-open") {
-            self.capsule.remove_css_class("is-open");
-            self.popover.popup();
-            if self.animations_enabled {
-                let capsule = self.capsule.clone();
-                glib::timeout_add_local_once(Duration::from_millis(16), move || {
-                    capsule.add_css_class("is-open");
-                });
-            } else {
-                self.capsule.add_css_class("is-open");
-            }
+        self.capsule.set_visible(true);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: volume-capsule=opened");
+        }
+        if self.animations_enabled {
+            let capsule = self.capsule.clone();
+            glib::timeout_add_local_once(Duration::from_millis(16), move || {
+                capsule.add_css_class("is-open");
+            });
         } else {
-            self.popover.popup();
+            self.capsule.add_css_class("is-open");
         }
     }
 
@@ -830,20 +821,19 @@ impl VolumeControl {
         self.capsule.remove_css_class("is-open");
         self.capsule.add_css_class("is-closing");
         if !self.animations_enabled {
-            self.popover.popdown();
+            self.capsule.set_visible(false);
             if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                 eprintln!("interaction: volume-capsule=closed");
             }
             return;
         }
-        let popover = self.popover.clone();
         let capsule = self.capsule.clone();
         let close_source = Rc::clone(&self.close_source);
         let source =
             glib::timeout_add_local(Duration::from_millis(VOLUME_COLLAPSE_MS), move || {
                 close_source.borrow_mut().take();
                 capsule.remove_css_class("is-closing");
-                popover.popdown();
+                capsule.set_visible(false);
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!("interaction: volume-capsule=closed");
                 }
@@ -1612,6 +1602,24 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     chrome.set_child(Some(&scrim));
     chrome.add_overlay(&bar);
     chrome.add_overlay(controls.seek_hover_preview.widget());
+    chrome.add_overlay(&controls.volume.capsule);
+    // Allocate after the bar. Its real bounds include text scaling, margins
+    // and the current density. The capsule never changes the row's measure.
+    chrome.connect_get_child_position(move |overlay, child| {
+        if !child.has_css_class("okp-volume-capsule") {
+            return None;
+        }
+        let anchor = bar.compute_bounds(overlay)?;
+        let width = child.measure(gtk::Orientation::Horizontal, -1).1;
+        let height = child.measure(gtk::Orientation::Vertical, width).1;
+        let x = if bar.direction() == gtk::TextDirection::Rtl {
+            (anchor.x() + anchor.width()).round() as i32 - width
+        } else {
+            anchor.x().round() as i32
+        };
+        let y = anchor.y().round() as i32 - VOLUME_CAPSULE_OFFSET - height;
+        Some(gdk::Rectangle::new(x, y, width, height))
+    });
     chrome
 }
 

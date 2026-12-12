@@ -202,6 +202,15 @@ pub(crate) fn connect_keyboard(
         }
         chrome.show_for_activity();
 
+        // The decimal point also means frame-step. Let text editors own
+        // their keystrokes before resolving playback shortcuts in capture.
+        if gtk::prelude::GtkWindowExt::focus(&shortcut_window)
+            .and_then(|widget| widget.downcast::<gtk::Editable>().ok())
+            .is_some_and(|editable| editable.is_editable())
+        {
+            return glib::Propagation::Proceed;
+        }
+
         // Capture runs before the focused speaker and scale. Let those controls
         // apply their own one-step changes instead of seeking across the video.
         if volume_key_delta(key).is_some()

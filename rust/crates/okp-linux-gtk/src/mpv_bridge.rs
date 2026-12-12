@@ -2349,10 +2349,11 @@ pub(crate) fn player_context_menu_target_is_interactive(
     player_root: &gtk::Overlay,
     target: &gtk::Widget,
 ) -> bool {
-    const BLOCKING_CSS_CLASSES: [&str; 5] = [
+    const BLOCKING_CSS_CLASSES: [&str; 6] = [
         "okp-time-label",
         "okp-timeline",
         "okp-volume-control",
+        "okp-volume-capsule",
         "okp-up-next-panel",
         "okp-resize-handle",
     ];

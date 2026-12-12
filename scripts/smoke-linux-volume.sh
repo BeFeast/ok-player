@@ -149,9 +149,9 @@ run_interaction_verification() {
 }
 JSON
 
-  if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp -extension GLX' \
+  if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
     dbus-run-session -- bash -s -- \
-      "$BINARY" "$FIXTURE" "$OUT_DIR" \
+      "$BINARY" "$FIXTURE" "$OUT_DIR" "${BACKGROUNDS[0]}" \
       >"$log" 2>&1 <<'INTERACTION'
 set -euo pipefail
 source "$OKP_OSC_TARGET_HELPER"
@@ -169,7 +169,7 @@ export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
-export OKP_PLAYBACK_FRAME_PREVIEW=light
+export OKP_PLAYBACK_FRAME_PREVIEW="$4"
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_FIXED_VIEWPORT_SMOKE=1
 export OKP_SKIP_UPDATE_CHECK=1
@@ -198,6 +198,8 @@ stop_process() {
 
 xfwm4 --sm-client-disable >/dev/null 2>&1 &
 wm_pid=$!
+# Let xfwm4 take ownership of the display before GTK maps the player.
+sleep 1
 "$BINARY" "$FIXTURE" &
 app_pid=$!
 
@@ -314,12 +316,14 @@ move_to_control() {
 
 check_volume_geometry() {
   local log="$OUT_DIR/app-interaction.log" previous="" current
+  # Do not sample a pair of identical frames at the start of the transition.
+  sleep 0.4
   for _ in {1..20}; do
     current="$(player_geometry "$log" osc-timeline-0 &&
                player_geometry "$log" osc-volume-slider-0 &&
                player_geometry "$log" osc-volume-readout-0)" || return 1
     if [[ "$current" == "$previous" ]]; then
-      # Use the interactive bounds after the popup animation. Both controls
+      # Use the interactive bounds after the volume animation. Both controls
       # must be reachable in the window without covering the seek target.
       awk -v width="$width" '
         NR == 1 { top = $2 }
@@ -339,24 +343,31 @@ check_volume_geometry() {
     previous="$current"
     sleep 0.15
   done
-  echo "volume popup did not settle" >&2
+  echo "volume capsule did not settle" >&2
   return 1
+}
+
+click_volume_control() {
+  # Cross the slider before selecting its high end or the exact readout.
+  move_to_control volume-slider 0.5
+  sleep 0.04
+  move_to_control volume-slider 0.75
+  sleep 0.04
+  move_to_control "$@"
+  sleep 0.05
+  xdotool mousedown 1 sleep 0.08 mouseup 1
 }
 
 edit_volume() {
   local value="$1" focus_count
   focus_count="$(grep -c 'interaction: volume-exact-focus=entry' "$OUT_DIR/app-interaction.log" || true)"
-  move_to_control volume-readout
-  xdotool click 1
-  # Xvfb can defer native popup focus until the next seat event. Send a
-  # modifier while waiting so the first character never serves as that event.
+  click_volume_control volume-readout
   for _ in {1..40}; do
     if [[ "$(grep -c 'interaction: volume-exact-focus=entry' "$OUT_DIR/app-interaction.log" || true)" -gt "$focus_count" ]]; then
       xdotool key --clearmodifiers ctrl+a
       xdotool type --clearmodifiers --delay 40 "$value"
       return 0
     fi
-    xdotool key --clearmodifiers Shift_R
     sleep 0.15
   done
   echo "volume entry did not receive focus for $value" >&2
@@ -369,8 +380,10 @@ wait_for_volume 78.0 initial
 xdotool mousemove --sync --window "$window_id" 100 100
 capture_window "$OUT_DIR/interaction-rest.png"
 move_to_control volume
-sleep 0.2
 check_volume_geometry
+# Hold the capsule open over the slider, clear of the speaker tooltip.
+move_to_control volume-slider 0.5
+sleep 0.15
 capture_window "$OUT_DIR/interaction-open.png"
 
 # Ctrl-click on the volume affordance must reset to audible unity instead of
@@ -407,8 +420,9 @@ edit_volume 88.4
 move_to_control play
 xdotool click 1
 wait_for_volume 88.4 exact-input-blur-commit
-# Do not race the next hover against the previous popdown. GTK dispatches
-# the closed signal on the frame clock, which can lag wall time under Xvfb.
+wait_for_playback Playing
+# Wait for the actual blur, focus transfer and collapse before the next hover.
+collapsed=0
 for _ in {1..80}; do
   if awk '
     /volume-exact-commit=blur/ { blurred = NR }
@@ -416,25 +430,25 @@ for _ in {1..80}; do
     /volume-capsule=closed/ && blurred && play > blurred { closed = 1 }
     END { exit !closed }
   ' "$OUT_DIR/app-interaction.log"; then
+    collapsed=1
     break
   fi
   sleep 0.05
 done
+if [[ "$collapsed" != "1" ]]; then
+  echo "Volume capsule did not collapse after focus moved to Play" >&2
+  exit 1
+fi
 
 # Pointer selection establishes a high real value before wheel and keyboard clamp checks.
 xdotool mousemove --window "$window_id" 100 100
 sleep 0.2
 move_to_control volume
-sleep 0.2
 check_volume_geometry
-move_to_control volume-slider 0.25
-sleep 0.1
-# Leave enough margin for integer pointer coordinates and the popover's
-# expanding edge while still selecting below the 130% clamp.
-move_to_control volume-slider 0.96
-xdotool click 1
-move_to_control volume
+# Leave enough margin for integer pointer coordinates below the 130% clamp.
+click_volume_control volume-slider 0.96
 upper_selected="$(wait_for_settled_range)"
+move_to_control volume
 if ! awk -v level="$upper_selected" 'BEGIN { exit !(level > 120.0) }'; then
   echo "pointer high selection was unexpectedly low: $upper_selected" >&2
   exit 1

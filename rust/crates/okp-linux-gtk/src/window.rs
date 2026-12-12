@@ -808,9 +808,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         });
     }
     if let Some((volume, mode)) = volume_preview {
-        // Calling GtkPopover::popup before its anchor is mapped is a no-op, which made the
-        // deterministic volume captures compare two closed states. Wait for the real anchor with
-        // a bounded test-only poll instead of relying on launch timing.
+        // Wait for the actual bar allocation before capturing its volume controls.
         let preview_anchor = volume.widget().clone();
         let preview_attempts = Rc::new(Cell::new(0_u8));
         glib::timeout_add_local(Duration::from_millis(100), move || {

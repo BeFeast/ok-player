@@ -880,6 +880,7 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
         window.set_child(Some(&overlay));
         window.set_default_size(1120, 360);
         window.present();
+        controls.volume.open_preview("normal");
         for (width, direction) in [
             (1120, gtk::TextDirection::Ltr),
             (440, gtk::TextDirection::Ltr),
@@ -918,7 +919,19 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
             assert!(timeline.width() >= 144.0);
             rect(controls.elapsed_label.upcast_ref());
             rect(controls.duration_label.upcast_ref());
-            rect(controls.volume.widget().upcast_ref());
+            let speaker = rect(controls.volume.widget().upcast_ref());
+            for class in ["okp-volume-slider", "okp-volume-readout"] {
+                let control = descendants_with_class(overlay.upcast_ref(), class).remove(0);
+                let bounds = rect(&control);
+                assert!(bounds.y() + bounds.height() < timeline.y());
+                let x = bounds.x() + bounds.width() * 0.5;
+                let y = bounds.y() + bounds.height() * 0.5;
+                let hit = overlay
+                    .pick(x.into(), y.into(), gtk::PickFlags::DEFAULT)
+                    .expect("volume control is reachable in the playback surface");
+                assert!(hit == control || hit.is_ancestor(&control), "{class}");
+                assert_eq!(x < play.x(), speaker.x() < play.x());
+            }
             rect(controls.chapters_button.upcast_ref());
             rect(controls.more_button.upcast_ref());
             let collapsed = controls.overflow_collapsed.borrow();
