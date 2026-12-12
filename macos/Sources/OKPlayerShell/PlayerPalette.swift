@@ -142,15 +142,15 @@ enum PlayerSheet {
         window.backgroundColor = .windowBackgroundColor
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        icon.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        icon.contentTintColor = PaletteRole.link.color
         icon.setAccessibilityElement(false)
-        label.font = .systemFont(ofSize: 17, weight: .semibold)
+        label.font = .systemFont(ofSize: 20, weight: .bold)
         label.textColor = .labelColor
         let row = NSStackView(views: [icon, label])
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = 10
         return row
     }
 }

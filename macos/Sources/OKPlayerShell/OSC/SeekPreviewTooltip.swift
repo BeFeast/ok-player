@@ -26,7 +26,9 @@ final class SeekPreviewTooltip: NSView {
     var hasDecodedThumbnail: Bool { !thumbnailView.isHidden && thumbnailView.image != nil }
 
     init() {
-        super.init(frame: .zero)
+        // The overlay places this view manually. AppKit still lays out its
+        // constrained contents once while hidden, before the first hover.
+        super.init(frame: NSRect(x: 0, y: 0, width: 76, height: 32))
         isHidden = true
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
@@ -165,8 +167,10 @@ final class SeekPreviewTooltip: NSView {
     }
 
     func preferredSize() -> NSSize {
-        layoutSubtreeIfNeeded()
-        return fittingSize
+        // Measure the new content before applying the previous outer frame
+        // to it, particularly when a decoded preview replaces a timecode.
+        let content = stack.fittingSize
+        return NSSize(width: ceil(content.width) + 20, height: ceil(content.height) + 16)
     }
 }
 
@@ -180,7 +184,7 @@ final class AbLoopBadgeView: NSView {
     private(set) var text = ""
 
     init() {
-        super.init(frame: .zero)
+        super.init(frame: NSRect(x: 0, y: 0, width: 64, height: 24))
         isHidden = true
         appearance = NSAppearance(named: .darkAqua)
         button.isBordered = false

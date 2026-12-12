@@ -293,6 +293,12 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
                 }
             }
         }
+        // No playback on Welcome. Keep the registry intact for search, but
+        // don't spend half of a small menu listing unavailable video actions.
+        if canGroupPlayback, rows.count > 6, rows[6] is NSBox,
+           !rows.prefix(6).contains(where: { ($0 as? CommandPopoverRow)?.isEnabled == true }) {
+            rows.removeFirst(7)
+        }
         if rows.isEmpty {
             let empty = NSTextField(labelWithString: "No matching commands")
             empty.font = .systemFont(ofSize: 13)
@@ -334,15 +340,33 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
         list.scrollToVisible(choices[next].frame)
     }
 
+    // This is only a presentation of the initial group supplied by the
+    // session. Keep ordinary rows for submenus, compact windows and search.
+    private var canGroupPlayback: Bool {
+        guard page == .topLevel, submenuID == nil, search.stringValue.isEmpty else { return false }
+        let ids = rows.prefix(6).map { $0.identifier?.rawValue ?? "" }
+        return ids.count == 6 && ids.allSatisfy { Self.quickTitles[$0] != nil }
+    }
+
+    private static let quickTitles = [
+        "play-pause": "Play/Pause", "subtitles": "Subtitles", "audio-track": "Audio",
+        "chapters-up-next": "Chapters", "save-frame": "Capture", "fullscreen": "Full Screen",
+    ]
+
     private func reposition() {
         guard isShown else { return }
         guard let model, let host, let shadowHost, let window = host.window else { dismiss(); return }
         let work = window.screen.map { host.convert(window.convertFromScreen($0.visibleFrame), from: nil) }
         let area = (work.map { host.bounds.intersection($0) } ?? host.bounds).insetBy(dx: 8, dy: 8)
         guard area.width > 0, area.height > 0 else { dismiss(); return }
-        let height = rows.reduce(CGFloat(0)) { $0 + rowHeight($1) }
-        let size = CGSize(width: min(CGFloat(model.preferredWidth), area.width),
-                          height: min(CGFloat(model.maxHeight), area.height, height + 56))
+        // Six captions need at least 66 points each. Keep the same width
+        // while typing or moving between pages so the search field stays put.
+        let preferred = CGFloat(model.preferredWidth)
+        let targetWidth = min(area.width, preferred >= 336 ? max(424, preferred) : preferred)
+        let groupCount = targetWidth >= 412 && canGroupPlayback ? 6 : 0
+        let groupHeight: CGFloat = groupCount == 0 ? 0 : 48
+        let height = rows.dropFirst(groupCount).reduce(groupHeight) { $0 + rowHeight($1) }
+        let size = CGSize(width: targetWidth, height: min(CGFloat(model.maxHeight), area.height, height + 60))
         let placement: CGRect
         if let anchor {
             let x = anchor.x + size.width <= area.maxX ? anchor.x : anchor.x - size.width
@@ -357,12 +381,20 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
         shadowHost.layer?.shadowPath = CGPath(roundedRect: shadowHost.bounds, cornerWidth: 16, cornerHeight: 16,
                                               transform: nil)
         self.frame = shadowHost.bounds
-        search.frame = NSRect(x: 10, y: size.height - 41, width: max(0, size.width - 20), height: 31)
-        scroll.frame = NSRect(x: 8, y: 8, width: max(0, size.width - 16), height: max(0, size.height - 56))
+        search.frame = NSRect(x: 12, y: size.height - 42, width: max(0, size.width - 24), height: 30)
+        scroll.frame = NSRect(x: 8, y: 8, width: max(0, size.width - 16), height: max(0, size.height - 60))
         let width = scroll.contentSize.width
         list.frame = NSRect(x: 0, y: 0, width: width, height: max(height, scroll.contentSize.height))
-        var y: CGFloat = 0
-        for row in rows {
+        var y = groupHeight
+        for (index, row) in rows.enumerated() {
+            if let command = row as? CommandPopoverRow {
+                command.quickTitle = index < groupCount ? Self.quickTitles[command.identifier?.rawValue ?? ""] : nil
+                if index < groupCount {
+                    let pitch = width / CGFloat(groupCount)
+                    command.frame = NSRect(x: CGFloat(index) * pitch + 2, y: 8, width: pitch - 4, height: 32)
+                    continue
+                }
+            }
             let height = rowHeight(row)
             row.frame = row is NSBox
                 ? NSRect(x: 6, y: y + 5, width: max(0, width - 12), height: 1)
@@ -378,7 +410,7 @@ final class CommandPopover: PalettePanel, NSSearchFieldDelegate {
 
     private func rowHeight(_ row: NSView) -> CGFloat {
         if row is NSBox { return 11 }
-        return row.identifier == groupHeading ? 24 : 29
+        return row.identifier == groupHeading ? 26 : 32
     }
 }
 

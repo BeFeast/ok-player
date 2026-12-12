@@ -285,6 +285,12 @@ final class TrackControlsTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
 
         let scroll = try XCTUnwrap(panel.subviews.compactMap { $0 as? NSScrollView }.first)
+        let add = try XCTUnwrap(panel.choiceButtons.first { $0.trackAction == .addSubtitle })
+        let pinned = add.convert(add.bounds, to: panel)
+        XCTAssertTrue(panel.bounds.contains(pinned))
+        XCTAssertFalse(pinned.intersects(scroll.frame))
+        let target = panel.convert(NSPoint(x: pinned.midX, y: pinned.midY), to: panel.superview)
+        XCTAssertTrue(panel.hitTest(target) === add)
         let visible = scroll.contentView.documentVisibleRect
         let selected = try XCTUnwrap(panel.choiceButtons.first { $0.state == .on })
         XCTAssertEqual(selected.title, "Track 20")
@@ -304,6 +310,8 @@ final class TrackControlsTests: XCTestCase {
         }
         finishScroll(at: 0)
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0)
+        XCTAssertEqual(add.convert(add.bounds, to: panel), pinned)
+        XCTAssertTrue(panel.hitTest(target) === add)
         finishScroll(at: 12)
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 12)
         let second = try XCTUnwrap(panel.choiceButtons.dropFirst().first)

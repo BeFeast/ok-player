@@ -213,6 +213,42 @@ final class LyricsTests: XCTestCase {
         XCTAssertEqual(sought, [10.5])
     }
 
+    func testLyricsEmphasisFollowsSeeksWithoutRecreatingOrResizingLines() throws {
+        _ = NSApplication.shared
+        let panel = LyricsPanelView()
+        panel.frame = NSRect(x: 0, y: 0, width: 300, height: 156)
+        panel.isHidden = false
+        let lines = (0..<16).map { LyricsLineView(timeSeconds: Double($0), text: "Verse \($0)", isGap: false) }
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .synced, origin: .karaoke, message: nil, detail: nil, lines: lines, activeIndex: 2,
+            lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        panel.show(view)
+        panel.layoutSubtreeIfNeeded()
+        let rows = panel.syncedRowButtons
+        let frames = rows.map(\.frame)
+        let labels = try rows.map { row in try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first) }
+        for current in [2, 11, 10, 0] {
+            view.activeIndex = current
+            panel.show(view)
+            panel.layoutSubtreeIfNeeded()
+            XCTAssertEqual(rows.map(ObjectIdentifier.init), panel.syncedRowButtons.map(ObjectIdentifier.init))
+            XCTAssertEqual(frames, rows.map(\.frame))
+            XCTAssertEqual(rows.filter(\.isActiveLine).map(\.tag), [current])
+            XCTAssertEqual(rows[current].accessibilityValue() as? String, "Current line")
+            XCTAssertEqual(rows[current].accessibilityHelp(), "Seek to this line")
+            XCTAssertTrue(panel.isRowVisibleInViewport(current))
+            if !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                let nearby = try XCTUnwrap(labels[current + 1].textColor)
+                let distant = try XCTUnwrap(labels[15].textColor)
+                XCTAssertGreaterThan(nearby.alphaComponent, distant.alphaComponent)
+            }
+        }
+        view.activeIndex = nil
+        panel.show(view)
+        XCTAssertFalse(rows.contains(where: \.isActiveLine))
+    }
+
     func testSyncedLinesStayCenteredAndClickableFromFirstToLastAfterResize() throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 256),

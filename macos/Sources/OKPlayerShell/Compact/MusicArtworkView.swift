@@ -7,12 +7,13 @@ final class MusicArtworkView: NSView {
     private let art = MusicCover()
     private let placeholder = NSImageView()
     private var drifts = false
+    var onArtworkChanged: ((CGImage?) -> Void)?
     var hasImage: Bool { art.image != nil }
 
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 18
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         art.wantsLayer = true
@@ -46,6 +47,7 @@ final class MusicArtworkView: NSView {
         resetMotion()
         if hasImage != (image != nil) { superview?.needsLayout = true }
         art.image = image
+        onArtworkChanged?(image)
         art.isHidden = image == nil
         placeholder.isHidden = image != nil
         setAccessibilityLabel(image == nil ? "Artwork unavailable" : "Embedded artwork")
@@ -86,6 +88,39 @@ final class MusicArtworkView: NSView {
         art.beginTime = 0
         drifts = false
     }
+}
+
+/// Diffuse the embedded cover into the space around it. Keep just nine
+/// pixels for the backdrop and clear those at the same time as the cover.
+final class MusicBackdrop: NSView {
+    private var sample: CGImage?
+
+    func show(_ cover: CGImage?) {
+        sample = nil
+        defer { needsDisplay = true }
+        guard let cover, let context = CGContext(data: nil, width: 3, height: 3, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.interpolationQuality = .high
+        context.draw(cover, in: CGRect(x: 0, y: 0, width: 3, height: 3))
+        sample = context.makeImage()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let sample, let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        context.setAlpha(0.40)
+        context.interpolationQuality = .high
+        context.draw(sample, in: bounds)
+        context.restoreGState()
+        let base = NSColor.windowBackgroundColor
+        NSGradient(starting: base, ending: base.withAlphaComponent(0))?
+            .draw(from: NSPoint(x: bounds.midX, y: bounds.height * 0.36),
+                  to: NSPoint(x: bounds.midX, y: bounds.height * 0.85),
+                  options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 private final class MusicCover: NSView {

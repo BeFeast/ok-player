@@ -18,13 +18,13 @@ struct MiniPlayerAccessibility: Equatable {
 final class MiniPlayerControls: NSView {
     let expand = TransportOverlay.iconButton("arrow.up.left.and.arrow.down.right", "Expand Mini-Player")
     let closeMedia = TransportOverlay.iconButton("xmark", "Close Media")
-    let play = TransportOverlay.iconButton("play.fill", "Play")
+    let play = TransportOverlay.iconButton("play.circle.fill", "Play")
     let mute = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
     let more = TransportOverlay.iconButton("ellipsis", "More commands")
     let seek = ScrubberView()
-    private let caption = MiniMaterial(radius: 17)
-    private let playPlate = MiniMaterial(radius: 22)
-    private let rail = MiniMaterial(radius: 19)
+    private let caption = MiniMaterial(radius: 11)
+    private let playPlate = MiniMaterial(radius: 22, floating: true)
+    private let rail = MiniMaterial(radius: 13)
     private let title = NSTextField(labelWithString: "")
     private let elapsed = NSTextField(labelWithString: "00:00")
     private var surfaces: [MiniMaterial] { [caption, playPlate, rail] }
@@ -57,7 +57,8 @@ final class MiniPlayerControls: NSView {
         title.font = .systemFont(ofSize: 12, weight: .semibold)
         title.lineBreakMode = .byTruncatingMiddle
         title.alignment = .center
-        play.image = play.image?.withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
+        play.image = play.image?.withSymbolConfiguration(.init(pointSize: 34, weight: .medium))
+        play.imageScaling = .scaleProportionallyDown
         elapsed.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         updateMaterial()
     }
@@ -98,10 +99,11 @@ final class MiniPlayerControls: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !usesSolidMaterial,
-              let fade = NSGradient(starting: NSColor.black.withAlphaComponent(0.22), ending: .clear) else { return }
-        for surface in surfaces where !surface.isHidden {
-            fade.draw(in: surface.frame.insetBy(dx: -24, dy: -28), relativeCenterPosition: .zero)
-        }
+              let fade = NSGradient(starting: NSColor.black.withAlphaComponent(0.84),
+                                    ending: NSColor.black.withAlphaComponent(0)) else { return }
+        let depth = min(112, bounds.height * 0.50)
+        fade.draw(in: NSRect(x: 0, y: 0, width: bounds.width, height: depth), angle: 90)
+        fade.draw(in: NSRect(x: 0, y: bounds.maxY - depth, width: bounds.width, height: depth), angle: -90)
     }
 
     func update(_ view: TransportView, title name: String, playing: Bool) {
@@ -117,7 +119,7 @@ final class MiniPlayerControls: NSView {
         seek.progress = view.progress
         seek.buffered = view.buffered
         seek.setAccessibilityValue(NSNumber(value: view.progress))
-        updateSymbol(play, playing ? "pause.fill" : "play.fill", label: playing ? "Pause" : "Play")
+        updateSymbol(play, playing ? "pause.circle.fill" : "play.circle.fill", label: playing ? "Pause" : "Play")
         updateSymbol(mute, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                      label: view.volume.muted ? "Unmute" : "Mute")
     }
@@ -125,7 +127,7 @@ final class MiniPlayerControls: NSView {
     private func updateSymbol(_ button: NSButton, _ symbol: String, label: String) {
         guard button.toolTip != label else { return }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: button === play ? 18 : 14, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: button === play ? 34 : 14, weight: .medium))
         button.toolTip = label
         button.setAccessibilityLabel(label)
     }
@@ -180,11 +182,13 @@ final class MiniPlayerControls: NSView {
 
 private final class MiniMaterial: NSView {
     let radius: CGFloat
+    let floating: Bool
     var accessibility = MiniPlayerAccessibility.system { didSet { needsDisplay = true } }
     var isSolid: Bool { accessibility.reduceTransparency || accessibility.increaseContrast }
 
-    init(radius: CGFloat) {
+    init(radius: CGFloat, floating: Bool = false) {
         self.radius = radius
+        self.floating = floating
         super.init(frame: .zero)
     }
 
@@ -196,10 +200,11 @@ private final class MiniMaterial: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard isSolid || floating else { return }
         let body = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let fill = accessibility.increaseContrast ? NSColor.windowBackgroundColor
-                : NSColor(white: 0.09, alpha: isSolid ? 1 : 0.76)
+                : NSColor(white: 0.09, alpha: isSolid ? 1 : 0.52)
             fill.setFill()
             body.fill()
             let stroke = accessibility.increaseContrast ? NSColor.labelColor : NSColor.white.withAlphaComponent(0.18)

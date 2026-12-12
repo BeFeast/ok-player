@@ -89,6 +89,22 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertTrue(hit(at: NSPoint(x: 10, y: 10)) === video)
     }
 
+    func testRecoveryActionsStayAboveTheTransportAtMinimumSize() throws {
+        window.setContentSize(NSSize(width: 440, height: 252))
+        show(.failed(card: StatusTests.card))
+        let overlay = layer.overlay
+        let card = overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)
+        XCTAssertTrue(root.bounds.contains(card))
+        XCTAssertGreaterThanOrEqual(card.minY, 98)
+        let heading = overlay.titleLabel.convert(overlay.titleLabel.bounds, to: root)
+        let symbol = overlay.iconView.convert(overlay.iconView.bounds, to: root)
+        XCTAssertLessThan(symbol.maxX, heading.minX)
+        for (_, action) in overlay.buttons { XCTAssertTrue(hit(action) === action) }
+        let copy = try XCTUnwrap(overlay.button(for: .copyDetails))
+        XCTAssertEqual(copy.accessibilityLabel(), "Copy details")
+        XCTAssertNotNil(copy.image)
+    }
+
     func testTheCardsButtonsRetryItsSourceOpenAnotherAndCopyItsDetails() throws {
         show(.failed(card: StatusTests.card))
         let overlay = layer.overlay

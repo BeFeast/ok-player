@@ -368,12 +368,28 @@ extension VerifyRun {
         if [progress, failed, toast].filter({ $0 }).count > 1 { failures.append("osc_status:multiple_surfaces") }
         switch expected {
         case .oscRow:
-            let row = live.allSatisfy { panel.bounds.contains($0.view.frame) &&
-                abs($0.view.frame.midY - osc.scrubber.frame.midY) < 0.5 }
-            let nonoverlap = zip(live, live.dropFirst()).allSatisfy { $0.0.view.frame.maxX <= $0.1.view.frame.minX }
-            if !visible || !hit || !row || !nonoverlap || live.last?.id != "overflow" ||
-                osc.scrubber.frame.minX <= osc.elapsedLabel.frame.maxX ||
-                osc.scrubber.frame.maxX >= osc.trailingLabel.frame.minX ||
+            let time: Set<String> = ["timeline", "elapsed", "duration"]
+            let play = osc.playButton.frame
+            let track = osc.scrubber.frame
+            let aligned = live.allSatisfy { slot in
+                let frame = slot.view.frame
+                let center = time.contains(slot.id) ? track.midY : play.midY
+                return !frame.isEmpty && panel.bounds.contains(frame) && abs(frame.midY - center) < 0.5
+            }
+            let disjoint = live.indices.allSatisfy { i in
+                live.dropFirst(i + 1).allSatisfy { !live[i].view.frame.intersects($0.view.frame) }
+            }
+            let targets: [NSView] = [osc.playButton, osc.scrubber, osc.trailingLabel, osc.muteButton, osc.moreButton]
+            let reachable = targets.allSatisfy { view in
+                let center = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: panel)
+                guard let target = panel.hitTest(panel.convert(center, to: panel.superview)) else { return false }
+                return target === view || target.isDescendant(of: view)
+            }
+            if !visible || !hit || !aligned || !disjoint || !reachable || live.last?.id != "overflow" ||
+                abs(play.midX - panel.bounds.midX) > 0.5 || play.maxY > track.minY ||
+                osc.previousButton.frame.maxX > play.minX || osc.nextButton.frame.minX < play.maxX ||
+                track.width < panel.bounds.width * 0.55 || track.minX <= osc.elapsedLabel.frame.maxX ||
+                track.maxX >= osc.trailingLabel.frame.minX ||
                 (name == "default" ? !osc.collapsed.isEmpty : osc.collapsed.isEmpty) {
                 failures.append("osc_layout:\(name)")
             }

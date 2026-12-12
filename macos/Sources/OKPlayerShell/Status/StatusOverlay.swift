@@ -135,6 +135,12 @@ final class StatusOverlay: NSView {
                 ? AccentButton(label: view.label, target: self, action: #selector(pressed(_:)))
                 : NSButton(title: view.label, target: self, action: #selector(pressed(_:)))
             button.tag = index
+            if view.action == .copyDetails {
+                button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+                button.imagePosition = .imageOnly
+                button.setAccessibilityLabel(view.label)
+                button.toolTip = view.label
+            }
             buttonRow.addArrangedSubview(button)
             return (action: view.action, button: button)
         }
@@ -196,23 +202,41 @@ final class StatusOverlay: NSView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
-        let column = NSStackView(views: [progressThumbnail, progressTitle, row, cancelButton])
+        let column = NSStackView(views: [progressTitle, row])
         column.orientation = .vertical
-        column.alignment = .centerX
-        column.spacing = 8
-        column.translatesAutoresizingMaskIntoConstraints = false
-        progressPanel.addSubview(column)
+        column.alignment = .leading
+        column.spacing = 5
+        let content = NSStackView(views: [progressThumbnail, column, cancelButton])
+        content.orientation = .horizontal
+        content.alignment = .centerY
+        content.spacing = 12
+        content.translatesAutoresizingMaskIntoConstraints = false
+        progressPanel.addSubview(content)
+        positionAboveTransport(progressPanel)
         NSLayoutConstraint.activate([
-            progressPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            progressPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            progressPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             progressPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            column.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 14),
-            column.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -14),
-            column.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 14),
-            column.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
-            progressThumbnail.widthAnchor.constraint(equalToConstant: 144),
-            progressThumbnail.heightAnchor.constraint(equalToConstant: 81),
+            content.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 14),
+            content.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -14),
+            content.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
+            progressThumbnail.widthAnchor.constraint(equalToConstant: 96),
+            progressThumbnail.heightAnchor.constraint(equalToConstant: 54),
+        ])
+    }
+
+    private func positionAboveTransport(_ panel: NSView) {
+        // Center on the film when there is space. Give the controls room at
+        // the window floor, keeping the top of a longer error on-screen.
+        let center = panel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        center.priority = .defaultLow
+        let clearance = panel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -98)
+        clearance.priority = .defaultHigh
+        let top = panel.topAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.topAnchor, constant: 6)
+        top.priority = .init(900)
+        NSLayoutConstraint.activate([
+            panel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            panel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
+            center, clearance, top,
         ])
     }
 
@@ -220,14 +244,15 @@ final class StatusOverlay: NSView {
         cardPanel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(cardPanel)
         iconView.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "Error")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 28, weight: .medium))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
         iconView.contentTintColor = .systemOrange
-        titleLabel.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        titleLabel.font = NSFont.systemFont(ofSize: 19, weight: .bold)
         titleLabel.textColor = .labelColor
-        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         messageLabel.font = NSFont.systemFont(ofSize: 13)
-        messageLabel.textColor = .secondaryLabelColor
-        messageLabel.alignment = .center
+        messageLabel.textColor = .labelColor
+        messageLabel.alignment = .left
         messageLabel.preferredMaxLayoutWidth = 360
         sourceLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         sourceLabel.textColor = .secondaryLabelColor
@@ -236,21 +261,23 @@ final class StatusOverlay: NSView {
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
-        let column = NSStackView(views: [iconView, titleLabel, messageLabel, sourceLabel, buttonRow])
+        let heading = NSStackView(views: [iconView, titleLabel])
+        heading.orientation = .horizontal
+        heading.alignment = .centerY
+        heading.spacing = 8
+        let column = NSStackView(views: [heading, messageLabel, sourceLabel, buttonRow])
         column.orientation = .vertical
-        column.alignment = .centerX
-        column.spacing = 8
-        column.setCustomSpacing(4, after: titleLabel)
+        column.alignment = .leading
+        column.spacing = 6
+        column.setCustomSpacing(10, after: heading)
         column.setCustomSpacing(12, after: sourceLabel)
         column.translatesAutoresizingMaskIntoConstraints = false
         cardPanel.addSubview(column)
+        positionAboveTransport(cardPanel)
         NSLayoutConstraint.activate([
-            cardPanel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            cardPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            cardPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             cardPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            column.topAnchor.constraint(equalTo: cardPanel.topAnchor, constant: 18),
-            column.bottomAnchor.constraint(equalTo: cardPanel.bottomAnchor, constant: -16),
+            column.topAnchor.constraint(equalTo: cardPanel.topAnchor, constant: 14),
+            column.bottomAnchor.constraint(equalTo: cardPanel.bottomAnchor, constant: -14),
             column.leadingAnchor.constraint(equalTo: cardPanel.leadingAnchor, constant: 20),
             column.trailingAnchor.constraint(equalTo: cardPanel.trailingAnchor, constant: -20),
             messageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360),

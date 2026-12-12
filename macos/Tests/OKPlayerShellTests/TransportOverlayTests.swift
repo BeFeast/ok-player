@@ -92,6 +92,55 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === video, "Left/Right would seek through hidden controls")
     }
 
+    func testTimelineAndCenteredPlaybackStayReachableAcrossOverflowWidths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-osc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = try SessionClient(config: SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path,
+            configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path,
+            hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")]))
+        defer { overlay.queryLayout = nil; client.close() }
+        overlay.queryLayout = { client.oscLayout(width: $0, slots: $1) }
+        for id in ["subtitles", "audio", "chapters", "screenshot"] {
+            overlay.addTrailingControl(NSButton(), id: id)
+        }
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        for width: CGFloat in [440, 476, 580, 636, 1120, 440] {
+            window.setContentSize(NSSize(width: width, height: 280))
+            let host = try XCTUnwrap(window.contentView)
+            overlay.frame = host.bounds
+            host.layoutSubtreeIfNeeded()
+            let panel = overlay.panel
+            let play = overlay.playButton.frame
+            let seek = overlay.scrubber.frame
+            XCTAssertEqual(play.midX, panel.bounds.midX, accuracy: 0.5)
+            XCTAssertGreaterThan(seek.minY, play.maxY)
+            XCTAssertGreaterThan(seek.width, panel.bounds.width * 0.55)
+            let live = overlay.slots.filter { !$0.view.isHidden }
+            for (index, slot) in live.enumerated() {
+                let frame = slot.view.frame
+                XCTAssertFalse(frame.isEmpty)
+                XCTAssertTrue(panel.bounds.contains(frame))
+                for other in live.dropFirst(index + 1) {
+                    XCTAssertFalse(frame.intersects(other.view.frame), "\(width) · \(slot.id) and \(other.id)")
+                }
+            }
+            for button in [overlay.playButton, overlay.muteButton, overlay.moreButton] {
+                let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: panel.superview)
+                let hit = try XCTUnwrap(panel.hitTest(point))
+                XCTAssertTrue(hit === button || hit.isDescendant(of: button))
+            }
+            if width == 440 { XCTAssertFalse(overlay.collapsed.isEmpty) }
+            if width == 1120 { XCTAssertTrue(overlay.collapsed.isEmpty) }
+        }
+        overlay.playButton.performClick(nil)
+        overlay.muteButton.performClick(nil)
+        XCTAssertEqual(dispatched, [.togglePause, .toggleMute])
+    }
+
     func testAScrubberThatCanNoLongerSeekGivesItsFocusBack() {
         focusScrubber()
         seekable = false
@@ -413,5 +462,22 @@ final class TransportOverlayTests: XCTestCase {
         showControls()
         XCTAssertEqual(overlay.muteButton.toolTip, "Mute (M) · Option-click: 100%")
         XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Mute")
+    }
+
+    func testSpeakerShowsGainChangesAndKeepsMuteActionDistinct() throws {
+        reply.volume.level = 15
+        showControls()
+        let low = try XCTUnwrap(overlay.muteButton.image)
+        reply.volume.level = 90
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        let high = try XCTUnwrap(overlay.muteButton.image)
+        XCTAssertFalse(low === high)
+        XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Mute")
+        reply.volume.muted = true
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertFalse(overlay.muteButton.image === high)
+        XCTAssertEqual(overlay.muteButton.accessibilityLabel(), "Unmute")
+        XCTAssertNil(overlay.speedButton.image)
+        XCTAssertEqual(overlay.speedButton.alignment, .center)
     }
 }

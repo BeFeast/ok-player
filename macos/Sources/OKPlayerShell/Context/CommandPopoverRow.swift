@@ -6,6 +6,15 @@ final class CommandPopoverRow: NSButton {
     private let checked: Bool
     private let leadingIcon = NSImageView()
     private let chevron = NSImageView()
+    var quickTitle: String? {
+        didSet {
+            guard quickTitle != oldValue else { return }
+            chevron.isHidden = quickTitle != nil
+            toolTip = quickTitle == nil || hint.isEmpty ? title : "\(title)  \(hint)"
+            needsLayout = true
+            needsDisplay = true
+        }
+    }
     var symbol: NSImage? {
         didSet { if !checked { leadingIcon.image = symbol } }
     }
@@ -58,7 +67,9 @@ final class CommandPopoverRow: NSButton {
 
     override func layout() {
         super.layout()
-        leadingIcon.frame = NSRect(x: 8, y: bounds.midY - 9, width: 18, height: 18)
+        leadingIcon.frame = quickTitle == nil
+            ? NSRect(x: 8, y: bounds.midY - 9, width: 18, height: 18)
+            : NSRect(x: bounds.midX - 10, y: isFlipped ? 0 : bounds.height - 18, width: 20, height: 18)
         chevron.frame = NSRect(x: bounds.maxX - 20, y: bounds.midY - 7, width: 12, height: 14)
     }
 
@@ -77,13 +88,29 @@ final class CommandPopoverRow: NSButton {
             let detail: NSColor = selected || !isEnabled ? ink : .secondaryLabelColor
             leadingIcon.contentTintColor = checked && !selected && isEnabled ? .controlAccentColor : ink
             chevron.contentTintColor = detail
+            if let quickTitle {
+                let caption = NSAttributedString(string: quickTitle, attributes: [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: .medium), .foregroundColor: ink,
+                ])
+                let size = caption.size()
+                caption.draw(at: NSPoint(x: bounds.midX - size.width / 2,
+                                         y: isFlipped ? bounds.height - size.height - 1 : 1))
+                return
+            }
+            let right = bounds.maxX - (chevron.image == nil ? 11 : 27)
             let keys = NSAttributedString(string: hint, attributes: [
-                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: detail,
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: detail,
             ])
-            let right = bounds.maxX - (chevron.image == nil ? 10 : 26)
             let size = keys.size()
-            keys.draw(at: NSPoint(x: right - size.width, y: bounds.midY - size.height / 2))
-            drawLabel(title, color: ink, from: 32, to: right - size.width - (hint.isEmpty ? 0 : 10))
+            let space = min(ceil(size.width), max(0, right - 92))
+            if space > 0 {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current?.cgContext.clip(to: NSRect(
+                    x: right - space, y: bounds.minY, width: space, height: bounds.height))
+                keys.draw(at: NSPoint(x: right - size.width, y: bounds.midY - size.height / 2))
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            drawLabel(title, color: ink, from: 34, to: right - space - (hint.isEmpty ? 0 : 10))
         }
     }
 

@@ -8,7 +8,7 @@ import AppKit
 /// playback untouched.
 @MainActor
 final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
-    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 196),
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 432, height: 196),
                          styleMask: [.titled], backing: .buffered, defer: false)
     let urlField = NSTextField()
     let hintIcon = NSImageView()
@@ -170,7 +170,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let fitting = content.fittingSize
-        let targetHeight = max(188, ceil(fitting.height))
+        let targetHeight = window.frameRect(forContentRect: NSRect(origin: .zero, size: fitting)).height.rounded(.up)
         var frame = window.frame
         if abs(frame.height - targetHeight) > 1 {
             frame.size.height = targetHeight
@@ -192,17 +192,15 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let titleLabel = NSTextField(labelWithString: "Open URL")
         let header = PlayerSheet.heading(titleLabel, symbol: "link", in: window)
 
-        let subtitleLabel = NSTextField(labelWithString: "Paste a link to a video or stream.")
-        subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = .secondaryLabelColor
-
         urlField.placeholderString = state.placeholder
-        urlField.font = .systemFont(ofSize: 13)
+        urlField.font = .systemFont(ofSize: 14)
         urlField.usesSingleLineMode = true
         urlField.controlSize = .large
         urlField.lineBreakMode = .byTruncatingHead
         urlField.bezelStyle = .roundedBezel
         urlField.delegate = self
+        urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        urlField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         urlField.setAccessibilityLabel("Stream URL")
         window.initialFirstResponder = urlField
 
@@ -211,13 +209,13 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let symbolName = state.ytDlpAvailable ? "checkmark.circle.fill" : "info.circle"
         hintIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        hintIcon.contentTintColor = state.ytDlpAvailable ? PaletteRole.accent.color : .secondaryLabelColor
+        hintIcon.contentTintColor = .secondaryLabelColor
         hintIcon.setContentHuggingPriority(.required, for: .horizontal)
 
         hintLabel.stringValue = state.ytDlpHint
         hintLabel.font = .systemFont(ofSize: 12)
         hintLabel.textColor = .secondaryLabelColor
-        hintLabel.preferredMaxLayoutWidth = 396
+        hintLabel.preferredMaxLayoutWidth = 366
 
         let hintRow = NSStackView(views: [hintIcon, hintLabel])
         hintRow.orientation = .horizontal
@@ -225,6 +223,8 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         hintRow.spacing = 6
 
         pasteButton.bezelStyle = .rounded
+        pasteButton.controlSize = .large
+        pasteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         pasteButton.target = self
         pasteButton.action = #selector(pasteClicked)
 
@@ -241,16 +241,21 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         pasteButton.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
         pasteButton.imagePosition = .imageLeading
-        let actions = NSStackView(views: [pasteButton, spacer, cancelButton, openButton])
+        let input = NSStackView(views: [urlField, pasteButton])
+        input.orientation = .horizontal
+        input.alignment = .centerY
+        input.spacing = 8
+        let actions = NSStackView(views: [spacer, cancelButton, openButton])
         actions.orientation = .horizontal
         actions.alignment = .centerY
         actions.spacing = 8
 
-        let stack = NSStackView(views: [header, subtitleLabel, urlField, errorContainer, hintRow, actions])
+        let stack = NSStackView(views: [header, input, errorContainer, hintRow, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
-        stack.setCustomSpacing(4, after: header)
+        stack.setCustomSpacing(16, after: header)
+        stack.setCustomSpacing(8, after: input)
         stack.setCustomSpacing(14, after: hintRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -260,7 +265,9 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
-            urlField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            input.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            input.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            openButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 84),
             errorContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             hintRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -280,7 +287,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         errorLabel.font = .systemFont(ofSize: 12, weight: .medium)
         errorLabel.textColor = PaletteRole.danger.color
         errorLabel.maximumNumberOfLines = 3
-        errorLabel.preferredMaxLayoutWidth = 380
+        errorLabel.preferredMaxLayoutWidth = 350
 
         let row = NSStackView(views: [icon, errorLabel])
         row.orientation = .horizontal

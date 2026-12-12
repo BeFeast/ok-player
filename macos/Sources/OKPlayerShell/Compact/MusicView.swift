@@ -9,7 +9,7 @@ final class MusicView: NSView {
     let artwork = MusicArtworkView()
     let queueHost = NSView()
     let lyricsHost = NSView()
-    let play = TransportOverlay.iconButton("play.fill", "Play")
+    let play = TransportOverlay.iconButton("play.circle.fill", "Play")
     let previous = TransportOverlay.iconButton("backward.end.fill", "Previous Item")
     let next = TransportOverlay.iconButton("forward.end.fill", "Next Item")
     let queue = TransportOverlay.iconButton("list.bullet.rectangle", "Chapters & Up Next")
@@ -32,13 +32,18 @@ final class MusicView: NSView {
     let detail = NSTextField(labelWithString: "")
 
     private let material = NSVisualEffectView()
+    private let backdrop = MusicBackdrop()
     private let header = MusicTitleBar()
     private let controls = MusicControlsPlane()
     private let elapsed = NSTextField(labelWithString: "00:00")
     private let remaining = NSTextField(labelWithString: "--:--")
 
     var reduceTransparency = false {
-        didSet { material.isHidden = reduceTransparency; needsDisplay = true }
+        didSet {
+            material.isHidden = reduceTransparency
+            backdrop.isHidden = reduceTransparency || panelExpanded
+            needsDisplay = true
+        }
     }
     var queueShown = false {
         didSet {
@@ -80,14 +85,15 @@ final class MusicView: NSView {
         material.material = .windowBackground
         material.blendingMode = .behindWindow
         material.state = .followsWindowActiveState
-        ([material, header, artwork, title, detail, controls, queueHost, lyricsHost] as [NSView]).forEach(addSubview)
+        ([material, backdrop, header, artwork, title, detail, controls, queueHost, lyricsHost] as [NSView]).forEach(addSubview)
+        artwork.onArtworkChanged = { [weak self] image in self?.backdrop.show(image) }
         ([play, previous, next, queue, lyrics, karaoke, more, mute, seek, elapsed, remaining, volume, switchToVideo] as [NSView])
             .forEach(controls.addSubview)
         queueHost.isHidden = true
         lyricsHost.isHidden = true
         queue.setButtonType(.onOff)
         lyrics.setButtonType(.onOff)
-        play.image = play.image?.withSymbolConfiguration(.init(pointSize: 24, weight: .semibold))
+        play.image = play.image?.withSymbolConfiguration(.init(pointSize: 34, weight: .medium))
         header.label.stringValue = "Music"
         karaoke.setButtonType(.onOff)
         for button in [play, previous, next, queue, lyrics, karaoke, more, mute] {
@@ -97,7 +103,7 @@ final class MusicView: NSView {
         switchToVideo.controlSize = .small
         seek.onThemedSurface = true
         volume.onThemedSurface = true
-        detail.font = .systemFont(ofSize: 12)
+        detail.font = .systemFont(ofSize: 13)
         detail.textColor = .secondaryLabelColor
         for label in [elapsed, remaining] {
             label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -119,6 +125,8 @@ final class MusicView: NSView {
         let inset: CGFloat = 20
         let width = bounds.width - 2 * inset
         material.frame = bounds
+        backdrop.frame = bounds
+        backdrop.isHidden = reduceTransparency || panelExpanded
         header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 36)
         header.label.frame = NSRect(x: 82, y: 8, width: max(0, bounds.width - 164), height: 17)
 
@@ -132,12 +140,12 @@ final class MusicView: NSView {
                                y: top, width: side, height: side)
         let titleX = panelExpanded ? artwork.frame.maxX + 12 : inset
         let titleTop = panelExpanded ? artwork.frame.minY + 9 : artwork.frame.maxY + 12
-        let titleSize: CGFloat = panelExpanded ? 15 : 18
+        let titleSize: CGFloat = panelExpanded ? 15 : 20
         if title.font?.pointSize != titleSize { title.font = .systemFont(ofSize: titleSize, weight: .semibold) }
-        title.alignment = panelExpanded ? .left : .center
+        title.alignment = panelExpanded || artwork.hasImage ? .left : .center
         detail.alignment = title.alignment
-        title.frame = NSRect(x: titleX, y: titleTop, width: bounds.width - inset - titleX, height: 23)
-        detail.frame = NSRect(x: titleX, y: titleTop + 25, width: title.frame.width, height: 17)
+        title.frame = NSRect(x: titleX, y: titleTop, width: bounds.width - inset - titleX, height: 25)
+        detail.frame = NSRect(x: titleX, y: titleTop + 26, width: title.frame.width, height: 17)
 
         var metadataEnd = max(detail.frame.maxY, artwork.frame.maxY)
         if let karaokeStrip, !karaokeStrip.isHidden {
@@ -193,7 +201,7 @@ final class MusicView: NSView {
         volume.setAccessibilityValue(transport.volume.readout)
         previous.isEnabled = canStep
         next.isEnabled = canStep
-        setSymbol(play, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
+        setSymbol(play, playing ? "pause.circle.fill" : "play.circle.fill", playing ? "Pause" : "Play")
         setSymbol(mute, transport.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                   transport.volume.muted ? "Unmute" : "Mute")
     }
@@ -213,7 +221,7 @@ final class MusicView: NSView {
     private func setSymbol(_ button: NSButton, _ symbol: String, _ label: String) {
         guard button.toolTip != label else { return }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: button === play ? 24 : 14, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: button === play ? 34 : 14, weight: .medium))
         button.toolTip = label
         button.setAccessibilityLabel(label)
     }

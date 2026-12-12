@@ -139,14 +139,11 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let titleLabel = NSTextField(labelWithString: "Go to Time")
         let header = PlayerSheet.heading(titleLabel, symbol: "clock", in: window)
 
-        let subtitleLabel = NSTextField(labelWithString: "Enter a timecode or a number of seconds.")
-        subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = .secondaryLabelColor
-
         timeField.stringValue = initialText
         timeField.placeholderString = "1:23 or 90"
         timeField.alignment = .center
-        timeField.font = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .medium)
+        timeField.font = NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+        timeField.toolTip = "Enter a timecode or a number of seconds."
         timeField.usesSingleLineMode = true
         timeField.controlSize = .large
         timeField.bezelStyle = .roundedBezel
@@ -155,6 +152,7 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         window.initialFirstResponder = timeField
 
         hintLabel.stringValue = hintText
+        hintLabel.alignment = .center
         hintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         hintLabel.textColor = .secondaryLabelColor
 
@@ -176,11 +174,12 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         actions.alignment = .centerY
         actions.spacing = 8
 
-        let stack = NSStackView(views: [header, subtitleLabel, timeField, errorContainer, hintLabel, actions])
+        let stack = NSStackView(views: [header, timeField, errorContainer, hintLabel, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
-        stack.setCustomSpacing(4, after: header)
+        stack.setCustomSpacing(16, after: header)
+        stack.setCustomSpacing(6, after: timeField)
         stack.setCustomSpacing(14, after: hintLabel)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -191,6 +190,9 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
             timeField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            timeField.heightAnchor.constraint(greaterThanOrEqualToConstant: 42),
+            hintLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            goButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
             errorContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])

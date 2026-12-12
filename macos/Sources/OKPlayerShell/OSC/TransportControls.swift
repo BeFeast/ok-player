@@ -29,13 +29,16 @@ final class ScrubberView: NSView {
     var onAccessibilityStep: ((Command) -> Void)?
     var onScrub: ((Phase, Double) -> Void)?
     /// A press on the enabled bar that has not been released yet.
-    private(set) var isPressed = false
+    private(set) var isPressed = false { didSet { needsDisplay = true } }
+    private var hovered = false { didSet { needsDisplay = true } }
 
     init() {
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Seek")
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
@@ -44,8 +47,17 @@ final class ScrubberView: NSView {
     override var acceptsFirstResponder: Bool { isEnabled && allowsFocus }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    private var expanded: Bool {
+        isPressed || hovered || highContrast || window?.firstResponder === self
+    }
+
     private var track: NSRect {
-        NSRect(x: Self.inset, y: bounds.midY - 2, width: Swift.max(0, bounds.width - 2 * Self.inset), height: 4)
+        let height: CGFloat = expanded ? 6 : 4
+        return NSRect(x: Self.inset, y: bounds.midY - height / 2,
+                      width: max(0, bounds.width - 2 * Self.inset), height: height)
     }
 
     private func span(_ fraction: Double) -> NSRect {
@@ -83,7 +95,8 @@ final class ScrubberView: NSView {
         (themed ? NSColor.labelColor : NSColor.black.withAlphaComponent(0.72)).setFill()
         for tick in ticks where tick > 0 && tick < 1 {
             let x = track.minX + track.width * CGFloat(tick)
-            NSRect(x: x - 0.75, y: track.minY - 2, width: 1.5, height: track.height + 4).fill()
+            // Leave a small gap at each chapter boundary.
+            NSRect(x: x - 1, y: track.minY, width: 2, height: track.height).fill()
         }
         (themed ? NSColor.controlAccentColor : PaletteRole.link.overVideo).setFill()
         for tick in bookmarkTicks where tick > 0 && tick < 1 {
@@ -111,7 +124,7 @@ final class ScrubberView: NSView {
                 label.draw(at: NSPoint(x: labelX, y: bounds.maxY - labelSize.height))
             }
         }
-        let radius: CGFloat = isPressed || highContrast || window?.firstResponder === self ? 6 : 4.5
+        let radius: CGFloat = expanded ? 6 : 4.5
         let knob = NSRect(x: span(progress).maxX - radius, y: bounds.midY - radius,
                           width: radius * 2, height: radius * 2)
         (themed ? NSColor.labelColor : PaletteRole.onAccent.overVideo).setFill()
@@ -289,30 +302,13 @@ extension ScrollInput.Phase {
     }
 }
 
-/// A contrast layer between video and the single transport row.
+/// A contrast layer between video and the floating controls.
 final class TransportScrim: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let gradient = NSGradient(colors: [.black.withAlphaComponent(0.48), .clear])
+        let gradient = NSGradient(colors: [.black.withAlphaComponent(0.52), .black.withAlphaComponent(0.21), .clear])
         gradient?.draw(in: bounds, angle: 90)
-    }
-}
-
-/// The resting speaker slot shows gain without changing the width of the row.
-final class VolumeWick: NSView {
-    var volume: VolumeView? { didSet { if volume != oldValue { needsDisplay = true } } }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.white.withAlphaComponent(0.25).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 1.5, yRadius: 1.5).fill()
-        guard let volume else { return }
-        var fill = bounds
-        fill.size.width *= volume.muted ? 0 : volume.fraction
-        (volume.boosted ? PaletteRole.warning.overVideo : NSColor.white).setFill()
-        NSBezierPath(roundedRect: fill, xRadius: 1.5, yRadius: 1.5).fill()
     }
 }
 
@@ -332,9 +328,7 @@ final class TransportTextButton: NSButton {
         self.title = value
         font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         isBordered = false
-        image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 8, weight: .semibold))
-        imagePosition = .imageTrailing
+        alignment = .center
         contentTintColor = .white
         toolTip = label
         setAccessibilityLabel(label)

@@ -13,8 +13,14 @@ final class PlayerChromeTests: XCTestCase {
         let tracks = TrackPanel()
         let transport = TransportOverlay()
         let root = try XCTUnwrap(window.contentView)
+        transport.frame = root.bounds
         root.addSubview(transport)
+        tracks.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(tracks)
+        NSLayoutConstraint.activate([
+            tracks.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            tracks.bottomAnchor.constraint(equalTo: transport.panel.topAnchor, constant: -4),
+        ])
         for name in [NSAppearance.Name.darkAqua, .aqua, .darkAqua] {
             window.appearance = NSAppearance(named: name)
             tracks.update(kind: .audio, tracks: nil)
@@ -71,6 +77,39 @@ final class PlayerChromeTests: XCTestCase {
             XCTAssertLessThanOrEqual(row.bounds.height, 32)
             XCTAssertTrue(row.hitTest(row.convert(NSPoint(x: symbol.frame.midX, y: symbol.frame.midY),
                                                   to: row.superview)) === row)
+        }
+    }
+
+    @MainActor
+    func testPlaybackCommandsShareOneRowAndStayIndividuallyClickable() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 510),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        let popover = CommandPopover(commands: PlayerCommands())
+        let ids = ["play-pause", "subtitles", "audio-track", "chapters-up-next", "save-frame", "fullscreen"]
+        let registry = try MenuFixtures.registry()
+        let entries = try ids.map { id in
+            CommandSurfaceEntry.command(row: try XCTUnwrap(registry.first { $0.id == id }))
+        }
+        popover.install(in: host)
+        popover.query = { _, _ in CommandSurface(entries: entries, preferredWidth: 340, maxHeight: 480) }
+        XCTAssertTrue(popover.show())
+        defer { popover.dismiss() }
+        host.layoutSubtreeIfNeeded()
+        let search = try XCTUnwrap(popover.subviews.compactMap { $0 as? NSSearchField }.first)
+        XCTAssertTrue(search.isBezeled)
+        XCTAssertTrue(popover.bounds.contains(search.frame))
+        let buttons = try ids.map { try XCTUnwrap(popover.commandButton(for: $0)) }
+        for (index, button) in buttons.enumerated() {
+            XCTAssertEqual(button.frame.midY, buttons[0].frame.midY)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 62)
+            if index > 0 { XCTAssertGreaterThanOrEqual(button.frame.minX, buttons[index - 1].frame.maxX + 3.99) }
+            let label = try XCTUnwrap(button.subviews.compactMap { $0 as? NSImageView }.first { $0.image != nil })
+            let point = NSPoint(x: label.frame.midX, y: label.frame.midY)
+            XCTAssertTrue(button.hitTest(button.convert(point, to: button.superview)) === button)
         }
     }
 

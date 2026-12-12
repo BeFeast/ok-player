@@ -58,7 +58,7 @@ final class OpenUrlTests: XCTestCase {
         XCTAssertNil(panel.inlineErrorText)
     }
 
-    func testOpenURLPanelPasteFillsFieldAndClearsError() {
+    func testOpenURLPanelPasteFillsFieldAndClearsError() throws {
         let state = OpenUrlStateView(
             ytDlpAvailable: true,
             ytDlpHint: "Web page links (YouTube, X and others) open via yt-dlp.",
@@ -73,7 +73,15 @@ final class OpenUrlTests: XCTestCase {
         XCTAssertFalse(panel.submit())
         XCTAssertNotNil(panel.inlineErrorText)
 
-        panel.pasteFromClipboard()
+        let root = try XCTUnwrap(panel.window.contentView)
+        root.layoutSubtreeIfNeeded()
+        let field = panel.urlField.convert(panel.urlField.bounds, to: root)
+        let paste = panel.pasteButton.convert(panel.pasteButton.bounds, to: root)
+        XCTAssertEqual(field.midY, paste.midY, accuracy: 1)
+        XCTAssertGreaterThan(field.width, 210)
+        XCTAssertLessThan(field.maxX, paste.minX)
+        XCTAssertTrue(root.bounds.contains(paste))
+        panel.pasteButton.performClick(nil)
         XCTAssertEqual(panel.urlField.stringValue, "https://example.com/pasted.mp4")
         XCTAssertNil(panel.inlineErrorText)
     }

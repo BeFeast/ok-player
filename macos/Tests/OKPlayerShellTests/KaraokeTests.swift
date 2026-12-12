@@ -168,6 +168,49 @@ final class KaraokeTests: XCTestCase {
         XCTAssertEqual(strip.vocalSlider.frame.midY, strip.vocalValueLabel.frame.midY, accuracy: 1)
     }
 
+    func testVocalControlsRemainSeparateFromTransportAndLyricsAtMinimumMusicSize() throws {
+        _ = NSApplication.shared
+        let music = MusicView()
+        let strip = KaraokeStripView()
+        music.frame = CGRect(origin: .zero, size: MusicView.minimumSize)
+        music.karaokeStrip = strip
+        music.isHidden = false
+        music.lyricsShown = true
+        music.show(title: "Song", detail: "Artist", hasVideo: false)
+        let transport = try XCTUnwrap(music.play.superview)
+        for snapshot in [
+            view(.ready, mode: .instrumental, message: "Karaoke ready", hasLyrics: true,
+                 hasVocals: true, vocalLevel: 50, canBlend: true),
+            view(.ready, mode: .original, message: "Karaoke ready · instrumental only",
+                 detail: "The service found no lyrics for this track",
+                 blendNote: "Vocal blend is not available in this build of the player"),
+        ] {
+            strip.show(snapshot)
+            music.needsLayout = true
+            music.layoutSubtreeIfNeeded()
+            XCTAssertTrue(music.bounds.contains(strip.frame))
+            XCTAssertLessThan(music.detail.frame.maxY, strip.frame.minY)
+            XCTAssertLessThan(strip.frame.maxY, transport.frame.minY)
+            XCTAssertLessThan(transport.frame.maxY, music.lyricsHost.frame.minY)
+            XCTAssertGreaterThanOrEqual(music.lyricsHost.frame.height, 150)
+            let controls = strip.subviews.filter { !$0.isHidden }
+            for (index, control) in controls.enumerated() {
+                XCTAssertTrue(strip.bounds.contains(control.frame))
+                for other in controls.dropFirst(index + 1) {
+                    XCTAssertFalse(control.frame.intersects(other.frame))
+                }
+            }
+            XCTAssertEqual(strip.vocalSlider.isHidden, !snapshot.canBlend)
+            if snapshot.canBlend {
+                XCTAssertFalse(strip.vocalSlider.isContinuous)
+                XCTAssertGreaterThanOrEqual(strip.vocalSlider.frame.height, 22)
+            } else {
+                XCTAssertEqual(strip.blendNoteLabel.maximumNumberOfLines, 2)
+                XCTAssertLessThan(strip.modeControl.frame.maxY, strip.blendNoteLabel.frame.minY)
+            }
+        }
+    }
+
     func testVocalLevelRowFollowsTheSessionState() {
         _ = NSApplication.shared
         let controller = KaraokeController()

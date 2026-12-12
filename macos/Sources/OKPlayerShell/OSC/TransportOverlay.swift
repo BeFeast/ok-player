@@ -39,17 +39,16 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     let autoHide: AutoHide
     let scrim = TransportScrim()
-    let panel = PalettePanel(fill: NSColor.black.withAlphaComponent(0.42),
-                             border: NSColor.white.withAlphaComponent(0.20), radius: 24)
+    let panel = PalettePanel(fill: NSColor.fromSRGB(0x101116).withAlphaComponent(0.58),
+                             border: NSColor.white.withAlphaComponent(0.21), radius: 22)
     let scrubber = ScrubberView()
     let elapsedLabel = NSTextField(labelWithString: "--:--")
     let trailingLabel = NSButton(title: "--:--", target: nil, action: nil)
     let previousButton = TransportOverlay.iconButton("backward.end.fill", "Previous chapter")
-    let playButton = TransportOverlay.iconButton("play.fill", "Play")
+    let playButton = TransportOverlay.iconButton("play.circle.fill", "Play")
     let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next chapter")
     let speedButton = TransportTextButton(title: "1.00×", label: "Playback speed")
     let muteButton = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
-    let volumeWick = VolumeWick()
     let volumeSlider = VolumeSliderView()
     let volumeReadout = VolumeReadoutField()
     let volumeCapsule = PalettePanel(fill: NSColor.black.withAlphaComponent(0.46),
@@ -269,6 +268,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             endScrub()
             if at != nil, let current = query?(nil) { view = current }
         }
+        let previousSpeaker = transport.map { Self.speakerSymbol($0.volume) }
         transport = view
         elapsedLabel.stringValue = placeholder ? "--:--" : view.elapsed
         updateTrailingTitle(view)
@@ -280,14 +280,19 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeSlider.toolTip = view.volume.readout
         volumeSlider.setAccessibilityValue(view.volume.readout)
         volumeReadout.update(view.volume)
-        volumeWick.volume = view.volume
         let muteLabel = view.volume.muted ? "Unmute" : "Mute"
-        Self.setSymbol(muteButton, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", muteLabel)
+        let speaker = Self.speakerSymbol(view.volume)
+        if speaker != previousSpeaker {
+            muteButton.image = Self.symbol(speaker, muteLabel)
+            muteButton.setAccessibilityLabel(muteLabel)
+        }
+        muteButton.setAccessibilityValueDescription(view.volume.readout)
         muteButton.toolTip = Self.muteToolTip(muteLabel)
-        muteButton.contentTintColor = (view.volume.muted ? PaletteRole.warning : PaletteRole.text).overVideo
+        let warn = view.volume.muted || view.volume.boosted
+        muteButton.contentTintColor = (warn ? PaletteRole.warning : PaletteRole.text).overVideo
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
-        Self.setSymbol(playButton, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
+        Self.setSymbol(playButton, playing ? "pause.circle.fill" : "play.circle.fill", playing ? "Pause" : "Play")
         speedButton.isEnabled = playing || snapshot.status == .paused
         updateFullscreenButton()
         autoHide.update(allowed: view.osc.autoHide, hideAfter: view.osc.hideAfter)
@@ -398,7 +403,12 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         if overSpeaker && !volumeSuppressed {
             openVolume()
         } else if !volumeCapsule.isHidden {
-            if capsuleRect.insetBy(dx: 0, dy: -10).contains(local) {
+            // The speaker sits below the clocks. Cross the clock on the way
+            // to its popover without arming the dismissal timer.
+            let speaker = muteButton.convert(muteButton.bounds, to: self)
+            let onBridge = (speaker.minX...speaker.maxX).contains(local.x)
+                && local.y >= speaker.midY && local.y <= capsuleRect.minY
+            if onBridge || capsuleRect.insetBy(dx: 0, dy: -10).contains(local) {
                 volumeClose.cancel()
             } else if !volumeSlider.isPressed && volumeReadout.currentEditor() == nil {
                 scheduleVolumeClose()
@@ -500,7 +510,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     /// Register an existing player action before Full Screen, in canonical order.
     func addTrailingControl(_ control: NSButton, id: String,
                             menuItem: (() -> NSMenuItem)? = nil) {
-        let slot = Slot(id: id, view: control, minWidth: 34, required: false,
+        let slot = Slot(id: id, view: control, minWidth: 36, required: false,
                         menuItem: menuItem ?? { [weak self, weak control] in
             guard let self, let control else { return NSMenuItem() }
             return self.buttonItem(control)
@@ -727,14 +737,16 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             panel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
             panel.widthAnchor.constraint(lessThanOrEqualToConstant: 1280),
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
-            panel.heightAnchor.constraint(equalToConstant: 52),
+            panel.heightAnchor.constraint(equalToConstant: 76),
             fill,
         ])
         elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         elapsedLabel.textColor = PaletteRole.text.overVideo
-        elapsedLabel.alignment = .center
+        elapsedLabel.alignment = .right
         trailingLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         trailingLabel.isBordered = false
+        trailingLabel.alignment = .left
+        trailingLabel.contentTintColor = .white.withAlphaComponent(0.82)
         trailingLabel.refusesFirstResponder = true
         trailingLabel.toolTip = trailing.toolTip
         for (button, action) in [(previousButton, #selector(previousItem)), (playButton, #selector(togglePause)),
@@ -762,15 +774,15 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeCapsule.addSubview(volumeReadout)
         volumeCapsule.addSubview(volumeReadout.unit)
 
-        func slot(_ id: String, _ view: NSView, width: Int = 34, required: Bool = false,
+        func slot(_ id: String, _ view: NSView, width: Int = 36, required: Bool = false,
                   menuItem: (() -> NSMenuItem)? = nil) -> Slot {
             Slot(id: id, view: view, minWidth: width, required: required, menuItem: menuItem)
         }
         slots = [
-            slot("play", playButton), slot("previous", previousButton), slot("next", nextButton),
-            slot("elapsed", elapsedLabel, width: 54, required: true),
+            slot("play", playButton, width: 42), slot("previous", previousButton), slot("next", nextButton),
+            slot("elapsed", elapsedLabel, width: 68, required: true),
             slot("timeline", scrubber, width: 56),
-            slot("duration", trailingLabel, width: 62, required: true),
+            slot("duration", trailingLabel, width: 68, required: true),
             slot("volume", muteButton),
             slot("speed", speedButton, width: 68) { [unowned self] in
                 let item = NSMenuItem(title: "Playback Speed  " + speedButton.value, action: nil, keyEquivalent: "")
@@ -782,7 +794,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             slot("overflow", moreButton),
         ]
         for slot in slots { panel.addSubview(slot.view) }
-        muteButton.addSubview(volumeWick)
     }
 
     private func invalidateSlotLayout() {
@@ -793,29 +804,70 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private func layoutSlots() {
         let width = Int(panel.bounds.width.rounded(.down))
         if width > 0 && width != layoutWidth {
-            let measures = slots.map { OscSlotMeasure(id: $0.id, minWidth: $0.minWidth, required: $0.required) }
-            let plannedWidth = collapsesSlots ? width : max(width, 1280)
+            // The timeline always owns the entire first row. Only the controls
+            // below it compete for space in the session's overflow planner.
+            let actions = slots.filter { $0.view !== elapsedLabel && $0.view !== scrubber && $0.view !== trailingLabel }
+            let measures = actions.map { OscSlotMeasure(id: $0.id, minWidth: $0.minWidth, required: $0.required) }
+            // Leave room either side of the central transport for the different
+            // widths of the sound and display groups and their separation.
+            let plannedWidth = collapsesSlots ? max(0, width - 88) : max(width, 1280)
             guard let plan = queryLayout?(plannedWidth, measures),
-                  plan.placements.map(\.id) == slots.map(\.id) else { return }
+                  plan.placements.map(\.id) == actions.map(\.id) else { return }
             layoutWidth = width
             collapsed = []
-            for (slot, placement) in zip(slots, plan.placements) {
+            for (slot, placement) in zip(actions, plan.placements) {
                 if !placement.visible && window?.firstResponder === slot.view { returnFocus() }
                 slot.view.isHidden = !placement.visible
-                if !placement.visible {
-                    collapsed.append(slot)
-                    continue
-                }
-                let height: CGFloat = slot.view === elapsedLabel ? 16 : 34
-                slot.view.frame = NSRect(x: CGFloat(plan.padStart + placement.x),
-                                         y: (panel.bounds.height - height) / 2,
-                                         width: CGFloat(placement.width), height: height)
+                if !placement.visible { collapsed.append(slot) }
             }
-            volumeWick.frame = NSRect(x: 8, y: 3, width: 18, height: 3)
+            layoutTimeRow()
+            layoutActions(actions, plan: plan)
         }
         if !volumeCapsule.isHidden { positionVolume() }
         if !abLoopBadge.isHidden { positionAbLoopBadge() }
         if !seekPreview.isHidden { positionSeekPreview() }
+    }
+
+    private func layoutTimeRow() {
+        let width = panel.bounds.width
+        let y = panel.bounds.height - 16
+        // Leave the same space for both clocks through e.g. 59:59 → 1:00:00.
+        // A seek gesture must not change scale while its readout changes.
+        let clock: CGFloat = 70
+        elapsedLabel.frame = NSRect(x: 12, y: y - 8, width: clock, height: 16)
+        trailingLabel.frame = NSRect(x: width - 12 - clock, y: y - 12, width: clock, height: 24)
+        let start = elapsedLabel.frame.maxX + 2
+        scrubber.frame = NSRect(x: start, y: y - 12, width: max(0, width - 2 * start), height: 24)
+    }
+
+    private func layoutActions(_ actions: [Slot], plan: OscBarLayout) {
+        let mid = panel.bounds.midX
+        let y: CGFloat = 26
+        let skipDistance: CGFloat = panel.bounds.width < 540 ? 45 : 51
+        playButton.frame = NSRect(x: mid - 21, y: y - 21, width: 42, height: 42)
+        previousButton.frame = NSRect(x: mid - skipDistance - 18, y: y - 18, width: 36, height: 36)
+        nextButton.frame = previousButton.frame.offsetBy(dx: 2 * skipDistance, dy: 0)
+
+        let spacing = CGFloat(plan.spacing)
+        var leading = CGFloat(plan.padStart) + 4
+        var trailing = panel.bounds.width - CGFloat(plan.padEnd) - 4
+        let visible = zip(actions, plan.placements).filter { $0.1.visible }
+        let sound: Set<String> = ["volume", "speed", "audio"]
+        let transport: Set<String> = ["previous", "play", "next"]
+        // Sound and speed live at the leading edge. Keep subtitles, queue,
+        // screenshot, full screen and the fixed overflow target at the other.
+        for (slot, placement) in visible where sound.contains(slot.id) {
+            let w = CGFloat(placement.width)
+            slot.view.frame = NSRect(x: leading, y: y - 18, width: w, height: 36)
+            leading += w + spacing
+        }
+        for (slot, placement) in visible.reversed()
+            where !sound.contains(slot.id) && !transport.contains(slot.id) {
+            let w = CGFloat(placement.width)
+            trailing -= w
+            slot.view.frame = NSRect(x: trailing, y: y - 18, width: w, height: 36)
+            trailing -= spacing
+        }
     }
 
     private func positionSeekPreview() {
@@ -860,10 +912,18 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeReadout.unit.frame = NSRect(x: 186, y: 8, width: 16, height: 20)
     }
 
+    private static func speakerSymbol(_ volume: VolumeView) -> String {
+        if volume.muted { return "speaker.slash.fill" }
+        if volume.level <= 0 { return "speaker.fill" }
+        if volume.level < VolumeView.unityLevel / 3 { return "speaker.wave.1.fill" }
+        if volume.level < VolumeView.unityLevel * 2 / 3 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
     private static func symbol(_ name: String, _ label: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: label)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(
-                pointSize: name == "play.fill" || name == "pause.fill" ? 17 : 14, weight: .medium
+                pointSize: name == "play.circle.fill" || name == "pause.circle.fill" ? 33 : 15, weight: .medium
             ))
     }
 
