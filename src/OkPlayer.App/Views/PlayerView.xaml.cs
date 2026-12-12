@@ -97,8 +97,8 @@ public sealed partial class PlayerView : UserControl
         ? (double)Vm.VideoWidth / Vm.VideoHeight
         : 0;
 
-    /// <summary>The current local path or stream URL, used by the window's OS media-session projection.</summary>
-    internal string? CurrentMediaPath => _currentPath;
+    /// <summary>Private playback keeps transport controls but publishes no media identity to Windows.</summary>
+    internal string? CurrentMediaPath => _history.Private ? null : _currentPath;
 
     /// <summary>Current folder/playlist navigation capabilities for OS media controls.</summary>
     internal bool CanPlayNext => _playlist?.PeekNext is not null;
@@ -107,7 +107,7 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Raised when async playlist construction or navigation changes next/previous availability.</summary>
     internal event EventHandler? MediaControlPlaylistChanged;
 
-    /// <summary>Raised when mpv tag metadata changes without necessarily changing the display title.</summary>
+    /// <summary>Raised when metadata or permission to display it changes, even if the title stays the same.</summary>
     internal event EventHandler? MediaControlMetadataChanged;
 
     /// <summary>x:Bind helper: bool -> Visibility (for icon state toggles in XAML).</summary>
@@ -1938,6 +1938,9 @@ public sealed partial class PlayerView : UserControl
             // A manually selected tab stays selected, so SetPanelTab won't refresh its artwork.
             if (UpNextTab.IsChecked == true) RefreshPlayingPoster();
         }
+        // Cancel pending SMTC artwork and clear the published metadata on entry.
+        // On exit the local preview decoder is already primed for the new request.
+        MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
