@@ -209,13 +209,19 @@ fn draw_timeline_rail(
         }
         let fraction = ((mark.time - lower) / range).clamp(0.0, 1.0);
         let x = geometry.trough.x + geometry.trough.width * fraction;
+        // Bookmarks and A-B points share the palette's dark `warning` role,
+        // the same amber the volume wick uses for boost; the OSC sits over
+        // video in both schemes, so it always reads the dark set.
+        let (mark_red, mark_green, mark_blue) =
+            palette::color(palette::Scheme::Dark, "warning").unit();
+        let mark_amber = (mark_red, mark_green, mark_blue, 0.96);
         let (mark_width, mark_height, color, label) = match mark.kind {
             TimelineMarkKind::Chapter => (2.0, 7.0, (1.0, 1.0, 1.0, 0.42), None),
             TimelineMarkKind::Interval => (1.5, 5.0, (1.0, 1.0, 1.0, 0.25), None),
-            TimelineMarkKind::Bookmark => (3.0, 9.0, (0.91, 0.69, 0.29, 0.96), None),
-            TimelineMarkKind::AbStart => (3.0, 9.0, (0.91, 0.69, 0.29, 0.96), Some("A")),
-            TimelineMarkKind::AbEnd => (3.0, 9.0, (0.91, 0.69, 0.29, 0.96), Some("B")),
-            TimelineMarkKind::AbLoop => (3.0, 9.0, (0.91, 0.69, 0.29, 0.96), Some("A-B")),
+            TimelineMarkKind::Bookmark => (3.0, 9.0, mark_amber, None),
+            TimelineMarkKind::AbStart => (3.0, 9.0, mark_amber, Some("A")),
+            TimelineMarkKind::AbEnd => (3.0, 9.0, mark_amber, Some("B")),
+            TimelineMarkKind::AbLoop => (3.0, 9.0, mark_amber, Some("A-B")),
         };
         let marker = TimelineLayerGeometry {
             x: x - mark_width / 2.0,
@@ -225,7 +231,7 @@ fn draw_timeline_rail(
         };
         fill_timeline_layer(cr, marker, color);
         if let Some(label) = label {
-            cr.set_source_rgba(0.91, 0.69, 0.29, 0.98);
+            cr.set_source_rgba(mark_red, mark_green, mark_blue, 0.98);
             cr.select_font_face("sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(8.0);
             cr.move_to(x + 3.0, f64::from(height) - 1.0);
