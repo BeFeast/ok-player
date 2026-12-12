@@ -10941,3 +10941,34 @@ fn welcome_leads_with_the_last_video_and_keeps_one_history_action() {
         window.close();
     });
 }
+
+#[test]
+#[ignore = "requires GTK display"]
+fn settings_sidebar_leaves_the_available_width_to_the_page() {
+    on_gtk_thread(|| {
+        let window = gtk::Window::new();
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let nav = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let row = gtk::Label::new(Some("Appearance"));
+        row.set_hexpand(true);
+        nav.append(&row);
+        let rail = settings_nav_rail_frame(nav, 600);
+        body.append(&rail);
+        let page = settings_scroller(&gtk::Label::new(Some("Auto")), 600);
+        body.append(&page);
+        window.set_child(Some(&body));
+        window.set_decorated(false);
+        window.set_default_size(SETTINGS_REFERENCE_WIDTH, 560);
+        window.present();
+        settle_main_loop(15);
+        let body_width = body.width();
+        let rail_width = rail.width();
+        let page_width = page.width();
+        window.close();
+        assert!(rail_width <= SETTINGS_RAIL_WIDTH + 1, "rail: {rail_width}");
+        assert!(
+            page_width >= body_width - SETTINGS_RAIL_WIDTH - 1 && page_width > rail_width,
+            "page: {page_width}, rail: {rail_width}, body: {body_width}"
+        );
+    });
+}

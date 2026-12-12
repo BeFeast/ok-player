@@ -578,6 +578,8 @@ pub(crate) fn settings_nav_rail_frame(
     let frame = gtk::ScrolledWindow::new();
     frame.add_css_class("okp-settings-rail-frame");
     frame.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    // Labels expand inside the rail, but only the page should take spare width.
+    frame.set_hexpand(false);
     frame.set_min_content_width(SETTINGS_RAIL_WIDTH);
     frame.set_max_content_width(SETTINGS_RAIL_WIDTH);
     frame.set_propagate_natural_width(false);
@@ -1137,6 +1139,12 @@ pub(crate) fn navigate_settings_page(
     for (row_page, row) in buttons.borrow().iter() {
         if *row_page == page {
             row.add_css_class("is-selected");
+            if let Some(menu) = row
+                .ancestor(gtk::Popover::static_type())
+                .and_downcast::<gtk::Popover>()
+            {
+                menu.popdown();
+            }
         } else {
             row.remove_css_class("is-selected");
         }

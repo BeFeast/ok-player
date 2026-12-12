@@ -118,7 +118,8 @@ capture_state() {
   read -r x y < <(player_geometry "$OUT_DIR/app.log" panel-close-0 0.5)
   xdotool mousemove --window "$window_id" "$x" "$y" click 1
   sleep 0.5
-  if ! kill -0 "$app_pid" || player_geometry "$OUT_DIR/app.log" up-next >/dev/null 2>&1; then
+  # GtkRevealer keeps its allocation after its controls are unmapped.
+  if ! kill -0 "$app_pid" || player_geometry "$OUT_DIR/app.log" panel-close-0 >/dev/null 2>&1; then
     echo "$label: the panel did not close cleanly" >&2
     exit 1
   fi

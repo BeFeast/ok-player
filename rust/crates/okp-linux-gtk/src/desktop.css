@@ -153,7 +153,7 @@ button.okp-scheme-choice:checked {
 }
 .okp-scheme-sample .tile { min-width: 23px; background: alpha(@theme_selected_bg_color,0.50); border-radius: 4px; }
 window.okp-settings-window .okp-settings-page { padding: 22px 26px; }
-window.okp-settings-window .okp-settings-nav-row { border-radius: 8px; min-height: 32px; }
+window.okp-settings-window .okp-settings-nav-row { border-radius: 8px; }
 window.okp-settings-window:not(.is-high-contrast) .okp-settings-nav-row.is-selected {
     background: alpha(@theme_selected_bg_color, 0.15);
     color: inherit;
