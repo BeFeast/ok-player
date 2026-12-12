@@ -1596,6 +1596,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             user_agent: None,
             referrer: None,
             chapters: Vec::new(),
+            storyboard: None,
             thumbnail_url: None,
         }
     }

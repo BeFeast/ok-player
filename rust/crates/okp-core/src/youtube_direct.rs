@@ -284,6 +284,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         user_agent: Some(VISION_AGENT.to_owned()),
         referrer: None,
         chapters: Vec::new(),
+        storyboard: None,
         thumbnail_url,
     })
 }

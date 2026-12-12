@@ -558,6 +558,8 @@ pub enum Query {
     QueueView {},
     /// The Chapters & Bookmarks panel and OSC chapter arrows.
     Chapters {},
+    /// Request the current page's previews while the Chapters pane is shown.
+    ChapterFrames {},
     /// Scoped seek details: FPS/frame readout, Go to Time metadata, live fallback, and A–B loop.
     SeekDetails {},
     /// Hover preview projection (timecode, chapter, and scheduled thumbnail) at `fraction` (`0..=1`).
@@ -729,6 +731,12 @@ pub enum QueryResult {
     Chapters {
         view: ChaptersView,
     },
+    /// A complete local replay for precise frames and/or small in-memory
+    /// storyboard JPEGs. No signed URL, cookies or headers cross the ABI.
+    ChapterFrames {
+        replay_path: Option<String>,
+        frames: Vec<okp_core::youtube_storyboard::ChapterFrame>,
+    },
     SeekDetails {
         view: SeekDetailsView,
     },
@@ -871,6 +879,8 @@ pub enum Event {
     KaraokeChanged {},
     /// Replay-cache status, progress, or storage changed (query `replay_cache` again).
     ReplayCacheChanged {},
+    /// An open Chapters pane can query for newly available preview frames.
+    ChapterFramesChanged {},
     /// Observed audio routing, processing, or file-local delay changed.
     AudioSettingsChanged {},
     /// A–B loop, source generation, or seek details changed (query `seek_details` again).

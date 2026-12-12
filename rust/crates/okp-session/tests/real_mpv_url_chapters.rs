@@ -33,13 +33,40 @@ fn serve(body: Vec<u8>) -> u16 {
             let body = body.clone();
             thread::spawn(move || {
                 let mut request = [0u8; 4096];
-                let _ = stream.read(&mut request);
+                let Ok(read) = stream.read(&mut request) else {
+                    return;
+                };
+                // libavformat needs a seekable input to determine the
+                // duration of raw video, a requirement for VOD replay.
+                let offset = String::from_utf8_lossy(&request[..read])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Range: bytes="))
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(start, _)| start.parse::<usize>().ok())
+                    .filter(|start| *start < body.len());
+                let (status, range) = match offset {
+                    Some(start) => (
+                        "206 Partial Content",
+                        format!(
+                            "Content-Range: bytes {start}-{}/{}\r\n",
+                            body.len() - 1,
+                            body.len()
+                        ),
+                    ),
+                    None => ("200 OK", String::new()),
+                };
+                let content_type = if body.starts_with(b"YUV4MPEG2") {
+                    "video/x-raw-yuv"
+                } else {
+                    "audio/wav"
+                };
+                let body = &body[offset.unwrap_or(0)..];
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
+                let _ = stream.write_all(body);
             });
         }
     });
@@ -116,5 +143,149 @@ fn a_resolved_page_plays_with_the_chapters_yt_dlp_reported() {
     assert!(
         view.markers.is_empty(),
         "chapters replace the interval markers"
+    );
+}
+
+#[test]
+fn completion_supplies_distinct_chapter_frames_without_reopening_the_stream() {
+    use okp_session::protocol::{
+        Event, HistoryAction, ReplayCacheAction, ReplayCacheSourceState, Status,
+    };
+
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-url-frame-source");
+    // Four seconds of raw frames with two visibly different scenes. The
+    // stream and the file written by the downloader contain the same bytes.
+    let mut bytes = b"YUV4MPEG2 W64 H36 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+    for i in 0..40 {
+        bytes.extend_from_slice(b"FRAME\n");
+        bytes.extend(std::iter::repeat_n(
+            if i < 20 { 40u8 } else { 210u8 },
+            64 * 36,
+        ));
+        bytes.extend_from_slice(&[128; 64 * 36 / 2]);
+    }
+    fs::write(root.path().join("talk.y4m"), &bytes).unwrap();
+    let port = serve(bytes);
+    let tool = root.path().join("yt-dlp");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dump-single-json)
+            cat <<'JSON'
+{{"id":"fixture01","title":"Talk","is_live":false,"duration":4,"url":"http://127.0.0.1:{port}/talk.y4m",
+ "chapters":[{{"start_time":0,"title":"Night"}},{{"start_time":2,"title":"Day"}}]}}
+JSON
+            exit 0 ;;
+        --paths)
+            cp "$(dirname "$0")/talk.y4m" "$2/media.y4m"
+            printf 'OKP-OUTPUT\t"%s"\n' "$2/media.y4m"
+            exit 0 ;;
+    esac
+    shift
+done
+exit 1
+"#
+    );
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let session = Session::new(&headless_config(root.path())).unwrap();
+    assert_eq!(
+        session.dispatch(&Command::ConfigureUrlResolver {
+            mode: UrlResolverMode::Executable,
+            executable: Some(tool.to_string_lossy().into_owned()),
+            timeout_ms: None,
+        }),
+        DispatchResult::Applied {}
+    );
+    let source = MediaSource {
+        kind: SourceKind::Url,
+        location: PAGE.to_owned(),
+        path_bytes: None,
+    };
+    assert!(matches!(
+        session.dispatch(&Command::Open {
+            source: source.clone(),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    assert!(wait_for(
+        || session.snapshot().chapters.len() == 2 && session.snapshot().status == Status::Paused
+    ));
+    let path = || match session.query(&Query::ChapterFrames {}) {
+        QueryResult::ChapterFrames {
+            replay_path,
+            frames,
+        } => {
+            assert!(frames.is_empty(), "no storyboard on this page");
+            replay_path
+        }
+        other => panic!("expected a frame source query reply, got {other:?}"),
+    };
+    assert_eq!(path(), None);
+    session.drain_events();
+    session.dispatch(&Command::SetPaused { paused: false });
+    assert!(
+        wait_for(|| path().is_some()),
+        "no replay ready: {:?}, snapshot: {:?}",
+        session.query(&Query::ReplayCache {}),
+        session.snapshot()
+    );
+    assert!(
+        session
+            .drain_events()
+            .contains(&Event::ChapterFramesChanged {}),
+        "the open panel must learn about completed frames without polling"
+    );
+    session.dispatch(&Command::SetPaused { paused: true });
+    let replay = path().unwrap();
+    let chapters = chapters_view(&session);
+    assert_eq!(chapters.chapters.len(), 2);
+    let frame = |i: usize| okp_mpv::decode_frame_at(&replay, chapters.chapters[i].time).unwrap();
+    assert_ne!(frame(0), frame(1));
+    assert_eq!(session.snapshot().source, Some(source));
+    let QueryResult::ReplayCache { replay_cache } = session.query(&Query::ReplayCache {}) else {
+        unreachable!()
+    };
+    assert_eq!(
+        replay_cache.active_source_state,
+        ReplayCacheSourceState::CachedReady
+    );
+    assert_eq!(replay_cache.pinned_count, 0);
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    assert_eq!(
+        path(),
+        None,
+        "private mode must immediately suppress a public replay"
+    );
+    assert!(
+        session
+            .drain_events()
+            .contains(&Event::ChapterFramesChanged {})
+    );
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: false },
+    });
+    assert_eq!(path().as_deref(), Some(replay.as_str()));
+    session.drain_events();
+    session.dispatch(&Command::ReplayCache {
+        action: ReplayCacheAction::Clear {},
+    });
+    assert_eq!(path(), None);
+    assert!(
+        session
+            .drain_events()
+            .contains(&Event::ChapterFramesChanged {})
+    );
+    assert!(
+        !Path::new(&replay).exists(),
+        "frame reads must not pin files"
     );
 }

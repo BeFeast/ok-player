@@ -773,11 +773,17 @@ impl SessionReplayCache {
     }
 
     fn has_cached_entry(&self, url: &str, format_selector: Option<&str>) -> bool {
-        let Some(cache) = self.cache.as_ref() else {
-            return false;
-        };
-        cache.contains_for_format(&replay_source_key(url), format_selector)
-            || cache.contains_for_format(url, format_selector)
+        self.preview_path(url, format_selector).is_some()
+    }
+
+    pub(crate) fn preview_path(&self, url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
+        let cache = self.cache.as_ref()?;
+        let key = replay_source_key(url);
+        cache.preview_path(&key, format_selector).or_else(|| {
+            (key != url)
+                .then(|| cache.preview_path(url, format_selector))
+                .flatten()
+        })
     }
 
     fn open_cache(&mut self) -> Option<&ReplayCache> {

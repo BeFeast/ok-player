@@ -13,6 +13,7 @@
 
 pub mod advanced_settings;
 pub mod audio_settings;
+mod chapter_frames;
 pub mod chapters;
 pub mod clip_export;
 mod coalesce;

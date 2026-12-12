@@ -177,6 +177,7 @@ mod tests {
             user_agent: None,
             referrer: None,
             chapters: Vec::new(),
+            storyboard: None,
             thumbnail_url: None,
         }
     }
