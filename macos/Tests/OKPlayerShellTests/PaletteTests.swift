@@ -42,13 +42,14 @@ final class PaletteTests: XCTestCase {
             return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent)
                 + 0.0722 * linear(color.blueComponent)
         }
-        for scheme in [ColorScheme.light, .dark] {
+        @MainActor
+        func renderedContrast<Content: View>(_ content: Content, in scheme: ColorScheme) throws -> Double {
             // The dynamic NSColor provider follows AppKit's drawing appearance.
             // Set it as well as SwiftUI's scheme when drawing offscreen.
             let appearance = try XCTUnwrap(NSAppearance(named: scheme == .light ? .aqua : .darkAqua))
             var rendered: CGImage?
             appearance.performAsCurrentDrawingAppearance {
-                let marker = KaraokeBadge().padding(2).background(PaletteRole.canvas.swiftUI)
+                let marker = content.padding(2).background(PaletteRole.canvas.swiftUI)
                     .environment(\.colorScheme, scheme)
                 let renderer = ImageRenderer(content: marker)
                 renderer.scale = 3
@@ -66,10 +67,22 @@ final class PaletteTests: XCTestCase {
                     }
                 }
             }
-            let text = PaletteRole.text.srgb
-            let expected = NSColor.fromSRGB(scheme == .light ? text.light : text.dark)
-            XCTAssertGreaterThanOrEqual(strongest, 4.5, "\(scheme)")
-            XCTAssertEqual(strongest, contrast(luminance(expected)), accuracy: 0.5, "\(scheme)")
+            return strongest
+        }
+        // Compare like-for-like glyphs. The rasterized foreground of a 12 pt
+        // label can differ from the solid sRGB swatch, even at 3×.
+        let reference = HStack(spacing: 4) {
+            Image(systemName: "music.mic")
+            Text("Karaoke")
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(PaletteRole.text.swiftUI)
+        .fixedSize()
+        for scheme in [ColorScheme.light, .dark] {
+            let measured = try renderedContrast(KaraokeBadge(), in: scheme)
+            let expected = try renderedContrast(reference, in: scheme)
+            XCTAssertGreaterThanOrEqual(measured, 4.5, "\(scheme)")
+            XCTAssertEqual(measured, expected, accuracy: 0.5, "\(scheme)")
         }
     }
 
