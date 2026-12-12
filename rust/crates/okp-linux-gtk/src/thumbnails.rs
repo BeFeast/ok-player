@@ -110,17 +110,13 @@ pub fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<PathBuf
     Some(output)
 }
 
-fn generate_thumbnail(media_path: &Path, seconds: f64, output: &Path) -> bool {
-    if !seconds.is_finite() || seconds < 0.0 {
-        return false;
-    }
-
-    let tmp = output.with_extension("tmp.jpg");
+fn jpeg_thumbnail_command(media_path: &Path, seconds: f64, tmp: &Path) -> Command {
     let timestamp = format!("{:.3}", seconds.max(0.0));
     let filter = format!(
         "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
     );
-    let status = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
@@ -133,10 +129,21 @@ fn generate_thumbnail(media_path: &Path, seconds: f64, output: &Path) -> bool {
         .arg("1")
         .arg("-vf")
         .arg(filter)
+        // The MJPEG encoder rejects limited-range YUV from common H.264 sources.
+        .args(["-pix_fmt", "yuvj420p"])
         .arg("-q:v")
         .arg("4")
-        .arg(&tmp)
-        .status();
+        .arg(tmp);
+    command
+}
+
+fn generate_thumbnail(media_path: &Path, seconds: f64, output: &Path) -> bool {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return false;
+    }
+
+    let tmp = output.with_extension("tmp.jpg");
+    let status = jpeg_thumbnail_command(media_path, seconds, &tmp).status();
 
     match status {
         Ok(status) if status.success() => fs::rename(&tmp, output).is_ok(),
@@ -688,27 +695,7 @@ fn generate_poster_thumbnail(
     }
 
     let tmp = output.with_extension("tmp.jpg");
-    let timestamp = format!("{:.3}", seconds.max(0.0));
-    let filter = format!(
-        "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
-    );
-    let mut command = Command::new("ffmpeg");
-    command
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-y")
-        .arg("-ss")
-        .arg(&timestamp)
-        .arg("-i")
-        .arg(media_path)
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-vf")
-        .arg(filter)
-        .arg("-q:v")
-        .arg("4")
-        .arg(&tmp);
+    let mut command = jpeg_thumbnail_command(media_path, seconds, &tmp);
 
     match run_poster_command(&mut command, cancel) {
         Some(status) if status.success() && !cancel.is_cancelled() => {
@@ -868,6 +855,24 @@ mod tests {
             sender.send(job.media_path.clone()).unwrap();
         });
         (shelf, receiver)
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and the integration media fixture"]
+    fn chapter_seek_and_poster_decoders_write_complete_jpegs_from_video_range_yuv() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv");
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("preview.jpg");
+        assert!(generate_thumbnail(&media, 0.25, &output));
+        let poster = temp.path().join("poster.jpg");
+        let cancel = Arc::new(PosterController::default()).token();
+        assert!(generate_poster_thumbnail(&media, 0.25, &poster, &cancel));
+        for image in [output, poster] {
+            let jpeg = fs::read(&image).unwrap();
+            assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
+            assert!(!image.with_extension("tmp.jpg").exists());
+        }
     }
 
     #[test]

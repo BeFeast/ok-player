@@ -1651,7 +1651,9 @@ impl ChromeVisibility {
     }
 
     fn set_revealer_state(revealer: &gtk::Revealer, revealed: bool) {
-        revealer.set_can_target(revealed);
+        // Showing the OSC also reveals the outer panel container. A closed
+        // panel stays insensitive and must not win secondary-button picks.
+        revealer.set_can_target(revealed && revealer.is_sensitive());
         revealer.set_reveal_child(revealed);
     }
 

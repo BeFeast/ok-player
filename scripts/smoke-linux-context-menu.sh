@@ -48,6 +48,7 @@ export XDG_STATE_HOME="$OUT_DIR/state"
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_DEBUG_INTERACTIONS=1
+export OKP_DEBUG_PLAYLIST_SMOKE=1
 export OKP_ASSERT_COMMAND_MENU_FIT=1
 export OKP_PLAYBACK_FRAME_PREVIEW=bright
 export OKP_FIXED_VIEWPORT_SMOKE=1
@@ -135,7 +136,7 @@ capture_context_focus() {
   }
 }
 
-timeout 50s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
+timeout 80s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 window_id=""
 for _ in $(seq 1 60); do
@@ -145,7 +146,15 @@ for _ in $(seq 1 60); do
 done
 [[ -n "$window_id" ]] || { cat "$OUT_DIR/app.log" >&2; exit 1; }
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
-sleep 4
+# subtest.mkv has 3s of video and 30s of subtitles. Hold a real frame
+# throughout the menu probes so EOF cannot send the double-click to Welcome.
+deadline=$((SECONDS + 10))
+until grep -Fq 'playlist-smoke: file-loaded subtest.mkv' "$OUT_DIR/app.log"; do
+  (( SECONDS < deadline )) || { echo "fixture did not load" >&2; exit 1; }
+  sleep 0.1
+done
+xdotool key --clearmodifiers space
+osc_target "$OUT_DIR/app.log" play >/dev/null
 
 # The shared first level must render all eight core actions and four submenus,
 # keep Close Media top-level, and fit its allocated viewport without scrolling.
@@ -255,6 +264,10 @@ xdotool mousemove --window "$window_id" 550 330
 for control in play timeline duration volume; do
   read -r control_x control_y < <(osc_target "$OUT_DIR/app.log" "$control")
   xdotool mousemove --window "$window_id" "$control_x" "$control_y" click 3
+  if [[ "$(context_count)" != "$before_control" ]]; then
+    echo "right-click on $control at $control_x,$control_y opened the player menu" >&2
+    exit 1
+  fi
 done
 sleep 1
 after_control="$(context_count)"
@@ -316,6 +329,11 @@ activate_context_action "$window_id" 'Zoom in' ZoomIn geometry-zoom-in-focus.png
 activate_context_action "$window_id" 'Pan left' PanLeft geometry-pan-left-focus.png
 activate_context_action "$window_id" Deinterlace ToggleDeinterlace geometry-deinterlace-focus.png
 capture_context_focus "$window_id" Deinterlace geometry-deinterlace-selected.png
+
+if grep -Fq 'playlist-smoke: eof-idle' "$OUT_DIR/app.log"; then
+  echo "fixture ended during the playback probes" >&2
+  exit 1
+fi
 
 # Repeat with no media: the welcome card's surrounding empty canvas is still a
 # player surface, while its actual buttons remain protected by the same filter.
