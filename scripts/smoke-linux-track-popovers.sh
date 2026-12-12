@@ -34,7 +34,7 @@ export LIBGL_ALWAYS_SOFTWARE=1
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
-if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp -extension GLX' \
+if ! xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
@@ -52,6 +52,9 @@ export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_FIXED_VIEWPORT_SMOKE=1
+export OKP_DEBUG_PLAYLIST_SMOKE=1
+export OKP_DISABLE_MPRIS=1
+export XDG_CACHE_HOME="$OUT_DIR/cache"
 export OKP_SKIP_UPDATE_CHECK=1
 export OKP_SKIP_OPEN_INSTALLER=1
 export OKP_SKIP_DEB_SELF_INSTALL=1
@@ -68,7 +71,7 @@ trap cleanup EXIT
 sleep 1
 
 popup_window() {
-  local tree="$1"
+  local tree="$1" main_id="$2"
   local best_area=0 best=""
   while read -r id geometry; do
     if [[ "$geometry" =~ ^([0-9]+)x([0-9]+)\+(-?[0-9]+)\+(-?[0-9]+)$ ]]; then
@@ -80,7 +83,12 @@ popup_window() {
         best="$id $width $height $x $y"
       fi
     fi
-  done < <(awk '/^     0x.*"okp-linux-gtk"/ {print $1, $5}' "$tree")
+  # GTK inherits WM_CLASS from the executable, including renamed test builds.
+  # Match the real player window rather than assuming a particular binary name.
+  done < <(awk -v main="$(printf '0x%x' "$main_id")" '
+    NR == FNR { if ($1 == main) class = $(NF-2); next }
+    /^     0x/ && class != "" && $(NF-2) == class { print $1, $(NF-1) }
+  ' "$tree" "$tree")
 
   [[ -n "$best" ]] || return 1
   printf '%s\n' "$best"
@@ -139,12 +147,18 @@ capture() {
     exit 1
   fi
   xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
+  # The fixture has three seconds of video. Pause after file-loaded and
+  # before resizing so every capture still exercises the playback controls.
+  local deadline=$((SECONDS + 10))
+  until grep -Fq 'playlist-smoke: file-loaded subtest.mkv' "$OUT_DIR/$shot-app.log"; do
+    (( SECONDS < deadline )) || { echo "$shot: fixture did not load" >&2; exit 1; }
+    sleep 0.1
+  done
+  xdotool key --clearmodifiers space
   if [[ "$target_width" != 1120 || "$target_height" != 680 ]]; then
-    sleep 4
     xdotool windowsize "$window_id" "$target_width" "$target_height"
     sleep 1
   fi
-  xdotool key --clearmodifiers space
   xdotool mousemove --window "$window_id" "$((target_width / 2))" "$((target_height / 2))"
   sleep 1
 
@@ -174,11 +188,18 @@ capture() {
   xdotool mousemove --window "$window_id" "$anchor_x" "$anchor_y" click "$click_button"
   sleep 1
   import -window root "$OUT_DIR/$shot-window.png"
+  if grep -Fq 'playlist-smoke: eof-idle' "$OUT_DIR/$shot-app.log"; then
+    echo "$shot: playback ended before capture" >&2
+    exit 1
+  fi
   xwininfo -root -tree >"$OUT_DIR/$shot-tree.txt"
 
   local popup_id outer_width outer_height outer_x outer_y
-  read -r popup_id outer_width outer_height outer_x outer_y \
-    <<<"$(popup_window "$OUT_DIR/$shot-tree.txt")"
+  if ! read -r popup_id outer_width outer_height outer_x outer_y \
+    < <(popup_window "$OUT_DIR/$shot-tree.txt" "$window_id"); then
+    echo "$shot: no player popover appeared at $anchor_x,$anchor_y" >&2
+    exit 1
+  fi
 
   # GTK allocates 48 transparent shadow pixels horizontally, 36 above, and 60
   # below. The visible surface is the requested width plus its two borders.

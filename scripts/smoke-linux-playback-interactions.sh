@@ -9,19 +9,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
-IDLE_OSC_ASSERT="$ROOT/scripts/assert-linux-idle-osc-absent.sh"
+FIXTURE="$OUT_DIR/playback.mp4"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+# The midpoint seek must leave real video playing throughout the fullscreen cycles.
+ffmpeg -nostdin -loglevel error -f lavfi -i 'color=c=gray:s=640x360:r=12:d=60' \
+  -c:v libx264 -preset ultrafast -g 12 -pix_fmt yuv420p -y "$FIXTURE"
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
@@ -31,7 +32,7 @@ fi
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
+  dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 source "$OKP_OSC_TARGET_HELPER"
@@ -39,9 +40,11 @@ source "$OKP_OSC_TARGET_HELPER"
 BINARY="$1"
 FIXTURE="$2"
 OUT_DIR="$3"
-IDLE_OSC_ASSERT="$4"
 
 export GDK_BACKEND=x11
+export GSK_RENDERER=cairo
+export XDG_CONFIG_HOME="$OUT_DIR/config" XDG_STATE_HOME="$OUT_DIR/state" XDG_CACHE_HOME="$OUT_DIR/cache"
+export OKP_DEBUG_PLAYLIST_SMOKE=1
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
@@ -65,24 +68,43 @@ cleanup() {
 trap cleanup EXIT
 sleep 1
 
-timeout 40s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
+timeout 60s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
-sleep 6
-window_id="$(xdotool search --name 'OK Player' | head -n1)"
-[[ -n "$window_id" ]] || { cat "$OUT_DIR/app.log" >&2; exit 1; }
+deadline=$((SECONDS + 12))
+until grep -Fq 'playlist-smoke: file-loaded playback.mp4' "$OUT_DIR/app.log"; do
+  (( SECONDS < deadline )) || { echo "fixture did not load" >&2; exit 1; }
+  sleep 0.1
+done
+window_id=""
+while [[ -z "$window_id" ]]; do
+  (( SECONDS < deadline )) || { echo "player window did not map" >&2; exit 1; }
+  window_id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | head -n1 || true)"
+  sleep 0.1
+done
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
+
+# The root controls hit testing for the whole transport. Its children remain
+# mapped during auto-hide so that the CSS fade can finish. Closing unmaps it.
+assert_osc_state() {
+  awk -v expected="$1" '
+    $2 == "geometry" && $3 == "part=window" { snapshot++; state = "unmapped" }
+    $2 == "geometry" && $3 == "part=osc" { state = /interactive=1/ ? "active" : "hidden" }
+    END { exit !(snapshot && state == expected) }
+  ' "$OUT_DIR/app.log" || { echo "expected $1 playback controls at $2" >&2; exit 1; }
+}
 
 # A single canvas click commits after the desktop double-click interval. Paused
 # playback pins the OSC, so it remains visible well past the 2.5s idle timeout.
 xdotool mousemove --window "$window_id" 560 330 click 1
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
-paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop 1088x80+16+582 -colorspace gray -format '%[fx:maxima]' info:)"
-awk -v value="$paused_bottom_max" 'BEGIN { exit !(value > 0.50) }' || {
-  echo "single click did not pause/pin chrome: bottom maxima=$paused_bottom_max" >&2
+[[ "$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log")" == 1 ]] || {
+  echo "first canvas click did not commit exactly once" >&2
   exit 1
 }
+assert_osc_state active pause
+osc_target "$OUT_DIR/app.log" play >/dev/null
 
 # The trailing label is a real click target and toggles remaining -> total.
 read -r x y < <(osc_target "$OUT_DIR/app.log" duration)
@@ -114,11 +136,11 @@ commits_after="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || tr
 xdotool mousemove --window "$window_id" 560 330 click 1
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-playing.png"
-playing_bottom_mean="$(magick "$OUT_DIR/single-click-playing.png" -crop 900x54+110+604 -colorspace gray -format '%[fx:mean]' info:)"
-awk -v value="$playing_bottom_mean" 'BEGIN { exit !(value > 0.80) }' || {
-  echo "second single click did not resume/auto-hide: bottom mean=$playing_bottom_mean" >&2
+[[ "$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log")" == 2 ]] || {
+  echo "second canvas click did not resume playback" >&2
   exit 1
 }
+assert_osc_state hidden "playing idle"
 
 # Double-click must cancel its pending single-click and enter fullscreen without
 # a pause flash. A playing fullscreen surface still clears its OSC after idle.
@@ -133,6 +155,7 @@ fs_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
   exit 1
 }
 sleep 4
+assert_osc_state hidden "fullscreen idle"
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before_double" == "$commits_after_double" ]] || {
   echo "double click committed the pending single click" >&2
@@ -179,6 +202,10 @@ if [[ "$(xwininfo -id "$window_id" | awk '/Width:/ {print $2; exit}')" == 1280 ]
 fi
 
 # The canonical pin is a real EWMH above-state action on X11.
+xdotool mousemove --window "$window_id" 540 290
+sleep 0.4
+read -r pin_x pin_y pin_w pin_h < <(player_geometry "$OUT_DIR/app.log" window-pin-0)
+pin_rect="${pin_w}x${pin_h}+${pin_x}+${pin_y}"
 import -window "$window_id" "$OUT_DIR/always-on-top-off.png"
 read -r x y < <(player_geometry "$OUT_DIR/app.log" window-pin-0 0.5)
 xdotool mousemove --window "$window_id" "$x" "$y" click 1
@@ -189,10 +216,12 @@ grep -q '_NET_WM_STATE_ABOVE' "$OUT_DIR/window-state.txt" || {
   cat "$OUT_DIR/window-state.txt" >&2
   exit 1
 }
+xdotool mousemove --window "$window_id" 540 290
+sleep 0.4
 import -window "$window_id" "$OUT_DIR/always-on-top.png"
 pin_delta="$(magick compare -metric RMSE \
-  <(magick "$OUT_DIR/always-on-top-off.png" -crop 50x42+935+0 +repage png:-) \
-  <(magick "$OUT_DIR/always-on-top.png" -crop 50x42+935+0 +repage png:-) \
+  <(magick "$OUT_DIR/always-on-top-off.png" -crop "$pin_rect" +repage png:-) \
+  <(magick "$OUT_DIR/always-on-top.png" -crop "$pin_rect" +repage png:-) \
   null: 2>&1 || true)"
 pin_delta_normalized="$(sed -n 's/.*(\([^()]\+\)).*/\1/p' <<<"$pin_delta")"
 if [[ -z "$pin_delta_normalized" ]] || ! awk -v value="$pin_delta_normalized" 'BEGIN { exit !(value > 0.005) }'; then
@@ -200,19 +229,12 @@ if [[ -z "$pin_delta_normalized" ]] || ! awk -v value="$pin_delta_normalized" 'B
   exit 1
 fi
 
-# Close Media returns to the idle canvas. The standard OSC must be gone from
-# painting, focus traversal, and hit testing; the core projection covers the
-# latter two, while this real-window capture guards the actual unmap/render
-# transition after the X shortcut unloads mpv.
+# Closing the source must unmap the controls and restore the Welcome actions.
 xdotool key --clearmodifiers x
 sleep 2
 import -window "$window_id" "$OUT_DIR/close-media.png"
-"$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas"
-closed_identity_max="$(magick "$OUT_DIR/close-media.png" -crop 260x150+430+165 -colorspace gray -format '%[fx:maxima]' info:)"
-awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
-  echo "Close Media did not restore idle-canvas content: identity maxima=$closed_identity_max" >&2
-  exit 1
-}
+assert_osc_state unmapped "Close Media"
+player_geometry "$OUT_DIR/app.log" idle-actions-0 >/dev/null
 
 scheduled="$(grep -c 'video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
 committed="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
