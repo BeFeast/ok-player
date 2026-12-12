@@ -17,6 +17,23 @@ use crate::{
 const MAX_SHEETS: usize = 12;
 const MAX_FRAMES: usize = 128;
 
+// The first cell often catches a fade from black. For other chapters try
+// the sample just after the cut, unless it falls in the next chapter.
+fn frame_index(start: f64, end: Option<f64>, fps: f64) -> Option<u32> {
+    let position = start * fps;
+    let inside = position.ceil().max(1.0);
+    let frame = if end.is_some_and(|end| inside / fps < end) {
+        inside
+    } else {
+        position.floor()
+    };
+    // A saturating cast could otherwise select the last representable cell.
+    if !(0.0..=f64::from(u32::MAX)).contains(&frame) {
+        return None;
+    }
+    Some(frame as u32)
+}
+
 /// Pair each original chapter start with a sample point in the completed replay.
 /// The opening is often a fade. Stay inside short first chapters and never
 /// change the seek target or the time used to identify the corresponding row.
@@ -136,16 +153,9 @@ impl Storyboard {
         let fragments = format.get("fragments")?.as_array()?;
         let mut groups = BTreeMap::new();
         for (index, chapter) in chapters.iter().take(MAX_FRAMES).enumerate() {
-            // The first cell often catches a fade from black. Take the next
-            // cell only if it still belongs to this chapter. For other rows
-            // prefer a sample just after the cut over one from the last scene.
             let end = chapters.get(index + 1).map(|next| next.start).or(duration);
-            let position = chapter.start * fps;
-            let inside = position.ceil().max(1.0);
-            let frame = if end.is_some_and(|end| inside / fps < end) {
-                inside as u32
-            } else {
-                position.floor() as u32
+            let Some(frame) = frame_index(chapter.start, end, fps) else {
+                continue;
             };
             let sheet = frame / (columns * rows);
             let Some(url) = fragments
@@ -354,6 +364,15 @@ mod tests {
         assert!(resolve("https://i.ytimg.com.fake.org/sb/0123456789a/L1").is_none());
         assert!(resolve("https://i.ytimg.com/sb/1123456789a/L1").is_none());
         assert!(resolve("https://i.ytimg.com@example.org/sb/0123456789a/L1").is_none());
+    }
+
+    #[test]
+    fn out_of_range_positions_cannot_alias_the_last_cell() {
+        let last = f64::from(u32::MAX);
+        assert_eq!(frame_index(last, None, 1.0), Some(u32::MAX));
+        assert_eq!(frame_index(last + 1.0, None, 1.0), None);
+        assert_eq!(frame_index(last + 0.5, Some(last + 2.0), 1.0), None);
+        assert_eq!(frame_index(f64::MAX, None, 2.0), None);
     }
 
     #[test]
