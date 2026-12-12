@@ -213,23 +213,13 @@ struct HistoryRow: View {
                             .font(.callout)
                             .foregroundStyle(PaletteRole.text.swiftUI)
                             .lineLimit(1)
-                        Text(entry.location)
-                            .font(.caption)
-                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        HistorySourceLine(entry: entry)
                     }
                     Spacer(minLength: 4)
                     VStack(alignment: .trailing, spacing: 3) {
-                        HStack(spacing: 6) {
-                            if entry.hasKaraoke {
-                                KaraokeBadge()
-                                    .historyBounds("karaoke-badge:\(entry.id)")
-                            }
-                            Text(entry.whenLabel)
-                                .font(.caption)
-                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        }
+                        Text(entry.whenLabel)
+                            .font(.caption)
+                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
                         Text(entry.isAvailable ? historyStateText(entry) : "Missing")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle((entry.state == .progress && entry.isAvailable
@@ -285,19 +275,42 @@ struct HistoryRow: View {
     }
 }
 
+/// Keep the marker on the canvas alongside the source, clear of the artwork.
+struct HistorySourceLine: View {
+    let entry: HistoryEntry
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(entry.location)
+                .font(.caption)
+                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if entry.hasKaraoke {
+                KaraokeBadge(compact: compact)
+                    .historyBounds("karaoke-badge:\(entry.id)")
+            }
+        }
+        .frame(minHeight: 16)
+    }
+}
+
 /// The small mark of a history entry whose karaoke result is cached.
 struct KaraokeBadge: View {
+    var compact = false
+
     var body: some View {
-        Label("Karaoke", systemImage: "music.mic")
-            .labelStyle(.titleAndIcon)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(PaletteRole.link.swiftUI)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(PaletteRole.link.swiftUI.opacity(0.14), in: Capsule())
-            .fixedSize()
-            .accessibilityLabel("Karaoke ready")
-            .help("Karaoke is ready for this file")
+        HStack(spacing: 4) {
+            Image(systemName: "music.mic")
+            if !compact { Text("Karaoke") }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(PaletteRole.text.swiftUI)
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Karaoke ready")
+        .help("Karaoke is ready for this file")
     }
 }
 
