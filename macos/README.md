@@ -615,14 +615,15 @@ and `history.private_session` events while they are on screen.
 - **Welcome view.** Presented over the window's theme canvas while nothing is
   loaded, no folder is being read and no error is up. The content begins below
   the native titlebar controls. With an empty history it is a first-run card:
-  Open… and a drop hint. Otherwise it is the Continue watching shelf from the
-  `welcome_shelf` query (three entries, as on Linux): per card the title, the watched
-  bar, the state ("30m left", "✓ Finished") and when it was last opened, as many
-  cards as the width takes, then the History button, Open… and the drop hint. No
-  posters yet. A click on a card opens it without a `resume_from`, so the session's
-  resume rule decides the position.
-- **History window.** An `NSHostingController` window from **File → History…**
-  (Command-Y) or the shelf's History button. The registry has no command for it, so
+  Open… and a drop hint. Otherwise the `welcome_shelf` query supplies up to three
+  entries. The newest has a large preview with its title and watch state below,
+  with the other entries on the right. In compact windows the entries scroll
+  above Open File and Open URL. The History link stays in the heading, with
+  recording status and Settings in the footer. Clicking a preview or its title
+  opens it without a `resume_from`, so the session decides the position.
+- **History.** The shelf's History link and **File → History…** (Command-Y)
+  show History in place while idle. During playback the menu opens a separate
+  `NSHostingController` window. The registry has no command for it, so
   the menu bar places the history integration's own item after Open Recent
   (`StandardMenuItem.history`). It shows the `page` query: the search
   field (every change asks the session again), the private-session switch with its

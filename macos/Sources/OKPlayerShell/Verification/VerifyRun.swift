@@ -196,7 +196,7 @@ struct VerificationScenario: Decodable {
         case waitForChromeHide = "wait_for_chrome_hide", advancePlaylist = "advance_playlist"
         case waitForEOF = "wait_for_eof", closeMediaShortcut = "close_media_shortcut"
         case openAnother = "open_another"
-        case historyPlay = "history_play", historyArrow = "history_arrow", historyFooter = "history_footer"
+        case historyPlay = "history_play", historyArrow = "history_arrow"
         case historySearch = "history_search", historyClear = "history_clear", historyBack = "history_back"
         case historyResume = "history_resume", historyMore = "history_more", historyCompact = "history_compact"
         case welcomePrivatePrepare = "welcome_private_prepare"

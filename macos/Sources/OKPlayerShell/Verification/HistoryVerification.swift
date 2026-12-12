@@ -115,11 +115,11 @@ extension VerifyRun {
         switch step.action {
         case .historyPlay:
             try await recordHistory()
-        case .historyArrow, .historyFooter:
+        case .historyArrow:
             guard history.showsWelcome, !history.showsInlineHistory else {
                 throw VerifyError("The shelf must be visible before navigating to History")
             }
-            try await activateHistory(step.action == .historyArrow ? "shelf-arrow" : "footer-navigation", shelf: true)
+            try await activateHistory("shelf-arrow", shelf: true)
             try await wait("History takes the idle player surface") { history.showsInlineHistory }
             try verifyHistoryRows()
         case .historyBack:
@@ -398,8 +398,12 @@ extension VerifyRun {
             }
             let dark = history.welcome.entries.first(where: { $0.title == "Dark fallback" })?.id ?? ""
             let bounds = onPage ? history.pageBounds : history.shelfBounds
-            guard let firstRect = bounds[first]?.frame, let darkRect = bounds[dark]?.frame,
-                  firstRect.size == darkRect.size, bounds["poster:\(dark)"] == nil else {
+            // On Welcome the first entry has a dedicated preview and caption.
+            // Compare the fallback with the other thumbnail row in that layout.
+            let peer = onPage ? first : history.welcome.entries.last?.id
+            guard let peer, peer != dark, let peerRect = bounds[peer]?.frame,
+                  let darkRect = bounds[dark]?.frame, peerRect.size == darkRect.size,
+                  bounds["poster:\(dark)"] == nil else {
                 throw VerifyError("The dark fallback changes card/row geometry or displays a black poster")
             }
             if !onPage { initialShelfBounds = bounds }
@@ -562,7 +566,7 @@ extension VerifyRun {
         try await wait("Welcome shelf ready for privacy scenario") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await activateHistory("shelf-arrow", shelf: true)
         try await wait("History lists Current clip and Old clip") {
             self.app.history.showsInlineHistory
                 && self.historyRows.map(\.title) == ["Current clip", "Old clip"]
@@ -573,7 +577,7 @@ extension VerifyRun {
             self.app.history.page.privateSession
         }
         try await playAndPauseShortClip("Private clip", seconds: 5)
-        try await activateHistory("footer-navigation", shelf: true)
+        try await activateHistory("shelf-arrow", shelf: true)
         try await wait("History keeps only existing rows after Private playback") {
             self.app.history.showsInlineHistory
                 && self.app.history.page.privateSession
@@ -594,7 +598,7 @@ extension VerifyRun {
         try await wait("Recorded clip persisted to history.json after leaving Private session") {
             self.savedHistory("Recorded clip") != nil
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await activateHistory("shelf-arrow", shelf: true)
         try await wait("History lists Recorded clip, Current clip and Old clip") {
             self.app.history.showsInlineHistory
                 && self.historyRows.map(\.title) == ["Recorded clip", "Current clip", "Old clip"]
@@ -648,7 +652,7 @@ extension VerifyRun {
         try await wait("Welcome shelf ready after relaunch") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await activateHistory("shelf-arrow", shelf: true)
         try await wait("History ready after relaunch") {
             self.app.history.showsInlineHistory && !self.historyRows.isEmpty
         }
@@ -683,7 +687,7 @@ extension VerifyRun {
         try await wait("Welcome shelf ready for remove/trash/clear scenario") {
             self.app.history.showsWelcome && !self.app.history.welcome.entries.isEmpty
         }
-        try await activateHistory("footer-navigation", shelf: true)
+        try await activateHistory("shelf-arrow", shelf: true)
         try await wait("History lists all 5 seeded entries") {
             self.app.history.showsInlineHistory && self.historyRows.count == 5
         }

@@ -131,6 +131,7 @@ final class HistoryModelTests: XCTestCase {
         model.onOpenFile = { [unowned self] in self.shelfActions.append("file") }
         model.onOpenURL = { [unowned self] in self.shelfActions.append("url") }
         model.onShowHistory = { [unowned self] in self.shelfActions.append("history") }
+        model.onShowSettings = { [unowned self] in self.shelfActions.append("settings") }
         model.refresh()
         var controls: [String: HistoryControl] = [:]
         let view = WelcomeView(model: model, posters: HistoryPosters(canDecode: false)) { controls = $0 }
@@ -159,6 +160,17 @@ final class HistoryModelTests: XCTestCase {
         let url = try XCTUnwrap(frames["open-url-button"])
         let footer = try XCTUnwrap(frames["footer"])
         let drop = try XCTUnwrap(frames["drop-target"])
+        let history = try XCTUnwrap(frames["shelf-arrow"])
+        let heading = try XCTUnwrap(frames["shelf-heading"])
+        XCTAssertTrue(heading.contains(history))
+        XCTAssertEqual(history.maxX, heading.maxX, accuracy: 0.5)
+        XCTAssertNil(frames["footer-navigation"])
+        let status = try XCTUnwrap(frames["recording-status"])
+        let gear = try XCTUnwrap(frames["footer-settings"])
+        XCTAssertTrue(footer.contains(status))
+        XCTAssertLessThan(status.maxX, footer.midX)
+        XCTAssertEqual(gear.size, CGSize(width: 28, height: 28))
+        XCTAssertEqual(gear.maxX, footer.maxX - 24, accuracy: 0.5)
         XCTAssertEqual(file.minY, url.minY, accuracy: 0.5)
         XCTAssertLessThan(file.maxX, url.minX)
         for button in [file, url] {
@@ -170,7 +182,8 @@ final class HistoryModelTests: XCTestCase {
 
     @MainActor
     func testWelcomeShelfFeaturesTheLatestVideoBesideTwoEqualResumeRows() throws {
-        for size in [CGSize(width: 960, height: 580), CGSize(width: 1120, height: 780)] {
+        for size in [CGSize(width: 680, height: 500), CGSize(width: 960, height: 580),
+                     CGSize(width: 1120, height: 780)] {
             let (cards, controls) = try mountedShelf(width: size.width, height: size.height, count: 3)
             let frames = controls.mapValues(\.frame)
             try checkOpeningActions(frames, width: size.width)
@@ -179,24 +192,30 @@ final class HistoryModelTests: XCTestCase {
             let preview = try XCTUnwrap(frames["featured-preview"])
             let first = try XCTUnwrap(frames[cards[0].id])
             XCTAssertEqual(preview.height, preview.width * 9 / 16, accuracy: 1)
+            XCTAssertEqual(preview.width, first.width, accuracy: 0.5)
             XCTAssertLessThanOrEqual(preview.maxY, first.minY)
+            XCTAssertLessThan(first.maxY, try XCTUnwrap(frames["open-file-button"]).minY)
             let title = try XCTUnwrap(frames["title:\(cards[0].id)"])
             XCTAssertGreaterThan(title.height, 32)
             XCTAssertLessThan(title.height, 52)
             XCTAssertLessThanOrEqual(title.width, first.width)
             let marker = try XCTUnwrap(frames["karaoke-badge:\(cards[0].id)"])
             XCTAssertGreaterThanOrEqual(marker.minY, title.maxY)
+            let upper = try XCTUnwrap(frames[cards[1].id])
+            XCTAssertEqual(upper.minY, preview.minY, accuracy: 0.5)
             var previousBottom = CGFloat.zero
             for entry in cards.dropFirst() {
                 let row = try XCTUnwrap(frames[entry.id])
                 let thumbnail = try XCTUnwrap(frames["thumbnail:\(entry.id)"])
-                XCTAssertEqual(row.size, first.size)
+                XCTAssertEqual(row.size, upper.size)
+                XCTAssertLessThan(row.width, first.width)
                 XCTAssertGreaterThan(row.minX, preview.maxX)
                 XCTAssertGreaterThanOrEqual(row.minY, previousBottom)
                 XCTAssertLessThan(thumbnail.width, preview.width)
                 XCTAssertTrue(row.insetBy(dx: -1, dy: -1).contains(thumbnail))
                 previousBottom = row.maxY
             }
+            XCTAssertEqual(previousBottom, preview.maxY, accuracy: 0.5)
         }
     }
 
@@ -204,12 +223,12 @@ final class HistoryModelTests: XCTestCase {
     func testWelcomeShelfPreviewAndResumeRowsOpenTheirOwnSources() throws {
         let (cards, controls) = try mountedShelf(width: 960, height: 580, count: 2)
         for id in ["featured-preview", cards[0].id, cards[1].id, "open-file-button", "open-url-button",
-                   "shelf-arrow", "footer-navigation"] {
+                   "shelf-arrow", "footer-settings"] {
             let activate = try XCTUnwrap(controls[id]?.activate, id)
             activate()
         }
         XCTAssertEqual(opened, [cards[0], cards[0], cards[1]].map { Opened(source: $0.source, resumeFrom: nil) })
-        XCTAssertEqual(shelfActions, ["file", "url", "history", "history"])
+        XCTAssertEqual(shelfActions, ["file", "url", "history", "settings"])
         let second = try XCTUnwrap(controls[cards[1].id]?.frame)
         let preview = try XCTUnwrap(controls["featured-preview"]?.frame)
         XCTAssertGreaterThan(second.minX, preview.maxX)
@@ -238,10 +257,14 @@ final class HistoryModelTests: XCTestCase {
 
     @MainActor
     func testWelcomeShelfKeepsOpeningActionsVisibleBesideTheCompactList() throws {
-        let (cards, controls) = try mountedShelf(width: 440, height: 280, count: 3)
+        // Reserve the title bar as well as the footer in a 440 × 280 window.
+        let (cards, controls) = try mountedShelf(width: 440, height: 252, count: 3)
         let frames = controls.mapValues(\.frame)
         try checkOpeningActions(frames, width: 440)
         XCTAssertNil(frames["featured-preview"])
+        let list = try XCTUnwrap(frames["resume-list"])
+        XCTAssertLessThan(list.maxY, try XCTUnwrap(frames["open-file-button"]).minY)
+        XCTAssertTrue(list.contains(try XCTUnwrap(frames[cards[0].id])))
         var previousBottom = CGFloat.zero
         for entry in cards {
             let row = try XCTUnwrap(frames[entry.id])
@@ -252,6 +275,11 @@ final class HistoryModelTests: XCTestCase {
             XCTAssertTrue(row.insetBy(dx: -1, dy: -1).contains(thumbnail))
             previousBottom = row.maxY
         }
+        XCTAssertGreaterThan(previousBottom, list.maxY)
+        for entry in cards {
+            try XCTUnwrap(controls[entry.id]?.activate)()
+        }
+        XCTAssertEqual(opened.map(\.source), cards.map(\.source))
     }
 
     func testTheShelfListsTheSessionsWelcomeShelfAnswer() throws {

@@ -59,7 +59,7 @@ struct WelcomeView: View {
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
 
     private static let rowHeight: CGFloat = 81
-    private static let columnGap: CGFloat = 24
+    private static let columnGap: CGFloat = 16
 
     var body: some View {
         VStack(spacing: 0) {
@@ -71,7 +71,7 @@ struct WelcomeView: View {
                     || (width < 632 && model.entries.count > 1)
                 VStack(spacing: 0) {
                     heading(compact: compact)
-                        .padding(.top, compact ? 10 : 27)
+                        .padding(.top, compact ? 8 : 27)
                     if compact {
                         ScrollView {
                             VStack(spacing: 12) {
@@ -81,7 +81,8 @@ struct WelcomeView: View {
                             }
                             .historyBounds("shelf")
                         }
-                        .padding(.vertical, 12)
+                        .historyBounds("resume-list")
+                        .padding(.vertical, 8)
                     } else if let latest = model.entries.first {
                         Spacer(minLength: 16)
                         featuredShelf(latest, width: width)
@@ -89,7 +90,7 @@ struct WelcomeView: View {
                         Spacer(minLength: 20)
                     }
                     actions(narrow: narrow)
-                        .padding(.bottom, compact ? 12 : 24)
+                        .padding(.bottom, compact ? 8 : 24)
                 }
                 .frame(width: width, height: viewport.size.height, alignment: .top)
                 .frame(maxWidth: .infinity)
@@ -103,8 +104,7 @@ struct WelcomeView: View {
                     }
                 }
             }
-            HistoryFooter(privateSession: model.privateSession, returnsToWelcome: false,
-                          navigate: model.showHistory, settings: model.showSettings)
+            HistoryFooter(privateSession: model.privateSession, settings: model.showSettings)
         }
         .coordinateSpace(name: "history-surface")
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
@@ -137,7 +137,8 @@ struct WelcomeView: View {
 
     private func featuredShelf(_ latest: HistoryEntry, width: CGFloat) -> some View {
         let single = model.entries.count == 1
-        let column = single ? min(width, 384) : floor((width - Self.columnGap) / 2)
+        let column = single ? min(width, 384) : floor(width * 0.52)
+        let sideWidth = width - column - Self.columnGap
         let previewHeight = (column * 9 / 16).rounded()
         return HStack(alignment: .top, spacing: Self.columnGap) {
             VStack(spacing: 0) {
@@ -159,7 +160,7 @@ struct WelcomeView: View {
                 // Align the top and bottom thumbnails with the edges of the large still.
                 VStack(spacing: previewHeight - 2 * Self.rowHeight) {
                     ForEach(model.entries.dropFirst()) { entry in
-                        resumeRow(entry, width: column, thumbnail: 144)
+                        resumeRow(entry, width: sideWidth, thumbnail: 144)
                     }
                 }
                 .overlay {
@@ -184,7 +185,7 @@ struct WelcomeView: View {
                 }
                 VStack(alignment: .leading, spacing: 5) {
                     Text(entry.title)
-                        .font(.system(size: featured ? 18 : 15, weight: .semibold))
+                        .font(.system(size: featured ? 20 : 16, weight: .semibold))
                         .foregroundStyle(PaletteRole.text.swiftUI)
                         .lineLimit(2)
                         .historyBounds("title:\(entry.id)")
@@ -230,10 +231,11 @@ struct WelcomeView: View {
                 .buttonStyle(SecondaryButtonStyle())
             }
             .frame(maxWidth: narrow ? .infinity : 284)
-            Label("or drop a video, folder, or link here", systemImage: "tray.and.arrow.down")
+            Label("or drop a video here", systemImage: "tray.and.arrow.down")
                 .font(.callout)
                 .foregroundStyle(PaletteRole.textMuted.swiftUI)
                 .frame(maxWidth: .infinity, alignment: narrow ? .center : .trailing)
+                .accessibilityHint("You can also drop a folder or link.")
                 .allowsHitTesting(false)
         }
     }

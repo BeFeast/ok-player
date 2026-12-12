@@ -261,7 +261,7 @@ def read_scenario(path):
                "check_queue_shuffle_eof_and_m3u",
                "enter_mini", "drag_mini", "resize_mini", "restore_mini", "wheel_mini", "seek_mini",
                "idle_mini", "accessible_mini", "feedback_open", "feedback_send",
-               "history_play", "history_arrow", "history_footer", "history_search", "history_clear",
+               "history_play", "history_arrow", "history_search", "history_clear",
                "history_back", "history_resume", "history_more", "history_compact",
                "welcome_private_prepare", "welcome_private_drag_enter", "welcome_private_drop_play",
                "history_privacy_session", "history_privacy_record_and_retain", "history_privacy_arm_relaunch",
