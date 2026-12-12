@@ -140,12 +140,12 @@ final class SubtitleRenderTests: XCTestCase {
         osc.sessionChanged(client.store.snapshot)
         osc.layoutSubtreeIfNeeded()
         XCTAssertFalse(osc.panel.isHidden, "The transport controls should be visible")
-        XCTAssertEqual(osc.panel.alphaValue, 1, "The transport controls should be visible")
+        assertVisibility(osc, revealed: true)
         let panelTop = osc.panel.frame.maxY - osc.bounds.minY
         XCTAssertGreaterThan(panelTop, 20, "The panel must have its real laid-out geometry")
         let obscuredRows = Int(ceil(panelTop * CGFloat(backingScale)))
         timer.elapse()
-        XCTAssertEqual(osc.panel.alphaValue, 0, "The transport controls should have auto-hidden")
+        assertVisibility(osc, revealed: false)
 
         // The fixture's flat gray video stays the same before and during the cue.
         // Require a real video frame with no glyphs first, then white pixels that
@@ -157,16 +157,29 @@ final class SubtitleRenderTests: XCTestCase {
                                     "The selected subtitle did not draw in the default position: \(log)")
 
         osc.noteActivity()
-        XCTAssertEqual(osc.panel.alphaValue, 1, "Activity should reveal the controls")
+        assertVisibility(osc, revealed: true)
         let lifted = try XCTUnwrap(waitForCue(client, renderer) { $0.lowestBrightRow >= obscuredRows },
                                    "The selected subtitle is covered by the visible transport controls: \(log)")
         timer.elapse()
-        XCTAssertEqual(osc.panel.alphaValue, 0, "The transport controls should have auto-hidden again")
+        assertVisibility(osc, revealed: false)
         let restored = try XCTUnwrap(waitForCue(client, renderer) { $0.lowestBrightRow == natural.lowestBrightRow },
                                      "The selected subtitle did not return to its default position: \(log)")
         print("Subtitle render: \(file) at \(backingScale)x, OSC top=\(obscuredRows) px, "
               + "glyph pixels=\(lifted.brightPixels), default/lifted/restored bottom="
               + "\(natural.lowestBrightRow)/\(lifted.lowestBrightRow)/\(restored.lowestBrightRow) px")
+    }
+
+    /// The hide timer changes the target synchronously. AppKit may finish
+    /// the 120–150 ms opacity animation on a later main run-loop turn.
+    private func assertVisibility(_ overlay: TransportOverlay, revealed: Bool,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(overlay.isRevealed, revealed, file: file, line: line)
+        let target: CGFloat = revealed ? 1 : 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.75
+        while overlay.panel.alphaValue != target && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(overlay.panel.alphaValue, target, file: file, line: line)
     }
 
     private func waitForCue(_ client: SessionClient, _ renderer: SubtitleFrameReader,
