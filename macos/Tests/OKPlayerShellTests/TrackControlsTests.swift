@@ -242,6 +242,13 @@ final class TrackControlsTests: XCTestCase {
 
     // MARK: Popover
 
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testShortPanel") || name.contains("testTrackKeys") {
+            print("::error::Subtitle panel, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
     func testThePanelKeepsItsTrackControlsWhenTheDelayChanges() {
         let panel = controls.panel
         panel.update(kind: .subtitle, tracks: view)
@@ -310,6 +317,10 @@ final class TrackControlsTests: XCTestCase {
         // shortcuts. The window callback alone must not make this test pass.
         rig.window.inputRouter = PlayerInputRouter(commands: commands, context: CommandPopover(commands: commands))
         rig.window.onPlayerInput = nil
+        rig.osc.frame = try XCTUnwrap(rig.window.contentView).bounds
+        rig.window.alphaValue = 0
+        rig.window.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(rig.window.makeFirstResponder(rig.video))
         var subtitles = SubtitleSettingsView.default
         subtitles.hasMedia = true
         subtitles.primaryTracks = [TrackChoice(id: 1, label: "English", selected: true)]
@@ -321,7 +332,10 @@ final class TrackControlsTests: XCTestCase {
         controls.querySubtitles = { subtitles }
         controls.sessionChanged(SessionSnapshot(status: .paused))
         controls.subtitleButton.performClick(nil)
+        rig.window.layoutIfNeeded()
+        XCTAssertTrue(controls.isPopoverShown)
         NSApp.sendEvent(try rig.key("\u{f701}", keyCode: 125))
+        XCTAssertTrue(rig.window.firstResponder is TrackRowButton)
         XCTAssertTrue(dispatched.isEmpty)
         NSApp.sendEvent(try rig.key("\r", keyCode: 36))
         XCTAssertEqual(dispatched, [.subtitles(action: .selectSecondary(id: 2))])
