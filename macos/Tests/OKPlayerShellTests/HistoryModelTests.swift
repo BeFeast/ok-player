@@ -381,6 +381,20 @@ final class HistoryModelTests: XCTestCase {
     }
 
     @MainActor
+    func testCompactCaptionLeavesTheEntireWatchedBarVisible() throws {
+        for count in [2, 3] {
+            let (cards, controls) = try mountedShelf(width: 440, height: 252, count: count)
+            let lead = cards[0].id
+            let caption = try XCTUnwrap(controls["caption:\(lead)"]?.frame)
+            let bar = try XCTUnwrap(controls["progress:\(lead)"]?.frame)
+            let cover = try XCTUnwrap(controls["thumbnail:\(lead)"]?.frame)
+            XCTAssertGreaterThanOrEqual(bar.height, 3)
+            XCTAssertTrue(cover.contains(bar))
+            XCTAssertLessThanOrEqual(caption.maxY, bar.minY)
+        }
+    }
+
+    @MainActor
     func testWelcomeShelfShowsAllThreeVideosAboveTheOpenActionsAtMinimumSize() throws {
         // Reserve the title bar as well as the footer in a 440 × 280 window.
         for width: CGFloat in [440, 760] {

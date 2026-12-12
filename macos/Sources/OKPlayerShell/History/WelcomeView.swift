@@ -5,6 +5,8 @@ import SwiftUI
 
 /// A thin watched-fraction bar.
 struct WatchedBar: View {
+    static let thickness: CGFloat = 3
+    static let inset: CGFloat = 3
     let fraction: Double
 
     var body: some View {
@@ -15,7 +17,7 @@ struct WatchedBar: View {
                     .frame(width: proxy.size.width * CGFloat(min(max(fraction, 0), 1)))
             }
         }
-        .frame(height: 3)
+        .frame(height: Self.thickness)
     }
 }
 
@@ -173,7 +175,8 @@ struct WelcomeView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.72), .black.opacity(0.88)],
                                                startPoint: .top, endPoint: .bottom))
-                    .padding(.bottom, entry.state == .progress ? 3 : 0)
+                    .historyBounds("caption:\(entry.id)")
+                    .padding(.bottom, entry.state == .progress ? WatchedBar.inset + WatchedBar.thickness : 0)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())

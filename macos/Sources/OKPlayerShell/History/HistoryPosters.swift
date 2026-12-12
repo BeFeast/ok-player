@@ -243,8 +243,9 @@ struct HistoryPoster: View {
             .overlay(alignment: .bottom) {
                 if entry.state == .progress {
                     WatchedBar(fraction: entry.progress)
+                        .historyBounds("progress:\(entry.id)")
                         .padding(.horizontal, spotlight ? 14 : 6)
-                        .padding(.bottom, spotlight ? 7 : 3)
+                        .padding(.bottom, spotlight ? 7 : WatchedBar.inset)
                         .shadow(color: .black.opacity(0.3), radius: 1)
                 }
             }
