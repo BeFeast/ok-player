@@ -1,0 +1,293 @@
+//! YouTube's yt-dlp "sb" formats are contact sheets. Pick a single rendition,
+//! group chapters by sheet, then download each needed image just once. Signed
+//! image addresses stay in the resolver. Only individual JPEGs cross the ABI.
+use std::collections::BTreeMap;
+use std::fmt;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{url_poster, url_resolver::ResolvedChapter, youtube_access::youtube_video_id};
+
+const MAX_SHEETS: usize = 12;
+const MAX_FRAMES: usize = 128;
+
+#[derive(Clone, PartialEq)]
+pub struct Storyboard {
+    width: u32,
+    height: u32,
+    sheets: Vec<Sheet>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Sheet {
+    url: String,
+    cells: Vec<(f64, u32, u32)>,
+}
+
+impl fmt::Debug for Storyboard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Storyboard")
+            .field("sheets", &self.sheets.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChapterFrame {
+    pub time: f64,
+    pub jpeg: String,
+}
+
+impl Storyboard {
+    pub(crate) fn parse(page: &str, entry: &Value, chapters: &[ResolvedChapter]) -> Option<Self> {
+        if chapters.is_empty() {
+            return None;
+        }
+        let id = youtube_video_id(page)?;
+        let prefix = format!("https://i.ytimg.com/sb/{id}/");
+        let duration = entry.get("duration").and_then(Value::as_f64);
+        entry
+            .get("formats")?
+            .as_array()?
+            .iter()
+            .filter_map(|format| Self::rendition(format, &prefix, chapters, duration))
+            // Prefer 160 px (2x at 80 pt) over a large set of high-resolution sheets.
+            .min_by_key(|s| (s.width.abs_diff(160), s.sheets.len()))
+    }
+
+    fn rendition(
+        format: &Value,
+        prefix: &str,
+        chapters: &[ResolvedChapter],
+        duration: Option<f64>,
+    ) -> Option<Self> {
+        if !format.get("format_id")?.as_str()?.starts_with("sb")
+            || format.get("protocol")?.as_str()? != "mhtml"
+        {
+            return None;
+        }
+        let dimension = |field: &str, max: u32| {
+            let n = u32::try_from(format.get(field)?.as_u64()?).ok()?;
+            (1..=max).contains(&n).then_some(n)
+        };
+        let width = dimension("width", 320)?;
+        let height = dimension("height", 180)?;
+        let columns = dimension("columns", 32)?;
+        let rows = dimension("rows", 32)?;
+        let fps = format.get("fps")?.as_f64()?;
+        if !fps.is_finite() || fps <= 0.0 {
+            return None;
+        }
+        let fragments = format.get("fragments")?.as_array()?;
+        let mut groups = BTreeMap::new();
+        for (index, chapter) in chapters.iter().take(MAX_FRAMES).enumerate() {
+            // The first cell often catches a fade from black. Take the next
+            // cell only if it still belongs to this chapter. For other rows
+            // prefer a sample just after the cut over one from the last scene.
+            let end = chapters.get(index + 1).map(|next| next.start).or(duration);
+            let position = chapter.start * fps;
+            let inside = position.ceil().max(1.0);
+            let frame = if end.is_some_and(|end| inside / fps < end) {
+                inside as u32
+            } else {
+                position.floor() as u32
+            };
+            let sheet = frame / (columns * rows);
+            let Some(url) = fragments
+                .get(sheet as usize)
+                .and_then(|f| f["url"].as_str())
+            else {
+                continue;
+            };
+            if !url.starts_with(prefix) || url.len() > 4096 || url.chars().any(char::is_whitespace)
+            {
+                continue;
+            }
+            if groups.len() == MAX_SHEETS && !groups.contains_key(&sheet) {
+                break;
+            }
+            let page = groups.entry(sheet).or_insert_with(|| Sheet {
+                url: url.to_owned(),
+                cells: Vec::new(),
+            });
+            page.cells
+                .push((chapter.start, frame % columns, (frame / columns) % rows));
+        }
+        (!groups.is_empty()).then(|| Self {
+            width,
+            height,
+            sheets: groups.into_values().collect(),
+        })
+    }
+
+    /// Called on a worker after the panel requests frames. Check cancellation
+    /// before *each* network request and before publishing its results.
+    pub fn fetch(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<ChapterFrame>)) {
+        for sheet in &self.sheets {
+            if !active() {
+                break;
+            }
+            let Ok(bytes) = url_poster::fetch_image(&sheet.url, 0) else {
+                continue;
+            };
+            if !active() {
+                break;
+            }
+            let frames = self.split(sheet, &bytes);
+            if !frames.is_empty() && active() {
+                publish(frames);
+            }
+        }
+    }
+
+    fn split(&self, sheet: &Sheet, bytes: &[u8]) -> Vec<ChapterFrame> {
+        let Ok(decoded) = url_poster::decode_image(bytes) else {
+            return Vec::new();
+        };
+        let (w, h) = (self.width, self.height);
+        sheet
+            .cells
+            .iter()
+            .filter_map(|&(time, col, row)| {
+                if (col + 1) * w > decoded.width() || (row + 1) * h > decoded.height() {
+                    return None;
+                }
+                let image = decoded.crop_imm(col * w, row * h, w, h).to_rgb8();
+                let mut data = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
+                    .encode_image(&image)
+                    .ok()?;
+                Some(ChapterFrame {
+                    time,
+                    jpeg: STANDARD.encode(data),
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::url_resolver::parse_yt_dlp_json;
+
+    fn resolve(origin: &str) -> Option<Storyboard> {
+        let json = serde_json::json!({
+            "url":"https://example.org/talk.mp4", "duration":12,
+            "chapters":[{"start_time":0}, {"start_time":2}, {"start_time":4}],
+            "formats":[{"format_id":"sb1","protocol":"mhtml","width":16,"height":8,
+                "rows":1,"columns":2,"fps":0.5,
+                "fragments":[{"url":format!("{origin}/M0.jpg?sig=secret")},
+                             {"url":format!("{origin}/M1.jpg?sig=secret")}]}]
+        });
+        parse_yt_dlp_json(&json.to_string(), "https://youtu.be/0123456789a")
+            .unwrap()
+            .storyboard
+    }
+
+    #[test]
+    fn groups_chapters_by_sheet_and_crops_the_cell_for_each_timestamp() {
+        let board = resolve("https://i.ytimg.com/sb/0123456789a/storyboard3_L1").unwrap();
+        assert_eq!(board.sheets.len(), 2);
+        assert_eq!(board.sheets[0].cells, [(0.0, 0, 0), (2.0, 1, 0)]);
+        assert_eq!(board.sheets[1].cells, [(4.0, 0, 0)]);
+        let image = image::RgbImage::from_fn(32, 8, |x, _| {
+            if x < 16 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 255, 0])
+            }
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let output = board.split(&board.sheets[0], bytes.get_ref());
+        assert_eq!(output.len(), 2);
+        let rgb = |frame: &ChapterFrame| {
+            let jpeg = STANDARD.decode(&frame.jpeg).unwrap();
+            image::load_from_memory(&jpeg)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(2, 2)
+                .0
+        };
+        assert!(rgb(&output[0])[0] > 245);
+        assert!(rgb(&output[1])[1] > 245);
+        assert!(board.split(&board.sheets[0], b"corrupt").is_empty());
+    }
+
+    #[test]
+    fn ignores_foreign_sheets_and_unrelated_video_ids() {
+        assert!(resolve("https://i.ytimg.com.fake.org/sb/0123456789a/L1").is_none());
+        assert!(resolve("https://i.ytimg.com/sb/1123456789a/L1").is_none());
+        assert!(resolve("https://i.ytimg.com@example.org/sb/0123456789a/L1").is_none());
+    }
+
+    #[test]
+    fn skips_an_opening_fade_only_when_the_next_cell_precedes_the_cut() {
+        let mut entry = serde_json::json!({
+            "url": "https://example.org/talk.mp4", "duration": 10,
+            "chapters": [{"start_time": 0}, {"start_time": 3}],
+            "formats": [{"format_id": "sb0", "protocol": "mhtml", "width": 160, "height": 90,
+                "columns": 5, "rows": 1, "fps": 0.5,
+                "fragments": [{"url": "https://i.ytimg.com/sb/0123456789a/L0/M0.jpg"}]}]
+        });
+        let cells = |entry: &Value| {
+            let board = parse_yt_dlp_json(&entry.to_string(), "https://youtu.be/0123456789a")
+                .unwrap()
+                .storyboard
+                .unwrap();
+            board.sheets[0].cells.clone()
+        };
+        assert_eq!(cells(&entry), [(0.0, 1, 0), (3.0, 2, 0)]);
+        entry["chapters"][1]["start_time"] = 2.into();
+        assert_eq!(cells(&entry), [(0.0, 0, 0), (2.0, 1, 0)]);
+        entry["chapters"].as_array_mut().unwrap().pop();
+        entry["duration"] = 1.into();
+        assert_eq!(cells(&entry), [(0.0, 0, 0)]);
+    }
+
+    #[test]
+    fn malformed_storyboards_do_not_affect_the_stream_or_chapters() {
+        use serde_json::json;
+        let format = json!({
+            "format_id": "sb2", "protocol": "mhtml", "width": 160, "height": 90,
+            "columns": 5, "rows": 5, "fps": 0.2,
+            "fragments": [{"url": "https://i.ytimg.com/sb/0123456789a/L2/M0.jpg?sigh=secret"}]
+        });
+        for (field, value) in [
+            ("width", json!(u64::MAX)),
+            ("height", json!(0)),
+            ("columns", json!(0)),
+            ("rows", json!(-1)),
+            ("fps", json!(0)),
+            ("fps", json!("nan")),
+            ("fragments", json!([null, {}, {"url": 0}])),
+            ("fragments", json!([])),
+            ("protocol", json!("https")),
+        ] {
+            let mut invalid = format.clone();
+            invalid[field] = value;
+            let mut entry = json!({
+                "url": "https://example.org/talk.mp4",
+                "chapters": [{"start_time": 0, "title": "Introduction"}],
+                "formats": [invalid]
+            });
+            let parse = |entry: &Value| {
+                parse_yt_dlp_json(&entry.to_string(), "https://youtu.be/0123456789a").unwrap()
+            };
+            let stream = parse(&entry);
+            assert_eq!(stream.media_url, "https://example.org/talk.mp4");
+            assert_eq!(stream.chapters[0].title.as_deref(), Some("Introduction"));
+            assert!(stream.storyboard.is_none(), "{field}");
+            entry["formats"]
+                .as_array_mut()
+                .unwrap()
+                .push(format.clone());
+            let valid = parse(&entry).storyboard.unwrap();
+            assert!(!format!("{valid:?}").contains("secret"));
+        }
+    }
+}

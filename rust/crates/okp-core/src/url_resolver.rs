@@ -139,6 +139,8 @@ pub struct ResolvedUrlStream {
     /// The page's poster image (`thumbnail`, else the best of `thumbnails`):
     /// an `http(s)` address the session may download for History.
     pub thumbnail_url: Option<String>,
+    /// A bounded, in-memory plan for chapter previews. Never serialized.
+    pub storyboard: Option<crate::youtube_storyboard::Storyboard>,
 }
 
 /// One chapter the extractor reported for a page.
@@ -752,6 +754,7 @@ pub fn parse_yt_dlp_json(
         is_live,
         user_agent,
         referrer,
+        storyboard: crate::youtube_storyboard::Storyboard::parse(original_url, entry, &chapters),
         chapters,
         thumbnail_url,
     })

@@ -97,7 +97,7 @@ written as `null` and may be left out on input.
 | Config (`okp_session_new`) | `schema_version`, `app` (`name`, `platform`), absolute `data_dir`, `config_dir`, `cache_dir`, optional `hwdec`, ordered `mpv_options` (`name`, `value`) applied after the session defaults, optional `shell_commands` (see Command registry) |
 | Command (`okp_session_dispatch`) | `{"schema_version":1,"command":{...}}`: `open`, `close`, `set_paused`, `toggle_pause`, `seek`, `set_volume`, `set_mute`, `set_speed`, `select_track` (`id: null` turns the kind off), `set_subtitle_delay`, `invoke_command {id}`, `playlist` (see Playlist), `chapters` (chapter selection/stepping and persistent bookmarks), `seek_details` (frame step, Go to Time, Copy current time, A–B loop, and preview hover cleanup), `screenshot` (`save_clean`, `save_with_subtitles`, `copy_frame`, `consume_clipboard`, `set_settings`), `clip_export` (`configure`, `start`, `cancel`, `dismiss`), `save_video` (`prepare`, `confirm_destination`, `dismiss_picker`, `cancel`), `nudge_volume` and `toggle_mute` (see Transport controls), `add_subtitle`, `set_subtitle_scale` and `nudge_subtitle_scale` (see Tracks and subtitles), `handle_link {uri, origin}`, `handle_launch_args {args, origin}`, `set_uri_scheme_handling {enabled}` (see Native handoffs and Integration), `replay_cache {action}` (`set_enabled`, `set_limit`, `cancel_download`, `clear`), `youtube_access {action}` (`configure`, `po_token`, `po_token_unavailable`, `cookies`; see Opening files) |
 | Reply | `{"schema_version":1,"result":{...}}`: `accepted {request_id}`, `no_op {}`, `rejected {reason, message}`, `failed {request_id, message}` when the engine refused an accepted command at once, `perform {}` (`invoke_command` only), `chapters {result}` for bookmark mutations (`done`, `unchanged`, `suppressed`, `failed`), `seek_details {result}` (`stepped`, `jumped`, `invalid_timecode`, `copied_time`, `ab_loop_updated`, `cleared`, `unavailable`), `screenshot {result}` (`started`, `done`, `unavailable`), `clip_export {result}` (`configured`, `started`, `cancelling`, `dismissed`, `rejected`), `save_video {result}` (`prepared`, `started`, `choose_again`, `done`, `unavailable`), or `applied {}` when the session carried the command out itself and nothing reached libmpv yet |
-| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
+| Query (`okp_session_query`) | `{"schema_version":1,"query":{...}}`: `snapshot {}`, answered with `result.snapshot.snapshot` (the full state); `command_registry {fullscreen, mini_player}` (both optional), answered with `result.command_registry.commands`; `shortcut_table {}`, answered with `result.shortcut_table.shortcuts`; `repeating_shortcuts {}`, answered with `result.repeating_shortcuts.actions`; `playlist {}`, answered with `result.playlist.playlist`; `queue_view {}`, answered with `result.queue_view.view` (see Playlist); `chapters {}`, answered with `result.chapters.view` (chapters, current index, prev/next eligibility, and bookmarks); `chapter_frames {}`, answered with `result.chapter_frames` (see [Chapter previews](#chapter-previews)); `seek_details {}`, answered with `result.seek_details.view` (FPS/frame readout, Go to Time defaults, live fallback, preview capability, and A–B loop); `seek_preview {fraction}`, answered with `result.seek_preview.preview` (hover time/chapter and scheduled thumbnail status); `screenshot_settings {}`, answered with `result.screenshot_settings.settings` (format choices, configured and effective save folder); `clip_export {start_text, end_text, format}` (all optional), answered with `result.clip_export.view` (source/range eligibility, suggested filename, and active/recent export job); `save_video {}`, answered with `result.save_video.state` (active save phase, progress, and remembered saved path for the active online URL); `transport {at}` (`at` optional), answered with `result.transport.transport` (see Transport controls); `tracks {}`, answered with `result.tracks.tracks` (see Tracks and subtitles); `status_surface {}`, answered with `result.status_surface.surface` (see Status surface and notices); `window_fit`, `initial_window_fit` and `video_click` (see Window queries); `open_formats {}`, `open_paths {paths}`, `open_url_state {}`, `plan_open_url {text}` (see Opening files); `inspect_link {uri}`, `integration_status {probe}`, and `replay_cache {}` (see Native handoffs and Integration); or `result.rejected`; `history` queries are below |
 | Event batch (`okp_session_drain_events`) | `{"schema_version":1,"events":[...]}` |
 
 An open source is `{"kind":"local"|"url","location":"..."}`. Direct stream URLs
@@ -336,12 +336,11 @@ separate About destination in `result.settings.settings`. Each destination
 has an ID, title and availability. `settings_search {text}` returns matching
 labels and their destinations in `result.settings_search.hits`.
 
-`set_appearance_theme {theme}` accepts `light` or `auto`. The session saves
+`set_appearance_theme {theme}` accepts `light`, `dark` or `auto`. The session saves
 the edit to `config_dir/settings.json` before replying `applied`. It replies
 `no_op` for the current value and `rejected` if it cannot read or save the
-profile. Rejection leaves the previous theme active. The read view can also
-return `dark` from an existing profile. The shell applies the confirmed
-theme and resolves Auto against the system's effective appearance.
+profile. Rejection leaves the previous theme active. The shell applies the
+confirmed theme and resolves Auto against the system's effective appearance.
 
 Rust and Swift share fixtures in `rust/crates/okp-session/fixtures/settings/`.
 
@@ -635,6 +634,44 @@ The query `{"schema_version":1,"query":{"playlist":{}}}` answers
 or `upcoming`) and `can_play_next`. The next badge follows the next distinct
 item at EOF. A single item has no heading
 and is still available to the pinned card.
+
+## Chapter previews
+
+A shell can render `chapters {}` immediately with titles and seek times.
+When a URL's Chapters pane is visible and has chapters or interval markers,
+request the current preview data separately.
+
+```json
+{"schema_version":1,"query":{"chapter_frames":{}}}
+```
+
+An empty reply is normal while previews are loading or unavailable.
+
+```json
+{"schema_version":1,"result":{"chapter_frames":{"replay_path":null,"frames":[]}}}
+```
+
+- `frames` contains zero or more `{time, jpeg}` objects. Match `time` in seconds
+  to the chapter start, rounded to milliseconds. The base64-encoded JPEG may
+  show a slightly later sample within the chapter to skip an opening fade.
+  Keep the original chapter time for seeking. On demand the session fetches
+  YouTube storyboard sheets in the background. The sheet addresses stay
+  inside the resolver and the derived images stay in memory.
+- `replay_path` is the absolute path to a completed local replay matching the
+  active URL and format, or `null`. Decode precise frames from this file off
+  the UI thread. Reading the path leaves the playing source, cache recency
+  and pin count unchanged. The file can disappear after the query. If it
+  does, retain any available storyboard image or show the text alone.
+- Refresh on `{"chapter_frames_changed":{}}` while the pane is open and when
+  reopening it. This event covers new storyboard images, replay completion,
+  cache invalidation and privacy changes. Download progress alone needs no
+  preview refresh. The reply is a complete set of available images for the
+  current source, so a shell can update rows in place.
+- Discard images and pending decodes on source change or entry into Private
+  Session. The session returns an empty reply during Private Session, for
+  live streams, for local files and outside playing or paused playback.
+  Shells can decode local files directly. Never save URL previews to the
+  persistent bookmark cache.
 
 ## Opening files
 

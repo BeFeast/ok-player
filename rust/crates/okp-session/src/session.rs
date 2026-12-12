@@ -172,6 +172,7 @@ struct State {
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
     url_posters: crate::url_poster::SessionUrlPosters,
+    chapter_frames: crate::chapter_frames::ChapterFrames,
     /// Resolved media stream URL handed to libmpv while `machine.source` keeps
     /// the canonical original page URL.
     resolved_engine_url: Option<String>,
@@ -418,6 +419,7 @@ impl Session {
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
+        let frames_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
         let clip_export_signal = Arc::clone(&signal);
@@ -539,6 +541,9 @@ impl Session {
                 ),
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
+                chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
+                    frames_signal.notify()
+                })),
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_resume_from: None,
@@ -699,6 +704,7 @@ impl Session {
                                 },
                             });
                             state.queue.push_once(Event::ReplayCacheChanged {});
+                            state.queue.push_once(Event::ChapterFramesChanged {});
                         }
                         changed
                     };
@@ -738,6 +744,9 @@ impl Session {
                         match state.replay_cache.set_capacity(*max_bytes) {
                             Ok(evicted) => {
                                 state.queue.push_once(Event::ReplayCacheChanged {});
+                                if evicted > 0 {
+                                    state.queue.push_once(Event::ChapterFramesChanged {});
+                                }
                                 (prev != *max_bytes, evicted)
                             }
                             Err(message) => {
@@ -781,6 +790,7 @@ impl Session {
                             Ok(notice) => {
                                 state.queue.push(Event::Notice { text: notice });
                                 state.queue.push_once(Event::ReplayCacheChanged {});
+                                state.queue.push_once(Event::ChapterFramesChanged {});
                                 Ok(())
                             }
                             Err(message) => Err(message),
@@ -942,8 +952,12 @@ impl Session {
                 }
                 if state.replay_cache.set_private(private) {
                     state.queue.push_once(Event::ReplayCacheChanged {});
+                    state.queue.push_once(Event::ChapterFramesChanged {});
                 }
                 state.url_posters.set_private(private);
+                if private {
+                    state.chapter_frames.reset(None);
+                }
                 state.url_resolver.set_private(private);
                 DispatchResult::History { result }
             }
@@ -1200,6 +1214,33 @@ impl Session {
                     view: state.playlist.queue_view(snapshot.title.as_deref()),
                 })
             }
+            Query::ChapterFrames {} => self.with_refreshed_state(|state, snapshot| {
+                let mut replay_path = None;
+                let mut frames = Vec::new();
+                if !state.history.is_private()
+                    && !state.resolved_is_live
+                    && matches!(snapshot.status, Status::Playing | Status::Paused)
+                    && let Some(source) = snapshot
+                        .source
+                        .as_ref()
+                        .filter(|s| s.kind == SourceKind::Url)
+                {
+                    if state.replay_cache.is_enabled() {
+                        let selector = state.url_resolver.replay_format_for(&source.location);
+                        replay_path = state
+                            .replay_cache
+                            .preview_path(&source.location, selector.as_deref())
+                            .and_then(|path| path.into_os_string().into_string().ok());
+                    }
+                    if !snapshot.chapters.is_empty() {
+                        frames = state.chapter_frames.images(replay_path.is_some());
+                    }
+                }
+                QueryResult::ChapterFrames {
+                    replay_path,
+                    frames,
+                }
+            }),
             Query::Chapters {} => self.with_refreshed_state(|state, snapshot| {
                 let bookmarks = snapshot
                     .source
@@ -2336,6 +2377,9 @@ impl State {
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
         self.poll_replay_cache();
+        if self.chapter_frames.changed() {
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        }
         self.poll_screenshots(engine);
         self.poll_clip_export();
         self.poll_save_video();
@@ -3016,6 +3060,7 @@ impl State {
     }
 
     fn clear_resolved_url(&mut self) {
+        self.chapter_frames.reset(None);
         self.resolved_engine_url = None;
         self.resolved_title = None;
         self.resolved_resume_from = None;
@@ -3063,6 +3108,10 @@ impl State {
             && matches!(self.machine.machine().snapshot().source.as_ref(),
                 Some(PlaylistItem::Url(url)) if url == &metadata.original_url)
         {
+            if !self.history.is_private() && metadata.storyboard.is_some() {
+                self.chapter_frames.reset(metadata.storyboard);
+                self.queue.push_once(Event::ChapterFramesChanged {});
+            }
             if !metadata.chapters.is_empty() {
                 engine.apply_resolved_chapters(&metadata.chapters);
             }
@@ -3096,6 +3145,9 @@ impl State {
                 self.url_posters.set_private(self.history.is_private());
                 self.url_posters
                     .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
+                if !self.history.is_private() {
+                    self.chapter_frames.reset(resolved.storyboard.clone());
+                }
                 self.resolved_engine_url = Some(resolved.media_url.clone());
                 self.resolved_title = resolved.title.clone();
                 self.resolved_resume_from = completion.resume_from;
@@ -3385,6 +3437,11 @@ impl State {
         }
         if outcome.changed {
             self.queue.push_once(Event::ReplayCacheChanged {});
+            // Progress updates are frequent. Only refresh the preview payload
+            // once the download has stopped and the file may be available.
+            if !self.replay_cache.is_downloading() {
+                self.queue.push_once(Event::ChapterFramesChanged {});
+            }
         }
     }
 
@@ -3392,6 +3449,7 @@ impl State {
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
         self.replay_cache.invalidate(&url);
+        self.queue.push_once(Event::ChapterFramesChanged {});
         self.queue.push(Event::Notice {
             text: "Cached replay unavailable — streaming instead".to_owned(),
         });

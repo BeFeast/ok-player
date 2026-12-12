@@ -538,19 +538,27 @@ impl ReplayCache {
     /// for `(source_url, format_selector)`.
     #[must_use]
     pub fn contains_for_format(&self, source_url: &str, format_selector: Option<&str>) -> bool {
+        self.preview_path(source_url, format_selector).is_some()
+    }
+
+    /// Best-effort frame source. Unlike acquisition for playback this does
+    /// not update the LRU, pin a file or block Clear. A decoder must tolerate
+    /// a cache eviction between lookup and opening the file.
+    #[must_use]
+    pub fn preview_path(&self, source_url: &str, format_selector: Option<&str>) -> Option<PathBuf> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = inner.index.entries.get(source_url) else {
-            return false;
-        };
+        let entry = inner.index.entries.get(source_url)?;
         if entry.format_selector.as_deref() != format_selector {
-            return false;
+            return None;
         }
         let path = inner.root.join("files").join(&entry.file);
-        fs::symlink_metadata(&path).is_ok_and(|m| {
-            m.file_type().is_file()
-                && m.len() == entry.byte_len
-                && modified_ns(&m) == entry.modified_ns
-        })
+        fs::symlink_metadata(&path)
+            .is_ok_and(|m| {
+                m.file_type().is_file()
+                    && m.len() == entry.byte_len
+                    && modified_ns(&m) == entry.modified_ns
+            })
+            .then_some(path)
     }
 
     /// Current entry counts, pin count, owned bytes on disk, and capacity.

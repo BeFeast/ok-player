@@ -19,14 +19,8 @@ pub const SESSION_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
         PlaylistTransitionPath::ShellManagedAfterEndFile,
     );
 
-/// The controls offered by this shell. A previously stored Dark theme can
-/// still be read and displayed through `SettingsView`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppearanceSelection {
-    Light,
-    Auto,
-}
+/// The appearance command accepts every theme returned by the settings view.
+pub use okp_core::settings::AppearanceTheme as AppearanceSelection;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -390,10 +384,6 @@ pub(crate) fn save_theme(
             message: "No settings profile is available.".to_owned(),
         };
     };
-    let theme = match theme {
-        AppearanceSelection::Light => AppearanceTheme::Light,
-        AppearanceSelection::Auto => AppearanceTheme::Auto,
-    };
     match SettingsStore::edit_appearance_at(store.path().to_owned(), theme) {
         Ok((updated, changed)) => {
             *store = updated;
@@ -578,6 +568,37 @@ mod tests {
     use crate::protocol::{
         Command, CommandEnvelope, Query, QueryEnvelope, QueryReply, QueryResult, SCHEMA_VERSION,
     };
+
+    #[test]
+    fn manual_dark_theme_round_trips_without_replacing_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"appearance":{"theme":"Light","accent_source":"System"}}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::open_at(path.clone());
+        let command: Command =
+            serde_json::from_str(r#"{"set_appearance_theme":{"theme":"dark"}}"#).unwrap();
+        let Command::SetAppearanceTheme { theme } = command else {
+            panic!("expected the appearance command");
+        };
+        assert_eq!(
+            save_theme(Some(&mut store), theme),
+            DispatchResult::Applied {}
+        );
+        assert_eq!(SettingsView::new(Some(&store)).theme, AppearanceTheme::Dark);
+        assert_eq!(save_theme(Some(&mut store), theme), DispatchResult::NoOp {});
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["appearance"]["theme"], "Dark");
+        assert_eq!(saved["appearance"]["accent_source"], "System");
+        assert_eq!(
+            SettingsStore::open_at(path).appearance_theme(),
+            AppearanceTheme::Dark
+        );
+    }
 
     #[test]
     fn settings_queries_and_command_match_the_swift_fixtures() {

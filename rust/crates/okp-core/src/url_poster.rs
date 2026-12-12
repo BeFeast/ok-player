@@ -62,13 +62,17 @@ pub fn fetchable_thumbnail_url(url: &str) -> Option<&str> {
 
 /// Download a thumbnail with [`THUMBNAIL_TIMEOUT`] and [`MAX_THUMBNAIL_BYTES`].
 pub fn fetch_thumbnail(url: &str) -> io::Result<Vec<u8>> {
+    fetch_image(url, 3)
+}
+
+pub(crate) fn fetch_image(url: &str, redirects: u32) -> io::Result<Vec<u8>> {
     let url = fetchable_thumbnail_url(url).ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "thumbnail is not an http(s) URL")
     })?;
     let mut config = ureq::Agent::config_builder()
         .timeout_global(Some(THUMBNAIL_TIMEOUT))
         .timeout_connect(Some(Duration::from_secs(5)))
-        .max_redirects(3)
+        .max_redirects(redirects)
         .http_status_as_error(true);
     if is_loopback(url) {
         config = config.proxy(None);
@@ -123,7 +127,7 @@ pub fn store_url_poster(
     Ok(destination)
 }
 
-fn encode_poster_jpeg(image_bytes: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_image(image_bytes: &[u8]) -> io::Result<image::DynamicImage> {
     let invalid = |message: String| io::Error::new(ErrorKind::InvalidData, message);
     let format = image::guess_format(image_bytes).map_err(|error| invalid(error.to_string()))?;
     if !matches!(
@@ -142,6 +146,12 @@ fn encode_poster_jpeg(image_bytes: &[u8]) -> io::Result<Vec<u8>> {
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(invalid("thumbnail has no pixels".to_owned()));
     }
+    Ok(decoded)
+}
+
+fn encode_poster_jpeg(image_bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let invalid = |message: String| io::Error::new(ErrorKind::InvalidData, message);
+    let decoded = decode_image(image_bytes)?;
     let scaled = if decoded.width() > POSTER_MAX_WIDTH || decoded.height() > POSTER_MAX_HEIGHT {
         decoded.thumbnail(POSTER_MAX_WIDTH, POSTER_MAX_HEIGHT)
     } else {

@@ -102,5 +102,6 @@ pub mod window_fit;
 pub mod youtube_access;
 pub mod youtube_direct;
 pub mod youtube_open;
+pub mod youtube_storyboard;
 
 pub use app::{AppIdentity, Platform};
