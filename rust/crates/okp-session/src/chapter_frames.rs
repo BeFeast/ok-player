@@ -2,7 +2,7 @@
 //! to this source's frames. Changing source or entering Private Session drops
 //! the destination and prevents stale results from reaching the next panel.
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -14,13 +14,28 @@ use crate::media_download::Notify;
 struct Results {
     images: Mutex<Vec<ChapterFrame>>,
     changed: AtomicBool,
-    stop: AtomicBool,
+}
+
+impl Results {
+    fn publish(&self, frames: Vec<ChapterFrame>) {
+        self.images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(frames);
+        self.changed.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct Fetch {
+    retained: Vec<ChapterFrame>,
+    active: Option<Arc<Results>>,
 }
 
 pub(crate) struct ChapterFrames {
     notify: Notify,
     board: Option<Storyboard>,
-    results: OnceLock<Arc<Results>>,
+    fetch: Mutex<Fetch>,
 }
 
 impl ChapterFrames {
@@ -28,66 +43,74 @@ impl ChapterFrames {
         Self {
             notify,
             board: None,
-            results: OnceLock::new(),
+            fetch: Mutex::default(),
         }
     }
 
     pub(crate) fn reset(&mut self, board: Option<Storyboard>) {
-        self.results.take();
+        self.fetch = Mutex::default();
         self.board = board;
     }
 
-    pub(crate) fn changed(&self) -> bool {
-        self.results
-            .get()
+    pub(crate) fn changed(&mut self) -> bool {
+        self.fetch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .as_ref()
             .is_some_and(|r| r.changed.swap(false, Ordering::AcqRel))
     }
 
     /// Prefer the full replay when it becomes available. Keep any already
     /// visible storyboard frames while the decoder replaces them one by one.
     pub(crate) fn images(&self, has_replay: bool) -> Vec<ChapterFrame> {
-        let Some(board) = self.board.as_ref() else {
-            return Vec::new();
-        };
-        if has_replay {
-            let Some(results) = self.results.get() else {
-                return Vec::new();
-            };
-            results.stop.store(true, Ordering::Release);
-        }
-        let results = self.results.get_or_init(|| {
-            let results = Arc::new(Results::default());
-            let sink = Arc::downgrade(&results);
+        self.images_with(has_replay, |board, sink| {
             let notify = Arc::clone(&self.notify);
-            let board = board.clone();
             let _ = std::thread::Builder::new()
                 .name("okp-chapter-frames".to_owned())
                 .spawn(move || {
                     board.fetch(
-                        || {
-                            sink.upgrade()
-                                .is_some_and(|r| !r.stop.load(Ordering::Acquire))
-                        },
+                        || sink.upgrade().is_some(),
                         |frames| {
                             if let Some(results) = sink.upgrade() {
-                                results
-                                    .images
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .extend(frames);
-                                results.changed.store(true, Ordering::Release);
+                                results.publish(frames);
                                 notify();
                             }
                         },
                     );
                 });
-            results
-        });
-        results
-            .images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        })
+    }
+
+    fn images_with(
+        &self,
+        has_replay: bool,
+        start: impl FnOnce(Storyboard, Weak<Results>),
+    ) -> Vec<ChapterFrame> {
+        let Some(board) = self.board.as_ref() else {
+            return Vec::new();
+        };
+        let mut fetch = self.fetch.lock().unwrap_or_else(|e| e.into_inner());
+        if has_replay {
+            // Detach this worker's destination. Even a late response from
+            // the old request cannot reach a subsequent fetch.
+            if let Some(active) = fetch.active.take() {
+                let mut images = active.images.lock().unwrap_or_else(|e| e.into_inner());
+                fetch.retained.append(&mut images);
+            }
+        } else if fetch.active.is_none()
+            && let Some(pending) = board.missing_frames(&fetch.retained)
+        {
+            let results = Arc::new(Results::default());
+            start(pending, Arc::downgrade(&results));
+            fetch.active = Some(results);
+        }
+        let mut visible = fetch.retained.clone();
+        if let Some(active) = &fetch.active {
+            let images = active.images.lock().unwrap_or_else(|e| e.into_inner());
+            visible.extend_from_slice(&images);
+        }
+        visible
     }
 }
 
@@ -96,11 +119,10 @@ mod tests {
     use super::*;
     use okp_core::url_resolver::parse_yt_dlp_json;
 
-    #[test]
-    fn resetting_a_source_drops_its_frames_and_ignores_late_notifications() {
-        let board = parse_yt_dlp_json(
+    fn storyboard() -> Storyboard {
+        parse_yt_dlp_json(
             r#"{"url":"https://example.org/talk.mp4","duration":10,
-                "chapters":[{"start_time":0}],
+                "chapters":[{"start_time":0},{"start_time":5}],
                 "formats":[{"format_id":"sb0","protocol":"mhtml","width":160,"height":90,
                     "columns":5,"rows":1,"fps":0.5,
                     "fragments":[{"url":"https://i.ytimg.com/sb/0123456789a/L0/M0.jpg"}]}]}"#,
@@ -108,25 +130,72 @@ mod tests {
         )
         .unwrap()
         .storyboard
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn eviction_resumes_missing_previews_without_replacing_visible_frames() {
+        let mut frames = ChapterFrames::new(Arc::new(|| {}));
+        frames.reset(Some(storyboard()));
+        let mut first = Weak::new();
+        frames.images_with(false, |_, sink| first = sink);
+        let sample = |time| ChapterFrame {
+            time,
+            jpeg: "AA==".to_owned(),
+        };
+        first.upgrade().unwrap().publish(vec![sample(0.0)]);
+        assert!(frames.changed());
+        let no_fetch = |_, _| panic!("unexpected extra fetch");
+        assert_eq!(frames.images_with(true, no_fetch), [sample(0.0)]);
+        let mut resumed = Weak::new();
+        assert_eq!(
+            frames.images_with(false, |_, sink| resumed = sink),
+            [sample(0.0)]
+        );
+        let worker = resumed.upgrade().expect("resume after replay eviction");
+        assert!(first.upgrade().is_none());
+        worker.publish(vec![sample(5.0)]);
+        assert!(frames.changed());
+        assert_eq!(
+            frames.images_with(false, no_fetch),
+            [sample(0.0), sample(5.0)]
+        );
+        frames.images_with(true, no_fetch);
+        worker.publish(vec![sample(9.0)]);
+        assert!(!frames.changed(), "a detached worker must stay detached");
+        assert_eq!(
+            frames.images_with(false, no_fetch),
+            [sample(0.0), sample(5.0)]
+        );
+        frames.reset(None);
+        assert!(frames.images(false).is_empty());
+    }
+
+    #[test]
+    fn resetting_a_source_drops_its_frames_and_ignores_late_notifications() {
         let mut frames = ChapterFrames::new(Arc::new(|| panic!("unexpected worker")));
-        frames.reset(Some(board));
+        frames.reset(Some(storyboard()));
         // A local replay already exists. No network worker is needed.
-        assert!(frames.images(true).is_empty());
-        assert!(frames.results.get().is_none());
+        assert!(
+            frames
+                .images_with(true, |_, _| panic!("unexpected fetch"))
+                .is_empty()
+        );
 
         // Simulate an earlier worker holding its destination across reset.
-        let pending = Arc::new(Results::default());
-        pending.images.lock().unwrap().push(ChapterFrame {
+        let mut sink = Weak::new();
+        frames.images_with(false, |_, results| sink = results);
+        let pending = sink.upgrade().unwrap();
+        pending.publish(vec![ChapterFrame {
             time: 0.0,
             jpeg: "AA==".to_owned(),
-        });
-        assert!(frames.results.set(Arc::clone(&pending)).is_ok());
+        }]);
         assert_eq!(frames.images(false).len(), 1);
         frames.reset(None);
         pending.changed.store(true, Ordering::Release);
         assert!(!frames.changed());
         assert!(frames.images(false).is_empty());
-        assert!(frames.results.get().is_none());
+        drop(pending);
+        assert!(sink.upgrade().is_none());
     }
 }

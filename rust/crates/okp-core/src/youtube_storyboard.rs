@@ -175,6 +175,19 @@ impl Storyboard {
         })
     }
 
+    /// Resume after losing a local replay. Frames retain their original
+    /// chapter times, so a complete sheet needs no second request.
+    pub fn missing_frames(&self, available: &[ChapterFrame]) -> Option<Self> {
+        let mut pending = self.clone();
+        pending.sheets.retain_mut(|sheet| {
+            sheet
+                .cells
+                .retain(|(time, _, _)| !available.iter().any(|frame| frame.time == *time));
+            !sheet.cells.is_empty()
+        });
+        (!pending.sheets.is_empty()).then_some(pending)
+    }
+
     /// Called on a worker after the panel requests frames. Check cancellation
     /// before *each* network request and before publishing its results.
     pub fn fetch(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<ChapterFrame>)) {
@@ -280,6 +293,19 @@ mod tests {
         assert!(rgb(&output[0])[0] > 245);
         assert!(rgb(&output[1])[1] > 245);
         assert!(board.split(&board.sheets[0], b"corrupt").is_empty());
+    }
+
+    #[test]
+    fn resuming_omits_complete_sheets_and_already_visible_cells() {
+        let board = resolve("https://i.ytimg.com/sb/0123456789a/storyboard3_L1").unwrap();
+        let available = [0.0, 4.0, 2.0].map(|time| ChapterFrame {
+            time,
+            jpeg: "AA==".to_owned(),
+        });
+        let remaining = board.missing_frames(&available[..2]).unwrap();
+        assert_eq!(remaining.sheets.len(), 1);
+        assert_eq!(remaining.sheets[0].cells, [(2.0, 1, 0)]);
+        assert!(board.missing_frames(&available).is_none());
     }
 
     #[test]
