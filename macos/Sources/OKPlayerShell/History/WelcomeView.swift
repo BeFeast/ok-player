@@ -42,14 +42,18 @@ struct WelcomeView: View {
                 // On larger windows the header, videos and controls move as a unit.
                 let available = max(0, viewport.size.width - 48)
                 let single = model.entries.count == 1
-                let width = single ? min(available, 432) : min(available, max(632, viewport.size.width - 96), 784)
-                let narrow = width < 540
+                let preferred = single ? min(available, 432) : min(available, max(632, viewport.size.width - 96), 784)
+                let narrow = preferred < 540
                 let compact = viewport.size.height < (narrow ? 480 : 456)
-                    || (width < 632 && !single)
+                    || (preferred < 632 && !single)
+                // Reserve enough height for both rows of actions, the heading and
+                // their insets before sizing media. Keep short windows balanced.
+                let heightLimit = max(84, viewport.size.height - (narrow ? 126 : 104))
+                let width = compact ? min(preferred, max(432, heightLimit * 4.5)) : preferred
                 VStack(spacing: 0) {
                     heading(compact: compact)
                     if compact {
-                        compactShelf(width: width)
+                        compactShelf(width: width, heightLimit: heightLimit)
                             .padding(.vertical, 8)
                     } else if let latest = model.entries.first {
                         featuredShelf(latest, width: width)
@@ -103,21 +107,69 @@ struct WelcomeView: View {
         .historyBounds("shelf-heading")
     }
 
-    private func compactShelf(width: CGFloat) -> some View {
-        // Scroll only the media, leaving both Open actions reachable at 440 × 280.
-        let count = CGFloat(model.entries.count)
-        let height = count * Self.compactThumbnail.height + max(0, count - 1) * Self.rowGap
-        return ScrollView {
-            VStack(spacing: Self.rowGap) {
-                ForEach(model.entries) { entry in
-                    resumeRow(entry, width: width, thumbnail: Self.compactThumbnail)
-                        .onHover { hover($0, over: entry) }
+    @ViewBuilder
+    private func compactShelf(width: CGFloat, heightLimit: CGFloat) -> some View {
+        if let latest = model.entries.first {
+            if model.entries.count == 1 {
+                resumeRow(latest, width: width, thumbnail: Self.compactThumbnail)
+                    .onHover { hover($0, over: latest) }
+                    .historyBounds("shelf")
+            } else {
+                let height = floor(min(heightLimit, width * 0.45 * 9 / 16) / 2) * 2
+                let cover = CGSize(width: (height * 16 / 9).rounded(), height: height)
+                let sideWidth = width - cover.width - 12
+                let rowHeight = (height - 6) / 2
+                let thumbnail = CGSize(width: (rowHeight * 16 / 9).rounded(), height: rowHeight)
+                HStack(alignment: .center, spacing: 12) {
+                    compactLead(latest, size: cover)
+                    VStack(spacing: 6) {
+                        ForEach(model.entries.dropFirst()) { entry in
+                            resumeRow(entry, width: sideWidth, thumbnail: thumbnail, compact: true)
+                                .onHover { hover($0, over: entry) }
+                        }
+                    }
                 }
+                .historyBounds("shelf")
             }
-            .historyBounds("shelf")
         }
-        .frame(maxHeight: height)
-        .historyBounds("resume-list")
+    }
+
+    // The title lives inside the leading poster only when there is no space
+    // for a separate caption. Leave its original progress bar unobstructed.
+    private func compactLead(_ entry: HistoryEntry, size: CGSize) -> some View {
+        HistoryButton(entry.id, action: { model.resume(entry) }) {
+            HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                          width: size.width, height: size.height)
+                .historyBounds("thumbnail:\(entry.id)")
+                .overlay(alignment: .bottomLeading) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .historyBounds("title:\(entry.id)")
+                        HStack(spacing: 5) {
+                            Text(historyStateText(entry)).font(.caption).monospacedDigit()
+                            if entry.hasKaraoke {
+                                KaraokeBadge(compact: true).environment(\.colorScheme, .dark)
+                                    .historyBounds("karaoke-badge:\(entry.id)")
+                            }
+                        }
+                    }
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
+                    .padding(.top, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LinearGradient(colors: [.clear, .black.opacity(0.72), .black.opacity(0.88)],
+                                               startPoint: .top, endPoint: .bottom))
+                    .padding(.bottom, entry.state == .progress ? 3 : 0)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(entry.title)
+        .contextMenu { menu(for: entry) }
     }
 
     private func featuredShelf(_ latest: HistoryEntry, width: CGFloat) -> some View {
@@ -176,23 +228,23 @@ struct WelcomeView: View {
         else if hoveredEntry == entry.id { hoveredEntry = nil }
     }
 
-    private func resumeRow(_ entry: HistoryEntry, width: CGFloat, thumbnail: CGSize?) -> some View {
+    private func resumeRow(_ entry: HistoryEntry, width: CGFloat, thumbnail: CGSize?, compact: Bool = false) -> some View {
         let featured = thumbnail == nil
         return HistoryButton(entry.id, action: { model.resume(entry) }) {
-            HStack(spacing: 12) {
+            HStack(spacing: compact ? 8 : 12) {
                 if let thumbnail {
                     artwork(entry, size: thumbnail)
                         .historyBounds("thumbnail:\(entry.id)")
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.title)
-                        .font(.system(size: featured ? 17 : 14, weight: .semibold))
+                        .font(.system(size: featured ? 17 : compact ? 13 : 14, weight: .semibold))
                         .foregroundStyle(Color(nsColor: .labelColor))
-                        .lineLimit(2)
+                        .lineLimit(compact ? 1 : 2)
                         .historyBounds("title:\(entry.id)")
                     HStack(spacing: 8) {
                         Text(historyStateText(entry))
-                            .font(.callout)
+                            .font(compact ? .caption : .callout)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
