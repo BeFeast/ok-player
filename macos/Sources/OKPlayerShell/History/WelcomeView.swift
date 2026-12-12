@@ -112,6 +112,7 @@ struct WelcomeView: View {
         if let latest = model.entries.first {
             if model.entries.count == 1 {
                 resumeRow(latest, width: width, thumbnail: Self.compactThumbnail)
+                    .id(latest.id)
                     .onHover { hover($0, over: latest) }
                     .historyBounds("shelf")
             } else {
@@ -122,6 +123,7 @@ struct WelcomeView: View {
                 let thumbnail = CGSize(width: (rowHeight * 16 / 9).rounded(), height: rowHeight)
                 HStack(alignment: .center, spacing: 12) {
                     compactLead(latest, size: cover)
+                        .id(latest.id)
                     VStack(spacing: 6) {
                         ForEach(model.entries.dropFirst()) { entry in
                             resumeRow(entry, width: sideWidth, thumbnail: thumbnail, compact: true)
