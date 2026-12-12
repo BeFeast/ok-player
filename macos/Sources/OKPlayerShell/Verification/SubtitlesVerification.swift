@@ -406,18 +406,28 @@ extension VerifyRun {
         try await wait("OSC auto-hidden before measuring baseline caption pixels") {
             !self.app.osc.isRevealed && self.app.osc.panel.alphaValue < 0.01
         }
-        // The visibility target changes before the renderer has presented
-        // the first frame without subtitle lift. Measure the settled video.
-        let hiddenAt = swaps
-        try await wait("a video frame after the OSC stopped covering subtitles") {
-            !self.app.osc.isRevealed && self.swaps > hiddenAt
+        // A static clip behind Settings can stop presenting window swaps. Sample fresh
+        // libmpv frames until the caption settles back inside the hidden panel's band.
+        guard let video = app.video else { throw VerifyError("Missing video for subtitle baseline") }
+        video.renderForScreenshot()
+        let panel = app.osc.panel
+        var previousY: CGFloat?
+        var settled = false
+        let baseline = try await waitForSubtitleFrame(label: "baseline Default/Normal/Standard caption") { frame in
+            guard !self.app.osc.isRevealed, panel.alphaValue < 0.01, frame.glyphPixels > 80,
+                  let bounds = frame.captionBounds, bounds.minY > 0,
+                  bounds.minY / 2 < panel.convert(panel.bounds, to: video).maxY else {
+                previousY = nil
+                return false
+            }
+            settled = previousY == bounds.minY
+            previousY = bounds.minY
+            return settled
         }
-
-        let baseline = try await waitForSubtitleFrame(label: "baseline Default/Normal/Standard caption") {
-            $0.glyphPixels > 80 && $0.captionBounds != nil
-        }
-        guard let baseBounds = baseline.captionBounds else {
-            throw VerifyError("Baseline subtitle caption was not painted")
+        guard settled, let baseBounds = baseline.captionBounds else {
+            throw VerifyError("Subtitle baseline did not settle after auto-hide " +
+                "(glyphs \(baseline.glyphPixels), bounds \(String(describing: baseline.captionBounds)), " +
+                "OSC revealed \(app.osc.isRevealed), alpha \(panel.alphaValue))")
         }
 
         // 1. Style -> Classic (yellow glyphs)

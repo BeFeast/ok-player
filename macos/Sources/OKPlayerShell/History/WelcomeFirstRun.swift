@@ -1,10 +1,15 @@
 import AppKit
 
+/// Decorative artwork must never take a Finder drag away from the player.
+private final class WelcomeArtwork: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Keep the native Open button in the keyboard loop. The whole player receives drops.
 final class WelcomeFirstRun: NSView {
     let openButton = WelcomeOpenButton()
     let urlButton = WelcomeOpenButton(label: "Open URL", symbol: "link")
-    let mark = NSImageView()
+    let mark: NSImageView = WelcomeArtwork()
     private let problem = NSTextField(wrappingLabelWithString: "")
 
     init() {

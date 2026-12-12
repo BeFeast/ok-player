@@ -56,6 +56,20 @@ final class DropRoutingTests: XCTestCase {
         withExtendedLifetime(window) {}
     }
 
+    func testFinderDragThroughWelcomeArtworkReachesTheWindow() {
+        let welcome = WelcomeFirstRun()
+        let (window, drop) = window(content: welcome)
+        let mark = welcome.mark
+        XCTAssertFalse(mark.bounds.isEmpty)
+        // Image view registrations vary with AppKit. Exercise the conflicting case on every OS.
+        mark.registerForDraggedTypes([.string])
+        let centre = mark.convert(NSPoint(x: mark.bounds.midX, y: mark.bounds.midY), to: nil)
+        XCTAssertTrue(DropRouting.destination(in: drop, atWindowPoint: centre) === drop)
+        let misses = DropRouting.misroutes(in: drop, target: drop)
+        XCTAssertTrue(misses.isEmpty, DropRouting.describe(misses))
+        withExtendedLifetime(window) {}
+    }
+
     /// Negative control: a view registered for any carried type takes the drag first,
     /// including one that never registered for file URLs.
     func testAViewRegisteredForACarriedTypeTakesTheDragFirst() {
