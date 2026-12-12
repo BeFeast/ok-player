@@ -17,6 +17,7 @@ struct HistoryView: View {
         VStack(spacing: 0) {
             GeometryReader { viewport in
                 let wide = Self.columns(width: viewport.size.width, height: viewport.size.height, prefersCovers: true)
+                let margin: CGFloat = wide > 1 ? 28 : 20
                 VStack(spacing: 0) {
                     header(canSwitch: wide > 1)
                     if model.privateSession {
@@ -32,8 +33,8 @@ struct HistoryView: View {
                     content(columns: prefersCovers ? wide : 1)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: 1040)
-                .padding(.horizontal, wide > 1 ? 28 : 20)
+                .frame(width: min(1040, max(0, viewport.size.width - 2 * margin)))
+                .padding(.horizontal, margin)
                 .padding(.top, wide > 1 ? 14 : 6)
                 .frame(maxWidth: .infinity)
             }
@@ -326,6 +327,7 @@ struct HistoryRow: View {
                 }
                 .contentShape(Rectangle())
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
             .disabled(!entry.isAvailable)
             .buttonStyle(.plain)
             .help(entry.source.kind == .local ? entry.source.location : entry.location)

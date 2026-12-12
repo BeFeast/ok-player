@@ -176,8 +176,15 @@ extension VerifyRun {
             }
         case .historyCompact:
             app.window.setContentSize(CGSize(width: 442, height: 580))
-            try await wait("compact History keeps navigation and row actions in bounds") {
-                self.historyGeometryFits()
+            do {
+                try await wait("compact History keeps navigation and row actions in bounds") {
+                    self.historyGeometryFits()
+                }
+            } catch {
+                let id = historyRows.first?.id ?? ""
+                let frames = ["back", "search", id, "actions:\(id)", "footer", "footer-navigation"]
+                    .map { history.pageBounds[$0]?.frame ?? .zero }
+                throw VerifyError("Compact History \(history.historyPane.bounds) could not fit back, search, first row, actions, footer and navigation: \(frames)")
             }
         case .historyResume:
             guard let first = history.welcome.entries.first, let position = first.resumeFrom, position > 4 else {

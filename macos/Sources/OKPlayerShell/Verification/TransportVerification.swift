@@ -385,7 +385,8 @@ extension VerifyRun {
                 guard let target = panel.hitTest(panel.convert(center, to: panel.superview)) else { return false }
                 return target === view || target.isDescendant(of: view)
             }
-            if !visible || !hit || !aligned || !disjoint || !reachable || live.last?.id != "overflow" ||
+            if (name == "floor" && abs(root.bounds.width - 440) > 1) ||
+                !visible || !hit || !aligned || !disjoint || !reachable || live.last?.id != "overflow" ||
                 abs(play.midX - panel.bounds.midX) > 0.5 || play.maxY > track.minY ||
                 osc.previousButton.frame.maxX > play.minX || osc.nextButton.frame.minX < play.maxX ||
                 track.width < panel.bounds.width * 0.55 || track.minX <= osc.elapsedLabel.frame.maxX ||

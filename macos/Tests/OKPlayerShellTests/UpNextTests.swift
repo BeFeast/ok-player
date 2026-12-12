@@ -206,7 +206,7 @@ final class UpNextControllerTests: XCTestCase {
         let panel = controller.panel
         XCTAssertEqual(panel.tableView.numberOfRows, 2)
         XCTAssertEqual(panel.nowPlayingTitle.stringValue, "First film")
-        XCTAssertEqual(panel.nowPlayingState.stringValue, "NOW PLAYING")
+        XCTAssertEqual(panel.nowPlayingState.stringValue, "Now playing")
         XCTAssertEqual(panel.headingLabel.stringValue, "FROM THIS FOLDER · 2")
         XCTAssertTrue(panel.emptyLabel.isHidden)
 

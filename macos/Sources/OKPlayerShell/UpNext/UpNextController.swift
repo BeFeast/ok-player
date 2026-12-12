@@ -90,7 +90,9 @@ final class UpNextController: NSObject {
         root.addSubview(panel)
         // Leave the playing video visible even at the window floor.
         let width = panel.widthAnchor.constraint(equalToConstant: 352)
-        width.priority = .defaultHigh
+        // The preferred panel width must yield to the host window. Otherwise
+        // even a hidden panel holds the window at 352 / 0.68 = 518 points.
+        width.priority = NSLayoutConstraint.Priority(rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
         standardRoot = root
         standardBar = bar
         standardLayout = [
@@ -98,6 +100,7 @@ final class UpNextController: NSObject {
             panel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor),
+            panel.widthAnchor.constraint(lessThanOrEqualToConstant: 352),
             panel.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, multiplier: 0.68),
             width,
         ]

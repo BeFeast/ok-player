@@ -338,7 +338,10 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertLessThanOrEqual(top.maxY, bottom.minY)
         XCTAssertGreaterThan(top.width, left.width)
         XCTAssertNil(controls["resume:\(second.id)"])
-        XCTAssertNotNil(controls["actions:\(first.id)"])
+        for id in ["back", "search", first.id, "actions:\(first.id)", "footer", "footer-navigation"] {
+            let frame = try XCTUnwrap(controls[id]?.frame)
+            XCTAssertTrue(host.bounds.contains(frame), "\(id) \(frame) outside \(host.bounds)")
+        }
     }
 
     @MainActor

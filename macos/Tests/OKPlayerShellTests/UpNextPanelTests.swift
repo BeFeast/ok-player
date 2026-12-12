@@ -246,12 +246,16 @@ final class UpNextPanelTests: XCTestCase {
         controller.install(in: root, below: strip, above: osc.panel)
         controller.panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0), title: "A"))
         controller.panel.select(.upNext)
+        floorWindow.alphaValue = 0
+        floorWindow.orderFront(nil)
 
         for target in [NSSize(width: 546, height: 307), NSSize(width: 440, height: 280)] {
             floorWindow.setFrame(NSRect(origin: .zero, size: target), display: true)
             root.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             XCTAssertEqual(floorWindow.frame.size.width, target.width, accuracy: 1)
             XCTAssertEqual(floorWindow.frame.size.height, target.height, accuracy: 1)
+            XCTAssertEqual(controller.panel.frame.width, min(352, target.width * 0.68), accuracy: 1)
         }
         floorWindow.setFrame(NSRect(origin: .zero, size: NSSize(width: 960, height: 580)), display: true)
         root.layoutSubtreeIfNeeded()

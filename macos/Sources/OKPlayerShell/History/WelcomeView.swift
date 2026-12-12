@@ -295,7 +295,9 @@ struct WelcomeView: View {
         Label(title, systemImage: symbol)
             .labelStyle(.titleAndIcon)
             .font(.system(size: 13, weight: .medium))
-            .frame(minWidth: 112)
+            // The two SF Symbols have different optical bounds. Give them
+            // identical content boxes so the native bezels share a baseline.
+            .frame(width: 112, height: 18)
     }
 
     private func actions(narrow: Bool, compact: Bool) -> some View {
@@ -310,8 +312,7 @@ struct WelcomeView: View {
                 HistoryButton("open-url-button", action: model.openURL) {
                     openLabel("Open URL…", symbol: "link")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(nsColor: .systemGray))
+                .buttonStyle(.bordered)
                 .help("Play a link")
             }
             .buttonBorderShape(.capsule)

@@ -215,8 +215,12 @@ final class LyricsTests: XCTestCase {
 
     func testLyricsEmphasisFollowsSeeksWithoutRecreatingOrResizingLines() throws {
         _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 156),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
         let panel = LyricsPanelView()
-        panel.frame = NSRect(x: 0, y: 0, width: 300, height: 156)
+        window.contentView = panel
         panel.isHidden = false
         let lines = (0..<16).map { LyricsLineView(timeSeconds: Double($0), text: "Verse \($0)", isGap: false) }
         var view = LyricsLookupSnapshot(
@@ -229,6 +233,8 @@ final class LyricsTests: XCTestCase {
         let frames = rows.map(\.frame)
         let labels = try rows.map { row in try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first) }
         for current in [2, 11, 10, 0] {
+            let theme: NSAppearance.Name = current.isMultiple(of: 2) ? .darkAqua : .aqua
+            window.appearance = try XCTUnwrap(NSAppearance(named: theme))
             view.activeIndex = current
             panel.show(view)
             panel.layoutSubtreeIfNeeded()
@@ -238,10 +244,23 @@ final class LyricsTests: XCTestCase {
             XCTAssertEqual(rows[current].accessibilityValue() as? String, "Current line")
             XCTAssertEqual(rows[current].accessibilityHelp(), "Seek to this line")
             XCTAssertTrue(panel.isRowVisibleInViewport(current))
+            XCTAssertEqual(labels[current].alphaValue, 1)
+            // A line that was never active must still follow every appearance change.
+            let distant = labels[15]
+            var resolved: NSColor?
+            distant.effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolved = distant.textColor?.usingColorSpace(.sRGB)
+            }
+            let ink = try XCTUnwrap(resolved)
+            if theme == .darkAqua {
+                XCTAssertGreaterThan(ink.brightnessComponent, 0.80)
+            } else {
+                XCTAssertLessThan(ink.brightnessComponent, 0.20)
+            }
             if !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
-                let nearby = try XCTUnwrap(labels[current + 1].textColor)
-                let distant = try XCTUnwrap(labels[15].textColor)
-                XCTAssertGreaterThan(nearby.alphaComponent, distant.alphaComponent)
+                XCTAssertGreaterThan(labels[current + 1].alphaValue, distant.alphaValue)
+            } else {
+                XCTAssertEqual(distant.alphaValue, 1)
             }
         }
         view.activeIndex = nil

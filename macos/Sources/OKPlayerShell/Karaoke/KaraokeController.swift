@@ -291,7 +291,7 @@ final class KaraokeStripView: NSView {
         let width = max(0, bounds.width - 2 * inset)
         let end = bounds.width - inset
         let modeWidth: CGFloat = max(142, ceil(modeControl.intrinsicContentSize.width))
-        let actionWidth: CGFloat = max(64, ceil(actionButton.intrinsicContentSize.width))
+        let actionWidth: CGFloat = max(82, ceil(actionButton.intrinsicContentSize.width) + 12)
         let trailingWidth: CGFloat = !modeControl.isHidden ? modeWidth : !actionButton.isHidden ? actionWidth : 0
         let textWidth = max(0, width - trailingWidth - (trailingWidth > 0 ? 8 : 0))
         let center: CGFloat = displayed.state == .ready ? 23 : Self.height / 2

@@ -404,7 +404,13 @@ extension VerifyRun {
                 self.snapshot.tracks.contains { $0.kind == .subtitle && $0.selected }
         }
         try await wait("OSC auto-hidden before measuring baseline caption pixels") {
-            !self.app.osc.isRevealed
+            !self.app.osc.isRevealed && self.app.osc.panel.alphaValue < 0.01
+        }
+        // The visibility target changes before the renderer has presented
+        // the first frame without subtitle lift. Measure the settled video.
+        let hiddenAt = swaps
+        try await wait("a video frame after the OSC stopped covering subtitles") {
+            !self.app.osc.isRevealed && self.swaps > hiddenAt
         }
 
         let baseline = try await waitForSubtitleFrame(label: "baseline Default/Normal/Standard caption") {

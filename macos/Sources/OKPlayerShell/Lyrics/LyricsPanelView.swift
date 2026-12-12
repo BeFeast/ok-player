@@ -498,10 +498,13 @@ final class LyricLineButton: NSButton {
     }
 
     func updateInk() {
+        // Keep AppKit's adaptive foreground. Resolving its alpha into a new
+        // NSColor before this row joins the window can freeze the wrong theme.
+        label.textColor = .labelColor
         if isActiveLine || hovered || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
-            label.textColor = .labelColor
+            label.alphaValue = 1
         } else {
-            label.textColor = NSColor.labelColor.withAlphaComponent(emphasis == .nearby ? 0.74 : 0.55)
+            label.alphaValue = emphasis == .nearby ? 0.74 : 0.55
         }
         needsDisplay = true
     }
