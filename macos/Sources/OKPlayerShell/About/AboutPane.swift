@@ -16,87 +16,40 @@ final class AboutPane: NSView {
         self.diagnostics = diagnostics
         super.init(frame: .zero)
 
-        let hostColumns = NSStackView(views: [
-            column(Array(diagnostics.host.prefix(2)), labelWidth: 45),
-            column(Array(diagnostics.host.suffix(2)), labelWidth: 45),
-        ])
-        hostColumns.distribution = .fillEqually
-        hostColumns.alignment = .top
-        hostColumns.spacing = 22
         cards = [
-            card("APP", body: column(diagnostics.app, labelWidth: 109)),
-            card("ENGINE", body: column(diagnostics.engine, labelWidth: 109)),
-            card("HOST", body: hostColumns),
+            SettingsStyle.form([SettingsStyle.heading("App"), column(diagnostics.app)]),
+            SettingsStyle.form([SettingsStyle.heading("Engine"), column(diagnostics.engine)]),
+            SettingsStyle.form([SettingsStyle.heading("Host"), column(diagnostics.host)]),
         ]
         configureFooter()
-        let hero = makeHero()
-        let separator = divider()
-        let details = vertical(cards, spacing: 12)
-        let line = divider()
-        let content = vertical([hero, separator, details, line, footer], spacing: 10)
-        content.setCustomSpacing(20, after: hero)
-        content.setCustomSpacing(20, after: separator)
-        pin(content, to: self)
-        for view in content.arrangedSubviews { view.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
-        for card in cards { card.widthAnchor.constraint(equalTo: details.widthAnchor).isActive = true }
+        SettingsStyle.column([makeHero()] + cards + [footer], in: self)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(diagnostics:)") }
 
     private func makeHero() -> NSView {
-        let title = label(diagnostics.name, size: 30, weight: .light)
-        let wordmark = NSMutableAttributedString(string: diagnostics.name, attributes: [
-            .font: title.font!, .foregroundColor: PaletteRole.text.color,
-        ])
-        if diagnostics.name.hasPrefix("OK ") {
-            wordmark.addAttribute(.font, value: NSFont.systemFont(ofSize: 30, weight: .bold),
-                                  range: NSRange(location: 0, length: 2))
-        }
-        title.attributedStringValue = wordmark
-        let version = chip(diagnostics.version ?? "Unavailable", platform: false)
-        let platform = chip("macOS", platform: true)
-        let chips = NSStackView(views: [version, platform])
-        chips.spacing = 8
-        let tagline = label("Open-source media player", size: 13, muted: true)
-        let credit = label("By Oleg Kossoy", size: 11, muted: true)
-        let identity = vertical([title, chips, tagline, credit], spacing: 3)
-        identity.setCustomSpacing(8, after: title)
-        identity.setCustomSpacing(9, after: chips)
-        for text in [title, tagline, credit] {
-            text.widthAnchor.constraint(lessThanOrEqualTo: identity.widthAnchor).isActive = true
-        }
-        let hero = NSStackView(views: [mark, identity])
-        hero.alignment = .centerY
-        hero.spacing = 22
-        mark.widthAnchor.constraint(equalToConstant: mark.intrinsicContentSize.width).isActive = true
-        mark.heightAnchor.constraint(equalToConstant: mark.intrinsicContentSize.height).isActive = true
-        return hero
+        let name = label(diagnostics.name, size: 26, weight: .semibold)
+        let version = diagnostics.version ?? "Unavailable"
+        let build = diagnostics.app.first { $0.name == "Build" }?.value ?? "Unavailable"
+        let identity = label("\(version) · Build \(build)", size: 13, weight: .medium)
+        let byline = label("Open-source media player by Oleg Kossoy", muted: true)
+        let header = NSStackView(views: [mark, name, identity, byline])
+        header.orientation = .vertical
+        header.alignment = .centerX
+        header.spacing = 4
+        header.setCustomSpacing(0, after: mark)
+        mark.setAccessibilityElement(false)
+        mark.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        mark.heightAnchor.constraint(equalToConstant: 72).isActive = true
+        return header
     }
 
-    private func chip(_ text: String, platform: Bool) -> NSView {
-        let view = PalettePanel(fill: (platform ? PaletteRole.selected : .surfaceRaised).color,
-                                border: .clear, radius: 6)
-        let field = label(text, size: platform ? 10 : 12, weight: .semibold, monospaced: !platform)
-        if platform { field.textColor = PaletteRole.link.color }
-        field.setContentCompressionResistancePriority(.required, for: .horizontal)
-        pin(field, to: view, horizontal: 9, vertical: 4)
-        return view
-    }
-
-    private func card(_ title: String, body: NSView) -> NSView {
-        let panel = SettingsStyle.group()
-        let heading = label(title, size: 11, weight: .semibold, muted: true)
-        let stack = vertical([heading, body], spacing: 10)
-        pin(stack, to: panel, horizontal: 16, vertical: 12)
-        body.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        return panel
-    }
-
-    private func column(_ rows: [AboutDiagnostics.Row], labelWidth: CGFloat) -> NSStackView {
+    private func column(_ rows: [AboutDiagnostics.Row]) -> NSStackView {
         let labels = rows.map { row in
             let key = label(row.name, muted: true)
-            key.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
-            let value = label(row.value, monospaced: true)
+            key.widthAnchor.constraint(equalToConstant: 109).isActive = true
+            let value = label(row.value, monospaced: row.name == "Revision")
+            value.isSelectable = true
             value.alignment = .right
             value.lineBreakMode = .byCharWrapping
             let line = NSStackView(views: [key, value])
@@ -106,7 +59,10 @@ final class AboutPane: NSView {
             return line
         }
         specRows.append(contentsOf: labels)
-        let stack = vertical(labels, spacing: 6)
+        let stack = NSStackView(views: labels)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
         for line in labels { line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         return stack
     }
@@ -161,34 +117,9 @@ final class AboutPane: NSView {
         let label = NSTextField(wrappingLabelWithString: text)
         label.font = monospaced ? .monospacedSystemFont(ofSize: size, weight: weight)
                                : .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.required, for: .vertical)
         return label
-    }
-
-    private func divider() -> NSView {
-        let line = SettingsStyle.divider()
-        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        return line
-    }
-
-    private func vertical(_ views: [NSView], spacing: CGFloat) -> NSStackView {
-        let stack = NSStackView(views: views)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = spacing
-        return stack
-    }
-
-    private func pin(_ child: NSView, to parent: NSView, horizontal: CGFloat = 0, vertical: CGFloat = 0) {
-        child.translatesAutoresizingMaskIntoConstraints = false
-        parent.addSubview(child)
-        NSLayoutConstraint.activate([
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: horizontal),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -horizontal),
-            child.topAnchor.constraint(equalTo: parent.topAnchor, constant: vertical),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -vertical),
-        ])
     }
 }

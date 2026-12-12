@@ -92,7 +92,7 @@ final class SettingsProtocolTests: XCTestCase {
         window.onSelectTheme = { [weak window] selection in
             requested.append(selection)
             // Reject the first write and accept the retry.
-            window?.showTheme(requested.count == 2 ? .light : .auto,
+            window?.showTheme(requested.count == 1 ? .auto : selection,
                               problem: requested.count == 1 ? "Read-only profile" : nil)
         }
         func buttons(in view: NSView) -> [NSButton] {
@@ -102,12 +102,21 @@ final class SettingsProtocolTests: XCTestCase {
 
         let previews = buttons(in: window.themeControl)
         let light = try XCTUnwrap(previews.first { $0.title == "Light" })
+        let dark = try XCTUnwrap(previews.first { $0.title == "Dark" })
         let auto = try XCTUnwrap(previews.first { $0.title == "Auto" })
         let root = try XCTUnwrap(window.contentView)
         for size in [root.bounds.size, window.contentMinSize] {
             window.setContentSize(size)
             root.layoutSubtreeIfNeeded()
-            for button in [light, auto] {
+            XCTAssertEqual(root.bounds.size, size)
+            var edge: CGFloat = 0
+            for button in [light, dark, auto] {
+                let frame = button.convert(button.bounds, to: root)
+                XCTAssertGreaterThan(frame.minX, edge)
+                edge = frame.maxX
+                XCTAssertTrue(root.bounds.contains(frame))
+                let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+                XCTAssertTrue(root.hitTest(button.convert(center, to: root.superview)) === button, button.title)
                 XCTAssertNotNil(button.image)
                 XCTAssertGreaterThan(button.visibleRect.height, 50)
                 XCTAssertTrue(button.visibleRect.insetBy(dx: -1, dy: -1).contains(button.bounds))
@@ -117,14 +126,16 @@ final class SettingsProtocolTests: XCTestCase {
             XCTAssertLessThanOrEqual(trailingInset, 52)
         }
         window.showTheme(.dark, problem: nil)
-        XCTAssertEqual([light.state, auto.state], [.off, .off])
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .on, .off])
         light.performClick(nil)
-        XCTAssertEqual([light.state, auto.state], [.off, .on])
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .off, .on])
         light.performClick(nil)
-        XCTAssertEqual([light.state, auto.state], [.on, .off])
+        XCTAssertEqual([light.state, dark.state, auto.state], [.on, .off, .off])
+        dark.performClick(nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .on, .off])
         auto.performClick(nil)
-        XCTAssertEqual([light.state, auto.state], [.off, .on])
-        XCTAssertEqual(requested, [.light, .light, .auto])
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .off, .on])
+        XCTAssertEqual(requested, [.light, .light, .dark, .auto])
     }
 
     func testUpdatesSearchResultOpensTheAvailableSettingsPage() throws {

@@ -64,6 +64,8 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
     private let includeDiagnostics = NSButton(checkboxWithTitle: "Include private diagnostics", target: nil, action: nil)
     private let remove = NSButton(title: "Remove Screenshot", target: nil, action: nil)
     private let thumbnail = NSImageView()
+    private let attachmentSize = NSTextField(labelWithString: "")
+    private let attachedMessage = "Player window screenshot attached."
     private let status = NSTextField(wrappingLabelWithString: "")
     private let discard = NSButton(title: "Discard Saved Report", target: nil, action: nil)
     private let cancel = NSButton(title: "Close", target: nil, action: nil)
@@ -102,18 +104,20 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         window.title = "Send Feedback"
         window.appearance = app.window.effectiveAppearance
         window.delegate = self
-        let root = PalettePanel(fill: .windowBackgroundColor, border: .clear, radius: 0)
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         window.contentView = root
+        let heading = PlayerSheet.heading(NSTextField(labelWithString: window.title),
+                                          symbol: "bubble.left.and.bubble.right", in: window)
+        window.backgroundColor = SettingsStyle.canvas
 
         let scroll = NSScrollView()
         scroll.borderType = .noBorder
-        scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 9
-        scroll.layer?.masksToBounds = true
+        scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.documentView = descriptionView
         descriptionView.isRichText = false
-        descriptionView.textContainerInset = NSSize(width: 7, height: 10)
+        descriptionView.drawsBackground = false
+        descriptionView.textContainerInset = NSSize(width: 0, height: 3)
         descriptionView.setAccessibilityLabel("Description")
         descriptionView.font = .systemFont(ofSize: NSFont.systemFontSize)
         descriptionView.isVerticallyResizable = true
@@ -137,12 +141,20 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         thumbnail.layer?.cornerRadius = 6
         thumbnail.layer?.masksToBounds = true
         thumbnail.setAccessibilityLabel("Attached player screenshot")
-        thumbnail.widthAnchor.constraint(equalToConstant: 112).isActive = true
-        thumbnail.heightAnchor.constraint(equalToConstant: 64).isActive = true
+        thumbnail.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        thumbnail.heightAnchor.constraint(equalToConstant: 54).isActive = true
+        attachmentSize.font = .systemFont(ofSize: 12, weight: .medium)
+        attachmentSize.textColor = .secondaryLabelColor
         setScreenshot(form.draft?.report.screenshot)
         captureButton.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil)
         captureButton.imagePosition = .imageLeading
-        let attachments = horizontal([captureButton, thumbnail, remove])
+        remove.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        remove.imagePosition = .imageOnly
+        remove.toolTip = remove.title
+        remove.setAccessibilityLabel(remove.title)
+        let attachments = horizontal([thumbnail, attachmentSize, NSView(), captureButton, remove])
+        let editor = SettingsStyle.group()
+        SettingsStyle.column([scroll, SettingsStyle.divider(), attachments], in: editor, inset: 12, spacing: 9)
 
         let privacy = NSTextField(wrappingLabelWithString: form.privacy)
         privacy.font = .systemFont(ofSize: 12)
@@ -157,14 +169,13 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         cancel.keyEquivalent = "\u{1b}"
         sendButton.bezelStyle = .rounded
         sendButton.keyEquivalent = "\r"
-        let heading = NSTextField(labelWithString: "Description")
-        heading.font = .systemFont(ofSize: 15, weight: .semibold)
         let header = horizontal([heading, NSView(), reportKind])
         let buttons = horizontal([discard, NSView(), cancel, sendButton])
-        let body = NSStackView(views: [header, scroll, name, attachments, includeDiagnostics, privacy, status])
+        let body = NSStackView(views: [header, editor, name, includeDiagnostics, privacy, status])
         body.orientation = .vertical
         body.alignment = .leading
-        body.spacing = 10
+        body.spacing = 12
+        body.setCustomSpacing(5, after: includeDiagnostics)
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
         buttons.translatesAutoresizingMaskIntoConstraints = false
@@ -177,7 +188,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             body.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: separator.topAnchor, constant: -10),
+            body.bottomAnchor.constraint(equalTo: separator.topAnchor, constant: -10),
             header.widthAnchor.constraint(equalTo: body.widthAnchor),
             buttons.leadingAnchor.constraint(equalTo: body.leadingAnchor),
             buttons.trailingAnchor.constraint(equalTo: body.trailingAnchor),
@@ -185,15 +196,12 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             separator.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             separator.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
-            scroll.widthAnchor.constraint(equalTo: body.widthAnchor),
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78),
+            editor.widthAnchor.constraint(equalTo: body.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 64),
             name.widthAnchor.constraint(equalTo: body.widthAnchor),
             privacy.widthAnchor.constraint(equalTo: body.widthAnchor),
             status.widthAnchor.constraint(equalTo: body.widthAnchor),
         ])
-        let preferredHeight = scroll.heightAnchor.constraint(equalToConstant: 114)
-        preferredHeight.priority = .defaultLow
-        preferredHeight.isActive = true
         for (button, action) in [
             (captureButton, #selector(capture)), (remove, #selector(removeScreenshot)),
             (cancel, #selector(close)), (discard, #selector(discardDraft)), (sendButton, #selector(send)),
@@ -217,6 +225,12 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         screenshot = png
         thumbnail.image = png.flatMap { NSImage(data: $0) }
         thumbnail.isHidden = png == nil
+        attachmentSize.isHidden = png == nil
+        attachmentSize.stringValue = png.map {
+            "PNG · " + ByteCountFormatter.string(fromByteCount: Int64($0.count), countStyle: .file)
+        } ?? ""
+        captureButton.title = png == nil ? "Capture Player Window" : "Retake"
+        captureButton.toolTip = "Capture Player Window"
         remove.isHidden = png == nil
     }
 
@@ -226,10 +240,13 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             return
         }
         setScreenshot(png)
-        status.stringValue = "Player window screenshot attached."
+        status.stringValue = attachedMessage
     }
 
-    @objc private func removeScreenshot() { setScreenshot(nil) }
+    @objc private func removeScreenshot() {
+        setScreenshot(nil)
+        if status.stringValue == attachedMessage { status.stringValue = "Screenshot removed." }
+    }
 
     @objc private func close() {
         guard !sending else { return }

@@ -47,8 +47,11 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
         self.canCancel = canCancel
 
         titleLabel.stringValue = title
-        let fileName = URL(fileURLWithPath: targetPath).lastPathComponent
-        destinationLabel.stringValue = fileName
+        let file = URL(fileURLWithPath: targetPath)
+        titleLabel.toolTip = title
+        titleLabel.isHidden = title.isEmpty || title == file.lastPathComponent ||
+            title == file.deletingPathExtension().lastPathComponent
+        destinationLabel.stringValue = file.lastPathComponent
         destinationLabel.toolTip = targetPath
         stageLabel.stringValue = stage
         cancelButton.isEnabled = canCancel
@@ -117,11 +120,9 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
     private func relayoutHeight() {
         guard let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
-        let targetHeight = max(154, ceil(content.fittingSize.height))
-        var frame = window.frame
-        if abs(frame.height - targetHeight) > 1 {
-            frame.size.height = targetHeight
-            window.setFrame(frame, display: true)
+        let targetHeight = max(134, ceil(content.fittingSize.height))
+        if abs(content.frame.height - targetHeight) > 1 {
+            window.setContentSize(NSSize(width: content.frame.width, height: targetHeight))
         }
     }
 
@@ -135,26 +136,28 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
             window.appearance = hostWindow.effectiveAppearance
         }
 
-        let root = PlayerCanvas()
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         window.contentView = root
 
         let header = PlayerSheet.heading(headingLabel, symbol: "arrow.down.circle", in: window)
+        window.backgroundColor = SettingsStyle.canvas
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        titleLabel.textColor = .labelColor
+        titleLabel.font = .systemFont(ofSize: 12)
+        titleLabel.textColor = .secondaryLabelColor
         titleLabel.maximumNumberOfLines = 2
         titleLabel.preferredMaxLayoutWidth = 380
 
-        destinationLabel.font = .systemFont(ofSize: 12)
-        destinationLabel.textColor = .secondaryLabelColor
+        destinationLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        destinationLabel.textColor = .labelColor
         destinationLabel.lineBreakMode = .byTruncatingMiddle
         destinationLabel.maximumNumberOfLines = 1
         destinationLabel.setAccessibilityLabel("Destination file")
 
-        stageLabel.font = .systemFont(ofSize: 12)
+        stageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         stageLabel.textColor = .secondaryLabelColor
         stageLabel.lineBreakMode = .byTruncatingTail
         stageLabel.maximumNumberOfLines = 1
+        stageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         stageLabel.setAccessibilityLabel("Save progress status")
 
         progressBar.style = .bar
@@ -169,27 +172,21 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
         cancelButton.action = #selector(cancelClicked)
         cancelButton.setAccessibilityLabel("Cancel save video")
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actions = NSStackView(views: [spacer, cancelButton])
-        actions.orientation = .horizontal
-        actions.alignment = .centerY
+        let actions = SettingsStyle.row([stageLabel], control: cancelButton)
 
         let stack = NSStackView(views: [
             header,
-            titleLabel,
             destinationLabel,
+            titleLabel,
             progressBar,
-            stageLabel,
             actions,
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.setCustomSpacing(4, after: header)
-        stack.setCustomSpacing(2, after: titleLabel)
-        stack.setCustomSpacing(10, after: destinationLabel)
-        stack.setCustomSpacing(4, after: progressBar)
+        stack.setCustomSpacing(14, after: header)
+        stack.setCustomSpacing(4, after: destinationLabel)
+        stack.setCustomSpacing(6, after: progressBar)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
 
@@ -200,7 +197,6 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             titleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             destinationLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            stageLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])

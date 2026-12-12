@@ -69,10 +69,6 @@ final class PictureSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = SettingsStyle.group()
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
         hardwareSwitch.target = self
         hardwareSwitch.action = #selector(hardwareChanged)
         hardwareSwitch.setAccessibilityLabel("Hardware decode")
@@ -89,14 +85,10 @@ final class PictureSettingsPane: NSView {
         hdrLabel.setAccessibilityLabel("HDR handling and source")
         problemLabel.textColor = PaletteRole.danger.color
 
-        let title = SettingsStyle.heading("Picture")
-        let hardware = NSStackView(views: [pictureColumn([pictureLabel("Hardware decode"), decoderLabel]),
-                                          hardwareSwitch])
-        hardware.alignment = .centerY
-        hardware.distribution = .equalSpacing
-        hardwareSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let hdr = pictureColumn([pictureLabel("HDR handling"), hdrLabel])
-        var rows: [NSView] = [title, hardware, hdr]
+        let hardware = SettingsStyle.row([pictureLabel("Hardware decode"), decoderLabel], control: hardwareSwitch)
+        let decode = SettingsStyle.form([hardware, SettingsStyle.divider(), pictureColumn([pictureLabel("HDR handling"), hdrLabel])])
+        let title = SettingsStyle.row([SettingsStyle.heading("Picture")], control: geometryButton)
+        var rows: [NSView] = [title]
         for adjustment in PictureAdjustment.allCases {
             let row = PictureAdjustmentRow(adjustment)
             row.onEdit = { [weak self] value in
@@ -105,26 +97,8 @@ final class PictureSettingsPane: NSView {
             adjustmentRows[adjustment] = row
             rows.append(row)
         }
-        rows.append(contentsOf: [pictureColumn([geometryButton]), problemLabel])
-        let stack = pictureColumn(rows)
-        stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 17, right: 17)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        let tuning = SettingsStyle.form(rows)
+        SettingsStyle.column([tuning, decode, problemLabel], in: self)
     }
 }
 
@@ -136,9 +110,10 @@ final class PictureAdjustmentRow: NSStackView {
 
     init(_ adjustment: PictureAdjustment) {
         super.init(frame: .zero)
-        orientation = .vertical
-        alignment = .leading
-        spacing = 2
+        orientation = .horizontal
+        alignment = .centerY
+        distribution = .fill
+        spacing = 10
         slider.target = self
         slider.action = #selector(pictureSliderChanged)
         slider.isContinuous = false
@@ -150,12 +125,17 @@ final class PictureAdjustmentRow: NSStackView {
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         valueLabel.textColor = .secondaryLabelColor
         valueLabel.alignment = .right
-        let heading = NSStackView(views: [pictureLabel(adjustment.label), NSView(), valueLabel, reset])
-        heading.alignment = .centerY
-        addArrangedSubview(heading)
-        addArrangedSubview(slider)
-        heading.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
-        slider.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        let name = pictureLabel(adjustment.label)
+        name.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        valueLabel.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        reset.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)
+        reset.imagePosition = .imageOnly
+        reset.isBordered = false
+        reset.toolTip = "Reset \(adjustment.rawValue)"
+        reset.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        reset.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        for item in [name, slider, valueLabel, reset] as [NSView] { addArrangedSubview(item) }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(_:)") }

@@ -105,13 +105,9 @@ final class KaraokeServiceSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = SettingsStyle.group()
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
         let title = SettingsStyle.heading("Karaoke Service")
         let intro = makeLabel(
-            "Karaoke sends an audio file to your own stem separation service and plays the instrumental back. Enter the service address; a token is needed outside a network the service trusts.",
+            "Karaoke sends audio to your service to separate the vocals. A token is required outside a trusted network.",
             muted: true
         )
 
@@ -171,7 +167,8 @@ final class KaraokeServiceSettingsPane: NSView {
             button.action = action
             button.setAccessibilityLabel(label)
         }
-        let actions = NSStackView(views: [saveButton, testButton, removeTokenButton, NSView()])
+        saveButton.bezelColor = .controlAccentColor
+        let actions = NSStackView(views: [removeTokenButton, NSView(), testButton, saveButton])
         actions.alignment = .centerY
         actions.spacing = 10
 
@@ -180,27 +177,7 @@ final class KaraokeServiceSettingsPane: NSView {
         problemLabel.isHidden = true
 
         let sections: [NSView] = [title, intro, urlRow, tokenRow, statusRow, actions, problemLabel]
-        let stack = NSStackView(views: sections)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for section in sections {
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        SettingsStyle.column([SettingsStyle.form(sections)], in: self)
     }
 
     private func fieldRow(_ title: String, detail: String, field: NSTextField) -> NSStackView {

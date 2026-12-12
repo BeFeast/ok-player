@@ -5,6 +5,27 @@ import XCTest
 final class MediaInformationTests: XCTestCase {
     static let fixtures = ["media_information/query.json", "media_information/reply.json"]
 
+    func testHeadlinesKeepDuplicateTagsAndPartialMeasurementsInTheirOwnSections() {
+        let tag = MediaInfoSheet.Row(label: "Resolution", value: "custom tag", highlight: false)
+        let resolution = MediaInfoSheet.Row(label: "Resolution", value: "640 x 360", highlight: false)
+        let hdr = MediaInfoSheet.Row(label: "Dynamic Range", value: "HDR", highlight: true)
+        let duration = MediaInfoSheet.Row(label: "Duration", value: "00:45", highlight: false)
+        let streams = MediaReadings([
+            .init(title: "Tags", rows: [tag, tag]),
+            .init(title: "File", rows: [duration]),
+            .init(title: "Video", rows: [resolution, hdr]),
+        ], tab: .streams)
+        XCTAssertEqual(streams.headline, [resolution, duration])
+        XCTAssertEqual(streams.details, [.init(title: "Tags", rows: [tag, tag]),
+                                          .init(title: "Video", rows: [hdr])])
+
+        let dropped = MediaInfoSheet.Row(label: "Dropped Frames", value: "0", highlight: false)
+        let stats = MediaReadings([.init(title: "Live · Performance", rows: [dropped])], tab: .stats)
+        XCTAssertEqual(stats.headline, [dropped])
+        XCTAssertTrue(stats.details.isEmpty)
+        XCTAssertTrue(MediaReadings([], tab: .stats).headline.isEmpty)
+    }
+
     func testSharedMediaInformationDocuments() throws {
         let query = QueryEnvelope(query: .mediaInformation(appBuild: "1.4.0 (abc1234)", platform: "macOS / libmpv"))
         XCTAssertEqual(try GoldenFixtures.decode(QueryEnvelope.self, Self.fixtures[0]), query)

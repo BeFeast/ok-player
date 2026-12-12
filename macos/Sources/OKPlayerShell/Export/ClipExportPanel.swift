@@ -1,6 +1,59 @@
 import AppKit
 import UniformTypeIdentifiers
 
+/// A read-only ruler. The session owns time parsing and range validation.
+private final class ClipRangeRuler: NSView {
+    private var selection: ClosedRange<CGFloat>?
+
+    func update(_ view: ClipExportView) {
+        defer {
+            setAccessibilityElement(selection != nil)
+            needsDisplay = true
+        }
+        selection = nil
+        setAccessibilityValue(nil)
+        guard view.sourceEligible, let duration = view.sourceDuration, duration.isFinite, duration > 0 else {
+            isHidden = true
+            return
+        }
+        // Keep the time fields still while the user edits an incomplete value.
+        isHidden = false
+        let active = view.job.state.isActive
+        guard active || view.rangeReady,
+              let start = active ? view.job.requestedStartSeconds : view.evaluatedStartSeconds,
+              let end = active ? view.job.requestedEndSeconds : view.evaluatedEndSeconds,
+              start >= 0, start < end, end <= duration else { return }
+        selection = CGFloat(start / duration)...CGFloat(end / duration)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Selected clip range")
+        setAccessibilityValue(String(format: "%.2f to %.2f of %.2f seconds", start, end, duration))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = bounds.insetBy(dx: 2, dy: 4)
+        guard track.width > 0 else { return }
+        NSColor.labelColor.withAlphaComponent(0.07).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 5, yRadius: 5).fill()
+        if let selection {
+            let left = track.minX + track.width * selection.lowerBound
+            let right = track.minX + track.width * selection.upperBound
+            NSColor.controlAccentColor.withAlphaComponent(0.30).setFill()
+            NSRect(x: left, y: track.minY, width: right - left, height: track.height).fill()
+            NSColor.controlAccentColor.setFill()
+            for x in [left, right] {
+                let marker = NSRect(x: x - 1.5, y: 0, width: 3, height: bounds.height)
+                NSBezierPath(roundedRect: marker, xRadius: 1.5, yRadius: 1.5).fill()
+            }
+        }
+        NSColor.labelColor.withAlphaComponent(0.3).setFill()
+        for index in 1..<50 {
+            let x = track.minX + track.width * CGFloat(index) / 50
+            let height: CGFloat = index.isMultiple(of: 5) ? 12 : 5
+            NSRect(x: x.rounded(), y: track.midY - height / 2, width: 1, height: height).fill()
+        }
+    }
+}
+
 /// Native modal sheet for File > Export clip/GIF…
 ///
 /// Eligibility, timecode parsing, duration limits, suggested output naming, FFmpeg
@@ -17,6 +70,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         defer: false
     )
     let subtitleLabel = NSTextField(labelWithString: "")
+    private let ruler = ClipRangeRuler()
     let startField = NSTextField()
     let endField = NSTextField()
     let useAbLoopButton = NSButton(title: "Use A–B Loop", target: nil, action: nil)
@@ -259,14 +313,16 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let activeJob = view.job.state.isActive
 
         let title = view.sourceTitle ?? "No media"
-        if let duration = view.sourceDuration {
-            let minutes = Int(duration) / 60
-            let seconds = Int(duration) % 60
+        if let duration = view.sourceDuration, let total = Int(exactly: duration.rounded(.down)), total > 0 {
+            let minutes = total / 60
+            let seconds = total % 60
             subtitleLabel.stringValue = String(format: "%@ · %02d:%02d", title, minutes, seconds)
         } else {
             subtitleLabel.stringValue = title
         }
 
+        subtitleLabel.toolTip = subtitleLabel.stringValue
+        ruler.update(view)
         let controlsEnabled = effectiveEligible && !activeJob
         startField.isEnabled = controlsEnabled
         endField.isEnabled = controlsEnabled
@@ -383,10 +439,8 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         content.layoutSubtreeIfNeeded()
         let fitting = content.fittingSize
         let targetHeight = max(210, ceil(fitting.height))
-        var frame = window.frame
-        if abs(frame.height - targetHeight) > 1 {
-            frame.size.height = targetHeight
-            window.setFrame(frame, display: true)
+        if abs(content.frame.height - targetHeight) > 1 {
+            window.setContentSize(NSSize(width: content.frame.width, height: targetHeight))
         }
     }
 
@@ -398,11 +452,12 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         window.isReleasedWhenClosed = false
 
-        let root = PlayerCanvas()
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         window.contentView = root
 
         let titleLabel = NSTextField(labelWithString: "Export Clip")
         let header = PlayerSheet.heading(titleLabel, symbol: "scissors", in: window)
+        window.backgroundColor = SettingsStyle.canvas
 
         subtitleLabel.font = .systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabelColor
@@ -413,7 +468,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         startHeading.font = .systemFont(ofSize: 12, weight: .medium)
         startHeading.textColor = .secondaryLabelColor
 
-        startField.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        startField.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         startField.alignment = .center
         startField.bezelStyle = .roundedBezel
         startField.usesSingleLineMode = true
@@ -431,7 +486,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         endHeading.font = .systemFont(ofSize: 12, weight: .medium)
         endHeading.textColor = .secondaryLabelColor
 
-        endField.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        endField.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         endField.alignment = .center
         endField.bezelStyle = .roundedBezel
         endField.usesSingleLineMode = true
@@ -446,14 +501,16 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         endCol.spacing = 4
 
         useAbLoopButton.bezelStyle = .rounded
-        useAbLoopButton.controlSize = .small
         useAbLoopButton.target = self
         useAbLoopButton.action = #selector(useAbLoopClicked)
 
         let rangeRow = NSStackView(views: [startCol, endCol, useAbLoopButton])
         rangeRow.orientation = .horizontal
+        rangeRow.distribution = .fill
         rangeRow.alignment = .bottom
         rangeRow.spacing = 12
+        useAbLoopButton.setContentHuggingPriority(.required, for: .horizontal)
+        let selection = SettingsStyle.form([ruler, rangeRow], spacing: 10)
 
         // Format row
         let formatHeading = NSTextField(labelWithString: "Format")
@@ -465,10 +522,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         formatControl.action = #selector(formatChanged)
         formatControl.setAccessibilityLabel("Export format")
 
-        let formatRow = NSStackView(views: [formatHeading, formatControl])
-        formatRow.orientation = .horizontal
-        formatRow.alignment = .centerY
-        formatRow.spacing = 12
+        let formatRow = SettingsStyle.row([formatHeading], control: formatControl)
 
         rangeHintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         rangeHintLabel.textColor = .secondaryLabelColor
@@ -507,7 +561,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             header,
             subtitleLabel,
             bannerContainer,
-            rangeRow,
+            selection,
             formatRow,
             rangeHintLabel,
             progressContainer,
@@ -527,8 +581,13 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
             subtitleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            startField.widthAnchor.constraint(equalToConstant: 112),
-            endField.widthAnchor.constraint(equalToConstant: 112),
+            selection.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            ruler.heightAnchor.constraint(equalToConstant: 30),
+            startCol.widthAnchor.constraint(equalTo: endCol.widthAnchor),
+            startField.widthAnchor.constraint(equalTo: startCol.widthAnchor),
+            endField.widthAnchor.constraint(equalTo: endCol.widthAnchor),
+            formatRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            rangeHintLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             bannerContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             progressContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),

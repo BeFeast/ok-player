@@ -1,20 +1,53 @@
 import AppKit
 
 enum SettingsStyle {
-    static func group() -> PalettePanel {
-        PalettePanel(fill: .controlBackgroundColor, border: NSColor.labelColor.withAlphaComponent(0.08), radius: 12)
+    // The backdrop is quieter than both the selected sidebar item and the forms.
+    // Resolve both colours in the window (Light can override a dark desktop).
+    static let canvas = NSColor(name: nil) { appearance in
+        .fromSRGB(appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0x191A1D : 0xF6F7F9)
     }
 
-    static func heading(_ title: String, size: CGFloat = 13) -> NSTextField {
+    static func group() -> PalettePanel {
+        let paper = NSColor(name: nil) { appearance in
+            .fromSRGB(appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0x26272B : 0xFFFFFF)
+        }
+        return PalettePanel(fill: paper, border: NSColor.labelColor.withAlphaComponent(0.075), radius: 15)
+    }
+
+    static func heading(_ title: String, size: CGFloat = 15) -> NSTextField {
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: size, weight: .semibold)
         label.textColor = .labelColor
         return label
     }
 
+    static func column(_ rows: [NSView], in parent: NSView, inset: CGFloat = 0,
+                       spacing: CGFloat = 14) {
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = spacing
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        parent.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset),
+            stack.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset),
+            stack.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset),
+            stack.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset),
+        ])
+        for row in rows { row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+    }
+
+    static func form(_ rows: [NSView], spacing: CGFloat = 14) -> NSView {
+        let panel = group()
+        column(rows, in: panel, inset: 17, spacing: spacing)
+        return panel
+    }
+
     static func divider() -> NSBox {
         let line = NSBox()
         line.boxType = .separator
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return line
     }
 
@@ -24,7 +57,10 @@ enum SettingsStyle {
         let text = NSStackView(views: labels)
         text.orientation = .vertical
         text.alignment = .leading
-        text.spacing = 3
+        text.spacing = 4
+        if let main = labels.first as? NSTextField, main.font?.pointSize == 13 {
+            main.font = .systemFont(ofSize: 13, weight: .medium)
+        }
         for label in labels {
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             label.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
@@ -46,6 +82,8 @@ enum SettingsStyle {
 final class SettingsRailButton: NSButton {
     let page: SettingsPage
     private let symbol: NSImage?
+    private var pointerArea: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
 
     init(destination: SettingsDestination, label: String) {
         page = destination.id
@@ -56,34 +94,57 @@ final class SettingsRailButton: NSButton {
         isBordered = false
         focusRingType = .exterior
         setAccessibilityRole(.radioButton)
-        heightAnchor.constraint(equalToConstant: 32).isActive = true
+        setAccessibilityLabel(label)
+        heightAnchor.constraint(equalToConstant: page == .about ? 38 : 31).isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(destination:label:)") }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerArea { removeTrackingArea(pointerArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        pointerArea = area
+        addTrackingArea(area)
+        hovered = false
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
     override func draw(_ dirtyRect: NSRect) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let selected = state == .on
-            if selected || isHighlighted {
-                (selected ? NSColor.selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor).setFill()
-                NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+            if selected || isHighlighted || hovered {
+                let fill = selected ? NSColor.controlAccentColor.withAlphaComponent(0.18)
+                                    : NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.12 : 0.055)
+                let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+                fill.setFill()
+                shape.fill()
+                if selected && NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                    NSColor.controlAccentColor.setStroke()
+                    shape.stroke()
+                }
             }
-            let color: NSColor = selected ? .alternateSelectedControlTextColor : .labelColor
-            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [selected ? color : .secondaryLabelColor]))
+            let color = NSColor.labelColor
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: selected ? .semibold : .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [selected ? .controlAccentColor : page.tint]))
             if let glyph = symbol?.withSymbolConfiguration(config) {
-                let origin = NSPoint(x: 19 - glyph.size.width / 2, y: bounds.midY - glyph.size.height / 2)
+                let origin = NSPoint(x: 21 - glyph.size.width / 2, y: bounds.midY - glyph.size.height / 2)
                 glyph.draw(in: NSRect(origin: origin, size: glyph.size), from: .zero, operation: .sourceOver,
                            fraction: 1, respectFlipped: true, hints: nil)
             }
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
             let text = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: selected ? .medium : .regular),
+                .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .regular),
                 .foregroundColor: color, .paragraphStyle: paragraph
             ])
-            text.draw(in: NSRect(x: 36, y: bounds.midY - text.size().height / 2,
-                                 width: max(0, bounds.width - 46), height: text.size().height))
+            text.draw(in: NSRect(x: 39, y: bounds.midY - text.size().height / 2,
+                                 width: max(0, bounds.width - 47), height: text.size().height))
         }
     }
 
@@ -142,15 +203,15 @@ final class SettingsScrollView: NSScrollView {
     }
 }
 
-/// Two focusable previews share one selection. A legacy dark profile has no
-/// selected button until the user explicitly chooses Light or Auto.
+/// The command, saved profile and preview buttons share one set of values.
 final class SettingsThemePicker: NSControl {
-    private let choices = [NSButton(title: "Light", target: nil, action: nil),
-                           NSButton(title: "Auto", target: nil, action: nil)]
-    var selectedSegment = -1 {
+    let choices = AppearanceTheme.allCases.map {
+        NSButton(title: $0.rawValue.capitalized, target: nil, action: nil)
+    }
+    var selection: AppearanceTheme = .auto {
         didSet {
-            for (index, button) in choices.enumerated() {
-                button.state = index == selectedSegment ? .on : .off
+            for (theme, button) in zip(AppearanceTheme.allCases, choices) {
+                button.state = theme == selection ? .on : .off
             }
         }
     }
@@ -158,8 +219,8 @@ final class SettingsThemePicker: NSControl {
     init() {
         super.init(frame: .zero)
         setAccessibilityElement(false)
-        let previewWidth: CGFloat = 102
-        for (index, button) in choices.enumerated() {
+        let previewWidth: CGFloat = 68
+        for (theme, button) in zip(AppearanceTheme.allCases, choices) {
             button.target = self
             button.action = #selector(choose(_:))
             button.isBordered = false
@@ -168,14 +229,14 @@ final class SettingsThemePicker: NSControl {
             button.setAccessibilityRole(.radioButton)
             button.setAccessibilityLabel(button.title)
             button.imagePosition = .imageAbove
-            button.image = Self.preview(auto: index == 1, selected: false)
-            button.alternateImage = Self.preview(auto: index == 1, selected: true)
+            button.image = Self.preview(theme, selected: false)
+            button.alternateImage = Self.preview(theme, selected: true)
             button.font = .systemFont(ofSize: 12)
             button.widthAnchor.constraint(equalToConstant: previewWidth).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 88).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 72).isActive = true
         }
         let row = NSStackView(views: choices)
-        row.spacing = 10
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
         // NSControl has no intrinsic width here. Without this constraint the
@@ -194,45 +255,33 @@ final class SettingsThemePicker: NSControl {
 
     @objc private func choose(_ sender: NSButton) {
         guard let index = choices.firstIndex(of: sender) else { return }
-        selectedSegment = index
+        selection = AppearanceTheme.allCases[index]
         if let action { sendAction(action, to: target) }
     }
 
-    /// A miniature of Continue watching. Auto shows the same shelf split across
-    /// both appearances, without reading any titles or frames from history.
-    private static func preview(auto: Bool, selected: Bool) -> NSImage {
-        NSImage(size: NSSize(width: 98, height: 66), flipped: true) { bounds in
-            let window = NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 5), xRadius: 6, yRadius: 6)
-            for dark in (auto ? [false, true] : [false]) {
-                NSGraphicsContext.saveGraphicsState()
-                if dark { NSBezierPath(rect: bounds.divided(atDistance: 49, from: .maxXEdge).slice).addClip() }
-                NSColor.fromSRGB(dark ? PaletteRole.canvas.srgb.dark : PaletteRole.canvas.srgb.light).setFill()
-                window.fill()
-                let ink = NSColor.fromSRGB(dark ? PaletteRole.text.srgb.dark : PaletteRole.text.srgb.light)
-                ink.withAlphaComponent(0.35).setFill()
-                for x: CGFloat in [10, 14, 18] {
-                    NSBezierPath(ovalIn: NSRect(x: x, y: 10, width: 2, height: 2)).fill()
-                }
-                ink.withAlphaComponent(0.7).setFill()
-                let lines: [(CGFloat, CGFloat, CGFloat)] = [(12, 17, 32), (12, 49, 23), (74, 27, 12), (74, 40, 9)]
-                for (x, y, width) in lines {
-                    NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: 2), xRadius: 1, yRadius: 1).fill()
-                }
-                let gradient = NSGradient(starting: .fromSRGB(0x3271CA), ending: .fromSRGB(0x8BC7EE))
-                for rect in [NSRect(x: 12, y: 23, width: 40, height: 23),
-                             NSRect(x: 56, y: 23, width: 15, height: 10),
-                             NSRect(x: 56, y: 36, width: 15, height: 10)] {
-                    gradient?.draw(in: NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2), angle: 45)
-                }
-                NSGraphicsContext.restoreGraphicsState()
+    private static func preview(_ theme: AppearanceTheme, selected: Bool) -> NSImage {
+        NSImage(size: NSSize(width: 64, height: 48), flipped: true) { bounds in
+            let well = NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 4), xRadius: 10, yRadius: 10)
+            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+            well.fill()
+            let symbol: String
+            let tint: NSColor
+            switch theme {
+            case .light: symbol = "sun.max.fill"; tint = .systemOrange
+            case .dark: symbol = "moon.stars.fill"; tint = .systemIndigo
+            case .auto: symbol = "circle.lefthalf.filled"; tint = .labelColor
             }
-            NSColor.separatorColor.setStroke()
-            window.stroke()
+            let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [tint]))
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+                let origin = NSPoint(x: bounds.midX - image.size.width / 2, y: bounds.midY - image.size.height / 2)
+                image.draw(in: NSRect(origin: origin, size: image.size), from: .zero,
+                           operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
             if selected {
                 NSColor.controlAccentColor.setStroke()
-                let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 9, yRadius: 9)
-                ring.lineWidth = 2.5
-                ring.stroke()
+                well.lineWidth = 2
+                well.stroke()
             }
             return true
         }

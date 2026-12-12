@@ -180,26 +180,21 @@ final class AudioSettingsPane: NSView {
 
         let delayControls = NSStackView(views: [delayField, label("ms", muted: true), applyDelay, resetDelay])
         delayControls.alignment = .centerY
+        delayControls.distribution = .fill
+        delayControls.spacing = 6
         let current = card("Playback", [
             volumeRow("Current volume", volumeSlider, volumeLabel),
             controlRow("Audio delay", "Remembered for the current file.", delayControls),
             controlRow("Loudness normalization", detailView: normalizationDetail, normalizationSwitch),
             controlRow("Downmix surround to stereo", "Mixes multichannel audio to stereo.", downmixSwitch),
         ])
-        let output = card("Output Device", [controlRow("Output", nil, devicePicker), outputLabel, deviceNote])
-        let tracks = card("Audio Tracks & Defaults", [
+        let output = card("Output", [controlRow("Device", detailView: outputLabel, devicePicker), deviceNote])
+        let tracks = card("Tracks and defaults", [
             controlRow("Current track", nil, trackPicker),
             controlRow("Preferred language", "ISO code, such as en or jpn. Applies to new files.", languageField),
             volumeRow("Starting volume", defaultVolumeSlider, defaultVolumeLabel),
         ])
-        let content = NSStackView(views: [current, output, tracks, problemLabel])
-        content.orientation = .vertical
-        content.alignment = .leading
-        content.spacing = 12
-        attach(content, to: self)
-        for row in content.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        }
+        SettingsStyle.column([output, current, tracks, problemLabel], in: self)
     }
 
     private func bind(_ control: NSControl, _ action: Selector, label: String) {
@@ -219,40 +214,23 @@ final class AudioSettingsPane: NSView {
     }
 
     private func volumeRow(_ title: String, _ slider: NSSlider, _ value: NSTextField) -> NSView {
-        let row = NSStackView(views: [label(title), NSView(), slider, value])
+        let caption = label(title)
+        caption.widthAnchor.constraint(equalToConstant: 116).isActive = true
+        let row = NSStackView(views: [caption, slider, value])
         row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 12
+        value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         value.alignment = .right
         value.widthAnchor.constraint(equalToConstant: 40).isActive = true
-        slider.widthAnchor.constraint(equalToConstant: 132).isActive = true
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
         slider.isContinuous = false
         slider.toolTip = "Above 100% boosts the signal"
         return row
     }
 
     private func card(_ title: String, _ rows: [NSView]) -> NSView {
-        let panel = SettingsStyle.group()
-        let heading = SettingsStyle.heading(title)
-        let stack = NSStackView(views: [heading] + rows)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 13, left: 17, bottom: 13, right: 17)
-        attach(stack, to: panel)
-        for row in stack.arrangedSubviews {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
-        return panel
-    }
-
-    private func attach(_ child: NSView, to parent: NSView) {
-        child.translatesAutoresizingMaskIntoConstraints = false
-        parent.addSubview(child)
-        NSLayoutConstraint.activate([
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-            child.topAnchor.constraint(equalTo: parent.topAnchor),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
-        ])
+        SettingsStyle.form([SettingsStyle.heading(title)] + rows)
     }
 
     private func label(_ text: String, muted: Bool = false) -> NSTextField {

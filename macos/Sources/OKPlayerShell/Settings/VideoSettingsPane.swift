@@ -75,10 +75,6 @@ final class VideoSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = SettingsStyle.group()
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
         let title = SettingsStyle.heading("Screenshots")
 
         formatControl.target = self
@@ -139,27 +135,7 @@ final class VideoSettingsPane: NSView {
         folderRow.alignment = .centerY
 
         let rows: [NSView] = [title, formatRow, folderRow, feedbackLabel, problemLabel]
-        let stack = NSStackView(views: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 18
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        SettingsStyle.column([SettingsStyle.form(rows)], in: self)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,

@@ -118,16 +118,17 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         case nil, .idle: placeholder = "Open media to view its information."
         default: placeholder = empty ?? "No \(model.tab.title.lowercased()) available."
         }
-        let content = MediaInformationContent(generation: presentation?.generation, sections: sections,
+        let content = MediaInformationContent(generation: presentation?.generation,
+                                              readings: MediaReadings(sections, tab: model.tab),
                                               tracks: tracks, placeholder: placeholder)
         if model.content != content { model.content = content }
     }
 
     private func build() {
-        let root = PalettePanel(fill: .windowBackgroundColor, border: .clear, radius: 0)
+        let root = PalettePanel(fill: SettingsStyle.canvas, border: .clear, radius: 0)
         contentView = root
-        backgroundColor = .windowBackgroundColor
-        sourceLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        backgroundColor = SettingsStyle.canvas
+        sourceLabel.font = .systemFont(ofSize: 18, weight: .semibold)
         sourceLabel.textColor = .labelColor
         sourceLabel.lineBreakMode = .byTruncatingMiddle
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -195,9 +196,38 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     }
 }
 
+/// Pull a few readings out of the session's table without reformatting their
+/// values. Match both section and row so a file tag cannot become a diagnostic.
+struct MediaReadings: Equatable {
+    var headline: [MediaInfoSheet.Row] = []
+    var details: [MediaInfoSheet.Section]
+
+    init(_ sections: [MediaInfoSheet.Section], tab: MediaInformationTab) {
+        let candidates = tab == .streams
+            ? [("Video", "Resolution"), ("Video", "Container FPS"), ("Video", "Bit Depth"),
+               ("File", "Duration"), ("File", "Size"), ("File", "Average Bitrate")]
+            : [("Live · Performance", "A/V Sync"), ("Live · Performance", "Dropped Frames"),
+               ("Display · Output", "Presented FPS"), ("Display · Output", "Display FPS"),
+               ("Live · Performance", "Cache")]
+        details = sections
+        for (title, label) in candidates {
+            guard let index = details.firstIndex(where: { $0.title == title }) else { continue }
+            var rows = details[index].rows
+            guard let match = rows.firstIndex(where: { $0.label == label }) else { continue }
+            headline.append(rows.remove(at: match))
+            if rows.isEmpty {
+                details.remove(at: index)
+            } else {
+                details[index] = .init(title: title, rows: rows)
+            }
+            if headline.count == 3 { break }
+        }
+    }
+}
+
 private struct MediaInformationContent: Equatable {
     var generation: UInt64?
-    var sections: [MediaInfoSheet.Section] = []
+    var readings = MediaReadings([], tab: .streams)
     var tracks: [MediaInfoSheet.TrackGroup] = []
     var placeholder = "Open media to view its information."
 }
@@ -211,41 +241,48 @@ private struct MediaInformationBody: View {
     @ObservedObject var model: MediaInformationModel
 
     var body: some View {
+        let readings = model.content.readings
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if model.content.sections.isEmpty && model.content.tracks.isEmpty {
+            VStack(alignment: .leading, spacing: 18) {
+                if !readings.headline.isEmpty {
+                    summary(readings.headline)
+                } else if readings.details.isEmpty && model.content.tracks.isEmpty {
                     Text(model.content.placeholder)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
                 }
-                ForEach(model.content.sections, id: \.title) { section in
-                    card(section.title) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 20, alignment: .topLeading)],
-                                  alignment: .leading, spacing: 8) {
-                            ForEach(section.rows, id: \.label) { row in
-                                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                    Text(row.label).foregroundStyle(Color.secondary)
-                                        .frame(width: 106, alignment: .leading)
-                                    Text(row.value)
-                                        .fontWeight(row.highlight ? .semibold : .regular)
-                                        .foregroundStyle(row.highlight ? Color.accentColor : Color.primary)
-                                        .monospacedDigit()
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .accessibilityElement(children: .combine)
+                ForEach(Array(readings.details.enumerated()), id: \.offset) { index, section in
+                    if index > 0 { Divider() }
+                    heading(section.title, symbol: symbol(for: section.title))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 284), spacing: 24, alignment: .topLeading)],
+                              alignment: .leading, spacing: 9) {
+                        ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(row.label).foregroundStyle(.secondary)
+                                    .frame(width: 111, alignment: .leading)
+                                Text(row.value)
+                                    .fontWeight(row.highlight ? .semibold : .medium)
+                                    .foregroundStyle(row.highlight ? Color.accentColor : Color.primary)
+                                    .monospacedDigit()
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .font(.callout)
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
                 ForEach(model.content.tracks, id: \.title) { group in
-                    trackCard(group)
+                    Divider()
+                    heading(group.title, symbol: group.kind == .audio ? "waveform" : "captions.bubble")
+                    tracks(group)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 20)
         }
         .id(ScrollIdentity(generation: model.content.generation, tab: model.tab))
     }
@@ -255,47 +292,74 @@ private struct MediaInformationBody: View {
         let tab: MediaInformationTab
     }
 
-    private func trackCard(_ group: MediaInfoSheet.TrackGroup) -> some View {
-        card(group.title) {
-            // External tracks share the `ext` label, so rows are identified by position.
+    private func summary(_ rows: [MediaInfoSheet.Row]) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                if index > 0 { Divider() }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(row.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text(row.value)
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.68)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(16)
+        .background(LinearGradient(colors: [Color.accentColor.opacity(0.14), Color.accentColor.opacity(0.055)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private func symbol(for section: String) -> String {
+        switch section {
+        case "File": "doc"
+        case "Video": "film"
+        case "Tags": "tag"
+        case "Decode · Render": "cpu"
+        case "Live · Performance": "waveform.path.ecg"
+        case "Display · Output": "display"
+        default: "info.circle"
+        }
+    }
+
+    private func heading(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 15, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, -6)
+    }
+
+    private func tracks(_ group: MediaInfoSheet.TrackGroup) -> some View {
+        VStack(spacing: 2) {
+            // External tracks share the same label.
             ForEach(Array(group.tracks.enumerated()), id: \.offset) { _, track in
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    Text(track.idLabel).monospacedDigit()
-                        .foregroundStyle(Color.secondary)
+                HStack(spacing: 12) {
+                    Text(track.idLabel).font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .frame(width: 44, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(track.title).fontWeight(track.selected ? .semibold : .regular)
                         if !track.detail.isEmpty {
-                            Text(track.detail).font(.caption)
-                                .foregroundStyle(Color.secondary)
+                            Text(track.detail).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 8)
                     if let badge = track.badge {
-                        Label(badge, systemImage: "checkmark").font(.caption.weight(.medium))
+                        Label(badge, systemImage: "checkmark.circle.fill").font(.caption.weight(.semibold))
                             .foregroundStyle(Color.accentColor)
                             .fixedSize()
                     }
                 }
+                .padding(10)
+                .background(Color.accentColor.opacity(track.selected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 10))
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(track.selected ? .isSelected : [])
             }
-        }
-    }
-
-    private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.body.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Divider()
-            content().font(.callout).foregroundStyle(.primary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08))
-                .allowsHitTesting(false)
         }
     }
 }

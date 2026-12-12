@@ -16,6 +16,8 @@ final class SubtitlesSettingsPane: NSView {
     let positionControl = NSSegmentedControl(labels: ["Standard", "Raised"], trackingMode: .selectOne, target: nil, action: nil)
     let styleControl = NSSegmentedControl(labels: ["Default", "Bold", "Classic", "High contrast"], trackingMode: .selectOne, target: nil, action: nil)
     let presetHintLabel = NSTextField(wrappingLabelWithString: "")
+    let sample = SettingsScene()
+    private(set) var sections: [(String, NSView)] = []
 
     let defaultLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     let autoLoadSwitch = NSSwitch()
@@ -69,6 +71,7 @@ final class SubtitlesSettingsPane: NSView {
         isUpdating = true
         defer { isUpdating = false }
 
+        sample.preview(view)
         sizeControl.selectedSegment = Self.nearestIndex(value: view.scale, in: Self.sizeScales)
         positionControl.selectedSegment = view.position <= 95 ? 1 : 0
 
@@ -309,10 +312,11 @@ final class SubtitlesSettingsPane: NSView {
         feedbackLabel.textColor = PaletteRole.link.color
         feedbackLabel.isHidden = true
 
-        let presentationCard = makeCard([
-            SettingsStyle.heading("Presentation"),
+        sample.heightAnchor.constraint(equalToConstant: 136).isActive = true
+        let presentationCard = SettingsStyle.form([
+            sample,
             controlRow(
-                title: "Subtitle size",
+                title: "Size",
                 detail: "Applies now and to new videos.",
                 control: sizeControl
             ),
@@ -321,15 +325,11 @@ final class SubtitlesSettingsPane: NSView {
                 detail: "Raise subtitles above the bottom edge.",
                 control: positionControl
             ),
-            controlRow(
-                title: "Subtitle style",
-                detail: "Applies to text subtitles.",
-                control: styleControl
-            ),
+            SettingsStyle.row([makeLabel("Style")], control: styleControl),
             presetHintLabel,
         ])
 
-        let defaultsCard = makeCard([
+        let defaultsCard = SettingsStyle.form([
             SettingsStyle.heading("Language and loading"),
             controlRow(
                 title: "Preferred language",
@@ -351,7 +351,7 @@ final class SubtitlesSettingsPane: NSView {
         let secondaryRow = SettingsStyle.row([makeLabel("Secondary subtitle"), secondaryDetailLabel],
                                                control: secondaryPopUp)
 
-        let currentMediaCard = makeCard([
+        let currentMediaCard = SettingsStyle.form([
             SettingsStyle.heading("Current video"),
             controlRow(
                 title: "Primary subtitle",
@@ -371,28 +371,15 @@ final class SubtitlesSettingsPane: NSView {
             ),
         ])
 
-        let servicesCard = makeCard([
+        let servicesCard = SettingsStyle.form([
             SettingsStyle.heading("Subtitle services"),
             serviceRow(title: "Generate subtitles (Scribe)", detailLabel: scribeDetailLabel, badge: scribeBadgeLabel, button: scribeButton),
             serviceRow(title: "Search subtitles online", detailLabel: onlineDetailLabel, badge: onlineBadgeLabel, button: onlineButton),
         ])
 
-        let outer = NSStackView(views: [presentationCard, defaultsCard, currentMediaCard, servicesCard, problemLabel, feedbackLabel])
-        outer.translatesAutoresizingMaskIntoConstraints = false
-        outer.orientation = .vertical
-        outer.alignment = .leading
-        outer.spacing = 16
-        addSubview(outer)
-
-        NSLayoutConstraint.activate([
-            outer.leadingAnchor.constraint(equalTo: leadingAnchor),
-            outer.trailingAnchor.constraint(equalTo: trailingAnchor),
-            outer.topAnchor.constraint(equalTo: topAnchor),
-            outer.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-        for child in [presentationCard, defaultsCard, currentMediaCard, servicesCard, problemLabel, feedbackLabel] as [NSView] {
-            child.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
-        }
+        sections = [("Presentation", presentationCard), ("Language and loading", defaultsCard),
+                    ("Current video", currentMediaCard), ("Subtitle services", servicesCard)]
+        SettingsStyle.column(sections.map { $0.1 } + [problemLabel, feedbackLabel], in: self, spacing: 16)
     }
 
     private func serviceRow(title: String, detailLabel: NSTextField, badge: NSTextField, button: NSButton) -> NSView {
@@ -412,26 +399,5 @@ final class SubtitlesSettingsPane: NSView {
         label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
         label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
-    }
-
-    private func makeCard(_ rows: [NSView]) -> NSView {
-        let panel = SettingsStyle.group()
-        let stack = NSStackView(views: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 16
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
-        return panel
     }
 }

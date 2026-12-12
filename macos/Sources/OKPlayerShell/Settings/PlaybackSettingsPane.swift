@@ -83,10 +83,6 @@ final class PlaybackSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = SettingsStyle.group()
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
         resumeSwitch.target = self
         resumeSwitch.action = #selector(resumeChanged)
         resumeSwitch.setAccessibilityLabel("Resume playback")
@@ -136,12 +132,12 @@ final class PlaybackSettingsPane: NSView {
             control: autoAdvanceSwitch
         )
         let repeatRow = controlRow(
-            title: "Repeat default",
+            title: "Repeat",
             detail: "Applies to new folders and playlists.",
             control: repeatControl
         )
         let shuffleRow = controlRow(
-            title: "Shuffle default",
+            title: "Shuffle",
             detail: "Play items in random order without immediate repeats.",
             control: shuffleSwitch
         )
@@ -153,44 +149,39 @@ final class PlaybackSettingsPane: NSView {
         gaplessTrail.setContentCompressionResistancePriority(.required, for: .horizontal)
         let gaplessRow = SettingsStyle.row([makeLabel("Gapless playback"), gaplessDetailLabel], control: gaplessTrail)
 
-        let volumeTitle = NSTextField(labelWithString: "Default volume")
-        volumeTitle.font = .systemFont(ofSize: 13)
-        volumeTitle.textColor = .labelColor
+        let volumeTitle = SettingsStyle.heading("Default volume")
         volumeValueLabel.setContentHuggingPriority(.required, for: .horizontal)
         volumeValueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         let volumeHead = NSStackView(views: [volumeTitle, NSView(), volumeValueLabel])
         volumeHead.alignment = .centerY
         let volumeDetail = makeLabel("Used when a file has no saved volume.", muted: true)
-        let volumeRow = NSStackView(views: [volumeHead, volumeDetail, volumeSlider])
+        let quiet = NSImageView()
+        let loud = NSImageView()
+        quiet.image = NSImage(systemSymbolName: "speaker.fill", accessibilityDescription: nil)
+        loud.image = NSImage(systemSymbolName: "speaker.wave.3.fill", accessibilityDescription: nil)
+        for icon in [quiet, loud] {
+            icon.contentTintColor = .secondaryLabelColor
+            icon.setAccessibilityElement(false)
+        }
+        let track = NSStackView(views: [quiet, volumeSlider, loud])
+        track.alignment = .centerY
+        track.distribution = .fill
+        track.spacing = 10
+        let volumeRow = NSStackView(views: [volumeHead, volumeDetail, track])
         volumeRow.orientation = .vertical
         volumeRow.alignment = .leading
         volumeRow.spacing = 6
         volumeHead.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
-        volumeSlider.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
+        track.widthAnchor.constraint(equalTo: volumeRow.widthAnchor).isActive = true
 
-        let rows: [NSView] = [resumeRow, SettingsStyle.divider(), autoAdvanceRow, SettingsStyle.divider(),
-                              repeatRow, SettingsStyle.divider(), shuffleRow, SettingsStyle.divider(),
-                              gaplessRow, SettingsStyle.divider(), volumeRow, problemLabel]
-        let stack = NSStackView(views: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 11
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for row in rows {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        let continuation = SettingsStyle.form([
+            SettingsStyle.heading("Continue watching"), resumeRow, autoAdvanceRow,
+        ], spacing: 12)
+        let queue = SettingsStyle.form([
+            SettingsStyle.heading("Playlists"), repeatRow, shuffleRow, SettingsStyle.divider(), gaplessRow,
+        ], spacing: 12)
+        let volume = SettingsStyle.form([volumeRow])
+        SettingsStyle.column([continuation, queue, volume, problemLabel], in: self)
     }
 
     private func controlRow(title: String, detail: String, control: NSView) -> NSView {

@@ -38,6 +38,35 @@ final class ClipExportTests: XCTestCase {
     }
 
     @MainActor
+    func testClipRulerFollowsValidatedTimeRangeAndClearsOnEditAndSourceChange() throws {
+        _ = NSApplication.shared
+        var view = ClipExportView(sourceEligible: true, sourceDuration: 18, evaluatedStartSeconds: 2,
+                                  evaluatedEndSeconds: 5, rangeReady: true)
+        let panel = ClipExportPanel(initialView: view, queryView: { _, _, _ in view },
+                                    dispatchAction: { _ in .dismissed })
+        let root = try XCTUnwrap(panel.window.contentView)
+        root.layoutSubtreeIfNeeded()
+        func ruler(in item: NSView) -> NSView? {
+            if item.accessibilityLabel() == "Selected clip range" { return item }
+            return item.subviews.lazy.compactMap { ruler(in: $0) }.first
+        }
+        let indicator = try XCTUnwrap(ruler(in: root))
+        XCTAssertGreaterThan(indicator.bounds.width, 320)
+        XCTAssertEqual(indicator.accessibilityValue() as? String, "2.00 to 5.00 of 18.00 seconds")
+        view.rangeReady = false
+        panel.refreshFromSession()
+        XCTAssertNil(indicator.accessibilityValue())
+        XCTAssertFalse(indicator.isHidden)
+        view.rangeReady = true
+        view.evaluatedEndSeconds = 12
+        panel.refreshFromSession()
+        XCTAssertEqual(indicator.accessibilityValue() as? String, "2.00 to 12.00 of 18.00 seconds")
+        view.sourceEligible = false
+        panel.refreshFromSession()
+        XCTAssertTrue(indicator.isHidden)
+    }
+
+    @MainActor
     func testSavePanelUsesSuggestedFilenameAndFormatContentType() {
         _ = NSApplication.shared
         let mp4 = ClipExportPanel.makeSavePanel(

@@ -721,8 +721,9 @@ This is the heart of the product — Pillar 1 is "most elegant design." Mandate:
 - **Floating-control legibility recipe (must be resolved before broad overlay build):** the exact scrim + Acrylic recipe that guarantees OSC/popover/toast legibility over *arbitrary* video (very bright vs. very dark frames) is an open spike that **constrains the whole overlay system** — see §21 Q4. Until resolved, treat a soft scrim-behind-material as the working baseline.
 - **Layering discipline:** a 3-tier elevation system — (0) window/Mica base, (1) panels/cards, (2) floating overlays (OSC, menus, toasts). Depth from **shadow + a one-step material/tint shift**, Paste-style, never from stacking blurs.
 
-### 16.3 Theme — Light + Auto (dark via Auto) [MVP]
-- Ship **Light** and **Auto (follow system)**. Dark ships, reachable only via Auto (no standalone manual dark toggle in MVP). A manual three-way can be added later (§21 Q1).
+### 16.3 Theme
+- The MVP includes **Light** and **Auto (follow system)**, with dark appearance available through Auto.
+- The macOS redesign adds **Dark** as a third choice (§21 Q1). Light and Dark stay fixed when the desktop appearance changes. Auto continues to track macOS. The shared profile uses the existing `Light`, `Dark` and `Auto` values.
 - All theme controls live in the **Settings → Appearance** panel (§14 / 2.9).
 - **Design both light and dark fully** — Auto means dark *will* render most evenings; it is not second-class. Both equally polished.
 - Honor the **system accent** by default for the accent role (selection, active track fill, focus), with an override to OK Player's own accent. Accent is a *spice* — seekbar fill, active states, focus — not splashed across chrome.

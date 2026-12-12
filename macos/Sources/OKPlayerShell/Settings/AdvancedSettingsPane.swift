@@ -45,7 +45,8 @@ final class AdvancedSettingsPane: NSView {
         let scroll = NSScrollView()
         scroll.borderType = .bezelBorder
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 8
+        scroll.layer?.cornerRadius = 11
+        scroll.layer?.cornerCurve = .continuous
         scroll.layer?.masksToBounds = true
         scroll.hasVerticalScroller = true
         scroll.documentView = editor
@@ -53,7 +54,7 @@ final class AdvancedSettingsPane: NSView {
             editor.backgroundColor = PaletteRole.surface.color
             scroll.backgroundColor = PaletteRole.surface.color
         }
-        scroll.heightAnchor.constraint(equalToConstant: 168).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 200).isActive = true
 
         applyButton.target = self
         applyButton.action = #selector(applyClicked)
@@ -66,7 +67,8 @@ final class AdvancedSettingsPane: NSView {
         let controls = NSStackView(views: [NSView(), resetButton, applyButton])
         controls.spacing = 8
         let title = NSTextField(labelWithString: "mpv.conf")
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.font = .monospacedSystemFont(ofSize: 14, weight: .semibold)
+        applyButton.bezelColor = .controlAccentColor
         let help = NSTextField(wrappingLabelWithString:
             "Enter one key=value option per line. Debanding updates immediately. Other options take effect when you quit and reopen OK Player.")
         for label in [help, supportedLabel, lifecycle] {
