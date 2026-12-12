@@ -64,13 +64,28 @@ struct WelcomeView: View {
         VStack(spacing: 0) {
             GeometryReader { viewport in
                 ScrollView {
-                    shelf(compact: viewport.size.width < 480)
-                        .historyBounds("shelf")
-                        .frame(maxWidth: 680, alignment: .leading)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 27)
-                        // A minimum keeps the shelf centered until it needs to scroll.
-                        .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Continue watching")
+                                .font(.system(size: 30, weight: .semibold))
+                                .foregroundStyle(PaletteRole.text.swiftUI)
+                            Text("Pick up where you left off — or open something new.")
+                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .historyBounds("shelf-heading")
+                        .padding(.top, 27)
+                        // Center the cards and actions between the heading and footer.
+                        // In a short window the gaps collapse before the view scrolls.
+                        Spacer(minLength: 14)
+                        shelf(compact: viewport.size.width < 480)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .historyBounds("shelf")
+                        Spacer(minLength: 14)
+                    }
+                    .frame(maxWidth: 680, minHeight: viewport.size.height, alignment: .topLeading)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity)
                 }
             }
             HistoryFooter(privateSession: model.privateSession, returnsToWelcome: false,
@@ -84,13 +99,6 @@ struct WelcomeView: View {
         let actions = compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 14))
         let buttons = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
         return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Continue watching")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(PaletteRole.text.swiftUI)
-                Text("Pick up where you left off — or open something new.")
-                    .foregroundStyle(PaletteRole.textMuted.swiftUI)
-            }
             // As many cards as the width takes, newest first.
             ViewThatFits(in: .horizontal) {
                 cards(3, width: Self.cardWidth)
