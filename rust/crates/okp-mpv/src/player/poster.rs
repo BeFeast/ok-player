@@ -18,13 +18,7 @@ pub const MARKER_THUMB_HEIGHT: usize = 90;
 
 /// A fingerprint for a sampleable local video, including its current file revision.
 pub fn history_poster_key(path: &str) -> Option<String> {
-    if classify_source(path) != PosterSource::LocalVideo || !Path::new(path).is_absolute() {
-        return None;
-    }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
+    let metadata = local_video_metadata(Path::new(path))?;
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(poster_cache_key(
         path,
@@ -34,7 +28,16 @@ pub fn history_poster_key(path: &str) -> Option<String> {
     ))
 }
 
-fn create_headless_decoder() -> Option<Mpv> {
+fn local_video_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    // Only the source classification needs text. Always open the original path.
+    if !path.is_absolute() || classify_source(&path.to_string_lossy()) != PosterSource::LocalVideo {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then_some(metadata)
+}
+
+fn create_headless_decoder(start: Option<f64>) -> Option<Mpv> {
     let options = [
         ("aid", "no"),
         ("sid", "no"),
@@ -61,6 +64,9 @@ fn create_headless_decoder() -> Option<Mpv> {
     decoder
         .configure_before_initialize("no", "libmpv", &options)
         .ok()?;
+    if let Some(time) = start {
+        decoder.set_option("start", &format!("{time:.3}")).ok()?;
+    }
     // The bundled macOS mpv has no scripting support and omits these options.
     // Disable them only on builds that expose them.
     for name in ["load-scripts", "ytdl"] {
@@ -74,7 +80,7 @@ fn create_headless_decoder() -> Option<Mpv> {
 /// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
 pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
     history_poster_key(path)?;
-    let mut decoder = create_headless_decoder()?;
+    let mut decoder = create_headless_decoder(None)?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut best = Vec::new();
     let mut scorer = PosterFrameScorer::new();
@@ -116,18 +122,17 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
 
 /// Decode one 160×90 native-order RGBx thumbnail at `time` seconds for a chapter or
 /// bookmark marker, without disturbing the live playback instance.
-pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
+pub fn decode_frame_at(path: impl AsRef<Path>, time: f64) -> Option<Vec<u8>> {
     if !time.is_finite() || time < 0.0 {
         return None;
     }
-    history_poster_key(path)?;
-    let mut decoder = create_headless_decoder()?;
+    let path = path.as_ref();
+    local_video_metadata(path)?;
+    // This decoder loads one file only. Set the start time on its own handle
+    // so load_file can pass native Unix path bytes through to libmpv.
+    let mut decoder = create_headless_decoder(Some(time))?;
     let deadline = Instant::now() + Duration::from_secs(6);
-    if decoder
-        .load_with_file_options(path, &[("start", format!("{time:.3}"))])
-        .is_err()
-        || !wait_for_poster_frame(&decoder, deadline)
-    {
+    if decoder.load_file(path).is_err() || !wait_for_poster_frame(&decoder, deadline) {
         return None;
     }
     render_upright(&mut decoder, MARKER_THUMB_WIDTH, MARKER_THUMB_HEIGHT)

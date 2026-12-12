@@ -107,12 +107,11 @@ impl Job {
                 let path = path.clone();
                 let samples = samples.clone();
                 let _ = worker.spawn(move || {
-                    let Some(path) = path.to_str() else { return };
                     for (time, sample) in samples {
                         if cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Some(pixels) = decode_frame_at(path, sample)
+                        if let Some(pixels) = decode_frame_at(&path, sample)
                             && !cancelled.load(Ordering::Acquire)
                         {
                             publish(time, Frame::Bgrx(pixels));
@@ -378,7 +377,22 @@ mod tests {
     #[test]
     fn completed_replay_yields_two_distinct_frames_without_creating_disk_thumbnails() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replay.y4m");
+        check_replay_frames(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_frames_preserve_non_utf8_cache_directory_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(std::ffi::OsStr::from_bytes(b"cache-\xff"));
+        std::fs::create_dir(&dir).unwrap();
+        check_replay_frames(&dir);
+    }
+
+    fn check_replay_frames(dir: &std::path::Path) {
+        let path = dir.join("replay.y4m");
         let mut bytes = b"YUV4MPEG2 W64 H36 F10:1 Ip A1:1 C420jpeg\n".to_vec();
         for index in 0..40 {
             let luma = match index {
@@ -404,7 +418,7 @@ mod tests {
         let first = frame(0);
         let second = frame(2000);
         assert_ne!(first, second);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
         std::fs::remove_file(&path).unwrap();
         let evicted = Job::start(Source::Replay(path, samples), None);
         assert!(matches!(
