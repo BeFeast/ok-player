@@ -12,6 +12,13 @@ private final class FocusTarget: NSView {
 /// the mute button asks the session for. Keys on the focused scrubber are the
 /// player window's (`ShortcutWindowTests`).
 final class TransportOverlayTests: XCTestCase {
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testOpeningAndFailedLoads") || name.contains("testWebSourceUses") {
+            print("::error::\(name), line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
     private var timer: ManualHideTimer!
     private var overlay: TransportOverlay!
     private var video: FocusTarget!
@@ -98,6 +105,86 @@ final class TransportOverlayTests: XCTestCase {
         overlay.sessionChanged(snapshot(.ended, duration: nil))
         XCTAssertFalse(overlay.scrubber.isEnabled)
         XCTAssertTrue(window.firstResponder === video)
+    }
+
+    func testOpeningAndFailedLoadsCannotExposeThePreviousClockOrSeek() {
+        // The query can still carry the previous duration, even for the same source.
+        focusScrubber()
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        for status in [Status.opening, .ended] {
+            var state = snapshot(status, duration: 4000)
+            if status == .ended { state.endReason = .error }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.transport, reply, "Only the displayed controls should change")
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            overlay.trailingLabel.performClick(nil)
+            XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+            XCTAssertFalse(overlay.playButton.isEnabled)
+            XCTAssertFalse(overlay.scrubber.isEnabled)
+            XCTAssertFalse(overlay.scrubber.accessibilityPerformIncrement())
+            XCTAssertEqual(overlay.scrubber.progress, 0)
+            XCTAssertEqual(overlay.scrubber.buffered, 0)
+            XCTAssertTrue(overlay.scrubber.ticks.isEmpty)
+            XCTAssertTrue(window.firstResponder === video)
+            XCTAssertTrue(overlay.fullscreenButton.isEnabled)
+        }
+        XCTAssertTrue(dispatched.isEmpty)
+
+        for status in [Status.playing, .paused, .ended] {
+            var state = snapshot(status, duration: 4000)
+            state.buffering = status != .ended
+            if status == .ended { state.endReason = .eof }
+            overlay.sessionChanged(state)
+            XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+            XCTAssertEqual(overlay.trailingLabel.title, reply.remaining)
+            XCTAssertTrue(overlay.playButton.isEnabled)
+            XCTAssertTrue(overlay.scrubber.isEnabled)
+        }
+    }
+
+    func testFailureCardAtEOFKeepsPlaybackUnavailableUntilTheCardClears() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let status = StatusOverlay(frame: root.bounds)
+        root.addSubview(status)
+        var ended = snapshot(.ended, duration: 4000)
+        ended.endReason = .eof
+        status.show(.failure(StatusTests.card))
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        XCTAssertFalse(status.cardPanel.isHidden)
+        status.show(.clear)
+        overlay.sessionChanged(ended)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertTrue(overlay.playButton.isEnabled)
+    }
+
+    func testFailedLoadCancelsAnActiveScrubEvenWithoutANewTransportReply() throws {
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.scrubber.mouseDown(with: try pointer(.leftMouseDown))
+        XCTAssertEqual(overlay.autoHide.pins, 1)
+        dispatched.removeAll()
+        overlay.query = { _ in nil }
+        var failed = snapshot(.ended, duration: 4000)
+        failed.endReason = .error
+        overlay.sessionChanged(failed)
+        XCTAssertEqual(overlay.autoHide.pins, 0)
+        XCTAssertFalse(overlay.playButton.isEnabled)
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, "--:--")
+        overlay.scrubber.mouseUp(with: try pointer(.leftMouseUp))
+        XCTAssertTrue(dispatched.isEmpty)
+
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        overlay.trailingLabel.performClick(nil)
+        XCTAssertEqual(overlay.trailingLabel.title, "--:--")
+        XCTAssertFalse(overlay.scrubber.isEnabled)
+        overlay.query = { [unowned self] _ in self.reply }
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertEqual(overlay.elapsedLabel.stringValue, reply.elapsed)
+        XCTAssertEqual(overlay.trailingLabel.title, reply.total)
+        XCTAssertTrue(overlay.scrubber.isEnabled)
     }
 
     func testTheFileEndingUnderAPressEndsTheDragAndReleasesItsHold() throws {
