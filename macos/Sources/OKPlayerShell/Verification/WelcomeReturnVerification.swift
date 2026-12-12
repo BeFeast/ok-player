@@ -164,9 +164,19 @@ extension VerifyRun {
         let region = box.integral.insetBy(dx: -4, dy: -4)
         guard region.minX >= 0, region.maxX <= CGFloat(bitmap.pixelsWide),
               region.minY >= 0, region.maxY <= CGFloat(bitmap.pixelsHigh) else { return nil }
-        var resolved: NSColor?
-        appearance.performAsCurrentDrawingAppearance { resolved = NSColor.labelColor.usingColorSpace(.sRGB) }
-        guard let ink = resolved else { return nil }
+        // AppKit's label colour can be translucent black. Compare the captured
+        // pixels with that colour composited over the canvas, not raw black.
+        var label: NSColor?
+        var canvas: NSColor?
+        appearance.performAsCurrentDrawingAppearance {
+            label = NSColor.labelColor.usingColorSpace(.sRGB)
+            canvas = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)
+        }
+        guard let label, let canvas else { return nil }
+        let alpha = label.alphaComponent
+        let ink = NSColor(srgbRed: label.redComponent * alpha + canvas.redComponent * (1 - alpha),
+                          green: label.greenComponent * alpha + canvas.greenComponent * (1 - alpha),
+                          blue: label.blueComponent * alpha + canvas.blueComponent * (1 - alpha), alpha: 1)
         var painted = CGRect.null
         for row in stride(from: Int(region.minY), to: Int(region.maxY), by: 2) {
             for column in stride(from: Int(region.minX), to: Int(region.maxX), by: 2) {
