@@ -921,15 +921,18 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
             rect(controls.duration_label.upcast_ref());
             let speaker = rect(controls.volume.widget().upcast_ref());
             for class in ["okp-volume-slider", "okp-volume-readout"] {
-                let control = descendants_with_class(overlay.upcast_ref(), class).remove(0);
-                let bounds = rect(&control);
+                let matches = descendants_with_class(overlay.upcast_ref(), class);
+                let [control] = matches.as_slice() else {
+                    panic!("expected one {class} at {width}px, found {}", matches.len());
+                };
+                let bounds = rect(control);
                 assert!(bounds.y() + bounds.height() < timeline.y());
                 let x = bounds.x() + bounds.width() * 0.5;
                 let y = bounds.y() + bounds.height() * 0.5;
                 let hit = overlay
                     .pick(x.into(), y.into(), gtk::PickFlags::DEFAULT)
                     .expect("volume control is reachable in the playback surface");
-                assert!(hit == control || hit.is_ancestor(&control), "{class}");
+                assert!(&hit == control || hit.is_ancestor(control), "{class}");
                 assert_eq!(x < play.x(), speaker.x() < play.x());
             }
             rect(controls.chapters_button.upcast_ref());
@@ -9011,7 +9014,7 @@ fn a_long_saved_path_cannot_widen_the_toast_labels() {
 }
 
 /// A Continue-watching row with caller-chosen text and nothing else remarkable about it.
-fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
+pub(crate) fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
     HistoryItem {
         path: format!("/media/{title}.mkv"),
         title: title.to_owned(),
@@ -10693,7 +10696,7 @@ fn descendants_with_class(widget: &gtk::Widget, class: &str) -> Vec<gtk::Widget>
     found
 }
 
-fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
+pub(crate) fn label_text_with_class(widget: &gtk::Widget, class: &str) -> Option<String> {
     descendants_with_class(widget, class)
         .first()
         .and_then(|label| label.downcast_ref::<gtk::Label>())

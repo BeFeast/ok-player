@@ -1955,3 +1955,39 @@ pub(crate) fn open_seek_preview(controls: &Controls) {
         );
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK display"]
+    fn reopening_volume_cancels_both_the_grace_period_and_the_fade() {
+        crate::tests::on_gtk_thread(|| {
+            let mut volume = VolumeControl::new(
+                Rc::new(RefCell::new(PlayerState::default())),
+                Rc::new(Cell::new(false)),
+                Rc::new(ChromeVisibility::new()),
+            );
+            volume.animations_enabled = true;
+            volume.open();
+            volume.schedule_close();
+            assert!(volume.close_source.borrow().is_some());
+            volume.open();
+            assert!(volume.close_source.borrow().is_none());
+
+            volume.collapse();
+            assert!(volume.capsule.has_css_class("is-closing"));
+            volume.open();
+            assert!(volume.close_source.borrow().is_none());
+            let main_loop = glib::MainLoop::new(None, false);
+            let quit = main_loop.clone();
+            let delay = VOLUME_HOVER_GRACE_MS + VOLUME_COLLAPSE_MS + 50;
+            glib::timeout_add_local_once(Duration::from_millis(delay), move || quit.quit());
+            main_loop.run();
+            assert!(volume.capsule.is_visible());
+            assert!(volume.capsule.has_css_class("is-open"));
+            assert!(!volume.capsule.has_css_class("is-closing"));
+        });
+    }
+}

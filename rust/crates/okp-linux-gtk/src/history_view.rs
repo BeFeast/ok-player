@@ -299,11 +299,7 @@ pub(crate) fn recent_card(
     button.add_css_class("okp-recent-card");
     button.set_has_frame(false);
     button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
-    let status = if item.state_kind == HistoryStateKind::Finished {
-        "Finished"
-    } else {
-        item.state_label.as_str()
-    };
+    let status = item.state_label.as_str();
     let description = format!("{}, {status}", item.title);
     button.update_property(&[gtk::accessible::Property::Label(&description)]);
     let poster = history_thumbnail(item, -1, -1, false);
@@ -764,7 +760,7 @@ fn history_row(
             right.append(&state_label);
         }
         HistoryStateKind::Finished => {
-            let state_label = gtk::Label::new(Some("✓ Finished"));
+            let state_label = gtk::Label::new(Some(&format!("✓ {}", item.state_label)));
             state_label.add_css_class("okp-history-finished-chip");
             state_label.set_halign(gtk::Align::End);
             right.append(&state_label);
@@ -1166,6 +1162,40 @@ impl HistoryPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{label_text_with_class, on_gtk_thread, recents_fixture_item};
+
+    #[test]
+    #[ignore = "requires GTK display"]
+    fn welcome_and_history_use_the_same_finished_label_from_the_model() {
+        on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            let mut item = recents_fixture_item("Film", "Videos");
+            item.state_kind = HistoryStateKind::Finished;
+            item.state_label = "Watched".to_owned();
+            item.progress = 1.0;
+            let card = recent_card(&item, true, state.clone(), toast.clone());
+            let row = history_row(
+                &HistoryPageRow {
+                    item,
+                    available: true,
+                },
+                surface,
+                state,
+                &window,
+                toast,
+            );
+            let label = |widget, class| label_text_with_class(widget, class).unwrap();
+            assert_eq!(label(card.upcast_ref(), "okp-recent-time-left"), "Watched");
+            assert_eq!(
+                label(row.upcast_ref(), "okp-history-finished-chip"),
+                "✓ Watched"
+            );
+            window.close();
+        });
+    }
 
     #[test]
     fn gtk_history_geometry_uses_the_desktop_canvas_and_shrinks_to_the_viewport() {
