@@ -3,7 +3,7 @@
 //! again when a matching Replay Cache download finishes. No URL frames touch
 //! the thumbnail cache on disk.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gtk::{gdk, glib, prelude::*};
 use okp_core::network_media::MediaLoadState;
 use okp_core::youtube_access::youtube_video_id;
-use okp_core::youtube_storyboard::{Storyboard, replay_samples};
+use okp_core::youtube_storyboard::{MAX_FRAMES, Storyboard, replay_samples};
 use okp_mpv::{MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, Mpv, decode_frame_at};
 
 use super::chapter_time_key;
@@ -22,8 +22,13 @@ use crate::{Controls, PlayerState, SidePanelMode, SidePanelSnapshot, configured_
 #[derive(Default)]
 pub(crate) struct ChapterFrames {
     job: Option<Job>,
-    textures: HashMap<i64, gdk::Texture>,
-    pictures: HashMap<i64, glib::WeakRef<gtk::Picture>>,
+    rows: HashMap<i64, PreviewRow>,
+}
+
+#[derive(Default)]
+struct PreviewRow {
+    texture: Option<gdk::Texture>,
+    picture: glib::WeakRef<gtk::Picture>,
 }
 
 #[derive(PartialEq)]
@@ -147,19 +152,37 @@ impl Job {
 }
 
 impl ChapterFrames {
+    // mpv can replace the chapter list without changing the playing URL.
+    // Reserve a slot before the row is mounted so early replies are usable.
+    fn set_chapters(&mut self, chapters: &[okp_mpv::Chapter]) {
+        let keys: HashSet<_> = chapters
+            .iter()
+            .take(MAX_FRAMES)
+            .map(|chapter| chapter_time_key(chapter.time))
+            .collect();
+        self.rows.retain(|key, _| keys.contains(key));
+        if self.rows.len() < keys.len() {
+            // An existing storyboard job might already have passed the new
+            // timestamps. A title change alone needs no new request.
+            self.job = None;
+            for key in keys {
+                self.rows.entry(key).or_default();
+            }
+        }
+    }
+
     /// Retain weak picture bindings through a Private Session toggle. If the
     /// same list stays on screen it can fill again after leaving private mode.
     pub(crate) fn clear(&mut self) {
         self.job = None;
-        if !self.textures.is_empty() {
-            self.textures.clear();
-            for picture in self.pictures.values().filter_map(glib::WeakRef::upgrade) {
+        for row in self.rows.values_mut() {
+            if row.texture.take().is_some()
+                && let Some(picture) = row.picture.upgrade()
+            {
                 picture.set_paintable(None::<&gdk::Texture>);
                 picture.set_visible(false);
             }
         }
-        self.pictures
-            .retain(|_, picture| picture.upgrade().is_some());
     }
 
     fn update(&mut self, source: Source, mpv: Option<&Mpv>) {
@@ -171,16 +194,17 @@ impl ChapterFrames {
         }
         if let Some(job) = self.job.as_ref() {
             for (key, frame) in job.receive.try_iter() {
-                if let Some(texture) = frame.texture() {
-                    if let Some(picture) = self.pictures.get(&key).and_then(glib::WeakRef::upgrade)
-                    {
+                if let Some(row) = self.rows.get_mut(&key)
+                    && let Some(texture) = frame.texture()
+                {
+                    if let Some(picture) = row.picture.upgrade() {
                         picture.set_paintable(Some(&texture));
                         picture.set_visible(true);
                     }
                     if std::env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                         eprintln!("interaction: chapter-frame-ms={key}");
                     }
-                    self.textures.insert(key, texture);
+                    row.texture = Some(texture);
                 }
             }
         }
@@ -193,11 +217,11 @@ pub(crate) fn bind_chapter_picture(
     picture: &gtk::Picture,
 ) {
     let frames = &mut state.borrow_mut().chapter_frames;
-    let key = chapter_time_key(time);
-    let texture = frames.textures.get(&key);
-    picture.set_paintable(texture);
-    picture.set_visible(texture.is_some());
-    frames.pictures.insert(key, picture.downgrade());
+    if let Some(row) = frames.rows.get_mut(&chapter_time_key(time)) {
+        picture.set_paintable(row.texture.as_ref());
+        picture.set_visible(row.texture.is_some());
+        row.picture = picture.downgrade();
+    }
 }
 
 fn frame_source(state: &PlayerState, snapshot: &SidePanelSnapshot) -> Option<Source> {
@@ -231,6 +255,12 @@ pub(crate) fn sync_chapter_frames(
     snapshot: &SidePanelSnapshot,
 ) {
     let state = &mut *state.borrow_mut();
+    if state.chapters_snapshot != snapshot.chapters {
+        if snapshot.current_url.is_some() {
+            state.chapter_frames.set_chapters(&snapshot.chapters);
+        }
+        state.chapters_snapshot.clone_from(&snapshot.chapters);
+    }
     if !controls.side_panel_user_visible.get()
         || controls.side_panel_mode.get() != SidePanelMode::Chapters
     {
@@ -372,6 +402,96 @@ mod tests {
         assert!(frame_source(&state, &snapshot).is_none());
         state.media_load_state = MediaLoadState::Failed;
         assert!(frame_source(&state, &snapshot).is_none());
+    }
+
+    #[test]
+    fn chapter_preview_slots_are_bounded_even_when_the_list_keeps_changing() {
+        let mut frames = ChapterFrames::default();
+        for offset in 0..10 {
+            let chapters: Vec<_> = (0..500)
+                .map(|index| Chapter {
+                    index,
+                    time: (index + offset) as f64,
+                    title: None,
+                })
+                .collect();
+            frames.set_chapters(&chapters);
+            assert_eq!(frames.rows.len(), MAX_FRAMES);
+            assert!(frames.rows.contains_key(&chapter_time_key(offset as f64)));
+            assert!(!frames.rows.contains_key(&chapter_time_key(499.0)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GTK display"]
+    fn changing_chapter_lists_releases_obsolete_textures_and_rejects_late_frames() {
+        crate::tests::on_gtk_thread(|| {
+            let (mut player, mut snapshot) = playing();
+            player.settings.set_replay_cache_enabled(false);
+            snapshot.chapters.push(Chapter {
+                index: 2,
+                time: 3.0,
+                title: None,
+            });
+            let state = Rc::new(RefCell::new(player));
+            let window = gtk::ApplicationWindow::builder().decorated(false).build();
+            let controls = crate::build_controls(
+                &window,
+                Rc::new(RefCell::new(None)),
+                Rc::clone(&state),
+                Rc::new(std::cell::Cell::new(false)),
+                Rc::new(std::cell::Cell::new(false)),
+                Rc::new(crate::StatusToast::new()),
+                Rc::new(crate::ChromeVisibility::new()),
+            );
+            controls.side_panel_user_visible.set(true);
+            controls.side_panel_mode.set(SidePanelMode::Chapters);
+            sync_chapter_frames(&controls, &state, &snapshot);
+            let (send, receive) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            state.borrow_mut().chapter_frames.job = Some(Job {
+                source: Source::Storyboard(PAGE.to_owned()),
+                stop: Arc::clone(&stop),
+                receive,
+            });
+            let publish = |time| {
+                let pixels = vec![90; MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4];
+                send.send((chapter_time_key(time), Frame::Bgrx(pixels)))
+                    .unwrap();
+            };
+            let bind = |time| {
+                let picture = gtk::Picture::new();
+                bind_chapter_picture(&state, time, &picture);
+                picture
+            };
+            publish(0.0);
+            publish(2.0);
+            sync_chapter_frames(&controls, &state, &snapshot);
+            let first = bind(0.0);
+            let removed = bind(2.0);
+            let old = removed.paintable().unwrap().downgrade();
+            drop(removed);
+            let chapter = snapshot.chapters.remove(1);
+            sync_chapter_frames(&controls, &state, &snapshot);
+            assert!(
+                old.upgrade().is_none(),
+                "removed chapter still holds its texture"
+            );
+            assert!(first.paintable().is_some());
+            let replacement = bind(3.0);
+            publish(2.0);
+            publish(3.0);
+            sync_chapter_frames(&controls, &state, &snapshot);
+            assert!(replacement.paintable().is_some());
+            assert!(bind(2.0).paintable().is_none(), "late image was retained");
+            snapshot.chapters.insert(1, chapter);
+            sync_chapter_frames(&controls, &state, &snapshot);
+            assert!(stop.load(Ordering::Acquire), "requery newly added times");
+            assert!(bind(2.0).paintable().is_none());
+            state.borrow_mut().chapter_frames.clear();
+            assert!(!first.is_visible() && !replacement.is_visible());
+            window.close();
+        });
     }
 
     #[test]

@@ -108,13 +108,6 @@ pub(crate) fn update_up_next_panel(
         }
     };
 
-    {
-        let mut state = state.borrow_mut();
-        if state.chapters_snapshot != snapshot.chapters {
-            state.chapters_snapshot = snapshot.chapters.clone();
-        }
-    }
-
     // The length the seek scale is (or will be) ranged to. Timeline marks past the end
     // are dropped so a stray chapter/bookmark can't collapse onto the right handle; a
     // non-positive value means the duration is not known yet.
