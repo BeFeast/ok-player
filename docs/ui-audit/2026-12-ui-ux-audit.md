@@ -6,7 +6,7 @@
 |:---|:---|
 | [![Three equal music clips with clipped names above a large gap](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg)](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg) | [![One film on the left, two recent videos on the right and a single line of actions](../visuals/ui-audit-2026-12/concepts/welcome-film.jpg)](../visuals/ui-audit-2026-12/concepts/welcome-film.jpg) |
 
-**Which changes can I try?** The first implementation PRs are #808 (playback state), #809 (Welcome spacing and labels) and #810 (subtitle placement and keyboard controls). The large still above is a design proposal. The [comparison with the same three clips](2026-12-visual-review.md#same-clips) shows how it differs from the #809 layout. Native visual verification remains pending on macOS.
+**Which changes can I try?** The first implementation PRs are #808 (playback state), #809 (Welcome spacing and labels) and #810 (subtitle placement and keyboard controls). The preferred [layout B](2026-12-visual-review.md#welcome-b) above remains a design proposal. The [comparison with the same three clips](2026-12-visual-review.md#same-clips) shows how it differs from the #809 layout. Native visual verification remains pending on macOS.
 
 **Recommendation.** Start on macOS with the moments when a viewer has to decide what to do next. When a link stalls, say what is happening and whether the user can cancel. If it fails, clear the previous time and give the right recovery action. When a subtitle list opens, show the selected language and the next reachable control together. These changes keep the picture central and make a failed or partial state feel as deliberate as successful playback.
 
@@ -442,7 +442,9 @@ The lists below are the complete proposed source and test changes. Braces enumer
 
 ## Owner decisions
 
-All seven design questions have answers. The owner delegated the shipping order and chose the direction for the other six. These decisions guide the plan. The follow-up task still needs an explicit list of approved items, their files and behaviour permissions before implementation. The restrictions in brief §6 remain in force.
+After comparing the Welcome studies, the owner preferred [B for wide Mac windows](2026-12-visual-review.md#welcome-b). Show the latest video large on the left and up to two more on the right. The narrower scope of #809 covers layout A.
+
+All seven original design questions have answers. The owner delegated the shipping order and chose the direction for the other six. These decisions guide the plan. The follow-up task still needs an explicit list of approved items, their files and behaviour permissions before implementation. The restrictions in brief §6 remain in force.
 
 | Question | Decision and recommendation | Alternative considered |
 |---|---|---|

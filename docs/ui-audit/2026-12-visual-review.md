@@ -1,12 +1,12 @@
 # OK Player · Visual review
 
-**I would prototype B first on a wide Mac window.** Give the last video the largest still, make its remaining time readable and keep the two other titles close. Use C when people often switch between items or the only available artwork is small. Keep opening a file or link within easy reach in every layout.
+**B is the preferred Welcome layout for a wide Mac window.** The most recent video gets a large still on the left, with its title and remaining time underneath. Up to two other videos sit on the right. Keep Open File and Open URL side by side below them. The existing #809 changes correspond to A.
 
 | Before · S01 on macOS | Concept B · latest first |
 |:---|:---|
 | [![Three equal music clips with clipped names above a large gap](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg)](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg) | [![One film on the left, two recent videos on the right and a single line of actions](../visuals/ui-audit-2026-12/concepts/welcome-film.jpg)](../visuals/ui-audit-2026-12/concepts/welcome-film.jpg) |
 
-The same window can feel very different when the artwork changes. The first study uses sample films. [Compare all three layouts with the original music clips](#same-clips) before judging the hierarchy.
+The first study uses sample films. [Compare all three layouts with the original music clips](#same-clips) to judge the layout with the artwork held constant.
 
 [Welcome](#same-clips) · [Subtitles](#subtitles) · [Chapters](#chapters) · [Open failure](#failure) · [Appearance](#appearance) · [Small window](#small-window) · [Video details](#details) · [Full audit and implementation plan](2026-12-ui-ux-audit.md)
 
@@ -30,6 +30,7 @@ The left column contains existing screenshots. On the right are static design st
 
 The study uses sample local source labels and expanded titles. The original web source formatter still applies in #809. The separate proposal to show a provider instead of path fragments is [X-WEL-01](2026-12-ui-ux-audit.md#x-wel-01). A short window still needs reachable controls. See [MS1](2026-12-ui-ux-audit.md#ms1) for the test plan.
 
+<a id="welcome-b"></a>
 ### B · Give the latest item priority
 
 | S01 · three music clips | B · same three clips |
@@ -38,13 +39,15 @@ The study uses sample local source labels and expanded titles. The original web 
 
 Use the still as the resume target. A named History link replaces the arrow and the duplicate footer entry. Make the whole free area accept drops and show a boundary while dragging. Break out the artist only when reliable metadata exists. Preserve the full title otherwise. The small source poster looks soft at this size. A native version needs a larger frame or a smaller layout.
 
+Check B with one, two and three videos, missing artwork and keyboard navigation. At 440 × 280 pt, keep both opening actions reachable even when the two columns no longer fit.
+
 ### C · Give all three items equal space
 
 | S01 · three music clips | C · same three clips in Dark |
 |:---|:---|
 | [![The History arrow and wide drop box compete with the artwork](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg)](../codex-tasks/ui-ux-audit/screens/01-macos-welcome-continue-watching-light.jpg) | [![Three equal thumbnails, remaining time below each and a single action row](../visuals/ui-audit-2026-12/concepts/welcome-equal.jpg)](../visuals/ui-audit-2026-12/concepts/welcome-equal.jpg) |
 
-A wider row makes comparison easier and avoids enlarging a single weak poster. The dark example illustrates a theme choice. Both B and C should work in either appearance. Test B and C with the same history, keyboard order, missing art and a 440 × 280 pt window before choosing. Both go beyond [MAC-WEL-03](2026-12-ui-ux-audit.md#mac-wel-03) in #809.
+A wider row makes comparison easier and avoids enlarging a single weak poster. The dark example illustrates a theme choice. Both B and C should work in either appearance. Both layouts go beyond [MAC-WEL-03](2026-12-ui-ux-audit.md#mac-wel-03) in #809.
 
 <a id="subtitles"></a>
 ## macOS · Subtitles
