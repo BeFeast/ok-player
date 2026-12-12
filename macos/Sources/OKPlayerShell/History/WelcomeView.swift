@@ -58,34 +58,49 @@ struct WelcomeView: View {
     let posters: HistoryPosters
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
 
-    static let cardWidth: CGFloat = 194
+    private let rowHeight: CGFloat = 81
+    private let columnGap: CGFloat = 24
 
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { viewport in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Continue watching")
-                                .font(.system(size: 30, weight: .semibold))
-                                .foregroundStyle(PaletteRole.text.swiftUI)
-                            Text("Pick up where you left off — or open something new.")
-                                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .historyBounds("shelf-heading")
-                        .padding(.top, 27)
-                        // Center the cards and actions between the heading and footer.
-                        // In a short window the gaps collapse before the view scrolls.
-                        Spacer(minLength: 14)
-                        shelf(compact: viewport.size.width < 480)
-                            .fixedSize(horizontal: false, vertical: true)
+                // Keep the two opening actions outside the scrolling list, even at 440 × 280.
+                let width = max(0, min(680, viewport.size.width - 48))
+                let narrow = width < 540
+                let compact = viewport.size.height < (narrow ? 480 : 456)
+                    || (width < 632 && model.entries.count > 1)
+                VStack(spacing: 0) {
+                    heading(compact: compact)
+                        .padding(.top, compact ? 10 : 27)
+                    if compact {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                ForEach(model.entries) { entry in
+                                    resumeRow(entry, width: width, thumbnail: 128)
+                                }
+                            }
                             .historyBounds("shelf")
-                        Spacer(minLength: 14)
+                        }
+                        .padding(.vertical, 12)
+                    } else if let latest = model.entries.first {
+                        Spacer(minLength: 16)
+                        featuredShelf(latest, width: width)
+                            .historyBounds("shelf")
+                        Spacer(minLength: 20)
                     }
-                    .frame(maxWidth: 680, minHeight: viewport.size.height, alignment: .topLeading)
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity)
+                    actions(narrow: narrow)
+                        .padding(.bottom, compact ? 12 : 24)
+                }
+                .frame(width: width, height: viewport.size.height, alignment: .top)
+                .frame(maxWidth: .infinity)
+                .historyBounds("drop-target")
+                .overlay {
+                    if model.dragActive {
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(PaletteRole.link.swiftUI, lineWidth: 2)
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             HistoryFooter(privateSession: model.privateSession, returnsToWelcome: false,
@@ -95,117 +110,131 @@ struct WelcomeView: View {
         .onPreferenceChange(HistoryBoundsKey.self, perform: onBounds)
     }
 
-    private func shelf(compact: Bool) -> some View {
-        let actions = compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 14))
-        let buttons = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
-        return VStack(alignment: .leading, spacing: 14) {
-            // As many cards as the width takes, newest first.
-            ViewThatFits(in: .horizontal) {
-                cards(3, width: Self.cardWidth)
-                cards(2, width: Self.cardWidth)
-                cards(1, width: Self.cardWidth)
-                cards(1, width: 134)
-            }
-            actions {
-                buttons {
-                    Button { model.openFile() } label: {
-                        Label("Open File…", systemImage: "folder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(AccentButtonStyle())
-                    .historyBounds("open-file-button")
-                    Button { model.openURL() } label: {
-                        Label("Open URL…", systemImage: "link")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .historyBounds("open-url-button")
-                }
-                .frame(width: compact ? nil : 136)
-                VStack(spacing: 6) {
-                    Image(systemName: "tray.and.arrow.down")
-                        .font(.system(size: 18))
-                        .accessibilityHidden(true)
-                    Text("Drop a video, folder, or link")
-                        .font(.callout)
-                }
-                .foregroundStyle(PaletteRole.textMuted.swiftUI)
-                .frame(maxWidth: .infinity, minHeight: 72)
-                .background((model.dragActive ? PaletteRole.selected : PaletteRole.surface).swiftUI.opacity(0.55),
-                            in: RoundedRectangle(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder((model.dragActive ? PaletteRole.link : PaletteRole.border).swiftUI,
-                                      style: StrokeStyle(lineWidth: model.dragActive ? 2 : 1,
-                                                         dash: model.dragActive ? [] : [3, 2]))
-                }
-                .allowsHitTesting(false)
-                .historyBounds("drop-target")
-            }
-        }
-    }
-
-    private func cards(_ count: Int, width: CGFloat) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            ForEach(model.entries.prefix(count)) { entry in
-                ContinueWatchingCard(entry: entry, posters: posters, privateSession: model.privateSession,
-                                     width: width) { model.resume(entry) }
-                    .contextMenu {
-                        Button("Resume") { model.resume(entry) }
-                        if entry.hasKaraoke {
-                            Button("Open in Karaoke") { model.openInKaraoke(entry) }
-                        }
-                    }
-            }
+    private func heading(compact: Bool) -> some View {
+        HStack(spacing: 12) {
+            Text("Continue watching")
+                .font(.system(size: compact ? 22 : 30, weight: .semibold))
+                .foregroundStyle(PaletteRole.text.swiftUI)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
             HistoryButton("shelf-arrow", action: model.showHistory) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(PaletteRole.text.swiftUI)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(PaletteRole.surfaceRaised.swiftUI))
-                    .overlay(Circle().stroke(PaletteRole.borderSubtle.swiftUI))
-                    .contentShape(Circle())
+                HStack(spacing: 6) {
+                    Text("History")
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(PaletteRole.link.swiftUI)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open History")
-            .help("History")
+            .fixedSize()
+        }
+        .historyBounds("shelf-heading")
+    }
+
+    private func featuredShelf(_ latest: HistoryEntry, width: CGFloat) -> some View {
+        let single = model.entries.count == 1
+        let column = single ? min(width, 384) : floor((width - columnGap) / 2)
+        let previewHeight = (column * 9 / 16).rounded()
+        return HStack(alignment: .top, spacing: columnGap) {
+            VStack(spacing: 0) {
+                // The artwork is an additional pointer target. Its caption below
+                // provides the same action and menu to the keyboard and VoiceOver.
+                HistoryButton("featured-preview", action: { model.resume(latest) }) {
+                    HistoryPoster(entry: latest, posters: posters, privateSession: model.privateSession,
+                                  width: column, height: previewHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityHidden(true)
+                .contextMenu { menu(for: latest) }
+                resumeRow(latest, width: column, thumbnail: nil)
+            }
+            .id(latest.id)
+            if !single {
+                // Align the top and bottom thumbnails with the edges of the large still.
+                VStack(spacing: previewHeight - 2 * rowHeight) {
+                    ForEach(model.entries.dropFirst()) { entry in
+                        resumeRow(entry, width: column, thumbnail: 144)
+                    }
+                }
+                .overlay {
+                    if model.entries.count == 3 {
+                        Rectangle().fill(PaletteRole.borderSubtle.swiftUI)
+                            .frame(height: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
         }
     }
-}
 
-/// One Continue watching card. A click resumes it through the shared session.
-struct ContinueWatchingCard: View {
-    let entry: HistoryEntry
-    let posters: HistoryPosters
-    let privateSession: Bool
-    let width: CGFloat
-    let action: () -> Void
-
-    var body: some View {
-        HistoryButton(entry.id, action: action) {
-            VStack(alignment: .leading, spacing: 4) {
-                HistoryPoster(entry: entry, posters: posters, privateSession: privateSession,
-                              width: width, height: width * 9 / 16)
-                    .overlay(alignment: .bottomTrailing) {
+    private func resumeRow(_ entry: HistoryEntry, width: CGFloat, thumbnail: CGFloat?) -> some View {
+        let featured = thumbnail == nil
+        return HistoryButton(entry.id, action: { model.resume(entry) }) {
+            HStack(spacing: 12) {
+                if let thumbnail {
+                    HistoryPoster(entry: entry, posters: posters, privateSession: model.privateSession,
+                                  width: thumbnail, height: thumbnail * 9 / 16)
+                        .historyBounds("thumbnail:\(entry.id)")
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(entry.title)
+                        .font(.system(size: featured ? 18 : 15, weight: .semibold))
+                        .foregroundStyle(PaletteRole.text.swiftUI)
+                        .lineLimit(2)
+                        .historyBounds("title:\(entry.id)")
+                    HStack(spacing: 8) {
                         Text(historyStateText(entry))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 4))
-                            .padding(6)
+                            .font(.system(size: 13))
+                            .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                            .lineLimit(1)
+                        if entry.hasKaraoke {
+                            KaraokeBadge(compact: !featured)
+                                .historyBounds("karaoke-badge:\(entry.id)")
+                        }
                     }
-                Text(entry.title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(PaletteRole.text.swiftUI)
-                    .lineLimit(2, reservesSpace: true)
-                    .historyBounds("title:\(entry.id)")
-                HistorySourceLine(entry: entry, compact: width <= 134)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: width, alignment: .leading)
+            .frame(width: width, height: rowHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("\(entry.title)\n\(entry.source.location)")
+        .help(entry.source.kind == .local ? "\(entry.title)\n\(entry.source.location)" : entry.title)
+        .contextMenu { menu(for: entry) }
+    }
+
+    @ViewBuilder private func menu(for entry: HistoryEntry) -> some View {
+        Button("Resume") { model.resume(entry) }
+        if entry.hasKaraoke {
+            Button("Open in Karaoke") { model.openInKaraoke(entry) }
+        }
+    }
+
+    private func actions(narrow: Bool) -> some View {
+        let layout = narrow ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            HStack(spacing: 12) {
+                HistoryButton("open-file-button", action: model.openFile) {
+                    Label("Open File…", systemImage: "folder").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AccentButtonStyle())
+                HistoryButton("open-url-button", action: model.openURL) {
+                    Label("Open URL…", systemImage: "link").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+            .frame(maxWidth: narrow ? .infinity : 284)
+            Label("or drop a video, folder, or link here", systemImage: "tray.and.arrow.down")
+                .font(.callout)
+                .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                .frame(maxWidth: .infinity, alignment: narrow ? .center : .trailing)
+                .allowsHitTesting(false)
+        }
     }
 }
