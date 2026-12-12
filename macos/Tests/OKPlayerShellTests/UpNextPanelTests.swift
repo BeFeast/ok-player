@@ -72,6 +72,61 @@ final class UpNextPanelTests: XCTestCase {
         XCTAssertEqual(panel.menuItems(forRow: 3), [], "no menu below the last row")
     }
 
+    func testPanelFollowsAppearanceAndKeepsTheTabAndRowActionsReachable() throws {
+        func titleBrightness(in appearance: NSAppearance.Name) throws -> CGFloat {
+            window.appearance = try XCTUnwrap(NSAppearance(named: appearance))
+            window.layoutIfNeeded()
+            let title = panel.nowPlayingTitle
+            let foreground = try XCTUnwrap(title.textColor)
+            var rgb: NSColor?
+            title.effectiveAppearance.performAsCurrentDrawingAppearance {
+                rgb = foreground.usingColorSpace(.sRGB)
+            }
+            return try XCTUnwrap(rgb).brightnessComponent
+        }
+
+        let light = try titleBrightness(in: .aqua)
+        let dark = try titleBrightness(in: .darkAqua)
+        XCTAssertGreaterThan(dark, light + 0.3)
+        let tabsEnd = panel.upNextButton.convert(panel.upNextButton.bounds, to: panel).maxX
+        let closeStart = panel.closeButton.convert(panel.closeButton.bounds, to: panel).minX
+        XCTAssertLessThanOrEqual(closeStart - tabsEnd, 16, "Segments share available width with the close button")
+        panel.chaptersButton.performClick(nil)
+        XCTAssertEqual(panel.selectedTab, .chapters)
+        panel.upNextButton.performClick(nil)
+        XCTAssertEqual(panel.selectedTab, .upNext)
+        window.layoutIfNeeded()
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? UpNextCellView)
+        cell.actions.performClick(nil)
+        let menu = try XCTUnwrap(panel.rowMenu)
+        XCTAssertTrue(panel.bounds.contains(menu.frame))
+        let play = try XCTUnwrap(menu.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Play" })
+        play.performClick(nil)
+        XCTAssertNil(panel.rowMenu)
+        XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 0))])
+    }
+
+    func testShortPanelKeepsTheQueueAndAddFilesAboveTheFooter() throws {
+        panel.setFrameSize(NSSize(width: 316, height: 172))
+        window.layoutIfNeeded()
+        let clip = try XCTUnwrap(panel.tableView.enclosingScrollView)
+        XCTAssertGreaterThanOrEqual(clip.contentSize.height, panel.tableView.rowHeight)
+        XCTAssertTrue(panel.nowPlayingCard.isHidden)
+        panel.show(upNextView(upNextPlaylist(["only.mkv"], current: 0)))
+        window.layoutIfNeeded()
+        let add = panel.addFilesButton.convert(panel.addFilesButton.bounds, to: panel)
+        let footerControl = panel.saveM3uButton.convert(panel.saveM3uButton.bounds, to: panel)
+        XCTAssertTrue(panel.bounds.contains(add))
+        XCTAssertGreaterThan(add.minY, footerControl.maxY)
+        var added = false
+        panel.onAddFiles = { added = true }
+        panel.addFilesButton.performClick(nil)
+        XCTAssertTrue(added)
+        panel.setFrameSize(NSSize(width: 316, height: 460))
+        window.layoutIfNeeded()
+        XCTAssertFalse(panel.nowPlayingCard.isHidden)
+    }
+
     func testAQueueChangeCancelsTheDragAndClearsItsInsertionLine() {
         var invalidations = 0
         panel.onDragInvalidated = { invalidations += 1 }

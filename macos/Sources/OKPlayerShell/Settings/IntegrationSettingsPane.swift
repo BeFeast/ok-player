@@ -53,11 +53,11 @@ final class IntegrationSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
-        let title = makeLabel("System Integration", size: 11, weight: .semibold, muted: true)
+        let title = SettingsStyle.heading("System Integration")
         let intro = makeLabel(
             "Native macOS handoffs, media controls, browser extension, and companion-library status. Registration never claims default app ownership unless macOS reports it.",
             muted: true
@@ -93,7 +93,7 @@ final class IntegrationSettingsPane: NSView {
         copyDiagnosticsButton.setAccessibilityLabel("Copy integration diagnostics")
 
         feedbackLabel.font = .systemFont(ofSize: 12)
-        feedbackLabel.textColor = PaletteRole.textMuted.color
+        feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.isHidden = true
 
         let actions = NSStackView(views: [refreshButton, copyDiagnosticsButton, feedbackLabel, NSView()])
@@ -171,7 +171,7 @@ final class IntegrationSettingsPane: NSView {
         case .warning:
             fill = PaletteRole.surfaceRaised.color
             border = PaletteRole.borderSubtle.color
-            textColor = PaletteRole.text.color
+            textColor = .labelColor
         case .unavailable:
             fill = PaletteRole.surfaceRaised.color
             border = PaletteRole.danger.color.withAlphaComponent(0.45)
@@ -180,7 +180,7 @@ final class IntegrationSettingsPane: NSView {
         let pill = PalettePanel(fill: fill, border: border, radius: 10)
         pill.translatesAutoresizingMaskIntoConstraints = false
         let field = NSTextField(labelWithString: value)
-        field.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+        field.font = .systemFont(ofSize: 11.5, weight: .medium)
         field.textColor = textColor
         field.translatesAutoresizingMaskIntoConstraints = false
         pill.addSubview(field)
@@ -198,8 +198,8 @@ final class IntegrationSettingsPane: NSView {
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

@@ -12,13 +12,14 @@ final class MusicArtworkView: NSView {
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         art.wantsLayer = true
         addSubview(art)
         placeholder.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 48, weight: .light))
-        placeholder.contentTintColor = .white
+            .withSymbolConfiguration(.init(pointSize: 42, weight: .regular))
+        placeholder.contentTintColor = .secondaryLabelColor
         addSubview(placeholder)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
@@ -37,12 +38,13 @@ final class MusicArtworkView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !hasImage else { return }
-        NSGradient(starting: NSColor.fromSRGB(PaletteRole.surfaceRaised.srgb.dark),
-                   ending: NSColor.fromSRGB(PaletteRole.accent.srgb.light))?.draw(in: bounds, angle: -55)
+        NSColor.controlBackgroundColor.setFill()
+        dirtyRect.fill()
     }
 
     func show(_ image: CGImage?) {
         resetMotion()
+        if hasImage != (image != nil) { superview?.needsLayout = true }
         art.image = image
         art.isHidden = image == nil
         placeholder.isHidden = image != nil

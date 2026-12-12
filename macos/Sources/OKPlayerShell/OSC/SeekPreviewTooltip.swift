@@ -10,7 +10,7 @@ final class SeekPreviewTooltip: NSView {
     let card = PalettePanel(
         fill: NSColor.fromSRGB(0x0E0F12).withAlphaComponent(0.94),
         border: NSColor.white.withAlphaComponent(0.12),
-        radius: 9
+        radius: 13
     )
     let thumbnailView = NSImageView()
     let timeLabel = NSTextField(labelWithString: "00:00")
@@ -31,7 +31,7 @@ final class SeekPreviewTooltip: NSView {
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.42
+        layer?.shadowOpacity = 0.25
         layer?.shadowRadius = 12
         layer?.shadowOffset = CGSize(width: 0, height: -4)
 
@@ -40,18 +40,18 @@ final class SeekPreviewTooltip: NSView {
 
         thumbnailView.imageScaling = .scaleAxesIndependently
         thumbnailView.wantsLayer = true
-        thumbnailView.layer?.cornerRadius = 5
+        thumbnailView.layer?.cornerRadius = 8
         thumbnailView.layer?.masksToBounds = true
         thumbnailView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         thumbnailView.isHidden = true
         thumbnailView.translatesAutoresizingMaskIntoConstraints = false
 
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         timeLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         timeLabel.alignment = .center
 
-        chapterLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        chapterLabel.textColor = NSColor.white.withAlphaComponent(0.65)
+        chapterLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        chapterLabel.textColor = NSColor.white.withAlphaComponent(0.78)
         chapterLabel.alignment = .center
         chapterLabel.lineBreakMode = .byTruncatingTail
         chapterLabel.maximumNumberOfLines = 1

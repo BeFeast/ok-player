@@ -6,7 +6,7 @@ import AppKit
 /// privacy/opt-in rules, fallback text, and active-line timing come from
 /// `okp-core` via `okp-session` (`LyricsLookupSnapshot`); this view only
 /// renders rows/status states and forwards explicit user actions.
-final class LyricsPanelView: NSView {
+final class LyricsPanelView: PalettePanel {
     var onSeek: ((Double) -> Void)?
     var onLookupOnline: (() -> Void)?
     var onCancelLookup: (() -> Void)?
@@ -15,6 +15,7 @@ final class LyricsPanelView: NSView {
         didSet {
             guard oldValue != usesMusicSurface else { return }
             updateRowTypography()
+            pendingScrollIndex = displayed.activeIndex
             needsLayout = true
             needsDisplay = true
         }
@@ -36,7 +37,6 @@ final class LyricsPanelView: NSView {
     let lookupButton = AccentButton(label: "Look up online", target: nil, action: nil)
     let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
-    private let headerDivider = NSView()
     private let listView = FlippedLyricsDocumentView()
     private let fallbackView = FlippedLyricsDocumentView()
     private var lastSheetKey: SheetKey?
@@ -69,20 +69,22 @@ final class LyricsPanelView: NSView {
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: .zero)
+        super.init(fill: NSColor.panelTint(opacity: 0.72),
+                   border: .separatorColor, radius: 12)
+        installBackdrop()
         isHidden = true
-        wantsLayer = true
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Lyrics")
 
-        headerLabel.alignment = .center
+        headerLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        headerLabel.textColor = .secondaryLabelColor
         headerLabel.lineBreakMode = .byTruncatingTail
-        originBadgeLabel.alignment = .left
-        originBadgeLabel.font = .systemFont(ofSize: 10, weight: .medium)
-        originBadgeLabel.textColor = PaletteRole.textMuted.color
+        originBadgeLabel.alignment = .right
+        originBadgeLabel.font = .systemFont(ofSize: 11)
+        originBadgeLabel.textColor = .secondaryLabelColor
         originBadgeLabel.isHidden = true
-        closeButton.contentTintColor = PaletteRole.textMuted.color
+        closeButton.contentTintColor = .secondaryLabelColor
         closeButton.target = self
         closeButton.action = #selector(closePressed)
 
@@ -95,17 +97,18 @@ final class LyricsPanelView: NSView {
         scrollView.documentView = listView
 
         fallbackIcon.imageScaling = .scaleProportionallyDown
+        fallbackIcon.setAccessibilityElement(false)
         loadingSpinner.style = .spinning
         loadingSpinner.controlSize = .small
         loadingSpinner.isDisplayedWhenStopped = false
         loadingSpinner.isHidden = true
 
         fallbackMessageLabel.alignment = .center
-        fallbackMessageLabel.font = .systemFont(ofSize: 14, weight: .medium)
-        fallbackMessageLabel.textColor = PaletteRole.text.color
+        fallbackMessageLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        fallbackMessageLabel.textColor = .labelColor
         fallbackDetailLabel.alignment = .center
         fallbackDetailLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        fallbackDetailLabel.textColor = PaletteRole.textMuted.color
+        fallbackDetailLabel.textColor = .secondaryLabelColor
 
         lookupButton.target = self
         lookupButton.action = #selector(lookupPressed)
@@ -119,73 +122,43 @@ final class LyricsPanelView: NSView {
         cancelButton.isHidden = true
         cancelButton.setAccessibilityLabel("Cancel lyrics lookup")
 
-        for view in [fallbackIcon, loadingSpinner, fallbackMessageLabel, fallbackDetailLabel,
+        for view in [fallbackIcon, fallbackMessageLabel, fallbackDetailLabel,
                      lookupButton, cancelButton] as [NSView] {
             fallbackView.addSubview(view)
         }
 
-        for view in [originBadgeLabel, headerLabel, closeButton, headerDivider, scrollView, fallbackView] as [NSView] {
+        for view in [originBadgeLabel, headerLabel, closeButton, loadingSpinner, scrollView] as [NSView] {
             addSubview(view)
         }
-        applyHeaderStyle("LYRICS")
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    override func draw(_ dirtyRect: NSRect) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            if usesMusicSurface {
-                let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-                let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
-                PaletteRole.surface.color.setFill()
-                path.fill()
-                PaletteRole.borderSubtle.color.setStroke()
-                path.lineWidth = 1
-                path.stroke()
-            } else {
-                PaletteRole.canvas.color.setFill()
-                bounds.fill()
-            }
-            PaletteRole.borderSubtle.color.setFill()
-            headerDivider.frame.fill()
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyHeaderStyle(displayed.header)
-        originBadgeLabel.textColor = PaletteRole.textMuted.color
-        closeButton.contentTintColor = PaletteRole.textMuted.color
-        fallbackIcon.contentTintColor = fallbackTint(for: displayed)
-        fallbackMessageLabel.textColor = PaletteRole.text.color
-        fallbackDetailLabel.textColor = PaletteRole.textMuted.color
-        for row in syncedRowButtons { row.refreshAppearance() }
-        for label in plainRowLabels { label.textColor = PaletteRole.text.color.withAlphaComponent(0.88) }
-        needsDisplay = true
-    }
-
     override func layout() {
         super.layout()
-        let headerHeight: CGFloat = usesMusicSurface ? 32 : 44
-        let sideInset: CGFloat = usesMusicSurface ? 12 : 28
-        let badgeWidth: CGFloat = originBadgeLabel.isHidden ? 0 : 72
-        originBadgeLabel.frame = NSRect(x: 10, y: usesMusicSurface ? 9 : 15, width: badgeWidth, height: 15)
-        let headerLead: CGFloat = max(34, badgeWidth + 14)
-        headerLabel.frame = NSRect(x: headerLead, y: usesMusicSurface ? 8 : 14,
-                                   width: max(0, bounds.width - headerLead - 34), height: 18)
-        closeButton.frame = NSRect(x: max(4, bounds.width - 30), y: usesMusicSurface ? 4 : 10, width: 24, height: 24)
-        headerDivider.frame = NSRect(x: usesMusicSurface ? 1 : 0, y: headerHeight,
-                                     width: max(0, bounds.width - (usesMusicSurface ? 2 : 0)), height: 1)
+        let headerHeight: CGFloat = usesMusicSurface || bounds.height < 180 ? 36 : 42
+        let sideInset: CGFloat = usesMusicSurface ? 16 : 20
+        let center = headerHeight / 2
+        closeButton.frame = NSRect(x: bounds.width - 34, y: center - 14, width: 28, height: 28)
+        let badgeWidth: CGFloat = originBadgeLabel.isHidden ? 0 : ceil(originBadgeLabel.intrinsicContentSize.width)
+        let trailing = closeButton.frame.minX - 6
+        originBadgeLabel.frame = NSRect(x: trailing - badgeWidth, y: center - 8, width: badgeWidth, height: 16)
+        loadingSpinner.frame = NSRect(x: trailing - 16, y: center - 8, width: 16, height: 16)
+        let headerEnd = loadingSpinner.isHidden ? originBadgeLabel.frame.minX : loadingSpinner.frame.minX
+        headerLabel.frame = NSRect(x: sideInset, y: center - 8,
+                                   width: max(0, headerEnd - sideInset - 6), height: 16)
 
-        let bodyRect = NSRect(x: 0, y: headerHeight + 1,
-                              width: bounds.width, height: max(0, bounds.height - headerHeight - 1))
-        scrollView.frame = bodyRect
-        fallbackView.frame = bodyRect
-
-        layoutFallback(in: bodyRect, sideInset: sideInset)
-        layoutRows(in: bodyRect, sideInset: sideInset)
-
-        if let pending = pendingScrollIndex, bodyRect.height > 20, syncedRowButtons.indices.contains(pending) {
+        let previousSize = scrollView.bounds.size
+        scrollView.frame = NSRect(x: 0, y: headerHeight,
+                                  width: bounds.width, height: max(0, bounds.height - headerHeight - 6))
+        let viewport = scrollView.contentView.bounds.size
+        if scrollView.documentView === fallbackView {
+            layoutFallback(in: viewport, sideInset: sideInset)
+            return
+        }
+        layoutRows(in: viewport, sideInset: sideInset)
+        if previousSize != scrollView.bounds.size { pendingScrollIndex = displayed.activeIndex }
+        if let pending = pendingScrollIndex, viewport.height > 20, syncedRowButtons.indices.contains(pending) {
             pendingScrollIndex = nil
             scrollRowToCenter(pending)
         }
@@ -233,17 +206,23 @@ final class LyricsPanelView: NSView {
         syncedRowButtons.removeAll()
         plainRowLabels.removeAll()
         pendingScrollIndex = nil
-        applyHeaderStyle(snapshot.header)
+        headerLabel.stringValue = snapshot.header
         updateOriginBadge(for: snapshot)
+        let hasLyrics = snapshot.state == .synced || snapshot.state == .plain
+        scrollView.documentView = hasLyrics ? listView : fallbackView
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        lookupButton.isHidden = true
+        cancelButton.isHidden = true
+        loadingSpinner.isHidden = snapshot.state != .loading
+        if loadingSpinner.isHidden {
+            loadingSpinner.stopAnimation(nil)
+        } else {
+            loadingSpinner.startAnimation(nil)
+        }
 
         switch snapshot.state {
         case .synced:
-            loadingSpinner.stopAnimation(nil)
-            loadingSpinner.isHidden = true
-            lookupButton.isHidden = true
-            cancelButton.isHidden = true
-            scrollView.isHidden = false
-            fallbackView.isHidden = true
             for (index, line) in snapshot.lines.enumerated() {
                 let button = LyricLineButton(line: line, compact: usesMusicSurface)
                 button.tag = index
@@ -252,46 +231,25 @@ final class LyricsPanelView: NSView {
                 listView.addSubview(button)
                 syncedRowButtons.append(button)
             }
-            scrollView.contentView.scroll(to: .zero)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
             setAccessibilityValue("Synced lyrics, \(snapshot.lines.count) lines")
 
         case .plain:
-            loadingSpinner.stopAnimation(nil)
-            loadingSpinner.isHidden = true
-            lookupButton.isHidden = true
-            cancelButton.isHidden = true
-            scrollView.isHidden = false
-            fallbackView.isHidden = true
             for line in snapshot.lines {
                 let label = NSTextField(wrappingLabelWithString: line.text)
-                label.alignment = .center
-                label.font = .systemFont(ofSize: usesMusicSurface ? 14 : 16, weight: .regular)
-                label.textColor = PaletteRole.text.color.withAlphaComponent(0.88)
+                label.font = plainFont
+                label.textColor = .labelColor
                 label.setAccessibilityRole(.staticText)
                 listView.addSubview(label)
                 plainRowLabels.append(label)
             }
-            scrollView.contentView.scroll(to: .zero)
-            scrollView.reflectScrolledClipView(scrollView.contentView)
             setAccessibilityValue("Plain lyrics, \(snapshot.lines.count) lines")
 
         case .missing, .invalid, .loading, .unavailable, .instrumental, .notFound, .error:
-            scrollView.isHidden = true
-            fallbackView.isHidden = false
             let (symbol, message, detail) = fallbackContent(for: snapshot)
-            if snapshot.state == .loading {
-                fallbackIcon.isHidden = true
-                loadingSpinner.isHidden = false
-                loadingSpinner.startAnimation(nil)
-            } else {
-                loadingSpinner.stopAnimation(nil)
-                loadingSpinner.isHidden = true
-                fallbackIcon.isHidden = false
-                fallbackIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                    .withSymbolConfiguration(.init(pointSize: 24, weight: .regular))
-                fallbackIcon.contentTintColor = fallbackTint(for: snapshot)
-            }
+            fallbackIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 24, weight: .regular))
+            fallbackIcon.contentTintColor = snapshot.state == .error || snapshot.state == .invalid
+                ? .systemOrange : .secondaryLabelColor
             fallbackMessageLabel.stringValue = message
             fallbackDetailLabel.stringValue = detail
             fallbackDetailLabel.isHidden = detail.isEmpty
@@ -325,19 +283,6 @@ final class LyricsPanelView: NSView {
         } else {
             originBadgeLabel.stringValue = ""
             originBadgeLabel.isHidden = true
-        }
-    }
-
-    private func fallbackTint(for snapshot: LyricsLookupSnapshot) -> NSColor {
-        switch snapshot.state {
-        case .error, .invalid:
-            return NSColor.systemOrange
-        case .notFound:
-            return PaletteRole.textMuted.color
-        case .missing where snapshot.privateSession:
-            return PaletteRole.textMuted.color
-        default:
-            return PaletteRole.accent.color.withAlphaComponent(0.85)
         }
     }
 
@@ -377,15 +322,17 @@ final class LyricsPanelView: NSView {
         if let previous, syncedRowButtons.indices.contains(previous) {
             syncedRowButtons[previous].isActiveLine = false
         }
-        if let active, syncedRowButtons.indices.contains(active) {
-            syncedRowButtons[active].isActiveLine = true
+        pendingScrollIndex = nil
+        guard let active, syncedRowButtons.indices.contains(active) else { return }
+        let row = syncedRowButtons[active]
+        row.isActiveLine = true
+        // The type metrics never change on a tick, so following the playhead does
+        // not require measuring the entire sheet again.
+        if row.frame.height > 0 && scrollView.contentView.bounds.height > 20 {
+            scrollRowToCenter(active)
+        } else {
+            pendingScrollIndex = active
             needsLayout = true
-            layoutSubtreeIfNeeded()
-            if scrollView.contentView.bounds.height > 20 && syncedRowButtons[active].frame.height > 0 {
-                scrollRowToCenter(active)
-            } else {
-                pendingScrollIndex = active
-            }
         }
     }
 
@@ -401,93 +348,69 @@ final class LyricsPanelView: NSView {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func layoutRows(in bodyRect: NSRect, sideInset: CGFloat) {
-        let viewportWidth = max(120, bodyRect.width)
-        let contentWidth = usesMusicSurface
-            ? max(100, viewportWidth - 2 * sideInset)
-            : min(520, max(160, viewportWidth - 2 * sideInset))
-        let x = (viewportWidth - contentWidth) / 2
-        let verticalPad: CGFloat = max(24, min(72, bodyRect.height * 0.24))
-        var y = verticalPad
-
+    private func layoutRows(in viewport: NSSize, sideInset: CGFloat) {
+        // The first and last lines need enough space to reach the same reading
+        // position as every verse in between, including after a size change.
+        let textWidth = min(540, max(0, viewport.width - 2 * sideInset))
+        var y: CGFloat = 8
         if !syncedRowButtons.isEmpty {
-            for button in syncedRowButtons {
-                let height = button.measuredHeight(forWidth: contentWidth)
-                button.frame = NSRect(x: x, y: y, width: contentWidth, height: height)
-                y += height + 4
+            let width = textWidth + 2 * LyricLineButton.textInset
+            let x = (viewport.width - width) / 2
+            for (index, button) in syncedRowButtons.enumerated() {
+                let height = button.measuredHeight(forWidth: width)
+                if index == 0 { y = max(0, (viewport.height - height) / 2) }
+                button.frame = NSRect(x: x, y: y, width: width, height: height)
+                y += height
             }
-        } else if !plainRowLabels.isEmpty {
+            if let last = syncedRowButtons.last {
+                y += max(0, (viewport.height - last.frame.height) / 2)
+            }
+        } else {
+            let x = (viewport.width - textWidth) / 2
             for label in plainRowLabels {
-                let cellSize = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: contentWidth, height: .greatestFiniteMagnitude))
-                    ?? CGSize(width: contentWidth, height: 22)
-                let height = max(20, ceil(cellSize.height))
-                label.frame = NSRect(x: x, y: y, width: contentWidth, height: height)
-                y += height + 8
+                let height = max(20, measuredHeight(of: label, width: textWidth))
+                label.frame = NSRect(x: x, y: y, width: textWidth, height: height)
+                y += height + 10
             }
         }
-        listView.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: max(bodyRect.height, y + verticalPad))
+        listView.frame = NSRect(x: 0, y: 0, width: viewport.width, height: max(viewport.height, y))
     }
 
-    private func layoutFallback(in bodyRect: NSRect, sideInset: CGFloat) {
-        let contentWidth = min(280, max(120, bodyRect.width - 2 * sideInset))
-        let messageSize = fallbackMessageLabel.cell?.cellSize(
-            forBounds: NSRect(x: 0, y: 0, width: contentWidth, height: .greatestFiniteMagnitude))
-            ?? CGSize(width: contentWidth, height: 20)
-        let detailSize = fallbackDetailLabel.isHidden ? .zero
-            : (fallbackDetailLabel.cell?.cellSize(
-                forBounds: NSRect(x: 0, y: 0, width: contentWidth, height: .greatestFiniteMagnitude))
-                ?? CGSize(width: contentWidth, height: 18))
-        let activeButton: NSView? = !cancelButton.isHidden ? cancelButton : (!lookupButton.isHidden ? lookupButton : nil)
-        let buttonSize: CGSize = activeButton.map { view in
-            let intrinsic = view.intrinsicContentSize
-            return CGSize(width: min(contentWidth, max(108, ceil(intrinsic.width))),
-                          height: max(28, ceil(intrinsic.height)))
-        } ?? .zero
+    private func measuredHeight(of label: NSTextField, width: CGFloat) -> CGFloat {
+        let box = NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)
+        return ceil(label.cell?.cellSize(forBounds: box).height ?? label.intrinsicContentSize.height)
+    }
 
-        let iconSide: CGFloat = 28
-        let totalHeight = iconSide + 10 + ceil(messageSize.height)
-            + (detailSize.height > 0 ? 6 + ceil(detailSize.height) : 0)
-            + (buttonSize.height > 0 ? 14 + buttonSize.height : 0)
-        let top = max(12, (bodyRect.height - totalHeight) / 2)
-        let x = (bodyRect.width - contentWidth) / 2
-
-        let iconFrame = NSRect(x: (bodyRect.width - iconSide) / 2, y: top, width: iconSide, height: iconSide)
-        fallbackIcon.frame = iconFrame
-        let spinnerSide: CGFloat = 18
-        loadingSpinner.frame = NSRect(x: (bodyRect.width - spinnerSide) / 2,
-                                      y: top + (iconSide - spinnerSide) / 2,
-                                      width: spinnerSide, height: spinnerSide)
-        fallbackMessageLabel.frame = NSRect(x: x, y: iconFrame.maxY + 10,
-                                            width: contentWidth, height: ceil(messageSize.height))
-        var cursorY = fallbackMessageLabel.frame.maxY
-        if detailSize.height > 0 {
-            fallbackDetailLabel.frame = NSRect(x: x, y: cursorY + 6,
-                                               width: contentWidth, height: ceil(detailSize.height))
-            cursorY = fallbackDetailLabel.frame.maxY
-        }
-        if let activeButton {
-            activeButton.frame = NSRect(
-                x: (bodyRect.width - buttonSize.width) / 2,
-                y: cursorY + 14,
-                width: buttonSize.width,
-                height: buttonSize.height)
+    private func layoutFallback(in viewport: NSSize, sideInset: CGFloat) {
+        let width = min(360, max(0, viewport.width - 2 * sideInset))
+        let x = (viewport.width - width) / 2
+        let messageHeight = measuredHeight(of: fallbackMessageLabel, width: width)
+        let detailHeight = fallbackDetailLabel.isHidden ? 0 : measuredHeight(of: fallbackDetailLabel, width: width)
+        let action: NSButton? = !cancelButton.isHidden ? cancelButton : (!lookupButton.isHidden ? lookupButton : nil)
+        let buttonHeight = action.map { max(28, ceil($0.intrinsicContentSize.height)) } ?? 0
+        let textHeight = messageHeight + (detailHeight > 0 ? detailHeight + 4 : 0)
+        let contentHeight = textHeight + (buttonHeight > 0 ? buttonHeight + 8 : 0)
+        fallbackIcon.isHidden = displayed.state == .loading || contentHeight + 56 > viewport.height
+        let iconSpace: CGFloat = fallbackIcon.isHidden ? 0 : 36
+        let top = max(2, floor((viewport.height - iconSpace - contentHeight) / 2))
+        fallbackView.frame = NSRect(x: 0, y: 0, width: viewport.width,
+                                    height: max(viewport.height, top + iconSpace + contentHeight + 2))
+        fallbackIcon.frame = NSRect(x: viewport.width / 2 - 14, y: top, width: 28, height: 28)
+        fallbackMessageLabel.frame = NSRect(x: x, y: top + iconSpace, width: width, height: messageHeight)
+        fallbackDetailLabel.frame = NSRect(x: x, y: fallbackMessageLabel.frame.maxY + 4,
+                                           width: width, height: detailHeight)
+        if let action {
+            let buttonWidth = min(width, max(108, ceil(action.intrinsicContentSize.width)))
+            action.frame = NSRect(x: (viewport.width - buttonWidth) / 2, y: top + iconSpace + textHeight + 8,
+                                  width: buttonWidth, height: buttonHeight)
         }
     }
+
+    private var plainFont: NSFont { .systemFont(ofSize: usesMusicSurface ? 15 : 18) }
 
     private func updateRowTypography() {
         for button in syncedRowButtons { button.compact = usesMusicSurface }
-        for label in plainRowLabels {
-            label.font = .systemFont(ofSize: usesMusicSurface ? 14 : 16, weight: .regular)
-        }
-    }
-
-    private func applyHeaderStyle(_ text: String) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-            .foregroundColor: PaletteRole.link.color,
-            .kern: 1.8,
-        ]
-        headerLabel.attributedStringValue = NSAttributedString(string: text, attributes: attrs)
+        for label in plainRowLabels { label.font = plainFont }
     }
 
     @objc private func lyricRowClicked(_ sender: LyricLineButton) {
@@ -510,14 +433,15 @@ final class LyricsPanelView: NSView {
 
 /// One clickable synced lyric line button.
 final class LyricLineButton: NSButton {
+    static let textInset: CGFloat = 12
     let line: LyricsLineView
     var compact: Bool {
-        didSet { updateStyle() }
+        didSet { updateTypography() }
     }
     var isActiveLine = false {
         didSet {
             guard oldValue != isActiveLine else { return }
-            updateStyle()
+            label.textColor = isActiveLine ? .labelColor : .secondaryLabelColor
             setAccessibilityValue(isActiveLine ? "Current line" : nil)
             needsDisplay = true
         }
@@ -537,7 +461,8 @@ final class LyricLineButton: NSButton {
         title = ""
         setButtonType(.momentaryChange)
         focusRingType = .none
-        label.alignment = .center
+        label.textColor = .secondaryLabelColor
+        label.setAccessibilityElement(false)
         label.stringValue = line.text
         label.isEditable = false
         label.isSelectable = false
@@ -546,7 +471,7 @@ final class LyricLineButton: NSButton {
         addSubview(label)
         setAccessibilityRole(.button)
         setAccessibilityLabel(line.isGap ? "Instrumental break" : line.text)
-        updateStyle()
+        updateTypography()
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(line:compact:)") }
@@ -554,7 +479,8 @@ final class LyricLineButton: NSButton {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
     }
@@ -562,60 +488,43 @@ final class LyricLineButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
     override func layout() {
         super.layout()
-        label.frame = bounds.insetBy(dx: 10, dy: 6)
+        label.frame = bounds.insetBy(dx: Self.textInset, dy: 7)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let rect = bounds.insetBy(dx: 2, dy: 1)
-            let pill = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-            if isActiveLine {
-                PaletteRole.accent.color.withAlphaComponent(0.16).setFill()
-                pill.fill()
-            } else if hovered || isHighlighted {
-                PaletteRole.text.color.withAlphaComponent(0.07).setFill()
-                pill.fill()
-            }
-            if window?.firstResponder === self {
-                PaletteRole.focus.color.setStroke()
-                pill.lineWidth = 2
-                pill.stroke()
-            }
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        let target = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        if hovered || isHighlighted {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.12 : 0.06).setFill()
+            target.fill()
+        }
+        if isActiveLine {
+            let mark = NSRect(x: 4, y: bounds.midY - 8, width: 3, height: 16)
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(roundedRect: mark, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        if window?.firstResponder === self {
+            NSColor.keyboardFocusIndicatorColor.setStroke()
+            target.lineWidth = 2
+            target.stroke()
         }
     }
 
     func measuredHeight(forWidth width: CGFloat) -> CGFloat {
-        let inner = max(40, width - 20)
+        let inner = max(40, width - 2 * Self.textInset)
         let size = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: inner, height: .greatestFiniteMagnitude))
             ?? CGSize(width: inner, height: 22)
-        return max(30, ceil(size.height) + 12)
+        return ceil(size.height) + 14
     }
 
-    func refreshAppearance() {
-        updateStyle()
-        needsDisplay = true
-    }
-
-    private func updateStyle() {
-        let size: CGFloat
-        let weight: NSFont.Weight
-        if isActiveLine {
-            size = compact ? 16 : 20
-            weight = .bold
-        } else {
-            size = compact ? 14 : 17
-            weight = .medium
-        }
-        label.font = .systemFont(ofSize: size, weight: weight)
-        if isActiveLine {
-            label.textColor = PaletteRole.text.color
-        } else if line.isGap {
-            label.textColor = PaletteRole.textMuted.color.withAlphaComponent(0.45)
-        } else {
-            label.textColor = PaletteRole.textMuted.color.withAlphaComponent(0.75)
-        }
+    private func updateTypography() {
+        label.font = .systemFont(ofSize: compact ? 17 : 23, weight: .semibold)
     }
 }
 

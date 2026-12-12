@@ -116,6 +116,39 @@ final class HistoryModelTests: XCTestCase {
     private var shelfActions: [String] = []
 
     @MainActor
+    func testFirstRunKeepsNativeOpenButtonAccessibleThroughDragAndCancel() {
+        _ = NSApplication.shared
+        let firstRun = WelcomeFirstRun()
+        firstRun.frame = CGRect(x: 0, y: 0, width: 440, height: 252)
+        firstRun.layoutSubtreeIfNeeded()
+        let button = firstRun.openButton
+        var opens = 0
+        button.onOpen = { opens += 1 }
+        let original = firstRun.convert(button.bounds, from: button)
+        XCTAssertTrue(firstRun.bounds.contains(original))
+        let peers = button.superview?.subviews.compactMap { $0 as? NSButton } ?? []
+        let url = peers.first { $0.accessibilityLabel() == "Open URL" }
+        XCTAssertNotNil(url)
+        if let url {
+            let urlRect = firstRun.convert(url.bounds, from: url)
+            XCTAssertTrue(firstRun.bounds.contains(urlRect))
+            XCTAssertGreaterThan(urlRect.minX, original.maxX)
+            XCTAssertEqual(urlRect.midY, original.midY, accuracy: 1)
+        }
+        XCTAssertTrue(button.isBordered)
+        XCTAssertNotNil(button.image)
+        XCTAssertEqual(button.accessibilityLabel(), "Open File")
+        XCTAssertTrue(button.canBecomeKeyView)
+        button.dragActive = true
+        firstRun.layoutSubtreeIfNeeded()
+        XCTAssertEqual(original, firstRun.convert(button.bounds, from: button))
+        button.dragActive = false
+        XCTAssertEqual(opens, 0)
+        button.performClick(nil)
+        XCTAssertEqual(opens, 1)
+    }
+
+    @MainActor
     private func mountedShelf(width: CGFloat, height: CGFloat, count: Int) throws -> ([HistoryEntry], [String: HistoryControl]) {
         _ = NSApplication.shared
         let sample = try HistoryFixtures.localEntry()
@@ -172,9 +205,12 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertEqual(gear.size, CGSize(width: 28, height: 28))
         XCTAssertEqual(gear.maxX, footer.maxX - 24, accuracy: 0.5)
         XCTAssertEqual(file.minY, url.minY, accuracy: 0.5)
+        XCTAssertEqual(file.height, url.height, accuracy: 0.5)
         XCTAssertLessThan(file.maxX, url.minX)
         for button in [file, url] {
-            XCTAssertEqual(button.height, 32, accuracy: 0.5)
+            // The large native button bezel varies between macOS versions.
+            XCTAssertGreaterThanOrEqual(button.height, 28)
+            XCTAssertLessThanOrEqual(button.height, 40)
             XCTAssertTrue(CGRect(x: 0, y: 0, width: width, height: footer.minY).contains(button))
         }
         XCTAssertTrue(drop.contains(CGPoint(x: width / 2, y: footer.minY / 2)))
@@ -187,8 +223,6 @@ final class HistoryModelTests: XCTestCase {
             let (cards, controls) = try mountedShelf(width: size.width, height: size.height, count: 3)
             let frames = controls.mapValues(\.frame)
             try checkOpeningActions(frames, width: size.width)
-            let heading = try XCTUnwrap(frames["shelf-heading"])
-            XCTAssertEqual(heading.minY, 27, accuracy: 0.5)
             let preview = try XCTUnwrap(frames["featured-preview"])
             let first = try XCTUnwrap(frames[cards[0].id])
             XCTAssertEqual(preview.height, preview.width * 9 / 16, accuracy: 1)
@@ -216,6 +250,30 @@ final class HistoryModelTests: XCTestCase {
                 previousBottom = row.maxY
             }
             XCTAssertEqual(previousBottom, preview.maxY, accuracy: 0.5)
+        }
+    }
+
+    @MainActor
+    func testWelcomeShelfKeepsTheHeadingAndOpenActionsWithTheVideosAsTheWindowGrows() throws {
+        for size in [CGSize(width: 840, height: 532), CGSize(width: 1120, height: 780)] {
+            let (entries, controls) = try mountedShelf(width: size.width, height: size.height, count: 3)
+            let frames = controls.mapValues(\.frame)
+            let heading = try XCTUnwrap(frames["shelf-heading"])
+            let preview = try XCTUnwrap(frames["featured-preview"])
+            let caption = try XCTUnwrap(frames[entries[0].id])
+            let title = try XCTUnwrap(frames["title:\(entries[0].id)"])
+            let file = try XCTUnwrap(frames["open-file-button"])
+            let footer = try XCTUnwrap(frames["footer"])
+            XCTAssertEqual(heading.minX, preview.minX, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(preview.minY - heading.maxY, 8)
+            XCTAssertLessThanOrEqual(preview.minY - heading.maxY, 16)
+            XCTAssertEqual(title.minY - preview.maxY, 8, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(file.minY - caption.maxY, 16)
+            XCTAssertLessThanOrEqual(file.minY - caption.maxY, 24)
+            XCTAssertEqual(heading.minY, footer.minY - file.maxY, accuracy: 3)
+            let previous = try XCTUnwrap(frames[entries[1].id])
+            let last = try XCTUnwrap(frames[entries[2].id])
+            XCTAssertEqual(last.minY - previous.maxY, 12, accuracy: 1)
         }
     }
 

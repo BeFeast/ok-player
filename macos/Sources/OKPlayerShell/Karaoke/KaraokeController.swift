@@ -151,6 +151,7 @@ final class KaraokeStripView: NSView {
     let titleLabel = NSTextField(labelWithString: "")
     let detailLabel = NSTextField(labelWithString: "")
     let progressBar = NSProgressIndicator()
+    let progressLabel = NSTextField(labelWithString: "")
     let actionButton = NSButton(title: "Cancel", target: nil, action: nil)
     let modeControl = NSSegmentedControl(labels: ["Original", "Karaoke"], trackingMode: .selectOne,
                                          target: nil, action: nil)
@@ -177,11 +178,17 @@ final class KaraokeStripView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Karaoke")
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
         detailLabel.font = .systemFont(ofSize: 11)
         detailLabel.textColor = .secondaryLabelColor
         for label in [titleLabel, detailLabel] { label.lineBreakMode = .byTruncatingTail }
+        progressLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        progressLabel.alignment = .right
+        progressLabel.textColor = .secondaryLabelColor
+        progressLabel.setAccessibilityElement(false)
         progressBar.style = .bar
+        progressBar.setAccessibilityLabel("Karaoke progress")
         progressBar.controlSize = .small
         progressBar.minValue = 0
         progressBar.maxValue = 1
@@ -193,9 +200,9 @@ final class KaraokeStripView: NSView {
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
         modeControl.setAccessibilityLabel("Karaoke audio")
-        vocalLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        vocalLabel.font = .systemFont(ofSize: 12, weight: .medium)
         vocalLabel.textColor = .secondaryLabelColor
-        vocalValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        vocalValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         vocalValueLabel.textColor = .secondaryLabelColor
         vocalValueLabel.alignment = .right
         blendNoteLabel.font = .systemFont(ofSize: 11)
@@ -207,7 +214,7 @@ final class KaraokeStripView: NSView {
         vocalSlider.target = self
         vocalSlider.action = #selector(vocalLevelChanged)
         vocalSlider.setAccessibilityLabel("Vocal level")
-        ([titleLabel, detailLabel, progressBar, actionButton, modeControl, vocalLabel, vocalSlider,
+        ([titleLabel, detailLabel, progressBar, progressLabel, actionButton, modeControl, vocalLabel, vocalSlider,
           vocalValueLabel, blendNoteLabel] as [NSView]).forEach(addSubview)
     }
 
@@ -219,14 +226,19 @@ final class KaraokeStripView: NSView {
         displayed = view
         isHidden = view.state == .unavailable || view.state == .idle
         titleLabel.stringValue = view.message ?? ""
+        titleLabel.toolTip = view.message
         detailLabel.stringValue = view.detail ?? ""
+        detailLabel.toolTip = view.detail
+        detailLabel.isHidden = detailLabel.stringValue.isEmpty
         let running = view.state.isRunning
         progressBar.isHidden = !running
+        progressLabel.isHidden = !running || view.progress == nil
         if running {
             if let progress = view.progress {
                 progressBar.stopAnimation(nil)
                 progressBar.isIndeterminate = false
                 progressBar.doubleValue = progress
+                progressLabel.stringValue = progress.formatted(.percent.precision(.fractionLength(0)))
             } else {
                 progressBar.isIndeterminate = true
                 progressBar.startAnimation(nil)
@@ -249,25 +261,36 @@ final class KaraokeStripView: NSView {
         vocalSlider.setAccessibilityValueDescription("\(view.vocalLevel)%")
         blendNoteLabel.isHidden = !ready || view.blendNote == nil
         blendNoteLabel.stringValue = view.blendNote ?? ""
+        blendNoteLabel.toolTip = view.blendNote
         setAccessibilityValue([view.message, view.detail].compactMap { $0 }.joined(separator: ". "))
         needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        let trailingWidth: CGFloat = !modeControl.isHidden ? 150 : !actionButton.isHidden ? 84 : 0
+        let modeWidth: CGFloat = max(142, ceil(modeControl.intrinsicContentSize.width))
+        let actionWidth: CGFloat = max(64, ceil(actionButton.intrinsicContentSize.width))
+        let trailingWidth: CGFloat = !modeControl.isHidden ? modeWidth : !actionButton.isHidden ? actionWidth : 0
         let textWidth = max(0, bounds.width - trailingWidth - (trailingWidth > 0 ? 8 : 0))
-        titleLabel.frame = NSRect(x: 0, y: 2, width: textWidth, height: 16)
+        let center = Self.height / 2
         let hasBar = !progressBar.isHidden
-        progressBar.frame = NSRect(x: 0, y: 21, width: textWidth, height: 6)
-        detailLabel.frame = NSRect(x: 0, y: hasBar ? 29 : 20, width: textWidth, height: 15)
-        modeControl.frame = NSRect(x: bounds.width - 150, y: 9, width: 150, height: 24)
-        actionButton.frame = NSRect(x: bounds.width - 84, y: 9, width: 84, height: 24)
+        // A running job can have a long stage name. Keep the action underneath
+        // so the title has the full width, even in the narrowest music window.
+        let stacked = hasBar || !detailLabel.isHidden
+        let controlsY: CGFloat = stacked ? 20 : center - 12
+        let titleWidth = stacked ? bounds.width - (progressLabel.isHidden ? 0 : 46) : textWidth
+        titleLabel.frame = NSRect(x: 0, y: stacked ? 0 : center - 9, width: max(0, titleWidth), height: 18)
+        progressLabel.frame = NSRect(x: bounds.width - 40, y: 1, width: 40, height: 16)
+        modeControl.frame = NSRect(x: bounds.width - modeWidth, y: controlsY, width: modeWidth, height: 24)
+        actionButton.frame = NSRect(x: bounds.width - actionWidth, y: controlsY, width: actionWidth, height: 24)
+        progressBar.frame = NSRect(x: 0, y: detailLabel.isHidden ? 29 : 20, width: textWidth, height: 6)
+        detailLabel.frame = NSRect(x: 0, y: hasBar ? 28 : 24, width: textWidth, height: 16)
+
         let row = Self.height
-        vocalLabel.frame = NSRect(x: 0, y: row + 4, width: 46, height: 15)
-        vocalValueLabel.frame = NSRect(x: bounds.width - 40, y: row + 4, width: 40, height: 15)
-        vocalSlider.frame = NSRect(x: 50, y: row + 1, width: max(0, bounds.width - 96), height: 20)
-        blendNoteLabel.frame = NSRect(x: 0, y: row + 4, width: bounds.width, height: 15)
+        vocalLabel.frame = NSRect(x: 0, y: row + 4, width: 46, height: 16)
+        vocalValueLabel.frame = NSRect(x: bounds.width - 40, y: row + 4, width: 40, height: 16)
+        vocalSlider.frame = NSRect(x: 50, y: row + 2, width: max(0, bounds.width - 96), height: 20)
+        blendNoteLabel.frame = NSRect(x: 0, y: row + 4, width: bounds.width, height: 16)
     }
 
     @objc private func actionPressed() {

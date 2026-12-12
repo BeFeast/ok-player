@@ -15,7 +15,7 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let hintLabel = NSTextField(wrappingLabelWithString: "")
     let errorContainer = PalettePanel(
         fill: PaletteRole.danger.color.withAlphaComponent(0.10),
-        border: PaletteRole.danger.color.withAlphaComponent(0.35),
+        border: NSColor.clear,
         radius: 6
     )
     let errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -186,20 +186,20 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         window.isReleasedWhenClosed = false
 
-        let root = PaletteSurface(fill: .surface)
+        let root = PlayerCanvas()
         window.contentView = root
 
         let titleLabel = NSTextField(labelWithString: "Open URL")
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
+        let header = PlayerSheet.heading(titleLabel, symbol: "link", in: window)
 
-        let subtitleLabel = NSTextField(labelWithString: "Enter a direct stream URL or YouTube link to play.")
+        let subtitleLabel = NSTextField(labelWithString: "Paste a link to a video or stream.")
         subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = PaletteRole.textMuted.color
+        subtitleLabel.textColor = .secondaryLabelColor
 
         urlField.placeholderString = state.placeholder
         urlField.font = .systemFont(ofSize: 13)
         urlField.usesSingleLineMode = true
+        urlField.controlSize = .large
         urlField.lineBreakMode = .byTruncatingHead
         urlField.bezelStyle = .roundedBezel
         urlField.delegate = self
@@ -211,12 +211,12 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let symbolName = state.ytDlpAvailable ? "checkmark.circle.fill" : "info.circle"
         hintIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        hintIcon.contentTintColor = state.ytDlpAvailable ? PaletteRole.accent.color : PaletteRole.textMuted.color
+        hintIcon.contentTintColor = state.ytDlpAvailable ? PaletteRole.accent.color : .secondaryLabelColor
         hintIcon.setContentHuggingPriority(.required, for: .horizontal)
 
         hintLabel.stringValue = state.ytDlpHint
-        hintLabel.font = .systemFont(ofSize: 11.5)
-        hintLabel.textColor = PaletteRole.textMuted.color
+        hintLabel.font = .systemFont(ofSize: 12)
+        hintLabel.textColor = .secondaryLabelColor
         hintLabel.preferredMaxLayoutWidth = 396
 
         let hintRow = NSStackView(views: [hintIcon, hintLabel])
@@ -239,16 +239,18 @@ final class OpenURLPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pasteButton.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+        pasteButton.imagePosition = .imageLeading
         let actions = NSStackView(views: [pasteButton, spacer, cancelButton, openButton])
         actions.orientation = .horizontal
         actions.alignment = .centerY
         actions.spacing = 8
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel, urlField, errorContainer, hintRow, actions])
+        let stack = NSStackView(views: [header, subtitleLabel, urlField, errorContainer, hintRow, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(4, after: titleLabel)
+        stack.spacing = 12
+        stack.setCustomSpacing(4, after: header)
         stack.setCustomSpacing(14, after: hintRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)

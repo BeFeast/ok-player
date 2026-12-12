@@ -71,6 +71,7 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         welcome.onOpenFile = openFile
         welcome.onOpenURL = openURL
         firstRun.openButton.onOpen = { [weak welcome] in welcome?.openFile() }
+        firstRun.urlButton.onOpen = { [weak welcome] in welcome?.openURL() }
         welcome.onShowHistory = { [weak self] in self?.showHistory() }
         welcome.onShowSettings = openSettings
         welcome.onPrivacyChanged = posters.setPrivate
@@ -279,13 +280,13 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         let model = page
         MainActor.assumeIsolated {
             let hosting = NSHostingController(rootView: HistoryView(model: model, posters: posters)
-                .background(PaletteRole.canvas.swiftUI))
+                .background(Color(nsColor: .windowBackgroundColor)))
             hosting.sizingOptions = [.minSize]
             made = NSWindow(contentViewController: hosting)
         }
         let window = made ?? NSWindow()
         window.title = "History"
-        window.backgroundColor = PaletteRole.canvas.color
+        window.backgroundColor = .windowBackgroundColor
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 640, height: 560))

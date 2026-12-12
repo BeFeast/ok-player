@@ -94,8 +94,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         case .separator:
             return NSMenuItem.separator()
         case .standard(.openRecent):
+            openRecent?.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
             return openRecent
         case .standard(.history):
+            history?.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
             return history
         case .standard(.services):
             let services = NSMenu(title: StandardMenuItem.services.title)
@@ -122,6 +124,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             submenu.delegate = self
             dynamic[ObjectIdentifier(submenu)] = id
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.image = CommandSymbols.image(for: id)
             item.submenu = submenu
             return item
         }

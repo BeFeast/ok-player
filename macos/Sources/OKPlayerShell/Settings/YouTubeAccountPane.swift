@@ -30,17 +30,17 @@ final class YouTubeAccountPane: NSView {
     @objc private func signOutClicked() { model.signOut() }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
-        let title = label("YouTube", size: 11, weight: .semibold, muted: true)
+        let title = SettingsStyle.heading("YouTube")
         let intro = label(
             "When YouTube asks OK Player to confirm it is not a bot, OK Player first tries without an account. If that fails, it can use a YouTube sign-in kept in its own web view. OK Player never reads Safari, Chrome or any other browser's data, and never uses the sign-in in a Private session. YouTube may limit or flag accounts used by downloaders.",
             muted: true
         )
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.textColor = PaletteRole.text.color
+        statusLabel.textColor = .labelColor
         statusLabel.setAccessibilityLabel("YouTube sign-in status")
 
         signInButton.bezelStyle = .rounded
@@ -81,8 +81,8 @@ final class YouTubeAccountPane: NSView {
     private func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                        muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

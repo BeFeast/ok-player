@@ -213,6 +213,87 @@ final class LyricsTests: XCTestCase {
         XCTAssertEqual(sought, [10.5])
     }
 
+    func testSyncedLinesStayCenteredAndClickableFromFirstToLastAfterResize() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 256),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let panel = LyricsPanelView()
+        window.contentView = panel
+        panel.isHidden = false
+        let lines = [
+            "The night has come",
+            "A longer line that wraps to the next line in the narrow music window",
+            "♪",
+            "Stand by me",
+        ].enumerated().map { index, text in
+            LyricsLineView(timeSeconds: Double(index * 4), text: text, isGap: index == 2)
+        }
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .synced, origin: .karaoke, message: nil, detail: nil, lines: lines, activeIndex: 0,
+            lookupInFlight: false, canLookupOnline: false, privateSession: false)
+        var sought: [Double] = []
+        panel.onSeek = { sought.append($0) }
+        panel.show(view)
+        window.layoutIfNeeded()
+        let frames = panel.syncedRowButtons.map(\.frame)
+        XCTAssertGreaterThan(frames[1].height, frames[0].height)
+        for index in [0, 1, 3] {
+            view.activeIndex = index
+            panel.show(view)
+            window.layoutIfNeeded()
+            let row = panel.syncedRowButtons[index]
+            XCTAssertEqual(row.frame.midY, panel.scrollView.documentVisibleRect.midY, accuracy: 1)
+            XCTAssertEqual(frames, panel.syncedRowButtons.map(\.frame), "Changing lines must not reflow the text")
+            let text = try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first)
+            let point = text.convert(NSPoint(x: text.bounds.midX, y: text.bounds.midY), to: panel.superview)
+            XCTAssertTrue(panel.hitTest(point) === row)
+            row.performClick(nil)
+        }
+        XCTAssertEqual(sought, [0, 4, 12])
+        panel.usesMusicSurface = false
+        window.setContentSize(NSSize(width: 600, height: 330))
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.syncedRowButtons[3].frame.midY, panel.scrollView.documentVisibleRect.midY, accuracy: 1)
+    }
+
+    func testSmallLyricsPanelKeepsLookupVisibleAndLongDetailsScrollable() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 392, height: 140),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let panel = LyricsPanelView()
+        window.contentView = panel
+        panel.isHidden = false
+        panel.usesMusicSurface = false
+        var view = LyricsLookupSnapshot(
+            source: MediaSource(kind: .local, location: "/music/song.mp3"), generation: 1, header: "LYRICS",
+            state: .missing, origin: .none, message: "No lyrics found for this track",
+            detail: "Look up online with LRCLIB or place a matching .lrc file next to the audio file.",
+            lines: [], activeIndex: nil, lookupInFlight: false, canLookupOnline: true, privateSession: false)
+        var lookups = 0
+        panel.onLookupOnline = { lookups += 1 }
+        panel.show(view)
+        window.layoutIfNeeded()
+        let lookup = panel.lookupButton
+        XCTAssertFalse(lookup.isHidden)
+        XCTAssertTrue(panel.bounds.contains(lookup.convert(lookup.bounds, to: panel)))
+        XCTAssertFalse(lookup.frame.intersects(panel.fallbackDetailLabel.frame))
+        lookup.performClick(nil)
+        XCTAssertEqual(lookups, 1)
+
+        view.detail = String(repeating: "More information about this track. ", count: 20)
+        panel.show(view)
+        window.layoutIfNeeded()
+        XCTAssertTrue(lookup.enclosingScrollView === panel.scrollView)
+        XCTAssertGreaterThan(lookup.frame.maxY, panel.scrollView.contentSize.height)
+        lookup.scrollToVisible(lookup.bounds)
+        XCTAssertTrue(lookup.visibleRect.contains(NSPoint(x: lookup.bounds.midX, y: lookup.bounds.midY)))
+    }
+
     func testPlainMissingInvalidAndStaleTrackRejection() {
         _ = NSApplication.shared
         let controller = LyricsController()

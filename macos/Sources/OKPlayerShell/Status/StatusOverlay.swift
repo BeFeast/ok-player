@@ -11,7 +11,8 @@ final class StatusOverlay: NSView {
     /// Takes keyboard focus back from the card: the video view.
     weak var focusReturn: NSView?
 
-    let progressPanel = PalettePanel(radius: 12)
+    let progressPanel = PalettePanel(fill: NSColor.panelTint(opacity: 0.76),
+                                     border: .separatorColor, radius: 18)
     let spinner = NSProgressIndicator()
     let progressLabel = NSTextField(labelWithString: "")
     let elapsedLabel = NSTextField(labelWithString: "")
@@ -21,7 +22,8 @@ final class StatusOverlay: NSView {
     private var thumbnailURL: URL?
     private var thumbnailTask: Task<Void, Never>?
     private let thumbnailSession = URLSession(configuration: .ephemeral)
-    let cardPanel = PalettePanel(radius: 14)
+    let cardPanel = PalettePanel(fill: NSColor.panelTint(opacity: 0.82),
+                                 border: .separatorColor, radius: 18)
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
     let sourceLabel = NSTextField(labelWithString: "")
@@ -33,6 +35,8 @@ final class StatusOverlay: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        progressPanel.installBackdrop()
+        cardPanel.installBackdrop()
         buildProgress()
         buildCard()
         progressPanel.isHidden = true
@@ -171,14 +175,18 @@ final class StatusOverlay: NSView {
         progressLabel.maximumNumberOfLines = 2
         progressLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        elapsedLabel.textColor = PaletteRole.textMuted.color
+        elapsedLabel.textColor = .secondaryLabelColor
         elapsedLabel.isHidden = true
         progressTitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        progressTitle.textColor = PaletteRole.text.color
+        progressTitle.textColor = .labelColor
         progressTitle.lineBreakMode = .byTruncatingTail
         progressTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         progressTitle.isHidden = true
         progressThumbnail.imageScaling = .scaleProportionallyUpOrDown
+        progressThumbnail.wantsLayer = true
+        progressThumbnail.layer?.cornerRadius = 8
+        progressThumbnail.layer?.cornerCurve = .continuous
+        progressThumbnail.layer?.masksToBounds = true
         progressThumbnail.isHidden = true
         cancelButton.bezelStyle = .rounded
         cancelButton.target = self
@@ -199,8 +207,8 @@ final class StatusOverlay: NSView {
             progressPanel.centerYAnchor.constraint(equalTo: centerYAnchor),
             progressPanel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 16),
             progressPanel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
-            column.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 10),
-            column.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -10),
+            column.topAnchor.constraint(equalTo: progressPanel.topAnchor, constant: 14),
+            column.bottomAnchor.constraint(equalTo: progressPanel.bottomAnchor, constant: -14),
             column.leadingAnchor.constraint(equalTo: progressPanel.leadingAnchor, constant: 14),
             column.trailingAnchor.constraint(equalTo: progressPanel.trailingAnchor, constant: -16),
             progressThumbnail.widthAnchor.constraint(equalToConstant: 144),
@@ -211,18 +219,18 @@ final class StatusOverlay: NSView {
     private func buildCard() {
         cardPanel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(cardPanel)
-        iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 26, weight: .regular))
-        iconView.contentTintColor = PaletteRole.danger.color
-        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
+        iconView.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: "Error")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 28, weight: .medium))
+        iconView.contentTintColor = .systemOrange
+        titleLabel.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        titleLabel.textColor = .labelColor
         titleLabel.alignment = .center
         messageLabel.font = NSFont.systemFont(ofSize: 13)
-        messageLabel.textColor = PaletteRole.textMuted.color
+        messageLabel.textColor = .secondaryLabelColor
         messageLabel.alignment = .center
         messageLabel.preferredMaxLayoutWidth = 360
         sourceLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        sourceLabel.textColor = PaletteRole.textMuted.color
+        sourceLabel.textColor = .secondaryLabelColor
         sourceLabel.lineBreakMode = .byTruncatingMiddle
         sourceLabel.maximumNumberOfLines = 1
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -232,7 +240,8 @@ final class StatusOverlay: NSView {
         column.orientation = .vertical
         column.alignment = .centerX
         column.spacing = 8
-        column.setCustomSpacing(14, after: messageLabel)
+        column.setCustomSpacing(4, after: titleLabel)
+        column.setCustomSpacing(12, after: sourceLabel)
         column.translatesAutoresizingMaskIntoConstraints = false
         cardPanel.addSubview(column)
         NSLayoutConstraint.activate([

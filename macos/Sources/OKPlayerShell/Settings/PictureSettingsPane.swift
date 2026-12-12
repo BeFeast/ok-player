@@ -69,7 +69,7 @@ final class PictureSettingsPane: NSView {
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
@@ -83,13 +83,13 @@ final class PictureSettingsPane: NSView {
 
         for label in [decoderLabel, hdrLabel, problemLabel] {
             label.font = .systemFont(ofSize: 12)
-            label.textColor = PaletteRole.textMuted.color
+            label.textColor = .secondaryLabelColor
         }
         decoderLabel.setAccessibilityLabel("Requested and effective decoder")
         hdrLabel.setAccessibilityLabel("HDR handling and source")
         problemLabel.textColor = PaletteRole.danger.color
 
-        let title = pictureLabel("Video", muted: true, weight: .semibold)
+        let title = SettingsStyle.heading("Picture")
         let hardware = NSStackView(views: [pictureColumn([pictureLabel("Hardware decode"), decoderLabel]),
                                           hardwareSwitch])
         hardware.alignment = .centerY
@@ -148,7 +148,7 @@ final class PictureAdjustmentRow: NSStackView {
         reset.bezelStyle = .rounded
         reset.setAccessibilityLabel("Reset \(adjustment.rawValue)")
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        valueLabel.textColor = PaletteRole.textMuted.color
+        valueLabel.textColor = .secondaryLabelColor
         valueLabel.alignment = .right
         let heading = NSStackView(views: [pictureLabel(adjustment.label), NSView(), valueLabel, reset])
         heading.alignment = .centerY
@@ -186,7 +186,7 @@ private func pictureColumn(_ views: [NSView]) -> NSStackView {
 
 private func pictureLabel(_ text: String, muted: Bool = false, weight: NSFont.Weight = .regular) -> NSTextField {
     let label = NSTextField(labelWithString: text)
-    label.font = .systemFont(ofSize: 12, weight: weight)
-    label.textColor = (muted ? PaletteRole.textMuted : .text).color
+    label.font = .systemFont(ofSize: 13, weight: weight)
+    label.textColor = muted ? .secondaryLabelColor : .labelColor
     return label
 }

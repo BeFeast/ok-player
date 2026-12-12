@@ -135,25 +135,24 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
             window.appearance = hostWindow.effectiveAppearance
         }
 
-        let root = PaletteSurface(fill: .surface)
+        let root = PlayerCanvas()
         window.contentView = root
 
-        headingLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        headingLabel.textColor = PaletteRole.text.color
+        let header = PlayerSheet.heading(headingLabel, symbol: "arrow.down.circle", in: window)
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        titleLabel.textColor = PaletteRole.text.color
+        titleLabel.textColor = .labelColor
         titleLabel.maximumNumberOfLines = 2
         titleLabel.preferredMaxLayoutWidth = 380
 
-        destinationLabel.font = .systemFont(ofSize: 11.5)
-        destinationLabel.textColor = PaletteRole.textMuted.color
+        destinationLabel.font = .systemFont(ofSize: 12)
+        destinationLabel.textColor = .secondaryLabelColor
         destinationLabel.lineBreakMode = .byTruncatingMiddle
         destinationLabel.maximumNumberOfLines = 1
         destinationLabel.setAccessibilityLabel("Destination file")
 
         stageLabel.font = .systemFont(ofSize: 12)
-        stageLabel.textColor = PaletteRole.text.color
+        stageLabel.textColor = .secondaryLabelColor
         stageLabel.lineBreakMode = .byTruncatingTail
         stageLabel.maximumNumberOfLines = 1
         stageLabel.setAccessibilityLabel("Save progress status")
@@ -177,20 +176,20 @@ final class SaveProgressPanel: NSObject, NSWindowDelegate {
         actions.alignment = .centerY
 
         let stack = NSStackView(views: [
-            headingLabel,
+            header,
             titleLabel,
             destinationLabel,
-            stageLabel,
             progressBar,
+            stageLabel,
             actions,
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.setCustomSpacing(4, after: headingLabel)
+        stack.setCustomSpacing(4, after: header)
         stack.setCustomSpacing(2, after: titleLabel)
         stack.setCustomSpacing(10, after: destinationLabel)
-        stack.setCustomSpacing(12, after: progressBar)
+        stack.setCustomSpacing(4, after: progressBar)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
 

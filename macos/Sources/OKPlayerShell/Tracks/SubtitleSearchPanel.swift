@@ -3,8 +3,8 @@ import AppKit
 /// Non-modal sheet/panel for searching cues in a supported external SRT/LRC subtitle track.
 /// All parsing, matching, and delay-compensated seeking stay in the Rust session.
 @MainActor
-final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
-    let queryField = NSTextField()
+final class SubtitleSearchPanel: NSPanel, NSSearchFieldDelegate {
+    let queryField = NSSearchField()
     let searchButton = NSButton(title: "Search", target: nil, action: nil)
     let closeButton = NSButton(title: "Close", target: nil, action: nil)
     let statusLabel = NSTextField(wrappingLabelWithString: "Enter subtitle text")
@@ -25,7 +25,7 @@ final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
         )
         title = "Search Subtitles"
         isReleasedWhenClosed = false
-        backgroundColor = PaletteRole.canvas.color
+        backgroundColor = .windowBackgroundColor
         build()
     }
 
@@ -74,7 +74,18 @@ final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
             let button = NSButton(title: "\(match.timestampLabel)  \(match.text)", target: self, action: #selector(selectMatch(_:)))
             button.tag = index
             button.alignment = .left
-            button.bezelStyle = .rounded
+            button.isBordered = false
+            button.bezelStyle = .inline
+            button.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            button.toolTip = match.text
+            let line = NSMutableAttributedString(string: match.timestampLabel + "   ", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ])
+            line.append(NSAttributedString(string: match.text, attributes: [
+                .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
+            ]))
+            button.attributedTitle = line
             button.lineBreakMode = .byTruncatingTail
             button.setAccessibilityLabel("\(match.timestampLabel) \(match.text)")
             resultsStack.addArrangedSubview(button)
@@ -89,15 +100,15 @@ final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
     }
 
     private func build() {
-        let root = NSView()
+        let root = PlayerCanvas()
         root.translatesAutoresizingMaskIntoConstraints = false
         contentView = root
 
         let heading = NSTextField(labelWithString: "Search Subtitles")
-        heading.font = .systemFont(ofSize: 14, weight: .semibold)
-        heading.textColor = PaletteRole.text.color
+        let header = PlayerSheet.heading(heading, symbol: "captions.bubble", in: self)
 
-        queryField.placeholderString = "Cue text"
+        queryField.placeholderString = "Find text in subtitles"
+        queryField.sendsWholeSearchString = true
         queryField.setAccessibilityLabel("Cue text")
         queryField.delegate = self
         queryField.target = self
@@ -121,11 +132,11 @@ final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
         queryRow.spacing = 8
 
         statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = PaletteRole.textMuted.color
+        statusLabel.textColor = .secondaryLabelColor
 
         resultsStack.orientation = .vertical
         resultsStack.alignment = .leading
-        resultsStack.spacing = 6
+        resultsStack.spacing = 2
         resultsStack.translatesAutoresizingMaskIntoConstraints = false
 
         let scroll = NSScrollView()
@@ -140,7 +151,7 @@ final class SubtitleSearchPanel: NSPanel, NSTextFieldDelegate {
         footer.orientation = .horizontal
         footer.alignment = .centerY
 
-        let stack = NSStackView(views: [heading, queryRow, statusLabel, scroll, footer])
+        let stack = NSStackView(views: [header, queryRow, statusLabel, scroll, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10

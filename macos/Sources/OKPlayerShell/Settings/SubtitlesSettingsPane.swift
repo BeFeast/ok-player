@@ -77,7 +77,6 @@ final class SubtitlesSettingsPane: NSView {
             styleControl.segmentCount = view.styleOptions.count
             for (index, option) in view.styleOptions.enumerated() {
                 styleControl.setLabel(option.label, forSegment: index)
-                styleControl.setWidth(option.label.count > 8 ? 104 : 74, forSegment: index)
             }
         }
         if let styleIndex = styleKeys.firstIndex(where: { $0.caseInsensitiveCompare(view.style) == .orderedSame }) {
@@ -248,12 +247,16 @@ final class SubtitlesSettingsPane: NSView {
         styleControl.setAccessibilityLabel("Subtitle style")
 
         presetHintLabel.font = .systemFont(ofSize: 12)
-        presetHintLabel.textColor = PaletteRole.textMuted.color
+        presetHintLabel.textColor = .secondaryLabelColor
 
         defaultLanguagePopUp.target = self
         defaultLanguagePopUp.action = #selector(defaultLanguageChanged)
         defaultLanguagePopUp.setAccessibilityLabel("Preferred subtitle language")
-        defaultLanguagePopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+        for picker in [defaultLanguagePopUp, primaryPopUp, secondaryPopUp] {
+            picker.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+            picker.widthAnchor.constraint(lessThanOrEqualToConstant: 234).isActive = true
+            picker.cell?.lineBreakMode = .byTruncatingTail
+        }
 
         autoLoadSwitch.target = self
         autoLoadSwitch.action = #selector(autoLoadChanged)
@@ -262,18 +265,16 @@ final class SubtitlesSettingsPane: NSView {
         primaryPopUp.target = self
         primaryPopUp.action = #selector(primaryChanged)
         primaryPopUp.setAccessibilityLabel("Primary subtitle track")
-        primaryPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
 
         secondaryPopUp.target = self
         secondaryPopUp.action = #selector(secondaryChanged)
         secondaryPopUp.setAccessibilityLabel("Secondary subtitle track")
-        secondaryPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
 
         secondaryDetailLabel.font = .systemFont(ofSize: 12)
-        secondaryDetailLabel.textColor = PaletteRole.textMuted.color
+        secondaryDetailLabel.textColor = .secondaryLabelColor
 
         delayValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        delayValueLabel.textColor = PaletteRole.text.color
+        delayValueLabel.textColor = .labelColor
         delayValueLabel.alignment = .right
         delayValueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 64).isActive = true
 
@@ -293,11 +294,11 @@ final class SubtitlesSettingsPane: NSView {
 
         for badge in [scribeBadgeLabel, onlineBadgeLabel] {
             badge.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-            badge.textColor = PaletteRole.textMuted.color
+            badge.textColor = .secondaryLabelColor
         }
         for detail in [scribeDetailLabel, onlineDetailLabel] {
             detail.font = .systemFont(ofSize: 12)
-            detail.textColor = PaletteRole.textMuted.color
+            detail.textColor = .secondaryLabelColor
         }
 
         problemLabel.font = .systemFont(ofSize: 12)
@@ -309,35 +310,35 @@ final class SubtitlesSettingsPane: NSView {
         feedbackLabel.isHidden = true
 
         let presentationCard = makeCard([
-            makeLabel("Presentation", size: 11, weight: .semibold, muted: true),
+            SettingsStyle.heading("Presentation"),
             controlRow(
                 title: "Subtitle size",
-                detail: "Default scale applied to new files and updated live for the current video.",
+                detail: "Applies now and to new videos.",
                 control: sizeControl
             ),
             controlRow(
                 title: "Subtitle position",
-                detail: "Standard sits near the bottom edge; Raised lifts subtitles higher and still clears the controls.",
+                detail: "Raise subtitles above the bottom edge.",
                 control: positionControl
             ),
             controlRow(
                 title: "Subtitle style",
-                detail: "Choose a visual preset for text captions.",
+                detail: "Applies to text subtitles.",
                 control: styleControl
             ),
             presetHintLabel,
         ])
 
         let defaultsCard = makeCard([
-            makeLabel("Defaults & Auto-load", size: 11, weight: .semibold, muted: true),
+            SettingsStyle.heading("Language and loading"),
             controlRow(
                 title: "Preferred language",
-                detail: "Preferred subtitle language for newly opened videos.",
+                detail: "Used when opening a video.",
                 control: defaultLanguagePopUp
             ),
             controlRow(
                 title: "Auto-load external subtitles",
-                detail: "Automatically load matching sidecar subtitle files beside local videos.",
+                detail: "Load matching files from the video folder.",
                 control: autoLoadSwitch
             ),
         ])
@@ -347,16 +348,11 @@ final class SubtitlesSettingsPane: NSView {
         delayButtons.spacing = 6
         delayButtons.setContentHuggingPriority(.required, for: .horizontal)
 
-        let secondaryNotes = NSStackView(views: [makeLabel("Secondary subtitle", muted: false), secondaryDetailLabel])
-        secondaryNotes.orientation = .vertical
-        secondaryNotes.alignment = .leading
-        secondaryNotes.spacing = 2
-        secondaryNotes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let secondaryRow = NSStackView(views: [secondaryNotes, NSView(), secondaryPopUp])
-        secondaryRow.alignment = .centerY
+        let secondaryRow = SettingsStyle.row([makeLabel("Secondary subtitle"), secondaryDetailLabel],
+                                               control: secondaryPopUp)
 
         let currentMediaCard = makeCard([
-            makeLabel("Current Media (Per-file)", size: 11, weight: .semibold, muted: true),
+            SettingsStyle.heading("Current video"),
             controlRow(
                 title: "Primary subtitle",
                 detail: "Active primary track for the current video.",
@@ -365,18 +361,18 @@ final class SubtitlesSettingsPane: NSView {
             secondaryRow,
             controlRow(
                 title: "Subtitle delay",
-                detail: "Per-file timing offset saved in watch history for this video only.",
+                detail: "Saved in history for this video.",
                 control: delayButtons
             ),
             controlRow(
                 title: "External subtitle file",
-                detail: "Load a local .srt, .ass, .vtt, or other supported subtitle file for this video.",
+                detail: "Choose an SRT, ASS, VTT or other supported file.",
                 control: addSubtitleButton
             ),
         ])
 
         let servicesCard = makeCard([
-            makeLabel("Subtitle Services", size: 11, weight: .semibold, muted: true),
+            SettingsStyle.heading("Subtitle services"),
             serviceRow(title: "Generate subtitles (Scribe)", detailLabel: scribeDetailLabel, badge: scribeBadgeLabel, button: scribeButton),
             serviceRow(title: "Search subtitles online", detailLabel: onlineDetailLabel, badge: onlineBadgeLabel, button: onlineButton),
         ])
@@ -400,41 +396,26 @@ final class SubtitlesSettingsPane: NSView {
     }
 
     private func serviceRow(title: String, detailLabel: NSTextField, badge: NSTextField, button: NSButton) -> NSView {
-        let notes = NSStackView(views: [makeLabel(title, muted: false), detailLabel])
-        notes.orientation = .vertical
-        notes.alignment = .leading
-        notes.spacing = 2
-        notes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let trailing = NSStackView(views: [badge, button])
         trailing.alignment = .centerY
         trailing.spacing = 8
-        trailing.setContentHuggingPriority(.required, for: .horizontal)
-        let row = NSStackView(views: [notes, NSView(), trailing])
-        row.alignment = .centerY
-        return row
+        return SettingsStyle.row([makeLabel(title), detailLabel], control: trailing)
     }
 
     private func controlRow(title: String, detail: String, control: NSView) -> NSView {
-        let notes = NSStackView(views: [makeLabel(title, muted: false), makeLabel(detail, muted: true)])
-        notes.orientation = .vertical
-        notes.alignment = .leading
-        notes.spacing = 2
-        notes.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [notes, NSView(), control])
-        row.alignment = .centerY
-        return row
+        SettingsStyle.row([makeLabel(title), makeLabel(detail, muted: true)], control: control)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 
     private func makeCard(_ rows: [NSView]) -> NSView {
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         let stack = NSStackView(views: rows)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical

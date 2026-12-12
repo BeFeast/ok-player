@@ -26,7 +26,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     let bannerContainer = PalettePanel(
         fill: PaletteRole.danger.color.withAlphaComponent(0.10),
-        border: PaletteRole.danger.color.withAlphaComponent(0.35),
+        border: NSColor.clear,
         radius: 7
     )
     let bannerIcon = NSImageView()
@@ -276,7 +276,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         if let durLabel = view.requestedDurationLabel, effectiveEligible {
             rangeHintLabel.stringValue = "Clip duration: \(durLabel) · \(view.suggestedFilename)"
-            rangeHintLabel.textColor = PaletteRole.textMuted.color
+            rangeHintLabel.textColor = .secondaryLabelColor
         } else if effectiveEligible {
             rangeHintLabel.stringValue = view.rangeReason
             rangeHintLabel.textColor = PaletteRole.danger.color
@@ -371,10 +371,10 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
         bannerIcon.contentTintColor = tint
         bannerTitleLabel.stringValue = title
-        bannerTitleLabel.textColor = PaletteRole.text.color
+        bannerTitleLabel.textColor = .labelColor
         bannerDetailLabel.stringValue = detail
         bannerDetailLabel.isHidden = detail.isEmpty
-        bannerDetailLabel.textColor = PaletteRole.textMuted.color
+        bannerDetailLabel.textColor = .secondaryLabelColor
         bannerContainer.isHidden = false
     }
 
@@ -398,26 +398,26 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
         window.isReleasedWhenClosed = false
 
-        let root = PaletteSurface(fill: .surface)
+        let root = PlayerCanvas()
         window.contentView = root
 
         let titleLabel = NSTextField(labelWithString: "Export Clip")
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
+        let header = PlayerSheet.heading(titleLabel, symbol: "scissors", in: window)
 
         subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = PaletteRole.textMuted.color
+        subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingMiddle
 
         // Range row
         let startHeading = NSTextField(labelWithString: "Start")
-        startHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
-        startHeading.textColor = PaletteRole.textMuted.color
+        startHeading.font = .systemFont(ofSize: 12, weight: .medium)
+        startHeading.textColor = .secondaryLabelColor
 
         startField.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        startField.alignment = .right
+        startField.alignment = .center
         startField.bezelStyle = .roundedBezel
         startField.usesSingleLineMode = true
+        startField.controlSize = .large
         startField.placeholderString = "00:00"
         startField.delegate = self
         startField.setAccessibilityLabel("Clip start time")
@@ -428,13 +428,14 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         startCol.spacing = 4
 
         let endHeading = NSTextField(labelWithString: "End")
-        endHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
-        endHeading.textColor = PaletteRole.textMuted.color
+        endHeading.font = .systemFont(ofSize: 12, weight: .medium)
+        endHeading.textColor = .secondaryLabelColor
 
         endField.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        endField.alignment = .right
+        endField.alignment = .center
         endField.bezelStyle = .roundedBezel
         endField.usesSingleLineMode = true
+        endField.controlSize = .large
         endField.placeholderString = "00:10"
         endField.delegate = self
         endField.setAccessibilityLabel("Clip end time")
@@ -456,8 +457,8 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         // Format row
         let formatHeading = NSTextField(labelWithString: "Format")
-        formatHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
-        formatHeading.textColor = PaletteRole.textMuted.color
+        formatHeading.font = .systemFont(ofSize: 12, weight: .medium)
+        formatHeading.textColor = .secondaryLabelColor
 
         formatControl.selectedSegment = selectedFormat == .animatedGif ? 1 : 0
         formatControl.target = self
@@ -469,8 +470,8 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         formatRow.alignment = .centerY
         formatRow.spacing = 12
 
-        rangeHintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        rangeHintLabel.textColor = PaletteRole.textMuted.color
+        rangeHintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        rangeHintLabel.textColor = .secondaryLabelColor
         rangeHintLabel.preferredMaxLayoutWidth = 408
 
         buildBanner()
@@ -503,7 +504,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         actions.spacing = 8
 
         let stack = NSStackView(views: [
-            titleLabel,
+            header,
             subtitleLabel,
             bannerContainer,
             rangeRow,
@@ -514,8 +515,8 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(3, after: titleLabel)
+        stack.spacing = 12
+        stack.setCustomSpacing(5, after: header)
         stack.setCustomSpacing(14, after: progressContainer)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -525,6 +526,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
+            subtitleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             startField.widthAnchor.constraint(equalToConstant: 112),
             endField.widthAnchor.constraint(equalToConstant: 112),
             bannerContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -540,7 +542,7 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         bannerTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         bannerTitleLabel.preferredMaxLayoutWidth = 360
 
-        bannerDetailLabel.font = .systemFont(ofSize: 11.5)
+        bannerDetailLabel.font = .systemFont(ofSize: 12)
         bannerDetailLabel.preferredMaxLayoutWidth = 360
 
         let textStack = NSStackView(views: [bannerTitleLabel, bannerDetailLabel])
@@ -571,8 +573,8 @@ final class ClipExportPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         progressBar.isIndeterminate = false
         progressBar.controlSize = .regular
 
-        progressLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        progressLabel.textColor = PaletteRole.textMuted.color
+        progressLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        progressLabel.textColor = .secondaryLabelColor
 
         let stack = NSStackView(views: [progressBar, progressLabel])
         stack.orientation = .vertical

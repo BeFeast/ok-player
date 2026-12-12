@@ -171,6 +171,13 @@ final class SystemIntegration: NSObject {
             item.target = self
             item.isEnabled = entry.enabled
             item.representedObject = entry.action
+            switch entry.action {
+            case .togglePause:
+                let icon = snapshot.status == .playing || snapshot.status == .opening ? "pause.fill" : "play.fill"
+                item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            case .step(let step):
+                item.image = CommandSymbols.image(for: step == .next ? "next-item" : "previous-item")
+            }
             menu.addItem(item)
         }
         return menu

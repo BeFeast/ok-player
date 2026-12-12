@@ -57,12 +57,12 @@ final class ScrubberView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let themed = highContrast || onThemedSurface
         (highContrast ? NSColor.secondaryLabelColor
-            : onThemedSurface ? PaletteRole.border.color : PaletteRole.borderSubtle.overVideo).setFill()
+            : onThemedSurface ? NSColor.separatorColor : NSColor.white.withAlphaComponent(0.24)).setFill()
         NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
         guard isEnabled else { return }
-        (themed ? NSColor.tertiaryLabelColor : PaletteRole.border.overVideo).setFill()
+        (themed ? NSColor.tertiaryLabelColor : NSColor.white.withAlphaComponent(0.35)).setFill()
         NSBezierPath(roundedRect: span(buffered), xRadius: 2, yRadius: 2).fill()
-        (themed ? NSColor.controlAccentColor : PaletteRole.accent.overVideo).setFill()
+        (themed ? NSColor.controlAccentColor : NSColor.white).setFill()
         NSBezierPath(roundedRect: span(progress), xRadius: 2, yRadius: 2).fill()
         if let region = abLoop?.region {
             let startX = track.minX + track.width * CGFloat(Swift.min(Swift.max(region.startFraction, 0), 1))
@@ -80,7 +80,7 @@ final class ScrubberView: NSView {
             let x = track.minX + track.width * CGFloat(tick)
             NSRect(x: x - 0.5, y: track.minY - 1, width: 1, height: track.height + 2).fill()
         }
-        (themed ? NSColor.labelColor : PaletteRole.text.overVideo).setFill()
+        (themed ? NSColor.labelColor : NSColor.black.withAlphaComponent(0.72)).setFill()
         for tick in ticks where tick > 0 && tick < 1 {
             let x = track.minX + track.width * CGFloat(tick)
             NSRect(x: x - 0.75, y: track.minY - 2, width: 1.5, height: track.height + 4).fill()
@@ -111,7 +111,9 @@ final class ScrubberView: NSView {
                 label.draw(at: NSPoint(x: labelX, y: bounds.maxY - labelSize.height))
             }
         }
-        let knob = NSRect(x: span(progress).maxX - 6, y: bounds.midY - 6, width: 12, height: 12)
+        let radius: CGFloat = isPressed || highContrast || window?.firstResponder === self ? 6 : 4.5
+        let knob = NSRect(x: span(progress).maxX - radius, y: bounds.midY - radius,
+                          width: radius * 2, height: radius * 2)
         (themed ? NSColor.labelColor : PaletteRole.onAccent.overVideo).setFill()
         NSBezierPath(ovalIn: knob).fill()
         if window?.isKeyWindow == true, window?.firstResponder === self {
@@ -197,7 +199,7 @@ final class VolumeSliderView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let track = NSRect(x: Self.inset, y: bounds.midY - 3, width: Swift.max(0, bounds.width - 2 * Self.inset), height: 6)
-        (onThemedSurface ? PaletteRole.border.color : PaletteRole.borderSubtle.overVideo).setFill()
+        (onThemedSurface ? NSColor.separatorColor : NSColor.white.withAlphaComponent(0.24)).setFill()
         NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
         guard let volume else { return }
         let unityX = track.minX + track.width * CGFloat(volume.unityFraction)
@@ -304,12 +306,12 @@ final class VolumeWick: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        PaletteRole.border.overVideo.setFill()
+        NSColor.white.withAlphaComponent(0.25).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 1.5, yRadius: 1.5).fill()
         guard let volume else { return }
         var fill = bounds
         fill.size.width *= volume.muted ? 0 : volume.fraction
-        (volume.boosted ? PaletteRole.warning : PaletteRole.accent).overVideo.setFill()
+        (volume.boosted ? PaletteRole.warning.overVideo : NSColor.white).setFill()
         NSBezierPath(roundedRect: fill, xRadius: 1.5, yRadius: 1.5).fill()
     }
 }
@@ -318,7 +320,7 @@ final class TransportTextButton: NSButton {
     var value: String {
         didSet {
             if value != oldValue {
-                title = value + "  ⌄"
+                title = value
                 setAccessibilityValue(value)
             }
         }
@@ -327,9 +329,13 @@ final class TransportTextButton: NSButton {
     init(title value: String, label: String) {
         self.value = value
         super.init(frame: .zero)
-        self.title = value + "  ⌄"
+        self.title = value
         font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         isBordered = false
+        image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .semibold))
+        imagePosition = .imageTrailing
+        contentTintColor = .white
         toolTip = label
         setAccessibilityLabel(label)
         setAccessibilityValue(value)
@@ -339,7 +345,7 @@ final class TransportTextButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         PaletteRole.text.overVideo.withAlphaComponent(isHighlighted ? 0.24 : 0.12).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 3), xRadius: 7, yRadius: 7).fill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 4), xRadius: 13, yRadius: 13).fill()
         super.draw(dirtyRect)
     }
 }

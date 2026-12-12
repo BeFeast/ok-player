@@ -1,6 +1,6 @@
 import AppKit
 
-/// A light switcher over video in either player appearance.
+/// A track picker that follows the window, independently of the dark transport.
 final class TrackPanel: PalettePanel {
     private let scroll = TrackPanelScrollView()
     private let contents = TrackPanelContents()
@@ -23,13 +23,14 @@ final class TrackPanel: PalettePanel {
     var showsEmptyAudio: Bool { projectedItems.first?.kind == .placeholder }
 
     init() {
-        super.init(radius: 8)
-        appearance = NSAppearance(named: .aqua)
+        super.init(fill: NSColor.panelTint(opacity: 0.74),
+                   border: NSColor.labelColor.withAlphaComponent(0.12), radius: 16)
+        installBackdrop()
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         isHidden = true
-        title.font = .systemFont(ofSize: 13, weight: .bold)
-        title.textColor = PaletteRole.text.color
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.textColor = .labelColor
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
@@ -149,14 +150,14 @@ final class TrackPanel: PalettePanel {
         case .separator:
             return PaletteSurface(fill: .borderSubtle)
         case .sectionHeader:
-            let label = NSTextField(labelWithString: item.title.uppercased())
-            label.font = .systemFont(ofSize: 10.5, weight: .semibold)
-            label.textColor = PaletteRole.textMuted.color
+            let label = NSTextField(labelWithString: item.title)
+            label.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            label.textColor = .secondaryLabelColor
             return TrackLabelRow(label)
         case .placeholder:
             let label = NSTextField(labelWithString: item.title)
             label.font = .systemFont(ofSize: 12)
-            label.textColor = PaletteRole.textMuted.color
+            label.textColor = .secondaryLabelColor
             return TrackLabelRow(label)
         case .choice, .command:
             guard let action = item.action else { return NSView() }
@@ -345,16 +346,14 @@ final class TrackRowButton: TrackPanelButton {
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let background = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+        let background = NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 1), xRadius: 8, yRadius: 8)
         let selected = item.checked && isEnabled
         if selected {
-            PaletteRole.accent.color.withAlphaComponent(0.12).setFill()
+            NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
             background.fill()
-            PaletteRole.accent.color.withAlphaComponent(0.28).setStroke()
-            background.stroke()
         }
         if isEnabled && (hovering || isHighlighted) {
-            NSColor.black.withAlphaComponent(isHighlighted ? 0.09 : 0.055).setFill()
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.12 : 0.06).setFill()
             background.fill()
         }
         if window?.firstResponder === self {
@@ -363,7 +362,7 @@ final class TrackRowButton: TrackPanelButton {
             background.stroke()
         }
 
-        let color = selected ? PaletteRole.link.color : PaletteRole.text.color
+        let color = NSColor.labelColor
         let textColor = color.withAlphaComponent(isEnabled ? 1 : 0.38)
         let y = bounds.midY
         let path = NSBezierPath()
@@ -388,17 +387,17 @@ final class TrackRowButton: TrackPanelButton {
         path.lineWidth = 1.5
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        textColor.setStroke()
+        (selected ? NSColor.controlAccentColor : textColor).setStroke()
         path.stroke()
 
         let detail = item.detail
         let suffix = detail.map { " · \($0)" }
         let name = suffix.flatMap { title.hasSuffix($0) ? String(title.dropLast($0.count)) : nil } ?? title
-        let offset: CGFloat = isFlipped ? -7 : 7
+        let offset: CGFloat = isFlipped ? -8 : 8
         drawLine(name, y: y + (detail == nil ? 0 : offset),
-                 font: .systemFont(ofSize: 12, weight: selected ? .semibold : .regular), color: textColor)
+                 font: .systemFont(ofSize: 13, weight: selected ? .semibold : .regular), color: textColor)
         if let detail {
-            drawLine(detail, y: y - offset, font: .systemFont(ofSize: 10.5), color: PaletteRole.textMuted.color)
+            drawLine(detail, y: y - offset, font: .systemFont(ofSize: 11.5), color: .secondaryLabelColor)
         }
     }
 
@@ -424,7 +423,7 @@ final class TrackAdjustmentRow: NSStackView {
         spacing = 2
         let title = NSTextField(labelWithString: adjustment.title)
         title.font = .systemFont(ofSize: 12)
-        title.textColor = PaletteRole.textMuted.color
+        title.textColor = .secondaryLabelColor
         title.setContentHuggingPriority(.defaultLow, for: .horizontal)
         value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
         value.textColor = PaletteRole.link.color
