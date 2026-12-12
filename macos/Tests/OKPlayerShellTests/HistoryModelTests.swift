@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import OKPlayerShell
 
@@ -104,6 +105,113 @@ final class HistoryModelTests: XCTestCase {
     }
 
     // MARK: Continue watching
+
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testWelcomeShelfCenters") || name.contains("testNarrowShelf") {
+            print("::error::Shelf geometry, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
+    @MainActor
+    private func mountedShelf(width: CGFloat, height: CGFloat, count: Int) throws -> ([HistoryEntry], [String: CGRect]) {
+        _ = NSApplication.shared
+        let sample = try HistoryFixtures.localEntry()
+        let entries = (0..<count).map { index in
+            var entry = sample
+            entry.source.location = "Clip \(index).mkv"
+            entry.title = index == 0 ? "A live concert recording with a long title that wraps across lines" : "Encore"
+            entry.karaoke = index == 0
+            return entry
+        }
+        session.answer = { _ in .history(result: .welcomeShelf(privateSession: false, entries: entries)) }
+        let model = shelfModel()
+        model.refresh()
+        var frames: [String: CGRect] = [:]
+        let view = WelcomeView(model: model, posters: HistoryPosters(canDecode: false)) {
+            frames = $0.mapValues(\.frame)
+        }
+        // Match the app's fixed-size host. Preferences can initially contain
+        // only the footer while SwiftUI is measuring the scroll view.
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        host.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderFront(nil)
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        } while (frames["drop-target"] == nil || entries.contains { frames[$0.id] == nil }) && Date() < deadline
+        return (entries, frames)
+    }
+
+    @MainActor
+    func testWelcomeShelfCentersThreeCardsWithTwoTitleLinesAndAlignedActions() throws {
+        let (cards, frames) = try mountedShelf(width: 960, height: 580, count: 3)
+        let url = try XCTUnwrap(frames["open-url-button"])
+        let drop = try XCTUnwrap(frames["drop-target"])
+        XCTAssertEqual(url.height, 32, accuracy: 0.5)
+        XCTAssertEqual(url.maxY, drop.maxY, accuracy: 0.5)
+        XCTAssertEqual(drop.height, 72, accuracy: 0.5)
+        let file = try XCTUnwrap(frames["open-file-button"])
+        XCTAssertEqual(file.height, 32, accuracy: 0.5)
+        XCTAssertEqual(file.minY, drop.minY, accuracy: 0.5)
+        XCTAssertEqual(url.minY - file.maxY, 8, accuracy: 0.5)
+        let shelf = try XCTUnwrap(frames["shelf"])
+        let heading = try XCTUnwrap(frames["shelf-heading"])
+        let footer = try XCTUnwrap(frames["footer"])
+        XCTAssertEqual(heading.minY, 27, accuracy: 0.5)
+        XCTAssertEqual(shelf.midY, (heading.maxY + footer.minY) / 2, accuracy: 1)
+
+        let first = try XCTUnwrap(cards.first)
+        let longTitle = try XCTUnwrap(frames["title:\(first.id)"])
+        XCTAssertGreaterThanOrEqual(longTitle.height, 26)
+        XCTAssertLessThan(longTitle.height, 40)
+        for entry in cards {
+            let title = try XCTUnwrap(frames["title:\(entry.id)"])
+            let card = try XCTUnwrap(frames[entry.id])
+            XCTAssertEqual(title.minY, longTitle.minY, accuracy: 0.5)
+            XCTAssertEqual(title.height, longTitle.height, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(title.width, card.width)
+            XCTAssertGreaterThanOrEqual(title.minY, card.minY + card.width * 9 / 16)
+        }
+        let marker = try XCTUnwrap(frames["karaoke-badge:\(first.id)"])
+        XCTAssertGreaterThan(marker.minY, longTitle.maxY)
+    }
+
+    @MainActor
+    func testNarrowShelfScrollsFromTheHeadingWhenShort() throws {
+        let (_, frames) = try mountedShelf(width: 440, height: 280, count: 1)
+        let heading = try XCTUnwrap(frames["shelf-heading"])
+        let shelf = try XCTUnwrap(frames["shelf"])
+        let footer = try XCTUnwrap(frames["footer"])
+        XCTAssertEqual(heading.minY, 27, accuracy: 0.5)
+        XCTAssertEqual(shelf.minY - heading.maxY, 14, accuracy: 1)
+        XCTAssertGreaterThan(shelf.maxY, footer.minY)
+    }
+
+    @MainActor
+    func testNarrowShelfKeepsKaraokeOffTheArtworkAndStacksDropBelowActions() throws {
+        let (cards, frames) = try mountedShelf(width: 440, height: 580, count: 1)
+        let first = try XCTUnwrap(cards.first)
+        let marker = try XCTUnwrap(frames["karaoke-badge:\(first.id)"])
+        let card = try XCTUnwrap(frames[first.id])
+        XCTAssertGreaterThan(marker.minY, card.minY + card.width * 9 / 16)
+        let drop = try XCTUnwrap(frames["drop-target"])
+        let url = try XCTUnwrap(frames["open-url-button"])
+        XCTAssertEqual(drop.minY - url.maxY, 8, accuracy: 0.5)
+        let file = try XCTUnwrap(frames["open-file-button"])
+        XCTAssertEqual(file.minY, url.minY, accuracy: 0.5)
+        XCTAssertEqual(url.minX - file.maxX, 8, accuracy: 0.5)
+        XCTAssertEqual(file.minX, drop.minX, accuracy: 0.5)
+        XCTAssertEqual(url.maxX, drop.maxX, accuracy: 0.5)
+    }
 
     func testTheShelfListsTheSessionsWelcomeShelfAnswer() throws {
         let shelf = try HistoryFixtures.shelfReply()
