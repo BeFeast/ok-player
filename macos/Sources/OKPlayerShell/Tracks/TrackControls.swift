@@ -51,6 +51,9 @@ final class TrackControls: NSObject {
     private(set) var searchPanel: SubtitleSearchPanel?
     private(set) var panelKind: TrackKind?
     private var panelAnchor: NSLayoutConstraint?
+    var monitorKeyDown: (@escaping (NSEvent) -> NSEvent?) -> Any? = { handler in
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: handler)
+    }
     private var subtitleKeys: Any? {
         willSet { if let subtitleKeys { NSEvent.removeMonitor(subtitleKeys) } }
     }
@@ -387,8 +390,8 @@ final class TrackControls: NSObject {
                 : panel.trailingAnchor.constraint(equalTo: button.trailingAnchor)
             // The player router would otherwise turn arrows into playback commands
             // before the first responder sees them. Only monitor this open panel.
-            subtitleKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, event.window === window else { return event }
+            subtitleKeys = monitorKeyDown { [weak self] event in
+                guard let self, let window = self.window, event.windowNumber == window.windowNumber else { return event }
                 return self.handleWindowInput(event) ? nil : event
             }
         } else {
