@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::{gdk, glib, prelude::*};
 use okp_core::network_media::MediaLoadState;
@@ -74,6 +74,25 @@ impl Frame {
     }
 }
 
+fn wait_for_metadata(
+    metadata: mpsc::Receiver<Option<String>>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Option<String> {
+    // The event pump can still own the sender after Chapters closes.
+    // Bound cancellation latency without renewing the overall timeout.
+    let started = Instant::now();
+    while !cancelled.load(Ordering::Acquire) {
+        let remaining = timeout.checked_sub(started.elapsed())?;
+        match metadata.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(reply) => return reply.filter(|_| !cancelled.load(Ordering::Acquire)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    None
+}
+
 impl Job {
     fn start(source: Source, mpv: Option<&Mpv>) -> Self {
         let (send, receive) = mpsc::channel();
@@ -106,12 +125,9 @@ impl Job {
                 if let Some(metadata) = mpv.and_then(Mpv::request_ytdl_json) {
                     let _ = worker.spawn(move || {
                         let active = || !cancelled.load(Ordering::Acquire);
-                        let board = metadata
-                            .recv_timeout(Duration::from_secs(10))
-                            .ok()
-                            .flatten()
-                            .filter(|_| active())
-                            .and_then(|raw| Storyboard::from_mpv_hook(&page, &raw));
+                        let board =
+                            wait_for_metadata(metadata, &cancelled, Duration::from_secs(10))
+                                .and_then(|raw| Storyboard::from_mpv_hook(&page, &raw));
                         if let Some(board) = board {
                             board.fetch_jpegs(active, |frames| {
                                 for (time, image) in frames {
@@ -260,6 +276,73 @@ mod tests {
             ..SidePanelSnapshot::default()
         };
         (state, snapshot)
+    }
+
+    #[test]
+    fn closing_the_panel_releases_a_pending_metadata_request_while_the_pump_is_busy() {
+        let (pump, metadata) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            source: Source::Storyboard(PAGE.to_owned()),
+            stop: Arc::clone(&stop),
+            receive: mpsc::channel().1,
+        };
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            let reply = wait_for_metadata(metadata, &stop, Duration::from_secs(10));
+            let _ = finished.send(reply);
+        });
+        started.recv().unwrap();
+        drop(job);
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(2)),
+            Ok(None),
+            "closing Chapters must release the worker before the metadata timeout"
+        );
+        assert!(pump.send(Some("late reply".to_owned())).is_err());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn metadata_wait_accepts_active_replies_and_rejects_late_or_disconnected_ones() {
+        let stop = AtomicBool::new(false);
+        let (pump, metadata) = mpsc::channel();
+        pump.send(Some("response".to_owned())).unwrap();
+        assert_eq!(
+            wait_for_metadata(metadata, &stop, Duration::from_secs(1)).as_deref(),
+            Some("response")
+        );
+        let (pump, metadata) = mpsc::channel();
+        drop(pump);
+        assert_eq!(
+            wait_for_metadata(metadata, &stop, Duration::from_secs(1)),
+            None
+        );
+        let (pump, metadata) = mpsc::channel();
+        pump.send(Some("late reply".to_owned())).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            wait_for_metadata(metadata, &stop, Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_silent_pump_does_not_renew_the_overall_metadata_timeout() {
+        let (pump, metadata) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let timeout = Duration::from_millis(125);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let reply = wait_for_metadata(metadata, &AtomicBool::new(false), timeout);
+            assert!(started.elapsed() >= timeout);
+            let _ = finished.send(reply);
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)), Ok(None));
+        assert!(pump.send(None).is_err());
+        worker.join().unwrap();
     }
 
     #[test]
