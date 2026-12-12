@@ -332,7 +332,6 @@ fn timeline_rounded_rect(
     cr.close_path();
 }
 
-#[derive(Clone)]
 pub(crate) struct VolumeControl {
     root: gtk::Box,
     button: gtk::Button,
@@ -346,11 +345,19 @@ pub(crate) struct VolumeControl {
     model: Rc<Cell<volume::VolumeState>>,
     state: Rc<RefCell<PlayerState>>,
     updating: Rc<Cell<bool>>,
-    close_source: Rc<RefCell<Option<glib::SourceId>>>,
-    preview_override: Rc<Cell<bool>>,
-    exact_input_active: Rc<Cell<bool>>,
-    exact_input_focused: Rc<Cell<bool>>,
+    close_source: RefCell<Option<glib::SourceId>>,
+    preview_override: Cell<bool>,
+    exact_input_active: Cell<bool>,
+    exact_input_focused: Cell<bool>,
     animations_enabled: bool,
+}
+
+impl Drop for VolumeControl {
+    fn drop(&mut self) {
+        self.cancel_close();
+        // Release this overlay's pin even if GTK still owns the widget.
+        self.capsule.set_visible(false);
+    }
 }
 
 impl VolumeControl {
@@ -358,7 +365,8 @@ impl VolumeControl {
         state: Rc<RefCell<PlayerState>>,
         updating: Rc<Cell<bool>>,
         chrome: Rc<ChromeVisibility>,
-    ) -> Self {
+        animations_enabled: bool,
+    ) -> Rc<Self> {
         let initial_level = state.borrow().settings.volume();
         state.borrow_mut().volume_state.set_level(initial_level);
         let model = Rc::new(Cell::new(volume::VolumeState::new(initial_level)));
@@ -460,13 +468,11 @@ impl VolumeControl {
         capsule.connect_show(move |_| shown.pin());
         capsule.connect_hide(move |_| chrome.unpin());
 
-        let animations_enabled =
-            gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
         if !animations_enabled {
             capsule.add_css_class("reduce-motion");
         }
 
-        let control = Self {
+        let control = Rc::new(Self {
             root,
             button,
             icon,
@@ -479,12 +485,12 @@ impl VolumeControl {
             model,
             state,
             updating,
-            close_source: Rc::new(RefCell::new(None)),
-            preview_override: Rc::new(Cell::new(false)),
-            exact_input_active: Rc::new(Cell::new(false)),
-            exact_input_focused: Rc::new(Cell::new(false)),
+            close_source: RefCell::new(None),
+            preview_override: Cell::new(false),
+            exact_input_active: Cell::new(false),
+            exact_input_focused: Cell::new(false),
             animations_enabled,
-        };
+        });
         control.connect_events();
         control.project();
         control
@@ -532,7 +538,10 @@ impl VolumeControl {
         }
     }
 
-    fn connect_events(&self) {
+    fn connect_events(self: &Rc<Self>) {
+        // The player's controls own these widgets. Their signal handlers must
+        // not keep the player alive after the controls are dropped.
+        let control = self;
         // Keep parity with the Windows volume control: Ctrl-click anywhere in
         // the volume affordance resets to audible unity instead of applying
         // the underlying mute/track click. Capture the sequence before the
@@ -541,67 +550,94 @@ impl VolumeControl {
             let reset_click = gtk::GestureClick::new();
             reset_click.set_button(gdk::BUTTON_PRIMARY);
             reset_click.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let reset = self.clone();
-            reset_click.connect_pressed(move |gesture, _, _, _| {
-                if gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::CONTROL_MASK)
-                {
-                    reset.set_level_from_ui(volume::UNITY_VOLUME);
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                        eprintln!("interaction: volume-reset=100");
+            reset_click.connect_pressed(glib::clone!(
+                #[weak]
+                control,
+                move |gesture, _, _, _| {
+                    if gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
+                    {
+                        control.set_level_from_ui(volume::UNITY_VOLUME);
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                            eprintln!("interaction: volume-reset=100");
+                        }
                     }
                 }
-            });
+            ));
             target.add_controller(reset_click);
         }
 
-        let clicked = self.clone();
-        self.button.connect_clicked(move |_| clicked.toggle_mute());
+        self.button.connect_clicked(glib::clone!(
+            #[weak]
+            control,
+            move |_| control.toggle_mute()
+        ));
 
-        let changed = self.clone();
-        self.scale.connect_change_value(move |_, _, value| {
-            if !changed.updating.get() {
-                changed.set_level_from_ui(value);
+        self.scale.connect_change_value(glib::clone!(
+            #[weak]
+            control,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _, value| {
+                if !control.updating.get() {
+                    control.set_level_from_ui(value);
+                }
+                glib::Propagation::Proceed
             }
-            glib::Propagation::Proceed
-        });
+        ));
 
-        let exact = self.clone();
-        self.readout
-            .connect_clicked(move |_| exact.begin_exact_input());
-        let apply = self.clone();
-        self.readout_input
-            .connect_activate(move |_| apply.apply_exact_input());
+        self.readout.connect_clicked(glib::clone!(
+            #[weak]
+            control,
+            move |_| control.begin_exact_input()
+        ));
+        self.readout_input.connect_activate(glib::clone!(
+            #[weak]
+            control,
+            move |_| control.apply_exact_input()
+        ));
         let exact_focus = gtk::EventControllerFocus::new();
-        let focused = self.clone();
-        exact_focus.connect_enter(move |_| {
-            focused.exact_input_focused.set(true);
-            focused.open();
-            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                eprintln!("interaction: volume-exact-focus=entry");
+        exact_focus.connect_enter(glib::clone!(
+            #[weak]
+            control,
+            move |_| {
+                control.exact_input_focused.set(true);
+                control.open();
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: volume-exact-focus=entry");
+                }
             }
-        });
-        let blurred = self.clone();
-        exact_focus.connect_leave(move |_| {
-            if blurred.exact_input_focused.replace(false) && blurred.exact_input_active.get() {
-                blurred.commit_exact_input_on_blur();
+        ));
+        exact_focus.connect_leave(glib::clone!(
+            #[weak]
+            control,
+            move |_| {
+                if control.exact_input_focused.replace(false) && control.exact_input_active.get() {
+                    control.commit_exact_input_on_blur();
+                }
+                control.schedule_close();
             }
-            blurred.schedule_close();
-        });
+        ));
         self.readout_input.add_controller(exact_focus);
-        let dismiss = self.clone();
-        self.root.connect_unmap(move |_| {
-            dismiss.cancel_close();
-            dismiss.capsule.set_visible(false);
-        });
-        let dismiss = self.clone();
-        self.capsule.connect_hide(move |_| {
-            if dismiss.exact_input_active.get() {
-                dismiss.commit_exact_input_on_blur();
+        self.root.connect_unmap(glib::clone!(
+            #[weak]
+            control,
+            move |_| {
+                control.cancel_close();
+                control.capsule.set_visible(false);
             }
-        });
+        ));
+        self.capsule.connect_hide(glib::clone!(
+            #[weak]
+            control,
+            move |_| {
+                if control.exact_input_active.get() {
+                    control.commit_exact_input_on_blur();
+                }
+            }
+        ));
 
         // Crossing back to the speaker cancels a pending close.
         for target in [
@@ -610,62 +646,80 @@ impl VolumeControl {
         ] {
             let motion = gtk::EventControllerMotion::new();
             motion.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let enter = self.clone();
-            motion.connect_enter(move |_, _, _| enter.open());
-            let over = self.clone();
-            motion.connect_motion(move |_, _, _| over.open());
-            let leave = self.clone();
-            motion.connect_leave(move |_| leave.schedule_close());
+            motion.connect_enter(glib::clone!(
+                #[weak]
+                control,
+                move |_, _, _| control.open()
+            ));
+            motion.connect_motion(glib::clone!(
+                #[weak]
+                control,
+                move |_, _, _| control.open()
+            ));
+            motion.connect_leave(glib::clone!(
+                #[weak]
+                control,
+                move |_| control.schedule_close()
+            ));
             target.add_controller(motion);
         }
 
         for widget in [
-            self.button.clone().upcast::<gtk::Widget>(),
-            self.scale.clone().upcast::<gtk::Widget>(),
-            self.readout.clone().upcast::<gtk::Widget>(),
+            self.button.upcast_ref::<gtk::Widget>(),
+            self.scale.upcast_ref(),
+            self.readout.upcast_ref(),
         ] {
-            let focus = self.clone();
-            widget.connect_has_focus_notify(move |widget| {
-                if widget.has_focus() {
-                    focus.open();
-                } else {
-                    focus.schedule_close();
+            widget.connect_has_focus_notify(glib::clone!(
+                #[weak]
+                control,
+                move |widget| {
+                    if widget.has_focus() {
+                        control.open();
+                    } else {
+                        control.schedule_close();
+                    }
                 }
-            });
+            ));
         }
 
-        for widget in [
-            self.root.clone().upcast::<gtk::Widget>(),
-            self.capsule.clone().upcast::<gtk::Widget>(),
-        ] {
+        for widget in [&self.root, &self.capsule] {
             let scroll = gtk::EventControllerScroll::new(
                 gtk::EventControllerScrollFlags::VERTICAL
                     | gtk::EventControllerScrollFlags::DISCRETE,
             );
-            let scrolled = self.clone();
-            scroll.connect_scroll(move |controller, _, dy| {
-                let fine = controller
-                    .current_event_state()
-                    .contains(gdk::ModifierType::SHIFT_MASK);
-                let Some(delta) = volume_scroll_delta(dy, fine) else {
-                    return glib::Propagation::Proceed;
-                };
-                scrolled.nudge(delta);
-                glib::Propagation::Stop
-            });
+            scroll.connect_scroll(glib::clone!(
+                #[weak]
+                control,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |controller, _, dy| {
+                    let fine = controller
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    let Some(delta) = volume_scroll_delta(dy, fine) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    control.nudge(delta);
+                    glib::Propagation::Stop
+                }
+            ));
             widget.add_controller(scroll);
         }
 
         let keys = gtk::EventControllerKey::new();
-        let keyed = self.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if let Some(delta) = volume_key_delta(key) {
-                keyed.nudge(delta);
-                glib::Propagation::Stop
-            } else {
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            control,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if let Some(delta) = volume_key_delta(key) {
+                    control.nudge(delta);
+                    return glib::Propagation::Stop;
+                }
                 glib::Propagation::Proceed
             }
-        });
+        ));
         self.button.add_controller(keys);
     }
 
@@ -790,56 +844,58 @@ impl VolumeControl {
             eprintln!("interaction: volume-capsule=opened");
         }
         if self.animations_enabled {
-            let capsule = self.capsule.clone();
+            let capsule = self.capsule.downgrade();
             glib::timeout_add_local_once(Duration::from_millis(16), move || {
-                capsule.add_css_class("is-open");
+                if let Some(capsule) = capsule.upgrade()
+                    && capsule.is_visible()
+                    && !capsule.has_css_class("is-closing")
+                {
+                    capsule.add_css_class("is-open");
+                }
             });
         } else {
             self.capsule.add_css_class("is-open");
         }
     }
 
-    fn schedule_close(&self) {
+    fn schedule_close(self: &Rc<Self>) {
         if self.preview_override.get() {
             return;
         }
-        self.cancel_close();
-        let control = self.clone();
-        let source =
-            glib::timeout_add_local(Duration::from_millis(VOLUME_HOVER_GRACE_MS), move || {
-                control.close_source.borrow_mut().take();
-                control.collapse();
-                glib::ControlFlow::Break
-            });
-        self.close_source.borrow_mut().replace(source);
+        self.close_after(VOLUME_HOVER_GRACE_MS, Self::collapse);
     }
 
-    fn collapse(&self) {
+    fn collapse(self: &Rc<Self>) {
         if self.exact_input_active.get() {
             return;
         }
         self.capsule.remove_css_class("is-open");
         self.capsule.add_css_class("is-closing");
         if !self.animations_enabled {
-            self.capsule.set_visible(false);
-            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                eprintln!("interaction: volume-capsule=closed");
-            }
+            self.finish_close();
             return;
         }
-        let capsule = self.capsule.clone();
-        let close_source = Rc::clone(&self.close_source);
-        let source =
-            glib::timeout_add_local(Duration::from_millis(VOLUME_COLLAPSE_MS), move || {
-                close_source.borrow_mut().take();
-                capsule.remove_css_class("is-closing");
-                capsule.set_visible(false);
-                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                    eprintln!("interaction: volume-capsule=closed");
-                }
-                glib::ControlFlow::Break
-            });
+        self.close_after(VOLUME_COLLAPSE_MS, |control| control.finish_close());
+    }
+
+    fn close_after(self: &Rc<Self>, delay_ms: u64, action: fn(&Rc<Self>)) {
+        self.cancel_close();
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+            if let Some(control) = weak.upgrade() {
+                control.close_source.borrow_mut().take();
+                action(&control);
+            }
+        });
         self.close_source.borrow_mut().replace(source);
+    }
+
+    fn finish_close(&self) {
+        self.capsule.remove_css_class("is-closing");
+        self.capsule.set_visible(false);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: volume-capsule=closed");
+        }
     }
 
     fn cancel_close(&self) {
@@ -1186,6 +1242,7 @@ pub(crate) fn build_controls(
         Rc::clone(&state),
         Rc::clone(&updating_volume),
         Rc::clone(&chrome),
+        gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations()),
     );
 
     let chapters_tab = side_panel_segment_button("Chapters", true);
@@ -1962,16 +2019,44 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTK display"]
+    fn volume_callbacks_release_the_player_when_controls_are_dropped() {
+        crate::tests::on_gtk_thread(|| {
+            for pending_close in [false, true] {
+                let state = Rc::new(RefCell::new(PlayerState::default()));
+                let weak_state = Rc::downgrade(&state);
+                let chrome = Rc::new(ChromeVisibility::new());
+                let volume =
+                    VolumeControl::new(state, Rc::new(Cell::new(false)), Rc::clone(&chrome), true);
+                // GTK may still own this button when the player releases its controls.
+                let button = volume.button.clone();
+                volume.open();
+                assert_eq!(chrome.pin_count.get(), 1);
+                if pending_close {
+                    volume.schedule_close();
+                }
+                drop(volume);
+                assert!(
+                    weak_state.upgrade().is_none(),
+                    "a callback kept the player alive"
+                );
+                button.emit_clicked();
+                assert_eq!(chrome.pin_count.get(), 0);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK display"]
     fn reopening_volume_cancels_both_the_grace_period_and_the_fade() {
         crate::tests::on_gtk_thread(|| {
             let chrome = Rc::new(ChromeVisibility::new());
             chrome.pin(); // Another control still needs the chrome.
-            let mut volume = VolumeControl::new(
+            let volume = VolumeControl::new(
                 Rc::new(RefCell::new(PlayerState::default())),
                 Rc::new(Cell::new(false)),
                 Rc::clone(&chrome),
+                true,
             );
-            volume.animations_enabled = true;
             volume.open();
             volume.schedule_close();
             assert!(volume.close_source.borrow().is_some());

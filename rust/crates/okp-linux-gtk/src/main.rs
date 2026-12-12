@@ -979,7 +979,7 @@ struct Controls {
     elapsed_label: gtk::Label,
     duration_label: gtk::Label,
     trailing_time_mode: Rc<Cell<time_code::TrailingTimeMode>>,
-    volume: VolumeControl,
+    volume: Rc<VolumeControl>,
     // Shared toast surface, kept so the side panel's own row handlers (add/remove a
     // bookmark) can report their outcome without threading a toast through every call.
     status_toast: Rc<StatusToast>,
