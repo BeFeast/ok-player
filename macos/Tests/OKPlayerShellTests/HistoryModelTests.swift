@@ -164,8 +164,10 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertEqual(file.minY, drop.minY, accuracy: 0.5)
         XCTAssertEqual(url.minY - file.maxY, 8, accuracy: 0.5)
         let shelf = try XCTUnwrap(frames["shelf"])
+        let heading = try XCTUnwrap(frames["shelf-heading"])
         let footer = try XCTUnwrap(frames["footer"])
-        XCTAssertEqual(shelf.midY, footer.minY / 2, accuracy: 1)
+        XCTAssertEqual(heading.minY, 27, accuracy: 0.5)
+        XCTAssertEqual(shelf.midY, (heading.maxY + footer.minY) / 2, accuracy: 1)
 
         let first = try XCTUnwrap(cards.first)
         let longTitle = try XCTUnwrap(frames["title:\(first.id)"])
@@ -181,6 +183,17 @@ final class HistoryModelTests: XCTestCase {
         }
         let marker = try XCTUnwrap(frames["karaoke-badge:\(first.id)"])
         XCTAssertGreaterThan(marker.minY, longTitle.maxY)
+    }
+
+    @MainActor
+    func testNarrowShelfScrollsFromTheHeadingWhenShort() throws {
+        let (_, frames) = try mountedShelf(width: 440, height: 280, count: 1)
+        let heading = try XCTUnwrap(frames["shelf-heading"])
+        let shelf = try XCTUnwrap(frames["shelf"])
+        let footer = try XCTUnwrap(frames["footer"])
+        XCTAssertEqual(heading.minY, 27, accuracy: 0.5)
+        XCTAssertEqual(shelf.minY - heading.maxY, 14, accuracy: 1)
+        XCTAssertGreaterThan(shelf.maxY, footer.minY)
     }
 
     @MainActor
