@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 /// One decoder and cache for both history surfaces. Disk and media access runs
 /// serially off the main thread, with stale and private writes gated at commit.
 final class HistoryPosters: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
+    private let queue: DispatchQueue
     private let images = NSCache<NSString, CGImage>()
     private let retryAfter = NSCache<NSString, NSDate>()
     private let lock = NSLock()
@@ -18,7 +18,9 @@ final class HistoryPosters: @unchecked Sendable {
     private let urlPosterRoot: URL?
     private let canDecode: Bool
 
-    init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true) {
+    init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true,
+         queue: DispatchQueue = DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)) {
+        self.queue = queue
         self.directory = directory
         self.urlPosterRoot = urlPosterRoot
         self.canDecode = canDecode
@@ -210,18 +212,26 @@ struct HistoryPoster: View {
     let width: CGFloat
     let height: CGFloat
     var spotlight = false
-    @State private var picture: CGImage?
+    @State private var loaded: (key: Artwork, image: CGImage)?
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
 
-    private struct Request: Equatable {
+    private struct Artwork: Equatable {
         let id: String
-        let available: Bool
         let revision: Int64
+        let available: Bool
+    }
+
+    private struct Request: Equatable {
+        let artwork: Artwork
         let privateSession: Bool
     }
 
     var body: some View {
+        // A privacy change cancels the old request but does not invalidate
+        // the still already on screen. Never show it for a different entry.
+        let artwork = Artwork(id: entry.id, revision: entry.updatedAtUnix, available: entry.isAvailable)
+        let picture = loaded?.key == artwork ? loaded?.image : nil
         let mask = RoundedRectangle(cornerRadius: spotlight ? 16 : width > 85 ? 10 : 6, style: .continuous)
         Color.clear
             .frame(width: width, height: height)
@@ -265,11 +275,10 @@ struct HistoryPoster: View {
                 }
             }
             .accessibilityHidden(true)
-            .task(id: Request(id: entry.id, available: entry.isAvailable, revision: entry.updatedAtUnix,
-                              privateSession: privateSession)) {
-                picture = nil
+            .task(id: Request(artwork: artwork, privateSession: privateSession)) {
                 let resolved = await posters.image(for: entry, privateSession: privateSession)
-                if !Task.isCancelled { picture = resolved }
+                guard !Task.isCancelled else { return }
+                loaded = resolved.map { (key: artwork, image: $0) }
             }
     }
 }

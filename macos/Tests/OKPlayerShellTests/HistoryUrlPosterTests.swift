@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 @testable import OKPlayerShell
@@ -45,5 +46,63 @@ final class HistoryUrlPosterTests: XCTestCase {
 
         let other = await posters.image(for: entry("https://youtu.be/other"), privateSession: false)
         XCTAssertNil(other)
+    }
+
+    @MainActor
+    func testPrivateToggleRetainsOnlyTheCurrentPosterWhileLookupIsPending() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = DispatchQueue(label: "history-poster-test")
+        let posters = HistoryPosters(urlPosterRoot: root, queue: queue)
+        let url = "https://youtu.be/abc123"
+        let path = try XCTUnwrap(posters.urlPosterPath(url))
+        try writeJPEG(to: root.appendingPathComponent(path), width: 64, height: 36)
+
+        var episode = entry(url)
+        episode.resumeFrom = 7
+        var isPrivate = false
+        let session = RecordingHistorySession()
+        session.answer = { _ in .history(result: .welcomeShelf(privateSession: isPrivate, entries: [episode])) }
+        let model = ContinueWatchingModel(session: session.link) { _, _ in }
+        model.onPrivacyChanged = posters.setPrivate
+        model.refresh()
+        var bounds: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: WelcomeView(model: model, posters: posters) { bounds = $0 })
+        host.sizingOptions = []
+        host.frame = CGRect(x: 0, y: 0, width: 880, height: 640)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderFront(nil)
+        func settle(until ready: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(3)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while !ready() && Date() < deadline
+            return ready()
+        }
+        let poster = "poster:\(episode.id)"
+        XCTAssertTrue(settle { bounds[poster] != nil })
+        let status = try XCTUnwrap(bounds["recording-status"]?.frame)
+
+        // Hold the second cache read until both transitions have rendered.
+        // The result must be independent of how quickly the disk responds.
+        queue.suspend()
+        defer { queue.resume() }
+        isPrivate = true
+        episode.resumeFrom = nil
+        model.refresh()
+        XCTAssertTrue(settle { bounds["recording-status"].map { $0.frame != status } == true })
+        XCTAssertNotNil(bounds[poster], "Entering Private Session must not blank an existing poster")
+
+        episode.updatedAtUnix += 1
+        model.refresh()
+        XCTAssertTrue(settle { bounds[poster] == nil && bounds["featured-preview"] != nil },
+                      "The previous revision must not show through a new request")
     }
 }

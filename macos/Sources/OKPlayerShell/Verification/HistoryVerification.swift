@@ -507,9 +507,14 @@ extension VerifyRun {
             failures.append("welcome_private_and_drop:private_guard")
         }
         guard app.history.welcome.entries.map(\.title) == ["Seeded episode"],
-              app.history.shelfBounds["poster:\(seededID)"] != nil,
-              posterCacheFiles() == cachedBefore else {
-            throw VerifyError("Existing history or cached poster changed unexpectedly when toggling Private session")
+              app.history.welcome.entries.first?.id == seededID else {
+            throw VerifyError("Toggling Private session replaced the seeded Welcome entry")
+        }
+        guard app.history.shelfBounds["poster:\(seededID)"] != nil else {
+            throw VerifyError("Toggling Private session removed the displayed poster")
+        }
+        guard posterCacheFiles() == cachedBefore else {
+            throw VerifyError("Toggling Private session changed the poster cache on disk")
         }
     }
 
