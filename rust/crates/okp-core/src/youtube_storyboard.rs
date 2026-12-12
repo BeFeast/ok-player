@@ -8,10 +8,39 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{url_poster, url_resolver::ResolvedChapter, youtube_access::youtube_video_id};
+use crate::{
+    url_poster,
+    url_resolver::{MAX_STDOUT_BYTES, ResolvedChapter, extract_chapters},
+    youtube_access::youtube_video_id,
+};
 
 const MAX_SHEETS: usize = 12;
 const MAX_FRAMES: usize = 128;
+
+/// Pair each original chapter start with a sample point in the completed replay.
+/// The opening is often a fade. Stay inside short first chapters and never
+/// change the seek target or the time used to identify the corresponding row.
+pub fn replay_samples(starts: &[f64], duration: Option<f64>) -> Vec<(f64, f64)> {
+    starts
+        .iter()
+        .copied()
+        .filter(|time| time.is_finite() && *time >= 0.0)
+        .take(MAX_FRAMES)
+        .map(|time| {
+            let sample = if time == 0.0 {
+                let end = starts
+                    .iter()
+                    .copied()
+                    .find(|t| t.is_finite() && *t > 0.0)
+                    .or(duration.filter(|t| t.is_finite() && *t > 0.0));
+                end.map_or(0.0, |t| (t * 0.5).min(1.5))
+            } else {
+                time
+            };
+            (time, sample)
+        })
+        .collect()
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Storyboard {
@@ -42,6 +71,29 @@ pub struct ChapterFrame {
 }
 
 impl Storyboard {
+    /// Read the existing mpv ytdl_hook response, without resolving or opening
+    /// another stream. A late response for an earlier item cannot supply URLs
+    /// for the current item. Only the validated sheet plan survives this call.
+    pub fn from_mpv_hook(page: &str, raw: &str) -> Option<Self> {
+        let id = youtube_video_id(page)?;
+        if raw.len() > MAX_STDOUT_BYTES {
+            return None;
+        }
+        // A user-data property can be exposed as the string itself or the
+        // JSON representation of an MPV_FORMAT_NODE containing that string.
+        let entry: Value = match serde_json::from_str(raw).ok()? {
+            Value::String(stdout) => serde_json::from_str(&stdout).ok()?,
+            entry => entry,
+        };
+        if entry["id"].as_str()? != id
+            || entry["is_live"].as_bool() == Some(true)
+            || entry["live_status"].as_str() == Some("is_live")
+        {
+            return None;
+        }
+        Self::parse(page, &entry, &extract_chapters(entry.get("chapters")))
+    }
+
     pub(crate) fn parse(page: &str, entry: &Value, chapters: &[ResolvedChapter]) -> Option<Self> {
         if chapters.is_empty() {
             return None;
@@ -139,6 +191,22 @@ impl Storyboard {
     /// Called on a worker after the panel requests frames. Check cancellation
     /// before *each* network request and before publishing its results.
     pub fn fetch(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<ChapterFrame>)) {
+        self.fetch_jpegs(active, |frames| {
+            publish(
+                frames
+                    .into_iter()
+                    .map(|(time, jpeg)| ChapterFrame {
+                        time,
+                        jpeg: STANDARD.encode(jpeg),
+                    })
+                    .collect(),
+            );
+        });
+    }
+
+    /// Native shells can receive the JPEG bytes directly, in batches of one
+    /// sheet, without going through the session's JSON / base64 encoding.
+    pub fn fetch_jpegs(&self, active: impl Fn() -> bool, publish: impl Fn(Vec<(f64, Vec<u8>)>)) {
         for sheet in &self.sheets {
             if !active() {
                 break;
@@ -156,7 +224,7 @@ impl Storyboard {
         }
     }
 
-    fn split(&self, sheet: &Sheet, bytes: &[u8]) -> Vec<ChapterFrame> {
+    fn split(&self, sheet: &Sheet, bytes: &[u8]) -> Vec<(f64, Vec<u8>)> {
         let Ok(decoded) = url_poster::decode_image(bytes) else {
             return Vec::new();
         };
@@ -173,10 +241,7 @@ impl Storyboard {
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 85)
                     .encode_image(&image)
                     .ok()?;
-                Some(ChapterFrame {
-                    time,
-                    jpeg: STANDARD.encode(data),
-                })
+                Some((time, data))
             })
             .collect()
     }
@@ -218,9 +283,8 @@ mod tests {
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let output = board.split(&board.sheets[0], bytes.get_ref());
         assert_eq!(output.len(), 2);
-        let rgb = |frame: &ChapterFrame| {
-            let jpeg = STANDARD.decode(&frame.jpeg).unwrap();
-            image::load_from_memory(&jpeg)
+        let rgb = |frame: &(f64, Vec<u8>)| {
+            image::load_from_memory(&frame.1)
                 .unwrap()
                 .to_rgb8()
                 .get_pixel(2, 2)
@@ -242,6 +306,47 @@ mod tests {
         assert_eq!(remaining.sheets.len(), 1);
         assert_eq!(remaining.sheets[0].cells, [(2.0, 1, 0)]);
         assert!(board.missing_frames(&available).is_none());
+    }
+
+    #[test]
+    fn a_hook_result_must_match_the_active_video_and_cannot_be_live() {
+        let page = "https://youtu.be/0123456789a?t=17";
+        let mut entry = serde_json::json!({
+            "id":"0123456789a", "duration":4,
+            "chapters":[{"start_time":0}, {"start_time":2}],
+            "formats":[{"format_id":"sb0","protocol":"mhtml","width":16,"height":8,
+                "rows":1,"columns":2,"fps":0.5,
+                "fragments":[{"url":"https://i.ytimg.com/sb/0123456789a/L0/M0.jpg?sig=private"}]}]
+        });
+        let from_hook = |entry: &Value| Storyboard::from_mpv_hook(page, &entry.to_string());
+        let board = from_hook(&entry).unwrap();
+        assert_eq!(board.sheets[0].cells, [(0.0, 0, 0), (2.0, 1, 0)]);
+        assert_eq!(from_hook(&Value::String(entry.to_string())), Some(board));
+        assert!(
+            Storyboard::from_mpv_hook("https://youtu.be/1123456789a", &entry.to_string()).is_none()
+        );
+        assert!(Storyboard::from_mpv_hook(page, "{").is_none());
+        entry["id"] = "1123456789a".into();
+        assert!(from_hook(&entry).is_none());
+        entry["id"] = "0123456789a".into();
+        entry["is_live"] = true.into();
+        assert!(from_hook(&entry).is_none());
+        entry["is_live"] = false.into();
+        entry["live_status"] = "is_live".into();
+        assert!(from_hook(&entry).is_none());
+    }
+
+    #[test]
+    fn replay_sampling_skips_the_fade_and_keeps_original_row_times() {
+        assert_eq!(
+            replay_samples(&[0.0, 2.0], Some(4.0)),
+            [(0.0, 1.0), (2.0, 2.0)]
+        );
+        assert_eq!(replay_samples(&[0.0], Some(0.5)), [(0.0, 0.25)]);
+        assert_eq!(replay_samples(&[0.0, 30.0], None)[0], (0.0, 1.5));
+        assert_eq!(replay_samples(&[0.0], None), [(0.0, 0.0)]);
+        assert!(replay_samples(&[-1.0, f64::NAN], None).is_empty());
+        assert_eq!(replay_samples(&[1.0; 200], None).len(), MAX_FRAMES);
     }
 
     #[test]
