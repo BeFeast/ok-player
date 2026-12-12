@@ -227,6 +227,16 @@ final class HistoryModelTests: XCTestCase {
     }
 
     @MainActor
+    func testWelcomeShelfReservesRoomForTheDropHintInANarrowWindow() throws {
+        let (_, controls) = try mountedShelf(width: 440, height: 500, count: 1)
+        XCTAssertNil(controls["featured-preview"])
+        try checkOpeningActions(controls.mapValues(\.frame), width: 440)
+        let shelf = try XCTUnwrap(controls["shelf"]?.frame)
+        let file = try XCTUnwrap(controls["open-file-button"]?.frame)
+        XCTAssertLessThanOrEqual(shelf.maxY, file.minY)
+    }
+
+    @MainActor
     func testWelcomeShelfKeepsOpeningActionsVisibleBesideTheCompactList() throws {
         let (cards, controls) = try mountedShelf(width: 440, height: 280, count: 3)
         let frames = controls.mapValues(\.frame)

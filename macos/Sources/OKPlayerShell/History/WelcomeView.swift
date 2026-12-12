@@ -58,8 +58,8 @@ struct WelcomeView: View {
     let posters: HistoryPosters
     var onBounds: ([String: HistoryControl]) -> Void = { _ in }
 
-    private let rowHeight: CGFloat = 81
-    private let columnGap: CGFloat = 24
+    private static let rowHeight: CGFloat = 81
+    private static let columnGap: CGFloat = 24
 
     var body: some View {
         VStack(spacing: 0) {
@@ -137,9 +137,9 @@ struct WelcomeView: View {
 
     private func featuredShelf(_ latest: HistoryEntry, width: CGFloat) -> some View {
         let single = model.entries.count == 1
-        let column = single ? min(width, 384) : floor((width - columnGap) / 2)
+        let column = single ? min(width, 384) : floor((width - Self.columnGap) / 2)
         let previewHeight = (column * 9 / 16).rounded()
-        return HStack(alignment: .top, spacing: columnGap) {
+        return HStack(alignment: .top, spacing: Self.columnGap) {
             VStack(spacing: 0) {
                 // The artwork is an additional pointer target. Its caption below
                 // provides the same action and menu to the keyboard and VoiceOver.
@@ -157,7 +157,7 @@ struct WelcomeView: View {
             .id(latest.id)
             if !single {
                 // Align the top and bottom thumbnails with the edges of the large still.
-                VStack(spacing: previewHeight - 2 * rowHeight) {
+                VStack(spacing: previewHeight - 2 * Self.rowHeight) {
                     ForEach(model.entries.dropFirst()) { entry in
                         resumeRow(entry, width: column, thumbnail: 144)
                     }
@@ -201,7 +201,7 @@ struct WelcomeView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: width, height: rowHeight, alignment: .leading)
+            .frame(width: width, height: Self.rowHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
