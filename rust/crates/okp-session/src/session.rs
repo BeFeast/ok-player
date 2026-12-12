@@ -950,14 +950,14 @@ impl Session {
                 if state.karaoke.set_private(private) {
                     state.queue.push_once(Event::KaraokeChanged {});
                 }
+                if private {
+                    state.chapter_frames.discard_images();
+                }
                 if state.replay_cache.set_private(private) {
                     state.queue.push_once(Event::ReplayCacheChanged {});
                     state.queue.push_once(Event::ChapterFramesChanged {});
                 }
                 state.url_posters.set_private(private);
-                if private {
-                    state.chapter_frames.reset(None);
-                }
                 state.url_resolver.set_private(private);
                 DispatchResult::History { result }
             }
