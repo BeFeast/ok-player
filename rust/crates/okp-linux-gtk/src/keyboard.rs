@@ -202,6 +202,17 @@ pub(crate) fn connect_keyboard(
         }
         chrome.show_for_activity();
 
+        // Capture runs before the focused speaker and scale. Let those controls
+        // apply their own one-step changes instead of seeking across the video.
+        if volume_key_delta(key).is_some()
+            && shortcut_modifiers_from_event(modifiers) == ShortcutModifiers::default()
+            && gtk::prelude::GtkWindowExt::focus(&shortcut_window).is_some_and(|focus| {
+                focus.has_css_class("okp-volume-button") || focus.has_css_class("okp-volume-slider")
+            })
+        {
+            return glib::Propagation::Proceed;
+        }
+
         let action = {
             let state = state.borrow();
             keyboard_action_for_event(&state.settings, key, modifiers)

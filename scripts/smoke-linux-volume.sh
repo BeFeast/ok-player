@@ -6,11 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export OKP_OSC_TARGET_HELPER="$ROOT/scripts/linux-osc-target.sh"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-volume-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
+FIXTURE="$OUT_DIR/volume.mp4"
 read -r -a BACKGROUNDS <<<"${OKP_VOLUME_BACKGROUNDS:-light bright dark}"
 INTERACTION_ONLY="${OKP_VOLUME_INTERACTION_ONLY:-0}"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick compare jq gdbus; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick compare jq gdbus ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -26,13 +26,12 @@ if [[ ! -x "$BINARY" ]]; then
   echo "Player binary is not executable: $BINARY" >&2
   exit 127
 fi
-if [[ ! -f "$FIXTURE" ]]; then
-  echo "Missing media fixture: $FIXTURE" >&2
-  exit 127
-fi
-
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/config/ok-player" "$OUT_DIR/state"
+# The outside click resumes playback. Keep a real video track available for
+# the rest of the interaction checks, including on busy virtual displays.
+ffmpeg -nostdin -loglevel error -f lavfi -i 'color=c=gray:s=640x360:r=12:d=90' \
+  -c:v libx264 -preset ultrafast -g 12 -pix_fmt yuv420p -y "$FIXTURE"
 cat >"$OUT_DIR/config/ok-player/settings.json" <<'JSON'
 {
   "version": 2,
@@ -214,9 +213,30 @@ if [[ -z "$window_id" ]]; then
 fi
 
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
-sleep 1
-xdotool key --window "$window_id" --clearmodifiers space
-sleep 1
+# The window is mapped before the movie and its controls are ready. In a
+# busy Xvfb session sending Space at map time can leave the fixture running.
+wait_for_playback() {
+  local status="$1" observed
+  for _ in {1..150}; do
+    observed="$(gdbus call --session \
+      --dest org.mpris.MediaPlayer2.okplayer \
+      --object-path /org/mpris/MediaPlayer2 \
+      --method org.freedesktop.DBus.Properties.Get \
+      org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)"
+    if [[ "$observed" == "(<'$status'>,)" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Expected $status from MPRIS, got $observed" >&2
+  return 1
+}
+wait_for_playback Playing
+xdotool windowfocus "$window_id"
+xdotool key --clearmodifiers space
+wait_for_playback Paused
+xdotool mousemove --window "$window_id" 150 100
+osc_target "$OUT_DIR/app-interaction.log" volume >/dev/null
 
 geometry="$(xwininfo -id "$window_id")"
 width="$(awk '/Width:/ { print $2; exit }' <<<"$geometry")"
@@ -275,7 +295,7 @@ wait_for_settled_range() {
     settings="$(settings_volume || true)"
     observed="$(mpris_volume || true)"
     if awk -v settings="$settings" -v observed="$observed" \
-      'BEGIN { exit !(settings > 0.5 && settings < 129.5 &&
+      'BEGIN { exit !(settings > 120.0 && settings < 129.5 &&
         (settings - observed) < 0.051 && (observed - settings) < 0.051) }'; then
       printf '%s\n' "$settings"
       return 0
@@ -292,13 +312,65 @@ move_to_control() {
   xdotool mousemove --window "$window_id" "$x" "$y"
 }
 
+check_volume_geometry() {
+  local log="$OUT_DIR/app-interaction.log" previous="" current
+  for _ in {1..20}; do
+    current="$(player_geometry "$log" osc-timeline-0 &&
+               player_geometry "$log" osc-volume-slider-0 &&
+               player_geometry "$log" osc-volume-readout-0)" || return 1
+    if [[ "$current" == "$previous" ]]; then
+      # Use the interactive bounds after the popup animation. Both controls
+      # must be reachable in the window without covering the seek target.
+      awk -v width="$width" '
+        NR == 1 { top = $2 }
+        NR > 1 && ($1 < 0 || $2 < 0 || $1 + $3 > width || $2 + $4 > top) { invalid = 1 }
+        NR == 2 { slider_right = $1 + $3; slider_bottom = $2 + $4 }
+        NR == 3 { if ($1 < slider_right) invalid = 1; readout_bottom = $2 + $4 }
+        END {
+          if (NR != 3 || invalid) exit 1
+          printf "volume-geometry: slider-bottom=%d readout-bottom=%d timeline-top=%d\n", slider_bottom, readout_bottom, top
+        }
+      ' <<<"$current" >>"$REPORT" || {
+        printf 'Unreachable or overlapping timeline, slider and readout (x y w h):\n%s\n' "$current" >&2
+        return 1
+      }
+      return 0
+    fi
+    previous="$current"
+    sleep 0.15
+  done
+  echo "volume popup did not settle" >&2
+  return 1
+}
+
+edit_volume() {
+  local value="$1" focus_count
+  focus_count="$(grep -c 'interaction: volume-exact-focus=entry' "$OUT_DIR/app-interaction.log" || true)"
+  move_to_control volume-readout
+  xdotool click 1
+  # Xvfb can defer native popup focus until the next seat event. Send a
+  # modifier while waiting so the first character never serves as that event.
+  for _ in {1..40}; do
+    if [[ "$(grep -c 'interaction: volume-exact-focus=entry' "$OUT_DIR/app-interaction.log" || true)" -gt "$focus_count" ]]; then
+      xdotool key --clearmodifiers ctrl+a
+      xdotool type --clearmodifiers --delay 40 "$value"
+      return 0
+    fi
+    xdotool key --clearmodifiers Shift_R
+    sleep 0.15
+  done
+  echo "volume entry did not receive focus for $value" >&2
+  return 1
+}
+
 : >"$REPORT"
 wait_for_volume 78.0 initial
 
 xdotool mousemove --sync --window "$window_id" 100 100
 capture_window "$OUT_DIR/interaction-rest.png"
 move_to_control volume
-sleep 0.4
+sleep 0.2
+check_volume_geometry
 capture_window "$OUT_DIR/interaction-open.png"
 
 # Ctrl-click on the volume affordance must reset to audible unity instead of
@@ -322,15 +394,7 @@ wait_for_volume 105.1 shift-fine-wheel
 # Enter exact-value editing through the real readout, replace the selected text with
 # a changed decimal, and press Return. This proves keyboard events reach GtkEntry's
 # internal editable child and activation persists through mpv/MPRIS.
-move_to_control volume-readout
-xdotool click 1
-# Xvfb finalizes the popup's native focus on the next seat event. Prime it with a
-# modifier so the first editable key is never sacrificed to that transition.
-sleep 2
-xdotool key --clearmodifiers Shift_R
-sleep 1
-xdotool key --clearmodifiers ctrl+a
-xdotool type --clearmodifiers --delay 40 '54.7'
+edit_volume 54.7
 xdotool key --clearmodifiers Return
 wait_for_volume 54.7 exact-input-return-commit
 
@@ -339,23 +403,37 @@ wait_for_volume 54.7 exact-input-return-commit
 # and the capsule completes its timed collapse.
 move_to_control volume
 sleep 0.4
-move_to_control volume-readout
-xdotool click 1
-sleep 0.5
-xdotool key --clearmodifiers Shift_R
-sleep 0.5
-xdotool key --clearmodifiers ctrl+a
-xdotool type --clearmodifiers --delay 40 '88.4'
+edit_volume 88.4
 move_to_control play
 xdotool click 1
 wait_for_volume 88.4 exact-input-blur-commit
-sleep 0.5
+# Do not race the next hover against the previous popdown. GTK dispatches
+# the closed signal on the frame clock, which can lag wall time under Xvfb.
+for _ in {1..80}; do
+  if awk '
+    /volume-exact-commit=blur/ { blurred = NR }
+    /outside-target=play-focused/ { play = NR }
+    /volume-capsule=closed/ && blurred && play > blurred { closed = 1 }
+    END { exit !closed }
+  ' "$OUT_DIR/app-interaction.log"; then
+    break
+  fi
+  sleep 0.05
+done
 
 # Pointer selection establishes a high real value before wheel and keyboard clamp checks.
+xdotool mousemove --window "$window_id" 100 100
+sleep 0.2
 move_to_control volume
-sleep 0.4
-move_to_control volume-slider 0.93
+sleep 0.2
+check_volume_geometry
+move_to_control volume-slider 0.25
+sleep 0.1
+# Leave enough margin for integer pointer coordinates and the popover's
+# expanding edge while still selecting below the 130% clamp.
+move_to_control volume-slider 0.96
 xdotool click 1
+move_to_control volume
 upper_selected="$(wait_for_settled_range)"
 if ! awk -v level="$upper_selected" 'BEGIN { exit !(level > 120.0) }'; then
   echo "pointer high selection was unexpectedly low: $upper_selected" >&2
@@ -364,16 +442,15 @@ fi
 printf 'pointer-high-selection: settings=%.3f observed-mpv=%.3f\n' \
   "$upper_selected" "$(mpris_volume)" >>"$REPORT"
 
-# Traverse real GTK focus until the volume button receives Right and applies +1%.
+# Tab until GTK reports the speaker has focus. Right on unrelated controls
+# seeks forward and can end playback before focus reaches the speaker.
 arrow_expected="$(awk -v base="$upper_selected" 'BEGIN { printf "%.3f", base + 1.0 }')"
 focused_tab=""
 for tab_index in {1..24}; do
   xdotool key --clearmodifiers Tab
-  xdotool key --clearmodifiers Right
   sleep 0.15
-  current="$(settings_volume)"
-  if awk -v current="$current" -v expected="$arrow_expected" \
-    'BEGIN { exit !((current - expected) < 0.051 && (expected - current) < 0.051) }'; then
+  if awk '/interaction: focus target=/ { target = $3 }
+          END { exit target != "target=okp-volume-button" }' "$OUT_DIR/app-interaction.log"; then
     focused_tab="$tab_index"
     break
   fi
@@ -382,6 +459,7 @@ if [[ -z "$focused_tab" ]]; then
   echo "Tab traversal did not reach the volume arrow-key handler" >&2
   exit 1
 fi
+xdotool key --clearmodifiers Right
 wait_for_volume "$arrow_expected" keyboard-arrow-step
 printf 'keyboard-focus-traversal: tabs=%s\n' "$focused_tab" >>"$REPORT"
 

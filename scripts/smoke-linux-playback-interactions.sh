@@ -106,6 +106,14 @@ import -window "$window_id" "$OUT_DIR/single-click-paused.png"
 assert_osc_state active pause
 osc_target "$OUT_DIR/app.log" play >/dev/null
 
+# Outside the volume controls the same arrow must still seek in the player.
+xdotool key --clearmodifiers Right
+deadline=$((SECONDS + 3))
+until grep -Fq 'interaction: keyboard=seek-forward' "$OUT_DIR/app.log"; do
+  (( SECONDS < deadline )) || { echo "Right did not seek on the canvas" >&2; exit 1; }
+  sleep 0.1
+done
+
 # The trailing label is a real click target and toggles remaining -> total.
 read -r x y < <(osc_target "$OUT_DIR/app.log" duration)
 xdotool mousemove --window "$window_id" "$x" "$y" click 1
@@ -243,6 +251,7 @@ printf '%s\n' \
   "single_click_committed=$committed" \
   "double_click_fullscreen=pass" \
   "repeated_double_click_cycles=pass" \
+  "canvas_right_seek=pass" \
   "time_label_toggle=pass" \
   "seek_panel_isolation=pass" \
   "always_on_top=pass" \

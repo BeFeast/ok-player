@@ -458,6 +458,7 @@ impl VolumeControl {
         popover.set_autohide(false);
         popover.set_has_arrow(false);
         popover.set_position(gtk::PositionType::Top);
+        popover.set_halign(gtk::Align::Start);
         popover.set_offset(0, -VOLUME_CAPSULE_OFFSET);
         popover.set_child(Some(&capsule));
         popover.set_parent(&root);
@@ -780,6 +781,16 @@ impl VolumeControl {
 
     fn open(&self) {
         self.cancel_close();
+        // The speaker lives on the lower row. Anchor the popup to the outer
+        // edge of the measured bar so its slider never overlaps the timeline.
+        if let Some(bar) = self.root.parent()
+            && let Some(anchor) = self.root.compute_bounds(&bar)
+        {
+            self.popover.set_offset(
+                -(anchor.x().round() as i32),
+                -(anchor.y().round() as i32) - VOLUME_CAPSULE_OFFSET,
+            );
+        }
         self.capsule.remove_css_class("is-closing");
         if !self.capsule.has_css_class("is-open") {
             self.capsule.remove_css_class("is-open");
