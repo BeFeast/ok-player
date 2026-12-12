@@ -83,7 +83,7 @@ struct VerificationOptions {
         case "system-repeat-shuffle": "remote_playlist_modes_disabled"
         case "integration-browser-and-companion": "integration_status_misreported"
         case "settings-integration": "replay_cache_limit_persistence_disabled"
-        case "integration-replay-cache": "replay_cache_history_scope_swapped"
+        case "integration-replay-cache": "replay_cache_cleared_before_reopen"
         case "capture-clean-and-subtitled": "screenshot_subtitles_omitted"
         case "capture-export-clip": "clip_export_stream_guard_disabled"
         case "save-online-video": "save_video_prepared_exposed_as_completed"

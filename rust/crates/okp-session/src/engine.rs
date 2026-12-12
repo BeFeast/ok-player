@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use okp_core::playlist::PlaylistItem;
 use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
-use okp_core::url_resolver::ResolvedUrlStream;
+use okp_core::url_resolver::{ResolvedChapter, ResolvedUrlStream};
 use okp_core::video_geometry::VideoGeometry;
 use okp_mpv::{
     AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track,
@@ -80,6 +80,8 @@ pub(crate) trait Engine: Send + Sync {
 
     /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
     fn stop_for_resolution(&self) {}
+
+    fn apply_resolved_chapters(&self, _chapters: &[ResolvedChapter]) {}
 
     /// Load a local replay-cache file on behalf of an original online URL while
     /// the session preserves the canonical URL as the logical source.
@@ -474,8 +476,10 @@ impl Engine for MpvEngine {
             Command::Karaoke { .. } => {
                 return Err("a karaoke action is not an engine command".to_owned());
             }
-            Command::ConfigureUrlResolver { .. } => {
-                return Err("url resolver configuration is not an engine command".to_owned());
+            Command::ConfigureUrlResolver { .. }
+            | Command::PrefetchUrl { .. }
+            | Command::CancelUrlOpen { .. } => {
+                return Err("the session handles URL resolver commands".to_owned());
             }
             Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
@@ -553,6 +557,7 @@ impl Engine for MpvEngine {
             options.push(("chapters-file", format!("memory://{chapters}")));
         }
         self.mpv.set_media_source(None);
+        okp_core::open_trace::mark("mpv loadfile");
         self.mpv
             .load_with_file_options(&resolved.media_url, &options)
             .map_err(|error| error.to_string())
@@ -560,6 +565,14 @@ impl Engine for MpvEngine {
 
     fn stop_for_resolution(&self) {
         let _ = self.mpv.stop_sync();
+    }
+
+    fn apply_resolved_chapters(&self, chapters: &[ResolvedChapter]) {
+        let chapters: Vec<_> = chapters
+            .iter()
+            .map(|chapter| (chapter.start, chapter.title.as_deref()))
+            .collect();
+        let _ = self.mpv.set_chapters(&chapters);
     }
 
     fn add_external_audio(&self, path: &str, title: &str, select: bool) -> Result<(), String> {

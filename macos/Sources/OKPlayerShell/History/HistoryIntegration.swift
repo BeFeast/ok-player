@@ -43,8 +43,8 @@ final class HistoryIntegration: NSObject, NSWindowDelegate {
         let page = HistoryPageModel(session: session, open: open, reveal: reveal, pageSize: pageSize)
         self.page = page
         let hosts = MainActor.assumeIsolated {
-            let shelf = NSHostingView(rootView: WelcomeView(model: welcome, posters: posters))
-            let history = NSHostingView(rootView: HistoryView(model: page, posters: posters))
+            let shelf = FirstClickHostingView(rootView: WelcomeView(model: welcome, posters: posters))
+            let history = FirstClickHostingView(rootView: HistoryView(model: page, posters: posters))
             shelf.sizingOptions = []
             history.sizingOptions = []
             return (shelf, history)
@@ -437,5 +437,19 @@ enum SmokeHistory {
         guard let directory else { return }
         self.directory = nil
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// The Welcome and History surfaces act on the click that also activates the
+/// window: without this, a click on the gear or a poster while another window
+/// or app is key only brings the player forward and the user clicks again.
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // NSHostingView can claim hits while hidden. Welcome and inline History
+        // occupy the same bounds, so only the visible host may route the click.
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        return super.hitTest(point)
     }
 }
