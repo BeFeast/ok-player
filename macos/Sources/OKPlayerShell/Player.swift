@@ -6,7 +6,7 @@ extension SessionConfig {
     /// registry commands the shell carries out (`PlayerCommands.shellCommands`).
     static func forApp(shellCommands: [String] = []) -> SessionConfig {
         let files = FileManager.default
-        let bundleID = "uk.oklabs.ok-player"
+        let bundleID = Bundle.main.bundleIdentifier ?? "uk.oklabs.ok-player"
         let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(bundleID)
         let caches = files.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(bundleID)
         if let fixture = PlayerUpdates.restartedFixture {
