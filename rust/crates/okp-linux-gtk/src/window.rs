@@ -2168,15 +2168,13 @@ pub(crate) fn set_window_always_on_top(
 ) -> AlwaysOnTopResult {
     use gtk::glib::translate::ToGlibPtr;
 
-    let Some(display) = gdk::Display::default() else {
-        return AlwaysOnTopResult::Unavailable;
-    };
-    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
-        return AlwaysOnTopResult::Unavailable;
-    }
     let Some(surface) = window.surface() else {
         return AlwaysOnTopResult::Unavailable;
     };
+    let display = surface.display();
+    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
+        return AlwaysOnTopResult::Unavailable;
+    }
 
     let state_name = c"_NET_WM_STATE";
     let above_name = c"_NET_WM_STATE_ABOVE";

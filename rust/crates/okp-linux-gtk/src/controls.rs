@@ -1964,10 +1964,12 @@ mod tests {
     #[ignore = "requires GTK display"]
     fn reopening_volume_cancels_both_the_grace_period_and_the_fade() {
         crate::tests::on_gtk_thread(|| {
+            let chrome = Rc::new(ChromeVisibility::new());
+            chrome.pin(); // Another control still needs the chrome.
             let mut volume = VolumeControl::new(
                 Rc::new(RefCell::new(PlayerState::default())),
                 Rc::new(Cell::new(false)),
-                Rc::new(ChromeVisibility::new()),
+                Rc::clone(&chrome),
             );
             volume.animations_enabled = true;
             volume.open();
@@ -1988,6 +1990,12 @@ mod tests {
             assert!(volume.capsule.is_visible());
             assert!(volume.capsule.has_css_class("is-open"));
             assert!(!volume.capsule.has_css_class("is-closing"));
+            assert_eq!(chrome.pin_count.get(), 2);
+            volume.capsule.set_visible(false);
+            volume.capsule.set_visible(false);
+            assert_eq!(chrome.pin_count.get(), 1);
+            chrome.unpin();
+            assert_eq!(chrome.pin_count.get(), 0);
         });
     }
 }
