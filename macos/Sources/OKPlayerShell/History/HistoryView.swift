@@ -27,8 +27,7 @@ struct HistoryView: View {
             .frame(maxWidth: 740)
             .padding(.horizontal, 24)
             .padding(.top, 22)
-            HistoryFooter(privateSession: model.privateSession, returnsToWelcome: true,
-                          navigate: model.onBack, settings: model.onShowSettings)
+            HistoryFooter(privateSession: model.privateSession, onBack: model.onBack, settings: model.onShowSettings)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .tint(PaletteRole.accent.swiftUI)
@@ -278,7 +277,6 @@ struct HistoryRow: View {
 /// Keep the marker on the canvas alongside the source, clear of the artwork.
 struct HistorySourceLine: View {
     let entry: HistoryEntry
-    var compact = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -288,7 +286,7 @@ struct HistorySourceLine: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             if entry.hasKaraoke {
-                KaraokeBadge(compact: compact)
+                KaraokeBadge()
                     .historyBounds("karaoke-badge:\(entry.id)")
             }
         }
