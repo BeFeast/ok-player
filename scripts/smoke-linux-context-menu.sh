@@ -11,7 +11,7 @@ BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-context-menu-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -27,9 +27,11 @@ if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
   xvfb_args=(-n "$OKP_XVFB_SERVER_NUM")
 fi
 
+screen="${OKP_CONTEXT_SMOKE_SCREEN:-1280x720}"
+[[ "$screen" =~ ^[0-9]+x[0-9]+$ ]] || { echo "Invalid screen size: $screen" >&2; exit 2; }
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
-  xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x720x24 -nolisten tcp' \
+  xvfb-run "${xvfb_args[@]}" --server-args="-screen 0 ${screen}x24 -nolisten tcp" \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
@@ -46,6 +48,7 @@ export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export XDG_STATE_HOME="$OUT_DIR/state"
 export XDG_CONFIG_HOME="$OUT_DIR/config"
+export XDG_CACHE_HOME="$OUT_DIR/cache"
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_DEBUG_PLAYLIST_SMOKE=1
@@ -158,18 +161,19 @@ osc_target "$OUT_DIR/app.log" play >/dev/null
 
 # The shared first level must render all eight core actions and four submenus,
 # keep Close Media top-level, and fit its allocated viewport without scrolling.
-open_context "$window_id" 560 330 context-menu-fit-1280x720.png
+read -r root_width root_height < <(xdotool getdisplaygeometry)
+screen="${root_width}x${root_height}"
+open_context "$window_id" 560 330 "context-menu-fit-$screen.png"
 grep -q 'player-command-home surface=ContextMenu core-actions=8 submenus=4 close-media-top-level=true' "$OUT_DIR/app.log" || {
   echo "context menu did not render the curated first level" >&2
   exit 1
 }
 grep -q 'player-command-menu-fit surface=ContextMenu .*scrolling=false close-media-top-level=true' "$OUT_DIR/app.log" || {
-  echo "context menu did not fit without scrolling at 1280x720" >&2
+  echo "context menu did not fit without scrolling at $screen" >&2
   exit 1
 }
 
 drag_result=pass
-root_height="$(xwininfo -root | awk '/Height:/ {print $2; exit}')"
 if [[ "${OKP_CONTEXT_SMOKE_SKIP_DRAG:-0}" != 1 && "$root_height" -gt 720 ]]; then
   # The new secondary-click controller must not interfere with the existing
   # primary-button title drag. Move the window through the real WM drag path,
@@ -197,8 +201,9 @@ if [[ "${OKP_CONTEXT_SMOKE_SKIP_DRAG:-0}" != 1 && "$root_height" -gt 720 ]]; the
   xwininfo -id "$window_id" >"$OUT_DIR/before-video-drag.xwininfo"
   before_video_x="$(awk '/Absolute upper-left X:/ {print $4; exit}' "$OUT_DIR/before-video-drag.xwininfo")"
   before_video_y="$(awk '/Absolute upper-left Y:/ {print $4; exit}' "$OUT_DIR/before-video-drag.xwininfo")"
+  # Cross the GTK drag threshold first, then move the window under the WM's grab.
   xdotool mousemove --window "$window_id" 560 330 mousedown 1 sleep 0.25 \
-    mousemove_relative --sync 90 70 sleep 0.25 mouseup 1
+    mousemove_relative --sync 25 20 sleep 0.2 mousemove_relative --sync 65 50 sleep 0.25 mouseup 1
   sleep 1
   xwininfo -id "$window_id" >"$OUT_DIR/after-video-drag.xwininfo"
   after_video_x="$(awk '/Absolute upper-left X:/ {print $4; exit}' "$OUT_DIR/after-video-drag.xwininfo")"
@@ -237,7 +242,7 @@ sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
 fullscreen_width="$(awk '/Width:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
 fullscreen_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
-[[ "$fullscreen_width" == 1280 && "$fullscreen_height" == 720 ]] || {
+[[ "$fullscreen_width" == "$root_width" && "$fullscreen_height" == "$root_height" ]] || {
   echo "double-click did not enter fullscreen: ${fullscreen_width}x${fullscreen_height}" >&2
   exit 1
 }
@@ -251,7 +256,7 @@ sleep 1
 
 # Moving the player against the lower-right workarea edge forces GTK to flip
 # and clamp the click-anchored popover rather than placing it off-screen.
-xdotool windowmove "$window_id" 160 40
+xdotool windowmove "$window_id" "$((root_width - 1120))" "$((root_height - 680))"
 sleep 1
 open_context "$window_id" 1090 520 workarea-edge-context.png
 xdotool windowmove "$window_id" 0 0
@@ -262,7 +267,18 @@ sleep 1
 before_control="$(context_count)"
 xdotool mousemove --window "$window_id" 550 330
 for control in play timeline duration volume; do
-  read -r control_x control_y < <(osc_target "$OUT_DIR/app.log" "$control")
+  if [[ "$control" == timeline ]]; then
+    # At the midpoint of this fixture there is only a subtitle track.
+    read -r control_x control_y < <(osc_target "$OUT_DIR/app.log" timeline 0.05)
+    xdotool mousemove --window "$window_id" "$control_x" "$control_y"
+    deadline=$((SECONDS + 5))
+    until grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log"; do
+      (( SECONDS < deadline )) || { echo "timeline did not paint a frame" >&2; exit 1; }
+      sleep 0.1
+    done
+  else
+    read -r control_x control_y < <(osc_target "$OUT_DIR/app.log" "$control")
+  fi
   xdotool mousemove --window "$window_id" "$control_x" "$control_y" click 3
   if [[ "$(context_count)" != "$before_control" ]]; then
     echo "right-click on $control at $control_x,$control_y opened the player menu" >&2
@@ -291,7 +307,7 @@ grep -q 'player-command-home surface=More core-actions=8 submenus=4 close-media-
   exit 1
 }
 grep -q 'player-command-menu-fit surface=More .*scrolling=false close-media-top-level=true' "$OUT_DIR/app.log" || {
-  echo "overflow menu did not fit without scrolling at 1280x720" >&2
+  echo "overflow menu did not fit without scrolling at $screen" >&2
   exit 1
 }
 before_popover="$(context_count)"
@@ -366,7 +382,8 @@ printf '%s\n' \
   'title_background=pass' \
   'chrome_gap=pass' \
   'workarea_edge_anchor=pass' \
-  'context_menu_fit_1280x720=pass' \
+  "context_menu_fit_${screen}=pass" \
+  'timeline_thumbnail=pass' \
   'close_media_top_level=pass' \
   'control_isolation=pass' \
   'popover_isolation=pass' \

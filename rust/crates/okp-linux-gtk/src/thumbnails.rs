@@ -129,8 +129,6 @@ fn jpeg_thumbnail_command(media_path: &Path, seconds: f64, tmp: &Path) -> Comman
         .arg("1")
         .arg("-vf")
         .arg(filter)
-        // The MJPEG encoder rejects limited-range YUV from common H.264 sources.
-        .args(["-pix_fmt", "yuvj420p"])
         .arg("-q:v")
         .arg("4")
         .arg(tmp);
@@ -859,7 +857,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires ffmpeg and the integration media fixture"]
-    fn chapter_seek_and_poster_decoders_write_complete_jpegs_from_video_range_yuv() {
+    fn chapter_seek_and_poster_decoders_publish_only_real_video_frames() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv");
         let temp = tempfile::tempdir().unwrap();
@@ -873,6 +871,12 @@ mod tests {
             assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
             assert!(!image.with_extension("tmp.jpg").exists());
         }
+        // The subtitle track continues to 30s, but the video stream ends at 3s.
+        let missing = temp.path().join("missing.jpg");
+        assert!(!generate_thumbnail(&media, 15.0, &missing));
+        assert!(!generate_poster_thumbnail(&media, 15.0, &missing, &cancel));
+        assert!(!missing.exists());
+        assert!(!missing.with_extension("tmp.jpg").exists());
     }
 
     #[test]
