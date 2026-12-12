@@ -6,6 +6,47 @@ import XCTest
 @testable import OKPlayerShell
 
 final class SubtitleRenderTests: XCTestCase {
+    @MainActor
+    func testSubtitleFrameWaitsForTheSameCueToMoveAfterHideAndReveal() async throws {
+        let raised = try captionFrame(bottom: 226)
+        let base = try captionFrame(bottom: 30)
+        var hiding = [raised, raised, base].makeIterator()
+        let hidden = try await VerifyRun.subtitleFrame(expecting: .baseMargin, previousBottom: 113) {
+            hiding.next() ?? base
+        }
+        XCTAssertEqual(hidden?.glyphBounds?.minY, 30)
+
+        var revealing = [base, raised].makeIterator()
+        let revealed = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) {
+            revealing.next() ?? raised
+        }
+        XCTAssertEqual(revealed?.glyphBounds?.minY, 226)
+    }
+
+    @MainActor
+    func testSubtitleFrameKeepsEvidenceOfMissingOrIncorrectMovement() async throws {
+        let base = try captionFrame(bottom: 30)
+        let stuck = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) { base }
+        XCTAssertEqual(stuck?.glyphBounds?.minY, 30)
+
+        // A move in the wrong direction must reach the clearance assertion, even if a later frame would pass.
+        let lower = try captionFrame(bottom: 20)
+        let raised = try captionFrame(bottom: 226)
+        var frames = [lower, raised].makeIterator()
+        let wrong = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) {
+            frames.next() ?? raised
+        }
+        XCTAssertEqual(wrong?.glyphBounds?.minY, 20)
+    }
+
+    private func captionFrame(bottom: Int) throws -> VideoEvidence {
+        let width = 64, height = 256, stride = width * 4
+        var rgba = [UInt8](repeating: 48, count: height * stride)
+        let start = bottom * stride
+        rgba.replaceSubrange(start..<(start + 2 * stride), with: repeatElement(255, count: 2 * stride))
+        return try XCTUnwrap(VideoEvidence(width: width, height: height, rgba: rgba))
+    }
+
     func testSameStemSRTIsRenderedAutomatically() throws {
         try checkSubtitles(file: "subtitle-sidecar.mp4", external: true, backingScale: 2)
     }

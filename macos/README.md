@@ -373,7 +373,10 @@ occluded cue.
 app's normal file-open path. It checks the engine-selected subtitle and exact
 seek, OSC hit testing, the cue rectangle relative to the OSC, and the base
 position after auto-hide in normal and fullscreen windows. Its 2× renderer reads glyphs on a controlled gray
-fixture before the window chrome is composited. The screenshot mode records
+fixture before the window chrome is composited. When the OSC hides or returns during the same cue,
+the verifier allows up to 750 ms for the glyphs to move from their previous position. It checks the
+first changed position in either direction, or the unchanged position on timeout. Each checkpoint
+records the sampled heights in `glyph_bottom_samples_pixels`, measured from the bottom. The screenshot mode records
 either a 2× WindowServer capture or a 2× render from the live libmpv context
 composited with the app's laid-out chrome. The result records the physical
 window's backing scale separately. The app-composite images use AppKit's
