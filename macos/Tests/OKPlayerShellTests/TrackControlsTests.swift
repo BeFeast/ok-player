@@ -242,6 +242,13 @@ final class TrackControlsTests: XCTestCase {
 
     // MARK: Popover
 
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testShortPanel") || name.contains("testTrackKeys") {
+            print("::error::\(name), line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
     func testThePanelKeepsItsTrackControlsWhenTheDelayChanges() {
         let panel = controls.panel
         panel.update(kind: .subtitle, tracks: view)
@@ -257,6 +264,91 @@ final class TrackControlsTests: XCTestCase {
         XCTAssertEqual(panel.choiceButtons.map(ObjectIdentifier.init), buttons.map(ObjectIdentifier.init))
         XCTAssertEqual(panel.adjustmentButtons.map(ObjectIdentifier.init), adjustments.map(ObjectIdentifier.init))
         XCTAssertEqual(panel.adjustmentValues, ["+300 ms", "110%"])
+    }
+
+    func testShortPanelRevealsTheCheckedLastTrackAndFitsWholeRowsWithAScrollHint() throws {
+        let window = offscreenWindow()
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 440, height: 280))
+        let root = try XCTUnwrap(window.contentView)
+        let panel = controls.panel
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            panel.topAnchor.constraint(equalTo: root.topAnchor),
+            panel.heightAnchor.constraint(equalToConstant: 180),
+        ])
+        view.subtitles = (1...20).map { TrackChoice(id: Int64($0), label: "Track \($0)", selected: $0 == 20) }
+        panel.update(kind: .subtitle, tracks: view)
+        panel.isHidden = false
+        root.layoutSubtreeIfNeeded()
+
+        let scroll = try XCTUnwrap(panel.subviews.compactMap { $0 as? NSScrollView }.first)
+        let visible = scroll.contentView.documentVisibleRect
+        let selected = try XCTUnwrap(panel.choiceButtons.first { $0.state == .on })
+        XCTAssertEqual(selected.title, "Track 20")
+        XCTAssertTrue(visible.contains(selected.frame))
+        for button in panel.choiceButtons where visible.intersects(button.frame) {
+            XCTAssertTrue(visible.contains(button.frame), "Clipped \(button.title)")
+        }
+        let cue = try XCTUnwrap(panel.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden })
+        XCTAssertEqual(cue.frame.height, 16)
+        XCTAssertFalse(cue.frame.intersects(scroll.frame))
+        XCTAssertFalse(cue.stringValue.isEmpty)
+
+        func finishScroll(at offset: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
+            NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+            panel.layoutSubtreeIfNeeded()
+        }
+        finishScroll(at: 0)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0)
+        finishScroll(at: 12)
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 12)
+        let second = try XCTUnwrap(panel.choiceButtons.dropFirst().first)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, second.frame.minY)
+    }
+
+    func testTrackKeysSkipDisabledSecondaryRowsAndTabToAdjustments() throws {
+        let rig = try PlayerRig(controls: controls, commands: commands)
+        defer { rig.close() }
+        // Capture the actual monitor installed on open. XCTest has no running
+        // application event loop. Unconsumed events take the window's real route.
+        var monitor: ((NSEvent) -> NSEvent?)?
+        controls.monitorKeyDown = { handler in
+            monitor = handler
+            return nil
+        }
+        rig.window.inputRouter = PlayerInputRouter(commands: commands, context: CommandPopover(commands: commands))
+        rig.window.onPlayerInput = nil
+        func send(_ characters: String, keyCode: UInt16) throws {
+            let handle = try XCTUnwrap(monitor)
+            if let event = handle(try rig.key(characters, keyCode: keyCode)) { rig.window.sendEvent(event) }
+        }
+        var subtitles = SubtitleSettingsView.default
+        subtitles.hasMedia = true
+        subtitles.primaryTracks = [TrackChoice(id: 1, label: "English", selected: true)]
+        subtitles.canOfferSecondary = true
+        subtitles.secondaryTracks = [
+            SecondaryTrackChoice(id: 1, label: "English", selected: false, isPrimary: true),
+            SecondaryTrackChoice(id: 2, label: "Spanish", selected: false, isPrimary: false),
+        ]
+        controls.querySubtitles = { subtitles }
+        controls.sessionChanged(SessionSnapshot(status: .paused))
+        controls.subtitleButton.performClick(nil)
+        XCTAssertTrue(controls.isPopoverShown)
+        try send("\u{f701}", keyCode: 125)
+        XCTAssertTrue(rig.window.firstResponder is TrackRowButton)
+        XCTAssertTrue(dispatched.isEmpty)
+        try send("\r", keyCode: 36)
+        XCTAssertEqual(dispatched, [.subtitles(action: .selectSecondary(id: 2))])
+        try send("\t", keyCode: 48)
+        try send("\r", keyCode: 36)
+        XCTAssertEqual(invoked, [TrackMenus.delayBack])
+        try send("\u{1b}", keyCode: WindowKeys.escapeKeyCode)
+        XCTAssertFalse(controls.isPopoverShown)
+        XCTAssertTrue(rig.window.firstResponder === rig.video)
     }
 
     func testSpaceAndEscapeWhileTrackPanelIsOpen() throws {
@@ -301,6 +393,7 @@ private final class PlayerRig {
         let root = NSView()
         window.contentView = root
         root.addSubview(video)
+        osc.frame = root.bounds
         root.addSubview(osc)
         osc.focusReturn = video
         controls.install(in: osc, over: root)

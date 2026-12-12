@@ -2,9 +2,13 @@ import AppKit
 
 /// A light switcher over video in either player appearance.
 final class TrackPanel: PalettePanel {
-    private let scroll = NSScrollView()
+    private let scroll = TrackPanelScrollView()
     private let contents = TrackPanelContents()
     private let title = NSTextField(labelWithString: "")
+    private var hint: NSTextField?
+    private var subtitleList = false
+    private weak var reveal: NSView?
+    private var alignedTop: CGFloat = 0
     private var preferredHeight: NSLayoutConstraint!
     private var projectedItems: [TrackMenuItem] = []
     private var choiceRows: [NSView] = []
@@ -31,17 +35,12 @@ final class TrackPanel: PalettePanel {
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.documentView = contents
-        scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
         preferredHeight = heightAnchor.constraint(equalToConstant: 40)
         preferredHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             preferredHeight,
             widthAnchor.constraint(equalToConstant: 288),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            scroll.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
         ])
     }
 
@@ -51,6 +50,18 @@ final class TrackPanel: PalettePanel {
                 secondaryGuardDisabled: Bool = false) {
         let heading = kind == .audio ? "Audio" : "Subtitles"
         let kindChanged = title.stringValue != heading
+        subtitleList = kind == .subtitle
+        scroll.alignsRows = subtitleList
+        if subtitleList && hint == nil {
+            let label = NSTextField(labelWithString: "Scroll for more")
+            label.alignment = .center
+            label.font = .systemFont(ofSize: 11, weight: .medium)
+            label.textColor = PaletteRole.textMuted.color
+            addSubview(label)
+            hint = label
+            NotificationCenter.default.addObserver(self, selector: #selector(finishScroll(_:)),
+                                                   name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        }
         title.stringValue = heading
         setAccessibilityLabel(heading)
         let items: [TrackMenuItem]
@@ -62,7 +73,9 @@ final class TrackPanel: PalettePanel {
             items = TrackMenus.items(kind, tracks)
             adjustments = kind == .subtitle ? TrackMenus.adjustments(tracks) : []
         }
-        if projectedItems != items || adjustmentRows.count != adjustments.count || kindChanged {
+        let rebuild = projectedItems != items || adjustmentRows.count != adjustments.count || kindChanged
+        let focused = (window?.firstResponder as? TrackPanelButton)?.trackAction
+        if rebuild {
             projectedItems = items
             choiceRows = items.map(makeRow)
             adjustmentRows = adjustments.map { adjustment in
@@ -85,9 +98,50 @@ final class TrackPanel: PalettePanel {
         }
         for (row, adjustment) in zip(adjustmentRows, adjustments) { row.update(adjustment) }
         if kindChanged || isHidden {
+            reveal = subtitleList ? selectedRow : nil
             scroll.contentView.scroll(to: .zero)
-            scroll.reflectScrolledClipView(scroll.contentView)
+            needsLayout = true
+        } else if rebuild {
+            if let focused { focus(buttons.first { $0.trackAction == focused } ?? selectedRow) }
+            needsLayout = true
         }
+    }
+
+    private var selectedRow: TrackRowButton? {
+        choiceButtons.first { $0.isEnabled && $0.state == .on } ?? choiceButtons.first(where: \.isEnabled)
+    }
+
+    private var buttons: [TrackPanelButton] {
+        let rows: [TrackPanelButton] = choiceButtons
+        return (rows + adjustmentButtons).filter(\.isEnabled)
+    }
+
+    private func focus(_ button: TrackPanelButton?) {
+        guard let button else { return }
+        button.refusesFirstResponder = false
+        window?.makeFirstResponder(button)
+        button.needsDisplay = true
+        reveal = button
+        needsLayout = true
+    }
+
+    func handleKey(_ press: KeyPress) -> Bool {
+        let tab = press.key == "Tab"
+        guard press.modifiers == ShortcutModifiers(shift: tab && press.modifiers.shift) else { return false }
+        let checked = selectedRow
+        let current = (window?.firstResponder as? TrackPanelButton) ?? checked
+        if press.key == "Return" || press.key == "KP_Enter" {
+            if !press.isRepeat { current?.performClick(nil) }
+            return true
+        }
+        guard tab || ["Up", "Down", "Left", "Right"].contains(press.key) else { return false }
+        // The radio list is one Tab stop. Arrows visit each enabled choice.
+        let stops = buttons.filter { !tab || $0 is TrackStepButton || $0 === checked }
+        guard !stops.isEmpty else { return true }
+        let index = stops.firstIndex { $0 === current } ?? 0
+        let back = press.modifiers.shift || press.key == "Up" || press.key == "Left"
+        focus(stops[(index + (back ? -1 : 1) + stops.count) % stops.count])
+        return true
     }
 
     private func makeRow(_ item: TrackMenuItem) -> NSView {
@@ -110,22 +164,101 @@ final class TrackPanel: PalettePanel {
         }
     }
 
+    @objc private func finishScroll(_ notification: Notification) {
+        if subtitleList { needsLayout = true }
+    }
+
     override func layout() {
         super.layout()
+        let inset = bounds.insetBy(dx: 8, dy: 8)
+        guard inset.width > 0, inset.height > 0 else { return }
+        let overflow = subtitleList && contents.frame.height > inset.height
+        hint?.isHidden = !overflow
+        hint?.frame = NSRect(x: inset.minX, y: inset.minY, width: inset.width, height: 16)
+        let visible = scroll.documentVisibleRect
+        var viewport = inset
+        var origin = visible.minY
+        if overflow {
+            let room = max(0, inset.height - 16)
+            if visible.maxY >= contents.frame.height { origin = contents.frame.height }
+            if reveal == nil && visible.height > room {
+                reveal = (window?.firstResponder as? TrackPanelButton) ?? selectedRow
+            }
+            let fit = contents.fit(height: room, top: origin, previousTop: alignedTop, revealing: reveal)
+            viewport.size.height = fit.height
+            viewport.origin.y = inset.maxY - fit.height
+            origin = fit.top
+        }
+        reveal = nil
+        alignedTop = origin
+        scroll.frame = viewport
         contents.setFrameSize(NSSize(width: scroll.contentSize.width, height: contents.frame.height))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: origin))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+}
+
+private final class TrackPanelScrollView: NSScrollView {
+    var alignsRows = false
+    private lazy var wheelIdle = MainQueueHideTimer()
+
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        guard alignsRows else { return }
+        // Phase-less wheels can send many precise deltas for one gesture.
+        // Align once after the burst. AppKit signals the end of phased gestures.
+        if event.phase.isEmpty && event.momentumPhase.isEmpty {
+            wheelIdle.schedule(after: 0.15) { [weak self] in
+                guard let self, self.alignsRows else { return }
+                self.superview?.needsLayout = true
+            }
+        } else {
+            wheelIdle.cancel()
+        }
     }
 }
 
 private final class TrackPanelContents: NSView {
     private var rows: [(NSView, CGFloat)] = []
+    private var groups: [(row: NSView, top: CGFloat, bottom: CGFloat)] = []
     override var isFlipped: Bool { true }
 
     func replaceRows(_ rows: [(NSView, CGFloat)]) {
         subviews.forEach { $0.removeFromSuperview() }
         self.rows = rows
-        rows.forEach { addSubview($0.0) }
-        setFrameSize(NSSize(width: frame.width, height: rows.reduce(0) { $0 + $1.1 + 2 } - 2))
+        groups.removeAll()
+        var top: CGFloat = 0
+        var y: CGFloat = 0
+        for (row, height) in rows {
+            addSubview(row)
+            y += height
+            // A heading and divider belong to the choice that follows them.
+            if row is TrackRowButton || row is TrackAdjustmentRow {
+                groups.append((row, top, y))
+                top = y + 2
+            }
+            y += 2
+        }
+        setFrameSize(NSSize(width: frame.width, height: y - 2))
         needsLayout = true
+    }
+
+    func fit(height: CGFloat, top: CGFloat, previousTop: CGFloat, revealing target: NSView?) -> (top: CGFloat, height: CGFloat) {
+        guard !groups.isEmpty else { return (0, height) }
+        var first = groups.lastIndex { $0.top <= top } ?? 0
+        if let target, let index = groups.firstIndex(where: { target === $0.row || target.isDescendant(of: $0.row) }) {
+            first = min(index, first)
+            while first < index && groups[index].bottom - groups[first].top > height { first += 1 }
+        } else if top > previousTop && groups[first].top == previousTop && first + 1 < groups.count {
+            // Even a short downward scroll should advance past the current row.
+            first += 1
+        }
+        var last = first
+        while last + 1 < groups.count && groups[last + 1].bottom - groups[first].top <= height { last += 1 }
+        if last == groups.count - 1 {
+            while first > 0 && groups[last].bottom - groups[first - 1].top <= height { first -= 1 }
+        }
+        return (groups[first].top, min(height, groups[last].bottom - groups[first].top))
     }
 
     override func layout() {
@@ -153,19 +286,36 @@ private final class TrackLabelRow: NSView {
     required init?(coder: NSCoder) { fatalError("Use init(_:)") }
 }
 
-final class TrackRowButton: NSButton {
+class TrackPanelButton: NSButton {
     let trackAction: TrackMenuAction
+
+    init(trackAction: TrackMenuAction) {
+        self.trackAction = trackAction
+        super.init(frame: .zero)
+        refusesFirstResponder = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init(trackAction:)") }
+
+    override var acceptsFirstResponder: Bool { isEnabled && !refusesFirstResponder }
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        refusesFirstResponder = true
+        needsDisplay = true
+        return true
+    }
+}
+
+final class TrackRowButton: TrackPanelButton {
     private let item: TrackMenuItem
     private let onAction: (TrackMenuAction) -> Void
     private var hovering = false
 
     init(item: TrackMenuItem, action: TrackMenuAction, onAction: @escaping (TrackMenuAction) -> Void) {
         self.item = item
-        self.trackAction = action
         self.onAction = onAction
-        super.init(frame: .zero)
+        super.init(trackAction: action)
         isBordered = false
-        refusesFirstResponder = true
         setButtonType(.momentaryPushIn)
         title = item.title
         isEnabled = item.enabled
@@ -206,6 +356,11 @@ final class TrackRowButton: NSButton {
         if isEnabled && (hovering || isHighlighted) {
             NSColor.black.withAlphaComponent(isHighlighted ? 0.09 : 0.055).setFill()
             background.fill()
+        }
+        if window?.firstResponder === self {
+            PaletteRole.focus.color.setStroke()
+            background.lineWidth = 2
+            background.stroke()
         }
 
         let color = selected ? PaletteRole.link.color : PaletteRole.text.color
@@ -299,7 +454,6 @@ final class TrackAdjustmentRow: NSStackView {
         button.target = self
         button.action = #selector(activate(_:))
         button.isBordered = false
-        button.refusesFirstResponder = true
         button.contentTintColor = PaletteRole.textMuted.color
         button.toolTip = help
         button.setAccessibilityLabel(help)
@@ -311,13 +465,4 @@ final class TrackAdjustmentRow: NSStackView {
     @objc private func activate(_ sender: TrackStepButton) { onAction(sender.trackAction) }
 }
 
-final class TrackStepButton: NSButton {
-    let trackAction: TrackMenuAction
-
-    init(trackAction: TrackMenuAction) {
-        self.trackAction = trackAction
-        super.init(frame: .zero)
-    }
-
-    required init?(coder: NSCoder) { fatalError("Use init(trackAction:)") }
-}
+final class TrackStepButton: TrackPanelButton {}
