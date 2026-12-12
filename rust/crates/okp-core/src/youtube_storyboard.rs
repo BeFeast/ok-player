@@ -15,7 +15,8 @@ use crate::{
 };
 
 const MAX_SHEETS: usize = 12;
-const MAX_FRAMES: usize = 128;
+/// Limit both decoded samples and the corresponding in-memory preview slots.
+pub const MAX_FRAMES: usize = 128;
 
 // The first cell often catches a fade from black. For other chapters try
 // the sample just after the cut, unless it falls in the next chapter.
@@ -364,6 +365,18 @@ mod tests {
         assert!(resolve("https://i.ytimg.com.fake.org/sb/0123456789a/L1").is_none());
         assert!(resolve("https://i.ytimg.com/sb/1123456789a/L1").is_none());
         assert!(resolve("https://i.ytimg.com@example.org/sb/0123456789a/L1").is_none());
+    }
+
+    #[test]
+    fn tiny_positions_follow_the_opening_fade_rule_without_crossing_a_cut() {
+        let tiny = f64::from_bits(1);
+        for start in [-0.0, tiny] {
+            assert_eq!(frame_index(start, None, 1.0), Some(0));
+            assert_eq!(frame_index(start, Some(1.0), 1.0), Some(0));
+            assert_eq!(frame_index(start, Some(2.0), 1.0), Some(1));
+        }
+        assert_eq!(frame_index(1.0, Some(2.0), tiny), Some(0));
+        assert_eq!(frame_index(f64::MAX, Some(f64::MAX), 2.0), None);
     }
 
     #[test]

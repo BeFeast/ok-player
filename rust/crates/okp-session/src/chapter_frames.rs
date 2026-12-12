@@ -48,8 +48,15 @@ impl ChapterFrames {
     }
 
     pub(crate) fn reset(&mut self, board: Option<Storyboard>) {
-        self.fetch = Mutex::default();
+        self.discard_images();
         self.board = board;
+    }
+
+    /// Detach all workers and drop their images on entry to Private Session.
+    /// The public page's plan can be used again after privacy ends. Opening
+    /// another source calls reset, which also replaces the plan.
+    pub(crate) fn discard_images(&mut self) {
+        self.fetch = Mutex::default();
     }
 
     pub(crate) fn changed(&mut self) -> bool {
@@ -169,6 +176,48 @@ mod tests {
         );
         frames.reset(None);
         assert!(frames.images(false).is_empty());
+    }
+
+    #[test]
+    fn leaving_private_session_can_refetch_the_public_page_without_reusing_images() {
+        let mut frames = ChapterFrames::new(Arc::new(|| panic!("unexpected worker")));
+        let board = storyboard();
+        frames.reset(Some(board.clone()));
+        let sample = |time| ChapterFrame {
+            time,
+            jpeg: "AA==".to_owned(),
+        };
+        frames.images_with(false, |_, sink| {
+            sink.upgrade().unwrap().publish(vec![sample(0.0)]);
+        });
+        // Replay has retained the first image. Another is in flight upon eviction.
+        assert_eq!(frames.images(true), [sample(0.0)]);
+        let mut pending = None;
+        frames.images_with(false, |_, sink| pending = sink.upgrade());
+        let stale = pending.unwrap();
+        stale.publish(vec![sample(5.0)]);
+        frames.discard_images();
+        stale.publish(vec![sample(0.0)]);
+        assert!(!frames.changed());
+
+        // No network request when a local replay is present. Otherwise request
+        // both cells afresh, once, even when the panel is queried repeatedly.
+        let no_fetch = |_, _| panic!("unexpected fetch");
+        assert!(frames.images_with(true, no_fetch).is_empty());
+        let mut resumed = None;
+        let visible = frames.images_with(false, |plan, sink| {
+            assert_eq!(plan, board);
+            resumed = sink.upgrade();
+        });
+        assert!(visible.is_empty());
+        let fresh = resumed.expect("resume storyboard after leaving Private Session");
+        assert!(frames.images_with(false, no_fetch).is_empty());
+        fresh.publish(vec![sample(5.0)]);
+        assert_eq!(frames.images_with(false, no_fetch), [sample(5.0)]);
+
+        frames.discard_images();
+        frames.reset(None);
+        assert!(frames.images_with(false, no_fetch).is_empty());
     }
 
     #[test]

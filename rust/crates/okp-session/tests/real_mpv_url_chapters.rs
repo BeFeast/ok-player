@@ -274,7 +274,12 @@ exit 1
         action: HistoryAction::SetPrivate { enabled: false },
     });
     assert_eq!(path().as_deref(), Some(replay.as_str()));
-    session.drain_events();
+    assert!(
+        session
+            .drain_events()
+            .contains(&Event::ChapterFramesChanged {}),
+        "leaving Private Session must refresh an open Chapters panel"
+    );
     session.dispatch(&Command::ReplayCache {
         action: ReplayCacheAction::Clear {},
     });

@@ -670,8 +670,10 @@ An empty reply is normal while previews are loading or unavailable.
 - Discard images and pending decodes on source change or entry into Private
   Session. The session returns an empty reply during Private Session, for
   live streams, for local files and outside playing or paused playback.
-  Shells can decode local files directly. Never save URL previews to the
-  persistent bookmark cache.
+  After leaving Private Session on the same page, a new query can request
+  fresh images using storyboard metadata from before the switch. Changing
+  the source also discards that metadata. Shells can decode local files
+  directly. Never save URL previews to the persistent bookmark cache.
 
 ## Opening files
 
