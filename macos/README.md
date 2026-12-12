@@ -608,9 +608,10 @@ and `history.private_session` events while they are on screen.
   offers Open File and Open URL alongside a drop hint. Otherwise the
   `welcome_shelf` query supplies up to three
   entries. The newest has a large preview with its title and watch state below,
-  with the other entries on the right. In compact windows the entries scroll
-  above Open File and Open URL. The History link stays in the heading, with
-  recording status and Settings in the footer. Clicking a preview or its title
+  with the other entries on the right. At 440 × 280 the leading caption moves
+  onto its image so that all three entries still fit above both open actions.
+  The History link stays in the heading, with recording status and Settings in
+  the footer. Clicking a preview or its title
   opens it without a `resume_from`, so the session decides the position.
 - **History.** The shelf's History link and **File → History…** (Command-Y)
   show History in place while idle. During playback the menu opens a separate
