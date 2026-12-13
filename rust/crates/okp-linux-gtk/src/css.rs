@@ -38,13 +38,44 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: @okp_bg;
         }
 
-        /* OK Player rounds its own windowed shell. The toplevel is undecorated,
-           so GTK draws no decoration node and contributes no radius of its own:
-           without this rule the window is square on every desktop, and where a
-           desktop rounds it compositor-side the square video plane below shows
-           through the rounding (#778). Maximized and fullscreen keep square
-           corners - GTK sets those style classes itself. Keep the radius equal
-           to SHELL_CORNER_RADIUS_PX. */
+        /* Keep shadow extents stable across focus changes. GTK excludes the
+           shadow from the Wayland window geometry and handles its outer rim. */
+        window.okp-framed-window.csd {
+            margin: 0;
+            padding: 0;
+            border: none;
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.12), 0 12px 26px rgba(0, 0, 0, 0.14);
+        }
+
+        window.okp-framed-window.csd:backdrop {
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.08), 0 12px 26px rgba(0, 0, 0, 0.08);
+        }
+
+        window.okp-framed-window.csd.maximized,
+        window.okp-framed-window.csd.fullscreen,
+        window.okp-framed-window.csd.tiled,
+        window.okp-framed-window.csd.is-tiled {
+            box-shadow: none;
+        }
+
+        /* Draw over the content so even an opaque welcome surface cannot
+           cover the outline. Keep the radius in sync with the video mask. */
+        window.okp-framed-window:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
+            border-radius: 14px;
+            box-shadow: inset 0 0 0 1px alpha(@okp_light_border, 0.65);
+        }
+
+        /* Dialogs keep GTK's internal content and response layout. A CSS
+           border draws above the window background without wrapping them. */
+        window.okp-command-dialog:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-native-title.csd:not(.maximized):not(.fullscreen):not(.tiled) {
+            border: 1px solid alpha(@okp_light_border, 0.65);
+            border-radius: 14px;
+        }
+
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-settings-root,
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-media-info-card,
         window.okp-player-window:not(.maximized):not(.fullscreen),
         window.okp-player-window:not(.maximized):not(.fullscreen) .okp-root {
             border-radius: 14px;
@@ -64,10 +95,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-player-window.okp-native-video.is-compact-mode,
         window.okp-player-window.okp-native-video.is-compact-mode .okp-root.okp-native-video {
             background: transparent;
-        }
-
-        window.okp-player-window.is-compact-mode {
-            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
         }
 
         .okp-window-chrome {
@@ -171,25 +198,32 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-resize-edge-horizontal {
-            min-height: 6px;
+        /* Edges end at the corners. Their hit areas never overlap so
+           neither stacking order nor the direction of travel picks the axis. */
+        .okp-resize-n, .okp-resize-s {
+            min-height: 10px;
+            margin: 0 26px;
         }
-
-        .okp-resize-edge-vertical {
-            min-width: 6px;
+        .okp-resize-w, .okp-resize-e {
+            min-width: 10px;
+            margin: 26px 0;
         }
-
-        .okp-resize-corner {
+        .okp-resize-nw, .okp-resize-ne, .okp-resize-sw, .okp-resize-se {
+            min-width: 26px;
+            min-height: 26px;
+        }
+        .okp-resize-n.is-compact, .okp-resize-s.is-compact {
+            min-height: 8px;
+            margin: 0 16px;
+        }
+        .okp-resize-w.is-compact, .okp-resize-e.is-compact {
+            min-width: 8px;
+            margin: 16px 0;
+        }
+        .okp-resize-nw.is-compact, .okp-resize-ne.is-compact,
+        .okp-resize-sw.is-compact, .okp-resize-se.is-compact {
             min-width: 16px;
             min-height: 16px;
-        }
-
-        .okp-resize-edge-horizontal.is-compact {
-            min-height: 8px;
-        }
-
-        .okp-resize-edge-vertical.is-compact {
-            min-width: 8px;
         }
 
         .okp-video-plane {
@@ -3141,8 +3175,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-companion-window,
         window.okp-companion-window > contents {
             background: transparent;
-            box-shadow: none;
             border: none;
+            border-radius: 0;
         }
 
         .okp-companion-resize-zone {
@@ -3152,9 +3186,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-media-info-card {
             background: @okp_light_canvas;
             color: @okp_light_text;
-            border: 1px solid rgba(0, 0, 0, 0.08);
-            border-radius: 11px;
-            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
         }
 
         .okp-media-info-header {
@@ -3399,10 +3433,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.94);
         }
 
-        window.okp-media-info-window.is-dark .okp-media-info-card {
-            border-color: rgba(255, 255, 255, 0.10);
-        }
-
         window.okp-media-info-window.is-dark .okp-media-info-header,
         window.okp-media-info-window.is-dark .okp-media-info-footer {
             border-color: rgba(255, 255, 255, 0.08);
@@ -3478,7 +3508,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-command-dialog {
             background: @okp_dark_surface;
             color: rgba(255, 255, 255, 0.9);
-            border-radius: 8px;
+            border-radius: 0;
         }
 
         window.okp-command-dialog > contents {

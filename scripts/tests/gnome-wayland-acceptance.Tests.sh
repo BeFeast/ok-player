@@ -74,6 +74,20 @@ else
   ok "earlier focus stops are excluded by --from-line"
 fi
 
+#-- GNOME owns both the Pin menu and the checkmark -----------------------------------
+
+pin_menu() { awk -v before="${1:-0}" -f "$HARNESS/pin-menu.awk" >/dev/null; }
+request='[201.2] -> xdg_toplevel#46.show_window_menu(wl_seat#3, 3, 996, 46)'
+pin='interaction: always-on-top=window-menu'
+grab='[201.3] {Default Queue} wl_keyboard#10.leave(5, wl_surface#7)'
+events="$(printf '%s\n' "$request" "$pin" "$grab")"
+pin_menu <<<"$events" || fail "Pin followed by a GNOME menu grab must pass"
+pin_menu <<<"${events//#/@}" || fail "older Wayland object IDs must pass"
+pin_menu 3 <<<"$events" && fail "a previous menu must not satisfy a withheld click"
+pin_menu <<<"$request"$'\n'"$pin" && fail "a menu request without a grab must fail"
+pin_menu <<<"$pin"$'\n'"$grab" && fail "a focus change without a menu request must fail"
+pin_menu <<<"${events/window-menu/unavailable}" && fail "refusing Pin must fail"
+
 #-- row emission --------------------------------------------------------------------
 
 facts="$WORK/facts.json"

@@ -142,6 +142,7 @@ class PlayerWindow: NSWindow {
 final class PlayerWindowController: NSObject, WindowChromeVisibility {
     let window: PlayerWindow
     let titleChrome = TitleChrome()
+    private let resizeHighlight = WindowResizeHighlight()
     let pinButton = NSButton()
     private let pinAccessory = NSTitlebarAccessoryViewController()
     private(set) var isPinned = false
@@ -243,6 +244,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         titleChrome.onLayout = { [weak self] in self?.updateSecondarySubtitleClearance() }
         titleChrome.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleChrome)
+        resizeHighlight.install(in: root)
         NSLayoutConstraint.activate([
             titleChrome.topAnchor.constraint(equalTo: root.topAnchor),
             titleChrome.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -532,6 +534,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         chromeChanges += 1
         let change = chromeChanges
         let hideChrome = chrome.fullscreen || window.isMiniPlayer || window.isCompactMusic
+        if hideChrome { resizeHighlight.clear() }
         updatePin()
         pinAccessory.isHidden = hideChrome
         let showLights = window.isCompactMusic || chrome.trafficLightsVisible

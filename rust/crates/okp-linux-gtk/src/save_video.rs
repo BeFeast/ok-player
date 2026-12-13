@@ -485,8 +485,7 @@ impl SaveProgressDialog {
             .transient_for(parent)
             .modal(false)
             .build();
-        dialog.set_decorated(false);
-        dialog.add_css_class("okp-command-dialog");
+        window_frame::command(&dialog);
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
 
         let content = dialog.content_area();

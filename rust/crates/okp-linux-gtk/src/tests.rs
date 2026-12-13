@@ -3678,12 +3678,16 @@ fn current_chapter_follows_the_playhead_through_the_session_view() {
 }
 
 #[test]
-fn always_on_top_backend_is_explicit_for_x11_and_unsupported_displays() {
+fn pin_uses_the_wayland_window_menu_and_direct_x11_requests() {
     assert_eq!(
         always_on_top_backend("GdkX11Display"),
         AlwaysOnTopBackend::X11Ewmh
     );
-    for display in ["GdkWaylandDisplay", "GdkBroadwayDisplay", ""] {
+    assert_eq!(
+        always_on_top_backend("GdkWaylandDisplay"),
+        AlwaysOnTopBackend::WaylandMenu
+    );
+    for display in ["GdkBroadwayDisplay", ""] {
         assert_eq!(
             always_on_top_backend(display),
             AlwaysOnTopBackend::Unavailable,
@@ -8827,6 +8831,162 @@ pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send +
         Ok(value) => value,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        for kind in [
+            CompanionWindowKind::Settings,
+            CompanionWindowKind::MediaInfo,
+        ] {
+            match kind {
+                CompanionWindowKind::Settings => {
+                    open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+                }
+                CompanionWindowKind::MediaInfo => {
+                    let sheet = media_info_sheet(&media_info_preview_sample(), None);
+                    show_media_info_window(&parent, &state, &sheet, Rc::clone(&toast));
+                }
+            }
+            settle_main_loop(20);
+            let window = existing_companion_window(&state, kind).unwrap();
+            let surface = window.surface().unwrap();
+            let content = window.child().unwrap();
+            let lines = descendants_with_class(&content, "okp-window-outline");
+            assert_eq!(lines.len(), 1, "{kind:?} needs one visible frame");
+            let line = &lines[0];
+            // Mutter may maximize either companion on a small display.
+            // Its frame should only be drawn after returning to windowed mode.
+            if window.is_maximized() {
+                let maximized = gtk::Snapshot::new();
+                content.snapshot_child(line, &maximized);
+                assert!(maximized.to_node().is_none());
+                window.unmaximize();
+                for _ in 0..50 {
+                    settle_main_loop(4);
+                    if !window.is_maximized() {
+                        break;
+                    }
+                }
+                assert!(!window.is_maximized());
+                settle_main_loop(10);
+            }
+            assert!(line.is_mapped() && !line.can_target());
+            assert_eq!(
+                (line.width(), line.height()),
+                (content.width(), content.height())
+            );
+            let snapshot = gtk::Snapshot::new();
+            content.snapshot_child(line, &snapshot);
+            assert!(snapshot.to_node().is_some(), "empty outline on {kind:?}");
+            let width = f64::from(content.width());
+            for (x, cursor) in [(9.0, "nw-resize"), (width - 9.0, "ne-resize")] {
+                let corner = content.pick(x, 9.0, gtk::PickFlags::DEFAULT).unwrap();
+                assert_eq!(
+                    corner.cursor().and_then(|c| c.name()).as_deref(),
+                    Some(cursor),
+                    "{kind:?} at ({x}, 9)"
+                );
+            }
+            if kind == CompanionWindowKind::Settings {
+                let close = content
+                    .pick(width - 25.0, 21.0, gtk::PickFlags::DEFAULT)
+                    .unwrap();
+                assert!(
+                    close.is::<gtk::Button>()
+                        || close.ancestor(gtk::Button::static_type()).is_some()
+                );
+            }
+            if is_wayland_display(surface.display().type_().name()) {
+                assert!(
+                    surface.width() > content.width() && surface.height() > content.height(),
+                    "no room for {kind:?} shadow"
+                );
+                assert!(window.titlebar().is_some_and(|bar| !bar.is_visible()));
+            }
+            window.destroy();
+        }
+        parent.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
+    on_gtk_thread(|| {
+        let _stylesheet = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let root = gtk::Overlay::new();
+        window.add_css_class("okp-player-window");
+        root.add_css_class("okp-root");
+        root.set_child(Some(&gtk::DrawingArea::new()));
+        let close = gtk::Button::new();
+        close.set_size_request(46, 42);
+        close.set_halign(gtk::Align::End);
+        close.set_valign(gtk::Align::Start);
+        root.add_overlay(&close);
+        let settings = gtk::Button::new();
+        settings.set_size_request(40, 36);
+        settings.set_halign(gtk::Align::End);
+        settings.set_valign(gtk::Align::End);
+        root.add_overlay(&settings);
+        let handles = build_player_resize_handles(&window, &AspectResizeState::new());
+        install_resize_frame(&window, &root, &handles);
+        window.set_default_size(640, 360);
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..20 {
+            while context.pending() {
+                context.iteration(false);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (w, h) = (root.width(), root.height());
+        let pick = |x, y| {
+            window
+                .pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT)
+                .expect("a hit in the window")
+        };
+        for (x, y, cursor) in [
+            (2, 2, "nwse-resize"),
+            (w - 3, h - 3, "nwse-resize"),
+            (5, 5, "nwse-resize"),
+            (25, 25, "nwse-resize"),
+            (25, 2, "nwse-resize"),
+            (w - 6, 22, "nesw-resize"),
+            (22, h - 6, "nesw-resize"),
+            (w - 25, h - 6, "nwse-resize"),
+            (26, 9, "ns-resize"),
+            (w / 2, h - 10, "ns-resize"),
+            (9, h / 2, "ew-resize"),
+            (w - 10, h / 2, "ew-resize"),
+        ] {
+            let target = pick(x, y);
+            let name = target.cursor().and_then(|cursor| cursor.name());
+            assert_eq!(name.as_deref(), Some(cursor), "at ({x}, {y})");
+        }
+        for (x, y, button) in [(w - 23, 21, close), (w - 20, h - 18, settings)] {
+            let target = pick(x, y);
+            assert!(target == button || target.is_ancestor(&button));
+        }
+        assert!(!pick(10, 42).has_css_class("okp-resize-handle"));
+        assert!(!pick(26, 26).has_css_class("okp-resize-handle"));
+        window.destroy();
+    });
 }
 
 #[test]
