@@ -40,31 +40,42 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         /* Keep shadow extents stable across focus changes. GTK excludes the
            shadow from the Wayland window geometry and handles its outer rim. */
-        window.okp-player-window.csd {
+        window.okp-framed-window.csd {
             margin: 0;
             padding: 0;
             border: none;
             box-shadow: 0 3px 7px rgba(0, 0, 0, 0.12), 0 12px 26px rgba(0, 0, 0, 0.14);
         }
 
-        window.okp-player-window.csd:backdrop {
+        window.okp-framed-window.csd:backdrop {
             box-shadow: 0 3px 7px rgba(0, 0, 0, 0.08), 0 12px 26px rgba(0, 0, 0, 0.08);
         }
 
-        window.okp-player-window.csd.maximized,
-        window.okp-player-window.csd.fullscreen,
-        window.okp-player-window.csd.tiled,
-        window.okp-player-window.csd.is-tiled {
+        window.okp-framed-window.csd.maximized,
+        window.okp-framed-window.csd.fullscreen,
+        window.okp-framed-window.csd.tiled,
+        window.okp-framed-window.csd.is-tiled {
             box-shadow: none;
         }
 
         /* Draw over the content so even an opaque welcome surface cannot
            cover the outline. Keep the radius in sync with the video mask. */
-        window.okp-player-window:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
+        window.okp-framed-window:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
             border-radius: 14px;
             box-shadow: inset 0 0 0 1px alpha(@okp_light_border, 0.65);
         }
 
+        /* Dialogs keep GTK's internal content and response layout. A CSS
+           border draws above the window background without wrapping them. */
+        window.okp-command-dialog:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-native-title.csd:not(.maximized):not(.fullscreen):not(.tiled) {
+            border: 1px solid alpha(@okp_light_border, 0.65);
+            border-radius: 14px;
+        }
+
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-settings-root,
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-media-info-card,
         window.okp-player-window:not(.maximized):not(.fullscreen),
         window.okp-player-window:not(.maximized):not(.fullscreen) .okp-root {
             border-radius: 14px;
@@ -84,10 +95,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-player-window.okp-native-video.is-compact-mode,
         window.okp-player-window.okp-native-video.is-compact-mode .okp-root.okp-native-video {
             background: transparent;
-        }
-
-        window.okp-player-window.is-compact-mode {
-            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
         }
 
         .okp-window-chrome {
@@ -217,27 +224,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-resize-sw.is-compact, .okp-resize-se.is-compact {
             min-width: 16px;
             min-height: 16px;
-        }
-
-        .okp-resize-n:hover { box-shadow: inset 0 2px @okp_light_accent; }
-        .okp-resize-s:hover { box-shadow: inset 0 -2px @okp_light_accent; }
-        .okp-resize-w:hover { box-shadow: inset 2px 0 @okp_light_accent; }
-        .okp-resize-e:hover { box-shadow: inset -2px 0 @okp_light_accent; }
-        .okp-resize-nw:hover {
-            border-radius: 14px 0 0 0;
-            box-shadow: inset 2px 2px @okp_light_accent;
-        }
-        .okp-resize-ne:hover {
-            border-radius: 0 14px 0 0;
-            box-shadow: inset -2px 2px @okp_light_accent;
-        }
-        .okp-resize-sw:hover {
-            border-radius: 0 0 0 14px;
-            box-shadow: inset 2px -2px @okp_light_accent;
-        }
-        .okp-resize-se:hover {
-            border-radius: 0 0 14px 0;
-            box-shadow: inset -2px -2px @okp_light_accent;
         }
 
         .okp-video-plane {
@@ -3189,8 +3175,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-companion-window,
         window.okp-companion-window > contents {
             background: transparent;
-            box-shadow: none;
             border: none;
+            border-radius: 0;
         }
 
         .okp-companion-resize-zone {
@@ -3200,9 +3186,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-media-info-card {
             background: @okp_light_canvas;
             color: @okp_light_text;
-            border: 1px solid rgba(0, 0, 0, 0.08);
-            border-radius: 11px;
-            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
         }
 
         .okp-media-info-header {
@@ -3447,10 +3433,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: rgba(255, 255, 255, 0.94);
         }
 
-        window.okp-media-info-window.is-dark .okp-media-info-card {
-            border-color: rgba(255, 255, 255, 0.10);
-        }
-
         window.okp-media-info-window.is-dark .okp-media-info-header,
         window.okp-media-info-window.is-dark .okp-media-info-footer {
             border-color: rgba(255, 255, 255, 0.08);
@@ -3526,7 +3508,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-command-dialog {
             background: @okp_dark_surface;
             color: rgba(255, 255, 255, 0.9);
-            border-radius: 8px;
+            border-radius: 0;
         }
 
         window.okp-command-dialog > contents {

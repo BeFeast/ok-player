@@ -223,6 +223,7 @@ pub(crate) fn open_settings_window(
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("okp-settings-root");
+    root.set_overflow(gtk::Overflow::Hidden);
 
     let titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     titlebar.add_css_class("okp-settings-titlebar");
@@ -269,8 +270,10 @@ pub(crate) fn open_settings_window(
     let window_overlay = gtk::Overlay::new();
     window_overlay.set_child(Some(&root));
     window_overlay.add_overlay(&captionless_window_drag_layer(&window));
-    add_companion_window_resize_zones(&window_overlay, &window);
     window_overlay.add_overlay(&settings_window_controls(&window));
+    // The titlebar controls include transparent padding right up to the
+    // corners. Keep that padding from swallowing a resize gesture.
+    add_companion_window_resize_zones(&window_overlay, &window);
     window.set_child(Some(&window_overlay));
     connect_companion_play_pause_space(&window, Rc::clone(&state));
 

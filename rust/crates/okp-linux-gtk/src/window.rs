@@ -200,14 +200,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         window.set_default_size(480, 270);
     }
     window.add_css_class("okp-player-window");
-    if is_wayland_display(gtk::prelude::WidgetExt::display(&window).type_().name()) {
-        // Let GTK reserve space for a client shadow, without adding a second
-        // title bar. X11 already supplies a compositor shadow.
-        let title = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        title.set_visible(false);
-        window.set_titlebar(Some(&title));
-        window.set_decorated(true);
-    }
+    window_frame::custom_title(&window);
     apply_compact_accessibility_classes(&window);
     window.set_icon_name(Some(LINUX_ICON_NAME));
     let aspect_resize_state = AspectResizeState::new();
@@ -2409,10 +2402,7 @@ pub(crate) fn install_resize_frame(
     window.set_overflow(gtk::Overflow::Visible);
     content.set_overflow(gtk::Overflow::Hidden);
     layer.set_child(Some(content));
-    let outline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    outline.add_css_class("okp-window-outline");
-    outline.set_can_target(false);
-    layer.add_overlay(&outline);
+    window_frame::add_outline(&layer);
     for grip in grips {
         layer.add_overlay(grip);
     }

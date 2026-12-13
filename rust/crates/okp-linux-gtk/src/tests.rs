@@ -8830,6 +8830,97 @@ pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send +
 }
 
 #[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn companion_frames_leave_the_content_clickable_and_reserve_wayland_shadows() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        for kind in [
+            CompanionWindowKind::Settings,
+            CompanionWindowKind::MediaInfo,
+        ] {
+            match kind {
+                CompanionWindowKind::Settings => {
+                    open_settings_window(&parent, Rc::clone(&state), Rc::clone(&toast));
+                }
+                CompanionWindowKind::MediaInfo => {
+                    let sheet = media_info_sheet(&media_info_preview_sample(), None);
+                    show_media_info_window(&parent, &state, &sheet, Rc::clone(&toast));
+                }
+            }
+            settle_main_loop(20);
+            let window = existing_companion_window(&state, kind).unwrap();
+            let surface = window.surface().unwrap();
+            let content = window.child().unwrap();
+            let lines = descendants_with_class(&content, "okp-window-outline");
+            assert_eq!(lines.len(), 1, "{kind:?} needs one visible frame");
+            let line = &lines[0];
+            // Mutter may maximize either companion on a small display.
+            // Its frame should only be drawn after returning to windowed mode.
+            if window.is_maximized() {
+                let maximized = gtk::Snapshot::new();
+                content.snapshot_child(line, &maximized);
+                assert!(maximized.to_node().is_none());
+                window.unmaximize();
+                for _ in 0..50 {
+                    settle_main_loop(4);
+                    if !window.is_maximized() {
+                        break;
+                    }
+                }
+                assert!(!window.is_maximized());
+                settle_main_loop(10);
+            }
+            assert!(line.is_mapped() && !line.can_target());
+            assert_eq!(
+                (line.width(), line.height()),
+                (content.width(), content.height())
+            );
+            let snapshot = gtk::Snapshot::new();
+            content.snapshot_child(line, &snapshot);
+            assert!(snapshot.to_node().is_some(), "empty outline on {kind:?}");
+            let width = f64::from(content.width());
+            for (x, cursor) in [(9.0, "nw-resize"), (width - 9.0, "ne-resize")] {
+                let corner = content.pick(x, 9.0, gtk::PickFlags::DEFAULT).unwrap();
+                assert_eq!(
+                    corner.cursor().and_then(|c| c.name()).as_deref(),
+                    Some(cursor),
+                    "{kind:?} at ({x}, 9)"
+                );
+            }
+            if kind == CompanionWindowKind::Settings {
+                let close = content
+                    .pick(width - 25.0, 21.0, gtk::PickFlags::DEFAULT)
+                    .unwrap();
+                assert!(
+                    close.is::<gtk::Button>()
+                        || close.ancestor(gtk::Button::static_type()).is_some()
+                );
+            }
+            if is_wayland_display(surface.display().type_().name()) {
+                assert!(
+                    surface.width() > content.width() && surface.height() > content.height(),
+                    "no room for {kind:?} shadow"
+                );
+                assert!(window.titlebar().is_some_and(|bar| !bar.is_visible()));
+            }
+            window.destroy();
+        }
+        parent.destroy();
+    });
+}
+
+#[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
     on_gtk_thread(|| {

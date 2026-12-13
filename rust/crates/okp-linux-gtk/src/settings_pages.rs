@@ -485,7 +485,7 @@ fn open_screenshot_folder_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     let current = state
         .borrow()
         .settings

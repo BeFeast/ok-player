@@ -116,6 +116,7 @@ pub(crate) fn build_companion_window(
         .resizable(policy.resizable)
         .decorated(false)
         .build();
+    window_frame::custom_title(&window);
     window.add_css_class("okp-companion-window");
     window.set_size_request(
         policy.minimum_size.width.min(work_area.width),
@@ -291,6 +292,10 @@ pub(crate) fn connect_captionless_window_drag(
             return;
         };
 
+        let (x, y) = gesture
+            .current_event()
+            .and_then(|event| event.position())
+            .unwrap_or((x, y));
         toplevel.begin_move(
             &device,
             gesture.current_button() as i32,
@@ -303,6 +308,7 @@ pub(crate) fn connect_captionless_window_drag(
 }
 
 pub(crate) fn add_companion_window_resize_zones(overlay: &gtk::Overlay, window: &gtk::Window) {
+    window_frame::add_outline(overlay);
     for (edge, horizontal, vertical, width, height, cursor) in [
         (
             gdk::SurfaceEdge::North,
@@ -377,6 +383,11 @@ pub(crate) fn add_companion_window_resize_zones(overlay: &gtk::Overlay, window: 
         zone.set_can_target(true);
         zone.set_cursor_from_name(Some(cursor));
         connect_companion_window_resize(&zone, window, edge);
+        window
+            .bind_property("maximized", &zone, "visible")
+            .invert_boolean()
+            .sync_create()
+            .build();
         overlay.add_overlay(&zone);
     }
 }
@@ -389,7 +400,7 @@ fn connect_companion_window_resize(
     let gesture = gtk::GestureClick::new();
     gesture.set_button(gdk::BUTTON_PRIMARY);
     let resize_window = window.clone();
-    gesture.connect_pressed(move |gesture, _, x, y| {
+    gesture.connect_pressed(move |gesture, _, _, _| {
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
             eprintln!("interaction: companion-resize edge={edge:?}");
         }
@@ -402,23 +413,12 @@ fn connect_companion_window_resize(
         let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else {
             return;
         };
-        let surface_x = match edge {
-            gdk::SurfaceEdge::NorthEast | gdk::SurfaceEdge::East | gdk::SurfaceEdge::SouthEast => {
-                f64::from(resize_window.width().saturating_sub(1))
-            }
-            gdk::SurfaceEdge::NorthWest | gdk::SurfaceEdge::West | gdk::SurfaceEdge::SouthWest => {
-                0.0
-            }
-            _ => x,
-        };
-        let surface_y = match edge {
-            gdk::SurfaceEdge::SouthWest | gdk::SurfaceEdge::South | gdk::SurfaceEdge::SouthEast => {
-                f64::from(resize_window.height().saturating_sub(1))
-            }
-            gdk::SurfaceEdge::NorthWest | gdk::SurfaceEdge::North | gdk::SurfaceEdge::NorthEast => {
-                0.0
-            }
-            _ => y,
+        // GDK expects surface coordinates, including the CSD shadow. The
+        // gesture coordinates are relative to the individual grip instead.
+        let Some((surface_x, surface_y)) =
+            gesture.current_event().and_then(|event| event.position())
+        else {
+            return;
         };
         toplevel.begin_resize(
             edge,
