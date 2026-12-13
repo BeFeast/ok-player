@@ -26,9 +26,120 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_IMAGE=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+DEFAULT_UBUNTU_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+DEFAULT_DISTROS="debian ubuntu"
 DEFAULT_SMOKES="resume-after-eof auto-advance recents-shelf chapters-panel lyrics-session \
 lyrics-lookup screenshots-session media-info-session open-url-session replay-cache-session \
 clip-export-session save-video-session"
+
+if [[ "${1:-}" == --inner-ubuntu ]]; then
+  # Reduced stock Ubuntu 24.04 desktop check (#1163): GTK4, libadwaita, Mesa,
+  # desktop audio clients and VA-API clients, WITHOUT optional X11 extensions
+  # (libxpresent1, libxss1, libxv1) and WITHOUT the .deb Depends list or distro mpv.
+  set -euo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  image_name=$2
+  out=/out
+  summary=$out/summary.txt
+  touch "$summary"
+  verdict() { echo "$*" | tee -a "$summary"; }
+  {
+    echo "image=$OKP_GATE_UBUNTU_IMAGE"
+    echo "os_release=$(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID")"
+    echo "appimage=$image_name"
+    echo "appimage_sha256=$(sha256sum "/image/$image_name" | cut -d' ' -f1)"
+    echo "gate_source=$OKP_GATE_SOURCE"
+  } >"$out/ubuntu-24.04-environment.txt"
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends \
+    libgtk-4-1 libadwaita-1-0 libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri libegl-mesa0 \
+    libpipewire-0.3-0 libpulse0 libjack-jackd2-0 libasound2t64 \
+    libva2 libva-drm2 libva-wayland2 libva-x11-2 >/dev/null
+  dpkg-query -W -f '${Package} ${Version}\n' >"$out/ubuntu-24.04-packages-minimal.txt"
+  if dpkg -l | grep -E '^ii +(libxpresent1|libxss1|libxv1|libmpv[0-9]*|mpv)(:amd64)? ' >"$out/ubuntu-24.04-unexpected-packages.txt"; then
+    verdict "ubuntu-24.04-minimal-runtime FAIL: unexpected packages $(awk '{print $2}' "$out/ubuntu-24.04-unexpected-packages.txt" | tr '\n' ' ')"
+  else
+    verdict "ubuntu-24.04-minimal-runtime PASS"
+  fi
+  okp_user="$(getent passwd "$HOST_UID" | cut -d: -f1 || true)"
+  if [[ -z "$okp_user" ]]; then
+    okp_group="$(getent group "$HOST_GID" | cut -d: -f1 || true)"
+    if [[ -z "$okp_group" ]]; then
+      groupadd -g "$HOST_GID" okp
+      okp_group=okp
+    fi
+    useradd -m -u "$HOST_UID" -g "$okp_group" -s /bin/bash okp
+    okp_user=okp
+  fi
+  okp_home="$(getent passwd "$okp_user" | cut -d: -f6)"
+  chown "$HOST_UID:$HOST_GID" "$out"
+  as_okp() { runuser -u "$okp_user" -- env HOME="$okp_home" "$@"; }
+  work="$okp_home/gate-ubuntu"
+  as_okp mkdir -p "$work"
+  as_okp cp "/image/$image_name" "$work/ok-player.AppImage"
+  as_okp chmod +x "$work/ok-player.AppImage"
+  (cd "$work" && as_okp ./ok-player.AppImage --appimage-extract >/dev/null)
+  root=$work/squashfs-root
+
+  # Verify notices travel with the payload.
+  notices_ok=PASS
+  for f in usr/bin/usr/share/doc/ok-player/LICENSE \
+    usr/bin/usr/share/doc/ok-player/LICENSE.LGPL-3.0 \
+    usr/bin/usr/share/doc/ok-player/THIRD-PARTY-NOTICES.md; do
+    [[ -s "$root/$f" ]] || notices_ok=FAIL
+  done
+  verdict "ubuntu-24.04-payload-notices $notices_ok"
+
+  ubuntu_ldd_check() {
+    local label=$1 report="$out/ubuntu-24.04-ldd-$1.txt"
+    : >"$report"
+    for bin in "$root/usr/bin/ok-player" "$root/usr/bin/libmpv.so.2" "$root/usr/bin"/*.so*; do
+      [[ -f "$bin" ]] || continue
+      echo "== ${bin#"$root"/}" >>"$report"
+      env -u LD_LIBRARY_PATH ldd "$bin" >>"$report" 2>&1 || true
+    done
+    if grep -q 'not found' "$report"; then
+      verdict "ubuntu-24.04-ldd-$label FAIL: $(grep 'not found' "$report" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+    else
+      verdict "ubuntu-24.04-ldd-$label PASS"
+    fi
+  }
+
+  # Case 1: all three optional X11 extensions (libxpresent1, libxss1, libxv1) absent.
+  ubuntu_ldd_check no-x11-extensions
+
+  # Verify bundled libraries do not shadow GTK, graphics drivers, VA-API, or core system X11/Wayland.
+  shadow_report="$out/ubuntu-24.04-platform-shadow.txt"
+  : >"$shadow_report"
+  env -u LD_LIBRARY_PATH ldd "$root/usr/bin/ok-player" | awk -v root="$root" '
+    $2 == "=>" && $3 ~ /^\// {
+      lib = $1; path = $3;
+      if (lib ~ /^(libgtk-|libgdk|libadwaita-|libGL|libEGL|libdrm|libva|libX11\.|libXext\.|libXfixes\.|libXrandr\.|libwayland-client\.|libwayland-egl\.)/) {
+        if (index(path, root) == 1) {
+          print "SHADOWED: " lib " => " path
+        }
+      }
+    }
+  ' >"$shadow_report"
+  if [[ -s "$shadow_report" ]]; then
+    verdict "ubuntu-24.04-no-platform-shadow FAIL: $(tr '\n' '; ' <"$shadow_report")"
+  else
+    verdict "ubuntu-24.04-no-platform-shadow PASS"
+  fi
+
+  # Case 2: libxss1 and libxv1 installed, libxpresent1 absent (exact #1163 desktop reproduction).
+  apt-get install -y -qq --no-install-recommends libxss1 libxv1 >/dev/null
+  if dpkg -l | grep -E '^ii +libxpresent1(:amd64)? ' >/dev/null; then
+    verdict "ubuntu-24.04-ldd-no-xpresent FAIL: libxpresent1 was unexpectedly installed"
+  else
+    ubuntu_ldd_check no-xpresent
+  fi
+
+  chown -R "$HOST_UID:$HOST_GID" "$out"
+  rm -rf "$work"
+  if grep -q ' FAIL' "$summary"; then exit 1; fi
+  exit 0
+fi
 
 if [[ "${1:-}" == --inner ]]; then
   # In the container, as root. /src = this checkout (read-only), /image = the AppImage's
@@ -38,7 +149,7 @@ if [[ "${1:-}" == --inner ]]; then
   image_name=$2
   out=/out
   summary=$out/summary.txt
-  : >"$summary"
+  touch "$summary"
   verdict() { echo "$*" | tee -a "$summary"; }
   {
     echo "image=$OKP_GATE_DEBIAN_IMAGE"
@@ -171,20 +282,48 @@ else
   exit 127
 fi
 image="${OKP_GATE_DEBIAN_IMAGE:-$DEFAULT_IMAGE}"
+ubuntu_image="${OKP_GATE_UBUNTU_IMAGE:-$DEFAULT_UBUNTU_IMAGE}"
+distros="${OKP_GATE_DISTROS:-$DEFAULT_DISTROS}"
 source_sha="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-echo "Release gate: $(basename "$appimage") in $image (scripts from $source_sha)"
-set +e
-"$runtime" run --rm --shm-size 1g \
-  --mount "type=bind,src=$ROOT,dst=/src,readonly" \
-  --mount "type=bind,src=$(dirname "$appimage"),dst=/image,readonly" \
-  --mount "type=bind,src=$evidence,dst=/out" \
-  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-  -e OKP_GATE_DEBIAN_IMAGE="$image" -e OKP_GATE_SOURCE="$source_sha" \
-  -e OKP_GATE_SMOKES="${OKP_GATE_SMOKES:-$DEFAULT_SMOKES}" \
-  -e OKP_GATE_LAUNCH_RUNS="${OKP_GATE_LAUNCH_RUNS:-10}" \
-  "$image" bash /src/scripts/linux-appimage-release-gate.sh --inner "$(basename "$appimage")"
-status=$?
-set -e
+status=0
+for distro in $distros; do
+  case "$distro" in
+    debian)
+      echo "Release gate (Debian 13): $(basename "$appimage") in $image (scripts from $source_sha)"
+      set +e
+      "$runtime" run --rm --shm-size 1g \
+        --mount "type=bind,src=$ROOT,dst=/src,readonly" \
+        --mount "type=bind,src=$(dirname "$appimage"),dst=/image,readonly" \
+        --mount "type=bind,src=$evidence,dst=/out" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e OKP_GATE_DEBIAN_IMAGE="$image" -e OKP_GATE_SOURCE="$source_sha" \
+        -e OKP_GATE_SMOKES="${OKP_GATE_SMOKES:-$DEFAULT_SMOKES}" \
+        -e OKP_GATE_LAUNCH_RUNS="${OKP_GATE_LAUNCH_RUNS:-10}" \
+        "$image" bash /src/scripts/linux-appimage-release-gate.sh --inner "$(basename "$appimage")"
+      rc=$?
+      set -e
+      if (( rc != 0 )); then status=$rc; fi
+      ;;
+    ubuntu)
+      echo "Release gate (Ubuntu 24.04): $(basename "$appimage") in $ubuntu_image (scripts from $source_sha)"
+      set +e
+      "$runtime" run --rm --shm-size 1g \
+        --mount "type=bind,src=$ROOT,dst=/src,readonly" \
+        --mount "type=bind,src=$(dirname "$appimage"),dst=/image,readonly" \
+        --mount "type=bind,src=$evidence,dst=/out" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e OKP_GATE_UBUNTU_IMAGE="$ubuntu_image" -e OKP_GATE_SOURCE="$source_sha" \
+        "$ubuntu_image" bash /src/scripts/linux-appimage-release-gate.sh --inner-ubuntu "$(basename "$appimage")"
+      rc=$?
+      set -e
+      if (( rc != 0 )); then status=$rc; fi
+      ;;
+    *)
+      echo "Unknown OKP_GATE_DISTROS entry: $distro (expected debian and/or ubuntu)" >&2
+      exit 2
+      ;;
+  esac
+done
 echo "--- $evidence/summary.txt"
 cat "$evidence/summary.txt" 2>/dev/null || echo "(no summary: the gate did not get that far)"
 if (( status == 0 )); then echo "Release gate PASSED"; else echo "Release gate FAILED (exit $status)"; fi

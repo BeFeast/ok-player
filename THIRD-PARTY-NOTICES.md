@@ -144,6 +144,18 @@ distributed and licensed independently by Freedesktop/Flathub.
 - **Not affected:** the application icon and desktop integration
   (`rust/packaging/linux/`), which are first-party.
 
+## Bundled Linux X11/Wayland/WebP support libraries
+
+To run standalone on desktop Linux distributions without requiring optional X11 or media helper
+packages (such as `libxpresent1`, `libxss1`, `libxv1`, `libxcb-shape0`, `libwebpmux3`,
+`libwayland-cursor0`, or `libdecor-0-0`), the Linux AppImage and `.deb` packages may bundle
+these permissive support libraries alongside `libmpv`:
+
+- **X.Org client extension libraries (`libXpresent`, `libXss`, `libXv`, `libxcb-shape`)** — MIT/X11 License (<https://www.x.org>).
+- **Wayland cursor library (`libwayland-cursor`)** — MIT License (<https://wayland.freedesktop.org>).
+- **libdecor (`libdecor-0`)** — MIT License (<https://gitlab.freedesktop.org/libdecor/libdecor>).
+- **libwebpmux** — BSD-3-Clause License (<https://chromium.googlesource.com/webm/libwebp>).
+
 ## Sequoia OpenPGP
 
 The macOS ZIP and Linux AppImage include Sequoia OpenPGP for detached

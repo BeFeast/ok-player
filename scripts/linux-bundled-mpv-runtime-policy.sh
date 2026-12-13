@@ -56,6 +56,10 @@ okp_linux_namespaced_media_soname() {
 # resolvability on both supported distro eras. The directly linked VA clients
 # are required even when no usable VA device or driver is present; mpv can then
 # take its existing software-decode fallback.
+# Optional X11 extensions (libXpresent, libXss, libXv), libxcb-shape,
+# libwebpmux, libwayland-cursor, and libdecor are not guaranteed on a stock
+# Ubuntu 24.04 desktop with GTK4/libadwaita (#1163), so keep them out of the
+# host platform list and bundle them alongside libmpv with $ORIGIN RUNPATH.
 okp_is_linux_platform_runtime() {
   okp_is_linux_glibc_runtime "$1" && return 0
   case "$1" in
@@ -63,8 +67,15 @@ okp_is_linux_platform_runtime() {
       libGLdispatch.so.* | libOpenGL.so.* | libdrm.so.* | libgbm.so.* | \
       libvulkan.so.* | libglib-2.0.so.* | libgobject-2.0.so.* | \
       libgio-2.0.so.* | libgmodule-2.0.so.* | libgthread-2.0.so.* | \
-      libX*.so.* | libxcb*.so.* | libwayland-*.so.* | libcairo*.so.* | \
-      libpango*.so.* | libfontconfig.so.* | libfreetype.so.* | \
+      libX11.so.* | libX11-xcb.so.* | libXau.so.* | libXcomposite.so.* | \
+      libXcursor.so.* | libXdamage.so.* | libXdmcp.so.* | libXext.so.* | \
+      libXfixes.so.* | libXi.so.* | libXinerama.so.* | libXrandr.so.* | \
+      libXrender.so.* | libXtst.so.* | libXxf86vm.so.* | \
+      libxcb.so.* | libxcb-dri2.so.* | libxcb-dri3.so.* | libxcb-glx.so.* | \
+      libxcb-present.so.* | libxcb-randr.so.* | libxcb-render.so.* | \
+      libxcb-shm.so.* | libxcb-sync.so.* | libxcb-xfixes.so.* | \
+      libwayland-client.so.* | libwayland-egl.so.* | libwayland-server.so.* | \
+      libcairo*.so.* | libpango*.so.* | libfontconfig.so.* | libfreetype.so.* | \
       libharfbuzz.so.* | libgraphite2.so.* | libfribidi.so.* | \
       libmount.so.* | libblkid.so.* | libselinux.so.* | libpcre2-*.so.* | \
       libffi.so.* | libdbus-1.so.* | libsystemd.so.* | libudev.so.* | \
@@ -72,7 +83,7 @@ okp_is_linux_platform_runtime() {
       libpipewire-*.so.* | libpulse.so.* | libpulsecommon-*.so | \
       libjack.so.* | \
       libasound*.so* | libjpeg*.so* | libturbojpeg*.so* | libtiff*.so* | \
-      libwebp*.so* | libpng*.so* | libxkbcommon*.so.* | libdecor-*.so.* | \
+      libwebp.so.* | libpng*.so* | libxkbcommon*.so.* | \
       libepoxy.so.* | \
       libgtk-*.so.* | libgdk*.so.* | libadwaita-*.so.*)
       return 0
