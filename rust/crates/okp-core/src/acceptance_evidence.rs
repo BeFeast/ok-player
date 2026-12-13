@@ -79,7 +79,7 @@ pub const REQUIRED_LIVE_CHECKS: &[&str] = &[
     "desktop-portal",
     "wayland-compositor-fullscreen",
     "wayland-double-click-fullscreen",
-    "wayland-always-on-top-unavailable",
+    "wayland-always-on-top-menu",
     "keyboard-focus-navigation",
 ];
 
@@ -97,7 +97,7 @@ pub const AUTOMATABLE_LIVE_CHECKS: &[&str] = &[
     "desktop-portal",
     "wayland-compositor-fullscreen",
     "wayland-double-click-fullscreen",
-    "wayland-always-on-top-unavailable",
+    "wayland-always-on-top-menu",
     "keyboard-focus-navigation",
 ];
 
@@ -2463,13 +2463,13 @@ mod tests {
         );
         assert_eq!(fullscreen.level, EvidenceLevel::XvfbRender);
 
-        let unavailable = manifest
+        let pin_menu = manifest
             .rows
             .iter()
-            .find(|row| row.state == "wayland-always-on-top-unavailable")
+            .find(|row| row.state == "wayland-always-on-top-menu")
             .expect("Wayland always-on-top row");
-        assert_eq!(unavailable.level, EvidenceLevel::GnomeWaylandOperator);
-        assert_eq!(unavailable.operator_status, EvidenceStatus::NotRun);
+        assert_eq!(pin_menu.level, EvidenceLevel::GnomeWaylandOperator);
+        assert_eq!(pin_menu.operator_status, EvidenceStatus::NotRun);
 
         // The repeated double-click fullscreen toggle (issue #330) is live GNOME/
         // Wayland behavior: deterministic tests and Xvfb cannot attest that 20
