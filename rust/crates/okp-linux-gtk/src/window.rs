@@ -1564,43 +1564,8 @@ pub(crate) fn build_player_window_chrome(
     pin.add_css_class("okp-player-window-control");
     pin.add_css_class("okp-player-window-pin");
     pin.set_has_frame(false);
-    pin.set_tooltip_text(Some("Always on top"));
-    let pin_window = window.clone();
-    let pin_button = pin.clone();
-    let pin_toast = Rc::clone(&status_toast);
     let pinned = Rc::new(Cell::new(false));
-    let pin_state = Rc::clone(&pinned);
-    pin.connect_clicked(move |_| {
-        let enabled = !pin_state.get();
-        let result = set_window_always_on_top(&pin_window, enabled);
-        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-            // The refusal is the row's whole content on Wayland, and until now it lived
-            // only in a toast that no log carries.
-            eprintln!(
-                "interaction: always-on-top={} requested={}",
-                match result {
-                    AlwaysOnTopResult::Applied => "applied",
-                    AlwaysOnTopResult::Unavailable => "unavailable",
-                },
-                u8::from(enabled)
-            );
-        }
-        match result {
-            AlwaysOnTopResult::Applied => {
-                pin_state.set(enabled);
-                if enabled {
-                    pin_button.add_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Disable always on top"));
-                } else {
-                    pin_button.remove_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Always on top"));
-                }
-            }
-            AlwaysOnTopResult::Unavailable => {
-                pin_toast.show("Always on top is unavailable on this desktop");
-            }
-        }
-    });
+    connect_window_pin(&pin, window, Rc::clone(&pinned), Rc::clone(&status_toast));
     transient_controls.append(&pin);
 
     let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
@@ -1892,6 +1857,7 @@ pub(crate) fn primary_pointer_down_on_x11(window: &gtk::ApplicationWindow) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AlwaysOnTopBackend {
     X11Ewmh,
+    WaylandMenu,
     Unavailable,
 }
 
@@ -1902,11 +1868,83 @@ pub(crate) enum AlwaysOnTopResult {
 }
 
 pub(crate) fn always_on_top_backend(display_type_name: &str) -> AlwaysOnTopBackend {
-    if display_type_name == "GdkX11Display" {
-        AlwaysOnTopBackend::X11Ewmh
-    } else {
-        AlwaysOnTopBackend::Unavailable
+    match display_type_name {
+        "GdkX11Display" => AlwaysOnTopBackend::X11Ewmh,
+        "GdkWaylandDisplay" => AlwaysOnTopBackend::WaylandMenu,
+        _ => AlwaysOnTopBackend::Unavailable,
     }
+}
+
+fn connect_window_pin(
+    pin: &gtk::Button,
+    window: &gtk::ApplicationWindow,
+    pinned: Rc<Cell<bool>>,
+    toast: Rc<StatusToast>,
+) {
+    let display = gtk::prelude::WidgetExt::display(window);
+    if always_on_top_backend(display.type_().name()) == AlwaysOnTopBackend::WaylandMenu {
+        // Mutter owns both the Above setting and its checkmark. Send the
+        // original input serial while the pointer or touch grab is valid.
+        pin.set_tooltip_text(Some("Choose Always on Top in the window menu"));
+        let press = gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(|gesture, _, _, _| {
+            let Some(event) = gesture.current_event() else {
+                return;
+            };
+            let Some(toplevel) = event.surface().and_downcast::<gdk::Toplevel>() else {
+                return;
+            };
+            if toplevel.show_window_menu(&event) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: always-on-top=window-menu");
+                }
+            }
+        });
+        pin.add_controller(press);
+        // Keyboard and accessibility activations have no pointer serial.
+        pin.connect_clicked(move |_| {
+            toast.show("Open the window menu (Alt+Space) and choose Always on Top");
+        });
+        return;
+    }
+
+    pin.set_tooltip_text(Some("Always on top"));
+    let window = window.downgrade();
+    pin.connect_clicked(move |button| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        let enabled = !pinned.get();
+        let result = set_window_always_on_top(&window, enabled);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!(
+                "interaction: always-on-top={} requested={}",
+                match result {
+                    AlwaysOnTopResult::Applied => "applied",
+                    AlwaysOnTopResult::Unavailable => "unavailable",
+                },
+                u8::from(enabled)
+            );
+        }
+        match result {
+            AlwaysOnTopResult::Applied => {
+                pinned.set(enabled);
+                if enabled {
+                    button.add_css_class("is-selected");
+                    button.set_tooltip_text(Some("Disable always on top"));
+                } else {
+                    button.remove_css_class("is-selected");
+                    button.set_tooltip_text(Some("Always on top"));
+                }
+            }
+            AlwaysOnTopResult::Unavailable => {
+                toast.show("Always on top is unavailable on this desktop");
+            }
+        }
+    });
 }
 
 /// Center the fitted window where X11 permits explicit toplevel positioning.
@@ -1993,15 +2031,13 @@ pub(crate) fn set_window_always_on_top(
 ) -> AlwaysOnTopResult {
     use gtk::glib::translate::ToGlibPtr;
 
-    let Some(display) = gdk::Display::default() else {
-        return AlwaysOnTopResult::Unavailable;
-    };
-    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
-        return AlwaysOnTopResult::Unavailable;
-    }
     let Some(surface) = window.surface() else {
         return AlwaysOnTopResult::Unavailable;
     };
+    let display = surface.display();
+    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
+        return AlwaysOnTopResult::Unavailable;
+    }
 
     let state_name = c"_NET_WM_STATE";
     let above_name = c"_NET_WM_STATE_ABOVE";

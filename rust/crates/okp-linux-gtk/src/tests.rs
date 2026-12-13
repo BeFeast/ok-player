@@ -3678,12 +3678,16 @@ fn current_chapter_follows_the_playhead_through_the_session_view() {
 }
 
 #[test]
-fn always_on_top_backend_is_explicit_for_x11_and_unsupported_displays() {
+fn pin_uses_the_wayland_window_menu_and_direct_x11_requests() {
     assert_eq!(
         always_on_top_backend("GdkX11Display"),
         AlwaysOnTopBackend::X11Ewmh
     );
-    for display in ["GdkWaylandDisplay", "GdkBroadwayDisplay", ""] {
+    assert_eq!(
+        always_on_top_backend("GdkWaylandDisplay"),
+        AlwaysOnTopBackend::WaylandMenu
+    );
+    for display in ["GdkBroadwayDisplay", ""] {
         assert_eq!(
             always_on_top_backend(display),
             AlwaysOnTopBackend::Unavailable,
