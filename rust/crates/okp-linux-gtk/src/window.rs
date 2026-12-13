@@ -1867,6 +1867,8 @@ pub(crate) enum AlwaysOnTopResult {
     Unavailable,
 }
 
+pub(crate) const WAYLAND_PIN_HINT: &str = "Alt+Space → Always on Top";
+
 pub(crate) fn always_on_top_backend(display_type_name: &str) -> AlwaysOnTopBackend {
     match display_type_name {
         "GdkX11Display" => AlwaysOnTopBackend::X11Ewmh,
@@ -1906,7 +1908,7 @@ fn connect_window_pin(
         pin.add_controller(press);
         // Keyboard and accessibility activations have no pointer serial.
         pin.connect_clicked(move |_| {
-            toast.show("Open the window menu (Alt+Space) and choose Always on Top");
+            toast.show(WAYLAND_PIN_HINT);
         });
         return;
     }
