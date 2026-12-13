@@ -1,5 +1,9 @@
 # Linux release acceptance
 
+Before sharing any AppImage or its download link, complete the
+[Ubuntu 24.04 handoff checklist](linux-appimage.md#ubuntu-2404-handoff-checklist)
+for that file, including private previews.
+
 Fedora has its own acceptance contract — stock vs RPM Fusion codecs, enforcing
 SELinux with AVC collection, Flatpak/RPM/COPR states, and virtual-GPU skip
 evidence — documented in [`fedora-acceptance.md`](fedora-acceptance.md). This
