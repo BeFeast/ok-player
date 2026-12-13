@@ -1,3 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sys/mman.h>
+#include <unistd.h>
 #include <EGL/egl.h>
 #include <GL/gl.h>
 #include <math.h>
@@ -239,6 +244,9 @@ struct okp_wayland_video_plane {
     struct wl_event_queue *queue;
     struct wl_registry *registry;
     struct wl_subcompositor *subcompositor;
+    struct wl_shm *shm;
+    struct wl_surface *content;
+    struct wl_subsurface *content_subsurface;
     struct wp_viewporter *viewporter;
     struct wp_presentation *presentation;
     struct wl_surface *surface;
@@ -262,12 +270,6 @@ struct okp_wayland_video_plane {
     struct okp_wayland_feedback_record feedback_ring[OKP_FEEDBACK_RING_CAPACITY];
     atomic_size_t feedback_read;
     atomic_size_t feedback_write;
-};
-
-struct registry_state {
-    struct wl_subcompositor *subcompositor;
-    struct wp_viewporter *viewporter;
-    struct wp_presentation *presentation;
 };
 
 struct pending_feedback {
@@ -316,7 +318,11 @@ static EGLContext create_mpv_style_context(EGLDisplay display, EGLConfig config)
 
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
                             const char *interface, uint32_t version) {
-    struct registry_state *state = data;
+    struct okp_wayland_video_plane *state = data;
+    if (strcmp(interface, wl_shm_interface.name) == 0) {
+        state->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+        return;
+    }
     if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
         state->subcompositor = wl_registry_bind(
             registry, name, &wl_subcompositor_interface, version < 1 ? version : 1);
@@ -342,7 +348,6 @@ static const struct wl_registry_listener registry_listener = {
 
 static bool bind_wayland_globals(
     struct okp_wayland_video_plane *plane, char *error, size_t error_length) {
-    struct registry_state state = {0};
     struct wl_proxy *display_wrapper = wl_proxy_create_wrapper(plane->display);
     if (display_wrapper == NULL) {
         write_error(error, error_length, "wl_proxy_create_wrapper failed");
@@ -362,23 +367,71 @@ static bool bind_wayland_globals(
         write_error(error, error_length, "wl_display_get_registry failed");
         return false;
     }
-    wl_registry_add_listener(plane->registry, &registry_listener, &state);
+    wl_registry_add_listener(plane->registry, &registry_listener, plane);
     if (wl_display_roundtrip_queue(plane->display, plane->queue) < 0) {
         write_error(error, error_length, "Wayland registry roundtrip failed");
         return false;
     }
-    if (state.subcompositor == NULL) {
+    if (plane->subcompositor == NULL) {
         write_error(error, error_length, "the Wayland compositor has no wl_subcompositor");
         return false;
     }
-    if (state.viewporter == NULL) {
+    if (plane->viewporter == NULL) {
         write_error(error, error_length, "the Wayland compositor has no wp_viewporter");
         return false;
     }
-    plane->subcompositor = state.subcompositor;
-    plane->viewporter = state.viewporter;
-    plane->presentation = state.presentation;
     return true;
+}
+
+/* mpv embeds its DMA-BUF tree at (0,0) of the supplied parent. Give it
+ * a mapped, input-transparent pixel at the GTK content origin. Keep EGL
+ * as a sibling directly below it so its swaps stay independent of mpv. */
+static bool create_content_origin(struct okp_wayland_video_plane *plane,
+                                  struct wl_surface *parent) {
+    if (!plane->shm) return false;
+    plane->content = wl_compositor_create_surface(plane->compositor);
+    if (!plane->content) return false;
+    plane->content_subsurface = wl_subcompositor_get_subsurface(
+        plane->subcompositor, plane->content, parent);
+    if (!plane->content_subsurface) return false;
+    wl_subsurface_place_below(plane->content_subsurface, parent);
+    wl_subsurface_set_desync(plane->content_subsurface);
+
+    struct wl_region *empty = wl_compositor_create_region(plane->compositor);
+    if (!empty) return false;
+    wl_surface_set_input_region(plane->content, empty);
+    wl_region_destroy(empty);
+
+    /* A freshly extended file is zero-filled (transparent ARGB). The
+     * compositor retains the storage after the client releases its handles. */
+    int fd = memfd_create("okp-video-origin", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    struct wl_shm_pool *pool = ftruncate(fd, 4) == 0
+        ? wl_shm_create_pool(plane->shm, fd, 4) : NULL;
+    close(fd);
+    if (!pool) return false;
+    struct wl_buffer *pixel = wl_shm_pool_create_buffer(
+        pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!pixel) return false;
+    wl_surface_attach(plane->content, pixel, 0, 0);
+    wl_surface_damage(plane->content, 0, 0, 1, 1);
+    wl_surface_commit(plane->content);
+    wl_buffer_destroy(pixel);
+    return true;
+}
+
+struct wl_surface *okp_wayland_video_parent(struct okp_wayland_video_plane *plane) {
+    return plane->content;
+}
+
+/* GTK thread only. The pending position is applied atomically with the
+ * next GTK parent commit, including on entry to and exit from fullscreen. */
+void okp_wayland_video_position(struct okp_wayland_video_plane *plane, int x, int y) {
+    wl_subsurface_set_position(plane->subsurface, x, y);
+    wl_subsurface_set_position(plane->content_subsurface, x, y);
+    /* Apply mpv's placement and stacking requests on its parent. */
+    wl_surface_commit(plane->content);
 }
 
 static void remove_pending_feedback(struct pending_feedback *pending) {
@@ -534,6 +587,9 @@ static void destroy_plane(struct okp_wayland_video_plane *plane) {
     if (plane->surface != NULL) {
         wl_surface_destroy(plane->surface);
     }
+    if (plane->content_subsurface) wl_subsurface_destroy(plane->content_subsurface);
+    if (plane->content) wl_surface_destroy(plane->content);
+    if (plane->shm) wl_shm_destroy(plane->shm);
     if (plane->subcompositor != NULL) {
         wl_subcompositor_destroy(plane->subcompositor);
     }
@@ -590,6 +646,11 @@ struct okp_wayland_video_plane *okp_wayland_video_plane_create(
         destroy_plane(plane);
         return NULL;
     }
+    if (!create_content_origin(plane, parent_surface_pointer)) {
+        write_error(error, error_length, "could not create Wayland video parent");
+        destroy_plane(plane);
+        return NULL;
+    }
     plane->surface = wl_compositor_create_surface(plane->compositor);
     if (plane->surface == NULL) {
         write_error(error, error_length, "wl_compositor_create_surface failed");
@@ -609,8 +670,7 @@ struct okp_wayland_video_plane *okp_wayland_video_plane_create(
         destroy_plane(plane);
         return NULL;
     }
-    wl_subsurface_set_position(plane->subsurface, 0, 0);
-    wl_subsurface_place_below(plane->subsurface, parent_surface_pointer);
+    wl_subsurface_place_below(plane->subsurface, plane->content);
     // The video plane must commit independently of GTK's GSK/frame-clock path.
     wl_subsurface_set_desync(plane->subsurface);
     // A viewport lets the subsurface use GTK's exact fractional scale instead

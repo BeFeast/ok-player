@@ -8831,6 +8831,71 @@ pub(crate) fn on_gtk_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send +
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn resize_handles_pick_corners_before_edges_and_preserve_nearby_controls() {
+    on_gtk_thread(|| {
+        let _stylesheet = AppStylesheet::install();
+        let window = gtk::ApplicationWindow::builder().decorated(false).build();
+        let root = gtk::Overlay::new();
+        window.add_css_class("okp-player-window");
+        root.add_css_class("okp-root");
+        root.set_child(Some(&gtk::DrawingArea::new()));
+        let close = gtk::Button::new();
+        close.set_size_request(46, 42);
+        close.set_halign(gtk::Align::End);
+        close.set_valign(gtk::Align::Start);
+        root.add_overlay(&close);
+        let settings = gtk::Button::new();
+        settings.set_size_request(40, 36);
+        settings.set_halign(gtk::Align::End);
+        settings.set_valign(gtk::Align::End);
+        root.add_overlay(&settings);
+        let handles = build_player_resize_handles(&window, &AspectResizeState::new());
+        install_resize_frame(&window, &root, &handles);
+        window.set_default_size(640, 360);
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..20 {
+            while context.pending() {
+                context.iteration(false);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (w, h) = (root.width(), root.height());
+        let pick = |x, y| {
+            window
+                .pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT)
+                .expect("a hit in the window")
+        };
+        for (x, y, cursor) in [
+            (2, 2, "nwse-resize"),
+            (w - 3, h - 3, "nwse-resize"),
+            (5, 5, "nwse-resize"),
+            (25, 25, "nwse-resize"),
+            (25, 2, "nwse-resize"),
+            (w - 6, 22, "nesw-resize"),
+            (22, h - 6, "nesw-resize"),
+            (w - 25, h - 6, "nwse-resize"),
+            (26, 9, "ns-resize"),
+            (w / 2, h - 10, "ns-resize"),
+            (9, h / 2, "ew-resize"),
+            (w - 10, h / 2, "ew-resize"),
+        ] {
+            let target = pick(x, y);
+            let name = target.cursor().and_then(|cursor| cursor.name());
+            assert_eq!(name.as_deref(), Some(cursor), "at ({x}, {y})");
+        }
+        for (x, y, button) in [(w - 23, 21, close), (w - 20, h - 18, settings)] {
+            let target = pick(x, y);
+            assert!(target == button || target.is_ancestor(&button));
+        }
+        assert!(!pick(10, 42).has_css_class("okp-resize-handle"));
+        assert!(!pick(26, 26).has_css_class("okp-resize-handle"));
+        window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn closed_side_panel_does_not_intercept_an_underlying_action() {
     on_gtk_thread(|| {
         let history_action = gtk::Button::with_label("History actions");

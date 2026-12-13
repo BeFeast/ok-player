@@ -38,13 +38,33 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: @okp_bg;
         }
 
-        /* OK Player rounds its own windowed shell. The toplevel is undecorated,
-           so GTK draws no decoration node and contributes no radius of its own:
-           without this rule the window is square on every desktop, and where a
-           desktop rounds it compositor-side the square video plane below shows
-           through the rounding (#778). Maximized and fullscreen keep square
-           corners - GTK sets those style classes itself. Keep the radius equal
-           to SHELL_CORNER_RADIUS_PX. */
+        /* Keep shadow extents stable across focus changes. GTK excludes the
+           shadow from the Wayland window geometry and handles its outer rim. */
+        window.okp-player-window.csd {
+            margin: 0;
+            padding: 0;
+            border: none;
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.12), 0 12px 26px rgba(0, 0, 0, 0.14);
+        }
+
+        window.okp-player-window.csd:backdrop {
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.08), 0 12px 26px rgba(0, 0, 0, 0.08);
+        }
+
+        window.okp-player-window.csd.maximized,
+        window.okp-player-window.csd.fullscreen,
+        window.okp-player-window.csd.tiled,
+        window.okp-player-window.csd.is-tiled {
+            box-shadow: none;
+        }
+
+        /* Draw over the content so even an opaque welcome surface cannot
+           cover the outline. Keep the radius in sync with the video mask. */
+        window.okp-player-window:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
+            border-radius: 14px;
+            box-shadow: inset 0 0 0 1px alpha(@okp_light_border, 0.65);
+        }
+
         window.okp-player-window:not(.maximized):not(.fullscreen),
         window.okp-player-window:not(.maximized):not(.fullscreen) .okp-root {
             border-radius: 14px;
@@ -171,25 +191,53 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-resize-edge-horizontal {
-            min-height: 6px;
+        /* Edges end at the corners. Their hit areas never overlap so
+           neither stacking order nor the direction of travel picks the axis. */
+        .okp-resize-n, .okp-resize-s {
+            min-height: 10px;
+            margin: 0 26px;
         }
-
-        .okp-resize-edge-vertical {
-            min-width: 6px;
+        .okp-resize-w, .okp-resize-e {
+            min-width: 10px;
+            margin: 26px 0;
         }
-
-        .okp-resize-corner {
+        .okp-resize-nw, .okp-resize-ne, .okp-resize-sw, .okp-resize-se {
+            min-width: 26px;
+            min-height: 26px;
+        }
+        .okp-resize-n.is-compact, .okp-resize-s.is-compact {
+            min-height: 8px;
+            margin: 0 16px;
+        }
+        .okp-resize-w.is-compact, .okp-resize-e.is-compact {
+            min-width: 8px;
+            margin: 16px 0;
+        }
+        .okp-resize-nw.is-compact, .okp-resize-ne.is-compact,
+        .okp-resize-sw.is-compact, .okp-resize-se.is-compact {
             min-width: 16px;
             min-height: 16px;
         }
 
-        .okp-resize-edge-horizontal.is-compact {
-            min-height: 8px;
+        .okp-resize-n:hover { box-shadow: inset 0 2px @okp_light_accent; }
+        .okp-resize-s:hover { box-shadow: inset 0 -2px @okp_light_accent; }
+        .okp-resize-w:hover { box-shadow: inset 2px 0 @okp_light_accent; }
+        .okp-resize-e:hover { box-shadow: inset -2px 0 @okp_light_accent; }
+        .okp-resize-nw:hover {
+            border-radius: 14px 0 0 0;
+            box-shadow: inset 2px 2px @okp_light_accent;
         }
-
-        .okp-resize-edge-vertical.is-compact {
-            min-width: 8px;
+        .okp-resize-ne:hover {
+            border-radius: 0 14px 0 0;
+            box-shadow: inset -2px 2px @okp_light_accent;
+        }
+        .okp-resize-sw:hover {
+            border-radius: 0 0 0 14px;
+            box-shadow: inset 2px -2px @okp_light_accent;
+        }
+        .okp-resize-se:hover {
+            border-radius: 0 0 14px 0;
+            box-shadow: inset -2px -2px @okp_light_accent;
         }
 
         .okp-video-plane {
