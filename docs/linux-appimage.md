@@ -49,7 +49,7 @@ the exact versioned AppImage and its source, size and SHA-256.
 
 ## Release gate
 
-### Ubuntu 24.04 handoff checklist
+### Ubuntu handoff checklist
 
 Before sharing **any Linux AppImage or download link**, including a private preview,
 record a pass for the exact file's SHA-256. Repeat the check after any rebuild or
