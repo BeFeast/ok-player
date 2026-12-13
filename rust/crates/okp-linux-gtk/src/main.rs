@@ -130,6 +130,7 @@ mod track_popovers;
 mod up_next_view;
 mod updates;
 mod window;
+mod window_frame;
 pub(crate) use about::*;
 pub(crate) use branding::*;
 pub(crate) use chrome_icons::*;

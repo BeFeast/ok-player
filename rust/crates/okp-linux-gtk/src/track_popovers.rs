@@ -1891,8 +1891,7 @@ fn show_subtitle_search_dialog(
         .modal(true)
         .default_width(460)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Close", gtk::ResponseType::Close);
 
     let content = dialog.content_area();

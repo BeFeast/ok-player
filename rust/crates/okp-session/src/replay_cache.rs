@@ -27,7 +27,7 @@ use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
     AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES, ReplayCache,
     ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, format_byte_size,
-    replay_cache_limit_options,
+    replay_cache_limit_options, replay_source_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -440,6 +440,23 @@ impl SessionReplayCache {
         source_url: &str,
         format_selector: Option<&str>,
     ) -> Option<AcquiredReplay> {
+        // Filed under the page's own address ([`replay_source_key`]); a copy
+        // saved before that, under the exact URL opened, still counts.
+        let key = replay_source_key(source_url);
+        let replay = match self.acquire_exact(&key, format_selector) {
+            Some(replay) => Some(replay),
+            None if key != source_url => self.acquire_exact(source_url, format_selector),
+            None => None,
+        }?;
+        self.acquired = Some((source_url.to_owned(), format_selector.map(str::to_owned)));
+        Some(replay)
+    }
+
+    fn acquire_exact(
+        &mut self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> Option<AcquiredReplay> {
         if self.private_session {
             return None;
         }
@@ -448,13 +465,7 @@ impl SessionReplayCache {
         }
         let cache = self.open_cache()?;
         match cache.acquire_for_format(source_url, format_selector, unix_now_i64()) {
-            Ok(replay) => {
-                if replay.is_some() {
-                    self.acquired =
-                        Some((source_url.to_owned(), format_selector.map(str::to_owned)));
-                }
-                replay
-            }
+            Ok(replay) => replay,
             Err(error) => {
                 eprintln!("Failed to read replay cache: {error}");
                 self.status = InternalStatus::Error(
@@ -465,11 +476,12 @@ impl SessionReplayCache {
         }
     }
 
-    /// The saved copy a History reopen of `source_url` plays, by the rule both shells follow
-    /// (Linux's from the start): only a History reopen plays a saved copy, never in a private
-    /// session or while caching is off; every other open of the URL streams it. A copy the
-    /// engine then refuses goes to [`Self::invalidate`] and the URL streams.
-    pub fn history_replay(
+    /// The saved copy an open of `source_url` plays: any open (History, Open URL, a
+    /// browser handoff, an `ok-player://` link) of any URL shape of the same page, so a
+    /// page watched before starts at once from disk. Never in a private session or while
+    /// caching is off. A copy the engine then refuses goes to [`Self::invalidate`] and
+    /// the URL streams.
+    pub fn open_replay(
         &mut self,
         source_url: &str,
         format_selector: Option<&str>,
@@ -478,6 +490,13 @@ impl SessionReplayCache {
             return None;
         }
         self.acquire(source_url, format_selector)
+    }
+
+    pub(crate) fn can_replay(&mut self, url: &str, format_selector: Option<&str>) -> bool {
+        self.enabled
+            && !self.private_session
+            && self.open_cache().is_some()
+            && self.has_cached_entry(url, format_selector)
     }
 
     /// Invalidate a cached entry that failed playback so fallback streams fresh, and stop
@@ -495,8 +514,11 @@ impl SessionReplayCache {
         let Some(cache) = self.open_cache() else {
             return;
         };
-        if let Err(error) = cache.invalidate(source_url) {
-            eprintln!("Failed to invalidate replay cache entry: {error}");
+        let key = replay_source_key(source_url);
+        for filed in [key.as_str(), source_url] {
+            if let Err(error) = cache.invalidate(filed) {
+                eprintln!("Failed to invalidate replay cache entry: {error}");
+            }
         }
         self.last_notice = Some("Cached replay unavailable — streaming instead".to_owned());
     }
@@ -751,10 +773,11 @@ impl SessionReplayCache {
     }
 
     fn has_cached_entry(&self, url: &str, format_selector: Option<&str>) -> bool {
-        if let Some(cache) = self.cache.as_ref() {
-            return cache.contains_for_format(url, format_selector);
-        }
-        false
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        cache.contains_for_format(&replay_source_key(url), format_selector)
+            || cache.contains_for_format(url, format_selector)
     }
 
     fn open_cache(&mut self) -> Option<&ReplayCache> {
@@ -841,7 +864,7 @@ impl SessionReplayCache {
             return true;
         };
         let staging = match cache.begin_download_for_format(
-            &candidate.url,
+            &replay_source_key(&candidate.url),
             staging_id,
             candidate.format_selector.as_deref(),
         ) {
@@ -1257,11 +1280,10 @@ mod tests {
         assert!(cache.acquire(url, None).is_none());
     }
 
-    /// A History reopen plays the saved copy only while caching is on and the private
-    /// session is off (#993: the rule Linux's History reopen and macOS share). Save video
-    /// still gets the copy while caching is off.
+    /// An open plays the saved copy only while caching is on and the private session is
+    /// off. Save video still gets the copy while caching is off.
     #[test]
-    fn a_history_reopen_plays_the_saved_copy_only_while_caching_is_on_and_not_private() {
+    fn an_open_plays_the_saved_copy_only_while_caching_is_on_and_not_private() {
         let root = tempfile::tempdir().expect("cache dir");
         let url = "https://example.com/saved";
         let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
@@ -1281,16 +1303,16 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(cache.history_replay(url, None).is_some());
+        assert!(cache.open_replay(url, None).is_some());
         assert!(
             cache
-                .history_replay("https://example.com/other", None)
+                .open_replay("https://example.com/other", None)
                 .is_none()
         );
 
         cache.set_enabled(false);
         assert!(
-            cache.history_replay(url, None).is_none(),
+            cache.open_replay(url, None).is_none(),
             "caching off: the reopen streams"
         );
         assert!(
@@ -1301,11 +1323,54 @@ mod tests {
         cache.set_enabled(true);
         cache.set_private(true);
         assert!(
-            cache.history_replay(url, None).is_none(),
+            cache.open_replay(url, None).is_none(),
             "private session: the reopen streams"
         );
         cache.set_private(false);
-        assert!(cache.history_replay(url, None).is_some());
+        assert!(cache.open_replay(url, None).is_some());
+    }
+
+    /// A copy saved for one URL shape of a YouTube video plays for every other shape,
+    /// and a copy filed under the exact URL before the key was normalised still plays.
+    #[test]
+    fn an_open_of_any_url_shape_of_a_saved_youtube_video_plays_the_copy() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/usr/bin/yt-dlp"));
+        let save = |cache: &mut SessionReplayCache, filed: &str, id: u64| {
+            let store = cache.open_cache().expect("cache opens");
+            let staging = store.begin_download(filed, DownloadJobId(id)).unwrap();
+            let file = staging
+                .download_target()
+                .staging_directory
+                .join("media.mp4");
+            std::fs::write(&file, b"complete").unwrap();
+            store
+                .complete_download(
+                    staging,
+                    okp_core::media_download::DownloadedMedia::new(file, 8).unwrap(),
+                    1,
+                )
+                .unwrap();
+        };
+        save(
+            &mut cache,
+            &replay_source_key("https://youtu.be/Tai4Dh1suDY?si=share"),
+            1,
+        );
+        for shape in [
+            "https://www.youtube.com/watch?v=Tai4Dh1suDY",
+            "https://www.youtube.com/watch?v=Tai4Dh1suDY&pp=ygUFaGVsbG8%3D",
+            "https://youtu.be/Tai4Dh1suDY",
+        ] {
+            assert!(cache.open_replay(shape, None).is_some(), "{shape}");
+        }
+
+        // An entry an earlier version filed under the exact URL it opened.
+        let legacy = "https://www.youtube.com/watch?v=aaaaaaaaaaa&pp=old";
+        save(&mut cache, legacy, 2);
+        assert!(cache.open_replay(legacy, None).is_some());
+        cache.invalidate(legacy);
+        assert!(cache.open_replay(legacy, None).is_none(), "invalidated");
     }
 
     /// Clear leaves a download in progress alone, as on Linux.

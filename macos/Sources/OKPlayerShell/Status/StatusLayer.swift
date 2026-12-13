@@ -15,6 +15,7 @@ final class StatusLayer {
     var onRetry: ((MediaSource) -> Void)?
     /// Open another: let the user choose a source.
     var onOpenAnother: (() -> Void)?
+    var onCancelUrlOpen: ((UInt64) -> Void)?
     /// "Sign in to YouTube" on a card YouTube's bot wall left: sign in, then retry `source`.
     var onSignInToYouTube: ((MediaSource) -> Void)?
     /// Copy details: put the card's detail on the pasteboard.
@@ -32,6 +33,7 @@ final class StatusLayer {
     private(set) var shellFailure: String?
     /// Whether the next accepted open clears `shellFailure`.
     private(set) var shellFailureClearsOnOpen = false
+    private var elapsedTimer: Timer?
     var display: StatusDisplay { overlay.display }
 
     init(timer: HideTimer = MainQueueHideTimer()) {
@@ -44,7 +46,10 @@ final class StatusLayer {
         }
         toastView.onReveal = { [weak self] path in self?.onRevealSavedScreenshot?(path) }
         overlay.onAction = { [weak self] action, card in self?.perform(action, card) }
+        overlay.onCancelUrlOpen = { [weak self] requestId in self?.onCancelUrlOpen?(requestId) }
     }
+
+    deinit { elapsedTimer?.invalidate() }
 
     /// Put the overlay above the playback surface and the toast above everything, near
     /// the top of the window under the title bar.
@@ -81,6 +86,18 @@ final class StatusLayer {
     private func showStatus(_ next: StatusDisplay) {
         if !next.isClear { toast.dismiss() }
         overlay.show(next)
+        if case .urlOpening = next {
+            if elapsedTimer == nil {
+                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                    self?.refresh()
+                }
+                elapsedTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            elapsedTimer?.invalidate()
+            elapsedTimer = nil
+        }
     }
 
     /// The shell itself failed. A failure that `clearsOnOpen` (a frame that did not

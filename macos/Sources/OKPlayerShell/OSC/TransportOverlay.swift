@@ -42,8 +42,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     let panel = PalettePanel(fill: NSColor.fromSRGB(0x161619).withAlphaComponent(0.50),
                              border: NSColor.white.withAlphaComponent(0.12), radius: 14)
     let scrubber = ScrubberView()
-    let elapsedLabel = NSTextField(labelWithString: "00:00")
-    let trailingLabel = NSButton(title: "-00:00", target: nil, action: nil)
+    let elapsedLabel = NSTextField(labelWithString: "--:--")
+    let trailingLabel = NSButton(title: "--:--", target: nil, action: nil)
     let previousButton = TransportOverlay.iconButton("backward.end.fill", "Previous chapter")
     let playButton = TransportOverlay.iconButton("play.fill", "Play")
     let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next chapter")
@@ -153,7 +153,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func syncAbLoopBadgeVisibility() {
-        let active = seekDetails?.abLoop.active == true
+        let active = !showsClockPlaceholder && seekDetails?.abLoop.active == true
         let mapped = surface?.mapped ?? true
         abLoopBadge.isHidden = !(active && mapped)
         abLoopBadge.alphaValue = (surface?.hitTestable ?? true) ? 1 : 0
@@ -183,7 +183,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func updateSeekPreview(fraction: Double, anchorX: CGFloat) {
-        guard let preview = querySeekPreview?(fraction), preview.visible else {
+        guard !showsClockPlaceholder, let preview = querySeekPreview?(fraction), preview.visible else {
             hideSeekPreview()
             return
         }
@@ -240,9 +240,29 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         }
     }
 
+    // Keep both fields blank until a fresh readout arrives, even if the user
+    // switches between remaining and total time while a query is unavailable.
+    private var showsClockPlaceholder = false
+
+    // The session can present a decoder failure at EOF. Follow the card that
+    // the status layer already presented, without inferring failure from time.
+    private var failureCardShown: Bool {
+        superview?.subviews.contains { ($0 as? StatusOverlay)?.cardPanel.isHidden == false } == true
+    }
+
     private func refresh() {
+        let placeholder = snapshot.status == .opening
+            || (snapshot.status == .ended && (snapshot.endReason == .error || failureCardShown))
+        playButton.isEnabled = snapshot.source != nil && !placeholder
+        if placeholder {
+            showsClockPlaceholder = true
+            endScrub()
+            hideSeekPreview()
+            syncAbLoopBadgeVisibility()
+        }
         let at = scrub.dragPosition(duration: snapshot.duration)
-        guard var view = query?(at) else { return }
+        guard var view = query?(at) ?? (placeholder ? transport : nil) else { return }
+        showsClockPlaceholder = placeholder
         if !view.seekable && scrub.isDragging {
             // The media stopped being seekable under the drag (the file ended): the
             // drag is over, and the next file shows its own playhead.
@@ -250,12 +270,12 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             if at != nil, let current = query?(nil) { view = current }
         }
         transport = view
-        elapsedLabel.stringValue = view.elapsed
+        elapsedLabel.stringValue = placeholder ? "--:--" : view.elapsed
         updateTrailingTitle(view)
-        scrubber.isEnabled = view.seekable
-        scrubber.progress = view.progress
-        scrubber.buffered = view.buffered
-        scrubber.ticks = view.chapterTicks
+        scrubber.isEnabled = view.seekable && !placeholder
+        scrubber.progress = placeholder ? 0 : view.progress
+        scrubber.buffered = placeholder ? 0 : view.buffered
+        scrubber.ticks = placeholder ? [] : view.chapterTicks
         volumeSlider.volume = view.volume
         volumeSlider.toolTip = view.volume.readout
         volumeSlider.setAccessibilityValue(view.volume.readout)
@@ -268,7 +288,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
         Self.setSymbol(playButton, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
-        playButton.isEnabled = snapshot.source != nil
         speedButton.isEnabled = playing || snapshot.status == .paused
         updateFullscreenButton()
         autoHide.update(allowed: view.osc.autoHide, hideAfter: view.osc.hideAfter)
@@ -534,7 +553,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func updateTrailingTitle(_ view: TransportView) {
-        trailingLabel.title = trailing.text(in: view)
+        trailingLabel.title = showsClockPlaceholder ? "--:--" : trailing.text(in: view)
         trailingLabel.toolTip = trailing.toolTip
         trailingLabel.setAccessibilityLabel(trailing.toolTip)
         trailingLabel.setAccessibilityValue(trailingLabel.title)
@@ -606,7 +625,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     }
 
     private func scrubbed(_ phase: ScrubberView.Phase, _ fraction: Double) {
-        let duration = transport?.seekable == true ? snapshot.duration : nil
+        let duration = scrubber.isEnabled ? snapshot.duration : nil
         let command: Command?
         switch phase {
         case .began:

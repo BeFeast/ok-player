@@ -475,6 +475,18 @@ extension VerifyRun {
         try await wait("seeded poster decoded and cached before private session") {
             self.app.history.shelfBounds["poster:\(seededID)"] != nil && !self.posterCacheFiles().isEmpty
         }
+        let history = app.history
+        let shelf = history.shelfView
+        guard let footer = history.shelfBounds["footer"]?.frame, let root = app.window.contentView else {
+            throw VerifyError("The Welcome footer is unavailable for hit-testing")
+        }
+        // Sample away from the glyph, within the leading half of the 28-point gear.
+        let y = shelf.isFlipped ? footer.midY : shelf.bounds.maxY - footer.midY
+        let gearPoint = CGPoint(x: footer.maxX - 48, y: y + 10)
+        let point = shelf.convert(gearPoint, to: root.superview)
+        guard let hit = root.hitTest(point), hit === shelf || hit.isDescendant(of: shelf) else {
+            throw VerifyError("An overlapping view intercepted the Welcome Settings gear")
+        }
         let cachedBefore = posterCacheFiles()
         _ = app.commands.run("private-session")
         let turnedPrivate = try await waitUntil(timeout: 2) {

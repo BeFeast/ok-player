@@ -13,6 +13,8 @@
 //! worded with the core's readouts. The session queues it as a `notice` event
 //! and the shell shows the text.
 
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
 use okp_core::network_media::{
     self, LOAD_FAILURE_ACTIONS, LoadFailureAction, LoadFailureSource, SIGN_IN_FAILURE_ACTIONS,
 };
@@ -22,6 +24,7 @@ use okp_core::playback_failure::{
 use okp_core::player::{PlaybackSnapshot, TrackInfo, TrackKind as CoreTrackKind};
 use okp_core::playlist::PlaylistItem;
 use okp_core::volume::{self, VolumeState};
+use okp_core::youtube_access::AccessStep;
 use okp_core::{seek_readout, subtitle_delay, time_code, track_label};
 use okp_mpv::EndFileReason;
 use serde::{Deserialize, Serialize};
@@ -40,12 +43,124 @@ pub enum StatusSurface {
     Clear {},
     /// A source is opening; `label` names it (`Opening film.mkv`).
     Loading { label: String },
+    /// The current phase of opening an online source.
+    UrlOpening { view: UrlOpenView },
     /// Playback waits for libmpv's cache to refill. `percent` is how far it has
     /// refilled towards resuming, when libmpv reports it; `label` is the line
     /// to show (`Buffering 45%`).
     Buffering { percent: Option<u8>, label: String },
     /// The current source did not play.
     Failed { card: FailureCard },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlOpenStep {
+    Resolve { access: AccessStep },
+    GettingDirect {},
+    WaitingForVerification {},
+    VerificationTimedOut {},
+    CheckingSignIn {},
+    OpeningStream {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlOpenProgress {
+    pub request_id: u64,
+    pub step: UrlOpenStep,
+    pub attempt: Option<usize>,
+    /// Upper bound for this open. Recovery steps may be skipped when their
+    /// verification or sign-in material is unavailable.
+    pub max_attempts: Option<usize>,
+    pub started_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlOpenView {
+    pub progress: UrlOpenProgress,
+    pub label: String,
+    pub elapsed_seconds: u64,
+    pub highlight: bool,
+    pub title: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub cancel_label: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct TimedUrlStep {
+    pub progress: UrlOpenProgress,
+    started: Instant,
+}
+
+impl TimedUrlStep {
+    pub fn new(request_id: u64, step: UrlOpenStep, attempts: Option<(usize, usize)>) -> Self {
+        Self {
+            progress: UrlOpenProgress {
+                request_id,
+                step,
+                attempt: attempts.map(|(attempt, _)| attempt),
+                max_attempts: attempts.map(|(_, max)| max),
+                started_at_unix_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            },
+            started: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UrlOpenStatus {
+    step: TimedUrlStep,
+    title: Option<String>,
+    thumbnail_url: Option<String>,
+}
+
+impl UrlOpenStatus {
+    fn view(&self) -> UrlOpenView {
+        let progress = &self.step.progress;
+        let (label, recovery) = match progress.step {
+            UrlOpenStep::Resolve {
+                access: AccessStep::Default,
+            } => ("Getting stream addresses", false),
+            UrlOpenStep::GettingDirect {} => ("Getting stream addresses (direct)", false),
+            UrlOpenStep::Resolve {
+                access: AccessStep::JsRuntime | AccessStep::AlternativeClients,
+            } => ("YouTube asked for verification — trying another way", true),
+            UrlOpenStep::WaitingForVerification {} => ("Waiting for YouTube verification", true),
+            UrlOpenStep::VerificationTimedOut {} => (
+                "YouTube verification took too long — trying another way",
+                true,
+            ),
+            UrlOpenStep::Resolve {
+                access: AccessStep::PoToken,
+            } => ("Trying with YouTube verification", true),
+            UrlOpenStep::CheckingSignIn {} => ("Checking your YouTube sign-in", true),
+            UrlOpenStep::Resolve {
+                access: AccessStep::SignedIn,
+            } => ("Trying with your YouTube sign-in", true),
+            UrlOpenStep::OpeningStream {} => ("Opening the stream", false),
+        };
+        let label = match (recovery, progress.attempt, progress.max_attempts) {
+            (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
+            _ => format!("{label}…"),
+        };
+        let elapsed_seconds = self.step.started.elapsed().as_secs();
+        UrlOpenView {
+            progress: progress.clone(),
+            label,
+            elapsed_seconds,
+            highlight: recovery && elapsed_seconds >= 3,
+            title: self.title.clone(),
+            thumbnail_url: self.thumbnail_url.clone(),
+            cancel_label: "Cancel".to_owned(),
+        }
+    }
 }
 
 /// A failed load, as the core classifies and words it.
@@ -173,30 +288,49 @@ pub(crate) fn diagnose_end(
 pub(crate) struct StatusState {
     failure: Option<FailureCard>,
     buffering_percent: Option<u8>,
-    resolving_label: Option<String>,
+    url_open: Option<UrlOpenStatus>,
 }
 
 impl StatusState {
     /// An accepted open or close: an earlier failure no longer applies.
     pub(crate) fn begin_source(&mut self) {
         self.failure = None;
-        self.resolving_label = None;
+        self.url_open = None;
     }
 
-    /// A page URL is being resolved via `yt-dlp` before handing to libmpv.
-    pub(crate) fn begin_resolving(&mut self, url: &str) {
-        self.failure = None;
-        self.resolving_label = Some(format!("Resolving {url}"));
+    pub(crate) fn begin_url_open(&mut self, step: TimedUrlStep, thumbnail_url: Option<String>) {
+        self.url_open = Some(UrlOpenStatus {
+            step,
+            title: None,
+            thumbnail_url,
+        });
     }
 
-    /// `yt-dlp` finished and the resolved stream is now opening in libmpv.
-    pub(crate) fn end_resolving(&mut self) {
-        self.resolving_label = None;
+    pub(crate) fn is_url_open(&self, request_id: u64) -> bool {
+        self.url_open
+            .as_ref()
+            .is_some_and(|open| open.step.progress.request_id == request_id)
+    }
+
+    pub(crate) fn url_open_step(&self) -> Option<UrlOpenStep> {
+        self.url_open.as_ref().map(|open| open.step.progress.step)
+    }
+
+    pub(crate) fn url_step(&mut self, step: TimedUrlStep) {
+        if let Some(open) = &mut self.url_open {
+            open.step = step;
+        }
+    }
+
+    pub(crate) fn url_title(&mut self, title: String) {
+        if let Some(open) = &mut self.url_open {
+            open.title = Some(title);
+        }
     }
 
     /// The current source, `source`, did not play.
     pub(crate) fn failed(&mut self, source: &PlaylistItem, diagnostic: &PlaybackFailureDiagnostic) {
-        self.resolving_label = None;
+        self.url_open = None;
         self.failure = Some(FailureCard::new(source, diagnostic));
     }
 
@@ -213,11 +347,9 @@ impl StatusState {
             return StatusSurface::Failed { card: card.clone() };
         }
         if snapshot.status == Status::Opening
-            && let Some(label) = self.resolving_label.as_ref()
+            && let Some(open) = self.url_open.as_ref()
         {
-            return StatusSurface::Loading {
-                label: label.clone(),
-            };
+            return StatusSurface::UrlOpening { view: open.view() };
         }
         StatusSurface::project(snapshot, self.failure.as_ref(), self.buffering_percent)
     }

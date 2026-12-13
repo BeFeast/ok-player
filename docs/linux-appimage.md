@@ -49,6 +49,27 @@ the exact versioned AppImage and its source, size and SHA-256.
 
 ## Release gate
 
+### Ubuntu handoff checklist
+
+Before sharing **any Linux AppImage or download link**, including a private preview,
+record a pass for the exact file's SHA-256. Repeat the check after any rebuild or
+repack. Keep the file and link on hold if any step fails or cannot be verified.
+
+- [ ] Start a clean Ubuntu 24.04 desktop VM with a fresh user profile. Verify that
+      the system has no `yt-dlp`, Deno or `libva` libraries (including
+      `libva-wayland.so.2`). Save the environment and dependency checks.
+- [ ] Launch the AppImage itself. Use **Open URL** in the player to open a public
+      YouTube watch URL for a video with motion and sound. Record the URL and
+      AppImage SHA-256.
+- [ ] Confirm that the picture advances and audio plays from the player during the
+      same interval. Save two distinct, time-stamped frames and evidence of audio
+      output. A moving playback counter alone is insufficient.
+
+The Debian container checks below run separately. They do not cover the live
+YouTube playback failure reported on 2026-12-12 at 20:48.
+
+### Debian release checks
+
 Before a Beta or Stable move, run the whole Linux smoke set against the AppImage that will be
 published, from a checkout of the AppImage's source SHA:
 

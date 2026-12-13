@@ -55,10 +55,7 @@ extension VerifyRun {
             try await checkUnityReset()
         case .openStall:
             app.play(try source("stall.mp4"))
-            try await wait("HTTP source shows a loading surface") {
-                if case .progress = self.app.statusLayer.display { return true }
-                return false
-            }
+            try await wait("HTTP source shows a loading surface") { self.showsOpening }
         case .releaseStall:
             try await tellFixture("release-stall")
             try await wait("released stream is playing with video and clear status") {
@@ -333,12 +330,18 @@ extension VerifyRun {
         }
     }
 
+    /// An opening source shows the spinner line, or, for a URL the session
+    /// resolves first, the URL-opening card with its step and Cancel.
+    private var showsOpening: Bool {
+        switch app.statusLayer.display {
+        case .progress, .urlOpening: return true
+        default: return false
+        }
+    }
+
     private func checkStale() async throws {
         app.play(try source("stale.mp4"))
-        try await wait("second stalled source is opening") {
-            if case .progress = self.app.statusLayer.display { return true }
-            return false
-        }
+        try await wait("second stalled source is opening") { self.showsOpening }
         app.application(NSApp, open: [options.fixture])
         try await tellFixture("release-stale")
         try await wait("late HTTP failure did not cover the replacement source") {

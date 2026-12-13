@@ -422,6 +422,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .statusSurface(let surface)? = client?.query(.statusSurface) else { return nil }
             return surface
         }
+        statusLayer.onCancelUrlOpen = { [weak client] requestId in
+            _ = client?.dispatch(.cancelUrlOpen(requestId: requestId))
+        }
         osc.dispatch = { [weak client] command in _ = client?.dispatch(command) }
         // The negative control leaves the real panel in place and disconnects only its subtitle feedback.
         osc.subtitleSession = verification?.controlDisablesClearance == true ? nil : client
@@ -844,7 +847,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if music.audioMetadata != nil { presented.video = nil }
         miniPlayer.sessionChanged(presented)
         windowBehaviour?.sessionChanged(presented, standardFrame: music.savedFrame)
-        video?.hasVideo = presented.source != nil && presented.video != nil && presented.status != .ended
+        video?.hasVideo = presented.presentsVideoFrame
         if snapshot.source == nil { upNext.hide() }
         refreshCommandPopover(batch)
         osc.sessionChanged(snapshot)
@@ -877,7 +880,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var errorShown: Bool {
         switch statusLayer.display {
         case .failure, .shellFailure: return true
-        case .clear, .progress: return false
+        case .clear, .progress, .urlOpening: return false
         }
     }
     /// The shell itself cannot play: no renderer, no session, the engine quit, or a

@@ -38,13 +38,44 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: @okp_bg;
         }
 
-        /* OK Player rounds its own windowed shell. The toplevel is undecorated,
-           so GTK draws no decoration node and contributes no radius of its own:
-           without this rule the window is square on every desktop, and where a
-           desktop rounds it compositor-side the square video plane below shows
-           through the rounding (#778). Maximized and fullscreen keep square
-           corners - GTK sets those style classes itself. Keep the radius equal
-           to SHELL_CORNER_RADIUS_PX. */
+        /* Keep shadow extents stable across focus changes. GTK excludes the
+           shadow from the Wayland window geometry and handles its outer rim. */
+        window.okp-framed-window.csd {
+            margin: 0;
+            padding: 0;
+            border: none;
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.12), 0 12px 26px rgba(0, 0, 0, 0.14);
+        }
+
+        window.okp-framed-window.csd:backdrop {
+            box-shadow: 0 3px 7px rgba(0, 0, 0, 0.08), 0 12px 26px rgba(0, 0, 0, 0.08);
+        }
+
+        window.okp-framed-window.csd.maximized,
+        window.okp-framed-window.csd.fullscreen,
+        window.okp-framed-window.csd.tiled,
+        window.okp-framed-window.csd.is-tiled {
+            box-shadow: none;
+        }
+
+        /* Draw over the content so even an opaque welcome surface cannot
+           cover the outline. Keep the radius in sync with the video mask. */
+        window.okp-framed-window:not(.maximized):not(.fullscreen):not(.tiled):not(.is-tiled) .okp-window-outline {
+            border-radius: 14px;
+            box-shadow: inset 0 0 0 1px alpha(@okp_light_border, 0.65);
+        }
+
+        /* Dialogs keep GTK's internal content and response layout. A CSS
+           border draws above the window background without wrapping them. */
+        window.okp-command-dialog:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-native-title.csd:not(.maximized):not(.fullscreen):not(.tiled) {
+            border: 1px solid alpha(@okp_light_border, 0.65);
+            border-radius: 14px;
+        }
+
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled),
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-settings-root,
+        window.okp-companion-window:not(.maximized):not(.fullscreen):not(.tiled) .okp-media-info-card,
         window.okp-player-window:not(.maximized):not(.fullscreen),
         window.okp-player-window:not(.maximized):not(.fullscreen) .okp-root {
             border-radius: 14px;
@@ -64,10 +95,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-player-window.okp-native-video.is-compact-mode,
         window.okp-player-window.okp-native-video.is-compact-mode .okp-root.okp-native-video {
             background: transparent;
-        }
-
-        window.okp-player-window.is-compact-mode {
-            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
         }
 
         .okp-window-chrome {
@@ -171,25 +198,32 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
         }
 
-        .okp-resize-edge-horizontal {
-            min-height: 6px;
+        /* Edges end at the corners. Their hit areas never overlap so
+           neither stacking order nor the direction of travel picks the axis. */
+        .okp-resize-n, .okp-resize-s {
+            min-height: 10px;
+            margin: 0 26px;
         }
-
-        .okp-resize-edge-vertical {
-            min-width: 6px;
+        .okp-resize-w, .okp-resize-e {
+            min-width: 10px;
+            margin: 26px 0;
         }
-
-        .okp-resize-corner {
+        .okp-resize-nw, .okp-resize-ne, .okp-resize-sw, .okp-resize-se {
+            min-width: 26px;
+            min-height: 26px;
+        }
+        .okp-resize-n.is-compact, .okp-resize-s.is-compact {
+            min-height: 8px;
+            margin: 0 16px;
+        }
+        .okp-resize-w.is-compact, .okp-resize-e.is-compact {
+            min-width: 8px;
+            margin: 16px 0;
+        }
+        .okp-resize-nw.is-compact, .okp-resize-ne.is-compact,
+        .okp-resize-sw.is-compact, .okp-resize-se.is-compact {
             min-width: 16px;
             min-height: 16px;
-        }
-
-        .okp-resize-edge-horizontal.is-compact {
-            min-height: 8px;
-        }
-
-        .okp-resize-edge-vertical.is-compact {
-            min-width: 8px;
         }
 
         .okp-video-plane {
@@ -680,7 +714,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-idle-canvas {
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
         }
 
         .okp-idle-canvas.is-light {
@@ -739,7 +773,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-welcome-brand-tile { margin-bottom: 13px; }
 
         .okp-first-run-title {
-            font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 17px;
             font-weight: 600;
         }
@@ -817,7 +851,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-welcome-recents-title {
-            font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 30px;
             font-weight: 600;
             letter-spacing: 0;
@@ -1056,7 +1090,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .is-dark button.okp-history-back-button { background: rgba(255, 255, 255, 0.055); color: #ffffff; }
 
         .okp-history-title {
-            font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 30px;
             font-weight: 600;
             letter-spacing: 0;
@@ -1771,14 +1805,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-update-action-title {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 13px;
             font-weight: 600;
         }
 
         .okp-update-action-detail {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
         }
 
@@ -1787,7 +1821,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
            obvious where the block a user has to copy begins and ends. */
         .okp-update-setup-commands {
             color: rgba(0, 0, 0, 0.72);
-            font-family: 'Cascadia Mono', 'Consolas', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 11px;
             padding: 8px 10px;
             margin-top: 4px;
@@ -1802,7 +1836,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: none;
             background: @okp_light_accent;
             color: @okp_light_on_accent;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
             box-shadow: none;
@@ -3141,8 +3175,8 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-companion-window,
         window.okp-companion-window > contents {
             background: transparent;
-            box-shadow: none;
             border: none;
+            border-radius: 0;
         }
 
         .okp-companion-resize-zone {
@@ -3152,9 +3186,9 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-media-info-card {
             background: @okp_light_canvas;
             color: @okp_light_text;
-            border: 1px solid rgba(0, 0, 0, 0.08);
-            border-radius: 11px;
-            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
         }
 
         .okp-media-info-header {
@@ -3173,7 +3207,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-media-info-title {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 17px;
             font-weight: 600;
         }
@@ -3181,7 +3215,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-media-info-subtitle,
         .okp-media-info-path {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 12px;
             font-weight: 400;
         }
@@ -3221,7 +3255,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
             box-shadow: none;
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 500;
         }
@@ -3288,14 +3322,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-media-info-card .okp-info-label {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 400;
         }
 
         .okp-media-info-card .okp-info-value {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 500;
             font-feature-settings: 'tnum';
@@ -3322,7 +3356,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-media-info-card .okp-info-track-kind {
             min-width: 34px;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 10px;
             font-weight: 500;
         }
@@ -3335,7 +3369,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-media-info-empty {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
         }
 
@@ -3355,7 +3389,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             padding: 0 14px;
             border-radius: 7px;
             box-shadow: none;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
@@ -3397,10 +3431,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-media-info-window.is-dark .okp-media-info-scroller > viewport {
             background: @okp_dark_surface;
             color: rgba(255, 255, 255, 0.94);
-        }
-
-        window.okp-media-info-window.is-dark .okp-media-info-card {
-            border-color: rgba(255, 255, 255, 0.10);
         }
 
         window.okp-media-info-window.is-dark .okp-media-info-header,
@@ -3478,7 +3508,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         window.okp-command-dialog {
             background: @okp_dark_surface;
             color: rgba(255, 255, 255, 0.9);
-            border-radius: 8px;
+            border-radius: 0;
         }
 
         window.okp-command-dialog > contents {
@@ -3523,7 +3553,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         window.okp-command-dialog .okp-info-label {
             color: rgba(255, 255, 255, 0.62);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 500;
         }
@@ -3611,7 +3641,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-settings-titlebar-label {
             color: rgba(0, 0, 0, 0.70);
-            font-family: 'Segoe UI Variable Text', 'Noto Sans', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 600;
         }
@@ -3639,7 +3669,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.09);
             box-shadow: none;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 400;
         }
@@ -3679,14 +3709,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-settings-search-result-label {
             color: inherit;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
             font-weight: 600;
         }
 
         .okp-settings-search-result-page {
             color: rgba(0, 0, 0, 0.45);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 10.5px;
             font-weight: 400;
         }
@@ -3700,7 +3730,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid @okp_light_border_subtle;
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
         }
 
@@ -3717,7 +3747,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
             box-shadow: none;
             color: rgba(0, 0, 0, 0.72);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 400;
         }
@@ -3821,7 +3851,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-about-wordmark {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 30px;
             letter-spacing: 0;
         }
@@ -3843,7 +3873,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 6px;
             background: @okp_light_surface_raised;
             color: @okp_light_text;
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 11.5px;
             font-weight: 600;
             font-feature-settings: 'tnum';
@@ -3854,7 +3884,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 6px;
             background: alpha(@okp_light_accent, 0.12);
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 10px;
             font-weight: 600;
             letter-spacing: 0;
@@ -3864,7 +3894,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-about-tagline {
             margin-top: 11px;
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 13px;
             font-weight: 400;
         }
@@ -3872,7 +3902,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-about-byline {
             margin-top: 3px;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
             font-weight: 400;
         }
@@ -3892,7 +3922,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-about-card-title {
             margin-bottom: 13px;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11px;
             font-weight: 600;
             letter-spacing: 0;
@@ -3904,14 +3934,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-about-row-label {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 400;
         }
 
         .okp-about-row-detail {
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
             font-weight: 400;
         }
@@ -3924,11 +3954,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-about-row-value {
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
         }
 
         .okp-about-row-value-mono {
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 12px;
             font-feature-settings: 'tnum';
         }
@@ -3942,7 +3972,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 5px;
             background: rgba(0, 0, 0, 0.05);
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 8.5px;
             font-weight: 600;
             letter-spacing: 0;
@@ -3961,7 +3991,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.06);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
@@ -3979,7 +4009,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.06);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 400;
         }
@@ -4021,14 +4051,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
             box-shadow: none;
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
 
         .okp-about-link-arrow {
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
@@ -4037,14 +4067,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-width: 3px;
             min-height: 24px;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 8px;
             font-weight: 600;
         }
 
         .okp-update-status {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
         }
 
@@ -4060,7 +4090,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             padding: 10px;
             background: @okp_light_surface;
             color: @okp_light_text;
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 12px;
             font-weight: 500;
             caret-color: @okp_light_accent;
@@ -4090,7 +4120,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 999px;
             background: alpha(@okp_light_accent, 0.12);
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11px;
             font-weight: 600;
         }
@@ -4099,7 +4129,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             min-width: 74px;
             padding: 4px 8px;
             border-radius: 999px;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11px;
             font-weight: 600;
         }
@@ -4129,7 +4159,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-info-section-title {
             margin-bottom: 10px;
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11px;
             font-weight: 600;
             letter-spacing: 0;
@@ -4141,14 +4171,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-info-label {
             color: rgba(0, 0, 0, 0.50);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 400;
         }
 
         .okp-info-value {
             color: @okp_light_text;
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 12px;
             font-weight: 500;
             font-feature-settings: 'tnum';
@@ -4170,7 +4200,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-settings-hint {
             margin-top: 6px;
             color: rgba(0, 0, 0, 0.46);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
             font-weight: 400;
         }
@@ -4195,14 +4225,14 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-shortcut-action-title {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 500;
         }
 
         .okp-shortcut-action-id {
             color: rgba(0, 0, 0, 0.40);
-            font-family: 'Cascadia Code', 'Cascadia Mono', monospace;
+            font-family: 'JetBrains Mono', 'Cascadia Mono', monospace;
             font-size: 10.5px;
             font-feature-settings: 'tnum';
         }
@@ -4212,7 +4242,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 5px;
             background: alpha(@okp_light_accent, 0.12);
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 8.5px;
             font-weight: 600;
         }
@@ -4257,7 +4287,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-shortcut-chip-label {
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
             font-weight: 600;
             font-feature-settings: 'tnum';
@@ -4272,7 +4302,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid transparent;
             box-shadow: none;
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
@@ -4313,7 +4343,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.06);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
         }
 
@@ -4330,7 +4360,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.06);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
         }
 
@@ -4378,7 +4408,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-empty-state-text {
             color: rgba(0, 0, 0, 0.46);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 400;
         }
@@ -4391,7 +4421,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.04);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 400;
         }
@@ -4422,7 +4452,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-info-track-kind {
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11px;
             font-weight: 600;
             letter-spacing: 0;
@@ -4430,7 +4460,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-info-track-title {
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12.5px;
             font-weight: 600;
         }
@@ -4440,7 +4470,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 5px;
             background: alpha(@okp_light_accent, 0.12);
             color: @okp_light_link;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 8.5px;
             font-weight: 600;
             letter-spacing: 0;
@@ -4448,7 +4478,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-info-track-detail {
             color: rgba(0, 0, 0, 0.48);
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 11.5px;
         }
 
@@ -4461,7 +4491,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: 1px solid rgba(0, 0, 0, 0.06);
             box-shadow: none;
             color: @okp_light_text;
-            font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }
@@ -4485,7 +4515,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: transparent;
             box-shadow: none;
             color: rgba(0, 0, 0, 0.54);
-            font-family: 'Segoe UI Variable Text', 'Noto Sans', sans-serif;
+            font-family: 'Noto Sans', 'Inter', 'Cantarell', sans-serif;
             font-size: 12px;
             font-weight: 600;
         }

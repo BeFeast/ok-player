@@ -128,8 +128,7 @@ pub(crate) fn open_url_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Open", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Accept);
@@ -235,8 +234,7 @@ pub(crate) fn open_go_to_time_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Go", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Accept);
@@ -337,8 +335,7 @@ pub(crate) fn open_clear_history_dialog(
         .transient_for(parent)
         .modal(true)
         .build();
-    dialog.set_decorated(false);
-    dialog.add_css_class("okp-command-dialog");
+    window_frame::command(&dialog);
     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
     dialog.add_button("Clear", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Cancel);
@@ -390,7 +387,7 @@ pub(crate) fn open_subtitle_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.add_filter(&subtitle_file_filter());
     dialog.add_filter(&all_files_filter());
 
@@ -422,7 +419,7 @@ pub(crate) fn open_playlist_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.add_filter(&playlist_file_filter());
     dialog.add_filter(&all_files_filter());
 
@@ -454,7 +451,7 @@ pub(crate) fn save_playlist_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.set_current_name("OK Player Playlist.m3u");
     dialog.add_filter(&playlist_file_filter());
     dialog.add_filter(&all_files_filter());
@@ -492,7 +489,7 @@ pub(crate) fn open_queue_media_dialog(
         ],
     );
     dialog.set_modal(true);
-    dialog.set_decorated(false);
+    window_frame::native_title(&dialog);
     dialog.set_select_multiple(true);
     dialog.add_filter(&media_file_filter());
     dialog.add_filter(&all_files_filter());

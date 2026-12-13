@@ -144,11 +144,8 @@ ACTION_CONTROLS = {
         {"settings_integration:limit_persistence"},
     ),
     "integration-replay-cache": (
-        "replay_cache_history_scope_swapped",
-        {
-            "integration_replay_cache:plain_reopen_streams",
-            "integration_replay_cache:cached_hit_and_coverage",
-        },
+        "replay_cache_cleared_before_reopen",
+        {"integration_replay_cache:plain_reopen_plays_copy"},
     ),
     "capture-clean-and-subtitled": (
         "screenshot_subtitles_omitted",

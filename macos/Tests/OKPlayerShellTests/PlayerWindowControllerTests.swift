@@ -120,6 +120,78 @@ final class PlayerWindowControllerTests: XCTestCase {
 
     private var contentFrame: CGRect { window.contentRect(forFrameRect: window.frame) }
 
+    func testResizeCueFollowsNativeEdgesWithoutTakingClicks() throws {
+        let root = try XCTUnwrap(window.contentView)
+        root.layoutSubtreeIfNeeded()
+        let cue = try XCTUnwrap(root.subviews.compactMap { $0 as? WindowResizeHighlight }.first)
+        XCTAssertTrue(root.trackingAreas.contains { ($0.owner as? NSView) === cue })
+        let shadow = window.hasShadow
+        func hover(_ x: CGFloat, _ y: CGFloat) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: x, y: y),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+            cue.mouseMoved(with: event)
+        }
+        let w = root.bounds.width, h = root.bounds.height
+        XCTAssertTrue(cue.isHidden)
+        for x in [2, w / 2, w - 2] {
+            for y in [2, h / 2, h - 2] {
+                try hover(x, y)
+                if x == w / 2 && y == h / 2 {
+                    XCTAssertTrue(cue.isHidden)
+                } else {
+                    XCTAssertFalse(cue.isHidden)
+                    XCTAssertTrue(cue.segment.contains(NSPoint(x: x, y: y)))
+                    XCTAssertNil(cue.hitTest(NSPoint(x: x, y: y)))
+                }
+            }
+        }
+        try hover(16, h - 15)
+        XCTAssertTrue(cue.isHidden)
+        try hover(3, h - 3)
+        XCTAssertEqual(cue.segment, NSRect(x: 0, y: h - 26, width: 26, height: 26))
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        XCTAssertTrue(cue.isHidden)
+        window.flagged = true
+        try hover(1, h / 2)
+        XCTAssertTrue(cue.isHidden)
+        window.flagged = false
+        window.isMiniPlayer = true
+        try hover(1, h / 2)
+        XCTAssertTrue(cue.isHidden)
+        XCTAssertEqual(window.hasShadow, shadow)
+    }
+
+    func testWebSourceUsesARealTitleOrTheAppNameOnly() {
+        let source = MediaSource(kind: .url, location: "https:///watch?clip=1")
+        // The opening path assigns the native window title before the first snapshot.
+        window.title = OpenNotice.windowTitle(loaded: source)
+        XCTAssertEqual(window.title, "OK Player")
+        var state = SessionSnapshot(status: .opening, source: source)
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "OK Player")
+        state.status = .ended
+        state.endReason = .error
+        for title in ["Untitled media", "  ", source.location, "https:///alternate"] {
+            state.title = title
+            controller.sessionChanged(state)
+            XCTAssertEqual(controller.titleChrome.title, "OK Player")
+            XCTAssertEqual(window.title, "OK Player")
+        }
+        state.title = "Winter tide"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "Winter tide")
+        XCTAssertEqual(window.title, "Winter tide — OK Player")
+        state.title = "https:///watch Live performance"
+        controller.sessionChanged(state)
+        XCTAssertEqual(controller.titleChrome.title, "https:///watch Live performance")
+        XCTAssertEqual(window.title, "https:///watch Live performance — OK Player")
+
+        controller.sessionChanged(SessionSnapshot(status: .opening,
+                                                  source: MediaSource(kind: .local, location: "film.mkv")))
+        XCTAssertEqual(window.title, "film.mkv — OK Player")
+    }
+
     func testExplicitFitSizesActualVideoAreaFromRotatedDimensions() {
         let workArea = CGRect(x: 0, y: 0, width: 1200, height: 950)
         controller.verificationWorkArea = workArea

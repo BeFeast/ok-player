@@ -333,6 +333,7 @@ wall
                     cookie_dir: self.cookie_dir(),
                     ..material
                 },
+                |_| {},
             )
         }
     }

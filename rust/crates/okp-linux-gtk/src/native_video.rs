@@ -35,6 +35,8 @@ unsafe extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut NativePlaneOpaque;
+    fn okp_wayland_video_parent(plane: *mut NativePlaneOpaque) -> *mut c_void;
+    fn okp_wayland_video_position(plane: *mut NativePlaneOpaque, x: i32, y: i32);
     fn okp_wayland_video_plane_destroy(plane: *mut NativePlaneOpaque);
     fn okp_wayland_video_plane_make_current(plane: *mut NativePlaneOpaque) -> bool;
     fn okp_wayland_video_plane_release_current(plane: *mut NativePlaneOpaque) -> bool;
@@ -227,7 +229,7 @@ impl NativeVideoPlane {
         })
         .ok_or_else(|| c_error(&error))?;
 
-        Ok(Arc::new(Self {
+        let plane = Arc::new(Self {
             pointer,
             width: AtomicI32::new(width),
             height: AtomicI32::new(height),
@@ -238,7 +240,30 @@ impl NativeVideoPlane {
             applied_buffer_width: AtomicI32::new(render_size.width),
             applied_buffer_height: AtomicI32::new(render_size.height),
             alive: AtomicBool::new(true),
-        }))
+        });
+        // The GTK content may stay the same size while the surface gains
+        // or loses its shadow. Follow the surface layout, including that case.
+        let position = |plane: &Self, native: &gtk::Native| {
+            let (x, y) = native.surface_transform();
+            // SAFETY: only the GTK thread touches the parent subsurface, and
+            // the live plane owns it until the last strong reference drops.
+            unsafe {
+                okp_wayland_video_position(
+                    plane.pointer.as_ptr(),
+                    x.round() as i32,
+                    y.round() as i32,
+                )
+            };
+        };
+        position(&plane, &native);
+        let weak = Arc::downgrade(&plane);
+        let native = native.downgrade();
+        surface.connect_layout(move |_, _, _| {
+            if let (Some(plane), Some(native)) = (weak.upgrade(), native.upgrade()) {
+                position(&plane, &native);
+            }
+        });
+        Ok(plane)
     }
 
     pub(crate) fn make_current(&self) -> bool {
@@ -365,6 +390,7 @@ impl NativeVideoPlane {
 
 pub(crate) fn wayland_dmabuf_target(
     widget: &impl IsA<gtk::Widget>,
+    plane: &Arc<NativeVideoPlane>,
 ) -> Result<okp_mpv::WaylandDmabufTarget, String> {
     use gtk::glib::translate::ToGlibPtr;
 
@@ -377,13 +403,17 @@ pub(crate) fn wayland_dmabuf_target(
         .and_then(|native| native.surface())
         .ok_or_else(|| "the GTK window has no realized GDK surface".to_owned())?;
     let get_wl_display = resolve_display_symbol(c"gdk_wayland_display_get_wl_display")?;
-    let get_wl_surface = resolve_surface_symbol(c"gdk_wayland_surface_get_wl_surface")?;
     let display_pointer = NonNull::new(unsafe { get_wl_display(display.to_glib_none().0) })
         .ok_or_else(|| "GDK returned a null wl_display".to_owned())?;
-    let surface_pointer = NonNull::new(unsafe { get_wl_surface(surface.to_glib_none().0) })
-        .ok_or_else(|| "GDK returned a null wl_surface".to_owned())?;
+    // SAFETY: keep both the GDK toplevel and its video parent alive for mpv.
+    let parent = NonNull::new(unsafe { okp_wayland_video_parent(plane.pointer.as_ptr()) })
+        .ok_or_else(|| "missing Wayland video parent".to_owned())?;
     Ok(unsafe {
-        okp_mpv::WaylandDmabufTarget::new(display_pointer, surface_pointer, (display, surface))
+        okp_mpv::WaylandDmabufTarget::new(
+            display_pointer,
+            parent,
+            (display, surface, Arc::clone(plane)),
+        )
     })
 }
 

@@ -550,6 +550,17 @@ fn drain_events(
                     lock(&shared.wayland_presentation_feedback).push(feedback);
                     continue;
                 }
+                if okp_core::open_trace::enabled()
+                    && let Some(message) = log_message(event)
+                {
+                    let level = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }
+                        .map_or(0, |entry| entry.log_level);
+                    okp_core::open_trace::mark(&format!("mpv log[{level}] {message}"));
+                    // Below warnings only the trace wants the line.
+                    if level > MPV_LOG_LEVEL_WARN {
+                        continue;
+                    }
+                }
                 if let Some(message) = log_message(event) {
                     {
                         let mut messages = lock(&shared.diagnostic_messages);
@@ -817,6 +828,9 @@ fn is_audio_graph_failure(message: &str) -> bool {
         || message.contains("parsing the filter graph failed")
         || message.contains("lavfi-complex")
 }
+
+/// libmpv's `MPV_LOG_LEVEL_WARN`; larger numbers are less severe.
+const MPV_LOG_LEVEL_WARN: libc::c_int = 30;
 
 fn log_message(event: &ffi::mpv_event) -> Option<String> {
     let message = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }?;

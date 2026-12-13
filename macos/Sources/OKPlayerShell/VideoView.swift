@@ -376,6 +376,14 @@ private final class FrameLinkTarget: NSObject {
     }
 }
 
+extension SessionSnapshot {
+    /// Whether the video surface shows this source's frames. While a source
+    /// opens, the layer still holds the last frame of the one before it.
+    var presentsVideoFrame: Bool {
+        source != nil && video != nil && status != .ended && status != .opening
+    }
+}
+
 /// The video surface: a layer-hosting view over a `VideoLayer`, with the display
 /// link that paces its drawing.
 final class VideoView: NSView {

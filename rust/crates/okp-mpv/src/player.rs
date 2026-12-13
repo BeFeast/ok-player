@@ -1625,7 +1625,13 @@ impl Mpv {
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
         }
-        let warning_level = CString::new("warn").expect("static log level has no nul");
+        // The open trace also wants libmpv's verbose stream and network lines.
+        let level = if okp_core::open_trace::enabled() {
+            "v"
+        } else {
+            "warn"
+        };
+        let warning_level = CString::new(level).expect("static log level has no nul");
         check(unsafe {
             ffi::mpv_request_log_messages(self.handle.as_ptr(), warning_level.as_ptr())
         })?;
@@ -1802,6 +1808,66 @@ impl Mpv {
             .as_ref()
             .map(EventPump::chapters)
             .unwrap_or_default()
+    }
+
+    /// Replace the chapter list of the loaded media without reopening it.
+    pub fn set_chapters(&self, chapters: &[(f64, Option<&str>)]) -> Result<(), MpvError> {
+        let titles: Vec<_> = chapters
+            .iter()
+            .map(|(_, title)| CString::new(title.unwrap_or_default()))
+            .collect::<Result<_, _>>()?;
+        let mut entries: Vec<_> = chapters
+            .iter()
+            .zip(&titles)
+            .map(|((seconds, _), title)| {
+                [
+                    ffi::mpv_node {
+                        value: ffi::mpv_node_value { double_: *seconds },
+                        format: ffi::MPV_FORMAT_DOUBLE,
+                    },
+                    ffi::mpv_node {
+                        value: ffi::mpv_node_value {
+                            string: title.as_ptr().cast_mut(),
+                        },
+                        format: ffi::MPV_FORMAT_STRING,
+                    },
+                ]
+            })
+            .collect();
+        let mut keys = [c"time".as_ptr().cast_mut(), c"title".as_ptr().cast_mut()];
+        let mut maps: Vec<_> = entries
+            .iter_mut()
+            .map(|entry| ffi::mpv_node_list {
+                num: entry.len() as c_int,
+                values: entry.as_mut_ptr(),
+                keys: keys.as_mut_ptr(),
+            })
+            .collect();
+        let mut values: Vec<_> = maps
+            .iter_mut()
+            .map(|map| ffi::mpv_node {
+                value: ffi::mpv_node_value { list: map },
+                format: ffi::MPV_FORMAT_NODE_MAP,
+            })
+            .collect();
+        let mut list = ffi::mpv_node_list {
+            num: values.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut node = ffi::mpv_node {
+            value: ffi::mpv_node_value { list: &mut list },
+            format: ffi::MPV_FORMAT_NODE_ARRAY,
+        };
+        // SAFETY: all node lists and strings live through the synchronous call.
+        check(unsafe {
+            ffi::mpv_set_property(
+                self.handle.as_ptr(),
+                c"chapter-list".as_ptr(),
+                ffi::MPV_FORMAT_NODE,
+                (&mut node as *mut ffi::mpv_node).cast(),
+            )
+        })
     }
 
     pub fn observed_tracks(&self) -> Vec<Track> {

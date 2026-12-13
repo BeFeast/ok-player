@@ -58,6 +58,39 @@ final class StatusProtocolTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    func testUrlOpeningDecodesRecoveryStepsFromTheSessionProtocol() throws {
+        let json = #"""
+        {"url_opening":{"view":{
+          "progress":{"request_id":42,"step":{"resolve":{"access":"alternative_clients"}},
+                      "attempt":2,"max_attempts":4,"started_at_unix_ms":1000},
+          "label":"Trying another way…","elapsed_seconds":4,"highlight":true,
+          "title":"Video title","thumbnail_url":"https://i.ytimg.com/vi/fixture0001/mqdefault.jpg",
+          "cancel_label":"Cancel"
+        }}}
+        """#
+        let surface = try SessionJSON.makeDecoder().decode(StatusSurface.self, from: Data(json.utf8))
+        guard case .urlOpening(let view) = surface else {
+            return XCTFail("Expected the URL opening view")
+        }
+        XCTAssertEqual(view.progress.step, .resolve(access: .alternativeClients))
+        XCTAssertEqual(view.progress.requestId, 42)
+        XCTAssertEqual(view.progress.startedAtUnixMs, 1000)
+        XCTAssertEqual(view.elapsedSeconds, 4)
+        XCTAssertTrue(view.highlight)
+        XCTAssertEqual(view.title, "Video title")
+
+        let event = #"""
+        {"schema_version":1,"events":[{"url_open_progress":{"progress":{
+          "request_id":42,"step":{"opening_stream":{}},"attempt":null,
+          "max_attempts":null,"started_at_unix_ms":2000
+        }}}]}
+        """#
+        let batch = try SessionJSON.makeDecoder().decode(EventBatch.self, from: Data(event.utf8))
+        XCTAssertEqual(batch.events, [.urlOpenProgress(progress: UrlOpenProgress(
+            requestId: 42, step: .openingStream, attempt: nil, maxAttempts: nil, startedAtUnixMs: 2000
+        ))])
+    }
+
     func testEveryFailureEnumValueMatchesTheRustList() throws {
         let lists = try XCTUnwrap(JSONSerialization.jsonObject(with: GoldenFixtures.data("status/enums.json")) as? [String: [String]])
         XCTAssertEqual(lists, [

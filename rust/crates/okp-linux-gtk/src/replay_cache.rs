@@ -98,7 +98,7 @@ impl ReplayCacheRuntime {
     }
 
     /// The saved copy a History reopen of `source_url` plays; see
-    /// [`SessionReplayCache::history_replay`]. The setting and the private session are the
+    /// [`SessionReplayCache::open_replay`]. The setting and the private session are the
     /// shell's as of now, not of the last poll.
     pub(crate) fn history_replay(
         &mut self,
@@ -108,7 +108,7 @@ impl ReplayCacheRuntime {
         private_session: bool,
     ) -> Option<AcquiredReplay> {
         self.sync(enabled, private_session);
-        self.cache.history_replay(source_url, format_selector)
+        self.cache.open_replay(source_url, format_selector)
     }
 
     /// Drop the cached file the engine refused and stop re-caching that selection for the

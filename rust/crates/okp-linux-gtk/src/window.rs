@@ -200,6 +200,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         window.set_default_size(480, 270);
     }
     window.add_css_class("okp-player-window");
+    window_frame::custom_title(&window);
     apply_compact_accessibility_classes(&window);
     window.set_icon_name(Some(LINUX_ICON_NAME));
     let aspect_resize_state = AspectResizeState::new();
@@ -320,11 +321,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     }
     overlay.add_overlay(&update_surface);
     overlay.add_overlay(status_toast.widget());
-    let diagnostic_resize_handles = resize_handles.clone();
-    for resize_handle in resize_handles {
-        overlay.add_overlay(&resize_handle);
-    }
-    window.set_child(Some(&overlay));
+    install_resize_frame(&window, &overlay, &resize_handles);
+    let diagnostic_resize_handles = resize_handles;
     chrome.add_cursor_widget(&overlay);
     connect_chrome_activity(&overlay, Rc::clone(&chrome));
 
@@ -1566,43 +1564,8 @@ pub(crate) fn build_player_window_chrome(
     pin.add_css_class("okp-player-window-control");
     pin.add_css_class("okp-player-window-pin");
     pin.set_has_frame(false);
-    pin.set_tooltip_text(Some("Always on top"));
-    let pin_window = window.clone();
-    let pin_button = pin.clone();
-    let pin_toast = Rc::clone(&status_toast);
     let pinned = Rc::new(Cell::new(false));
-    let pin_state = Rc::clone(&pinned);
-    pin.connect_clicked(move |_| {
-        let enabled = !pin_state.get();
-        let result = set_window_always_on_top(&pin_window, enabled);
-        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-            // The refusal is the row's whole content on Wayland, and until now it lived
-            // only in a toast that no log carries.
-            eprintln!(
-                "interaction: always-on-top={} requested={}",
-                match result {
-                    AlwaysOnTopResult::Applied => "applied",
-                    AlwaysOnTopResult::Unavailable => "unavailable",
-                },
-                u8::from(enabled)
-            );
-        }
-        match result {
-            AlwaysOnTopResult::Applied => {
-                pin_state.set(enabled);
-                if enabled {
-                    pin_button.add_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Disable always on top"));
-                } else {
-                    pin_button.remove_css_class("is-selected");
-                    pin_button.set_tooltip_text(Some("Always on top"));
-                }
-            }
-            AlwaysOnTopResult::Unavailable => {
-                pin_toast.show("Always on top is unavailable on this desktop");
-            }
-        }
-    });
+    connect_window_pin(&pin, window, Rc::clone(&pinned), Rc::clone(&status_toast));
     transient_controls.append(&pin);
 
     let minimize = player_window_control(WindowControlKind::Minimize, "Minimize");
@@ -1894,6 +1857,7 @@ pub(crate) fn primary_pointer_down_on_x11(window: &gtk::ApplicationWindow) -> Op
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AlwaysOnTopBackend {
     X11Ewmh,
+    WaylandMenu,
     Unavailable,
 }
 
@@ -1903,12 +1867,86 @@ pub(crate) enum AlwaysOnTopResult {
     Unavailable,
 }
 
+pub(crate) const WAYLAND_PIN_HINT: &str = "Alt+Space → Always on Top";
+
 pub(crate) fn always_on_top_backend(display_type_name: &str) -> AlwaysOnTopBackend {
-    if display_type_name == "GdkX11Display" {
-        AlwaysOnTopBackend::X11Ewmh
-    } else {
-        AlwaysOnTopBackend::Unavailable
+    match display_type_name {
+        "GdkX11Display" => AlwaysOnTopBackend::X11Ewmh,
+        "GdkWaylandDisplay" => AlwaysOnTopBackend::WaylandMenu,
+        _ => AlwaysOnTopBackend::Unavailable,
     }
+}
+
+fn connect_window_pin(
+    pin: &gtk::Button,
+    window: &gtk::ApplicationWindow,
+    pinned: Rc<Cell<bool>>,
+    toast: Rc<StatusToast>,
+) {
+    let display = gtk::prelude::WidgetExt::display(window);
+    if always_on_top_backend(display.type_().name()) == AlwaysOnTopBackend::WaylandMenu {
+        // Mutter owns both the Above setting and its checkmark. Send the
+        // original input serial while the pointer or touch grab is valid.
+        pin.set_tooltip_text(Some("Choose Always on Top in the window menu"));
+        let press = gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(|gesture, _, _, _| {
+            let Some(event) = gesture.current_event() else {
+                return;
+            };
+            let Some(toplevel) = event.surface().and_downcast::<gdk::Toplevel>() else {
+                return;
+            };
+            if toplevel.show_window_menu(&event) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!("interaction: always-on-top=window-menu");
+                }
+            }
+        });
+        pin.add_controller(press);
+        // Keyboard and accessibility activations have no pointer serial.
+        pin.connect_clicked(move |_| {
+            toast.show(WAYLAND_PIN_HINT);
+        });
+        return;
+    }
+
+    pin.set_tooltip_text(Some("Always on top"));
+    let window = window.downgrade();
+    pin.connect_clicked(move |button| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        let enabled = !pinned.get();
+        let result = set_window_always_on_top(&window, enabled);
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!(
+                "interaction: always-on-top={} requested={}",
+                match result {
+                    AlwaysOnTopResult::Applied => "applied",
+                    AlwaysOnTopResult::Unavailable => "unavailable",
+                },
+                u8::from(enabled)
+            );
+        }
+        match result {
+            AlwaysOnTopResult::Applied => {
+                pinned.set(enabled);
+                if enabled {
+                    button.add_css_class("is-selected");
+                    button.set_tooltip_text(Some("Disable always on top"));
+                } else {
+                    button.remove_css_class("is-selected");
+                    button.set_tooltip_text(Some("Always on top"));
+                }
+            }
+            AlwaysOnTopResult::Unavailable => {
+                toast.show("Always on top is unavailable on this desktop");
+            }
+        }
+    });
 }
 
 /// Center the fitted window where X11 permits explicit toplevel positioning.
@@ -1995,15 +2033,13 @@ pub(crate) fn set_window_always_on_top(
 ) -> AlwaysOnTopResult {
     use gtk::glib::translate::ToGlibPtr;
 
-    let Some(display) = gdk::Display::default() else {
-        return AlwaysOnTopResult::Unavailable;
-    };
-    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
-        return AlwaysOnTopResult::Unavailable;
-    }
     let Some(surface) = window.surface() else {
         return AlwaysOnTopResult::Unavailable;
     };
+    let display = surface.display();
+    if always_on_top_backend(display.type_().name()) != AlwaysOnTopBackend::X11Ewmh {
+        return AlwaysOnTopResult::Unavailable;
+    }
 
     let state_name = c"_NET_WM_STATE";
     let above_name = c"_NET_WM_STATE_ABOVE";
@@ -2332,9 +2368,9 @@ fn aspect_resize_edge(edge: gdk::SurfaceEdge) -> aspect_resize::ResizeEdge {
 }
 
 /// Track the aggregate modifier mask so left and right Shift remain independent:
-/// releasing one key while the other is held leaves the lock active. The resize
-/// gesture remains app-owned, so modifier transitions and pointer updates share
-/// one deterministic core session.
+/// releasing one key while the other is held leaves the lock active. On X11
+/// and for Shift-initiated Wayland drags, modifier and pointer updates share
+/// one app-owned session.
 pub(crate) fn connect_aspect_resize_shift(
     window: &gtk::ApplicationWindow,
     state: &AspectResizeState,
@@ -2394,106 +2430,134 @@ fn apply_shift(state: &AspectResizeState, pressed: bool) {
     }
 }
 
+/// Clip the picture, not the grip targets at the rounded corners.
+pub(crate) fn install_resize_frame(
+    window: &gtk::ApplicationWindow,
+    content: &gtk::Overlay,
+    grips: &[gtk::Box],
+) {
+    let layer = gtk::Overlay::new();
+    window.set_overflow(gtk::Overflow::Visible);
+    content.set_overflow(gtk::Overflow::Hidden);
+    layer.set_child(Some(content));
+    window_frame::add_outline(&layer);
+    for grip in grips {
+        layer.add_overlay(grip);
+    }
+    // The handles must also stop intercepting clicks when the window fills
+    // the screen. The outline is hidden by the corresponding CSS rules.
+    for state in ["maximized", "fullscreened"] {
+        let grips = grips.to_vec();
+        window.connect_notify_local(Some(state), move |window, _| {
+            for grip in &grips {
+                grip.set_visible(!window.is_maximized() && !window.is_fullscreen());
+            }
+        });
+    }
+    window.set_child(Some(&layer));
+}
+
+// The corner is a full square except where its inner part would cover
+// a real control. Ask the content below it, since buttons can move, disappear
+// or switch sides with the desktop's window-control layout.
+mod resize_grip {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub(super) struct Grip;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Grip {
+        const NAME: &'static str = "OkpResizeGrip";
+        type Type = super::ResizeGrip;
+        type ParentType = gtk::Box;
+    }
+
+    impl ObjectImpl for Grip {}
+    impl BoxImpl for Grip {}
+
+    impl WidgetImpl for Grip {
+        fn contains(&self, x: f64, y: f64) -> bool {
+            let grip = self.obj();
+            let (w, h) = (f64::from(grip.width()), f64::from(grip.height()));
+            if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+                return false;
+            }
+            // Use half-open bounds even where GTK would include the right
+            // or bottom endpoint, shared with the next grip or the content.
+            if grip.halign() == gtk::Align::Fill || grip.valign() == gtk::Align::Fill {
+                return true;
+            }
+            let dx = if grip.halign() == gtk::Align::Start {
+                x
+            } else {
+                w - x
+            };
+            let dy = if grip.valign() == gtk::Align::Start {
+                y
+            } else {
+                h - y
+            };
+            if dx.min(dy) < 10.0 {
+                return true;
+            }
+            let Some(root) = grip.parent().and_downcast::<gtk::Overlay>() else {
+                return true;
+            };
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            let Some(content) = root.child() else {
+                return true;
+            };
+            let Some(p) = grip.compute_point(&content, &point) else {
+                return true;
+            };
+            !content
+                .pick(p.x().into(), p.y().into(), gtk::PickFlags::DEFAULT)
+                .is_some_and(|target| player_context_menu_target_is_interactive(&root, &target))
+        }
+    }
+}
+
+glib::wrapper! {
+    struct ResizeGrip(ObjectSubclass<resize_grip::Grip>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
 pub(crate) fn build_player_resize_handles(
     window: &gtk::ApplicationWindow,
     aspect_resize_state: &AspectResizeState,
 ) -> Vec<gtk::Box> {
+    use gtk::Align::{End, Fill, Start};
     let specs = [
         (
             gdk::SurfaceEdge::NorthWest,
-            gtk::Align::Start,
-            gtk::Align::Start,
-            16,
-            16,
+            Start,
+            Start,
             "nwse-resize",
-            "okp-resize-corner",
+            "nw",
         ),
-        (
-            gdk::SurfaceEdge::North,
-            gtk::Align::Fill,
-            gtk::Align::Start,
-            -1,
-            6,
-            "ns-resize",
-            "okp-resize-edge-horizontal",
-        ),
-        (
-            gdk::SurfaceEdge::NorthEast,
-            gtk::Align::End,
-            gtk::Align::Start,
-            16,
-            16,
-            "nesw-resize",
-            "okp-resize-corner",
-        ),
-        (
-            gdk::SurfaceEdge::West,
-            gtk::Align::Start,
-            gtk::Align::Fill,
-            6,
-            -1,
-            "ew-resize",
-            "okp-resize-edge-vertical",
-        ),
-        (
-            gdk::SurfaceEdge::East,
-            gtk::Align::End,
-            gtk::Align::Fill,
-            6,
-            -1,
-            "ew-resize",
-            "okp-resize-edge-vertical",
-        ),
-        (
-            gdk::SurfaceEdge::SouthWest,
-            gtk::Align::Start,
-            gtk::Align::End,
-            16,
-            16,
-            "nesw-resize",
-            "okp-resize-corner",
-        ),
-        (
-            gdk::SurfaceEdge::South,
-            gtk::Align::Fill,
-            gtk::Align::End,
-            -1,
-            6,
-            "ns-resize",
-            "okp-resize-edge-horizontal",
-        ),
-        (
-            gdk::SurfaceEdge::SouthEast,
-            gtk::Align::End,
-            gtk::Align::End,
-            16,
-            16,
-            "nwse-resize",
-            "okp-resize-corner",
-        ),
+        (gdk::SurfaceEdge::North, Fill, Start, "ns-resize", "n"),
+        (gdk::SurfaceEdge::NorthEast, End, Start, "nesw-resize", "ne"),
+        (gdk::SurfaceEdge::West, Start, Fill, "ew-resize", "w"),
+        (gdk::SurfaceEdge::East, End, Fill, "ew-resize", "e"),
+        (gdk::SurfaceEdge::SouthWest, Start, End, "nesw-resize", "sw"),
+        (gdk::SurfaceEdge::South, Fill, End, "ns-resize", "s"),
+        (gdk::SurfaceEdge::SouthEast, End, End, "nwse-resize", "se"),
     ];
-
     specs
         .into_iter()
-        .map(
-            |(edge, halign, valign, width, height, cursor, class_name)| {
-                let handle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                handle.add_css_class("okp-resize-handle");
-                handle.add_css_class(class_name);
-                handle.set_halign(halign);
-                handle.set_valign(valign);
-                handle.set_can_target(true);
-                handle.set_cursor_from_name(Some(cursor));
-                if width > 0 {
-                    handle.set_width_request(width);
-                }
-                if height > 0 {
-                    handle.set_height_request(height);
-                }
-                connect_player_window_resize(&handle, window, edge, aspect_resize_state);
-                handle
-            },
-        )
+        .map(|(edge, halign, valign, cursor, side)| {
+            let handle: gtk::Box = glib::Object::new::<ResizeGrip>().upcast();
+            handle.add_css_class("okp-resize-handle");
+            handle.add_css_class(&format!("okp-resize-{side}"));
+            handle.set_halign(halign);
+            handle.set_valign(valign);
+            handle.set_cursor_from_name(Some(cursor));
+            connect_player_window_resize(&handle, window, edge, aspect_resize_state);
+            handle
+        })
         .collect()
 }
 
@@ -2530,9 +2594,10 @@ pub(crate) fn connect_player_window_resize(
 ) {
     let gesture = gtk::GestureDrag::new();
     gesture.set_button(gdk::BUTTON_PRIMARY);
-    let resize_window = window.clone();
+    let resize_window = window.downgrade();
     let resize_state = aspect_resize_state.clone();
     gesture.connect_drag_begin(move |gesture, x, y| {
+        let Some(resize_window) = resize_window.upgrade() else { return; };
         let debug_resize = env::var_os("OKP_DEBUG_WINDOW_RESIZE").is_some();
         if debug_resize {
             eprintln!("resize drag begin edge={edge:?} local=({x:.1},{y:.1})");
@@ -2550,6 +2615,23 @@ pub(crate) fn connect_player_window_resize(
                 .current_event_state()
                 .contains(gdk::ModifierType::SHIFT_MASK),
         );
+        // Only the compositor can move the top or left origin on Wayland.
+        // Hand it the press while the seat's implicit grab is still valid.
+        // Shift-initiated drags keep the app's aspect-locked geometry.
+        clear_aspect_resize_session(&resize_state);
+        if !resize_state.shift_held.get()
+            && let Some(surface) = resize_window.surface()
+            && is_wayland_display(surface.display().type_().name())
+            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+            && let Some(device) = gesture.current_event_device()
+            && let Some(point) = current_event_surface_position(gesture)
+        {
+            toplevel.begin_resize(
+                edge, Some(&device), gesture.current_button() as i32,
+                point.x, point.y, gesture.current_event_time(),
+            );
+            return;
+        }
         let start_size = current_client_size(&resize_window);
         let start_position = current_player_position_on_x11(&resize_window);
         let max = aspect_resize::client_max_for_anchor(
@@ -2592,9 +2674,10 @@ pub(crate) fn connect_player_window_resize(
         }
     });
 
-    let update_window = window.clone();
+    let update_window = window.downgrade();
     let update_state = aspect_resize_state.clone();
     gesture.connect_drag_update(move |gesture, _offset_x, _offset_y| {
+        let Some(update_window) = update_window.upgrade() else { return; };
         apply_shift(
             &update_state,
             gesture

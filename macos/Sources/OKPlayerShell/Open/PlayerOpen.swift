@@ -55,6 +55,7 @@ extension PlayerApp {
             state: state,
             hostWindow: window,
             planURL: { [weak self] text in self?.planOpenURL(text) ?? .invalid(message: "Enter a valid stream URL") },
+            onCandidateChanged: { [weak self] url in _ = self?.client?.dispatch(.prefetchUrl(url: url)) },
             onOpen: { [weak self] url in self?.openURL(url) },
             onOpenLink: { [weak self] uri in _ = self?.handoffRouter.handleLink(uri, origin: .openUrl) }
         )

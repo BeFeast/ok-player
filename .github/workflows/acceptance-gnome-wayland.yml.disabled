@@ -26,7 +26,7 @@ on:
       rows:
         description: Comma-separated subset of the automated rows; empty means all of them
         required: false
-        default: gnome-file-chooser,wayland-clipboard,desktop-portal,wayland-compositor-fullscreen,wayland-double-click-fullscreen,wayland-always-on-top-unavailable,keyboard-focus-navigation
+        default: gnome-file-chooser,wayland-clipboard,desktop-portal,wayland-compositor-fullscreen,wayland-double-click-fullscreen,wayland-always-on-top-menu,keyboard-focus-navigation
         type: string
       negative_control:
         description: Withhold one row's stimulus so it must FAIL; proves the row can fail

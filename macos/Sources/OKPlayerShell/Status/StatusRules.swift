@@ -5,6 +5,7 @@ enum StatusDisplay: Equatable {
     case clear
     /// A spinner with a line under it: a source opening, or a cache stall.
     case progress(String)
+    case urlOpening(UrlOpenView)
     /// The session's failure card for the current source.
     case failure(FailureCard)
     /// A failure of the shell itself (no renderer, no session, the engine quit):
@@ -29,6 +30,7 @@ enum StatusRules {
         switch surface {
         case .clear: return .clear
         case .loading(let label), .buffering(_, let label): return .progress(label)
+        case .urlOpening(let view): return .urlOpening(view)
         case .failed(let card): return .failure(card)
         }
     }

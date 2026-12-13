@@ -581,7 +581,7 @@ fn start_native_mpv(
         );
         return;
     }
-    let dmabuf_target = wayland_dmabuf_target(area).ok();
+    let dmabuf_target = wayland_dmabuf_target(area, &plane).ok();
     let render_size = native_render_size(area.width(), area.height(), native_surface_scale(area));
     let Some(mut mpv) =
         create_configured_native_mpv(state, dmabuf_target, render_size, wayland_scale_units(area))

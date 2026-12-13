@@ -318,8 +318,7 @@ pub(crate) fn open_clip_export_dialog(
         .modal(true)
         .resizable(false)
         .build();
-    window.set_decorated(false);
-    window.add_css_class("okp-command-dialog");
+    window_frame::command(&window);
     window.add_css_class("okp-clip-export-dialog");
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);

@@ -1,0 +1,43 @@
+//! Frame the shell's toplevels without styling popovers or desktop portals.
+use super::*;
+
+/// The title and controls already live in the content. On Wayland a hidden
+/// titlebar enables GTK's CSD shadow allocation without adding a second row.
+/// On X11 leave the exterior shadow to the window manager.
+pub(crate) fn custom_title(window: &impl IsA<gtk::Window>) {
+    let window = window.as_ref();
+    window.add_css_class("okp-framed-window");
+    let wayland = is_wayland_display(gtk::prelude::WidgetExt::display(window).type_().name());
+    if wayland {
+        let title = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        title.set_visible(false);
+        window.set_titlebar(Some(&title));
+    }
+    window.set_decorated(wayland);
+}
+
+/// GTK can own the action buttons in the header, especially on file choosers.
+/// Never replace that header or move its response buttons into the content.
+pub(crate) fn native_title(window: &impl IsA<gtk::Window>) {
+    let window = window.as_ref();
+    window.add_css_class("okp-framed-window");
+    window.add_css_class("okp-native-title");
+}
+
+pub(crate) fn command(window: &impl IsA<gtk::Window>) {
+    let window = window.as_ref();
+    if window.titlebar().is_some() {
+        native_title(window);
+    } else {
+        custom_title(window);
+    }
+    window.add_css_class("okp-command-dialog");
+}
+
+/// Draw on top of opaque content. No layout space or input belongs to the line.
+pub(crate) fn add_outline(layer: &gtk::Overlay) {
+    let outline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    outline.add_css_class("okp-window-outline");
+    outline.set_can_target(false);
+    layer.add_overlay(&outline);
+}

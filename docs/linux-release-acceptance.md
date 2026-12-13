@@ -1,5 +1,9 @@
 # Linux release acceptance
 
+Before sharing any AppImage or its download link, complete the
+[Ubuntu 24.04 handoff checklist](linux-appimage.md#ubuntu-handoff-checklist)
+for that file, including private previews.
+
 Fedora has its own acceptance contract — stock vs RPM Fusion codecs, enforcing
 SELinux with AVC collection, Flatpak/RPM/COPR states, and virtual-GPU skip
 evidence — documented in [`fedora-acceptance.md`](fedora-acceptance.md). This
@@ -242,7 +246,7 @@ The encoded redlines include:
 | Playing idle | bottom chrome band fully clear after the canonical timeout |
 | Bright/dark fixtures | actual frame luminance plus visible OSC material |
 | Fullscreen | real `1280x900` X11 transition with titlebar and OSC fully clear at idle |
-| Always on top | selected pin plus actual `_NET_WM_STATE_ABOVE`; unsupported Wayland result remains operator-only |
+| Always on top | X11 shows a selected pin and sets `_NET_WM_STATE_ABOVE`. On GNOME Wayland select **Pin → Always on Top** and verify that the player stays above a focused second window until unchecked. |
 
 When canonical reference captures are available, name them identically to the implementation captures and create exact-size sheets:
 
@@ -298,7 +302,7 @@ a gesture had an effect:
 | `gnome-file-chooser` | the native chooser returns the selected file and the player demuxes it (a non-zero duration in history) |
 | `wayland-compositor-fullscreen` | the compositor's own fullscreen configure at the monitor size, plus a composited frame |
 | `wayland-double-click-fullscreen` | two double-clicks on the video plane drive two compositor transitions |
-| `wayland-always-on-top-unavailable` | the pin control, aimed from the reported geometry, reports the state as unavailable |
+| `wayland-always-on-top-menu` | Pin opens the GNOME window menu. The harness checks the menu request and keyboard grab. The compositor owns the checkmark and stacking order. |
 | `keyboard-focus-navigation` | the shell's focus trace shows Tab visiting distinct widgets and Shift+Tab walking back |
 
 `gnome-folder-chooser` and `wayland-drag-drop` stay operator-only: the folder action lives

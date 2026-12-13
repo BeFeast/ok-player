@@ -371,7 +371,11 @@ impl CompactMode {
         resize_player_window_on_x11(&self.window, size);
         self.aspect_lock_after
             .set(Some(Instant::now() + Duration::from_millis(500)));
-        if set_window_always_on_top(&self.window, true) == AlwaysOnTopResult::Unavailable {
+        let display = gtk::prelude::WidgetExt::display(&self.window);
+        if always_on_top_backend(display.type_().name()) == AlwaysOnTopBackend::WaylandMenu {
+            // Compact mode has no Pin button and no pointer grab to open the menu.
+            self.status_toast.show(WAYLAND_PIN_HINT);
+        } else if set_window_always_on_top(&self.window, true) == AlwaysOnTopResult::Unavailable {
             self.status_toast
                 .show("Always on top is unavailable on this desktop");
         }

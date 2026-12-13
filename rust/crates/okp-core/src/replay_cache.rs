@@ -636,6 +636,18 @@ impl ReplayCache {
     }
 }
 
+/// The address a saved replay of `url` is filed under: every URL shape of one
+/// YouTube video (`watch?v=`, `youtu.be/`, `/shorts/`, extra `pp=`/`si=`
+/// parameters) becomes `https://www.youtube.com/watch?v=<id>`, so whichever way
+/// the video is opened again finds the copy. Any other URL is its own key.
+#[must_use]
+pub fn replay_source_key(url: &str) -> String {
+    match crate::youtube_access::youtube_video_id(url) {
+        Some(id) => format!("https://www.youtube.com/watch?v={id}"),
+        None => url.to_owned(),
+    }
+}
+
 /// Whether `url` is eligible for direct HTTP(S) replay caching without `yt-dlp`.
 ///
 /// Accepts public, credential-free `http://` and `https://` media URLs that do
@@ -753,6 +765,22 @@ fn persist(inner: &Inner) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_url_shape_of_one_youtube_video_files_its_replay_under_one_key() {
+        let key = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        for shape in [
+            key,
+            "https://www.youtube.com/watch?v=Tai4Dh1suDY&pp=ygUFaGVsbG8%3D",
+            "https://youtu.be/Tai4Dh1suDY?si=abc",
+            "https://m.youtube.com/watch?v=Tai4Dh1suDY",
+            "https://www.youtube.com/shorts/Tai4Dh1suDY",
+        ] {
+            assert_eq!(replay_source_key(shape), key, "{shape}");
+        }
+        let other = "https://videos.example/watch/42?pp=1";
+        assert_eq!(replay_source_key(other), other);
+    }
     fn complete(cache: &ReplayCache, url: &str, id: u64, format: Option<&str>) -> PathBuf {
         let staging = cache
             .begin_download_for_format(url, DownloadJobId(id), format)

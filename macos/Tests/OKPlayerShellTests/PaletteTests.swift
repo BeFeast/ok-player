@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import OKPlayerShell
 
@@ -21,6 +22,67 @@ final class PaletteTests: XCTestCase {
         for role in PaletteRole.allCases {
             XCTAssertEqual(try resolved(role.color, in: .aqua), role.srgb.light, "\(role) in light")
             XCTAssertEqual(try resolved(role.color, in: .darkAqua), role.srgb.dark, "\(role) in dark")
+        }
+    }
+
+    override func record(_ issue: XCTIssue) {
+        super.record(issue)
+        if name.contains("testKaraokeMarker") {
+            print("::error::Karaoke contrast, line \(issue.sourceCodeContext.location?.lineNumber ?? 0) — \(issue.compactDescription)")
+        }
+    }
+
+    @MainActor
+    func testKaraokeMarkerRendersTextContrastOnCanvasInBothAppearances() throws {
+        func luminance(_ color: NSColor) -> Double {
+            func linear(_ component: CGFloat) -> Double {
+                let value = Double(component)
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(color.redComponent) + 0.7152 * linear(color.greenComponent)
+                + 0.0722 * linear(color.blueComponent)
+        }
+        @MainActor
+        func renderedContrast<Content: View>(_ content: Content, in scheme: ColorScheme) throws -> Double {
+            // The dynamic NSColor provider follows AppKit's drawing appearance.
+            // Set it as well as SwiftUI's scheme when drawing offscreen.
+            let appearance = try XCTUnwrap(NSAppearance(named: scheme == .light ? .aqua : .darkAqua))
+            var rendered: CGImage?
+            appearance.performAsCurrentDrawingAppearance {
+                let marker = content.padding(2).background(PaletteRole.canvas.swiftUI)
+                    .environment(\.colorScheme, scheme)
+                let renderer = ImageRenderer(content: marker)
+                renderer.scale = 3
+                rendered = renderer.cgImage
+            }
+            let image = NSBitmapImageRep(cgImage: try XCTUnwrap(rendered))
+            let canvas = luminance(try XCTUnwrap(image.colorAt(x: 1, y: 1)?.usingColorSpace(.sRGB)))
+            func contrast(_ ink: Double) -> Double { (max(canvas, ink) + 0.05) / (min(canvas, ink) + 0.05) }
+            // Look for solid ink inside a glyph, avoiding its antialiased edges.
+            var strongest = 1.0
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    if let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        strongest = max(strongest, contrast(luminance(pixel)))
+                    }
+                }
+            }
+            return strongest
+        }
+        // Compare like-for-like glyphs. The rasterized foreground of a 12 pt
+        // label can differ from the solid sRGB swatch, even at 3×.
+        let reference = HStack(spacing: 4) {
+            Image(systemName: "music.mic")
+            Text("Karaoke")
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(PaletteRole.text.swiftUI)
+        .fixedSize()
+        for scheme in [ColorScheme.light, .dark] {
+            let measured = try renderedContrast(KaraokeBadge(), in: scheme)
+            let expected = try renderedContrast(reference, in: scheme)
+            XCTAssertGreaterThanOrEqual(measured, 4.5, "\(scheme)")
+            XCTAssertEqual(measured, expected, accuracy: 0.5, "\(scheme)")
         }
     }
 
