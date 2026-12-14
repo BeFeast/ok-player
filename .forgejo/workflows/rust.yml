@@ -248,6 +248,18 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-window-geometry.sh
 
+      # A single click on the video toggles play/pause at once, and a
+      # double-click undoes it before toggling fullscreen (#1182). Verdicts come
+      # from the interaction log, the presentation log and X geometry, so no
+      # image tooling is needed.
+      - name: Playback and click timing probe verdicts
+        run: |
+          python3 -B scripts/tests/presentation-playback-probe.Tests.py
+          python3 -B scripts/tests/measure-linux-video-click.Tests.py
+
+      - name: Video click play/pause latency and double-click under a virtual display
+        run: ./scripts/smoke-linux-video-click.sh "$PWD/rust/target/debug/okp-linux-gtk"
+
       - name: Continue-watching shelf stays a grid under a virtual display
         run: ./scripts/smoke-linux-recents-shelf.sh
 

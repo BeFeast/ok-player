@@ -176,7 +176,10 @@ fn dri_probe_requires_an_openable_render_or_card_entry() {
 
 #[test]
 fn software_renderer_failure_reuses_the_in_player_error_surface() {
-    let state = Rc::new(RefCell::new(PlayerState::default()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        renderer_mode: LinuxRendererMode::FlatpakSoftwareNoDri,
+        ..PlayerState::default()
+    }));
 
     fail_software_renderer(&state, "software renderer test failure");
 
@@ -293,6 +296,22 @@ fn floating_volume_control_keeps_a_fixed_osc_footprint() {
 }
 
 #[test]
+fn volume_fill_ends_at_the_thumb_centre_gtk_places() {
+    // GtkRange places a 14px thumb at (122 - 14) * fraction, so its centre runs 7..115;
+    // the drawn fill must end there, not on the bare 3..119 rail (#1183).
+    let width = f64::from(VOLUME_TRACK_WIDTH);
+    let thumb = f64::from(VOLUME_THUMB_SIZE);
+    for level in [0.0, 13.0, 64.0, 100.0, 124.0, 130.0] {
+        let gtk_centre = (width - thumb) * (level / okp_core::volume::MAX_VOLUME) + thumb / 2.0;
+        let fill = volume_fill_end(width, okp_core::volume::VolumeState::new(level));
+        assert!(
+            (fill - gtk_centre).abs() < 1e-9,
+            "level {level}: {fill} vs {gtk_centre}"
+        );
+    }
+}
+
+#[test]
 fn timeline_layers_share_one_vertical_center_at_normal_and_live_widths() {
     for width in [300, 900] {
         let geometry = timeline_geometry(width, TIMELINE_HEIGHT, 0.25, 0.70);
@@ -323,7 +342,8 @@ fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     }
 
     let controls = include_str!("controls.rs");
-    assert!(controls.contains("VolumeState::unity_fraction()"));
+    // The unity marker sits on the thumb-centre geometry the pointer maps through.
+    assert!(controls.contains("x_for_level(volume::UNITY_VOLUME)"));
 }
 
 #[test]
@@ -2821,6 +2841,176 @@ fn recorded_make_default(
     })
     .expect("Make Default should succeed");
     (outcome, claimed)
+}
+
+#[test]
+fn portable_make_default_registers_and_launches_the_appimage() {
+    let (Some(xdg_mime), Some(gio)) = (find_executable("xdg-mime"), find_executable("gio")) else {
+        eprintln!("skipped: xdg-mime and GIO are required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-portable-default", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let applications = data.join("applications");
+    let entry = applications.join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    fs::write(
+        applications.join(OTHER_LINK_HANDLER),
+        "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/true %U\nMimeType=video/mp4;\n",
+    )
+    .unwrap();
+    fs::write(
+        mimeapps::user_mimeapps_path(&desktop.config()),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+
+    use std::os::unix::fs::PermissionsExt;
+    let appimage = desktop.path().join(r#"OK Player "$%\`.AppImage"#);
+    let output = desktop.path().join("media.out");
+    fs::write(
+        &appimage,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_media_desktop_entry(Some(&data), None, || {
+        media_desktop_launcher(Some(appimage.clone()), true, || {
+            panic!("use the outer AppImage")
+        })
+    })
+    .expect("register portable desktop entry");
+    assert!(entry.is_file());
+
+    let config = desktop.config();
+    let mut settings = desktop.settings();
+    apply_link_toggle(&config, &mut settings, false).unwrap();
+    let outcome = apply_make_default(Some(&config), &mut settings, |mime| {
+        xdg.claim_for_ok_player(mime)
+    })
+    .expect("claim media defaults");
+    assert_eq!(outcome.uri_scheme, UriSchemeClaim::Deferred);
+    assert_eq!(
+        count_default_key_media_mimes(&xdg),
+        LINUX_KEY_MEDIA_MIME_TYPES.len()
+    );
+    assert!(!xdg.names_ok_player(LINUX_URI_SCHEME_MIME));
+
+    // Use the distro's read-only MIME type database without exposing its application entries.
+    std::os::unix::fs::symlink("/usr/share/mime", desktop.path().join("system/mime")).unwrap();
+    let media = desktop.path().join("sample video.mp4");
+    fs::write(&media, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    let open = Command::new(&gio)
+        .args(["open", media.to_str().unwrap()])
+        .env_clear()
+        .envs(desktop.environment("GNOME"))
+        .output()
+        .unwrap();
+    assert!(
+        open.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(output).unwrap().trim_end(),
+        format!("1\n{}", media.display())
+    );
+
+    xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+}
+
+#[test]
+fn portable_default_survives_xdg_mime_executable_lookup_without_extract_mode() {
+    let Some(xdg_mime) = find_executable("xdg-mime") else {
+        eprintln!("skipped: xdg-mime is required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-default-launcher", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    // Without a system default the MIME fallback can choose our entry even
+    // when xdg-mime discards the user's explicit choice as non-executable.
+    fs::write(
+        desktop.path().join("system/mimeapps.list"),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    for file in ["Player.AppImage", "Player copy.AppImage"] {
+        let launcher = desktop.path().join(file);
+        std::os::unix::fs::symlink("/bin/true", &launcher).unwrap();
+        let existing = entry.is_file().then_some(entry.as_path());
+        ensure_media_desktop_entry(Some(&data), existing, || {
+            media_desktop_launcher(Some(launcher), false, || panic!("use the AppImage"))
+        })
+        .unwrap();
+        xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+        assert_eq!(
+            xdg.query_default("video/mp4").as_deref(),
+            Some(OTHER_LINK_HANDLER)
+        );
+        xdg.claim_for_ok_player("video/mp4")
+            .expect("xdg-mime must recognise the portable launcher's executable");
+    }
+}
+
+#[test]
+fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() {
+    let root = unique_temp_dir("okp-portable-move");
+    let data = root.path();
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    let launcher = |name| {
+        let path = data.join(name);
+        std::os::unix::fs::symlink("/bin/true", &path).unwrap();
+        path
+    };
+    let original = launcher("original.AppImage");
+    let moved = launcher("moved.AppImage");
+    ensure_media_desktop_entry(Some(data), None, || {
+        media_desktop_launcher(None, false, || Ok(original.clone()))
+    })
+    .unwrap();
+    assert!(
+        fs::read_to_string(&entry)
+            .unwrap()
+            .contains("original.AppImage")
+    );
+
+    ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(moved), false, || panic!("use the outer AppImage"))
+    })
+    .unwrap();
+    let updated = fs::read_to_string(&entry).unwrap();
+    assert!(updated.contains("moved.AppImage"));
+    assert!(!updated.contains("original.AppImage"));
+
+    let error = ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(data.join("missing.AppImage")), false, || {
+            panic!("broken AppImage")
+        })
+    })
+    .unwrap_err();
+    assert!(error.contains("Reopen OK Player"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), updated);
+
+    let installed = "[Desktop Entry]\nType=Application\nName=OK Player\nExec=ok-player %U\n";
+    fs::write(&entry, installed).unwrap();
+    ensure_media_desktop_entry(Some(data), Some(&entry), || panic!("reuse installed entry"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&entry).unwrap(), installed);
 }
 
 #[test]
@@ -8611,21 +8801,46 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
     use fullscreen_toggle::{FullscreenAction, FullscreenToggle};
     use video_click::Intent;
 
-    // Single click schedules the delayed play/pause and never toggles fullscreen.
+    // The press count still classifies a release the same way.
     assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-
-    // A double click cancels that pending single click before toggling, so the
-    // canvas never flashes a pause between the two presses.
     assert_eq!(
         video_click::release_intent(2),
         Intent::CancelPlayPauseAndToggleFullscreen
     );
 
+    // A single click toggles play/pause at once instead of waiting out the
+    // double-click interval (#1182) and never toggles fullscreen.
+    let mut arbiter = video_click::ClickArbiter::new();
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // The second click of a double-click undoes that toggle, so playback ends
+    // where it was, and toggles fullscreen.
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::UndoPlayPauseAndToggleFullscreen
+    );
+
     // A slow double click — two releases beyond the platform double-click window —
     // arrives as two independent single clicks (two play/pause), not a fullscreen
     // toggle. Both are honoured; neither is silently dropped.
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // A click that became a window drag is never undone by the next release.
+    arbiter.cancel();
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::ToggleFullscreen
+    );
 
     // A stationary double-click press stays under the move threshold, so the
     // second click still reaches the toggle instead of starting a window move.
@@ -8654,11 +8869,25 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
 }
 
 #[test]
+fn video_click_source_tracks_open_and_closed_media() {
+    let mut state = PlayerState {
+        source_generation: 7,
+        current_file: Some(PathBuf::from("movie.mkv")),
+        ..PlayerState::default()
+    };
+    assert_eq!(video_click_source(&state), Some(7));
+    state.current_file = None;
+    assert_eq!(video_click_source(&state), None);
+    state.source_generation += 1;
+    state.current_url = Some("https://example.com/video".to_owned());
+    assert_eq!(video_click_source(&state), Some(8));
+}
+
+#[test]
 fn fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state() {
-    // The double-click path routes through the intent policy, cancelling the
-    // pending single click before toggling.
+    // The double-click path routes through the click arbiter, undoing the
+    // first click's play/pause toggle before toggling fullscreen.
     let mpv_bridge = include_str!("mpv_bridge.rs");
-    assert!(mpv_bridge.contains("video_click::release_intent(press_count)"));
     assert!(mpv_bridge.contains("toggle_fullscreen(&click_window, &click_state)"));
 
     // The toggle resolves Enter/Leave from the eagerly flipped intent rather

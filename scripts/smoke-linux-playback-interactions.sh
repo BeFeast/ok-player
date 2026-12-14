@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-mpv interaction smoke for the canonical player canvas. It proves the
-# delayed single-click commit, double-click cancellation/fullscreen, clickable
+# immediate single-click commit (#1182), double-click undo/fullscreen, clickable
 # total/remaining label, always-on-top action, and gesture isolation from the
 # seek bar and side-panel control.
 set -euo pipefail
@@ -8,19 +8,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 IDLE_OSC_ASSERT="$ROOT/scripts/assert-linux-idle-osc-absent.sh"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop python3 ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR/media"
+
+# A dedicated two-minute video, alone in its folder so no subtitle or other
+# sidecar is picked up. The shared subtest.mkv has only 3 s of video, so it
+# ended long before the clicks below; the bright preview plane hides the
+# content either way.
+FIXTURE="$OUT_DIR/media/playback-interactions-120s.mkv"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
@@ -31,6 +36,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
+  "$ROOT/scripts/measure-linux-video-click.py" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
@@ -38,6 +44,7 @@ BINARY="$1"
 FIXTURE="$2"
 OUT_DIR="$3"
 IDLE_OSC_ASSERT="$4"
+CLICK_PROBE="$5"
 
 export GDK_BACKEND=x11
 export GTK_USE_PORTAL=0
@@ -71,9 +78,13 @@ window_id="$(xdotool search --name 'OK Player' | head -n1)"
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
 
-# A single canvas click commits after the desktop double-click interval. Paused
-# playback pins the OSC, so it remains visible well past the 2.5s idle timeout.
-xdotool mousemove --window "$window_id" 560 330 click 1
+# Use the same release-to-submit measurement as CI. The delivery time is
+# reported separately. Paused playback pins the OSC beyond its idle timeout.
+xdotool mousemove --window "$window_id" 560 330
+sleep 0.3
+timing="$(python3 -I "$CLICK_PROBE" "$OUT_DIR/app.log" "${OKP_CLICK_LATENCY_LIMIT_MS:-250}")"
+read -r _ single_click_latency_ms input_ms end_to_end_ms <<<"$timing"
+echo "$single_click_latency_ms" >"$OUT_DIR/single-click-latency-ms.txt"
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
 paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop 1088x80+16+582 -colorspace gray -format '%[fx:maxima]' info:)"
@@ -90,15 +101,15 @@ grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
   exit 1
 }
 
-# Seek and panel actions live above the GLArea. They must not schedule a video
-# click while remaining functional targets of their own.
-commits_before="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+# Seek and panel actions live above the GLArea. They must not reach the video
+# click handler while remaining functional targets of their own.
+commits_before="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 400 638 click 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
-commits_after="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+commits_after="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before" == "$commits_after" ]] || {
   echo "seek/panel interaction leaked into video click handling" >&2
   exit 1
@@ -114,9 +125,10 @@ awk -v value="$playing_bottom_mean" 'BEGIN { exit !(value > 0.80) }' || {
   exit 1
 }
 
-# Double-click must cancel its pending single-click and enter fullscreen without
-# a pause flash. A playing fullscreen surface still clears its OSC after idle.
+# The first click of a double-click toggles play/pause at once; the second one
+# undoes it and enters fullscreen, so playback ends where it was.
 commits_before_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+undos_before_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
 sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
@@ -128,8 +140,9 @@ fs_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
 }
 sleep 4
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-[[ "$commits_before_double" == "$commits_after_double" ]] || {
-  echo "double click committed the pending single click" >&2
+undos_after_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
+(( commits_after_double - commits_before_double == 1 && undos_after_double - undos_before_double == 1 )) || {
+  echo "double click did not undo exactly its own first-click toggle: commits=$((commits_after_double - commits_before_double)) undos=$((undos_after_double - undos_before_double))" >&2
   exit 1
 }
 grep -q 'interaction: video-double-click-fullscreen' "$OUT_DIR/app.log" || {
@@ -207,10 +220,13 @@ awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
   exit 1
 }
 
-scheduled="$(grep -c 'video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
+released="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 committed="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 printf '%s\n' \
-  "single_click_scheduled=$scheduled" \
+  "single_click_released=$released" \
+  "single_click_latency_ms=$single_click_latency_ms" \
+  "single_click_input_ms=$input_ms" \
+  "single_click_end_to_end_ms=$end_to_end_ms" \
   "single_click_committed=$committed" \
   "double_click_fullscreen=pass" \
   "repeated_double_click_cycles=pass" \

@@ -14,75 +14,7 @@ pub(crate) fn settings_integration_section(
     status.set_max_width_chars(58);
     status.set_wrap(true);
 
-    let desktop_detail = snapshot
-        .desktop_entry_path
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{LINUX_DESKTOP_ID} was not found in XDG application dirs"));
-    section.append(&integration_status_row(
-        "Desktop entry",
-        if snapshot.desktop_entry_path.is_some() {
-            "Installed"
-        } else {
-            "Missing"
-        },
-        &desktop_detail,
-        if snapshot.desktop_entry_path.is_some() {
-            IntegrationStatus::Good
-        } else {
-            IntegrationStatus::Bad
-        },
-    ));
-
-    let registered = snapshot.registered_key_mimes;
-    section.append(&integration_status_row(
-        "Media types",
-        &format!(
-            "{registered}/{} key types",
-            LINUX_KEY_MEDIA_MIME_TYPES.len()
-        ),
-        "Key audio/video MIME types advertised through the desktop entry.",
-        if registered == LINUX_KEY_MEDIA_MIME_TYPES.len() {
-            IntegrationStatus::Good
-        } else if registered > 0 {
-            IntegrationStatus::Warning
-        } else {
-            IntegrationStatus::Bad
-        },
-    ));
-
-    let (defaults_value, defaults_detail, defaults_status) = match snapshot.default_key_mimes {
-        Some(count) => {
-            let remaining = LINUX_KEY_MEDIA_MIME_TYPES.len().saturating_sub(count);
-            (
-                format!("{count}/{} key types", LINUX_KEY_MEDIA_MIME_TYPES.len()),
-                if remaining == 0 {
-                    "OK Player is the default handler for the checked key media types.".to_owned()
-                } else {
-                    format!("{remaining} checked key media types still point elsewhere.")
-                },
-                if remaining == 0 {
-                    IntegrationStatus::Good
-                } else if count > 0 {
-                    IntegrationStatus::Warning
-                } else {
-                    IntegrationStatus::Bad
-                },
-            )
-        }
-        None => (
-            "Unavailable".to_owned(),
-            "xdg-mime is not available, so default handlers cannot be checked.".to_owned(),
-            IntegrationStatus::Warning,
-        ),
-    };
-    let (defaults_row, defaults_value_label) = integration_status_row_with_value(
-        "Default app",
-        &defaults_value,
-        &defaults_detail,
-        defaults_status,
-    );
-    section.append(&defaults_row);
+    let desktop_row = DesktopIntegrationRows::new(&section, &snapshot);
 
     let scheme_row = UriSchemeRow::new(snapshot.uri_scheme);
     section.append(&scheme_row.row);
@@ -116,10 +48,9 @@ pub(crate) fn settings_integration_section(
 
     let make_default = gtk::Button::with_label("Make Default");
     make_default.add_css_class("okp-settings-button");
-    make_default
-        .set_sensitive(snapshot.xdg_mime_available && snapshot.desktop_entry_path.is_some());
+    make_default.set_sensitive(snapshot.xdg_mime_available);
+    make_default.set_tooltip_text(Some("Use Default Apps to choose another player later."));
     let make_default_status = status.clone();
-    let make_default_value = defaults_value_label.clone();
     let make_default_toast = Rc::clone(&status_toast);
     let make_default_state = Rc::clone(&state);
     let make_default_scheme_row = scheme_row.clone();
@@ -128,16 +59,6 @@ pub(crate) fn settings_integration_section(
         let result = make_default_for_user(&mut make_default_state.borrow_mut().settings);
         match result {
             Ok(outcome) => {
-                let count = outcome.key_media_types;
-                set_integration_state_pill(
-                    &make_default_value,
-                    &format!("{count}/{} key types", LINUX_KEY_MEDIA_MIME_TYPES.len()),
-                    if count == LINUX_KEY_MEDIA_MIME_TYPES.len() {
-                        IntegrationStatus::Good
-                    } else {
-                        IntegrationStatus::Warning
-                    },
-                );
                 make_default_status.set_text(&outcome.status());
                 make_default_toast.show(if outcome.settings_saved {
                     "Default media app updated"
@@ -150,7 +71,9 @@ pub(crate) fn settings_integration_section(
                 make_default_toast.show("Could not update defaults");
             }
         }
-        make_default_scheme_row.show(UriSchemeState::current());
+        let snapshot = LinuxIntegrationSnapshot::capture();
+        desktop_row.show(&snapshot);
+        make_default_scheme_row.show(snapshot.uri_scheme);
         button.set_sensitive(true);
     });
     primary.append(&make_default);
@@ -213,23 +136,84 @@ pub(crate) fn settings_integration_section(
     section
 }
 
+struct DesktopIntegrationRows {
+    desktop: (gtk::Label, gtk::Label),
+    media: (gtk::Label, gtk::Label),
+    defaults: (gtk::Label, gtk::Label),
+}
+
+impl DesktopIntegrationRows {
+    fn new(section: &gtk::Box, snapshot: &LinuxIntegrationSnapshot) -> Self {
+        let add_row = |label| {
+            let (row, value, detail) =
+                integration_status_row_parts(label, "", "", IntegrationStatus::Warning);
+            section.append(&row);
+            (value, detail)
+        };
+        let rows = Self {
+            desktop: add_row("Desktop entry"),
+            media: add_row("Media types"),
+            defaults: add_row("Default app"),
+        };
+        rows.show(snapshot);
+        rows
+    }
+
+    fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
+        let (desktop, detail) = &self.desktop;
+        if let Some(path) = &snapshot.desktop_entry_path {
+            set_integration_state_pill(desktop, "Installed", IntegrationStatus::Good);
+            detail.set_text(&path.to_string_lossy());
+        } else {
+            set_integration_state_pill(desktop, "Missing", IntegrationStatus::Bad);
+            detail.set_text("Make Default can create a desktop entry for this user.");
+        }
+
+        let total = LINUX_KEY_MEDIA_MIME_TYPES.len();
+        let show_count = |label: &gtk::Label, count| {
+            set_integration_state_pill(
+                label,
+                &format!("{count}/{total} key types"),
+                if count == total {
+                    IntegrationStatus::Good
+                } else if count > 0 {
+                    IntegrationStatus::Warning
+                } else {
+                    IntegrationStatus::Bad
+                },
+            );
+        };
+        show_count(&self.media.0, snapshot.registered_key_mimes);
+        self.media
+            .1
+            .set_text("Key audio/video MIME types advertised through the desktop entry.");
+
+        let (defaults, detail) = &self.defaults;
+        if let Some(count) = snapshot.default_key_mimes {
+            show_count(defaults, count);
+            if count == total {
+                detail
+                    .set_text("OK Player is the default handler for the checked key media types.");
+            } else {
+                detail.set_text(&format!(
+                    "{} checked key media types still point elsewhere.",
+                    total - count
+                ));
+            }
+        } else {
+            set_integration_state_pill(defaults, "Unavailable", IntegrationStatus::Warning);
+            detail.set_text("xdg-mime is not available, so default handlers cannot be checked.");
+        }
+    }
+}
+
 pub(crate) fn integration_status_row(
     label: &str,
     value: &str,
     detail: &str,
     status: IntegrationStatus,
 ) -> gtk::Box {
-    integration_status_row_with_value(label, value, detail, status).0
-}
-
-pub(crate) fn integration_status_row_with_value(
-    label: &str,
-    value: &str,
-    detail: &str,
-    status: IntegrationStatus,
-) -> (gtk::Box, gtk::Label) {
-    let (row, value, _detail) = integration_status_row_parts(label, value, detail, status);
-    (row, value)
+    integration_status_row_parts(label, value, detail, status).0
 }
 
 /// A status row plus its value pill and detail label, for rows whose text changes in place.
@@ -317,14 +301,10 @@ pub(crate) fn linux_desktop_entry_paths() -> Vec<PathBuf> {
 
 pub(crate) fn linux_application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        dirs.push(PathBuf::from(data_home));
-    } else if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".local/share"));
-    }
+    dirs.extend(user_data_home());
 
     if let Some(data_dirs) = env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
-        dirs.extend(env::split_paths(&data_dirs));
+        dirs.extend(env::split_paths(&data_dirs).filter(|path| path.is_absolute()));
     } else {
         dirs.push(PathBuf::from("/usr/local/share"));
         dirs.push(PathBuf::from("/usr/share"));
@@ -432,6 +412,17 @@ impl XdgMime {
         self.query_default(mime)
             .as_deref()
             .is_some_and(default_app_matches_ok_player)
+    }
+
+    pub(crate) fn claim_for_ok_player(&self, mime: &str) -> Result<(), String> {
+        self.set_default(LINUX_DESKTOP_ID, mime)?;
+        if self.names_ok_player(mime) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{mime} (the system still reports another default or no default)"
+            ))
+        }
     }
 
     /// `xdg-mime default <desktop_id> <mime>`.
@@ -889,17 +880,143 @@ pub(crate) fn apply_make_default(
     })
 }
 
-/// Make Default as the Settings button runs it: this user's config directory and the
-/// `xdg-mime` on `PATH`.
+const PACKAGED_DESKTOP_ENTRY: &str =
+    include_str!("../../../packaging/linux/com.befeast.okplayer.desktop");
+const GENERATED_DESKTOP_MARKER: &str = "X-OK-Player-Generated=true";
+
+pub(crate) struct MediaDesktopLauncher {
+    path: PathBuf,
+    extract_and_run: bool,
+}
+
+/// Create a launcher for a portable run, or update a launcher from an earlier run.
+/// Installed entries belong to their installer and keep their original Exec and metadata.
+pub(crate) fn ensure_media_desktop_entry(
+    data_home: Option<&Path>,
+    installed_entry: Option<&Path>,
+    resolve_launcher: impl FnOnce() -> Result<MediaDesktopLauncher, String>,
+) -> Result<(), String> {
+    let user_entry = data_home.map(|home| home.join("applications").join(LINUX_DESKTOP_ID));
+    let replacing = match installed_entry {
+        Some(path) if user_entry.as_deref() == Some(path) => {
+            let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+            if !metadata.is_file()
+                || !fs::read_to_string(path)
+                    .map_err(|error| error.to_string())?
+                    .lines()
+                    .any(|line| line == GENERATED_DESKTOP_MARKER)
+            {
+                return Ok(());
+            }
+            true
+        }
+        Some(_) => return Ok(()),
+        None => false,
+    };
+
+    let entry = user_entry.ok_or_else(|| "No XDG user data directory found".to_owned())?;
+    let launcher = resolve_launcher()?;
+    let argument = desktop_exec_argument(&launcher.path)?;
+    // xdg-mime checks the first word with command -v without removing quotes.
+    // GIO also checks it before expanding %% escapes. Keep the executable
+    // unquoted and pass the escaped absolute launcher path as one argument.
+    let command = if launcher.extract_and_run {
+        format!("env APPIMAGE_EXTRACT_AND_RUN=1 {argument}")
+    } else {
+        format!("env -- {argument}")
+    };
+    let contents = PACKAGED_DESKTOP_ENTRY
+        .replace("Exec=ok-player %U", &format!("Exec={command} %U"))
+        + GENERATED_DESKTOP_MARKER
+        + "\n";
+
+    let write = || -> std::io::Result<()> {
+        let dir = entry.parent().expect("desktop entry has a parent");
+        fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut temp, contents.as_bytes())?;
+        if replacing {
+            temp.persist(&entry)?;
+        } else {
+            temp.persist_noclobber(&entry)?;
+        }
+        Ok(())
+    };
+    write().map_err(|error| format!("Could not write the desktop entry: {error}"))
+}
+
+pub(crate) fn media_desktop_launcher(
+    appimage: Option<PathBuf>,
+    extract_and_run: bool,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<MediaDesktopLauncher, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let extract_and_run = appimage.is_some() && extract_and_run;
+    let launcher = match appimage {
+        Some(path) => path,
+        None => current_exe().map_err(|error| error.to_string())?,
+    };
+    if launcher.is_absolute()
+        && fs::metadata(&launcher)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return Ok(MediaDesktopLauncher {
+            path: launcher,
+            extract_and_run,
+        });
+    }
+    Err(
+        "The current launcher is no longer executable. Reopen OK Player from its current location."
+            .to_owned(),
+    )
+}
+
+fn desktop_exec_argument(path: &Path) -> Result<String, String> {
+    let path = path
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .ok_or_else(|| "The launcher path cannot be represented in a desktop entry".to_owned())?;
+    let mut argument = String::from("\"");
+    for ch in path.chars() {
+        // Desktop Entry value escaping is applied before Exec argument unquoting.
+        match ch {
+            '\\' => argument.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                argument.push_str(r"\\");
+                argument.push(ch);
+            }
+            '%' => argument.push_str("%%"),
+            _ => argument.push(ch),
+        }
+    }
+    argument.push('"');
+    Ok(argument)
+}
+
+/// Make Default as the Settings button runs it.
 fn make_default_for_user(
     settings: &mut settings::SettingsStore,
 ) -> Result<MakeDefaultOutcome, String> {
-    if linux_desktop_entry_path().is_none() {
-        return Err(format!("{LINUX_DESKTOP_ID} is not installed"));
-    }
     let xdg_mime = XdgMime::find().ok_or_else(|| "xdg-mime is not installed".to_owned())?;
+    let data_home = user_data_home();
+    let installed_entry = linux_desktop_entry_path();
+    ensure_media_desktop_entry(data_home.as_deref(), installed_entry.as_deref(), || {
+        media_desktop_launcher(
+            env::var_os("APPIMAGE").map(PathBuf::from),
+            env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some(),
+            env::current_exe,
+        )
+    })?;
+    if installed_entry.is_none()
+        && find_executable("update-desktop-database").is_some()
+        && let Err(error) = refresh_linux_desktop_database()
+    {
+        eprintln!("Could not refresh the desktop database: {error}");
+    }
+
     apply_make_default(mimeapps::user_config_home().as_deref(), settings, |mime| {
-        xdg_mime.set_default(LINUX_DESKTOP_ID, mime)
+        xdg_mime.claim_for_ok_player(mime)
     })
 }
 
@@ -943,7 +1060,7 @@ pub(crate) fn refresh_linux_desktop_database() -> Result<String, String> {
     for dir in linux_application_dirs()
         .into_iter()
         .filter(|dir| dir.is_dir())
-        .filter(|dir| dir.starts_with(user_data_home()))
+        .filter(|dir| user_data_home().is_some_and(|home| dir == &home.join("applications")))
     {
         attempted.push(dir.clone());
         match Command::new(&updater).arg(&dir).status() {
@@ -973,14 +1090,16 @@ pub(crate) fn refresh_linux_desktop_database() -> Result<String, String> {
     }
 }
 
-pub(crate) fn user_data_home() -> PathBuf {
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        PathBuf::from(data_home)
-    } else if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        PathBuf::from(home).join(".local/share")
-    } else {
-        env::temp_dir()
-    }
+pub(crate) fn user_data_home() -> Option<PathBuf> {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })
 }
 
 pub(crate) fn open_linux_default_apps_settings() -> Result<(), String> {

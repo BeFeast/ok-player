@@ -340,6 +340,7 @@ pub(crate) struct VolumeControl {
     preview_override: Rc<Cell<bool>>,
     exact_input_active: Rc<Cell<bool>>,
     exact_input_focused: Rc<Cell<bool>>,
+    pointer_drag: Rc<Cell<bool>>,
     animations_enabled: bool,
 }
 
@@ -476,6 +477,7 @@ impl VolumeControl {
             preview_override: Rc::new(Cell::new(false)),
             exact_input_active: Rc::new(Cell::new(false)),
             exact_input_focused: Rc::new(Cell::new(false)),
+            pointer_drag: Rc::new(Cell::new(false)),
             animations_enabled,
         };
         control.connect_events();
@@ -548,8 +550,14 @@ impl VolumeControl {
         });
         self.root.add_controller(reset_click);
 
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            self.connect_pointer_diagnostics();
+        }
+
         let clicked = self.clone();
         self.button.connect_clicked(move |_| clicked.toggle_mute());
+
+        self.connect_pointer_tracking();
 
         let changed = self.clone();
         self.scale.connect_change_value(move |_, _, value| {
@@ -651,6 +659,180 @@ impl VolumeControl {
             }
         });
         self.button.add_controller(keys);
+    }
+
+    /// Put the thumb centre under the pointer on press and keep it there while dragging.
+    ///
+    /// GtkRange's own pointer handling keeps the grab offset when the press lands on
+    /// the thumb away from its centre, scales motion down after a long press (its
+    /// fine-tune mode), and pages by 10% instead of jumping when the desktop turns
+    /// primary-button warping off, so the thumb drifted away from the cursor (#1183).
+    /// The capture-phase drag claims the sequence first and maps the pointer through
+    /// the same track geometry the fill is drawn with. Ctrl-click reset still wins: the
+    /// capsule's ancestor claims that press before this gesture sees it.
+    fn connect_pointer_tracking(&self) {
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+        let begin = self.clone();
+        drag.connect_drag_begin(move |gesture, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            begin.pointer_drag.set(true);
+            begin.cancel_close();
+            if !begin.scale.has_focus() {
+                begin.scale.grab_focus();
+            }
+            begin.apply_pointer(x, y);
+        });
+
+        let update = self.clone();
+        drag.connect_drag_update(move |gesture, dx, dy| {
+            if let Some((x, y)) = gesture.start_point() {
+                update.apply_pointer(x + dx, y + dy);
+            }
+        });
+
+        let end = self.clone();
+        drag.connect_drag_end(move |gesture, dx, dy| {
+            end.pointer_drag.set(false);
+            let inside = gesture.start_point().is_some_and(|(x, y)| {
+                let point = gtk::graphene::Point::new((x + dx) as f32, (y + dy) as f32);
+                end.scale
+                    .compute_point(&end.capsule, &point)
+                    .is_some_and(|p| end.capsule.contains(f64::from(p.x()), f64::from(p.y())))
+            });
+            if !inside {
+                end.schedule_close();
+            }
+        });
+
+        let cancel = self.clone();
+        drag.connect_cancel(move |_, _| cancel.pointer_drag.set(false));
+        self.scale.add_controller(drag);
+    }
+
+    /// Apply the level under a pointer given in scale coordinates.
+    fn apply_pointer(&self, x: f64, y: f64) {
+        let point = gtk::graphene::Point::new(x as f32, y as f32);
+        let Some(point) = self.scale.compute_point(&self.track, &point) else {
+            return;
+        };
+        let geometry = volume_track_geometry(f64::from(self.track.width()));
+        if let Some(level) = geometry.level_at(f64::from(point.x()))
+            && (level - self.model.get().level()).abs() > f64::EPSILON
+        {
+            self.set_level_from_ui(level);
+        }
+    }
+
+    /// Publish where the pointer, the GTK thumb and the drawn level fill sit on the
+    /// track after each pointer step, in track coordinates, so a harness can assert
+    /// that the thumb follows the cursor without reading pixels (#1183).
+    fn connect_pointer_diagnostics(&self) {
+        // Capture on the capsule, an ancestor of the scale, so the report sees every press,
+        // drag and release before GtkRange or the pointer drag claims the sequence.
+        let pointer = gtk::EventControllerLegacy::new();
+        pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let control = self.clone();
+        pointer.connect_event(move |_, event| {
+            let phase = match event.event_type() {
+                gdk::EventType::ButtonPress => "press",
+                gdk::EventType::ButtonRelease => "release",
+                gdk::EventType::MotionNotify
+                    if event
+                        .modifier_state()
+                        .contains(gdk::ModifierType::BUTTON1_MASK) =>
+                {
+                    "drag"
+                }
+                _ => return glib::Propagation::Proceed,
+            };
+            let x = control.track_x_of(event);
+            let control = control.clone();
+            // Report after GTK has laid the thumb out for this step.
+            glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                control.report_pointer_geometry(phase, x);
+            });
+            glib::Propagation::Proceed
+        });
+        self.capsule.add_controller(pointer);
+
+        // Where the capsule track sits in the parent window, so a harness can aim real
+        // pointer input at it: the capsule is a popup surface the window cannot see.
+        let control = self.clone();
+        self.popover.connect_map(move |_| {
+            let control = control.clone();
+            // After the open transition has settled.
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                control.report_track_origin();
+            });
+        });
+    }
+
+    fn report_track_origin(&self) {
+        let Some(native) = self.track.native() else {
+            return;
+        };
+        let Some(origin) = self.track.compute_point(
+            native.upcast_ref::<gtk::Widget>(),
+            &gtk::graphene::Point::new(0.0, 0.0),
+        ) else {
+            return;
+        };
+        let (surface_x, surface_y) = native.surface_transform();
+        let Some(popup) = native
+            .surface()
+            .and_then(|surface| surface.downcast::<gdk::Popup>().ok())
+        else {
+            return;
+        };
+        let (window_x, window_y) = self
+            .root
+            .native()
+            .map(|window| window.surface_transform())
+            .unwrap_or((0.0, 0.0));
+        let x = f64::from(popup.position_x()) + f64::from(origin.x()) + surface_x - window_x;
+        let y = f64::from(popup.position_y()) + f64::from(origin.y()) + surface_y - window_y;
+        eprintln!(
+            "interaction: volume-track window-x={x:.2} window-y={y:.2} width={} height={}",
+            self.track.width(),
+            self.track.height()
+        );
+    }
+
+    /// Pointer x of a capsule event in track coordinates.
+    fn track_x_of(&self, event: &gdk::Event) -> Option<f64> {
+        let (x, y) = event.position()?;
+        let native = self.track.native()?;
+        let (surface_x, surface_y) = native.surface_transform();
+        let point = gtk::graphene::Point::new((x - surface_x) as f32, (y - surface_y) as f32);
+        let point = native
+            .upcast_ref::<gtk::Widget>()
+            .compute_point(&self.track, &point)?;
+        Some(f64::from(point.x()))
+    }
+
+    fn report_pointer_geometry(&self, phase: &str, pointer: Option<f64>) {
+        let thumb = range_slider(&self.scale).and_then(|thumb| thumb.compute_bounds(&self.track));
+        let (Some(pointer), Some(bounds)) = (pointer, thumb) else {
+            eprintln!(
+                "interaction: volume-pointer-unresolved phase={phase} pointer={} thumb={}",
+                pointer.is_some(),
+                thumb.is_some()
+            );
+            return;
+        };
+        let thumb_center = f64::from(bounds.x() + bounds.width() / 2.0);
+        let model = self.model.get();
+        let fill_end = volume_fill_end(f64::from(self.track.width()), model);
+        eprintln!(
+            "interaction: volume-pointer phase={phase} pointer={pointer:.2} \
+             thumb-center={thumb_center:.2} fill-end={fill_end:.2} level={:.2} \
+             track-width={}",
+            model.level(),
+            self.track.width()
+        );
     }
 
     fn set_level_from_ui(&self, level: f64) {
@@ -787,7 +969,8 @@ impl VolumeControl {
     }
 
     fn schedule_close(&self) {
-        if self.preview_override.get() {
+        // A drag that leaves the capsule keeps it open until release.
+        if self.preview_override.get() || self.pointer_drag.get() {
             return;
         }
         self.cancel_close();
@@ -894,9 +1077,11 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
     cr.line_to(width - 3.0, y);
     let _ = cr.stroke();
 
-    let track_span = width - 6.0;
-    let level_end = 3.0 + track_span * state.teal_fraction();
-    if level_end > 3.0 {
+    // Fills end at the thumb centre, on the geometry the pointer maps through.
+    let geometry = volume_track_geometry(width);
+    let unity_x = geometry.x_for_level(volume::UNITY_VOLUME);
+    if state.level() > volume::MIN_VOLUME {
+        let level_end = geometry.x_for_level(state.level().min(volume::UNITY_VOLUME));
         let (red, green, blue) = palette::color(palette::Scheme::Dark, "accent").unit();
         cr.set_source_rgba(red, green, blue, if state.is_muted() { 0.38 } else { 1.0 });
         cr.move_to(3.0, y);
@@ -904,19 +1089,44 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
         let _ = cr.stroke();
     }
     if state.is_boosted() && !state.is_muted() {
-        let boost_start = 3.0 + track_span * volume::VolumeState::unity_fraction();
-        let boost_end = boost_start + track_span * state.boost_fraction();
         let (red, green, blue) = palette::color(palette::Scheme::Dark, "warning").unit();
         cr.set_source_rgb(red, green, blue);
-        cr.move_to(boost_start, y);
-        cr.line_to(boost_end, y);
+        cr.move_to(unity_x, y);
+        cr.line_to(volume_fill_end(width, state), y);
         let _ = cr.stroke();
     }
 
-    let marker_x = 3.0 + track_span * volume::VolumeState::unity_fraction();
+    let marker_x = unity_x;
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.50);
     cr.rectangle(marker_x - 1.0, 1.0, 2.0, f64::from(height - 2));
     let _ = cr.fill();
+}
+
+/// The capsule track the pointer maps through and the fills are drawn on.
+fn volume_track_geometry(width: f64) -> volume::TrackGeometry {
+    volume::TrackGeometry::new(width, f64::from(VOLUME_THUMB_SIZE))
+}
+
+/// Where the drawn level fill ends on a track `width` px wide: the thumb centre.
+pub(crate) fn volume_fill_end(width: f64, state: volume::VolumeState) -> f64 {
+    volume_track_geometry(width).x_for_level(state.level())
+}
+
+/// The thumb gizmo GtkRange draws inside its trough.
+fn range_slider(range: &impl IsA<gtk::Widget>) -> Option<gtk::Widget> {
+    let mut stack = vec![range.as_ref().first_child()?];
+    while let Some(widget) = stack.pop() {
+        if widget.css_name() == "slider" {
+            return Some(widget);
+        }
+        if let Some(next) = widget.next_sibling() {
+            stack.push(next);
+        }
+        if let Some(child) = widget.first_child() {
+            stack.push(child);
+        }
+    }
+    None
 }
 
 /// Theme-independent audio-track identity used by both the OSC and its adaptive
