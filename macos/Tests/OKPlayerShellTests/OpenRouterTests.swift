@@ -54,6 +54,32 @@ final class OpenRouterTests: XCTestCase {
         XCTAssertEqual(session.dispatched.count, 1)
     }
 
+    func testOneEpisodeOpenedAtLaunchIsTheSameOpenAsWhileRunning() throws {
+        // #1178: a single episode held at launch goes to the session as the same
+        // playlist open as when the app is running, so the session lists its
+        // sibling episodes and plays the next at EOF. A one-item title open here
+        // would leave the episode alone in the queue.
+        let episode = "/Volumes/NAS/Show/S01E01.mp4"
+        let plan = OpenPlan.open(sources: [local(episode)])
+
+        let launching = OpenRouter()
+        XCTAssertEqual(launching.open([file(episode)]), .held)
+        let atLaunch = FakeOpenSession(plan: plan)
+        let launched = try XCTUnwrap(launching.connect(atLaunch))
+
+        let running = OpenRouter()
+        let whileRunning = FakeOpenSession(plan: plan)
+        XCTAssertNil(running.connect(whileRunning))
+        let opened = running.open([file(episode)])
+
+        let command = Command.playlist(action: .open(sources: [local(episode)]))
+        XCTAssertEqual(atLaunch.dispatched, [command], "a playlist open, which brings in the siblings")
+        XCTAssertEqual(atLaunch.dispatched, whileRunning.dispatched, "launch and running open alike")
+        XCTAssertEqual(atLaunch.asked, whileRunning.asked)
+        XCTAssertEqual(launched, opened)
+        XCTAssertEqual(launched, .opened(command: command, result: .accepted(requestId: 1), title: "S01E01.mp4"))
+    }
+
     func testAnOpenEventWhileRunningOpensAtOnce() {
         let router = OpenRouter()
         let session = FakeOpenSession(plan: .open(sources: [local("/m/Show")]))
