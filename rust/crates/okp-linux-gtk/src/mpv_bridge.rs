@@ -1128,6 +1128,7 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            shutdown_state.borrow_mut().url_resolver.cancel();
             // The history writer thread has written everything before the process ends.
             let _ = history::report_history_events(shutdown_state.borrow_mut().history.finish());
             shutdown_state.borrow_mut().presentation_recorder.take();
@@ -1696,9 +1697,13 @@ pub(crate) fn connect_state_poll(
             now
         });
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
+        poll_url_resolution(&state);
         poll_replay_cache(&state, &status_toast);
         refresh_history(&state);
-        if history::report_history_events(state.borrow_mut().history.poll_events()) {
+        let poster_changed = poll_url_posters(&state);
+        if history::report_history_events(state.borrow_mut().history.poll_events())
+            || poster_changed
+        {
             // The session history changed what Welcome and History list.
             empty_surface.mark_stale();
         }
