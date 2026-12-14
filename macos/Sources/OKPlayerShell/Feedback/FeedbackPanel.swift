@@ -30,22 +30,42 @@ extension PlayerApp {
         }
     }
 
-    func feedbackScreenshot() -> Data? {
-        guard let root = window?.contentView, root.bounds.width > 0, root.bounds.height > 0 else { return nil }
+    func feedbackScreenshot() -> (png: Data, omittedVideo: Bool)? {
+        guard let window, let root = window.contentView else { return nil }
         root.layoutSubtreeIfNeeded()
-        // Cap pixel area so even a noisy RGBA frame fits the service's 8 MiB budget.
-        let scale = min(2, sqrt(1_500_000 / (root.bounds.width * root.bounds.height)))
+        let bounds = root.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let scale = min(2, sqrt(1_500_000 / (bounds.width * bounds.height)))
         var frame: CGImage?
         let status = client?.store.snapshot.status
-        if let video, status == .playing || status == .paused {
-            let width = Int((video.bounds.width * scale).rounded())
-            let height = Int((video.bounds.height * scale).rounded())
-            guard width > 0, height > 0,
-                  let drawn = video.videoLayer.verificationFrame(width: width, height: height) else { return nil }
-            frame = drawn.image
+        let visibleVideo = video.flatMap { view in
+            view.window === window && !view.isHiddenOrHasHiddenAncestor && !view.videoLayer.isHidden
+                && view.alphaValue > 0 && !view.visibleRect.isEmpty ? view : nil
         }
-        guard let image = windowComposite(root: root, video: video, frame: frame, scale: scale) else { return nil }
-        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        if let visibleVideo, status == .playing || status == .paused {
+            let width = Int((visibleVideo.bounds.width * scale).rounded())
+            let height = Int((visibleVideo.bounds.height * scale).rounded())
+            if width > 0, height > 0 {
+                frame = visibleVideo.videoLayer.verificationFrame(width: width, height: height)?.image
+            }
+        }
+        // A separate video surface can be unavailable during a transition. Keep
+        // the player UI, and disclose the missing plane before the user sends it.
+        if let image = windowComposite(root: root, video: video, frame: frame, scale: scale),
+           let png = FeedbackImage.png(image) {
+            return (png, visibleVideo != nil && frame == nil)
+        }
+
+        // Capture only this content view. Never enumerate windows or use a desktop screenshot.
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                            pixelsWide: max(1, Int((bounds.width * scale).rounded())),
+                                            pixelsHigh: max(1, Int((bounds.height * scale).rounded())),
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        bitmap.size = bounds.size
+        root.effectiveAppearance.performAsCurrentDrawingAppearance { root.cacheDisplay(in: bounds, to: bitmap) }
+        guard let image = bitmap.cgImage, let png = FeedbackImage.png(image) else { return nil }
+        return (png, visibleVideo != nil)
     }
 }
 
@@ -53,7 +73,7 @@ extension PlayerApp {
 final class FeedbackPanel: NSObject, NSWindowDelegate {
     let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
                          styleMask: [.titled], backing: .buffered, defer: false)
-    let descriptionView = NSTextView()
+    let descriptionView = FeedbackDescriptionView()
     let captureButton = NSButton(title: "Capture Player Window", target: nil, action: nil)
     let sendButton = NSButton(title: "Send", target: nil, action: nil)
     private(set) var screenshot: Data?
@@ -110,6 +130,16 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         scroll.hasVerticalScroller = true
         scroll.documentView = descriptionView
         descriptionView.isRichText = false
+        descriptionView.toolTip = "Paste text or attach a screenshot with ⌘V."
+        descriptionView.attach = { [weak self] png in
+            guard let self, !self.sending, self.issue == nil else { return }
+            guard let png else {
+                self.status.stringValue = "Could not attach that image. Paste one PNG, JPEG or screenshot."
+                return
+            }
+            self.setScreenshot(png)
+            self.status.stringValue = "Pasted screenshot attached. Review it before sending."
+        }
         descriptionView.setAccessibilityLabel("Description")
         descriptionView.font = .systemFont(ofSize: NSFont.systemFontSize)
         descriptionView.isVerticallyResizable = true
@@ -128,7 +158,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         reportKind.selectItem(at: form.draft?.report.kind == .feature ? 1 : 0)
 
         thumbnail.imageScaling = .scaleProportionallyDown
-        thumbnail.setAccessibilityLabel("Attached player screenshot")
+        thumbnail.setAccessibilityLabel("Attached screenshot")
         thumbnail.widthAnchor.constraint(equalToConstant: 112).isActive = true
         thumbnail.heightAnchor.constraint(equalToConstant: 64).isActive = true
         setScreenshot(form.draft?.report.screenshot)
@@ -145,7 +175,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         sendButton.keyEquivalent = "\r"
         let buttons = horizontal([discard, cancel, sendButton])
         let body = NSStackView(views: [
-            NSTextField(labelWithString: "Description"), scroll, reportKind, name, includeDiagnostics,
+            NSTextField(labelWithString: "Description · Paste a screenshot with ⌘V"), scroll, reportKind, name, includeDiagnostics,
             attachments, privacy, status, buttons,
         ])
         body.orientation = .vertical
@@ -187,19 +217,26 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         screenshot = png
         thumbnail.image = png.flatMap { NSImage(data: $0) }
         thumbnail.isHidden = png == nil
+        captureButton.title = png == nil ? "Capture Player Window" : "Retake"
+        captureButton.toolTip = "Capture Player Window"
         remove.isHidden = png == nil
     }
 
     @objc private func capture() {
-        guard let png = app.feedbackScreenshot() else {
-            status.stringValue = "The player window could not be captured."
+        guard let capture = app.feedbackScreenshot() else {
+            status.stringValue = "Could not capture the player. Paste a screenshot in Description with ⌘V."
             return
         }
-        setScreenshot(png)
-        status.stringValue = "Player window screenshot attached."
+        setScreenshot(capture.png)
+        status.stringValue = capture.omittedVideo
+            ? "Player controls attached without video. Paste a screenshot with ⌘V to replace it."
+            : "Player window screenshot attached."
     }
 
-    @objc private func removeScreenshot() { setScreenshot(nil) }
+    @objc private func removeScreenshot() {
+        setScreenshot(nil)
+        status.stringValue = "Screenshot removed."
+    }
 
     @objc private func close() {
         guard !sending else { return }
