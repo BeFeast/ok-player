@@ -185,10 +185,18 @@ TRACK_Y="$(awk -v y="$(field "$track_line" window-y)" -v h="$(field "$track_line
   'BEGIN { printf "%d", y + h / 2 + 0.5 }')"
 printf 'track: origin-window-x=%s centre-window-y=%s (%s)\n' "$origin" "$TRACK_Y" "$track_line" >>"$REPORT"
 
+# Each step starts from the speaker button, which (re)opens the capsule, then moves
+# straight onto the track point, so one step closing the capsule cannot void the next.
+aim() {
+  xdotool mousemove --sync --window "$window_id" 676 632
+  sleep 0.45
+  xdotool mousemove --sync --window "$window_id" "$((origin + $1))" "$TRACK_Y"
+  sleep 0.25
+}
+
 for track_x in 14 30 55 80 104; do
+  aim "$track_x"
   marker="$(( $(line_count) + 1 ))"
-  xdotool mousemove --sync --window "$window_id" "$((origin + track_x))" "$TRACK_Y"
-  sleep 0.15
   xdotool click 1
   sleep 0.3
   check "trough-click-$track_x" release "$marker"
@@ -197,16 +205,14 @@ done
 # Press on the thumb 5px right of its centre: the thumb must come to the cursor.
 latest="$(last_line release 1)"
 thumb_x="$(awk -v t="$(field "$latest" thumb-center)" 'BEGIN { printf "%d", t + 0.5 }')"
+aim "$((thumb_x + 5))"
 marker="$(( $(line_count) + 1 ))"
-xdotool mousemove --sync --window "$window_id" "$((origin + thumb_x + 5))" "$TRACK_Y"
-sleep 0.15
 xdotool click 1
 sleep 0.3
 check "thumb-off-centre-press" release "$marker"
 
 # Press and hold before moving (GTK enters long-press fine-tune), then drag right.
-xdotool mousemove --sync --window "$window_id" "$((origin + 30))" "$TRACK_Y"
-sleep 0.15
+aim 30
 xdotool mousedown 1
 sleep 0.9
 for track_x in 45 60 75 90 105; do
@@ -219,8 +225,7 @@ xdotool mouseup 1
 sleep 0.3
 
 # A quick drag from the right end back to the left.
-xdotool mousemove --sync --window "$window_id" "$((origin + 100))" "$TRACK_Y"
-sleep 0.15
+aim 100
 xdotool mousedown 1
 for track_x in 80 60 40 20; do
   marker="$(( $(line_count) + 1 ))"
@@ -242,7 +247,7 @@ set -e
 cat "$REPORT"
 if [[ $status -ne 0 ]]; then
   echo "Volume pointer smoke FAILED (exit $status). Log: $LOG" >&2
-  grep -E 'volume-pointer|error|panicked' "$LOG" | tail -n 40 >&2 || true
+  grep -E 'volume-|focus target|outside-target|over=welcome|error|panicked' "$LOG" | grep -v chrome-icon | tail -n 80 >&2 || true
   exit 1
 fi
 echo "Volume pointer smoke passed in $OUT_DIR"
