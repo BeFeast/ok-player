@@ -30,6 +30,7 @@ class PlayerWindow: NSWindow {
     /// the transport controls count it as activity.
     var onKeyDown: (() -> Void)?
     var onPlayerInput: ((NSEvent) -> Bool)?
+    var onBackgroundInput: ((NSEvent) -> Bool)?
     var onPasteURL: (() -> Void)?
     var inputRouter: PlayerInputRouter?
     private var dispatchingWindowEvent: NSEvent?
@@ -61,6 +62,7 @@ class PlayerWindow: NSWindow {
             if inputRouter != nil, handleFullscreenEquivalent(event) { return }
         }
         if inputRouter?.handlePointer(event, in: self) == true || onPlayerInput?(event) == true { return }
+        if onBackgroundInput?(event) == true { return }
         let previous = dispatchingWindowEvent
         dispatchingWindowEvent = event
         defer { dispatchingWindowEvent = previous }
@@ -163,14 +165,14 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     var applyInitialFit = true
     var allowVideoFullscreen = true
     var applyFloatingLevel = true
-    /// A drag on the video moves the window (#1012). Hosted verification turns
+    /// A drag on the video or empty background moves the window (#1012). Hosted verification turns
     /// it off for its negative control.
     var allowWindowDrag = true
-    /// A press on the video may move the window: in a normal window only. The
+    /// A press may move the window in a normal window only. The
     /// Mini-Player moves itself, and a fullscreen window has nowhere to go.
     var canDragWindow: Bool {
         allowWindowDrag && !chrome.fullscreen && !fullscreenTransition && !window.isInFullscreen
-            && !window.isMiniPlayer && !window.isCompactMusic
+            && !window.isMiniPlayer && !window.isCompactMusic && window.attachedSheet == nil
     }
     private var workArea: CGRect? { verificationWorkArea ?? window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame }
     /// Called when the window has entered (true) or left (false) fullscreen.
@@ -185,6 +187,9 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     private weak var rules: WindowRules?
     private weak var videoArea: NSView?
+    private weak var dragRoot: NSView?
+    weak var welcomeBackground: WelcomeFirstRun?
+    private var backgroundDrag: WindowDrag?
     weak var subtitleSession: SessionClient?
     private var dualSubtitleAspect: Double?
     private var subtitleTitleVisible = false
@@ -241,6 +246,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// Put the title over the full-window content and connect playback clicks.
     func install(in root: NSView, videoArea: NSView) {
         self.videoArea = videoArea
+        dragRoot = root
+        window.onBackgroundInput = { [weak self] in self?.handleBackgroundDrag($0) ?? false }
         titleChrome.onLayout = { [weak self] in self?.updateSecondarySubtitleClearance() }
         titleChrome.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleChrome)
@@ -259,6 +266,40 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             video.onWindowDragBegan = { [weak self] in self?.clicks?.cancel() }
         }
         applyChrome(animated: false)
+    }
+
+    func isDraggableBackground(at point: NSPoint) -> Bool {
+        guard let root = dragRoot, let host = root.superview,
+              let hit = root.hitTest(host.convert(point, from: nil)) else { return false }
+        // AppKit owns the title bar and resize edges.
+        guard window.contentLayoutRect.contains(point),
+              root.bounds.insetBy(dx: 4, dy: 4).contains(root.convert(point, from: nil)) else { return false }
+        if hit === root || (hit === videoArea && !(hit is VideoView)) { return true }
+        return welcomeBackground?.isPassiveBackground(hit) == true
+    }
+
+    private func handleBackgroundDrag(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .leftMouseDown:
+            backgroundDrag = nil
+            guard canDragWindow, window.isMovable else { return false }
+            let start = WindowDrag.screenPoint(of: event, in: window)
+            guard isDraggableBackground(at: window.convertPoint(fromScreen: start)) else { return false }
+            window.makeKey()
+            backgroundDrag = WindowDrag(start: start, frame: window.frame)
+        case .leftMouseDragged:
+            guard var drag = backgroundDrag else { return false }
+            if canDragWindow && window.isMovable {
+                drag.move(window: window, to: WindowDrag.screenPoint(of: event, in: window)) { clicks?.cancel() }
+                backgroundDrag = drag
+            }
+        case .leftMouseUp:
+            guard backgroundDrag != nil else { return false }
+            backgroundDrag = nil
+        default:
+            return false
+        }
+        return true
     }
 
     /// Ask `rules` for fits and click meanings; a single click calls
