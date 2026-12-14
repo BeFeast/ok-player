@@ -176,7 +176,10 @@ fn dri_probe_requires_an_openable_render_or_card_entry() {
 
 #[test]
 fn software_renderer_failure_reuses_the_in_player_error_surface() {
-    let state = Rc::new(RefCell::new(PlayerState::default()));
+    let state = Rc::new(RefCell::new(PlayerState {
+        renderer_mode: LinuxRendererMode::FlatpakSoftwareNoDri,
+        ..PlayerState::default()
+    }));
 
     fail_software_renderer(&state, "software renderer test failure");
 
