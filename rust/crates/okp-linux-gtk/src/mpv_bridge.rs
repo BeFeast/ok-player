@@ -2187,7 +2187,10 @@ fn report_play_button_state(paused: bool) {
         return;
     }
     if SHOWN_PAUSED.with(|shown| shown.replace(Some(paused))) != Some(paused) {
-        eprintln!("interaction: play-button paused={paused}");
+        eprintln!(
+            "interaction: play-button paused={paused} t_ns={}",
+            monotonic_ns()
+        );
     }
 }
 
@@ -2222,8 +2225,11 @@ pub(crate) fn connect_video_clicks(
             }
             return;
         }
+        // CLOCK_MONOTONIC stamps let a smoke split input delivery from the
+        // player's own release-to-commit time.
+        let released_ns = monotonic_ns();
         if debug && press_count == 1 {
-            eprintln!("interaction: video-single-click-released");
+            eprintln!("interaction: video-single-click-released t_ns={released_ns}");
         }
         let mut next = arbiter.get();
         let action = next.release(press_count, video_click_source(&click_state.borrow()));
@@ -2236,7 +2242,10 @@ pub(crate) fn connect_video_clicks(
                     return;
                 }
                 if debug {
-                    eprintln!("interaction: video-single-click-committed");
+                    eprintln!(
+                        "interaction: video-single-click-committed t_ns={} released_t_ns={released_ns}",
+                        monotonic_ns()
+                    );
                 }
             }
             video_click::ClickAction::ToggleFullscreen
