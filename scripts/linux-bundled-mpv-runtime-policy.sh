@@ -56,9 +56,17 @@ okp_linux_namespaced_media_soname() {
 # resolvability on both supported distro eras. The directly linked VA clients
 # are required even when no usable VA device or driver is present; mpv can then
 # take its existing software-decode fallback.
+# Optional X11 extensions (libXpresent, libXss, libXv), libxcb-shape,
+# libwebpmux, libwayland-cursor, and libdecor are not guaranteed on a stock
+# Ubuntu 24.04 desktop with GTK4/libadwaita (#1163), so keep them out of the
+# host platform list and bundle them alongside libmpv with $ORIGIN RUNPATH.
 okp_is_linux_platform_runtime() {
   okp_is_linux_glibc_runtime "$1" && return 0
   case "$1" in
+    libXpresent.so.* | libXss.so.* | libXv.so.* | libxcb-shape.so.* | \
+      libwebpmux.so.* | libwayland-cursor.so.* | libdecor-0.so.*)
+      return 1
+      ;;
     libcrypt.so.* | libgcc_s.so.* | libGL.so.* | libEGL.so.* | libGLX.so.* | \
       libGLdispatch.so.* | libOpenGL.so.* | libdrm.so.* | libgbm.so.* | \
       libvulkan.so.* | libglib-2.0.so.* | libgobject-2.0.so.* | \

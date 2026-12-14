@@ -100,7 +100,15 @@ set these variables:
 
 - `OKP_GATE_SMOKES`: the smoke names, separated by spaces;
 - `OKP_GATE_LAUNCH_RUNS`: how many launch runs;
-- `OKP_GATE_DEBIAN_IMAGE`: a different Debian 13 digest.
+- `OKP_GATE_DEBIAN_IMAGE`: a different Debian 13 digest;
+- `OKP_GATE_UBUNTU_IMAGE`: a different Ubuntu 24.04 digest;
+- `OKP_GATE_DISTROS` selects the container checks to run. Leave it unset for `debian ubuntu`
+  or supply one or both names separated by whitespace. An explicitly empty list is an error.
+
+The Ubuntu 24.04 container check verifies standalone library resolution and non-shadowing on a
+reduced desktop runtime (GTK4, libadwaita, Mesa, desktop audio and VA-API clients) without the
+`.deb` dependency list or optional X11 extension packages (`libxpresent1`, `libxss1`, `libxv1`),
+exercising both all three absent and `libxpresent1` alone absent (#1163).
 
 A release verdict uses the defaults.
 

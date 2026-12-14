@@ -19,15 +19,20 @@ trap 'rm -rf -- "$WORK"' EXIT
 for lib in \
   libva.so.2 libva-drm.so.2 libva-wayland.so.2 libva-x11.so.2 \
   libpipewire-0.3.so.0 libpulse.so.0 libpulsecommon-17.0.so libjack.so.0 \
-  libasound.so.2 libc.so.6 libGL.so.1 libwayland-client.so.0 libgtk-4.so.1; do
+  libasound.so.2 libc.so.6 libGL.so.1 libX11.so.6 libXext.so.6 libXrandr.so.2 \
+  libxcb.so.1 libwayland-client.so.0 libwayland-egl.so.1 \
+  libwebp.so.7 libwebpdemux.so.2 libgtk-4.so.1; do
   okp_is_linux_platform_runtime "$lib" \
     || fail "$lib must be treated as host platform runtime (excluded from the bundle)"
 done
 
-# Media libraries the bundle exists FOR must stay bundled - an over-broad
-# pattern here would hollow out the closure and resurrect the #423-class
-# distro-libmpv fallback.
-for lib in libmpv.so.2 libavcodec.so.61 libplacebo.so.349 libx264.so.164 libass.so.9; do
+# Media libraries and optional X11/Wayland/WebP extensions not guaranteed on a
+# stock Ubuntu 24.04 desktop (#1163) must stay bundled - an over-broad pattern
+# here would hollow out the closure and break standalone AppImage launch.
+for lib in \
+  libmpv.so.2 libavcodec.so.61 libplacebo.so.349 libx264.so.164 libass.so.9 \
+  libXpresent.so.1 libXss.so.1 libXv.so.1 libxcb-shape.so.0 \
+  libwebpmux.so.3 libwayland-cursor.so.0 libdecor-0.so.0; do
   okp_is_linux_platform_runtime "$lib" \
     && fail "$lib must stay in the bundled closure, not be delegated to the host"
 done
@@ -62,6 +67,7 @@ COLLECTED="$WORK/collected"
 mkdir -p "$BUILDER" "$STUB_BIN"
 for lib in \
   libmpv.so.2 libavcodec.so.61 \
+  libXpresent.so.1 libXss.so.1 libXv.so.1 libX11.so.6 \
   libva.so.2 libva-drm.so.2 libva-wayland.so.2 libva-x11.so.2; do
   printf 'fixture object %s\n' "$lib" >"$BUILDER/$lib"
 done
@@ -73,7 +79,8 @@ object="${1##*/}"
 case "$object" in
   libmpv.so.2)
     printf '\tlibavcodec.so.61 => %s/libavcodec.so.61 (0x1)\n' "$OKP_TEST_BUILDER"
-    for lib in libva.so.2 libva-drm.so.2 libva-wayland.so.2 libva-x11.so.2; do
+    for lib in libXpresent.so.1 libXss.so.1 libXv.so.1 libX11.so.6 \
+      libva.so.2 libva-drm.so.2 libva-wayland.so.2 libva-x11.so.2; do
       printf '\t%s => %s/%s (0x1)\n' "$lib" "$OKP_TEST_BUILDER" "$lib"
     done
     ;;
@@ -100,6 +107,13 @@ PATH="$STUB_BIN:$PATH" OKP_TEST_BUILDER="$BUILDER" \
   || fail "the collector must retain libmpv"
 [[ -f "$COLLECTED/libavcodec.so.61" ]] \
   || fail "the collector must retain the bundled media closure"
+for lib in libXpresent.so.1 libXss.so.1 libXv.so.1; do
+  [[ -f "$COLLECTED/$lib" ]] \
+    || fail "the collector must retain optional X11 extension $lib (#1163)"
+done
+if [[ -e "$COLLECTED/libX11.so.6" ]]; then
+  fail "the collector must not copy core host X11 library libX11.so.6"
+fi
 if compgen -G "$COLLECTED/libva*.so*" >/dev/null; then
   fail "the collector must not copy builder VA-API clients"
 fi
