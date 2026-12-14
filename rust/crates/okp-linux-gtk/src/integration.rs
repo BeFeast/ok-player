@@ -917,14 +917,13 @@ pub(crate) fn ensure_media_desktop_entry(
     let entry = user_entry.ok_or_else(|| "No XDG user data directory found".to_owned())?;
     let launcher = resolve_launcher()?;
     let argument = desktop_exec_argument(&launcher.path)?;
-    // GIO checks the first word before expanding %% escapes. Use env for paths
-    // containing a literal percent so that check sees an executable it can find.
+    // xdg-mime checks the first word with command -v without removing quotes.
+    // GIO also checks it before expanding %% escapes. Keep the executable
+    // unquoted and pass the escaped absolute launcher path as one argument.
     let command = if launcher.extract_and_run {
         format!("env APPIMAGE_EXTRACT_AND_RUN=1 {argument}")
-    } else if argument.contains('%') {
-        format!("env -- {argument}")
     } else {
-        argument
+        format!("env -- {argument}")
     };
     let contents = PACKAGED_DESKTOP_ENTRY
         .replace("Exec=ok-player %U", &format!("Exec={command} %U"))

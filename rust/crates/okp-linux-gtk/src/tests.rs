@@ -2912,6 +2912,42 @@ fn portable_make_default_registers_and_launches_the_appimage() {
 }
 
 #[test]
+fn portable_default_survives_xdg_mime_executable_lookup_without_extract_mode() {
+    let Some(xdg_mime) = find_executable("xdg-mime") else {
+        eprintln!("skipped: xdg-mime is required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-default-launcher", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    // Without a system default the MIME fallback can choose our entry even
+    // when xdg-mime discards the user's explicit choice as non-executable.
+    fs::write(
+        desktop.path().join("system/mimeapps.list"),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    for file in ["Player.AppImage", "Player copy.AppImage"] {
+        let launcher = desktop.path().join(file);
+        std::os::unix::fs::symlink("/bin/true", &launcher).unwrap();
+        let existing = entry.is_file().then_some(entry.as_path());
+        ensure_media_desktop_entry(Some(&data), existing, || {
+            media_desktop_launcher(Some(launcher), false, || panic!("use the AppImage"))
+        })
+        .unwrap();
+        xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+        assert_eq!(
+            xdg.query_default("video/mp4").as_deref(),
+            Some(OTHER_LINK_HANDLER)
+        );
+        xdg.claim_for_ok_player("video/mp4")
+            .expect("xdg-mime must recognise the portable launcher's executable");
+    }
+}
+
+#[test]
 fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() {
     let root = unique_temp_dir("okp-portable-move");
     let data = root.path();
