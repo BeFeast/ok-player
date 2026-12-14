@@ -8,19 +8,26 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 IDLE_OSC_ASSERT="$ROOT/scripts/assert-linux-idle-osc-absent.sh"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop python3; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop python3 ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR/media"
+
+# A dedicated two-minute video, alone in its folder so no subtitle or other
+# sidecar is picked up. The shared subtest.mkv has only 3 s of video, so it
+# ended long before the clicks below; the bright preview plane hides the
+# content either way.
+FIXTURE="$OUT_DIR/media/playback-interactions-120s.mkv"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=s=320x180:r=25:d=120' \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 "$FIXTURE"
+[[ -s "$FIXTURE" ]] || { echo "Could not generate the media fixture" >&2; exit 1; }
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then

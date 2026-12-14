@@ -21,21 +21,28 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-video-click-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 PROBE="$ROOT/scripts/presentation-playback-probe.py"
 LATENCY_LIMIT_MS="${OKP_CLICK_LATENCY_LIMIT_MS:-250}"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo python3; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo python3 ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
 [[ -x "$BINARY" ]] || { echo "Missing executable: $BINARY" >&2; exit 127; }
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR/media"
+
+# A dedicated two-minute video, alone in its folder so no subtitle or other
+# sidecar is picked up. The shared subtest.mkv has only 3 s of video: it ends
+# (and the player returns to Welcome) while the pause, resume and double-click
+# checks still expect time_pos to move.
+FIXTURE="$OUT_DIR/media/video-click-120s.mkv"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=s=320x180:r=25:d=120' \
+  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 "$FIXTURE"
+[[ -s "$FIXTURE" ]] || { echo "Could not generate the media fixture" >&2; exit 1; }
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
