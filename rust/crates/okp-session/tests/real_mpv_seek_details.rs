@@ -289,7 +289,7 @@ fn with_live_y4m(test: impl FnOnce(String)) {
                     let _ = stopped.recv_timeout(Duration::from_millis(10));
                     continue;
                 };
-                let timeout = Some(Duration::from_secs(1));
+                let timeout = Some(Duration::from_secs(5));
                 stream.set_read_timeout(timeout).expect("set read timeout");
                 stream.set_write_timeout(timeout).expect("set write timeout");
                 let mut request = [0; 1024];

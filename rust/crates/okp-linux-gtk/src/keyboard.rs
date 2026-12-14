@@ -400,6 +400,7 @@ pub(crate) fn connect_progress_persistence(
         if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
             eprintln!("window close lifecycle: close-request");
         }
+        close_state.borrow_mut().url_resolver.cancel();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
         // The last progress is on disk before the window goes (writer thread).

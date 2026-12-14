@@ -310,8 +310,11 @@ pub enum UrlRoute {
     ExtractorOnly,
 }
 
-/// Path extensions of playlists and adaptive manifests libmpv opens directly.
-const DIRECT_MANIFEST_EXTENSIONS: &[&str] = &["m3u8", "m3u", "mpd", "pls", "ism", "isml", "f4m"];
+/// Path extensions of playlists, adaptive manifests, and raw video streams
+/// libmpv opens directly without going through `yt-dlp`.
+const DIRECT_STREAM_EXTENSIONS: &[&str] = &[
+    "m3u8", "m3u", "mpd", "pls", "ism", "isml", "f4m", "y4m", "mjpg", "mjpeg",
+];
 
 /// Classify `url` into its [`UrlRoute`].
 #[must_use]
@@ -323,13 +326,13 @@ pub fn url_route(url: &str) -> UrlRoute {
     let is_web = url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     });
-    if !is_web || media_formats::is_direct_media_url(url) || has_manifest_extension(url) {
+    if !is_web || media_formats::is_direct_media_url(url) || has_direct_stream_extension(url) {
         return UrlRoute::Direct;
     }
     UrlRoute::Page
 }
 
-fn has_manifest_extension(url: &str) -> bool {
+fn has_direct_stream_extension(url: &str) -> bool {
     let Some(segment) = media_formats::url_last_segment(url) else {
         return false;
     };
@@ -338,7 +341,7 @@ fn has_manifest_extension(url: &str) -> bool {
         return false;
     };
     let extension = &name[dot + 1..];
-    DIRECT_MANIFEST_EXTENSIONS
+    DIRECT_STREAM_EXTENSIONS
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known.as_bytes()))
 }
@@ -1227,6 +1230,8 @@ mod tests {
                 UrlRoute::Direct,
             ),
             ("https://radio.example.com/listen.pls", UrlRoute::Direct),
+            ("http://127.0.0.1:8080/live.y4m", UrlRoute::Direct),
+            ("http://camera.local/feed.mjpeg", UrlRoute::Direct),
             ("rtsp://camera.local/live", UrlRoute::Direct),
             ("smb://nas.local/share/movie", UrlRoute::Direct),
             ("rtmp://live.example.com/app/key", UrlRoute::Direct),

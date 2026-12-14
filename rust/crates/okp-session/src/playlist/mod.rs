@@ -998,7 +998,12 @@ impl SessionPlaylist {
         // A newer open of the user's wins over advancing the old playlist, and
         // nothing advances once the session has left the item that ended.
         if steps.iter().any(|step| matches!(step, Background::Open(_)))
-            || !ended.is_some_and(|ended| self.list.current() == Some(ended))
+            || !ended.is_some_and(|ended| match (self.list.current(), ended) {
+                (Some(PlaylistItem::Url(queued)), PlaylistItem::Url(playing)) => {
+                    queued == playing || okp_core::url_start::url_identity(queued) == *playing
+                }
+                (current, _) => current == Some(ended),
+            })
         {
             return steps;
         }
