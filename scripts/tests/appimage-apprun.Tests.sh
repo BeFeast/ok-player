@@ -83,8 +83,9 @@ fi
 
 # 7. Host fallbacks (#1227): a unit joins LD_LIBRARY_PATH only when the host lacks one of its
 #    SONAMEs, after the caller's entries, and the player learns which units were taken. The
-#    host side is this machine's real loader cache: libc.so.6 is always resolvable, the
-#    okp-test names never are.
+#    host side is this machine's real loader cache: libc.so.6 and libm.so.6 are always
+#    resolvable, the okp-test names never are. A selected unit goes on the path whole, so the
+#    probe player (/bin/sh) must not load anything from it: libm, unlike libc, it never loads.
 fallback_appdir="$work/fallback/squashfs-root"
 mkdir -p "$fallback_appdir/usr/bin" \
   "$fallback_appdir/usr/bin/host-fallback/present" \
@@ -99,7 +100,7 @@ PLAYER
 chmod 755 "$fallback_appdir/usr/bin/ok-player"
 : >"$fallback_appdir/usr/bin/host-fallback/present/libc.so.6"
 : >"$fallback_appdir/usr/bin/host-fallback/absent/libokp-test-absent.so.0"
-: >"$fallback_appdir/usr/bin/host-fallback/mixed/libc.so.6"
+: >"$fallback_appdir/usr/bin/host-fallback/mixed/libm.so.6"
 : >"$fallback_appdir/usr/bin/host-fallback/mixed/libokp-test-also-absent.so.2"
 fb="$fallback_appdir/usr/bin/host-fallback"
 out="$(env -i PATH="$work/empty" HOME="$work" "$fallback_appdir/AppRun" 2>&1)" || true

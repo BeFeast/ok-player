@@ -21,7 +21,11 @@ use std::sync::OnceLock;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VaapiProbe {
     /// `vaInitialize` succeeded on this render node.
-    Usable { node: PathBuf, major: i32, minor: i32 },
+    Usable {
+        node: PathBuf,
+        major: i32,
+        minor: i32,
+    },
     /// No render node initialized VA-API; the text says why.
     Unavailable(String),
 }
@@ -181,7 +185,11 @@ impl VaApi {
     fn describe(&self, status: c_int) -> String {
         let text = self.error_str.and_then(|error_str| {
             let text = unsafe { error_str(status) };
-            (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned())
+            (!text.is_null()).then(|| {
+                unsafe { CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
         });
         match text {
             Some(text) => format!("vaInitialize failed: {text} ({status})"),
@@ -199,7 +207,8 @@ fn open_library(name: &CStr) -> Result<*mut c_void, String> {
 }
 
 fn required_symbol(handle: *mut c_void, name: &CStr) -> Result<*mut c_void, String> {
-    optional_symbol(handle, name).ok_or_else(|| format!("{} is unavailable", name.to_string_lossy()))
+    optional_symbol(handle, name)
+        .ok_or_else(|| format!("{} is unavailable", name.to_string_lossy()))
 }
 
 fn optional_symbol(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
@@ -220,7 +229,10 @@ mod tests {
 
         assert_eq!(
             render_nodes(root.path()),
-            vec![root.path().join("renderD128"), root.path().join("renderD129")]
+            vec![
+                root.path().join("renderD128"),
+                root.path().join("renderD129")
+            ]
         );
     }
 
