@@ -2251,9 +2251,15 @@ pub(crate) fn connect_video_clicks(
             video_click::ClickAction::ToggleFullscreen
             | video_click::ClickAction::UndoPlayPauseAndToggleFullscreen => {
                 if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
+                    // The arbiter already consumed the first click. Never retry a
+                    // toggle or block fullscreen if the undo cannot be submitted.
                     let sent = with_mpv(&click_state, Mpv::cycle_pause);
-                    if sent && debug {
-                        eprintln!("interaction: video-double-click-undo-play-pause");
+                    if debug {
+                        if sent {
+                            eprintln!("interaction: video-double-click-undo-play-pause");
+                        } else {
+                            eprintln!("interaction: video-double-click-undo-failed");
+                        }
                     }
                 }
                 if restore_compact_mode(&click_window) {
