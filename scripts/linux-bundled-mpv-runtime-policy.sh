@@ -63,19 +63,16 @@ okp_linux_namespaced_media_soname() {
 okp_is_linux_platform_runtime() {
   okp_is_linux_glibc_runtime "$1" && return 0
   case "$1" in
+    libXpresent.so.* | libXss.so.* | libXv.so.* | libxcb-shape.so.* | \
+      libwebpmux.so.* | libwayland-cursor.so.* | libdecor-0.so.*)
+      return 1
+      ;;
     libcrypt.so.* | libgcc_s.so.* | libGL.so.* | libEGL.so.* | libGLX.so.* | \
       libGLdispatch.so.* | libOpenGL.so.* | libdrm.so.* | libgbm.so.* | \
       libvulkan.so.* | libglib-2.0.so.* | libgobject-2.0.so.* | \
       libgio-2.0.so.* | libgmodule-2.0.so.* | libgthread-2.0.so.* | \
-      libX11.so.* | libX11-xcb.so.* | libXau.so.* | libXcomposite.so.* | \
-      libXcursor.so.* | libXdamage.so.* | libXdmcp.so.* | libXext.so.* | \
-      libXfixes.so.* | libXi.so.* | libXinerama.so.* | libXrandr.so.* | \
-      libXrender.so.* | libXtst.so.* | libXxf86vm.so.* | \
-      libxcb.so.* | libxcb-dri2.so.* | libxcb-dri3.so.* | libxcb-glx.so.* | \
-      libxcb-present.so.* | libxcb-randr.so.* | libxcb-render.so.* | \
-      libxcb-shm.so.* | libxcb-sync.so.* | libxcb-xfixes.so.* | \
-      libwayland-client.so.* | libwayland-egl.so.* | libwayland-server.so.* | \
-      libcairo*.so.* | libpango*.so.* | libfontconfig.so.* | libfreetype.so.* | \
+      libX*.so.* | libxcb*.so.* | libwayland-*.so.* | libcairo*.so.* | \
+      libpango*.so.* | libfontconfig.so.* | libfreetype.so.* | \
       libharfbuzz.so.* | libgraphite2.so.* | libfribidi.so.* | \
       libmount.so.* | libblkid.so.* | libselinux.so.* | libpcre2-*.so.* | \
       libffi.so.* | libdbus-1.so.* | libsystemd.so.* | libudev.so.* | \
@@ -83,7 +80,7 @@ okp_is_linux_platform_runtime() {
       libpipewire-*.so.* | libpulse.so.* | libpulsecommon-*.so | \
       libjack.so.* | \
       libasound*.so* | libjpeg*.so* | libturbojpeg*.so* | libtiff*.so* | \
-      libwebp.so.* | libpng*.so* | libxkbcommon*.so.* | \
+      libwebp*.so* | libpng*.so* | libxkbcommon*.so.* | libdecor-*.so.* | \
       libepoxy.so.* | \
       libgtk-*.so.* | libgdk*.so.* | libadwaita-*.so.*)
       return 0

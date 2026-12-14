@@ -20,7 +20,8 @@ for lib in \
   libva.so.2 libva-drm.so.2 libva-wayland.so.2 libva-x11.so.2 \
   libpipewire-0.3.so.0 libpulse.so.0 libpulsecommon-17.0.so libjack.so.0 \
   libasound.so.2 libc.so.6 libGL.so.1 libX11.so.6 libXext.so.6 libXrandr.so.2 \
-  libxcb.so.1 libwayland-client.so.0 libwayland-egl.so.1 libwebp.so.7 libgtk-4.so.1; do
+  libxcb.so.1 libwayland-client.so.0 libwayland-egl.so.1 \
+  libwebp.so.7 libwebpdemux.so.2 libgtk-4.so.1; do
   okp_is_linux_platform_runtime "$lib" \
     || fail "$lib must be treated as host platform runtime (excluded from the bundle)"
 done

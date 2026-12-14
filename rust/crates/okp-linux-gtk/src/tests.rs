@@ -670,11 +670,20 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
     let manifest = temp.path().join("bundled-runtime.sha256");
     let digest = "0".repeat(64);
 
-    fs::write(
-        &manifest,
-        format!("{digest}  libmpv.so.2\n{digest}  libokp-libjpeg.so.62\n"),
-    )
-    .expect("media-only runtime manifest should be written");
+    let bundled = [
+        "libmpv.so.2",
+        "libokp-libjpeg.so.62",
+        "libXpresent.so.1",
+        "libXss.so.1",
+        "libXv.so.1",
+        "libxcb-shape.so.0",
+        "libwebpmux.so.3",
+        "libwayland-cursor.so.0",
+        "libdecor-0.so.0",
+    ]
+    .map(|library| format!("{digest}  {library}\n"))
+    .concat();
+    fs::write(&manifest, &bundled).expect("bundled runtime manifest should be written");
     let accepted = std::process::Command::new("bash")
         .arg(&policy)
         .arg(&manifest)
@@ -702,7 +711,6 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
         "libtiffxx.so.6",
         "libwebp.so.7",
         "libwebpdemux.so.2",
-        "libwebpmux.so.3",
         "libpng16.so.16",
         "libpng.so.3",
         "libBrokenLocale.so.1",
@@ -715,8 +723,11 @@ fn bundled_runtime_manifest_rejects_target_desktop_libraries() {
         "libpcprofile.so",
         "libthread_db.so.1",
     ] {
-        fs::write(&manifest, format!("{digest}  {platform_library}\n"))
-            .expect("platform runtime manifest should be written");
+        fs::write(
+            &manifest,
+            format!("{bundled}{digest}  {platform_library}\n"),
+        )
+        .expect("platform runtime manifest should be written");
         let rejected = std::process::Command::new("bash")
             .arg(&policy)
             .arg(&manifest)
