@@ -319,8 +319,12 @@ accepted:
   and starts `ok-player %U`; the package runs `update-desktop-database`. Check the current
   handler with `xdg-mime query default x-scheme-handler/ok-player`; it should print
   `com.befeast.okplayer.desktop`.
-- Settings → Integration → **Make Default** also makes OK Player the default handler for
-  `x-scheme-handler/ok-player` (through `xdg-mime default`, like the media types).
+- Settings → Integration → **Make Default** registers the key audio and video types through
+  `xdg-mime` and also claims `x-scheme-handler/ok-player` while link handling is on.
+  A portable run without a desktop entry creates one for the current user. It points to
+  the AppImage file or the running executable. After moving an AppImage, reopen it and
+  select **Make Default** again to update its launcher. Existing installer entries are reused.
+  Use **Default Apps** to choose another media player later.
 - Settings → Integration → **Open ok-player:// links** turns handling off and on. Off adds
   OK Player to `[Removed Associations]` for the scheme in `$XDG_CONFIG_HOME/mimeapps.list`
   (`~/.config/mimeapps.list`) and drops it from `[Default Applications]`; on removes the
