@@ -8622,14 +8622,14 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
     // double-click interval (#1182) and never toggles fullscreen.
     let mut arbiter = video_click::ClickArbiter::new();
     assert_eq!(
-        arbiter.release(1, true),
+        arbiter.release(1, Some(1)),
         video_click::ClickAction::TogglePlayPause
     );
 
     // The second click of a double-click undoes that toggle, so playback ends
     // where it was, and toggles fullscreen.
     assert_eq!(
-        arbiter.release(2, true),
+        arbiter.release(2, Some(1)),
         video_click::ClickAction::UndoPlayPauseAndToggleFullscreen
     );
 
@@ -8637,18 +8637,18 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
     // arrives as two independent single clicks (two play/pause), not a fullscreen
     // toggle. Both are honoured; neither is silently dropped.
     assert_eq!(
-        arbiter.release(1, true),
+        arbiter.release(1, Some(1)),
         video_click::ClickAction::TogglePlayPause
     );
     assert_eq!(
-        arbiter.release(1, true),
+        arbiter.release(1, Some(1)),
         video_click::ClickAction::TogglePlayPause
     );
 
     // A click that became a window drag is never undone by the next release.
     arbiter.cancel();
     assert_eq!(
-        arbiter.release(2, true),
+        arbiter.release(2, Some(1)),
         video_click::ClickAction::ToggleFullscreen
     );
 
@@ -8679,11 +8679,25 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
 }
 
 #[test]
+fn video_click_source_tracks_open_and_closed_media() {
+    let mut state = PlayerState {
+        source_generation: 7,
+        current_file: Some(PathBuf::from("movie.mkv")),
+        ..PlayerState::default()
+    };
+    assert_eq!(video_click_source(&state), Some(7));
+    state.current_file = None;
+    assert_eq!(video_click_source(&state), None);
+    state.source_generation += 1;
+    state.current_url = Some("https://example.com/video".to_owned());
+    assert_eq!(video_click_source(&state), Some(8));
+}
+
+#[test]
 fn fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state() {
     // The double-click path routes through the click arbiter, undoing the
     // first click's play/pause toggle before toggling fullscreen.
     let mpv_bridge = include_str!("mpv_bridge.rs");
-    assert!(mpv_bridge.contains("next.release(press_count, has_loaded_media(&click_state))"));
     assert!(mpv_bridge.contains("toggle_fullscreen(&click_window, &click_state)"));
 
     // The toggle resolves Enter/Leave from the eagerly flipped intent rather

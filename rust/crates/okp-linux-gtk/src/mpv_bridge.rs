@@ -2191,6 +2191,10 @@ fn report_play_button_state(paused: bool) {
     }
 }
 
+pub(crate) fn video_click_source(state: &PlayerState) -> Option<u64> {
+    has_loaded_media_state(state).then_some(state.source_generation)
+}
+
 pub(crate) fn connect_video_clicks(
     video_area: &gtk::Widget,
     window: &gtk::ApplicationWindow,
@@ -2206,7 +2210,7 @@ pub(crate) fn connect_video_clicks(
     let click_state = Rc::clone(&state);
     // A single click toggles play/pause at once; the second click of a
     // double-click undoes it before toggling fullscreen (#1182).
-    let arbiter = Rc::new(Cell::new(video_click::ClickArbiter::new()));
+    let arbiter = Cell::new(video_click::ClickArbiter::new());
     click.connect_released(move |_, press_count, _, _| {
         let debug = env::var_os("OKP_DEBUG_INTERACTIONS").is_some();
         if suppress_video_click.replace(false) {
@@ -2222,19 +2226,15 @@ pub(crate) fn connect_video_clicks(
             eprintln!("interaction: video-single-click-released");
         }
         let mut next = arbiter.get();
-        let action = next.release(press_count, has_loaded_media(&click_state));
+        let action = next.release(press_count, video_click_source(&click_state.borrow()));
         arbiter.set(next);
-        let toggle_play_pause = |state: &Rc<RefCell<PlayerState>>| {
-            if let Some(mpv) = state.borrow().mpv.as_ref()
-                && let Err(error) = mpv.cycle_pause()
-            {
-                eprintln!("Failed to toggle playback: {error}");
-            }
-        };
         match action {
             video_click::ClickAction::Ignore => {}
             video_click::ClickAction::TogglePlayPause => {
-                toggle_play_pause(&click_state);
+                if !with_mpv(&click_state, Mpv::cycle_pause) {
+                    arbiter.set(video_click::ClickArbiter::new());
+                    return;
+                }
                 if debug {
                     eprintln!("interaction: video-single-click-committed");
                 }
@@ -2242,8 +2242,8 @@ pub(crate) fn connect_video_clicks(
             video_click::ClickAction::ToggleFullscreen
             | video_click::ClickAction::UndoPlayPauseAndToggleFullscreen => {
                 if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
-                    toggle_play_pause(&click_state);
-                    if debug {
+                    let sent = with_mpv(&click_state, Mpv::cycle_pause);
+                    if sent && debug {
                         eprintln!("interaction: video-double-click-undo-play-pause");
                     }
                 }
