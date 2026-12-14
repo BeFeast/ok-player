@@ -49,8 +49,8 @@ use okp_core::video_geometry::{VideoGeometry, VideoGeometryAction};
 use okp_core::{
     AppIdentity, aspect_resize, chapter_math, fullscreen_toggle, launch_args, lrc, m3u,
     media_formats, network_media, ok_player_uri, online_subtitles, progress_report,
-    scribe_subtitles, seek_readout, subtitle_delay, subtitle_import, subtitle_search, time_code,
-    timeline_buffer, video_click, volume, window_fit, youtube_open,
+    resize_authority, scribe_subtitles, seek_readout, subtitle_delay, subtitle_import,
+    subtitle_search, time_code, timeline_buffer, video_click, volume, window_fit, youtube_open,
 };
 use okp_mpv::{
     AbLoopState, Chapter, EndFileReason, InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvEvent,
