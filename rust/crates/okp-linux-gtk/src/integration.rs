@@ -884,12 +884,17 @@ const PACKAGED_DESKTOP_ENTRY: &str =
     include_str!("../../../packaging/linux/com.befeast.okplayer.desktop");
 const GENERATED_DESKTOP_MARKER: &str = "X-OK-Player-Generated=true";
 
+pub(crate) struct MediaDesktopLauncher {
+    path: PathBuf,
+    extract_and_run: bool,
+}
+
 /// Create a launcher for a portable run, or update a launcher from an earlier run.
 /// Installed entries belong to their installer and keep their original Exec and metadata.
 pub(crate) fn ensure_media_desktop_entry(
     data_home: Option<&Path>,
     installed_entry: Option<&Path>,
-    resolve_launcher: impl FnOnce() -> Result<PathBuf, String>,
+    resolve_launcher: impl FnOnce() -> Result<MediaDesktopLauncher, String>,
 ) -> Result<(), String> {
     let user_entry = data_home.map(|home| home.join("applications").join(LINUX_DESKTOP_ID));
     let replacing = match installed_entry {
@@ -911,10 +916,12 @@ pub(crate) fn ensure_media_desktop_entry(
 
     let entry = user_entry.ok_or_else(|| "No XDG user data directory found".to_owned())?;
     let launcher = resolve_launcher()?;
-    let argument = desktop_exec_argument(&launcher)?;
+    let argument = desktop_exec_argument(&launcher.path)?;
     // GIO checks the first word before expanding %% escapes. Use env for paths
     // containing a literal percent so that check sees an executable it can find.
-    let command = if argument.contains('%') {
+    let command = if launcher.extract_and_run {
+        format!("env APPIMAGE_EXTRACT_AND_RUN=1 {argument}")
+    } else if argument.contains('%') {
         format!("env -- {argument}")
     } else {
         argument
@@ -941,10 +948,12 @@ pub(crate) fn ensure_media_desktop_entry(
 
 pub(crate) fn media_desktop_launcher(
     appimage: Option<PathBuf>,
+    extract_and_run: bool,
     current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<MediaDesktopLauncher, String> {
     use std::os::unix::fs::PermissionsExt;
 
+    let extract_and_run = appimage.is_some() && extract_and_run;
     let launcher = match appimage {
         Some(path) => path,
         None => current_exe().map_err(|error| error.to_string())?,
@@ -953,7 +962,10 @@ pub(crate) fn media_desktop_launcher(
         && fs::metadata(&launcher)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     {
-        return Ok(launcher);
+        return Ok(MediaDesktopLauncher {
+            path: launcher,
+            extract_and_run,
+        });
     }
     Err(
         "The current launcher is no longer executable. Reopen OK Player from its current location."
@@ -991,7 +1003,11 @@ fn make_default_for_user(
     let data_home = user_data_home();
     let installed_entry = linux_desktop_entry_path();
     ensure_media_desktop_entry(data_home.as_deref(), installed_entry.as_deref(), || {
-        media_desktop_launcher(env::var_os("APPIMAGE").map(PathBuf::from), env::current_exe)
+        media_desktop_launcher(
+            env::var_os("APPIMAGE").map(PathBuf::from),
+            env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some(),
+            env::current_exe,
+        )
     })?;
     if installed_entry.is_none()
         && find_executable("update-desktop-database").is_some()

@@ -322,7 +322,8 @@ accepted:
 - Settings → Integration → **Make Default** registers the key audio and video types through
   `xdg-mime` and also claims `x-scheme-handler/ok-player` while link handling is on.
   A portable run without a desktop entry creates one for the current user. It points to
-  the AppImage file or the running executable. After moving an AppImage, reopen it and
+  the AppImage file or the running executable. AppImages started with
+  `APPIMAGE_EXTRACT_AND_RUN` keep that launch mode. After moving an AppImage, reopen it and
   select **Make Default** again to update its launcher. Existing installer entries are reused.
   Use **Default Apps** to choose another media player later.
 - Settings → Integration → **Open ok-player:// links** turns handling off and on. Off adds

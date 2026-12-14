@@ -2856,14 +2856,16 @@ fn portable_make_default_registers_and_launches_the_appimage() {
     fs::write(
         &appimage,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
             output.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
     ensure_media_desktop_entry(Some(&data), None, || {
-        media_desktop_launcher(Some(appimage.clone()), || panic!("use the outer AppImage"))
+        media_desktop_launcher(Some(appimage.clone()), true, || {
+            panic!("use the outer AppImage")
+        })
     })
     .expect("register portable desktop entry");
     assert!(entry.is_file());
@@ -2899,7 +2901,7 @@ fn portable_make_default_registers_and_launches_the_appimage() {
     );
     assert_eq!(
         fs::read_to_string(output).unwrap().trim_end(),
-        media.to_str().unwrap()
+        format!("1\n{}", media.display())
     );
 
     xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
@@ -2922,7 +2924,7 @@ fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() 
     let original = launcher("original.AppImage");
     let moved = launcher("moved.AppImage");
     ensure_media_desktop_entry(Some(data), None, || {
-        media_desktop_launcher(None, || Ok(original.clone()))
+        media_desktop_launcher(None, false, || Ok(original.clone()))
     })
     .unwrap();
     assert!(
@@ -2932,7 +2934,7 @@ fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() 
     );
 
     ensure_media_desktop_entry(Some(data), Some(&entry), || {
-        media_desktop_launcher(Some(moved), || panic!("use the outer AppImage"))
+        media_desktop_launcher(Some(moved), false, || panic!("use the outer AppImage"))
     })
     .unwrap();
     let updated = fs::read_to_string(&entry).unwrap();
@@ -2940,7 +2942,7 @@ fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() 
     assert!(!updated.contains("original.AppImage"));
 
     let error = ensure_media_desktop_entry(Some(data), Some(&entry), || {
-        media_desktop_launcher(Some(data.join("missing.AppImage")), || {
+        media_desktop_launcher(Some(data.join("missing.AppImage")), false, || {
             panic!("broken AppImage")
         })
     })
