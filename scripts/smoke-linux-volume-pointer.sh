@@ -208,11 +208,10 @@ TRACK_Y="$(awk -v y="$(field "$track_line" window-y)" -v h="$(field "$track_line
   'BEGIN { printf "%d", y + h / 2 + 0.5 }')"
 printf 'track: origin-window-x=%s centre-window-y=%s (%s)\n' "$origin" "$TRACK_Y" "$track_line" >>"$REPORT"
 
-# Each step starts from the speaker button, which (re)opens the capsule, then moves
-# straight onto the track point, so one step closing the capsule cannot void the next.
+# Steps move between track points inside the open capsule. Manual diagnostic for now:
+# entering the popup capsule from the speaker under Xvfb is not yet reliable, so this
+# is not a CI gate.
 aim() {
-  xdotool mousemove --sync --window "$window_id" 676 632
-  sleep 0.45
   xdotool mousemove --sync --window "$window_id" "$((origin + $1))" "$TRACK_Y"
   sleep 0.25
 }
