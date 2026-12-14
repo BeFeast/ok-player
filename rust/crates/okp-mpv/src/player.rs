@@ -1998,7 +1998,7 @@ impl Mpv {
     }
 
     /// Create libmpv's CPU-only render context. This is the no-device fallback
-    /// used when a Flatpak has no accessible DRI node.
+    /// used when the Linux renderer policy selects playback without a DRI device.
     pub fn create_software_render_context(&mut self) -> Result<(), MpvError> {
         if self.render_context.is_some() {
             return Ok(());
