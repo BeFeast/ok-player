@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,6 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALLER = ROOT / "install.py"
 HOST_NAME = "org.ok_player.browser"
 INSTALLER_TIMEOUT_SECONDS = 30
 
@@ -31,10 +32,12 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def run_installer(self, *arguments: str, expect_success: bool = True):
+    def run_installer(self, *arguments: str, expect_success: bool = True, package: Path = ROOT):
+        if "--platform" not in arguments:
+            arguments = ("--platform", "linux", *arguments)
         command = [
             sys.executable,
-            os.fspath(INSTALLER),
+            os.fspath(package / "install.py"),
             "--user-home",
             os.fspath(self.home),
             *arguments,
@@ -209,6 +212,318 @@ class InstallerTests(unittest.TestCase):
         }
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
         return app
+
+    MAC_CHROME = ("--platform", "macos", "--browser", "chrome")
+    LINUX_CHROME = ("--platform", "linux", "--browser", "chrome")
+
+    def paths(self, *, macos: bool) -> dict[str, Path]:
+        if macos:
+            support = self.home / "Library/Application Support"
+            base = support / "OK Player/browser-extension"
+            extension, host = base / "chrome/extension", base / "chrome/host"
+            state, config = base / "state/chrome.json", support / "Google/Chrome"
+        else:
+            local = self.home / ".local"
+            extension = local / "share/ok-player/browser-extension/chrome/extension"
+            host = local / "lib/ok-player/browser-extension/chrome"
+            state = local / "state/ok-player/browser-extension/chrome.json"
+            config = self.home / ".config/google-chrome"
+        return {
+            "extension": extension,
+            "manifest": extension / "manifest.json",
+            "background": extension / "background.js",
+            "bridge": extension / "bridge.mjs",
+            "host": host / "ok_player_browser_host.py",
+            "config": host / "host-config.json",
+            "state": state,
+            "native": config / "NativeMessagingHosts" / f"{HOST_NAME}.json",
+        }
+
+    def make_package(self, version: str, *, change: tuple[str, ...] = ()) -> Path:
+        """A copy of the package as another release would ship it."""
+        package = Path(self.temporary.name) / f"package-{version}"
+        shutil.copytree(ROOT, package, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        manifest = package / "extension/manifest.json"
+        document = json.loads(manifest.read_bytes())
+        document["version"] = version
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        for name in change:
+            with (package / name).open("a", encoding="utf-8") as stream:
+                stream.write(f"\n# release {version}\n")
+        return package
+
+    def snapshot(self) -> dict[str, tuple[bytes, int]]:
+        """Every file under the temporary home, with its mode."""
+        return {
+            os.fspath(path.relative_to(self.home)): (path.read_bytes(), path.stat().st_mode)
+            for path in self.home.rglob("*")
+            if path.is_file()
+        }
+
+    def install_before_icons(self) -> dict[str, Path]:
+        """An install as the releases before the icon left it: no icon files and
+        no version in the record, and a user's file backed up at first install."""
+        self.make_app(["ok-player"])
+        paths = self.paths(macos=True)
+        manifest, state = paths["manifest"], paths["state"]
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes(b"prior contents")
+        self.run_installer(*self.MAC_CHROME, "--apply")
+        old = json.loads(manifest.read_bytes())
+        old["version"] = "1.0.0"
+        del old["icons"], old["action"]["default_icon"]
+        manifest.write_text(json.dumps(old), encoding="utf-8")
+        icons = paths["extension"] / "icons"
+        shutil.rmtree(icons)
+        record = json.loads(state.read_bytes())
+        del record["extension_version"]
+        record["targets"] = [item for item in record["targets"] if Path(item["path"]).parent != icons]
+        for item in record["targets"]:
+            if Path(item["path"]) == manifest:
+                item["installed_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        state.write_text(json.dumps(record), encoding="utf-8")
+        return paths
+
+    def test_second_apply_adds_the_icons_to_an_install_made_before_them(self) -> None:
+        paths = self.install_before_icons()
+        extension_id = json.loads(paths["state"].read_bytes())["extension_id"]
+
+        updated = self.run_installer(*self.MAC_CHROME, "--apply")
+        self.assertIn("click Reload", updated.stdout)
+        self.assertEqual(json.loads(paths["state"].read_bytes())["extension_id"], extension_id)
+        manifest = json.loads(paths["manifest"].read_bytes())
+        self.assertNotEqual(manifest["version"], "1.0.0")
+        self.assertEqual(set(manifest["icons"]), {"16", "32", "48", "128"})
+        self.assertEqual(set(manifest["action"]["default_icon"]), {"16", "32"})
+        for icons in (manifest["icons"], manifest["action"]["default_icon"]):
+            for size, relative in icons.items():
+                png = (paths["extension"] / relative).read_bytes()
+                self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">II", png[16:24]), (int(size), int(size)))
+
+        self.run_installer(*self.MAC_CHROME, "--uninstall")
+        self.assertEqual(paths["manifest"].read_bytes(), b"prior contents")
+        self.assertFalse(list((paths["extension"] / "icons").iterdir()))
+
+    def test_updates_replace_files_and_native_manifest_and_uninstall_restores_the_original(self) -> None:
+        self.make_app(["ok-player"])
+        for macos, args in ((False, self.LINUX_CHROME), (True, self.MAC_CHROME)):
+            with self.subTest(macos=macos):
+                paths = self.paths(macos=macos)
+                paths["native"].parent.mkdir(parents=True)
+                paths["native"].write_bytes(b"the user's own manifest")
+                paths["native"].chmod(0o600)
+                before = self.snapshot()
+                self.run_installer(*args, "--apply")
+                identity = json.loads(paths["native"].read_bytes())
+                config = paths["config"].read_bytes()
+
+                for version in ("7.0.0", "7.1.0"):
+                    package = self.make_package(
+                        f"{version}.{int(macos)}",
+                        change=("extension/background.js", "host/ok_player_browser_host.py"),
+                    )
+                    installer = package / "install.py"
+                    source = installer.read_text(encoding="utf-8")
+                    changed = source.replace("Open URLs in the installed OK Player", f"Host {version}")
+                    self.assertNotEqual(source, changed)
+                    installer.write_text(changed, encoding="utf-8")
+                    self.run_installer(*args, "--apply", package=package)
+                    for installed, shipped in (
+                        ("manifest", "extension/manifest.json"),
+                        ("background", "extension/background.js"),
+                        ("host", "host/ok_player_browser_host.py"),
+                    ):
+                        self.assertEqual(paths[installed].read_bytes(), (package / shipped).read_bytes())
+                    self.assertTrue(os.access(paths["host"], os.X_OK))
+                    native = json.loads(paths["native"].read_bytes())
+                    self.assertEqual(native, {**identity, "description": f"Host {version}"})
+                    self.assertEqual(paths["config"].read_bytes(), config)
+
+                self.run_installer(*args, "--uninstall")
+                self.assertEqual(self.snapshot(), before)
+
+    def test_apply_on_a_current_or_newer_install_says_so_and_changes_nothing(self) -> None:
+        newer = self.make_package("9.10.0", change=("extension/background.js",))
+        older = self.make_package("9.9.0")
+        self.run_installer(*self.LINUX_CHROME, "--apply", package=newer)
+        before = self.snapshot()
+
+        current = self.run_installer(*self.LINUX_CHROME, "--apply", package=newer)
+        self.assertIn("already up to date. Nothing was changed", current.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+        downgrade = self.run_installer(*self.LINUX_CHROME, "--apply", package=older)
+        self.assertIn("9.10.0 for chrome is newer than this package (9.9.0)", downgrade.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_dry_run_over_an_install_shows_the_update_and_writes_nothing(self) -> None:
+        self.run_installer(*self.LINUX_CHROME, "--apply")
+        before = self.snapshot()
+        planned = self.run_installer(
+            *self.LINUX_CHROME, "--dry-run", package=self.make_package("9.0.0")
+        )
+        self.assertIn("Would update", planned.stdout)
+        self.assertIn(os.fspath(self.paths(macos=False)["manifest"]), planned.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_update_stops_before_a_file_the_user_changed_and_continues_once_it_is_moved(self) -> None:
+        self.run_installer(*self.LINUX_CHROME, "--apply")
+        paths = self.paths(macos=False)
+        paths["background"].write_bytes(b"local changes")
+        package = self.make_package("9.0.0", change=("extension/background.js",))
+        before = self.snapshot()
+
+        refused = self.run_installer(
+            *self.LINUX_CHROME, "--apply", package=package, expect_success=False
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(os.fspath(paths["background"]), refused.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+        copy = paths["background"].rename(self.home / "my-background.js")
+        self.run_installer(*self.LINUX_CHROME, "--apply", package=package)
+        self.assertEqual(copy.read_bytes(), b"local changes")
+        self.assertEqual(
+            paths["background"].read_bytes(), (package / "extension/background.js").read_bytes()
+        )
+
+    def test_update_keeps_a_changed_file_the_new_version_does_not_touch(self) -> None:
+        self.run_installer(*self.LINUX_CHROME, "--apply")
+        paths = self.paths(macos=False)
+        native = json.loads(paths["native"].read_bytes())
+        native["allowed_origins"].append("chrome-extension://" + "a" * 32 + "/")
+        paths["native"].write_text(json.dumps(native), encoding="utf-8")
+        edited = paths["native"].read_bytes()
+
+        updated = self.run_installer(
+            *self.LINUX_CHROME, "--apply", package=self.make_package("9.0.0")
+        )
+        self.assertIn(f"Kept your changed file: {paths['native']}", updated.stdout)
+        self.assertEqual(paths["native"].read_bytes(), edited)
+        self.assertEqual(json.loads(paths["manifest"].read_bytes())["version"], "9.0.0")
+
+    def test_update_backs_up_a_users_file_found_where_a_new_file_goes(self) -> None:
+        paths = self.install_before_icons()
+        icon = paths["extension"] / "icons/icon-128.png"
+        icon.parent.mkdir()
+        icon.write_bytes(b"custom icon")
+        unrelated = icon.with_name("notes.txt")
+        unrelated.write_bytes(b"not ours")
+
+        self.run_installer(*self.MAC_CHROME, "--apply")
+        self.assertEqual(icon.read_bytes()[:4], b"\x89PNG")
+        self.run_installer(
+            *self.MAC_CHROME, "--apply",
+            package=self.make_package("9.0.0", change=("extension/icons/icon-128.png",)),
+        )
+        self.run_installer(*self.MAC_CHROME, "--uninstall")
+        self.assertEqual(icon.read_bytes(), b"custom icon")
+        self.assertEqual(unrelated.read_bytes(), b"not ours")
+
+    def run_with_failing_replace(self, package: Path, failure: str) -> subprocess.CompletedProcess:
+        """Run the package's installer with `failure` executed right after the
+        new extension manifest, one of the last files, was put in place."""
+        script = f"""
+import os, runpy, sys
+replace = os.replace
+done = False
+def failing(source, target):
+    global done
+    replace(source, target)
+    if not done and str(target).endswith("extension/manifest.json"):
+        done = True
+        {failure}
+os.replace = failing
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        return subprocess.run(
+            [
+                sys.executable, "-c", script, os.fspath(package / "install.py"),
+                "--user-home", os.fspath(self.home), *self.LINUX_CHROME, "--apply",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            timeout=INSTALLER_TIMEOUT_SECONDS,
+        )
+
+    def test_failed_update_leaves_the_old_install_as_it_was(self) -> None:
+        original = self.snapshot()
+        self.run_installer(*self.LINUX_CHROME, "--apply")
+        package = self.make_package(
+            "9.0.0", change=("extension/background.js", "host/ok_player_browser_host.py")
+        )
+        before = self.snapshot()
+        for failure in ("raise OSError('disk failure')", "raise KeyboardInterrupt()"):
+            with self.subTest(failure=failure):
+                failed = self.run_with_failing_replace(package, failure)
+                self.assertNotEqual(failed.returncode, 0)
+                after = self.snapshot()
+                state = os.fspath(self.paths(macos=False)["state"].relative_to(self.home))
+                self.assertEqual(json.loads(after[state][0]), json.loads(before[state][0]))
+                self.assertEqual(after, before)
+        self.run_installer(*self.LINUX_CHROME, "--uninstall")
+        self.assertEqual(self.snapshot(), original)
+
+    def test_killed_update_is_undone_by_the_next_apply_or_uninstall(self) -> None:
+        original = self.snapshot()
+        paths = self.paths(macos=False)
+        for version, action in (("9.0.0", "--apply"), ("9.1.0", "--uninstall")):
+            with self.subTest(action=action):
+                self.run_installer(*self.LINUX_CHROME, "--apply")
+                package = self.make_package(version, change=("extension/bridge.mjs",))
+                killed = self.run_with_failing_replace(package, "os._exit(9)")
+                self.assertEqual(killed.returncode, 9)
+                self.assertEqual(json.loads(paths["manifest"].read_bytes())["version"], version)
+
+                self.run_installer(*self.LINUX_CHROME, action, package=package)
+                if action == "--apply":
+                    self.assertNotIn("pending_update", json.loads(paths["state"].read_bytes()))
+                    self.assertEqual(
+                        paths["bridge"].read_bytes(), (package / "extension/bridge.mjs").read_bytes()
+                    )
+                    self.run_installer(*self.LINUX_CHROME, "--uninstall")
+                for path in paths["extension"].rglob("*"):
+                    self.assertFalse(path.is_file(), path)
+                self.assertFalse(paths["native"].exists())
+                self.assertFalse(paths["state"].exists())
+                self.assertEqual(self.player.read_bytes(), original[".local/bin/ok-player"][0])
+
+    def test_update_keeps_the_recorded_player_and_browser_until_told_otherwise(self) -> None:
+        player = self.player.rename(self.home / "portable player")
+        custom = self.home / "custom config"
+        args = ("--browser", "helium")
+        self.run_installer(
+            *args, "--browser-config-dir", os.fspath(custom), "--player", os.fspath(player),
+            "--load-extension", "--apply",
+        )
+        flags = self.home / ".config/helium-browser-flags.conf"
+        flags.write_bytes(flags.read_bytes() + b"--operator-added-later\n")
+        config = self.home / ".local/lib/ok-player/browser-extension/helium/host-config.json"
+        native = custom / "NativeMessagingHosts" / f"{HOST_NAME}.json"
+        previous = flags.read_bytes(), config.read_bytes(), native.read_bytes()
+        self.run_installer(*args, "--apply", package=self.make_package("9.0.0"))
+        self.assertEqual(previous, (flags.read_bytes(), config.read_bytes(), native.read_bytes()))
+        self.assertFalse((self.home / ".config/net.imput.helium").exists())
+
+        newer = self.make_package("9.1.0")
+        moved = self.run_installer(
+            *args, "--browser-config-dir", os.fspath(self.home / "other"), "--apply",
+            package=newer, expect_success=False,
+        )
+        self.assertIn("Run --uninstall before moving it", moved.stderr)
+        self.assertFalse((self.home / "other").exists())
+
+        replacement = player.rename(self.home / "new player")
+        flags.write_bytes(b"--operator-added-later\n")
+        self.run_installer(
+            *args, "--player", os.fspath(replacement), "--load-extension", "--apply", package=newer
+        )
+        self.assertEqual(json.loads(config.read_bytes())["player_path"], os.fspath(replacement))
+        self.assertIn(b"--load-extension=", flags.read_bytes())
+        self.run_installer(*args, "--uninstall")
+        self.assertEqual(flags.read_bytes(), b"--operator-added-later\n")
+        self.assertFalse(config.exists())
 
     def test_macos_chrome_install_binds_the_app_and_uninstall_removes_it(self) -> None:
         app = self.make_app(["ok-player"])

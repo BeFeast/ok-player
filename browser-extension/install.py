@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Install or remove the per-user OK Player Chromium native-messaging bridge."""
+"""Install, update or remove the per-user OK Player Chromium native-messaging bridge."""
 
 from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import stat
 import sys
 import tempfile
@@ -19,7 +20,6 @@ HOST_NAME = "org.ok_player.browser"
 STATE_VERSION = 1
 MAX_BACKUP_BYTES = 1024 * 1024
 EXTENSION_FILES = (
-    "manifest.json",
     "bridge.mjs",
     "background.js",
     "error.html",
@@ -28,6 +28,7 @@ EXTENSION_FILES = (
     "icons/icon-32.png",
     "icons/icon-48.png",
     "icons/icon-128.png",
+    "manifest.json",  # Publish references only after the new assets are in place.
 )
 MACOS_SUPPORT = Path("Library/Application Support")
 # Per platform: each browser's configuration root under the user's home.
@@ -101,7 +102,8 @@ def read_small_regular_file(path: Path) -> tuple[bytes, int] | None:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
-def atomic_write(path: Path, content: bytes, mode: int, *, sync: bool = False) -> None:
+def stage_file(path: Path, content: bytes, mode: int, *, sync: bool = False) -> Path:
+    """Write the content next to `path`, ready to be renamed over it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name: str | None = None
     try:
@@ -114,11 +116,19 @@ def atomic_write(path: Path, content: bytes, mode: int, *, sync: bool = False) -
             if sync:
                 os.fsync(stream.fileno())
         os.chmod(temporary_name, mode)
-        os.replace(temporary_name, path)
-        temporary_name = None
-    finally:
+    except BaseException:
         if temporary_name is not None:
             Path(temporary_name).unlink(missing_ok=True)
+        raise
+    return Path(temporary_name)
+
+
+def atomic_write(path: Path, content: bytes, mode: int, *, sync: bool = False) -> None:
+    temporary = stage_file(path, content, mode, sync=sync)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def append_flag(existing: bytes, flag: str) -> bytes:
@@ -174,10 +184,6 @@ def layout(args, user_home: Path) -> Layout:
         user_home / ".local/lib/ok-player/browser-extension" / args.browser,
         user_home / ".local/state/ok-player/browser-extension" / f"{args.browser}.json",
     )
-
-
-def state_path(args, user_home: Path) -> Path:
-    return layout(args, user_home).state
 
 
 def browser_config_path(args, user_home: Path) -> Path:
@@ -238,57 +244,41 @@ def macos_app(args, user_home: Path) -> Path:
     return app
 
 
-def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str, Path]:
-    if args.load_extension and (args.browser != "helium" or args.platform != "linux"):
-        raise InstallError("--load-extension is supported only for the Helium Linux wrapper.")
+def packaged_files(paths: Layout) -> tuple[list[Target], dict]:
     root = source_root()
     extension_source = root / "extension"
     host_source = root / "host/ok_player_browser_host.py"
+    targets = []
     try:
-        manifest = json.loads((extension_source / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        targets.append(Target(paths.host / host_source.name, host_source.read_bytes(), 0o755))
+        for name in EXTENSION_FILES:
+            targets.append(Target(paths.extension / name, (extension_source / name).read_bytes(), 0o644))
+    except OSError as error:
+        raise InstallError(f"Cannot read bundled browser integration: {error}") from error
+    try:
+        manifest = json.loads(targets[-1].content)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise InstallError("The bundled extension manifest could not be read.") from error
     if not isinstance(manifest, dict):
         raise InstallError("The bundled extension manifest is invalid.")
-    public_id = extension_id(manifest)
+    return targets, manifest
 
+
+def host_config_target(args, user_home: Path, paths: Layout) -> tuple[Target, Path]:
     if args.platform == "macos":
         player = macos_app(args, user_home)
         host_config = {"player_app": os.fspath(player), "opener": MACOS_OPENER}
     else:
         player = linux_player(args, user_home)
         host_config = {"player_path": os.fspath(player)}
+    return Target(paths.host / "host-config.json", json_bytes(host_config), 0o600), player
 
-    paths = layout(args, user_home)
-    installed_extension = paths.extension
-    installed_host = paths.host
-    host_target = installed_host / "ok_player_browser_host.py"
 
-    targets: list[Target] = []
-    for name in EXTENSION_FILES:
-        source = extension_source / name
-        try:
-            content = source.read_bytes()
-        except OSError as error:
-            raise InstallError(f"The bundled extension file is missing: {source}") from error
-        targets.append(Target(installed_extension / name, content, 0o644))
-    try:
-        host_content = host_source.read_bytes()
-    except OSError as error:
-        raise InstallError(f"The bundled native host is missing: {host_source}") from error
-    targets.append(Target(host_target, host_content, 0o755))
-    targets.append(
-        Target(
-            installed_host / "host-config.json",
-            json_bytes(host_config),
-            0o600,
-        )
-    )
-
+def native_manifest_target(args, user_home: Path, paths: Layout, public_id: str) -> Target:
     native_manifest = {
         "name": HOST_NAME,
         "description": "Open URLs in the installed OK Player",
-        "path": os.fspath(host_target),
+        "path": os.fspath(paths.host / "ok_player_browser_host.py"),
         "type": "stdio",
         "allowed_origins": [f"chrome-extension://{public_id}/"],
     }
@@ -297,22 +287,27 @@ def build_targets(args, user_home: Path) -> tuple[list[Target], Path, str, Path]
         / "NativeMessagingHosts"
         / f"{HOST_NAME}.json"
     )
-    targets.append(Target(native_target, json_bytes(native_manifest), 0o644))
+    return Target(native_target, json_bytes(native_manifest), 0o644)
 
-    if args.load_extension:
-        flags_path = (
-            require_absolute(args.browser_flags_file, "--browser-flags-file")
-            if args.browser_flags_file
-            else user_home / ".config/helium-browser-flags.conf"
-        )
-        prior = read_small_regular_file(flags_path)
-        prior_content, prior_mode = prior if prior is not None else (b"", 0o644)
-        flag = f"--load-extension={installed_extension}"
-        updated = append_flag(prior_content, flag)
-        if updated != prior_content:
-            targets.append(Target(flags_path, updated, prior_mode, "flag", flag))
 
-    return targets, player, public_id, installed_extension
+def flag_target(args, user_home: Path, paths: Layout) -> Target | None:
+    """The Helium flags file with the extension's line added, if it is missing."""
+    if not args.load_extension:
+        return None
+    if args.browser != "helium" or args.platform != "linux":
+        raise InstallError("--load-extension is supported only for the Helium Linux wrapper.")
+    flags_path = (
+        require_absolute(args.browser_flags_file, "--browser-flags-file")
+        if args.browser_flags_file
+        else user_home / ".config/helium-browser-flags.conf"
+    )
+    prior = read_small_regular_file(flags_path)
+    prior_content, prior_mode = prior if prior is not None else (b"", 0o644)
+    flag = f"--load-extension={paths.extension}"
+    updated = append_flag(prior_content, flag)
+    if updated == prior_content:
+        return None
+    return Target(flags_path, updated, prior_mode, "flag", flag)
 
 
 def record_targets(targets: list[Target]) -> list[dict[str, object]]:
@@ -397,14 +392,19 @@ def restore_target(record: dict[str, object]) -> None:
 
 
 def install(args, user_home: Path, dry_run: bool) -> int:
-    state = state_path(args, user_home)
+    paths = layout(args, user_home)
+    state = paths.state
     if state.is_symlink():
         raise InstallError(f"Refusing symbolic-link install state: {state}")
     if state.exists():
-        raise InstallError(
-            f"Browser integration is already recorded for {args.browser}. Run --uninstall before applying it again."
-        )
-    targets, player, public_id, installed_extension = build_targets(args, user_home)
+        return update(args, user_home, paths, dry_run)
+    flag = flag_target(args, user_home, paths)
+    targets, manifest = packaged_files(paths)
+    public_id = extension_id(manifest)
+    config, player = host_config_target(args, user_home, paths)
+    targets += [config, native_manifest_target(args, user_home, paths, public_id)]
+    if flag is not None:
+        targets.append(flag)
     records = record_targets(targets)
     verb = "Would install" if dry_run else "Installing"
     print(f"{verb} extension {public_id} for {args.browser} with player {player}")
@@ -418,6 +418,7 @@ def install(args, user_home: Path, dry_run: bool) -> int:
         "version": STATE_VERSION,
         "browser": args.browser,
         "extension_id": public_id,
+        "extension_version": manifest.get("version"),
         "targets": records,
     }
     atomic_write(state, json_bytes(state_document), 0o600, sync=True)
@@ -437,19 +438,21 @@ def install(args, user_home: Path, dry_run: bool) -> int:
             ) from error
         state.unlink(missing_ok=True)
         raise InstallError(f"Installation failed: {error}") from error
-    print("Installed files. Restart the browser yourself to load them; no browser was started.")
+    print("Installed files; no browser was started.")
     if not args.load_extension:
         print(
             "To add the extension: open chrome://extensions, turn on Developer mode, "
-            f"choose Load unpacked and select {installed_extension}"
+            f"choose Load unpacked and select {paths.extension}"
         )
+    else:
+        print("Restart Helium to load the extension.")
     return 0
 
 
-def uninstall(args, user_home: Path) -> int:
-    state = state_path(args, user_home)
+def load_state(paths: Layout, browser: str) -> dict:
+    state = paths.state
     if state.is_symlink() or not state.is_file():
-        raise InstallError(f"No recorded {args.browser} browser integration was found at {state}.")
+        raise InstallError(f"No recorded {browser} browser integration was found at {state}.")
     try:
         document = json.loads(state.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -457,10 +460,219 @@ def uninstall(args, user_home: Path) -> int:
     if (
         not isinstance(document, dict)
         or document.get("version") != STATE_VERSION
-        or document.get("browser") != args.browser
+        or document.get("browser") != browser
         or not isinstance(document.get("targets"), list)
+        or not isinstance(document.get("pending_update", []), list)
+        or not all(
+            isinstance(record, dict) and isinstance(record.get("path"), str)
+            for record in document["targets"] + document.get("pending_update", [])
+        )
     ):
         raise InstallError(f"The install state is invalid: {state}")
+    return document
+
+
+def recover_update(paths: Layout, document: dict) -> dict:
+    """Put back the files of an update that did not finish, whether it failed or
+    the installer was killed between two writes. Returns the state without it."""
+    errors = []
+    for snapshot in reversed(document.get("pending_update", [])):
+        try:
+            restore_target(snapshot)
+        except (OSError, InstallError) as error:
+            errors.append(str(error))
+    if errors:
+        raise InstallError("An unfinished update could not be undone: " + " ".join(errors))
+    recovered = {key: value for key, value in document.items() if key != "pending_update"}
+    atomic_write(paths.state, json_bytes(recovered), 0o600, sync=True)
+    return recovered
+
+
+def version_key(version: object) -> tuple[int, ...] | None:
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        return None
+    parts = [int(part) for part in version.split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def installed_version(paths: Layout, document: dict) -> object:
+    """Installs made before the version was recorded have it only in the manifest."""
+    if "extension_version" in document:
+        return document["extension_version"]
+    current = read_small_regular_file(paths.extension / "manifest.json")
+    try:
+        manifest = json.loads(current[0]) if current is not None else None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return manifest.get("version") if isinstance(manifest, dict) else None
+
+
+def update_targets(
+    args, user_home: Path, paths: Layout, records: dict[str, dict], packaged: list[Target], public_id: str
+) -> list[Target]:
+    """What this package would install over the recorded one. The player and the
+    browser stay the recorded ones unless the command names another player."""
+    flag = flag_target(args, user_home, paths)
+    targets = list(packaged)
+
+    config = paths.host / "host-config.json"
+    current = read_small_regular_file(config)
+    record = records.get(os.fspath(config))
+    if args.player or record is None or current is None or current[0] == decode_previous(record):
+        targets.append(host_config_target(args, user_home, paths)[0])
+
+    recorded = [
+        Path(path)
+        for path in records
+        if Path(path).name == f"{HOST_NAME}.json" and Path(path).parent.name == "NativeMessagingHosts"
+    ]
+    native = native_manifest_target(args, user_home, paths, public_id)
+    if recorded:
+        if args.browser_config_dir and native.path != recorded[0]:
+            raise InstallError(
+                f"This installation is registered in {recorded[0].parent}. "
+                "Run --uninstall before moving it to another browser configuration."
+            )
+        native = replace(native, path=recorded[0])
+    targets.append(native)
+    if flag is not None:
+        targets.append(flag)
+    return targets
+
+
+def update(args, user_home: Path, paths: Layout, dry_run: bool) -> int:
+    document = load_state(paths, args.browser)
+    if "pending_update" in document:
+        if dry_run:
+            print("An earlier update did not finish. --apply will undo it and then update.")
+            print("Dry run only; no files were changed and no browser was started.")
+            return 0
+        document = recover_update(paths, document)
+        print("Undid an earlier update that did not finish.")
+
+    packaged, manifest = packaged_files(paths)
+    public_id = extension_id(manifest)
+    version = manifest.get("version")
+    if version_key(version) is None:
+        raise InstallError("The bundled extension manifest has no valid version.")
+    if document.get("extension_id") != public_id:
+        raise InstallError("The bundled extension ID does not match this installation.")
+    records = {record["path"]: dict(record) for record in document["targets"]}
+    if os.fspath(paths.extension / "manifest.json") not in records:
+        raise InstallError(
+            "This installation was recorded under another home path. "
+            f"Use the --user-home it was installed with; see {paths.state}."
+        )
+
+    old_version = installed_version(paths, document)
+    old_key = version_key(old_version)
+    if old_key is not None and old_key > version_key(version):
+        print(
+            f"The installed extension {old_version} for {args.browser} is newer than "
+            f"this package ({version}). Nothing was changed."
+        )
+        return 0
+
+    # `installed_sha256` is what the last run wrote, so comparing it with the
+    # file and the package tells an edit by the user from a new version.
+    changes: list[tuple[Target, dict]] = []
+    kept: list[Path] = []
+    conflicts: list[Path] = []
+    adopted = False
+    targets = update_targets(args, user_home, paths, records, packaged, public_id)
+    for target, snapshot in zip(targets, record_targets(targets)):
+        record = records.get(snapshot["path"])
+        if record is None:
+            # Not ours yet: a file already there is backed up for uninstall.
+            records[snapshot["path"]] = snapshot
+            changes.append((target, snapshot))
+            continue
+        if target.kind == "flag":
+            # Keep the first record: uninstall then removes only our line.
+            changes.append((target, snapshot))
+            continue
+        current = decode_previous(snapshot)
+        base, new = record.get("installed_sha256"), snapshot["installed_sha256"]
+        if current == target.content:
+            adopted = adopted or base != new
+        elif current is None or sha256(current) == base or current == decode_previous(record):
+            changes.append((target, snapshot))
+        elif base == new:
+            kept.append(target.path)
+            continue
+        else:
+            conflicts.append(target.path)
+            continue
+        record["installed_sha256"] = new
+    if conflicts:
+        raise InstallError(
+            "Nothing was updated. The new version replaces files that were changed after installation: "
+            + ", ".join(map(str, conflicts))
+            + ". Move your copies elsewhere, then run the same command again."
+        )
+
+    for path in kept:
+        print(f"Kept your changed file: {path}")
+    if not changes:
+        if adopted and not dry_run:
+            updated = dict(document, extension_version=version, targets=list(records.values()))
+            atomic_write(paths.state, json_bytes(updated), 0o600, sync=True)
+        print(f"Open in OK Player {version} for {args.browser} is already up to date. Nothing was changed.")
+        return 0
+    verb = "Would update" if dry_run else "Updating"
+    print(f"{verb} extension {public_id} for {args.browser} from {old_version or 'an unknown version'} to {version}")
+    for target, _ in changes:
+        print(f"  {target.path}")
+    if dry_run:
+        print("Dry run only; no files were changed and no browser was started.")
+        return 0
+
+    updated = dict(document, extension_version=version, targets=list(records.values()))
+    write_update(paths, document, updated, changes)
+    print("Updated in place; no browser was started.")
+    if any(paths.extension in target.path.parents for target, _ in changes):
+        print("In each browser profile, open chrome://extensions and click Reload on Open in OK Player.")
+    return 0
+
+
+def write_update(paths: Layout, document: dict, updated: dict, changes: list[tuple[Target, dict]]) -> None:
+    """Replace the files as one step: write every new file beside the old one
+    first, record how to undo, rename, then commit the new state."""
+    staged: list[tuple[Path, Path]] = []
+    pending = dict(document, pending_update=[snapshot for _, snapshot in changes])
+    recording = False
+    try:
+        for target, _ in changes:
+            staged.append((stage_file(target.path, target.content, target.mode), target.path))
+        recording = True
+        atomic_write(paths.state, json_bytes(pending), 0o600, sync=True)
+        for temporary, path in staged:
+            os.replace(temporary, path)
+        atomic_write(paths.state, json_bytes(updated), 0o600, sync=True)
+    except BaseException as error:
+        if recording:
+            try:
+                recover_update(paths, pending)
+            except (InstallError, OSError) as recovery:
+                raise InstallError(
+                    f"Update failed: {error}. {recovery} Run the same command again to finish the recovery."
+                ) from error
+        if isinstance(error, OSError):
+            raise InstallError(f"Update failed; the previous installation is unchanged: {error}") from error
+        raise
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+
+
+def uninstall(args, user_home: Path) -> int:
+    paths = layout(args, user_home)
+    state = paths.state
+    document = load_state(paths, args.browser)
+    if "pending_update" in document:
+        document = recover_update(paths, document)
 
     records = document["targets"]
     # Detect conflicts before removing any ordinary managed file.
@@ -531,8 +743,8 @@ def parser() -> argparse.ArgumentParser:
     )
     actions = result.add_mutually_exclusive_group(required=True)
     actions.add_argument("--dry-run", action="store_true", help="Print the plan without changing files")
-    actions.add_argument("--apply", action="store_true", help="Install the integration")
-    actions.add_argument("--rollback", action="store_true", help="Restore files recorded by the last apply")
+    actions.add_argument("--apply", action="store_true", help="Install the integration, or update an existing one in place")
+    actions.add_argument("--rollback", action="store_true", help="Restore the files from before the first install")
     actions.add_argument("--uninstall", action="store_true", help="Alias for --rollback")
     return result
 
