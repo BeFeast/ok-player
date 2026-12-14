@@ -70,6 +70,7 @@ class AppImageGateTests(unittest.TestCase):
                 (" \t\n ", []),
                 ("", []),
                 ("unknown", []),
+                ("debian unknown", []),
                 (None, ["--inner", "--inner-ubuntu"]),
                 ("ubuntu", ["--inner-ubuntu"]),
                 ("ubuntu\ndebian", ["--inner-ubuntu", "--inner"]),

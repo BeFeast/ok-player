@@ -275,6 +275,15 @@ if (( ${#distros[@]} == 0 )); then
   echo "OKP_GATE_DISTROS must name at least one distro (debian and/or ubuntu)" >&2
   exit 2
 fi
+for distro in "${distros[@]}"; do
+  case "$distro" in
+    debian|ubuntu) ;;
+    *)
+      echo "Unknown OKP_GATE_DISTROS entry: $distro (expected debian and/or ubuntu)" >&2
+      exit 2
+      ;;
+  esac
+done
 mkdir -p "$evidence"
 if [[ -n "$(ls -A "$evidence")" ]]; then
   echo "Evidence directory $evidence is not empty" >&2
@@ -323,10 +332,6 @@ for distro in "${distros[@]}"; do
       rc=$?
       set -e
       if (( rc != 0 )); then status=$rc; fi
-      ;;
-    *)
-      echo "Unknown OKP_GATE_DISTROS entry: $distro (expected debian and/or ubuntu)" >&2
-      exit 2
       ;;
   esac
 done
