@@ -260,7 +260,7 @@ final class SessionProtocolTests: XCTestCase {
         guard case .commandRegistry(let commands) = reply.result else {
             return XCTFail("not a registry reply: \(reply.result)")
         }
-        XCTAssertEqual(commands.count, 67)
+        XCTAssertEqual(commands.count, 69)
         XCTAssertEqual(commands.first { $0.id == "send-feedback" }, RegistryCommand(
             id: "send-feedback", group: .settings, menu: .topLevel, label: "Send Feedback…",
             available: false, enabled: true, checked: false, shortcut: nil))
@@ -288,7 +288,7 @@ final class SessionProtocolTests: XCTestCase {
         guard case .shortcutTable(let shortcuts) = reply.result else {
             return XCTFail("not a shortcut table reply: \(reply.result)")
         }
-        XCTAssertEqual(shortcuts.count, 30)
+        XCTAssertEqual(shortcuts.count, 32)
         XCTAssertEqual(shortcuts.first { $0.action == "save-screenshot" }, ShortcutRow(
             action: "save-screenshot", label: "Save Screenshot", command: "save-frame",
             primary: ShortcutChord(key: "c", modifiers: ShortcutModifiers(), label: "C"), secondary: nil))

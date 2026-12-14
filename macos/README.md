@@ -530,8 +530,13 @@ from the session's command registry and shortcut table (`docs/session-abi.md`,
   table; a layout whose characters are not ASCII uses the key in the same place on the
   US layout. Every key press, and every command a menu item runs, reveals the transport
   controls.
+- **Playback speed:** press Shift+Period (`>`) to speed up or Shift+Comma (`<`) to
+  slow down. Each press moves one step through the Playback menu choices
+  (0.5×, 0.75×, 1×, 1.25×, 1.5×, 2×) and keeps a paused video paused. Period
+  and Comma alone still step through frames. Settings → Shortcuts lets you
+  change either binding. Existing custom shortcuts take precedence.
 - **Held keys:** the session's `repeating_shortcuts` query lists the steps a held key
-  repeats (seek, volume, frame, subtitle delay, size and cues). Any other command runs
+  repeats (seek, volume, frame, speed, subtitle delay, size and cues). Any other command runs
   once per physical press: AppKit's auto-repeats of a held Space, M or F are taken and
   run nothing, whether the video or the scrubber has keyboard focus.
 - **Commands this shell carries out:** Open file, Open folder, Fullscreen and Escape

@@ -427,5 +427,31 @@
       },
       "label": "Shift+Cmd+P"
     }
+  },
+  {
+    "action": "speed-up",
+    "chord": {
+      "key": "period",
+      "modifiers": {
+        "ctrl": false,
+        "alt": false,
+        "shift": true,
+        "cmd": false
+      },
+      "label": "Shift+."
+    }
+  },
+  {
+    "action": "speed-down",
+    "chord": {
+      "key": "comma",
+      "modifiers": {
+        "ctrl": false,
+        "alt": false,
+        "shift": true,
+        "cmd": false
+      },
+      "label": "Shift+,"
+    }
   }
 ]

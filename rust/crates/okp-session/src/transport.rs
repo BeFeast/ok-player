@@ -220,6 +220,18 @@ fn current_speed(speed: Option<f64>) -> f64 {
     speed.filter(|value| value.is_finite()).unwrap_or(1.0)
 }
 
+/// The next menu choice in the requested direction, including when a file
+/// has a custom speed between presets. Reaching the end leaves it unchanged.
+pub(crate) fn stepped_speed(speed: Option<f64>, faster: bool) -> Option<f64> {
+    let current = current_speed(speed);
+    let mut presets = SPEED_PRESETS.into_iter();
+    if faster {
+        presets.find(|&speed| speed > current)
+    } else {
+        presets.rfind(|&speed| speed < current)
+    }
+}
+
 /// `1.25×`, as the Linux speed control shows it.
 pub(crate) fn format_speed(speed: f64) -> String {
     format!("{:.2}×", speed.clamp(0.25, 4.0))

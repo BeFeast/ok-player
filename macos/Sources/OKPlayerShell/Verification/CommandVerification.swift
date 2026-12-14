@@ -255,6 +255,15 @@ extension VerifyRun {
         try pressKey("\u{f702}", code: 123, focusVideo: false)
         try await expectPosition(17, label: "Left stepped back")
 
+        try pressKey(">", code: 47, modifiers: .shift)
+        try await wait("Shift+Period increased speed while paused") {
+            self.snapshot.speed == 1.25 && self.app.osc.speedButton.value == "1.25×" && self.snapshot.status == .paused
+        }
+        try pressKey("<", code: 43, modifiers: .shift)
+        try await wait("Shift+Comma restored normal speed while paused") {
+            self.snapshot.speed == 1 && self.app.osc.speedButton.value == "1.00×" && self.snapshot.status == .paused
+        }
+
         guard let before = snapshot.volume else { throw VerifyError("Engine volume was not observed") }
         try pressKey("\u{f701}", code: 125)
         try await wait("Down nudged volume") { abs((self.snapshot.volume ?? before) - (before - 5)) < 0.1 }
@@ -398,6 +407,11 @@ extension VerifyRun {
             try pressKey("c", code: 8, focusVideo: false)
             if editor.string != "k jlmcf" || app.commands.lastInvocation != previous {
                 failures.append("keyboard:text_navigation")
+            }
+            try pressKey(">", code: 47, focusVideo: false, modifiers: .shift)
+            try pressKey("<", code: 43, focusVideo: false, modifiers: .shift)
+            if !editor.string.contains("><") || app.commands.lastInvocation != previous {
+                failures.append("keyboard:text_speed_keys")
             }
         }
     }

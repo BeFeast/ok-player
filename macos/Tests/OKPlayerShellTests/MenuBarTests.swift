@@ -135,6 +135,7 @@ final class MenuBarTests: XCTestCase {
             command("play-pause", "Play / Pause"), .separator,
             command("seek-back", "Seek Back"), command("seek-forward", "Seek Forward"), .separator,
             command("playback-speed", "Playback speed", submenu: true),
+            command("speed-up", "Increase Playback Speed"), command("speed-down", "Decrease Playback Speed"),
         ])
         XCTAssertEqual(entries(models, .audio), [
             command("volume-up", "Volume Up"), command("volume-down", "Volume Down"), command("mute", "Mute"),

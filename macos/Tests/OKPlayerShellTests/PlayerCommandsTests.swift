@@ -8,7 +8,7 @@ import XCTest
 private final class StandInSession {
     static let runsItself: Set<String> = [
         "play-pause", "close-media", "seek-back", "seek-forward", "volume-down", "volume-up", "mute",
-        "subtitle-delay-forward", "subtitle-delay-back",
+        "speed-up", "speed-down", "subtitle-delay-forward", "subtitle-delay-back",
     ]
     private(set) var dispatched: [Command] = []
 
@@ -240,6 +240,13 @@ final class ShortcutWindowTests: XCTestCase {
         window.sendEvent(try key("\u{F701}", keyCode: 125))
         window.sendEvent(try key("m", keyCode: 46))
         XCTAssertEqual(session.invoked, ["seek-forward", "seek-back", "volume-up", "volume-down", "mute"])
+    }
+
+    func testSpeedKeysOnTheVideoDispatchThroughTheSession() throws {
+        window.sendEvent(try key(">", keyCode: 47, modifiers: .shift))
+        window.sendEvent(try key("<", keyCode: 43, modifiers: .shift))
+        XCTAssertEqual(session.invoked, ["speed-up", "speed-down"])
+        XCTAssertEqual(commands.lastInvocation?.outcome, .ran(.accepted(requestId: 1)))
     }
 
     func testKeysOnTheFocusedScrubberGoThroughTheShortcutTable() throws {

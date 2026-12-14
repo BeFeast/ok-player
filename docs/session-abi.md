@@ -250,6 +250,13 @@ window, clipboard). A shell lists the ones it implements in the config's
 out is `available: false`, and the shell should hide it. An id in
 `shell_commands` that is not in the registry fails `okp_session_new`.
 
+On macOS the session also handles `speed-up` (Shift+Period) and `speed-down`
+(Shift+Comma) during playback and while paused. Each invocation selects the
+nearest strictly higher or lower preset from the transport menu and dispatches
+`set_speed`. Rapid presses build on the last successful request until the
+engine reports it. The session returns `no_op` if there is no preset in that
+direction and rejects the command with `no_active_media` outside playback.
+
 `invoke_command {id}` answers `rejected` with `unknown_command` for an id
 outside the registry and `unavailable` for an unavailable command. A command
 the session runs is dispatched as the session command it stands for and
@@ -273,9 +280,9 @@ reserved combinations, including File → History's Cmd+Y, with
 conflict if another action now uses a default for that row. A successful edit
 persists the bindings and immediately updates the table and command registry.
 
-`repeating_shortcuts` lists the actions whose key repeats while held (the
-seek, frame, volume and subtitle delay, size and cue steps): each auto-repeat
-runs the action again. Every other action runs once per physical press (core
+`repeating_shortcuts` lists the actions whose key repeats while held (seek,
+frame, volume, subtitle delay, size and cue steps, plus speed on macOS).
+Each auto-repeat runs the action again. Every other action runs once per physical press (core
 `key_press`), so a held Space, M or F toggles once. The list is pinned by
 `query-reply-repeating-shortcuts.json`.
 

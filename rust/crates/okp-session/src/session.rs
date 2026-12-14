@@ -158,6 +158,9 @@ struct State {
     history: SessionHistory,
     /// The volume asked for and not yet reported, which volume nudges build on.
     volume: VolumeTarget,
+    /// Consecutive speed shortcuts build on the last successful speed request
+    /// until the engine's asynchronous observation catches up.
+    pending_speed: Option<f64>,
     /// The current source's failure and the engine's buffering progress.
     status: StatusState,
     /// The track details the menus' labels need, and the subtitle delay and
@@ -519,6 +522,7 @@ impl Session {
                 end_failed: false,
                 history,
                 volume: VolumeTarget::default(),
+                pending_speed: None,
                 status: StatusState::default(),
                 tracks: initial_tracks,
                 lyrics: SessionLyrics::new(
@@ -2101,11 +2105,13 @@ impl Session {
             // refreshed snapshot prevents the event loop from clearing
             // `asked_delay` between reading the two.
             snapshot.subtitle_delay = state.tracks.delay(snapshot.subtitle_delay);
+            snapshot.speed = state.pending_speed.or(snapshot.speed);
             snapshot
         });
         let invocation = lock(&self.commands).invocation(id, &snapshot);
         match invocation {
             Invocation::Run(command) => self.dispatch(&command),
+            Invocation::NoOp => DispatchResult::NoOp {},
             Invocation::Geometry(action) => {
                 let engine = &*self.shared.engine;
                 let mut state = lock(&self.shared.state);
@@ -3860,6 +3866,9 @@ impl State {
             self.track_load(&command, outcome, load);
             if matches!(outcome, CommandOutcome::Accepted { .. }) {
                 self.tracks.forwarded(&command);
+                if let Command::SetSpeed { speed } = *command {
+                    self.pending_speed = Some(speed.clamp(0.25, 4.0));
+                }
                 if matches!(*command, Command::Open { .. })
                     && let Some(scale) = self.default_subtitle_scale
                     && engine
@@ -3896,6 +3905,7 @@ impl State {
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
             self.source_generation = self.source_generation.wrapping_add(1);
+            self.pending_speed = None;
             self.clear_resolved_url();
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
@@ -4477,6 +4487,9 @@ impl State {
             .observe(observation, is_loaded(self.machine.machine().status()));
         let playback = observation.playback;
         self.volume.observe(playback.volume);
+        if self.pending_speed == playback.speed {
+            self.pending_speed = None;
+        }
         // Volume and speed are engine-global and hold without media.
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::Volume(
@@ -6109,6 +6122,45 @@ mod tests {
             engine.forwarded(),
             [105.0, 110.0, 105.0, 110.0].map(|volume| Command::SetVolume { volume })
         );
+    }
+
+    #[test]
+    fn macos_speed_shortcuts_build_on_unreported_menu_and_keyboard_changes() {
+        let (mut session, engine) = fake_session();
+        session.commands =
+            Mutex::new(CommandRegistry::new(okp_core::app::Platform::MacOs, &[]).unwrap());
+        let _ = session.dispatch(&open("/media/film.mkv"));
+        loaded(&engine, 60.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        let before = engine.forwarded().len();
+
+        // An off-menu speed, followed by a held key before the engine catches up.
+        let _ = session.dispatch(&Command::SetSpeed { speed: 1.1 });
+        for id in ["speed-up", "speed-up", "speed-up"] {
+            assert!(matches!(
+                session.dispatch(&invoke(id)),
+                DispatchResult::Accepted { .. }
+            ));
+        }
+        assert_eq!(
+            session.dispatch(&invoke("speed-up")),
+            DispatchResult::NoOp {}
+        );
+        let _ = session.dispatch(&invoke("speed-down"));
+        assert_eq!(
+            engine.forwarded()[before..],
+            [1.1, 1.25, 1.5, 2.0, 1.5].map(|speed| Command::SetSpeed { speed })
+        );
+
+        // After acknowledgement, a change from outside the shortcut handler wins.
+        publish_and_settle(&engine, |report| report.playback.speed = Some(1.5));
+        publish_and_settle(&engine, |report| report.playback.speed = Some(0.9));
+        let _ = session.dispatch(&invoke("speed-down"));
+        assert_eq!(
+            engine.forwarded().last(),
+            Some(&Command::SetSpeed { speed: 0.75 })
+        );
+        assert_eq!(session.snapshot().status, Status::Playing);
     }
 
     #[test]
