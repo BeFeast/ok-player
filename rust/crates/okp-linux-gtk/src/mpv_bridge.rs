@@ -2,9 +2,17 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 use gtk::glib::translate::ToGlibPtr;
+use okp_core::playback_failure::PlaybackFailureDiagnostic;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+struct LinuxRendererEnvironment {
+    flatpak: bool,
+    dri_accessible: bool,
+}
+
+static LINUX_RENDERER_ENVIRONMENT: OnceLock<LinuxRendererEnvironment> = OnceLock::new();
 
 pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
     let flatpak = flatpak_install_detected(
@@ -15,7 +23,11 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/dri"));
     let dri_accessible = accessible_dri_device_exists(&dri_root);
-    let mode = okp_core::linux_renderer::select_linux_renderer(flatpak, dri_accessible);
+    let mode = okp_core::linux_renderer::select_linux_renderer(flatpak, dri_accessible, false);
+    let _ = LINUX_RENDERER_ENVIRONMENT.set(LinuxRendererEnvironment {
+        flatpak,
+        dri_accessible,
+    });
 
     for (name, value) in mode.environment_overrides() {
         // SAFETY: this is the first statement in `main`, before GTK,
@@ -24,7 +36,6 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             env::set_var(name, value);
         }
     }
-    let _ = LINUX_RENDERER_MODE.set(mode);
 
     eprintln!(
         "Renderer policy: mode={} flatpak={} dri-accessible={} backend={} hwdec={} render-api={} gsk-renderer={}",
@@ -37,12 +48,12 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             "automatic"
         },
         mode.mpv_hwdec_override().unwrap_or("settings"),
-        if mode == LinuxRendererMode::SoftwareNoDri {
+        if mode.requires_software_surface() {
             "sw"
         } else {
             "default"
         },
-        if mode == LinuxRendererMode::SoftwareNoDri {
+        if mode.requires_software_surface() {
             "cairo"
         } else {
             "default"
@@ -51,8 +62,16 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
     mode
 }
 
-pub(crate) fn configured_linux_renderer_mode() -> LinuxRendererMode {
-    LINUX_RENDERER_MODE.get().copied().unwrap_or_default()
+pub(crate) fn linux_renderer_mode(automatic_wayland: bool) -> LinuxRendererMode {
+    LINUX_RENDERER_ENVIRONMENT
+        .get()
+        .map_or(LinuxRendererMode::Automatic, |environment| {
+            okp_core::linux_renderer::select_linux_renderer(
+                environment.flatpak,
+                environment.dri_accessible,
+                automatic_wayland,
+            )
+        })
 }
 
 pub(crate) fn flatpak_install_detected(
@@ -1255,10 +1274,16 @@ fn connect_software_mpv(
             );
             return;
         }
-        eprintln!(
-            "Software renderer: backend=libmpv-software format={} scene-renderer=cairo",
-            okp_mpv::software_render_format()
-        );
+        let format = okp_mpv::software_render_format();
+        if realize_state.borrow().renderer_mode == LinuxRendererMode::FlatpakSoftwareNoDri {
+            eprintln!(
+                "Software renderer: backend=libmpv-software format={format} scene-renderer=cairo"
+            );
+        } else {
+            eprintln!(
+                "Software renderer: backend=libmpv-software format={format} video-surface=cairo"
+            );
+        }
         start_event_pump_for_session(&mut mpv);
         realize_state.borrow_mut().mpv = Some(mpv);
         schedule_audio_device_restore(&realize_state);
@@ -1361,7 +1386,11 @@ pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: i
     let mut state = state.borrow_mut();
     state.media_load_state = network_media::MediaLoadState::Failed;
     state.last_load_diagnostic = Some(
-        okp_core::playback_failure::PlaybackFailureDiagnostic::flatpak_dri_unavailable(detail),
+        if state.renderer_mode == LinuxRendererMode::FlatpakSoftwareNoDri {
+            PlaybackFailureDiagnostic::flatpak_dri_unavailable(detail)
+        } else {
+            PlaybackFailureDiagnostic::software_renderer_unavailable(detail)
+        },
     );
 }
 
@@ -1459,9 +1488,10 @@ fn mpv_creation_plan(state: &Rc<RefCell<PlayerState>>) -> MpvCreationPlan {
     let plan = {
         let state = state.borrow();
         let raw_options = configured_raw_mpv_options(&state.settings);
+        let renderer_override = state.renderer_mode.mpv_hwdec_override();
         MpvCreationPlan {
-            primary: configured_hwdec_plan(&state.settings, &raw_options),
-            fallback: configured_hwdec_plan(&state.settings, &[]),
+            primary: state.settings.hwdec_plan(renderer_override, &raw_options),
+            fallback: state.settings.hwdec_plan(renderer_override, &[]),
             raw_options,
         }
     };
@@ -1488,18 +1518,6 @@ pub(crate) fn configured_raw_mpv_options(
             Vec::new()
         }
     }
-}
-
-/// The `hwdec` value this install asks mpv for, with renderer policy and the
-/// escape hatch folded in.
-pub(crate) fn configured_hwdec_plan(
-    settings: &settings::SettingsStore,
-    raw_mpv_options: &[(String, String)],
-) -> HwdecPlan {
-    settings.hwdec_plan(
-        configured_linux_renderer_mode().mpv_hwdec_override(),
-        raw_mpv_options,
-    )
 }
 
 /// Give hardware decoding back when the running engine shows the issue #675
