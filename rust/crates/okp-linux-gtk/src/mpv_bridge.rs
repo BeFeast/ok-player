@@ -78,6 +78,41 @@ pub(crate) fn accessible_dri_device_exists(root: &Path) -> bool {
     })
 }
 
+pub(crate) fn accessible_dri_render_device_exists(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("renderD")
+            && fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
+    })
+}
+
+fn software_gl_env_forced() -> bool {
+    env::var("LIBGL_ALWAYS_SOFTWARE").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn wayland_vaapi_interop_allowed() -> bool {
+    let dri_root = env::var_os("OKP_TEST_DRI_DEVICE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/dri"));
+    okp_core::linux_renderer::allow_wayland_vaapi_interop(
+        accessible_dri_render_device_exists(&dri_root),
+        software_gl_env_forced(),
+    )
+}
+
 pub(crate) struct NativeRenderNotifier {
     alive: AtomicBool,
     pending: Mutex<NativeRenderRequest>,
@@ -556,6 +591,17 @@ fn start_native_mpv(
     if !started.claim(area.is_realized(), area.width(), area.height()) {
         return;
     }
+    if !wayland_vaapi_interop_allowed() {
+        schedule_gtk_mpv_fallback(
+            container,
+            fallback_started,
+            state,
+            launch_delivery,
+            auto_fallback,
+            "No accessible DRI render device for native Wayland/EGL VA-API interop".to_owned(),
+        );
+        return;
+    }
     let plane = match NativeVideoPlane::create(area) {
         Ok(plane) => plane,
         Err(error) => {
@@ -1008,12 +1054,22 @@ fn connect_gtk_mpv(
         };
 
         let display = area.display();
-        let native_wayland_display = wayland_display_resource(&display);
-        if is_wayland_display(display.type_().name()) && native_wayland_display.is_none() {
-            eprintln!(
-                "GDK Wayland native display is unavailable; continuing without zero-copy display interop"
-            );
-        }
+        let native_wayland_display = if wayland_vaapi_interop_allowed() {
+            let resource = wayland_display_resource(&display);
+            if is_wayland_display(display.type_().name()) && resource.is_none() {
+                eprintln!(
+                    "GDK Wayland native display is unavailable; continuing without zero-copy display interop"
+                );
+            }
+            resource
+        } else {
+            if is_wayland_display(display.type_().name()) {
+                eprintln!(
+                    "No accessible DRI render device; omitting Wayland display handle from mpv render context to avoid unsafe VA-API Wayland probe"
+                );
+            }
+            None
+        };
         if let Err(error) = mpv.create_render_context(native_wayland_display, false) {
             eprintln!("Failed to create mpv render context: {error}");
             return;
@@ -2492,5 +2548,18 @@ mod native_engine_start_tests {
         latch.reset();
         assert!(!latch.claim(false, 1920, 1080));
         assert!(latch.claim(true, 1920, 1080));
+    }
+
+    #[test]
+    fn render_device_probe_requires_a_render_node() {
+        let dir = tempfile::tempdir().expect("temp dri dir");
+        assert!(!accessible_dri_render_device_exists(dir.path()));
+
+        // A display-only card node is not enough for VA-API Wayland render probing.
+        fs::write(dir.path().join("card0"), b"card").expect("write card0");
+        assert!(!accessible_dri_render_device_exists(dir.path()));
+
+        fs::write(dir.path().join("renderD128"), b"render").expect("write renderD128");
+        assert!(accessible_dri_render_device_exists(dir.path()));
     }
 }

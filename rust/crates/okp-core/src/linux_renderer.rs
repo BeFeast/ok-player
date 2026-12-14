@@ -45,6 +45,20 @@ pub const fn select_linux_renderer(flatpak: bool, dri_accessible: bool) -> Linux
     }
 }
 
+/// Whether passing a native `wl_display` handle to libmpv for Wayland VA-API
+/// interop is safe and useful.
+///
+/// On older `libva-wayland` stacks (such as Ubuntu 24.04's libva 1.20),
+/// probing VA-API on a Wayland display without an accessible DRI render node
+/// (`/dev/dri/renderD*`) or under software GL can SIGSEGV inside
+/// `libva-wayland.so.2` (#1164).
+pub const fn allow_wayland_vaapi_interop(
+    render_device_accessible: bool,
+    software_gl_forced: bool,
+) -> bool {
+    render_device_accessible && !software_gl_forced
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +83,13 @@ mod tests {
             assert_eq!(mode.mpv_hwdec_override(), None);
             assert!(mode.environment_overrides().is_empty());
         }
+    }
+
+    #[test]
+    fn wayland_vaapi_interop_requires_accessible_render_device_and_hardware_gl() {
+        assert!(allow_wayland_vaapi_interop(true, false));
+        assert!(!allow_wayland_vaapi_interop(false, false));
+        assert!(!allow_wayland_vaapi_interop(true, true));
+        assert!(!allow_wayland_vaapi_interop(false, true));
     }
 }
