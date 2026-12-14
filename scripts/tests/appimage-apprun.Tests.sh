@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Behavioural tests for the AppImage entry point rust/packaging/linux/AppRun (issue #1084).
+# Behavioural tests for the AppImage entry point rust/packaging/linux/AppRun (issues #1084, #1227).
 #
 # The entry point must find and exec the player under any PATH a launcher hands it, including
 # one with no coreutils at all, and must keep the arguments and the usr/bin PATH prefix the
@@ -79,6 +79,47 @@ elif [[ "$out" == *"no usr/bin/ok-player in $work/stray"* ]]; then
   pass "stray AppRun names the missing payload"
 else
   fail "stray AppRun: $out"
+fi
+
+# 7. Host fallbacks (#1227): a unit joins LD_LIBRARY_PATH only when the host lacks one of its
+#    SONAMEs, after the caller's entries, and the player learns which units were taken. The
+#    host side is this machine's real loader cache: libc.so.6 is always resolvable, the
+#    okp-test names never are.
+fallback_appdir="$work/fallback/squashfs-root"
+mkdir -p "$fallback_appdir/usr/bin" \
+  "$fallback_appdir/usr/bin/host-fallback/present" \
+  "$fallback_appdir/usr/bin/host-fallback/absent" \
+  "$fallback_appdir/usr/bin/host-fallback/mixed"
+install -m755 "$APPRUN" "$fallback_appdir/AppRun"
+cat >"$fallback_appdir/usr/bin/ok-player" <<'PLAYER'
+#!/bin/sh
+printf 'ld=[%s]\n' "${LD_LIBRARY_PATH-unset}"
+printf 'units=[%s]\n' "${OKP_APPIMAGE_HOST_FALLBACKS-unset}"
+PLAYER
+chmod 755 "$fallback_appdir/usr/bin/ok-player"
+: >"$fallback_appdir/usr/bin/host-fallback/present/libc.so.6"
+: >"$fallback_appdir/usr/bin/host-fallback/absent/libokp-test-absent.so.0"
+: >"$fallback_appdir/usr/bin/host-fallback/mixed/libc.so.6"
+: >"$fallback_appdir/usr/bin/host-fallback/mixed/libokp-test-also-absent.so.2"
+fb="$fallback_appdir/usr/bin/host-fallback"
+out="$(env -i PATH="$work/empty" HOME="$work" "$fallback_appdir/AppRun" 2>&1)" || true
+if [[ "$out" == *"ld=[$fb/absent:$fb/mixed]"* && "$out" == *"units=[absent mixed]"* ]]; then
+  pass "host fallback units join the library path only for SONAMEs the host lacks"
+else
+  fail "host fallback selection: $out"
+fi
+out="$(env -i PATH="$work/empty" HOME="$work" LD_LIBRARY_PATH=/caller/lib "$fallback_appdir/AppRun" 2>&1)" || true
+if [[ "$out" == *"ld=[/caller/lib:$fb/absent:$fb/mixed]"* ]]; then
+  pass "caller LD_LIBRARY_PATH entries stay ahead of host fallbacks"
+else
+  fail "caller LD_LIBRARY_PATH order: $out"
+fi
+rm -f "$fb/absent/libokp-test-absent.so.0" "$fb/mixed/libokp-test-also-absent.so.2"
+out="$(env -i PATH="$work/empty" HOME="$work" "$fallback_appdir/AppRun" 2>&1)" || true
+if [[ "$out" == *"ld=[unset]"* && "$out" == *"units=[unset]"* ]]; then
+  pass "a host that resolves every fallback SONAME gets no fallback"
+else
+  fail "host with every SONAME: $out"
 fi
 
 # Negative control: the generic Velopack AppRun under the same empty PATH.
