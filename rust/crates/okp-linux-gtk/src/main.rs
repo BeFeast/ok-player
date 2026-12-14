@@ -258,7 +258,6 @@ static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
     Mutex<HashMap<MprisEmbeddedArtCacheKey, MprisEmbeddedArtCacheEntry>>,
 > = OnceLock::new();
 static MPRIS_APP_ICON_ART_URL: OnceLock<Option<String>> = OnceLock::new();
-static LINUX_RENDERER_MODE: OnceLock<LinuxRendererMode> = OnceLock::new();
 
 /// The session screenshot coordinator, polled on the shell's own tick (no wake-up needed).
 struct ShellScreenshots(SessionScreenshots);
@@ -309,6 +308,7 @@ impl DerefMut for ShellUrlResolver {
 #[derive(Default)]
 struct PlayerState {
     mpv: Option<Mpv>,
+    renderer_mode: LinuxRendererMode,
     /// Watches the running engine for the hardware-decode stall of issue #675.
     /// `None` until an engine has been configured; rebuilt with every engine so
     /// it always carries that engine's `hwdec` provenance.

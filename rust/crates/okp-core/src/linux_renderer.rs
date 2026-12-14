@@ -7,39 +7,51 @@
 pub enum LinuxRendererMode {
     #[default]
     Automatic,
-    SoftwareNoDri,
+    FlatpakSoftwareNoDri,
+    WaylandSoftwareNoDri,
 }
 
 impl LinuxRendererMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Automatic => "automatic",
-            Self::SoftwareNoDri => "software-no-dri",
+            Self::FlatpakSoftwareNoDri | Self::WaylandSoftwareNoDri => "software-no-dri",
         }
     }
 
     pub const fn requires_software_surface(self) -> bool {
-        matches!(self, Self::SoftwareNoDri)
+        matches!(
+            self,
+            Self::FlatpakSoftwareNoDri | Self::WaylandSoftwareNoDri
+        )
     }
 
     pub const fn mpv_hwdec_override(self) -> Option<&'static str> {
         match self {
             Self::Automatic => None,
-            Self::SoftwareNoDri => Some("no"),
+            Self::FlatpakSoftwareNoDri | Self::WaylandSoftwareNoDri => Some("no"),
         }
     }
 
     pub const fn environment_overrides(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Automatic => &[],
-            Self::SoftwareNoDri => &[("GSK_RENDERER", "cairo")],
+            Self::Automatic | Self::WaylandSoftwareNoDri => &[],
+            Self::FlatpakSoftwareNoDri => &[("GSK_RENDERER", "cairo")],
         }
     }
 }
 
-pub const fn select_linux_renderer(flatpak: bool, dri_accessible: bool) -> LinuxRendererMode {
-    if flatpak && !dri_accessible {
-        LinuxRendererMode::SoftwareNoDri
+pub const fn select_linux_renderer(
+    flatpak: bool,
+    dri_accessible: bool,
+    automatic_wayland: bool,
+) -> LinuxRendererMode {
+    if dri_accessible {
+        LinuxRendererMode::Automatic
+    } else if flatpak {
+        LinuxRendererMode::FlatpakSoftwareNoDri
+    } else if automatic_wayland {
+        LinuxRendererMode::WaylandSoftwareNoDri
     } else {
         LinuxRendererMode::Automatic
     }
@@ -65,24 +77,38 @@ mod tests {
 
     #[test]
     fn flatpak_without_dri_selects_cpu_software_surface() {
-        let mode = select_linux_renderer(true, false);
+        let mode = select_linux_renderer(true, false, false);
 
-        assert_eq!(mode, LinuxRendererMode::SoftwareNoDri);
+        assert_eq!(mode, LinuxRendererMode::FlatpakSoftwareNoDri);
         assert!(mode.requires_software_surface());
         assert_eq!(mode.mpv_hwdec_override(), Some("no"));
         assert_eq!(mode.environment_overrides(), &[("GSK_RENDERER", "cairo")]);
     }
 
     #[test]
-    fn normal_dri_and_non_flatpak_installs_remain_automatic() {
-        for (flatpak, dri_accessible) in [(true, true), (false, true), (false, false)] {
-            let mode = select_linux_renderer(flatpak, dri_accessible);
+    fn accelerated_wayland_and_other_non_flatpak_displays_keep_their_backend() {
+        for (flatpak, dri_accessible, automatic_wayland) in [
+            (true, true, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mode = select_linux_renderer(flatpak, dri_accessible, automatic_wayland);
 
             assert_eq!(mode, LinuxRendererMode::Automatic);
             assert!(!mode.requires_software_surface());
             assert_eq!(mode.mpv_hwdec_override(), None);
             assert!(mode.environment_overrides().is_empty());
         }
+    }
+
+    #[test]
+    fn automatic_wayland_without_dri_selects_libmpv_software_rendering() {
+        let mode = select_linux_renderer(false, false, true);
+
+        assert_eq!(mode, LinuxRendererMode::WaylandSoftwareNoDri);
+        assert!(mode.requires_software_surface());
+        assert_eq!(mode.mpv_hwdec_override(), Some("no"));
+        assert!(mode.environment_overrides().is_empty());
     }
 
     #[test]
