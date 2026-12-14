@@ -3,6 +3,7 @@
 
 import fcntl
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -49,6 +50,44 @@ def fixture(seed):
     image[8:11] = b"AI\x02"
     image[18:20] = b"\x3e\x00"
     return bytes(image)
+
+
+class AppImageGateTests(unittest.TestCase):
+    def test_gate_distro_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            image = work / "test.AppImage"
+            image.touch()
+            runtime = work / "docker"
+            runtime.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$1" == info ]]; then exit 0; fi\n'
+                '[[ "$1" == run ]] || exit 1\n'
+                'echo "${@: -2:1}" >> "$RUNS"\n'
+            )
+            runtime.chmod(0o755)
+            for selection, expected in (
+                (" \t\n ", []),
+                ("", []),
+                ("unknown", []),
+                (None, ["--inner", "--inner-ubuntu"]),
+                ("ubuntu", ["--inner-ubuntu"]),
+                ("ubuntu\ndebian", ["--inner-ubuntu", "--inner"]),
+            ):
+                with self.subTest(selection=selection):
+                    runs = work / "runs"
+                    runs.write_text("")
+                    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", RUNS=str(runs))
+                    env.pop("OKP_GATE_DISTROS", None)
+                    if selection is not None:
+                        env["OKP_GATE_DISTROS"] = selection
+                    result = subprocess.run(
+                        [SCRIPT.with_name("linux-appimage-release-gate.sh"), image, work / "out"],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0 if expected else 2, result.stdout)
+                    self.assertEqual(runs.read_text().splitlines(), expected)
+                    self.assertEqual("Release gate PASSED" in result.stdout, bool(expected))
 
 
 class AppImageBuildTests(unittest.TestCase):

@@ -91,7 +91,8 @@ if [[ "${1:-}" == --inner-ubuntu ]]; then
   verdict "ubuntu-24.04-payload-notices $notices_ok"
 
   ubuntu_ldd_check() {
-    local label=$1 report="$out/ubuntu-24.04-ldd-$1.txt"
+    local label=$1
+    local report="$out/ubuntu-24.04-ldd-$label.txt"
     : >"$report"
     for bin in "$root/usr/bin/ok-player" "$root/usr/bin/libmpv.so.2" "$root/usr/bin"/*.so*; do
       [[ -f "$bin" ]] || continue
@@ -268,6 +269,12 @@ fi
 appimage="$(realpath "${1:?usage: linux-appimage-release-gate.sh <AppImage> <evidence-dir>}")"
 evidence="$(realpath -m "${2:?usage: linux-appimage-release-gate.sh <AppImage> <evidence-dir>}")"
 [[ -f "$appimage" ]] || { echo "No AppImage at $appimage" >&2; exit 2; }
+selection="${OKP_GATE_DISTROS-$DEFAULT_DISTROS}"
+read -r -a distros <<< "${selection//$'\n'/ }"
+if (( ${#distros[@]} == 0 )); then
+  echo "OKP_GATE_DISTROS must name at least one distro (debian and/or ubuntu)" >&2
+  exit 2
+fi
 mkdir -p "$evidence"
 if [[ -n "$(ls -A "$evidence")" ]]; then
   echo "Evidence directory $evidence is not empty" >&2
@@ -283,10 +290,9 @@ else
 fi
 image="${OKP_GATE_DEBIAN_IMAGE:-$DEFAULT_IMAGE}"
 ubuntu_image="${OKP_GATE_UBUNTU_IMAGE:-$DEFAULT_UBUNTU_IMAGE}"
-distros="${OKP_GATE_DISTROS:-$DEFAULT_DISTROS}"
 source_sha="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 status=0
-for distro in $distros; do
+for distro in "${distros[@]}"; do
   case "$distro" in
     debian)
       echo "Release gate (Debian 13): $(basename "$appimage") in $image (scripts from $source_sha)"
