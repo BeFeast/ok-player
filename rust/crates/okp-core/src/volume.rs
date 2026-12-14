@@ -161,6 +161,57 @@ pub fn reconcile_observed_level(pending: &mut Option<f64>, observed: f64) -> Opt
     }
 }
 
+/// Where a horizontal volume track puts a level, and which level a pointer means.
+///
+/// The thumb is a disc `thumb` px wide riding a track `width` px wide, so its centre
+/// travels from `thumb / 2` to `width - thumb / 2`. A pointer selects the level whose
+/// thumb centre lands under it, and the level fill ends at that same centre, so the
+/// cursor, the thumb and the fill stay together wherever the press starts (#1183).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackGeometry {
+    width: f64,
+    thumb: f64,
+}
+
+impl TrackGeometry {
+    pub fn new(width: f64, thumb: f64) -> Self {
+        let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+        let thumb = if thumb.is_finite() {
+            thumb.clamp(0.0, width)
+        } else {
+            0.0
+        };
+        Self { width, thumb }
+    }
+
+    /// Thumb-centre x at the lowest level.
+    pub fn start(self) -> f64 {
+        self.thumb / 2.0
+    }
+
+    /// Distance the thumb centre travels from the lowest to the highest level.
+    pub fn span(self) -> f64 {
+        self.width - self.thumb
+    }
+
+    /// Thumb-centre x for `level`.
+    pub fn x_for_level(self, level: f64) -> f64 {
+        self.start() + self.span() * (clamp_level(level) / MAX_VOLUME)
+    }
+
+    /// Level whose thumb centre sits at `x`, clamped to the track ends and rounded to
+    /// the 0.1% the readout shows. `None` for a non-finite pointer or a track too narrow
+    /// to travel.
+    pub fn level_at(self, x: f64) -> Option<f64> {
+        if !x.is_finite() || self.span() <= 0.0 {
+            return None;
+        }
+        let fraction = ((x - self.start()) / self.span()).clamp(0.0, 1.0);
+        let level = MIN_VOLUME + fraction * (MAX_VOLUME - MIN_VOLUME);
+        Some(clamp_level((level * 10.0).round() / 10.0))
+    }
+}
+
 fn finite_or_zero(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -188,6 +239,34 @@ mod tests {
         assert_eq!(boosted.teal_fraction(), VolumeState::unity_fraction());
         assert!((boosted.boost_fraction() - (30.0 / 130.0)).abs() < 1e-9);
         assert!(boosted.is_boosted());
+    }
+
+    #[test]
+    fn track_pointer_puts_the_thumb_centre_under_the_cursor() {
+        // The GTK capsule: a 122px track with a 14px thumb.
+        let track = TrackGeometry::new(122.0, 14.0);
+        assert_eq!(track.start(), 7.0);
+        assert_eq!(track.span(), 108.0);
+        assert_eq!(track.x_for_level(MIN_VOLUME), 7.0);
+        assert_eq!(track.x_for_level(MAX_VOLUME), 115.0);
+        for x in [7.0, 14.0, 30.5, 61.0, 90.0, 115.0] {
+            let level = track.level_at(x).unwrap();
+            // Within the readout's 0.1% rounding: 0.05% of 130% over 108px.
+            assert!((track.x_for_level(level) - x).abs() < 0.05, "x={x}");
+        }
+        // Unity sits where its thumb centre is, not on the bare track ends.
+        assert!((track.x_for_level(UNITY_VOLUME) - (7.0 + 108.0 / 1.3)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn track_pointer_clamps_past_the_ends_and_rejects_nonsense() {
+        let track = TrackGeometry::new(122.0, 14.0);
+        assert_eq!(track.level_at(0.0), Some(MIN_VOLUME));
+        assert_eq!(track.level_at(-40.0), Some(MIN_VOLUME));
+        assert_eq!(track.level_at(122.0), Some(MAX_VOLUME));
+        assert_eq!(track.level_at(f64::NAN), None);
+        assert_eq!(TrackGeometry::new(10.0, 14.0).level_at(5.0), None);
+        assert_eq!(TrackGeometry::new(f64::NAN, 14.0).level_at(5.0), None);
     }
 
     #[test]
