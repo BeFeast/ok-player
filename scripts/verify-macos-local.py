@@ -111,7 +111,7 @@ ACTION_CONTROLS = {
     **QUEUE_CONTROLS,
     **HISTORY_CONTROLS,
     **CHAPTERS_CONTROLS,
-    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window"}),
+    "window-drag": ("window_drag_disabled", {"window_drag:video_moves_window", "window_drag:background_moves_window"}),
     "window-chrome": ("title_misaligned", {f"window_chrome:alignment:{checkpoint}"
                                          for checkpoint in ("welcome", "playing", "revealed")}),
     "welcome-return": ("inactive_video_visible", {f"welcome_return:canvas:{checkpoint}" for checkpoint in
@@ -337,7 +337,7 @@ def read_scenario(path):
                         "about_resize", "about_footer", "about_close",
                         "about_first_settings", "about_first_menu"})
     if path.stem == "window-drag":
-        actions.update({"drag_video", "drag_scrubber"})
+        actions.update({"drag_background", "drag_video", "drag_scrubber"})
     if (spec["schema_version"] != 1 or spec["id"] != path.stem
             or spec["appearances"] != ["light", "dark"] or not spec["steps"]):
         raise ValueError("Unsupported scenario ID, schema or appearances")
