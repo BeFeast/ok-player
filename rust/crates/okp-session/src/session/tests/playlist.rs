@@ -1435,10 +1435,17 @@ fn a_single_episode_open_lists_its_siblings_and_plays_the_next_at_its_end() {
             "{dir}: {reply:?}"
         );
         assert!(wait_for(|| folders.reading.load(Ordering::SeqCst) == 1));
-        assert_eq!(opened(&engine), [episode(1)], "{dir}: the episode plays at once");
+        assert_eq!(
+            opened(&engine),
+            [episode(1)],
+            "{dir}: the episode plays at once"
+        );
         playing(&session, &engine);
         if let Some(gate) = &gate {
-            assert!(playlist(&session).scanning, "{dir}: the mount is still listed");
+            assert!(
+                playlist(&session).scanning,
+                "{dir}: the mount is still listed"
+            );
             gate.release();
         }
         let expected = [episode(1), episode(2), episode(3)];
@@ -1472,7 +1479,11 @@ fn opening_chosen_episodes_plays_only_those_and_stops_after_the_last() {
         },
     );
     settled_on(&session, &["/Show/S01E01.mp4", "/Show/S01E03.mp4"]);
-    assert_eq!(folders.reading.load(Ordering::SeqCst), 0, "no folder is read");
+    assert_eq!(
+        folders.reading.load(Ordering::SeqCst),
+        0,
+        "no folder is read"
+    );
     playing(&session, &engine);
     end_of_file(&engine);
     assert!(wait_for(
@@ -1482,5 +1493,9 @@ fn opening_chosen_episodes_plays_only_those_and_stops_after_the_last() {
     end_of_file(&engine);
     assert!(wait_for(|| session.snapshot().status == Status::Ended));
     thread::sleep(Duration::from_millis(30));
-    assert_eq!(opened(&engine).len(), 2, "nothing after the last chosen file");
+    assert_eq!(
+        opened(&engine).len(),
+        2,
+        "nothing after the last chosen file"
+    );
 }
