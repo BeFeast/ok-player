@@ -2824,6 +2824,176 @@ fn recorded_make_default(
 }
 
 #[test]
+fn portable_make_default_registers_and_launches_the_appimage() {
+    let (Some(xdg_mime), Some(gio)) = (find_executable("xdg-mime"), find_executable("gio")) else {
+        eprintln!("skipped: xdg-mime and GIO are required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-portable-default", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let applications = data.join("applications");
+    let entry = applications.join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    fs::write(
+        applications.join(OTHER_LINK_HANDLER),
+        "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/true %U\nMimeType=video/mp4;\n",
+    )
+    .unwrap();
+    fs::write(
+        mimeapps::user_mimeapps_path(&desktop.config()),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+
+    use std::os::unix::fs::PermissionsExt;
+    let appimage = desktop.path().join(r#"OK Player "$%\`.AppImage"#);
+    let output = desktop.path().join("media.out");
+    fs::write(
+        &appimage,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$APPIMAGE_EXTRACT_AND_RUN\" \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_media_desktop_entry(Some(&data), None, || {
+        media_desktop_launcher(Some(appimage.clone()), true, || {
+            panic!("use the outer AppImage")
+        })
+    })
+    .expect("register portable desktop entry");
+    assert!(entry.is_file());
+
+    let config = desktop.config();
+    let mut settings = desktop.settings();
+    apply_link_toggle(&config, &mut settings, false).unwrap();
+    let outcome = apply_make_default(Some(&config), &mut settings, |mime| {
+        xdg.claim_for_ok_player(mime)
+    })
+    .expect("claim media defaults");
+    assert_eq!(outcome.uri_scheme, UriSchemeClaim::Deferred);
+    assert_eq!(
+        count_default_key_media_mimes(&xdg),
+        LINUX_KEY_MEDIA_MIME_TYPES.len()
+    );
+    assert!(!xdg.names_ok_player(LINUX_URI_SCHEME_MIME));
+
+    // Use the distro's read-only MIME type database without exposing its application entries.
+    std::os::unix::fs::symlink("/usr/share/mime", desktop.path().join("system/mime")).unwrap();
+    let media = desktop.path().join("sample video.mp4");
+    fs::write(&media, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    let open = Command::new(&gio)
+        .args(["open", media.to_str().unwrap()])
+        .env_clear()
+        .envs(desktop.environment("GNOME"))
+        .output()
+        .unwrap();
+    assert!(
+        open.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(output).unwrap().trim_end(),
+        format!("1\n{}", media.display())
+    );
+
+    xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+    assert_eq!(
+        xdg.query_default("video/mp4").as_deref(),
+        Some(OTHER_LINK_HANDLER)
+    );
+}
+
+#[test]
+fn portable_default_survives_xdg_mime_executable_lookup_without_extract_mode() {
+    let Some(xdg_mime) = find_executable("xdg-mime") else {
+        eprintln!("skipped: xdg-mime is required");
+        return;
+    };
+    let desktop = LinkDesktop::new("okp-default-launcher", &[OTHER_LINK_HANDLER]);
+    let data = desktop.path().join("data");
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    fs::remove_file(&entry).unwrap();
+    // Without a system default the MIME fallback can choose our entry even
+    // when xdg-mime discards the user's explicit choice as non-executable.
+    fs::write(
+        desktop.path().join("system/mimeapps.list"),
+        format!("[Default Applications]\nvideo/mp4={OTHER_LINK_HANDLER};\n"),
+    )
+    .unwrap();
+    let xdg = desktop.xdg_mime(&xdg_mime, "GNOME");
+    for file in ["Player.AppImage", "Player copy.AppImage"] {
+        let launcher = desktop.path().join(file);
+        std::os::unix::fs::symlink("/bin/true", &launcher).unwrap();
+        let existing = entry.is_file().then_some(entry.as_path());
+        ensure_media_desktop_entry(Some(&data), existing, || {
+            media_desktop_launcher(Some(launcher), false, || panic!("use the AppImage"))
+        })
+        .unwrap();
+        xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+        assert_eq!(
+            xdg.query_default("video/mp4").as_deref(),
+            Some(OTHER_LINK_HANDLER)
+        );
+        xdg.claim_for_ok_player("video/mp4")
+            .expect("xdg-mime must recognise the portable launcher's executable");
+    }
+}
+
+#[test]
+fn portable_desktop_entry_repoints_after_move_and_preserves_installer_entries() {
+    let root = unique_temp_dir("okp-portable-move");
+    let data = root.path();
+    let entry = data.join("applications").join(LINUX_DESKTOP_ID);
+    let launcher = |name| {
+        let path = data.join(name);
+        std::os::unix::fs::symlink("/bin/true", &path).unwrap();
+        path
+    };
+    let original = launcher("original.AppImage");
+    let moved = launcher("moved.AppImage");
+    ensure_media_desktop_entry(Some(data), None, || {
+        media_desktop_launcher(None, false, || Ok(original.clone()))
+    })
+    .unwrap();
+    assert!(
+        fs::read_to_string(&entry)
+            .unwrap()
+            .contains("original.AppImage")
+    );
+
+    ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(moved), false, || panic!("use the outer AppImage"))
+    })
+    .unwrap();
+    let updated = fs::read_to_string(&entry).unwrap();
+    assert!(updated.contains("moved.AppImage"));
+    assert!(!updated.contains("original.AppImage"));
+
+    let error = ensure_media_desktop_entry(Some(data), Some(&entry), || {
+        media_desktop_launcher(Some(data.join("missing.AppImage")), false, || {
+            panic!("broken AppImage")
+        })
+    })
+    .unwrap_err();
+    assert!(error.contains("Reopen OK Player"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), updated);
+
+    let installed = "[Desktop Entry]\nType=Application\nName=OK Player\nExec=ok-player %U\n";
+    fs::write(&entry, installed).unwrap();
+    ensure_media_desktop_entry(Some(data), Some(&entry), || panic!("reuse installed entry"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&entry).unwrap(), installed);
+}
+
+#[test]
 fn make_default_claims_links_while_on_and_keeps_the_claim_for_later_while_off() {
     let desktop = LinkDesktop::new("okp-uri-make-default", &[OTHER_LINK_HANDLER]);
     let config = desktop.config();
