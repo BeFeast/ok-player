@@ -133,6 +133,19 @@ extension VerifyRun {
             try await wait("WindowServer mapped the overlapping normal-level window", blocked: true) {
                 self.frontWindowIndex(overlap) != nil && self.frontWindowIndex(window) != nil
             }
+        case .dragBackground:
+            controller.allowWindowDrag = options.control != "window_drag_disabled"
+            let welcome = app.history.firstRun
+            try await wait("first-run Welcome is visible") { self.viewVisible(welcome) }
+            root.layoutSubtreeIfNeeded()
+            let before = window.frame
+            let start = welcome.convert(NSPoint(x: 50, y: welcome.bounds.midY), to: nil)
+            let offset = CGVector(dx: 60, dy: -40)
+            try dragPointer(in: window, from: start, by: offset)
+            let expected = before.offsetBy(dx: offset.dx, dy: offset.dy)
+            if !sameFrame(window.frame, expected) { failures.append("window_drag:background_moves_window") }
+            interactionChecks.append(["name": "drag-background", "window_before": dimensions(before),
+                                      "window_after": dimensions(window.frame)])
         case .dragVideo:
             // #1012: a press and drag on the video moves the window and is not a click.
             controller.allowWindowDrag = options.control != "window_drag_disabled"

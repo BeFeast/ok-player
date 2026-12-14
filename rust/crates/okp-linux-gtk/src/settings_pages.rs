@@ -1337,7 +1337,7 @@ pub(crate) fn settings_video_adjustment_row(
 fn video_settings_policy(state: &PlayerState) -> DecoderPolicy {
     DecoderPolicy::new(
         okp_core::app::Platform::Linux,
-        configured_linux_renderer_mode().mpv_hwdec_override(),
+        state.renderer_mode.mpv_hwdec_override(),
         &configured_raw_mpv_options(&state.settings),
     )
 }
