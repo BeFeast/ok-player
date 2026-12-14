@@ -97,6 +97,50 @@ for private_soname in "${!namespaced_sources[@]}"; do
   patchelf --set-soname "$private_soname" "$OUTPUT/$private_soname"
 done
 
+# Bundled FFmpeg 7.1.5 libavutil built on Debian 13 (libva 1.22) references
+# vaMapBuffer2, which Ubuntu 24.04's libva2 (1.20) does not export (#1164).
+# Ship a private compatibility shim that delegates to host vaMapBuffer2 when
+# present and falls back to host vaMapBuffer otherwise.
+VA_COMPAT_SRC="$SCRIPT_DIR/../rust/packaging/linux/okp-va-compat.c"
+VA_COMPAT_SONAME="libokp-va-compat.so.0"
+va_compat_needed=0
+for avutil in "$OUTPUT"/libavutil.so.*; do
+  [[ -f "$avutil" ]] || continue
+  if readelf --dyn-syms -W "$avutil" 2>/dev/null \
+    | awk '$4 == "FUNC" && $7 == "UND" && $8 == "vaMapBuffer2" { found = 1 } END { exit !found }'; then
+    va_compat_needed=1
+    break
+  fi
+done
+if (( va_compat_needed == 1 )); then
+  [[ -f "$VA_COMPAT_SRC" ]] || {
+    echo "Missing VA-API compatibility shim source: $VA_COMPAT_SRC" >&2
+    exit 1
+  }
+  cc_bin="${CC:-}"
+  if [[ -z "$cc_bin" ]]; then
+    if [[ -x /usr/bin/cc ]]; then
+      cc_bin=/usr/bin/cc
+    else
+      cc_bin=cc
+    fi
+  fi
+  command -v "$cc_bin" >/dev/null 2>&1 || {
+    echo "Missing C compiler ($cc_bin) required to build $VA_COMPAT_SONAME" >&2
+    exit 127
+  }
+  printf 'Building bundled VA-API compatibility shim: %s\n' "$VA_COMPAT_SONAME" >&2
+  "$cc_bin" -shared -fPIC -O2 -Wl,-soname,"$VA_COMPAT_SONAME" \
+    -Wl,--no-as-needed -o "$OUTPUT/$VA_COMPAT_SONAME" "$VA_COMPAT_SRC" -lva -ldl
+  for avutil in "$OUTPUT"/libavutil.so.*; do
+    [[ -f "$avutil" ]] || continue
+    if readelf --dyn-syms -W "$avutil" 2>/dev/null \
+      | awk '$4 == "FUNC" && $7 == "UND" && $8 == "vaMapBuffer2" { found = 1 } END { exit !found }'; then
+      patchelf --add-needed "$VA_COMPAT_SONAME" "$avutil"
+    fi
+  done
+fi
+
 for object in "$OUTPUT"/*.so*; do
   readelf -h "$object" >/dev/null 2>&1 || continue
   printf 'Setting bundled runtime rpath: %s\n' "$object" >&2
