@@ -218,9 +218,10 @@ open_context "$window_id" 560 330 video-context.png
 open_context "$window_id" 300 20 title-context.png
 open_context "$window_id" 650 638 chrome-gap-context.png
 
-# The primary-button double-click policy remains independent: it cancels the
-# delayed single-click commit and enters fullscreen exactly as before.
+# The primary-button double-click policy remains independent: its second click
+# undoes the first click's play/pause toggle and enters fullscreen (#1182).
 commits_before_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+undos_before_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
 sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
@@ -231,8 +232,9 @@ fullscreen_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwini
   exit 1
 }
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-[[ "$commits_before_double" == "$commits_after_double" ]] || {
-  echo "double-click committed a pending single click" >&2
+undos_after_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
+[[ $((commits_after_double - commits_before_double)) == $((undos_after_double - undos_before_double)) ]] || {
+  echo "double-click left a play/pause toggle without its undo" >&2
   exit 1
 }
 xdotool key --clearmodifiers Escape

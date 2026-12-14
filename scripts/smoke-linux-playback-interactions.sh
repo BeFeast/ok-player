@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-mpv interaction smoke for the canonical player canvas. It proves the
-# delayed single-click commit, double-click cancellation/fullscreen, clickable
+# immediate single-click commit (#1182), double-click undo/fullscreen, clickable
 # total/remaining label, always-on-top action, and gesture isolation from the
 # seek bar and side-panel control.
 set -euo pipefail
@@ -71,9 +71,33 @@ window_id="$(xdotool search --name 'OK Player' | head -n1)"
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
 
-# A single canvas click commits after the desktop double-click interval. Paused
-# playback pins the OSC, so it remains visible well past the 2.5s idle timeout.
-xdotool mousemove --window "$window_id" 560 330 click 1
+# A single canvas click toggles play/pause at once instead of waiting out the
+# desktop double-click interval (#1182, GTK's default is 400 ms). Measure from
+# the synthetic release to the committed toggle. Paused playback pins the OSC,
+# so it remains visible well past the 2.5s idle timeout.
+xdotool mousemove --window "$window_id" 560 330
+sleep 0.3
+commits_before_single="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+click_started_ns="$(date +%s%N)"
+xdotool click 1
+single_click_latency_ms=""
+for _ in $(seq 1 200); do
+  commits_now="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+  if (( commits_now > commits_before_single )); then
+    single_click_latency_ms=$(( ($(date +%s%N) - click_started_ns) / 1000000 ))
+    break
+  fi
+  sleep 0.01
+done
+[[ -n "$single_click_latency_ms" ]] || {
+  echo "single click never committed a play/pause toggle" >&2
+  exit 1
+}
+(( single_click_latency_ms <= 250 )) || {
+  echo "single click committed play/pause after ${single_click_latency_ms} ms (limit 250 ms)" >&2
+  exit 1
+}
+echo "$single_click_latency_ms" >"$OUT_DIR/single-click-latency-ms.txt"
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
 paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop 1088x80+16+582 -colorspace gray -format '%[fx:maxima]' info:)"
@@ -90,15 +114,15 @@ grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
   exit 1
 }
 
-# Seek and panel actions live above the GLArea. They must not schedule a video
-# click while remaining functional targets of their own.
-commits_before="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+# Seek and panel actions live above the GLArea. They must not reach the video
+# click handler while remaining functional targets of their own.
+commits_before="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 400 638 click 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
-commits_after="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+commits_after="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before" == "$commits_after" ]] || {
   echo "seek/panel interaction leaked into video click handling" >&2
   exit 1
@@ -114,9 +138,10 @@ awk -v value="$playing_bottom_mean" 'BEGIN { exit !(value > 0.80) }' || {
   exit 1
 }
 
-# Double-click must cancel its pending single-click and enter fullscreen without
-# a pause flash. A playing fullscreen surface still clears its OSC after idle.
+# The first click of a double-click toggles play/pause at once; the second one
+# undoes it and enters fullscreen, so playback ends where it was.
 commits_before_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+undos_before_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
 sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
@@ -128,8 +153,9 @@ fs_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
 }
 sleep 4
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-[[ "$commits_before_double" == "$commits_after_double" ]] || {
-  echo "double click committed the pending single click" >&2
+undos_after_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
+(( commits_after_double - commits_before_double == 1 && undos_after_double - undos_before_double == 1 )) || {
+  echo "double click did not undo exactly its own first-click toggle: commits=$((commits_after_double - commits_before_double)) undos=$((undos_after_double - undos_before_double))" >&2
   exit 1
 }
 grep -q 'interaction: video-double-click-fullscreen' "$OUT_DIR/app.log" || {
@@ -207,10 +233,11 @@ awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
   exit 1
 }
 
-scheduled="$(grep -c 'video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
+released="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 committed="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 printf '%s\n' \
-  "single_click_scheduled=$scheduled" \
+  "single_click_released=$released" \
+  "single_click_latency_ms=$single_click_latency_ms" \
   "single_click_committed=$committed" \
   "double_click_fullscreen=pass" \
   "repeated_double_click_cycles=pass" \
