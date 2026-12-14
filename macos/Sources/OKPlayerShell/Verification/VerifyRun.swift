@@ -220,7 +220,7 @@ struct VerificationScenario: Decodable {
         case aboutPlayback = "about_playback", aboutMenu = "about_menu", aboutRail = "about_rail", aboutCopy = "about_copy"
         case aboutResize = "about_resize", aboutFooter = "about_footer", aboutClose = "about_close"
         case aboutFirstSettings = "about_first_settings", aboutFirstMenu = "about_first_menu"
-        case dragVideo = "drag_video", dragScrubber = "drag_scrubber"
+        case dragBackground = "drag_background", dragVideo = "drag_video", dragScrubber = "drag_scrubber"
         case openQueue = "open_queue", openQueueURL = "open_queue_url", showQueue = "show_queue"
         case checkQueueJump = "check_queue_jump", previewQueueMove = "preview_queue_move"
         case checkQueueEdit = "check_queue_edit", openQueueMenu = "open_queue_menu"

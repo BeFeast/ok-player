@@ -182,6 +182,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             prompt.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 12)
         ])
         history.install(in: root)
+        behaviour.welcomeBackground = history.firstRun
         behaviour.install(in: root, videoArea: videoArea)
         history.firstRun.openButton.allowsKeyFocus = verification?.control != "welcome_focus_disabled"
         upNext.install(in: root, above: osc.panel)

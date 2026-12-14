@@ -5,6 +5,7 @@
   "appearances": ["light", "dark"],
   "steps": [
     {"action": "size_window"},
+    {"action": "drag_background"},
     {"action": "open"},
     {"action": "play_to", "seconds": 1.1},
     {"action": "drag_video"},
