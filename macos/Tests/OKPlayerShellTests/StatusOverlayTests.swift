@@ -89,6 +89,41 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertTrue(root.bounds.contains(overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)))
     }
 
+    func testLocalFailureDoesNotResizeTheWindowOrPreventTheNextVideoFit() {
+        // Model the priority at which AppKit holds a window to the fitted video size.
+        let container = NSView(frame: root.bounds)
+        let overlay = StatusOverlay()
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        let width = overlay.widthAnchor.constraint(equalToConstant: 800)
+        let height = overlay.heightAnchor.constraint(equalToConstant: 450)
+        width.priority = .windowSizeStayPut
+        height.priority = .windowSizeStayPut
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            width, height,
+        ])
+
+        overlay.show(.failure(StatusTests.card))
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.cardPanel.frame.width, 680, accuracy: 0.5)
+
+        overlay.show(.progress("Opening film.mkv"))
+        width.constant = 640
+        height.constant = 360
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+        overlay.show(.clear)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+
+        overlay.show(.failure(StatusTests.card))
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overlay.frame.size, NSSize(width: 640, height: 360))
+        XCTAssertEqual(overlay.cardPanel.frame.width, 608, accuracy: 0.5)
+    }
+
     func testFailedLocalFileActionsUseExactSourceAndNeverOfferFinderForURLs() {
         var revealed: MediaSource?
         var forgotten: MediaSource?

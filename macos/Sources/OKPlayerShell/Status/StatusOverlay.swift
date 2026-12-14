@@ -350,7 +350,8 @@ final class StatusOverlay: NSView {
         pathScroll.documentView = sourceLabel
         pathHeight = pathScroll.heightAnchor.constraint(equalToConstant: 16)
         preferredWidth = cardPanel.widthAnchor.constraint(equalToConstant: 420)
-        preferredWidth.priority = .defaultHigh
+        // Hidden cards still participate in layout. Let the next video's window fit win.
+        preferredWidth.priority = .init(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10)
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
         heading.orientation = .horizontal
