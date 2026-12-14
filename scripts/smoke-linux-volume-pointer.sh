@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Real-pointer check that the volume thumb sits under the cursor (#1183).
+#
+# Drives the GTK volume capsule with xdotool under Xvfb and reads the geometry the
+# app publishes on `interaction: volume-pointer` lines (OKP_DEBUG_INTERACTIONS):
+# pointer, GTK thumb centre and drawn fill end, all in track coordinates. Every
+# step must keep the thumb centre and the fill end within TOLERANCE px of the
+# pointer: trough clicks, a press on the thumb away from its centre, a
+# press-and-hold drag (GTK's long-press fine-tune mode) and a quick drag.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
+OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-volume-pointer}"
+FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
+TOLERANCE="${OKP_VOLUME_POINTER_TOLERANCE:-1.5}"
+
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo awk; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Missing required tool: $tool" >&2
+    exit 127
+  fi
+done
+
+if [[ "$BINARY" == */* && "$BINARY" != /* ]]; then
+  BINARY="$ROOT/$BINARY"
+elif [[ "$BINARY" != */* ]]; then
+  BINARY="$(command -v "$BINARY")"
+fi
+if [[ ! -x "$BINARY" ]]; then
+  echo "Player binary is not executable: $BINARY" >&2
+  exit 127
+fi
+if [[ ! -f "$FIXTURE" ]]; then
+  echo "Missing media fixture: $FIXTURE" >&2
+  exit 127
+fi
+
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR/config/ok-player" "$OUT_DIR/state"
+cat >"$OUT_DIR/config/ok-player/settings.json" <<'JSON'
+{
+  "version": 2,
+  "playback": { "volume": 78.0 },
+  "updates": { "auto_check": false }
+}
+JSON
+
+LOG="$OUT_DIR/app.log"
+REPORT="$OUT_DIR/pointer-results.txt"
+: >"$REPORT"
+
+set +e
+xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp -extension GLX' \
+  dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$LOG" "$REPORT" "$TOLERANCE" \
+  >"$LOG" 2>&1 <<'POINTER'
+set -euo pipefail
+BINARY="$1"
+FIXTURE="$2"
+OUT_DIR="$3"
+LOG="$4"
+REPORT="$5"
+TOLERANCE="$6"
+
+export GDK_BACKEND=x11
+export GSK_RENDERER=cairo
+export GTK_USE_PORTAL=0
+export NO_AT_BRIDGE=1
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=XFCE
+export XDG_CONFIG_HOME="$OUT_DIR/config"
+export XDG_STATE_HOME="$OUT_DIR/state"
+export OKP_PLAYBACK_FRAME_PREVIEW=light
+export OKP_DEBUG_INTERACTIONS=1
+export OKP_FIXED_VIEWPORT_SMOKE=1
+export OKP_SKIP_UPDATE_CHECK=1
+export OKP_SKIP_OPEN_INSTALLER=1
+export OKP_SKIP_DEB_SELF_INSTALL=1
+
+stop_process() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2>/dev/null || true
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+cleanup() {
+  xdotool mouseup 1 >/dev/null 2>&1 || true
+  stop_process "${app_pid:-}"
+  stop_process "${wm_pid:-}"
+}
+trap cleanup EXIT
+
+xfwm4 --sm-client-disable >/dev/null 2>&1 &
+wm_pid=$!
+"$BINARY" "$FIXTURE" &
+app_pid=$!
+
+window_id=""
+for _ in {1..24}; do
+  window_id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | tail -n1 || true)"
+  [[ -n "$window_id" ]] && break
+  sleep 0.5
+done
+if [[ -z "$window_id" ]]; then
+  echo "main window did not appear" >&2
+  exit 1
+fi
+xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
+sleep 1
+xdotool key --window "$window_id" --clearmodifiers space
+sleep 1
+
+TRACK_Y=579
+failures=0
+
+# Last published geometry line for a phase, written after `marker`.
+last_line() {
+  local phase="$1" marker="$2"
+  tail -n +"$marker" "$LOG" | grep "interaction: volume-pointer phase=$phase " | tail -n1 || true
+}
+field() {
+  sed -E "s/.* $2=([-0-9.]+).*/\1/" <<<"$1"
+}
+line_count() {
+  wc -l <"$LOG"
+}
+
+# Assert the latest `phase` line after `marker` keeps the thumb and fill under the pointer.
+check() {
+  local label="$1" phase="$2" marker="$3" line=""
+  for _ in {1..20}; do
+    line="$(last_line "$phase" "$marker")"
+    [[ -n "$line" ]] && break
+    sleep 0.05
+  done
+  if [[ -z "$line" ]]; then
+    echo "$label: no volume-pointer $phase line" | tee -a "$REPORT" >&2
+    failures=$((failures + 1))
+    return 0
+  fi
+  local pointer thumb fill level
+  pointer="$(field "$line" pointer)"
+  thumb="$(field "$line" thumb-center)"
+  fill="$(field "$line" fill-end)"
+  level="$(field "$line" level)"
+  if awk -v p="$pointer" -v t="$thumb" -v f="$fill" -v tol="$TOLERANCE" \
+    'function abs(v) { return v < 0 ? -v : v }
+     BEGIN { exit !(abs(t - p) <= tol && abs(f - t) <= tol) }'; then
+    printf 'PASS %s: pointer=%s thumb-center=%s fill-end=%s level=%s\n' \
+      "$label" "$pointer" "$thumb" "$fill" "$level" >>"$REPORT"
+  else
+    printf 'FAIL %s: pointer=%s thumb-center=%s fill-end=%s level=%s (tolerance %spx)\n' \
+      "$label" "$pointer" "$thumb" "$fill" "$level" "$TOLERANCE" | tee -a "$REPORT" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+open_capsule() {
+  xdotool mousemove --sync --window "$window_id" 100 100
+  sleep 0.5
+  xdotool mousemove --sync --window "$window_id" 660 629
+  sleep 0.6
+}
+
+# Calibrate the track origin from one real click: the app reports where the pointer
+# landed in track coordinates, so window x = origin + track x.
+open_capsule
+marker="$(( $(line_count) + 1 ))"
+xdotool mousemove --sync --window "$window_id" 650 "$TRACK_Y"
+sleep 0.2
+xdotool click 1
+sleep 0.4
+calibration="$(last_line release "$marker")"
+if [[ -z "$calibration" ]]; then
+  echo "calibration click produced no volume-pointer line" >&2
+  exit 1
+fi
+origin="$(awk -v p="$(field "$calibration" pointer)" 'BEGIN { printf "%d", 650 - p + 0.5 }')"
+printf 'calibration: track-origin-window-x=%s %s\n' "$origin" "$calibration" >>"$REPORT"
+
+for track_x in 14 30 55 80 104; do
+  marker="$(( $(line_count) + 1 ))"
+  xdotool mousemove --sync --window "$window_id" "$((origin + track_x))" "$TRACK_Y"
+  sleep 0.15
+  xdotool click 1
+  sleep 0.3
+  check "trough-click-$track_x" release "$marker"
+done
+
+# Press on the thumb 5px right of its centre: the thumb must come to the cursor.
+latest="$(last_line release 1)"
+thumb_x="$(awk -v t="$(field "$latest" thumb-center)" 'BEGIN { printf "%d", t + 0.5 }')"
+marker="$(( $(line_count) + 1 ))"
+xdotool mousemove --sync --window "$window_id" "$((origin + thumb_x + 5))" "$TRACK_Y"
+sleep 0.15
+xdotool click 1
+sleep 0.3
+check "thumb-off-centre-press" release "$marker"
+
+# Press and hold before moving (GTK enters long-press fine-tune), then drag right.
+xdotool mousemove --sync --window "$window_id" "$((origin + 30))" "$TRACK_Y"
+sleep 0.15
+xdotool mousedown 1
+sleep 0.9
+for track_x in 45 60 75 90 105; do
+  marker="$(( $(line_count) + 1 ))"
+  xdotool mousemove --sync --window "$window_id" "$((origin + track_x))" "$TRACK_Y"
+  sleep 0.3
+  check "hold-drag-$track_x" drag "$marker"
+done
+xdotool mouseup 1
+sleep 0.3
+
+# A quick drag from the right end back to the left.
+xdotool mousemove --sync --window "$window_id" "$((origin + 100))" "$TRACK_Y"
+sleep 0.15
+xdotool mousedown 1
+for track_x in 80 60 40 20; do
+  marker="$(( $(line_count) + 1 ))"
+  xdotool mousemove --sync --window "$window_id" "$((origin + track_x))" "$TRACK_Y"
+  sleep 0.3
+  check "quick-drag-$track_x" drag "$marker"
+done
+xdotool mouseup 1
+sleep 0.3
+
+if ((failures > 0)); then
+  echo "$failures volume pointer step(s) left the thumb away from the cursor" >&2
+  exit 1
+fi
+POINTER
+status=$?
+set -e
+
+cat "$REPORT"
+if [[ $status -ne 0 ]]; then
+  echo "Volume pointer smoke FAILED (exit $status). Log: $LOG" >&2
+  grep -E 'volume-pointer|error|panicked' "$LOG" | tail -n 40 >&2 || true
+  exit 1
+fi
+echo "Volume pointer smoke passed in $OUT_DIR"

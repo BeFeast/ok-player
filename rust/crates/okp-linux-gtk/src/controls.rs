@@ -548,6 +548,10 @@ impl VolumeControl {
         });
         self.root.add_controller(reset_click);
 
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            self.connect_pointer_diagnostics();
+        }
+
         let clicked = self.clone();
         self.button.connect_clicked(move |_| clicked.toggle_mute());
 
@@ -651,6 +655,73 @@ impl VolumeControl {
             }
         });
         self.button.add_controller(keys);
+    }
+
+    /// Publish where the pointer, the GTK thumb and the drawn level fill sit on the
+    /// track after each pointer step, in track coordinates, so a harness can assert
+    /// that the thumb follows the cursor without reading pixels (#1183).
+    fn connect_pointer_diagnostics(&self) {
+        let pointer = Rc::new(Cell::new(None::<f64>));
+
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (scale, track, last) = (self.scale.clone(), self.track.clone(), Rc::clone(&pointer));
+        motion.connect_motion(move |_, x, y| {
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            if let Some(point) = scale.compute_point(&track, &point) {
+                last.set(Some(f64::from(point.x())));
+            }
+        });
+        self.scale.add_controller(motion);
+
+        let buttons = gtk::EventControllerLegacy::new();
+        buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (control, last) = (self.clone(), Rc::clone(&pointer));
+        buttons.connect_event(move |_, event| {
+            let phase = match event.event_type() {
+                gdk::EventType::ButtonPress => Some("press"),
+                gdk::EventType::ButtonRelease => Some("release"),
+                gdk::EventType::MotionNotify
+                    if event
+                        .modifier_state()
+                        .contains(gdk::ModifierType::BUTTON1_MASK) =>
+                {
+                    Some("drag")
+                }
+                _ => None,
+            };
+            if let Some(phase) = phase {
+                let (control, last) = (control.clone(), Rc::clone(&last));
+                // Report after GTK has laid the thumb out for this step.
+                glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                    control.report_pointer_geometry(phase, last.get());
+                });
+            }
+            glib::Propagation::Proceed
+        });
+        self.scale.add_controller(buttons);
+    }
+
+    fn report_pointer_geometry(&self, phase: &str, pointer: Option<f64>) {
+        let Some(pointer) = pointer else {
+            return;
+        };
+        let Some(thumb) = range_slider(&self.scale) else {
+            return;
+        };
+        let Some(bounds) = thumb.compute_bounds(&self.track) else {
+            return;
+        };
+        let thumb_center = f64::from(bounds.x() + bounds.width() / 2.0);
+        let model = self.model.get();
+        let fill_end = volume_fill_end(f64::from(self.track.width()), model);
+        eprintln!(
+            "interaction: volume-pointer phase={phase} pointer={pointer:.2} \
+             thumb-center={thumb_center:.2} fill-end={fill_end:.2} level={:.2} \
+             track-width={}",
+            model.level(),
+            self.track.width()
+        );
     }
 
     fn set_level_from_ui(&self, level: f64) {
@@ -895,7 +966,7 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
     let _ = cr.stroke();
 
     let track_span = width - 6.0;
-    let level_end = 3.0 + track_span * state.teal_fraction();
+    let level_end = volume_fill_end(width, state);
     if level_end > 3.0 {
         let (red, green, blue) = palette::color(palette::Scheme::Dark, "accent").unit();
         cr.set_source_rgba(red, green, blue, if state.is_muted() { 0.38 } else { 1.0 });
@@ -917,6 +988,28 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.50);
     cr.rectangle(marker_x - 1.0, 1.0, 2.0, f64::from(height - 2));
     let _ = cr.fill();
+}
+
+/// Where the drawn level fill ends on a track `width` px wide.
+fn volume_fill_end(width: f64, state: volume::VolumeState) -> f64 {
+    3.0 + (width - 6.0) * state.teal_fraction()
+}
+
+/// The thumb gizmo GtkRange draws inside its trough.
+fn range_slider(range: &impl IsA<gtk::Widget>) -> Option<gtk::Widget> {
+    let mut stack = vec![range.as_ref().first_child()?];
+    while let Some(widget) = stack.pop() {
+        if widget.css_name() == "slider" {
+            return Some(widget);
+        }
+        if let Some(next) = widget.next_sibling() {
+            stack.push(next);
+        }
+        if let Some(child) = widget.first_child() {
+            stack.push(child);
+        }
+    }
+    None
 }
 
 /// Theme-independent audio-track identity used by both the OSC and its adaptive
