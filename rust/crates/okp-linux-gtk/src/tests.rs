@@ -296,6 +296,22 @@ fn floating_volume_control_keeps_a_fixed_osc_footprint() {
 }
 
 #[test]
+fn volume_fill_ends_at_the_thumb_centre_gtk_places() {
+    // GtkRange places a 14px thumb at (122 - 14) * fraction, so its centre runs 7..115;
+    // the drawn fill must end there, not on the bare 3..119 rail (#1183).
+    let width = f64::from(VOLUME_TRACK_WIDTH);
+    let thumb = f64::from(VOLUME_THUMB_SIZE);
+    for level in [0.0, 13.0, 64.0, 100.0, 124.0, 130.0] {
+        let gtk_centre = (width - thumb) * (level / okp_core::volume::MAX_VOLUME) + thumb / 2.0;
+        let fill = volume_fill_end(width, okp_core::volume::VolumeState::new(level));
+        assert!(
+            (fill - gtk_centre).abs() < 1e-9,
+            "level {level}: {fill} vs {gtk_centre}"
+        );
+    }
+}
+
+#[test]
 fn timeline_layers_share_one_vertical_center_at_normal_and_live_widths() {
     for width in [300, 900] {
         let geometry = timeline_geometry(width, TIMELINE_HEIGHT, 0.25, 0.70);
@@ -326,7 +342,8 @@ fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     }
 
     let controls = include_str!("controls.rs");
-    assert!(controls.contains("VolumeState::unity_fraction()"));
+    // The unity marker sits on the thumb-centre geometry the pointer maps through.
+    assert!(controls.contains("x_for_level(volume::UNITY_VOLUME)"));
 }
 
 #[test]
