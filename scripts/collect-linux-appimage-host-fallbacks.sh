@@ -29,10 +29,13 @@ needed_sonames() {
 }
 
 resolved_path() {
-  local object="$1" soname="$2"
-  LD_LIBRARY_PATH="$PACK_DIR" ldd "$object" | awk -v soname="$soname" '
-    $1 == soname && $2 == "=>" && $3 ~ /^\// { print $3; exit }
-  '
+  local object="$1" soname="$2" listing
+  # Read the whole listing first: an awk that exits on the first match would
+  # close the pipe under ldd, and pipefail would turn that into a silent exit.
+  listing="$(LD_LIBRARY_PATH="$PACK_DIR" ldd "$object")"
+  awk -v soname="$soname" '
+    !found && $1 == soname && $2 == "=>" && $3 ~ /^\// { print $3; found = 1 }
+  ' <<<"$listing"
 }
 
 rm -rf -- "$OUTPUT"
