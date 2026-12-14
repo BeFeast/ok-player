@@ -40,9 +40,7 @@ mkdir -p "$OUT_DIR/media"
 # (and the player returns to Welcome) while the pause, resume and double-click
 # checks still expect time_pos to move.
 FIXTURE="$OUT_DIR/media/video-click-120s.mkv"
-ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=s=320x180:r=25:d=120' \
-  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 "$FIXTURE"
-[[ -s "$FIXTURE" ]] || { echo "Could not generate the media fixture" >&2; exit 1; }
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then

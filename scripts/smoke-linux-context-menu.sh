@@ -8,18 +8,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-context-menu-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+
+# The loaded-media section runs for well over the 3 s of video in the shared
+# subtest.mkv, which would leave the player on Welcome before its double-click
+# check. Play a dedicated two-minute video, alone in its folder (#1182).
+FIXTURE="$OUT_DIR/media/context-menu-120s.mkv"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
@@ -218,8 +222,9 @@ open_context "$window_id" 560 330 video-context.png
 open_context "$window_id" 300 20 title-context.png
 open_context "$window_id" 650 638 chrome-gap-context.png
 
-# The primary-button double-click policy remains independent: its second click
-# undoes the first click's play/pause toggle and enters fullscreen (#1182).
+# The primary-button double-click policy remains independent: with media still
+# playing, its first click toggles play/pause and its second click undoes exactly
+# that toggle and enters fullscreen (#1182).
 commits_before_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 undos_before_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
@@ -233,8 +238,8 @@ fullscreen_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwini
 }
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 undos_after_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
-[[ $((commits_after_double - commits_before_double)) == $((undos_after_double - undos_before_double)) ]] || {
-  echo "double-click left a play/pause toggle without its undo" >&2
+(( commits_after_double - commits_before_double == 1 && undos_after_double - undos_before_double == 1 )) || {
+  echo "double-click did not undo exactly its own first-click toggle: commits=$((commits_after_double - commits_before_double)) undos=$((undos_after_double - undos_before_double))" >&2
   exit 1
 }
 xdotool key --clearmodifiers Escape

@@ -25,9 +25,7 @@ mkdir -p "$OUT_DIR/media"
 # ended long before the clicks below; the bright preview plane hides the
 # content either way.
 FIXTURE="$OUT_DIR/media/playback-interactions-120s.mkv"
-ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=s=320x180:r=25:d=120' \
-  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 25 "$FIXTURE"
-[[ -s "$FIXTURE" ]] || { echo "Could not generate the media fixture" >&2; exit 1; }
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
