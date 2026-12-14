@@ -30,11 +30,53 @@ for opening the URL and recording it in player history. This integration does
 not add a local server, downloader, browser-cookie access, remote-control
 commands, or a global HTTP/HTTPS handler.
 
-The extension does not use `ok-player://` links. It starts the player directly
-through native messaging, so it needs neither the scheme handler nor the
-browser's external-app prompt. A page that should start OK Player without the
-extension can use an `ok-player://` link instead; see
-[`docs/ok-player-links.md`](../docs/ok-player-links.md) (Linux, v1).
+The browser uses native messaging on both platforms. On Linux the host starts
+the configured executable directly. On macOS the host opens an
+[`ok-player://` link](../docs/ok-player-links.md) with the configured app.
+
+## Chrome quick start and updates
+
+Use the `browser-extension` directory from a current checkout or extracted
+package. Run the commands from its parent directory. Install OK Player and
+Python 3 first. This installer supports macOS and Linux. Windows does not
+have a native host installer yet.
+
+**First use** — run once per computer, OS user and browser:
+
+```sh
+python3 browser-extension/install.py --user-home "$HOME" --browser chrome --apply
+```
+
+In each Chrome profile, open `chrome://extensions`, enable **Developer mode**,
+click **Load unpacked** and select the installed directory printed by the
+command. Keep that directory in place. Do not select the source or ZIP.
+
+- macOS — press Shift-Command-G in the picker and paste
+  `~/Library/Application Support/OK Player/browser-extension/chrome/extension`.
+- Linux — select `~/.local/share/ok-player/browser-extension/chrome/extension`.
+  For an AppImage or another launcher outside `~/.local/bin/ok-player`,
+  add `--player "/absolute/path/to/OK Player.AppImage"` to the install command.
+
+**Update** — get the latest package and run its installer:
+
+```sh
+python3 browser-extension/install.py --user-home "$HOME" --browser chrome --update
+```
+
+On `chrome://extensions`, click **Reload** (circular arrow) on **Open in OK
+Player** in each profile. The icon is included in version 1.0.1. If you want
+it always visible, open the Extensions menu and pin it. Updating the desktop
+app alone does not refresh this unpacked extension.
+
+The update uses the original directory and ID. It refreshes the extension
+and native host script, keeps the player path, native host registration,
+Helium flags and original uninstall backups, and refuses to overwrite local
+edits to the packaged files. If interrupted, rerun the same command to
+recover the previous files and finish the update. If you loaded a source directory manually,
+use **Load unpacked** with the installed directory after the first install.
+For another supported browser, use `--browser chromium` or `--browser helium`
+in both commands. Helium on Linux with `--load-extension` can also pick up
+the change on its next restart. These commands leave the browser running.
 
 ## Install
 
@@ -147,7 +189,8 @@ the YouTube player shows the browser menu.
 
 ## Remove or roll back
 
-Either command restores the files recorded by the last apply:
+Both commands restore the files from before the initial installation,
+including after an update. They do not switch to the previous extension version.
 
 ```sh
 python3 browser-extension/install.py \
