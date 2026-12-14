@@ -339,7 +339,8 @@ fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     }
 
     let controls = include_str!("controls.rs");
-    assert!(controls.contains("VolumeState::unity_fraction()"));
+    // The unity marker sits on the thumb-centre geometry the pointer maps through.
+    assert!(controls.contains("x_for_level(volume::UNITY_VOLUME)"));
 }
 
 #[test]

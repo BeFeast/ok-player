@@ -769,6 +769,48 @@ impl VolumeControl {
             glib::Propagation::Proceed
         });
         self.scale.add_controller(buttons);
+
+        // Where the capsule track sits in the parent window, so a harness can aim real
+        // pointer input at it: the capsule is a popup surface the window cannot see.
+        let control = self.clone();
+        self.popover.connect_map(move |_| {
+            let control = control.clone();
+            // After the open transition has settled.
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                control.report_track_origin();
+            });
+        });
+    }
+
+    fn report_track_origin(&self) {
+        let Some(native) = self.track.native() else {
+            return;
+        };
+        let Some(origin) = self.track.compute_point(
+            native.upcast_ref::<gtk::Widget>(),
+            &gtk::graphene::Point::new(0.0, 0.0),
+        ) else {
+            return;
+        };
+        let (surface_x, surface_y) = native.surface_transform();
+        let Some(popup) = native
+            .surface()
+            .and_then(|surface| surface.downcast::<gdk::Popup>().ok())
+        else {
+            return;
+        };
+        let (window_x, window_y) = self
+            .root
+            .native()
+            .map(|window| window.surface_transform())
+            .unwrap_or((0.0, 0.0));
+        let x = f64::from(popup.position_x()) + f64::from(origin.x()) + surface_x - window_x;
+        let y = f64::from(popup.position_y()) + f64::from(origin.y()) + surface_y - window_y;
+        eprintln!(
+            "interaction: volume-track window-x={x:.2} window-y={y:.2} width={} height={}",
+            self.track.width(),
+            self.track.height()
+        );
     }
 
     fn report_pointer_geometry(&self, phase: &str, pointer: Option<f64>) {

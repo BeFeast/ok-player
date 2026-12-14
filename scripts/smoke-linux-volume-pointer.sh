@@ -117,7 +117,6 @@ sleep 1
 xdotool key --window "$window_id" --clearmodifiers space
 sleep 1
 
-TRACK_Y=579
 failures=0
 
 # Last published geometry line for a phase, written after `marker`.
@@ -169,21 +168,22 @@ open_capsule() {
   sleep 0.6
 }
 
-# Calibrate the track origin from one real click: the app reports where the pointer
-# landed in track coordinates, so window x = origin + track x.
+# The app publishes where the capsule track sits in the window once the popup is open.
 open_capsule
-marker="$(( $(line_count) + 1 ))"
-xdotool mousemove --sync --window "$window_id" 650 "$TRACK_Y"
-sleep 0.2
-xdotool click 1
-sleep 0.4
-calibration="$(last_line release "$marker")"
-if [[ -z "$calibration" ]]; then
-  echo "calibration click produced no volume-pointer line" >&2
+track_line=""
+for _ in {1..40}; do
+  track_line="$(grep 'interaction: volume-track ' "$LOG" | tail -n1 || true)"
+  [[ -n "$track_line" ]] && break
+  sleep 0.1
+done
+if [[ -z "$track_line" ]]; then
+  echo "the volume capsule never published its track position" >&2
   exit 1
 fi
-origin="$(awk -v p="$(field "$calibration" pointer)" 'BEGIN { printf "%d", 650 - p + 0.5 }')"
-printf 'calibration: track-origin-window-x=%s %s\n' "$origin" "$calibration" >>"$REPORT"
+origin="$(awk -v x="$(field "$track_line" window-x)" 'BEGIN { printf "%d", x + 0.5 }')"
+TRACK_Y="$(awk -v y="$(field "$track_line" window-y)" -v h="$(field "$track_line" height)" \
+  'BEGIN { printf "%d", y + h / 2 + 0.5 }')"
+printf 'track: origin-window-x=%s centre-window-y=%s (%s)\n' "$origin" "$TRACK_Y" "$track_line" >>"$REPORT"
 
 for track_x in 14 30 55 80 104; do
   marker="$(( $(line_count) + 1 ))"
