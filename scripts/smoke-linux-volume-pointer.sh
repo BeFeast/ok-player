@@ -15,7 +15,7 @@ OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-volume-pointer}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 TOLERANCE="${OKP_VOLUME_POINTER_TOLERANCE:-1.5}"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo awk; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo awk gdbus; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -114,8 +114,29 @@ if [[ -z "$window_id" ]]; then
 fi
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
-xdotool key --window "$window_id" --clearmodifiers space
-sleep 1
+# Hold the frame with MPRIS Pause rather than the Space toggle: the fixture lasts a
+# few seconds, and if it plays out the player returns to Welcome and the OSC goes.
+paused=""
+for _ in {1..40}; do
+  if gdbus call --session --dest org.mpris.MediaPlayer2.okplayer \
+    --object-path /org/mpris/MediaPlayer2 \
+    --method org.mpris.MediaPlayer2.Player.Pause >/dev/null 2>&1; then
+    status="$(gdbus call --session --dest org.mpris.MediaPlayer2.okplayer \
+      --object-path /org/mpris/MediaPlayer2 \
+      --method org.freedesktop.DBus.Properties.Get \
+      org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)"
+    if [[ "$status" == *Paused* ]]; then
+      paused=1
+      break
+    fi
+  fi
+  sleep 0.25
+done
+if [[ -z "$paused" ]]; then
+  echo "playback never reported Paused over MPRIS" >&2
+  exit 1
+fi
+sleep 0.5
 
 failures=0
 
@@ -170,6 +191,8 @@ open_capsule() {
 
 # The app publishes where the capsule track sits in the window once the popup is open.
 open_capsule
+# Let the capsule's open transition settle; the newest report is the settled one.
+sleep 1
 track_line=""
 for _ in {1..40}; do
   track_line="$(grep 'interaction: volume-track ' "$LOG" | tail -n1 || true)"
