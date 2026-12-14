@@ -3575,9 +3575,9 @@ mod tests {
 
     use super::*;
 
-    fn read_properties(
-        properties: &[(&'static str, i64)],
-    ) -> impl Fn(&str) -> Result<Option<i64>, ()> + '_ {
+    fn read_properties<'a>(
+        properties: &'a [(&'static str, i64)],
+    ) -> impl Fn(&str) -> Result<Option<i64>, ()> + 'a {
         move |name| {
             Ok(properties
                 .iter()
