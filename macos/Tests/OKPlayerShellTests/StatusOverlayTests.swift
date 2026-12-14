@@ -74,6 +74,47 @@ final class StatusOverlayTests: XCTestCase {
         hit(at: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: root))
     }
 
+    func testLongLocalPathUsesAvailableWidthAndWrapsInsteadOfElidingTheMiddle() {
+        var failure = StatusTests.card
+        let path = "/Movies/" + String(repeating: "sample-folder/", count: 9) + "episode.ts"
+        failure.source.location = path
+        failure.detail = "Unavailable\nPath: " + path + "\nReason: unsupported"
+        show(.failed(card: failure))
+        let overlay = layer.overlay
+        XCTAssertGreaterThan(overlay.cardPanel.bounds.width, 440)
+        XCTAssertTrue(overlay.sourceLabel.isSelectable)
+        XCTAssertTrue(overlay.sourceLabel.stringValue.contains(path))
+        XCTAssertGreaterThan(overlay.sourceLabel.bounds.height, 20)
+        XCTAssertNotEqual(overlay.sourceLabel.lineBreakMode, .byTruncatingMiddle)
+        XCTAssertTrue(root.bounds.contains(overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)))
+    }
+
+    func testFailedLocalFileActionsUseExactSourceAndNeverOfferFinderForURLs() {
+        var revealed: MediaSource?
+        var forgotten: MediaSource?
+        var closed: MediaSource?
+        let overlay = layer.overlay
+        overlay.onReveal = { revealed = $0; return "File unavailable" }
+        overlay.onForget = { forgotten = $0; return nil }
+        overlay.onClose = { closed = $0; return nil }
+        show(.failed(card: StatusTests.card))
+        XCTAssertTrue(hit(overlay.revealButton) === overlay.revealButton)
+        overlay.revealButton.performClick(nil)
+        XCTAssertEqual(revealed, StatusTests.card.source)
+        XCTAssertEqual(overlay.messageLabel.stringValue, "File unavailable")
+        overlay.forgetButton.performClick(nil)
+        XCTAssertEqual(forgotten, StatusTests.card.source)
+        overlay.closeButton.performClick(nil)
+        XCTAssertEqual(closed, StatusTests.card.source)
+        var online = StatusTests.card
+        online.source = MediaSource(kind: .url, location: "https://media.example.org/clip?secret=value")
+        online.detail = "Could not open the URL."
+        show(.failed(card: online))
+        XCTAssertNil(overlay.revealButton.superview)
+        XCTAssertNil(overlay.forgetButton.superview)
+        XCTAssertFalse(overlay.sourceLabel.stringValue.contains("secret"))
+    }
+
     func testAFailureShowsTheSessionsCardWithItsButtonsInOrderAndTakesItsClicksOnly() throws {
         show(.failed(card: StatusTests.card))
         let overlay = layer.overlay
@@ -87,6 +128,22 @@ final class StatusOverlayTests: XCTestCase {
         let retry = try XCTUnwrap(overlay.button(for: .retry))
         XCTAssertTrue(hit(retry) === retry)
         XCTAssertTrue(hit(at: NSPoint(x: 10, y: 10)) === video)
+    }
+
+    func testRecoveryActionsStayAboveTheTransportAtMinimumSize() throws {
+        window.setContentSize(NSSize(width: 440, height: 252))
+        show(.failed(card: StatusTests.card))
+        let overlay = layer.overlay
+        let card = overlay.cardPanel.convert(overlay.cardPanel.bounds, to: root)
+        XCTAssertTrue(root.bounds.contains(card))
+        XCTAssertGreaterThanOrEqual(card.minY, 98)
+        let heading = overlay.titleLabel.convert(overlay.titleLabel.bounds, to: root)
+        let symbol = overlay.iconView.convert(overlay.iconView.bounds, to: root)
+        XCTAssertLessThan(symbol.maxX, heading.minX)
+        for (_, action) in overlay.buttons { XCTAssertTrue(hit(action) === action) }
+        let copy = try XCTUnwrap(overlay.button(for: .copyDetails))
+        XCTAssertEqual(copy.accessibilityLabel(), "Copy details")
+        XCTAssertNotNil(copy.image)
     }
 
     func testTheCardsButtonsRetryItsSourceOpenAnotherAndCopyItsDetails() throws {

@@ -407,7 +407,7 @@ final class HistoryPageModel {
 
     /// What went wrong with a history command, or `nil` when it was carried out or
     /// there was nothing to change.
-    private static func failure(of reply: DispatchResult) -> String? {
+    static func failure(of reply: DispatchResult) -> String? {
         switch reply {
         case .history(.done), .history(.unchanged): return nil
         case .history(.failed(let message)), .rejected(_, let message), .failed(_, let message): return message

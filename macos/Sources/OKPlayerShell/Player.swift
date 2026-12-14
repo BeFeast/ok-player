@@ -276,6 +276,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installCommandPopover(in: root, behaviour: behaviour)
         statusLayer.onRetry = { [weak self] source in self?.play(source) }
         statusLayer.onOpenAnother = { [weak self] in self?.openFile() }
+        statusLayer.overlay.onReveal = { [weak self] source in
+            guard let self else { return nil }
+            if case .failure(let error) = fileReveal.reveal(source: source) { return error.userMessage }
+            return nil
+        }
+        statusLayer.overlay.onClose = { [weak self] in self?.closeFailedSource($0, forget: false) }
+        statusLayer.overlay.onForget = { [weak self] in self?.closeFailedSource($0, forget: true) }
         statusLayer.onSignInToYouTube = { [weak self] source in
             self?.youTubeAccess.signIn { signedIn in
                 if signedIn { self?.play(source) }
@@ -927,6 +934,24 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         return item
+    }
+
+    private func closeFailedSource(_ source: MediaSource, forget: Bool) -> String? {
+        guard let client, client.store.snapshot.source == source,
+              case .statusSurface(.failed(let current))? = client.query(.statusSurface),
+              current.source == source else { return nil }
+        if forget {
+            guard source.kind == .local else { return nil }
+            let reply = client.dispatch(.history(action: .remove(source: source)))
+            if let error = HistoryPageModel.failure(of: reply) { return error }
+            history.page.onPosterEvict(source.location)
+            history.page.refresh()
+        }
+        switch client.dispatch(.close) {
+        case .accepted, .noOp: return nil
+        case .failed(_, let message), .rejected(_, let message): return message
+        default: return "Could not close this file."
+        }
     }
 
     @objc func closeMedia() { client?.dispatch(.close) }
