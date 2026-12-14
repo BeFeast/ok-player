@@ -42,6 +42,16 @@ impl PlaybackFailureDiagnostic {
         }
     }
 
+    pub fn software_renderer_unavailable(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PlaybackFailureKind::Renderer,
+            title: "Graphics access unavailable".to_owned(),
+            message: "OK Player could not use its software video renderer. Check GPU/DRI access and restart the player."
+                .to_owned(),
+            detail: detail.into(),
+        }
+    }
+
     /// The no-DRI Flatpak fallback could not initialize or present. This is
     /// deliberately explicit about both the missing resource and the sandbox
     /// permission that restores the normal renderer.

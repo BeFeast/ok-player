@@ -223,7 +223,9 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     }
     connect_aspect_resize_shift(&window, &aspect_resize_state);
 
-    let video_host = VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
+    let (video_host, renderer_mode) =
+        VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
+    state.borrow_mut().renderer_mode = renderer_mode;
     if video_host.is_native() {
         window.add_css_class("okp-native-video");
     }
@@ -768,16 +770,17 @@ pub(crate) enum VideoHost {
 }
 
 impl VideoHost {
-    fn for_display(display: &gdk::Display) -> Self {
+    fn for_display(display: &gdk::Display) -> (Self, LinuxRendererMode) {
         let requested = env::var("OKP_VIDEO_BACKEND").unwrap_or_else(|_| "auto".to_owned());
         let wayland = is_wayland_display(display.type_().name());
-        if configured_linux_renderer_mode().requires_software_surface() {
+        let startup_mode = linux_renderer_mode(false);
+        if startup_mode.requires_software_surface() {
             if requested != "auto" && !requested.is_empty() {
                 eprintln!(
                     "Ignoring OKP_VIDEO_BACKEND={requested}; no-DRI playback requires the libmpv software surface"
                 );
             }
-            return Self::Software(software_video_area());
+            return (Self::Software(software_video_area()), startup_mode);
         }
         let (use_native, auto_fallback) = match requested.as_str() {
             "gtk" | "gtk-glarea" => (false, false),
@@ -795,7 +798,18 @@ impl VideoHost {
             }
         };
 
-        if use_native {
+        // Without an accessible DRI device, automatic Wayland already falls
+        // back from native EGL. GtkGLArea still uses the same software OpenGL
+        // render API, which can present black while playback advances (#1167).
+        let mode = linux_renderer_mode(auto_fallback);
+        if mode.requires_software_surface() {
+            eprintln!(
+                "No accessible DRI device for automatic Wayland video; using libmpv software rendering"
+            );
+            return (Self::Software(software_video_area()), mode);
+        }
+
+        let host = if use_native {
             let area = gtk::DrawingArea::new();
             area.set_hexpand(true);
             area.set_vexpand(true);
@@ -812,7 +826,8 @@ impl VideoHost {
             }
         } else {
             Self::Gtk(gtk_video_area())
-        }
+        };
+        (host, mode)
     }
 
     pub(crate) fn widget(&self) -> &gtk::Widget {
