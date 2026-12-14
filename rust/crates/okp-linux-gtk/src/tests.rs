@@ -301,7 +301,10 @@ fn volume_fill_ends_at_the_thumb_centre_gtk_places() {
     for level in [0.0, 13.0, 64.0, 100.0, 124.0, 130.0] {
         let gtk_centre = (width - thumb) * (level / okp_core::volume::MAX_VOLUME) + thumb / 2.0;
         let fill = volume_fill_end(width, okp_core::volume::VolumeState::new(level));
-        assert!((fill - gtk_centre).abs() < 1e-9, "level {level}: {fill} vs {gtk_centre}");
+        assert!(
+            (fill - gtk_centre).abs() < 1e-9,
+            "level {level}: {fill} vs {gtk_centre}"
+        );
     }
 }
 

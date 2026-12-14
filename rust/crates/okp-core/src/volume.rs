@@ -175,7 +175,11 @@ pub struct TrackGeometry {
 
 impl TrackGeometry {
     pub fn new(width: f64, thumb: f64) -> Self {
-        let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+        let width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
         let thumb = if thumb.is_finite() {
             thumb.clamp(0.0, width)
         } else {
