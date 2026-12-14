@@ -522,32 +522,7 @@ impl RawReader {
     }
 
     pub(crate) fn video_dimensions(&self) -> Result<Option<VideoDimensions>, MpvError> {
-        // The window matches the image delivered to the renderer. Decoder
-        // dimensions come first during startup, but may lack filter changes.
-        for (width, height, rotation) in [
-            ("dwidth", "dheight", "video-out-params/rotate"),
-            ("video-params/dw", "video-params/dh", "video-params/rotate"),
-            ("width", "height", "video-dec-params/rotate"),
-        ] {
-            if let (Some(width), Some(height)) = (self.get_i64(width)?, self.get_i64(height)?)
-                && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
-                && width > 0
-                && height > 0
-            {
-                let rotated = self
-                    .get_i64(rotation)?
-                    .is_some_and(|degrees| degrees.rem_euclid(180) == 90);
-                return Ok(Some(if rotated {
-                    VideoDimensions {
-                        width: height,
-                        height: width,
-                    }
-                } else {
-                    VideoDimensions { width, height }
-                }));
-            }
-        }
-        Ok(None)
+        display_dimensions(|name| self.get_i64(name))
     }
 
     pub fn ab_loop_state(&self) -> Result<AbLoopState, MpvError> {
@@ -3217,6 +3192,42 @@ fn video_adjustment(value: f64) -> f64 {
     }
 }
 
+/// The display size of the image delivered to the renderer, from mpv's
+/// properties as `read` reports them.
+///
+/// The window matches the image delivered to the renderer. Decoder dimensions
+/// come first during startup, but may lack filter changes. A tier counts only
+/// when mpv also reports its rotation: before the first frame is decoded, mpv
+/// answers `width`/`height` from the container's codec parameters and has no
+/// `video-dec-params/rotate`, so a portrait phone video stored as a landscape
+/// frame would read as landscape (#1179). Such a size is not known yet.
+fn display_dimensions<E>(
+    read: impl Fn(&str) -> Result<Option<i64>, E>,
+) -> Result<Option<VideoDimensions>, E> {
+    for (width, height, rotation) in [
+        ("dwidth", "dheight", "video-out-params/rotate"),
+        ("video-params/dw", "video-params/dh", "video-params/rotate"),
+        ("width", "height", "video-dec-params/rotate"),
+    ] {
+        if let (Some(width), Some(height)) = (read(width)?, read(height)?)
+            && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
+            && width > 0
+            && height > 0
+            && let Some(degrees) = read(rotation)?
+        {
+            return Ok(Some(if degrees.rem_euclid(180) == 90 {
+                VideoDimensions {
+                    width: height,
+                    height: width,
+                }
+            } else {
+                VideoDimensions { width, height }
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn normalized_video_rotation(degrees: i64) -> i64 {
     degrees.rem_euclid(360) / 90 * 90
 }
@@ -3563,6 +3574,92 @@ mod tests {
     use okp_test_fixtures::unique_temp_dir;
 
     use super::*;
+
+    fn read_properties(
+        properties: &[(&'static str, i64)],
+    ) -> impl Fn(&str) -> Result<Option<i64>, ()> + '_ {
+        move |name| {
+            Ok(properties
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value))
+        }
+    }
+
+    #[test]
+    fn a_portrait_phone_video_is_not_sized_from_its_container_before_the_first_frame() {
+        // Before the first decoded frame mpv answers `width`/`height` from the
+        // container's codec parameters, without a rotation (#1179).
+        let before_first_frame = [("width", 3840), ("height", 2160)];
+        assert_eq!(
+            display_dimensions(read_properties(&before_first_frame)),
+            Ok(None),
+            "a size whose rotation is unknown is not known yet"
+        );
+
+        let decoded = [
+            ("width", 3840),
+            ("height", 2160),
+            ("video-dec-params/rotate", 270),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&decoded)),
+            Ok(Some(VideoDimensions {
+                width: 2160,
+                height: 3840,
+            }))
+        );
+
+        // The renderer's own size wins once it exists; a filter has already
+        // turned the frame upright there.
+        let filtered = [
+            ("dwidth", 2160),
+            ("dheight", 3840),
+            ("video-out-params/rotate", 0),
+            ("width", 3840),
+            ("height", 2160),
+            ("video-dec-params/rotate", 270),
+        ];
+        assert_eq!(
+            display_dimensions(read_properties(&filtered)),
+            Ok(Some(VideoDimensions {
+                width: 2160,
+                height: 3840,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_landscape_video_keeps_its_size_through_every_tier() {
+        // Negative control: an unrotated source reads the same at every tier.
+        for properties in [
+            vec![
+                ("width", 1920),
+                ("height", 1080),
+                ("video-dec-params/rotate", 0),
+            ],
+            vec![
+                ("video-params/dw", 1920),
+                ("video-params/dh", 1080),
+                ("video-params/rotate", 0),
+            ],
+            vec![
+                ("dwidth", 1920),
+                ("dheight", 1080),
+                ("video-out-params/rotate", 0),
+            ],
+        ] {
+            assert_eq!(
+                display_dimensions(read_properties(&properties)),
+                Ok(Some(VideoDimensions {
+                    width: 1920,
+                    height: 1080,
+                })),
+                "{properties:?}"
+            );
+        }
+        assert_eq!(display_dimensions(read_properties(&[])), Ok(None));
+    }
 
     const REAL_MPV_CASE_ENV: &str = "OKP_REAL_MPV_TEST_CASE";
     const REAL_MPV_CASE_TIMEOUT: Duration = Duration::from_secs(10);

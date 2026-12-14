@@ -206,9 +206,12 @@ pub fn fit_window(
 
 /// The initial fit each opened source is owed, kept with core's
 /// `InitialFitState`: every open (and every close) starts a new source
-/// generation, the first video size reported while that source is loaded is
-/// recorded for it, and the fit is taken once. Sizes reported for an earlier
-/// source, and size changes after the first, never become a fit.
+/// generation, the latest video size reported while that source is loaded and
+/// its fit is still owed is recorded for it, and the fit is taken once. Sizes
+/// reported for an earlier source, and size changes after the fit is taken,
+/// never become a fit. A size reported before the source settled (a rotated
+/// phone video read as its stored landscape frame, #1179) gives way to the
+/// settled one the snapshot shows.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SourceFit {
     generation: u64,
@@ -227,7 +230,7 @@ impl SourceFit {
     pub(crate) fn observe(&mut self, video: Option<&VideoGeometry>) {
         if let Some(video) = video {
             self.state
-                .observe_dimensions(self.generation, video.width, video.height);
+                .observe_latest_dimensions(self.generation, video.width, video.height);
         }
     }
 
@@ -530,9 +533,13 @@ mod tests {
         fit.begin_source();
         assert_eq!(take(&mut fit), None, "the size is not known yet");
         fit.observe(None);
-        fit.observe(Some(&geometry(1920, 800)));
         fit.observe(Some(&geometry(1280, 720)));
-        assert_eq!(take(&mut fit), Some(size(1920, 800)), "the first size wins");
+        fit.observe(Some(&geometry(1920, 800)));
+        assert_eq!(
+            take(&mut fit),
+            Some(size(1920, 800)),
+            "the latest size before the take wins"
+        );
         assert_eq!(take(&mut fit), None, "a fit is taken once");
         fit.observe(Some(&geometry(1280, 720)));
         assert_eq!(take(&mut fit), None, "a later size change never refits");
@@ -544,6 +551,24 @@ mod tests {
             Some(size(1080, 1920)),
             "the next open is fitted"
         );
+    }
+
+    #[test]
+    fn a_rotated_video_read_before_its_rotation_settles_is_fitted_upright() {
+        // #1179: the stored landscape frame of a portrait phone video is
+        // reported first, the upright size once the rotation is known.
+        let mut fit = SourceFit::default();
+        fit.begin_source();
+        fit.observe(Some(&geometry(3840, 2160)));
+        fit.observe(Some(&geometry(2160, 3840)));
+        assert_eq!(take(&mut fit), Some(size(2160, 3840)));
+        assert_eq!(take(&mut fit), None);
+
+        // Negative control: a landscape source that never changes keeps its fit.
+        fit.begin_source();
+        fit.observe(Some(&geometry(1920, 1080)));
+        fit.observe(Some(&geometry(1920, 1080)));
+        assert_eq!(take(&mut fit), Some(size(1920, 1080)));
     }
 
     #[test]
