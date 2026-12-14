@@ -277,7 +277,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.onRetry = { [weak self] source in self?.play(source) }
         statusLayer.onOpenAnother = { [weak self] in self?.openFile() }
         statusLayer.overlay.onReveal = { [weak self] source in
-            guard let self else { return nil }
+            guard let self, self.client?.store.snapshot.source == source else {
+                return "Playback changed. Finder was not opened."
+            }
             if case .failure(let error) = fileReveal.reveal(source: source) { return error.userMessage }
             return nil
         }
@@ -937,11 +939,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func closeFailedSource(_ source: MediaSource, forget: Bool) -> String? {
-        guard let client, client.store.snapshot.source == source,
-              case .statusSurface(.failed(let current))? = client.query(.statusSurface),
-              current.source == source else { return nil }
+        guard let client, client.store.snapshot.source == source else {
+            return "Playback changed. No action was taken."
+        }
         if forget {
-            guard source.kind == .local else { return nil }
+            guard source.kind == .local else { return "Only local files can be removed from this card." }
             let reply = client.dispatch(.history(action: .remove(source: source)))
             if let error = HistoryPageModel.failure(of: reply) { return error }
             history.page.onPosterEvict(source.location)

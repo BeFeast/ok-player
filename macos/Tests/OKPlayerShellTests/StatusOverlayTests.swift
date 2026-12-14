@@ -115,6 +115,71 @@ final class StatusOverlayTests: XCTestCase {
         XCTAssertFalse(overlay.sourceLabel.stringValue.contains("secret"))
     }
 
+    func testFileActionsAndCloseRemainClickableWithoutSessionActions() {
+        var card = StatusTests.card
+        card.actions = []
+        show(.failed(card: card))
+        let overlay = layer.overlay
+        for button in [overlay.revealButton, overlay.forgetButton, overlay.closeButton] {
+            XCTAssertTrue(hit(button) === button, button.title)
+        }
+
+        card.source = MediaSource(kind: .url, location: "https://media.example.org/clip")
+        card.detail = "Could not open the URL."
+        show(.failed(card: card))
+        XCTAssertTrue(hit(overlay.closeButton) === overlay.closeButton)
+        XCTAssertTrue(overlay.buttonRow.isHidden)
+        XCTAssertNil(overlay.revealButton.superview)
+        XCTAssertNil(overlay.forgetButton.superview)
+
+        layer.showShellFailure("The playback engine stopped")
+        XCTAssertTrue(overlay.closeButton.isHidden)
+        XCTAssertTrue(overlay.buttonRow.isHidden)
+    }
+
+    func testStaleFailureReportsInactionUntilTheNextSessionUpdate() {
+        let overlay = layer.overlay
+        var handled: [MediaSource] = []
+        overlay.onReveal = { handled.append($0); return nil }
+        overlay.onForget = { handled.append($0); return nil }
+        overlay.onClose = { handled.append($0); return nil }
+        show(.failed(card: StatusTests.card))
+        var next = StatusTests.card
+        next.source.location = "/Movies/next.mkv"
+        next.message = "Missing codec"
+        // The session has moved on but the event batch has not reached AppKit.
+        surface = .failed(card: next)
+        for button in [overlay.revealButton, overlay.forgetButton, overlay.closeButton] {
+            button.performClick(nil)
+            XCTAssertEqual(overlay.messageLabel.stringValue, "Playback changed. No action was taken.")
+        }
+        XCTAssertTrue(handled.isEmpty)
+        layer.refresh()
+        XCTAssertEqual(overlay.messageLabel.stringValue, next.message)
+        overlay.forgetButton.performClick(nil)
+        XCTAssertEqual(handled, [next.source])
+    }
+
+    func testClicksFromReplacedButtonsCannotActOnTheNextFailure() throws {
+        let overlay = layer.overlay
+        var handled: [MediaSource] = []
+        overlay.onReveal = { handled.append($0); return nil }
+        overlay.onForget = { handled.append($0); return nil }
+        overlay.onClose = { handled.append($0); return nil }
+        show(.failed(card: StatusTests.card))
+        let previous = [overlay.revealButton, overlay.forgetButton, overlay.closeButton,
+                        try XCTUnwrap(overlay.button(for: .retry))]
+        var next = StatusTests.card
+        next.source.location = "/Movies/next.mkv"
+        show(.failed(card: next))
+        for button in previous { button.performClick(nil) }
+        XCTAssertTrue(handled.isEmpty)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertEqual(overlay.messageLabel.stringValue, next.message)
+        overlay.closeButton.performClick(nil)
+        XCTAssertEqual(handled, [next.source])
+    }
+
     func testAFailureShowsTheSessionsCardWithItsButtonsInOrderAndTakesItsClicksOnly() throws {
         show(.failed(card: StatusTests.card))
         let overlay = layer.overlay

@@ -28,9 +28,11 @@ final class StatusOverlay: NSView {
     private let pathScroll = NSScrollView()
     private var pathHeight: NSLayoutConstraint!
     private var preferredWidth: NSLayoutConstraint!
-    let revealButton = NSButton()
-    let forgetButton = NSButton()
-    let closeButton = NSButton()
+    private lazy var heading = NSStackView(views: [iconView, titleLabel, NSView()])
+    private(set) var revealButton = NSButton()
+    private(set) var forgetButton = NSButton()
+    private(set) var closeButton = NSButton()
+    var isCurrentFailure: (FailureCard) -> Bool = { _ in false }
     var onReveal: ((MediaSource) -> String?)?
     var onForget: ((MediaSource) -> String?)?
     var onClose: ((MediaSource) -> String?)?
@@ -135,8 +137,15 @@ final class StatusOverlay: NSView {
         sourceLabel.toolTip = sourceLabel.stringValue
         pathScroll.isHidden = sourceLabel.stringValue.isEmpty
         preferredWidth.constant = local == nil ? 420 : 680
-        closeButton.isHidden = actions.isEmpty
-        for button in [revealButton, forgetButton] { button.removeFromSuperview() }
+        // A mouse-up from the previous card must never target its replacement.
+        for button in [closeButton, revealButton, forgetButton] { button.removeFromSuperview() }
+        if case .failure = display {
+            closeButton = fileButton("Close Media", symbol: "xmark")
+            closeButton.isBordered = false
+            heading.addArrangedSubview(closeButton)
+        } else {
+            closeButton.isHidden = true
+        }
         for (_, button) in buttons { button.removeFromSuperview() }
         buttons = actions.enumerated().map { index, view -> (action: FailureAction, button: NSButton) in
             // The first action is the card's primary one (Retry).
@@ -154,12 +163,15 @@ final class StatusOverlay: NSView {
             return (action: view.action, button: button)
         }
         if local != nil {
+            revealButton = fileButton("Show in Finder", symbol: "folder")
+            forgetButton = fileButton("Remove from History", symbol: "clock.badge.xmark")
+            forgetButton.toolTip = "Remove from History and close. The file stays on disk."
             buttonRow.addArrangedSubview(revealButton)
             buttonRow.addArrangedSubview(forgetButton)
         }
         updatePathLayout()
         pathScroll.contentView.scroll(to: .zero)
-        buttonRow.isHidden = buttons.isEmpty
+        buttonRow.isHidden = buttons.isEmpty && local == nil
         progressPanel.isHidden = true
         cardPanel.isHidden = false
     }
@@ -169,18 +181,39 @@ final class StatusOverlay: NSView {
         return card.source
     }
 
+    private func fileButton(_ title: String, symbol: String) -> NSButton {
+        let button = NSButton(title: title, target: self, action: #selector(handleFileAction(_:)))
+        button.toolTip = title
+        button.setAccessibilityLabel(title)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        button.imagePosition = .imageOnly
+        button.bezelStyle = .rounded
+        return button
+    }
+
     @objc private func handleFileAction(_ sender: NSButton) {
         guard case .failure(let card) = display else { return }
-        let error: String?
+        let handler: ((MediaSource) -> String?)?
         if sender === closeButton {
-            error = onClose?(card.source)
-        } else if let source = localFailure {
-            error = sender === revealButton ? onReveal?(source) : onForget?(source)
+            handler = onClose
+        } else if sender === revealButton, localFailure != nil {
+            handler = onReveal
+        } else if sender === forgetButton, localFailure != nil {
+            handler = onForget
         } else {
             return
         }
+        guard isCurrentFailure(card) else {
+            messageLabel.stringValue = "Playback changed. No action was taken."
+            return
+        }
+        guard let handler else {
+            messageLabel.stringValue = "This action is unavailable."
+            return
+        }
         // Ordinary toasts are suppressed while a failure is on screen.
-        if let error, display == .failure(card) { messageLabel.stringValue = error }
+        if let error = handler(card.source), display == .failure(card) { messageLabel.stringValue = error }
     }
 
     override func layout() {
@@ -219,7 +252,8 @@ final class StatusOverlay: NSView {
     }
 
     @objc private func pressed(_ sender: NSButton) {
-        guard case .failure(let card) = display, buttons.indices.contains(sender.tag) else { return }
+        guard case .failure(let card) = display, buttons.indices.contains(sender.tag),
+              buttons[sender.tag].button === sender else { return }
         onAction?(buttons[sender.tag].action, card)
     }
 
@@ -317,24 +351,8 @@ final class StatusOverlay: NSView {
         pathHeight = pathScroll.heightAnchor.constraint(equalToConstant: 16)
         preferredWidth = cardPanel.widthAnchor.constraint(equalToConstant: 420)
         preferredWidth.priority = .defaultHigh
-        for (button, title, symbol) in [(revealButton, "Show in Finder", "folder"),
-                                        (forgetButton, "Remove from History", "clock.badge.xmark"),
-                                        (closeButton, "Close Media", "xmark")] {
-            button.title = title
-            button.toolTip = title
-            button.setAccessibilityLabel(title)
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-                ?? NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
-            button.imagePosition = .imageOnly
-            button.bezelStyle = .rounded
-            button.target = self
-            button.action = #selector(handleFileAction(_:))
-        }
-        forgetButton.toolTip = "Remove from History and close. The file stays on disk."
-        closeButton.isBordered = false
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
-        let heading = NSStackView(views: [iconView, titleLabel, NSView(), closeButton])
         heading.orientation = .horizontal
         heading.alignment = .centerY
         heading.spacing = 8

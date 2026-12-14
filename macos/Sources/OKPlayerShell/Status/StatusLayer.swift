@@ -46,6 +46,8 @@ final class StatusLayer {
         }
         toastView.onReveal = { [weak self] path in self?.onRevealSavedScreenshot?(path) }
         overlay.onAction = { [weak self] action, card in self?.perform(action, card) }
+        // The session can advance before its next event batch refreshes the card.
+        overlay.isCurrentFailure = { [weak self] card in self?.query?() == .failed(card: card) }
         overlay.onCancelUrlOpen = { [weak self] requestId in self?.onCancelUrlOpen?(requestId) }
     }
 
