@@ -46,6 +46,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$LATENCY_LIMIT_MS" "$PROBE" \
+  "$ROOT/scripts/measure-linux-video-click.py" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
@@ -54,6 +55,7 @@ FIXTURE="$2"
 OUT_DIR="$3"
 LATENCY_LIMIT_MS="$4"
 PROBE="$5"
+CLICK_PROBE="$6"
 LOG="$OUT_DIR/app.log"
 PRESENT_LOG="$OUT_DIR/presentation.jsonl"
 
@@ -149,24 +151,9 @@ sleep 0.5
 #   input      xdotool start -> the player sees the release (X server, GTK)
 #   player     release -> play/pause committed to libmpv (gated)
 #   end-to-end xdotool start -> committed (reported)
-commits_before="$(count 'interaction: video-single-click-committed')"
-started_ns="$(now_ns)"
-xdotool click 1
-for _ in $(seq 1 100); do
-  (( $(count 'interaction: video-single-click-committed') > commits_before )) && break
-  sleep 0.05
-done
-(( $(count 'interaction: video-single-click-committed') > commits_before )) \
-  || fail "a single click never committed a play/pause toggle"
-committed_ns="$(field 'interaction: video-single-click-committed' t_ns)"
-released_ns="$(field 'interaction: video-single-click-committed' released_t_ns)"
-[[ -n "$committed_ns" && -n "$released_ns" ]] || fail "the commit line carries no monotonic stamps"
-player_ms=$(( (committed_ns - released_ns) / 1000000 ))
-input_ms=$(( (released_ns - started_ns) / 1000000 ))
-end_to_end_ms=$(( (committed_ns - started_ns) / 1000000 ))
+timing="$(python3 -I "$CLICK_PROBE" "$LOG" "$LATENCY_LIMIT_MS")" || fail "single-click timing failed"
+read -r committed_ns player_ms input_ms end_to_end_ms <<<"$timing"
 echo "click timing: input=${input_ms}ms player=${player_ms}ms end_to_end=${end_to_end_ms}ms backend=$backend"
-(( player_ms <= LATENCY_LIMIT_MS )) \
-  || fail "single click committed play/pause ${player_ms} ms after the release (limit ${LATENCY_LIMIT_MS} ms; input ${input_ms} ms, end-to-end ${end_to_end_ms} ms)"
 
 # The pause is real: the controls show it and time_pos stops.
 wait_shown_paused true 2 || fail "a single click did not show paused"

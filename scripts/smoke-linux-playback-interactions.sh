@@ -11,7 +11,7 @@ OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
 FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 IDLE_OSC_ASSERT="$ROOT/scripts/assert-linux-idle-osc-absent.sh"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
@@ -31,6 +31,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
+  "$ROOT/scripts/measure-linux-video-click.py" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
@@ -38,6 +39,7 @@ BINARY="$1"
 FIXTURE="$2"
 OUT_DIR="$3"
 IDLE_OSC_ASSERT="$4"
+CLICK_PROBE="$5"
 
 export GDK_BACKEND=x11
 export GTK_USE_PORTAL=0
@@ -71,32 +73,12 @@ window_id="$(xdotool search --name 'OK Player' | head -n1)"
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
 
-# A single canvas click toggles play/pause at once instead of waiting out the
-# desktop double-click interval (#1182, GTK's default is 400 ms). Measure from
-# the synthetic release to the committed toggle. Paused playback pins the OSC,
-# so it remains visible well past the 2.5s idle timeout.
+# Use the same release-to-submit measurement as CI. The delivery time is
+# reported separately. Paused playback pins the OSC beyond its idle timeout.
 xdotool mousemove --window "$window_id" 560 330
 sleep 0.3
-commits_before_single="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-click_started_ns="$(date +%s%N)"
-xdotool click 1
-single_click_latency_ms=""
-for _ in $(seq 1 200); do
-  commits_now="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-  if (( commits_now > commits_before_single )); then
-    single_click_latency_ms=$(( ($(date +%s%N) - click_started_ns) / 1000000 ))
-    break
-  fi
-  sleep 0.01
-done
-[[ -n "$single_click_latency_ms" ]] || {
-  echo "single click never committed a play/pause toggle" >&2
-  exit 1
-}
-(( single_click_latency_ms <= 250 )) || {
-  echo "single click committed play/pause after ${single_click_latency_ms} ms (limit 250 ms)" >&2
-  exit 1
-}
+timing="$(python3 -I "$CLICK_PROBE" "$OUT_DIR/app.log" "${OKP_CLICK_LATENCY_LIMIT_MS:-250}")"
+read -r _ single_click_latency_ms input_ms end_to_end_ms <<<"$timing"
 echo "$single_click_latency_ms" >"$OUT_DIR/single-click-latency-ms.txt"
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
@@ -238,6 +220,8 @@ committed="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 printf '%s\n' \
   "single_click_released=$released" \
   "single_click_latency_ms=$single_click_latency_ms" \
+  "single_click_input_ms=$input_ms" \
+  "single_click_end_to_end_ms=$end_to_end_ms" \
   "single_click_committed=$committed" \
   "double_click_fullscreen=pass" \
   "repeated_double_click_cycles=pass" \
