@@ -1958,6 +1958,7 @@ pub(crate) fn connect_state_poll(
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
+            report_play_button_state(playback.paused);
             controls.play_button.set_icon_name(if playback.paused {
                 "okp-media-playback-start-symbolic"
             } else {
@@ -2192,6 +2193,29 @@ fn update_media_state_surface(
     );
 }
 
+/// Under `OKP_DEBUG_INTERACTIONS`, report each change of the play/pause state the
+/// canonical controls show, as read back from libmpv. Display-backed smokes use
+/// it to prove a click really paused or resumed playback without sampling
+/// pixels (#1182).
+fn report_play_button_state(paused: bool) {
+    thread_local! {
+        static SHOWN_PAUSED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
+        return;
+    }
+    if SHOWN_PAUSED.with(|shown| shown.replace(Some(paused))) != Some(paused) {
+        eprintln!(
+            "interaction: play-button paused={paused} t_ns={}",
+            monotonic_ns()
+        );
+    }
+}
+
+pub(crate) fn video_click_source(state: &PlayerState) -> Option<u64> {
+    has_loaded_media_state(state).then_some(state.source_generation)
+}
+
 pub(crate) fn connect_video_clicks(
     video_area: &gtk::Widget,
     window: &gtk::ApplicationWindow,
@@ -2205,60 +2229,63 @@ pub(crate) fn connect_video_clicks(
 
     let click_window = window.clone();
     let click_state = Rc::clone(&state);
-    let pending_single_click = Rc::new(RefCell::new(None::<glib::SourceId>));
-    let pending_click = Rc::clone(&pending_single_click);
+    // A single click toggles play/pause at once; the second click of a
+    // double-click undoes it before toggling fullscreen (#1182).
+    let arbiter = Cell::new(video_click::ClickArbiter::new());
     click.connect_released(move |_, press_count, _, _| {
+        let debug = env::var_os("OKP_DEBUG_INTERACTIONS").is_some();
         if suppress_video_click.replace(false) {
-            if let Some(source_id) = pending_click.borrow_mut().take() {
-                source_id.remove();
-            }
-            if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            let mut cancelled = arbiter.get();
+            cancelled.cancel();
+            arbiter.set(cancelled);
+            if debug {
                 eprintln!("interaction: video-click-suppressed-by-window-drag");
             }
             return;
         }
-        match video_click::release_intent(press_count) {
-            video_click::Intent::Ignore => {}
-            video_click::Intent::SchedulePlayPause => {
-                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                    eprintln!("interaction: video-single-click-scheduled");
+        // CLOCK_MONOTONIC stamps let a smoke split input delivery from the
+        // player's own release-to-commit time.
+        let released_ns = monotonic_ns();
+        if debug && press_count == 1 {
+            eprintln!("interaction: video-single-click-released t_ns={released_ns}");
+        }
+        let mut next = arbiter.get();
+        let action = next.release(press_count, video_click_source(&click_state.borrow()));
+        arbiter.set(next);
+        match action {
+            video_click::ClickAction::Ignore => {}
+            video_click::ClickAction::TogglePlayPause => {
+                if !with_mpv(&click_state, Mpv::cycle_pause) {
+                    arbiter.set(video_click::ClickArbiter::new());
+                    return;
                 }
-                if let Some(source_id) = pending_click.borrow_mut().take() {
-                    source_id.remove();
+                if debug {
+                    eprintln!(
+                        "interaction: video-single-click-committed t_ns={} released_t_ns={released_ns}",
+                        monotonic_ns()
+                    );
                 }
-                let delay_ms = gtk::Settings::default()
-                    .map(|settings| settings.property::<i32>("gtk-double-click-time").max(1) as u32)
-                    .unwrap_or(250);
-                let delayed_state = Rc::clone(&click_state);
-                let delayed_pending = Rc::clone(&pending_click);
-                let source_id = glib::timeout_add_local(
-                    Duration::from_millis(u64::from(delay_ms)),
-                    move || {
-                        delayed_pending.borrow_mut().take();
-                        if has_loaded_media(&delayed_state)
-                            && let Some(mpv) = delayed_state.borrow().mpv.as_ref()
-                            && let Err(error) = mpv.cycle_pause()
-                        {
-                            eprintln!("Failed to toggle playback: {error}");
-                        }
-                        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
-                            eprintln!("interaction: video-single-click-committed");
-                        }
-                        glib::ControlFlow::Break
-                    },
-                );
-                pending_click.borrow_mut().replace(source_id);
             }
-            video_click::Intent::CancelPlayPauseAndToggleFullscreen => {
-                if let Some(source_id) = pending_click.borrow_mut().take() {
-                    source_id.remove();
+            video_click::ClickAction::ToggleFullscreen
+            | video_click::ClickAction::UndoPlayPauseAndToggleFullscreen => {
+                if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
+                    // The arbiter already consumed the first click. Never retry a
+                    // toggle or block fullscreen if the undo cannot be submitted.
+                    let sent = with_mpv(&click_state, Mpv::cycle_pause);
+                    if debug {
+                        if sent {
+                            eprintln!("interaction: video-double-click-undo-play-pause");
+                        } else {
+                            eprintln!("interaction: video-double-click-undo-failed");
+                        }
+                    }
                 }
                 if restore_compact_mode(&click_window) {
-                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    if debug {
                         eprintln!("interaction: video-double-click-compact-restore");
                     }
                 } else {
-                    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    if debug {
                         eprintln!("interaction: video-double-click-fullscreen");
                     }
                     toggle_fullscreen(&click_window, &click_state);

@@ -208,11 +208,11 @@ if [[ "${1:-}" == "--inner" ]]; then
     }
   fi
 
-  clicks_before="$(grep -c 'interaction: video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
+  clicks_before="$(grep -c 'interaction: video-single-click-released' "$OUT_DIR/app.log" || true)"
   xdotool mousemove --window "$window_id" "$center_x" "$center_y" click 1
   landed=0
   for _ in $(seq 1 40); do
-    clicks_now="$(grep -c 'interaction: video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
+    clicks_now="$(grep -c 'interaction: video-single-click-released' "$OUT_DIR/app.log" || true)"
     if (( clicks_now > clicks_before )); then
       landed=1
       break
