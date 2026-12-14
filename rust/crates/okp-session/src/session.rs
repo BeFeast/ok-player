@@ -5833,6 +5833,60 @@ mod tests {
         assert_eq!(initial_fit(&session), fitted(1080, 1920));
     }
 
+    /// #1179: a rotated phone video is first reported as its stored landscape
+    /// frame and only then upright. The shell that asks for the fit after the
+    /// snapshot shows the upright size gets an upright window, whatever the
+    /// order of opens before it; landscape sources stay landscape.
+    #[test]
+    fn a_rotated_video_reported_landscape_first_is_fitted_to_its_upright_size() {
+        let (session, engine) = fake_session();
+        for (open_index, portrait) in [
+            true, false, true, true, false, true, false, true, true, true,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = session.dispatch(&open(if portrait {
+                "/media/phone.mov"
+            } else {
+                "/media/film.mp4"
+            }));
+            if portrait {
+                // The container's size before the first frame carries its rotation.
+                loaded_with_video(&session, &engine, 3840, 2160);
+                publish_and_settle(&engine, |observation| {
+                    observation.video = Some(VideoDimensions {
+                        width: 2160,
+                        height: 3840,
+                    });
+                });
+                let video = session.snapshot().video.expect("a loaded video");
+                assert_eq!((video.width, video.height), (2160, 3840));
+                assert_eq!(
+                    initial_fit(&session),
+                    fitted(2160, 3840),
+                    "open {open_index}: the fit follows the upright size the snapshot shows"
+                );
+            } else {
+                loaded_with_video(&session, &engine, 1920, 1080);
+                assert_eq!(
+                    initial_fit(&session),
+                    fitted(1920, 1080),
+                    "open {open_index}: a landscape source stays landscape"
+                );
+            }
+            assert_eq!(initial_fit(&session), None, "the fit is taken once");
+            // A later resize of the stream never refits the window.
+            publish_and_settle(&engine, |observation| {
+                observation.video = Some(VideoDimensions {
+                    width: 640,
+                    height: 360,
+                });
+            });
+            assert_eq!(initial_fit(&session), None);
+        }
+    }
+
     #[test]
     fn a_fit_still_owed_when_the_next_source_opens_or_the_source_closes_is_dropped() {
         let (session, engine) = fake_session();
