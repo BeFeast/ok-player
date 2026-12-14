@@ -1940,6 +1940,7 @@ pub(crate) fn connect_state_poll(
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
             controls.fullscreen_button.set_sensitive(has_media);
+            report_play_button_state(playback.paused);
             controls.play_button.set_icon_name(if playback.paused {
                 "okp-media-playback-start-symbolic"
             } else {
@@ -2172,6 +2173,22 @@ fn update_media_state_surface(
         can_retry,
         failure.as_ref(),
     );
+}
+
+/// Under `OKP_DEBUG_INTERACTIONS`, report each change of the play/pause state the
+/// canonical controls show, as read back from libmpv. Display-backed smokes use
+/// it to prove a click really paused or resumed playback without sampling
+/// pixels (#1182).
+fn report_play_button_state(paused: bool) {
+    thread_local! {
+        static SHOWN_PAUSED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_none() {
+        return;
+    }
+    if SHOWN_PAUSED.with(|shown| shown.replace(Some(paused))) != Some(paused) {
+        eprintln!("interaction: play-button paused={paused}");
+    }
 }
 
 pub(crate) fn connect_video_clicks(
