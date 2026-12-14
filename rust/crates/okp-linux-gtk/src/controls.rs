@@ -730,45 +730,33 @@ impl VolumeControl {
     /// track after each pointer step, in track coordinates, so a harness can assert
     /// that the thumb follows the cursor without reading pixels (#1183).
     fn connect_pointer_diagnostics(&self) {
-        let pointer = Rc::new(Cell::new(None::<f64>));
-
-        let motion = gtk::EventControllerMotion::new();
-        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (scale, track, last) = (self.scale.clone(), self.track.clone(), Rc::clone(&pointer));
-        motion.connect_motion(move |_, x, y| {
-            let point = gtk::graphene::Point::new(x as f32, y as f32);
-            if let Some(point) = scale.compute_point(&track, &point) {
-                last.set(Some(f64::from(point.x())));
-            }
-        });
-        self.scale.add_controller(motion);
-
-        let buttons = gtk::EventControllerLegacy::new();
-        buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (control, last) = (self.clone(), Rc::clone(&pointer));
-        buttons.connect_event(move |_, event| {
+        // Capture on the capsule, an ancestor of the scale, so the report sees every press,
+        // drag and release before GtkRange or the pointer drag claims the sequence.
+        let pointer = gtk::EventControllerLegacy::new();
+        pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let control = self.clone();
+        pointer.connect_event(move |_, event| {
             let phase = match event.event_type() {
-                gdk::EventType::ButtonPress => Some("press"),
-                gdk::EventType::ButtonRelease => Some("release"),
+                gdk::EventType::ButtonPress => "press",
+                gdk::EventType::ButtonRelease => "release",
                 gdk::EventType::MotionNotify
                     if event
                         .modifier_state()
                         .contains(gdk::ModifierType::BUTTON1_MASK) =>
                 {
-                    Some("drag")
+                    "drag"
                 }
-                _ => None,
+                _ => return glib::Propagation::Proceed,
             };
-            if let Some(phase) = phase {
-                let (control, last) = (control.clone(), Rc::clone(&last));
-                // Report after GTK has laid the thumb out for this step.
-                glib::timeout_add_local_once(Duration::from_millis(80), move || {
-                    control.report_pointer_geometry(phase, last.get());
-                });
-            }
+            let x = control.track_x_of(event);
+            let control = control.clone();
+            // Report after GTK has laid the thumb out for this step.
+            glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                control.report_pointer_geometry(phase, x);
+            });
             glib::Propagation::Proceed
         });
-        self.scale.add_controller(buttons);
+        self.capsule.add_controller(pointer);
 
         // Where the capsule track sits in the parent window, so a harness can aim real
         // pointer input at it: the capsule is a popup surface the window cannot see.
@@ -813,14 +801,26 @@ impl VolumeControl {
         );
     }
 
+    /// Pointer x of a capsule event in track coordinates.
+    fn track_x_of(&self, event: &gdk::Event) -> Option<f64> {
+        let (x, y) = event.position()?;
+        let native = self.track.native()?;
+        let (surface_x, surface_y) = native.surface_transform();
+        let point = gtk::graphene::Point::new((x - surface_x) as f32, (y - surface_y) as f32);
+        let point = native
+            .upcast_ref::<gtk::Widget>()
+            .compute_point(&self.track, &point)?;
+        Some(f64::from(point.x()))
+    }
+
     fn report_pointer_geometry(&self, phase: &str, pointer: Option<f64>) {
-        let Some(pointer) = pointer else {
-            return;
-        };
-        let Some(thumb) = range_slider(&self.scale) else {
-            return;
-        };
-        let Some(bounds) = thumb.compute_bounds(&self.track) else {
+        let thumb = range_slider(&self.scale).and_then(|thumb| thumb.compute_bounds(&self.track));
+        let (Some(pointer), Some(bounds)) = (pointer, thumb) else {
+            eprintln!(
+                "interaction: volume-pointer-unresolved phase={phase} pointer={} thumb={}",
+                pointer.is_some(),
+                thumb.is_some()
+            );
             return;
         };
         let thumb_center = f64::from(bounds.x() + bounds.width() / 2.0);
