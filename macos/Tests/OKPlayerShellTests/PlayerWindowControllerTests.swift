@@ -323,7 +323,7 @@ final class PlayerWindowControllerTests: XCTestCase {
     // MARK: Window drag (#1012)
 
     /// Press at `start` on the video, drag through `path` (offsets in points) and release.
-    private func drag(from start: NSPoint, through path: [CGVector]) throws {
+    private func drag(from start: NSPoint, through path: [CGVector], dispatchThroughWindow: Bool = false) throws {
         let screenStart = window.convertPoint(toScreen: start)
         func event(_ type: NSEvent.EventType, _ offset: CGVector) throws -> NSEvent {
             let screen = CGPoint(x: screenStart.x + offset.dx, y: screenStart.y + offset.dy)
@@ -332,9 +332,61 @@ final class PlayerWindowControllerTests: XCTestCase {
                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0,
                                                     clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
         }
-        video.mouseDown(with: try event(.leftMouseDown, CGVector(dx: 0, dy: 0)))
-        for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
-        video.mouseUp(with: try event(.leftMouseUp, path.last ?? CGVector(dx: 0, dy: 0)))
+        let down = try event(.leftMouseDown, CGVector(dx: 0, dy: 0))
+        let up = { try event(.leftMouseUp, path.last ?? CGVector(dx: 0, dy: 0)) }
+        if dispatchThroughWindow {
+            window.sendEvent(down)
+            for offset in path { window.sendEvent(try event(.leftMouseDragged, offset)) }
+            window.sendEvent(try up())
+        } else {
+            video.mouseDown(with: down)
+            for offset in path { video.mouseDragged(with: try event(.leftMouseDragged, offset)) }
+            video.mouseUp(with: try up())
+        }
+    }
+
+    func testWelcomeBackgroundMovesTheWindowWithoutPlayingOrOpeningMedia() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let welcome = WelcomeFirstRun()
+        welcome.frame = root.bounds
+        root.addSubview(welcome)
+        controller.welcomeBackground = welcome
+        root.layoutSubtreeIfNeeded()
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let before = window.frame
+        let background = welcome.convert(NSPoint(x: 50, y: welcome.bounds.midY), to: nil)
+        let open = welcome.openButton
+        let button = open.convert(NSPoint(x: open.bounds.midX, y: open.bounds.midY), to: nil)
+
+        XCTAssertTrue(controller.isDraggableBackground(at: background))
+        XCTAssertFalse(controller.isDraggableBackground(at: button))
+        try drag(from: background, through: [CGVector(dx: 2, dy: 1)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before)
+        try drag(from: background, through: [CGVector(dx: 30, dy: -20)], dispatchThroughWindow: true)
+        XCTAssertEqual(window.frame, before.offsetBy(dx: 30, dy: -20))
+        XCTAssertTrue(held.isEmpty)
+        XCTAssertEqual(fullscreenToggles, 0)
+    }
+
+    func testCanvasHitTestingLeavesInteractiveControlsInCharge() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let scrubber = ScrubberView()
+        let volume = VolumeSliderView()
+        let menu = NSPopUpButton(frame: .zero, pullsDown: false)
+        let field = NSTextField(string: "Search")
+        let controls: [NSView] = [scrubber, volume, menu, field]
+        for (index, control) in controls.enumerated() {
+            control.frame = NSRect(x: CGFloat(100 + index * 130), y: 12, width: 120, height: 24)
+            root.addSubview(control)
+        }
+        root.layoutSubtreeIfNeeded()
+
+        let blank = root.convert(NSPoint(x: 50, y: 24), to: nil)
+        XCTAssertTrue(controller.isDraggableBackground(at: blank))
+        for control in controls {
+            let point = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
+            XCTAssertFalse(controller.isDraggableBackground(at: point), "\(type(of: control)) owns the press")
+        }
     }
 
     func testADragOnTheVideoMovesTheWindowAndIsNotAClick() throws {

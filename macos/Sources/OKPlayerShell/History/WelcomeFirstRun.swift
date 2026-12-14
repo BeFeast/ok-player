@@ -42,6 +42,12 @@ final class WelcomeFirstRun: NSView {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
+    func isPassiveBackground(_ hit: NSView) -> Bool {
+        guard hit === self || hit.isDescendant(of: self) else { return false }
+        if let text = hit as? NSTextField { return !text.isEditable && !text.isSelectable }
+        return hit === self || hit === mark || hit is NSStackView
+    }
+
     func showProblem(_ message: String?) {
         problem.stringValue = message ?? ""
         problem.isHidden = message == nil

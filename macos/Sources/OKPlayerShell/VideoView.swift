@@ -440,35 +440,21 @@ final class VideoView: NSView {
     override func mouseDown(with event: NSEvent) {
         drag = nil
         guard let window, canDragWindow() else { return }
-        drag = WindowDrag(start: screenPoint(of: event, in: window), frame: window.frame)
+        drag = WindowDrag(start: WindowDrag.screenPoint(of: event, in: window), frame: window.frame)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard var current = drag, let window, canDragWindow() else { return }
-        let point = screenPoint(of: event, in: window)
-        let began = !current.moved
-        guard let origin = current.origin(at: point) else { return }
-        drag = current
-        if began { onWindowDragBegan?() }
-        // As with a dragged title bar, the window may leave the screen at the
-        // sides and bottom but its top never goes under the menu bar.
-        var target = origin
-        if let area = (NSScreen.screens.first { $0.frame.contains(point) } ?? window.screen)?.visibleFrame {
-            target.y = min(target.y, area.maxY - window.frame.height)
+        current.move(window: window, to: WindowDrag.screenPoint(of: event, in: window)) {
+            onWindowDragBegan?()
         }
-        window.setFrameOrigin(target)
+        drag = current
     }
 
     override func mouseUp(with event: NSEvent) {
         let moved = drag?.moved ?? false
         drag = nil
         if !moved { onClick?(event.clickCount) }
-    }
-
-    private func screenPoint(of event: NSEvent, in window: NSWindow) -> CGPoint {
-        // Windowless CGEvents already carry screen coordinates.
-        event.window == nil && event.windowNumber != window.windowNumber
-            ? event.locationInWindow : window.convertPoint(toScreen: event.locationInWindow)
     }
 
     override func viewDidMoveToWindow() {
