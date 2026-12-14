@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn each_opened_source_is_owed_one_fit_to_its_first_video_size() {
+    fn each_opened_source_is_owed_one_fit_to_its_latest_known_size() {
         let mut fit = SourceFit::default();
         fit.observe(Some(&geometry(1920, 800)));
         assert_eq!(take(&mut fit), None, "nothing was opened");
@@ -533,6 +533,11 @@ mod tests {
         fit.begin_source();
         assert_eq!(take(&mut fit), None, "the size is not known yet");
         fit.observe(None);
+        assert_eq!(
+            take(&mut fit),
+            None,
+            "missing geometry leaves the fit pending"
+        );
         fit.observe(Some(&geometry(1280, 720)));
         fit.observe(Some(&geometry(1920, 800)));
         assert_eq!(

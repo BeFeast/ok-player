@@ -3195,19 +3195,17 @@ fn video_adjustment(value: f64) -> f64 {
 /// The display size of the image delivered to the renderer, from mpv's
 /// properties as `read` reports them.
 ///
-/// The window matches the image delivered to the renderer. Decoder dimensions
-/// come first during startup, but may lack filter changes. A tier counts only
-/// when mpv also reports its rotation: before the first frame is decoded, mpv
-/// answers `width`/`height` from the container's codec parameters and has no
-/// `video-dec-params/rotate`, so a portrait phone video stored as a landscape
-/// frame would read as landscape (#1179). Such a size is not known yet.
+/// Prefer the renderer's output, then the display size entering the filters.
+/// Each must include its own rotation, including an explicit zero. At startup
+/// `width` and `height` can be stored dimensions and `video-dec-params/rotate`
+/// can already be zero before mpv applies rotation and pixel aspect corrections.
+/// Taking that size would spend the window's one initial fit too early (#1179).
 fn display_dimensions<E>(
     read: impl Fn(&str) -> Result<Option<i64>, E>,
 ) -> Result<Option<VideoDimensions>, E> {
     for (width, height, rotation) in [
         ("dwidth", "dheight", "video-out-params/rotate"),
         ("video-params/dw", "video-params/dh", "video-params/rotate"),
-        ("width", "height", "video-dec-params/rotate"),
     ] {
         if let (Some(width), Some(height)) = (read(width)?, read(height)?)
             && let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height))
@@ -3598,9 +3596,9 @@ mod tests {
         );
 
         let decoded = [
-            ("width", 3840),
-            ("height", 2160),
-            ("video-dec-params/rotate", 270),
+            ("video-params/dw", 3840),
+            ("video-params/dh", 2160),
+            ("video-params/rotate", 270),
         ];
         assert_eq!(
             display_dimensions(read_properties(&decoded)),
@@ -3610,21 +3608,44 @@ mod tests {
             }))
         );
 
-        // The renderer's own size wins once it exists; a filter has already
-        // turned the frame upright there.
+        // The output filter has already turned and scaled the frame.
         let filtered = [
-            ("dwidth", 2160),
-            ("dheight", 3840),
+            ("dwidth", 1080),
+            ("dheight", 1920),
             ("video-out-params/rotate", 0),
-            ("width", 3840),
-            ("height", 2160),
-            ("video-dec-params/rotate", 270),
+            ("video-params/dw", 3840),
+            ("video-params/dh", 2160),
+            ("video-params/rotate", 270),
         ];
         assert_eq!(
             display_dimensions(read_properties(&filtered)),
             Ok(Some(VideoDimensions {
-                width: 2160,
-                height: 3840,
+                width: 1080,
+                height: 1920,
+            }))
+        );
+    }
+
+    #[test]
+    fn raw_decoder_rotation_cannot_set_the_initial_display_size() {
+        // At FILE_LOADED a raw zero can precede both the effective rotation
+        // and pixel aspect correction. Neither stored dimension is safe yet.
+        let mut properties = vec![
+            ("width", 640),
+            ("height", 360),
+            ("video-dec-params/rotate", 0),
+        ];
+        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+
+        properties.extend([("video-params/dw", 1280), ("video-params/dh", 360)]);
+        assert_eq!(display_dimensions(read_properties(&properties)), Ok(None));
+
+        properties.push(("video-params/rotate", 90));
+        assert_eq!(
+            display_dimensions(read_properties(&properties)),
+            Ok(Some(VideoDimensions {
+                width: 360,
+                height: 1280,
             }))
         );
     }
@@ -3633,11 +3654,6 @@ mod tests {
     fn a_landscape_video_keeps_its_size_through_every_tier() {
         // Negative control: an unrotated source reads the same at every tier.
         for properties in [
-            vec![
-                ("width", 1920),
-                ("height", 1080),
-                ("video-dec-params/rotate", 0),
-            ],
             vec![
                 ("video-params/dw", 1920),
                 ("video-params/dh", 1080),
