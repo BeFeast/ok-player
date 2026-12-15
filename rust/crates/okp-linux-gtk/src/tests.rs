@@ -3414,21 +3414,7 @@ fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
     use okp_core::managed_tools::{ManagedToolsSetting, ToolSpec};
     use std::os::unix::fs::PermissionsExt;
 
-    // #1230: the AppImage bundles no yt-dlp, so the shell turns the player's own copy on at
-    // startup; without it a host with no system yt-dlp reported `yt_dlp_available: false`.
-    let window = include_str!("window.rs");
-    let build = window
-        .split("pub(crate) fn build_window")
-        .nth(1)
-        .expect("build_window");
-    assert!(
-        build
-            .split("let window = gtk::ApplicationWindow::builder()")
-            .next()
-            .is_some_and(|startup| startup.contains("url_resolver.enable_managed_tools()")),
-        "the managed tools are turned on before the window exists"
-    );
-
+    // The Open URL smoke exercises window startup with a fresh data home.
     let Some(spec) = ToolSpec::yt_dlp() else {
         return;
     };

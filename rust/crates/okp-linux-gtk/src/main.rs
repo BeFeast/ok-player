@@ -129,6 +129,7 @@ mod toast_text;
 mod track_popovers;
 mod up_next_view;
 mod updates;
+mod vaapi_probe;
 mod window;
 mod window_frame;
 pub(crate) use about::*;
