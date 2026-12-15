@@ -642,6 +642,93 @@ def format_summary_markdown(merged_dir, source_sha, mode, manifests, errors, bui
     return "\n".join(lines)
 
 
+def load_bridge(root=ROOT):
+    """scripts/mac-ci-bridge.py: one place decides why a macOS run failed (#1226)."""
+    path = Path(root) / "scripts" / "mac-ci-bridge.py"
+    if not path.is_file():
+        path = ROOT / "scripts" / "mac-ci-bridge.py"
+    spec = importlib.util.spec_from_file_location("mac_ci_bridge", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_recorded_jobs(path):
+    """(jobs, annotations by job id) from a file written by `classify-jobs --write-jobs`."""
+    recorded = json.loads(Path(path).read_text(encoding="utf-8"))
+    annotations = {int(job_id): notes for job_id, notes in (recorded.get("annotations") or {}).items()}
+    return recorded.get("jobs") or [], annotations
+
+
+def fetch_run_jobs(bridge, repo, run_id, token, api="https://api.github.com"):
+    """The run's jobs and, for finished jobs that ran no step, their check-run annotations."""
+    github = bridge.GitHub(repo, token, api)
+    jobs = github.jobs(run_id)
+    annotations, warnings = {}, []
+    for job in jobs:
+        if job.get("steps") or job.get("conclusion") not in ("cancelled", "failure"):
+            continue
+        try:
+            annotations[int(job["id"])] = github.annotations(job["id"])
+        except bridge.BridgeError as error:
+            warnings.append(f"could not read the annotations of '{job.get('name')}': {error}")
+    return jobs, annotations, warnings
+
+
+def classify_earlier_jobs(bridge, jobs, annotations, source_sha):
+    """Diagnosis of the build and verify jobs, or None while none of them failed.
+
+    The aggregate job is still running when it asks, so it and any unfinished job are
+    left out: only a finished build or verify job explains a missing artifact.
+    """
+    finished = [job for job in jobs
+                if job.get("name") != bridge.AGGREGATE_JOB and job.get("status") == "completed"]
+    if not any(job.get("conclusion") in ("failure", "cancelled", "timed_out") for job in finished):
+        return None
+    return bridge.diagnose(finished, annotations, source_sha)
+
+
+def cmd_classify_jobs(args):
+    """Name why the build or a verify shard failed before the aggregate downloads anything."""
+    bridge = load_bridge(args.root)
+    if args.jobs_json:
+        jobs, annotations = read_recorded_jobs(args.jobs_json)
+    else:
+        token = os.environ.get("GITHUB_TOKEN", "")
+        try:
+            jobs, annotations, warnings = fetch_run_jobs(bridge, args.repo, args.run_id, token, args.api)
+        except bridge.BridgeError as error:
+            # Classification is advisory: the aggregate still fails on missing evidence.
+            print(f"::warning::could not read this run's jobs: {error}", flush=True)
+            jobs, annotations, warnings = [], {}, []
+        for warning in warnings:
+            print(f"::warning::{warning}", flush=True)
+        if args.write_jobs:
+            Path(args.write_jobs).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.write_jobs).write_text(json.dumps(
+                {"jobs": jobs, "annotations": {str(k): v for k, v in annotations.items()}}, indent=2) + "\n",
+                encoding="utf-8")
+
+    diagnosis = classify_earlier_jobs(bridge, jobs, annotations, args.source_sha)
+    kind = diagnosis.kind if diagnosis else "none"
+    if diagnosis:
+        for line in diagnosis.lines:
+            print(f"::error::{line}" if line.startswith("Cause:") else line, flush=True)
+        if args.summary:
+            with Path(args.summary).open("a", encoding="utf-8") as handle:
+                handle.write("### Why this run failed\n\n")
+                handle.writelines(f"- {line}\n" for line in diagnosis.lines)
+                handle.write("\n")
+    else:
+        print("No build or verify job failed.", flush=True)
+    if args.github_output:
+        write_github_output(args.github_output, {
+            "cause": kind,
+            "runner_allocation": "true" if kind == "runner_allocation" else "false",
+        })
+    return 0
+
+
 def cmd_aggregate(args):
     root = Path(args.root)
     merged = Path(args.output)
@@ -654,6 +741,15 @@ def cmd_aggregate(args):
         copy_tree_no_overwrite(build_dir, merged)
     elif args.build_result == "success":
         errors.append("Build succeeded but build receipt directory is missing")
+
+    # A job that never got a hosted runner, or an upload that failed, explains any
+    # missing receipt or shard below: name it first (#1226).
+    if args.jobs_json and Path(args.jobs_json).is_file():
+        bridge = load_bridge(root)
+        jobs, annotations = read_recorded_jobs(args.jobs_json)
+        diagnosis = classify_earlier_jobs(bridge, jobs, annotations, args.source_sha)
+        if diagnosis:
+            errors[:0] = [line for line in diagnosis.lines if line.startswith("Cause:")]
 
     if args.build_result != "success":
         errors.append(f"Build job did not succeed (result={args.build_result})")
@@ -850,6 +946,20 @@ def main(argv=None):
     agg_parser.add_argument("--summary", type=Path)
     agg_parser.add_argument("--build-result", default="success")
     agg_parser.add_argument("--verify-result", default="success")
+    agg_parser.add_argument("--jobs-json", type=Path,
+                            help="this run's jobs as `classify-jobs --write-jobs` saved them")
+
+    jobs_parser = subparsers.add_parser(
+        "classify-jobs", help="name why the build or a verify shard failed (runner allocation, upload, test)")
+    jobs_parser.add_argument("--root", type=Path, default=ROOT)
+    jobs_parser.add_argument("--source-sha", required=True)
+    jobs_parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    jobs_parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
+    jobs_parser.add_argument("--api", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    jobs_parser.add_argument("--jobs-json", type=Path, help="recorded jobs instead of asking GitHub")
+    jobs_parser.add_argument("--write-jobs", type=Path)
+    jobs_parser.add_argument("--summary", type=Path)
+    jobs_parser.add_argument("--github-output", type=Path)
 
     args = parser.parse_args(argv)
     if args.command == "plan":
@@ -858,6 +968,8 @@ def main(argv=None):
         return cmd_run_shard(args)
     if args.command == "aggregate":
         return cmd_aggregate(args)
+    if args.command == "classify-jobs":
+        return cmd_classify_jobs(args)
     raise AssertionError(f"Unhandled command {args.command}")
 
 

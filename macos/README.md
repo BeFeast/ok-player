@@ -228,7 +228,9 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   after the build ran. Each stays red until the same commit completes the build and
   every verification shard in one run. Reading GitHub's notices needs **Checks** read
   access (a classic `repo` token has it); without them, the bridge infers the
-  allocation failure from the job. A newer push to the pull request cancels both the
+  allocation failure from the job. The GitHub run's aggregate job names the same cause
+  in its summary and log before it downloads any artifact, and skips the build receipt
+  download when the build never got a runner. A newer push to the pull request cancels both the
   superseded Forgejo job and its GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run.
