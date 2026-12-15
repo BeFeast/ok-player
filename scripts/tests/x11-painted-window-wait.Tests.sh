@@ -8,7 +8,6 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 HELPER="$ROOT/scripts/wait-for-x11-painted-window.sh"
-SMOKE="$ROOT/scripts/smoke-linux-chrome-icons.sh"
 TEST_ROOT="$(mktemp -d)"
 holder_pid=""
 cleanup() {
@@ -180,11 +179,15 @@ EOF
 (( CASE_STATUS == 0 )) || fail "ready marker case did not recover: $(cat "$CASE_DIR/stderr")"
 grep -q '^ready_after_ms=' "$CASE_DIR/paint.txt" || fail 'ready marker time was not recorded'
 
-# 9. The smoke uses the bounded wait and no longer samples once after a sleep.
-grep -Fq 'scripts/wait-for-x11-painted-window.sh' "$SMOKE" || fail 'the chrome-icon smoke does not wait for a painted frame'
-grep -Fq 'page=integration' "$SMOKE" || fail 'the chrome-icon smoke does not wait for the Integration page'
-! grep -Eq '^[[:space:]]*sleep 4$' "$SMOKE" || fail 'the chrome-icon smoke still sleeps a fixed four seconds'
-grep -Fq '(( colours > 16 ))' "$SMOKE" || fail 'the chrome-icon smoke lost its >16 colour threshold'
-grep -Fq 'for theme in OkpHostileTheme OkpStrippedTheme; do' "$SMOKE" || fail 'the chrome-icon smoke no longer runs both themes'
+# 9. Even a stable frame at the threshold must wait for two painted samples.
+run_case threshold "$holder_pid" <<'EOF'
+16 aaaa
+16 aaaa
+17 bbbb
+17 bbbb
+EOF
+(( CASE_STATUS == 0 )) || fail "threshold case failed: $(cat "$CASE_DIR/stderr")"
+(( $(captures) == 4 )) || fail 'the 16-colour pair was accepted or the 17-colour pair was missed'
+[[ "$(cat "$CASE_DIR/settings.png")" == "17 bbbb" ]] || fail 'wrong frame at the paint threshold'
 
 echo 'x11-painted-window-wait tests passed'
