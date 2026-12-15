@@ -22,6 +22,11 @@
 //! managed `yt-dlp` over `PATH` (`url_resolver`); an explicit executable path
 //! still wins over both.
 //!
+//! The macOS and Linux shells both keep the copies (#1230: a Linux AppImage
+//! bundles neither tool, so without them a host with no system `yt-dlp` could
+//! not open YouTube at all). An open that arrives while the first copies are
+//! still being installed waits for them (`okp_session::url_resolve`).
+//!
 //! The network is behind [`ReleaseSource`], so install, verification and
 //! schedule are tested without one.
 
@@ -198,6 +203,85 @@ impl ReleaseSource for GithubRelease {
             ));
         }
         Ok(body)
+    }
+}
+
+/// Release files from a local folder laid out as `<folder>/<file name>`, for
+/// offline QA and smokes ([`ManagedToolsSetting::Directory`]). The files go
+/// through the same checksum verification as a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryRelease {
+    dir: PathBuf,
+}
+
+impl DirectoryRelease {
+    #[must_use]
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+impl ReleaseSource for DirectoryRelease {
+    fn fetch(&self, _base_url: &str, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let file = fs::File::open(self.dir.join(name))?;
+        let mut body = Vec::new();
+        file.take(limit + 1).read_to_end(&mut body)?;
+        if body.len() as u64 > limit {
+            return Err(invalid(format!("{name} is larger than {limit} bytes")));
+        }
+        Ok(body)
+    }
+}
+
+/// Whether a shell keeps the managed copies, and where their releases come
+/// from: `OKP_MANAGED_TOOLS=off` turns them off, `OKP_MANAGED_TOOLS_SOURCE`
+/// names a local release folder instead of the official releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedToolsSetting {
+    Off,
+    Github,
+    Directory(PathBuf),
+}
+
+impl ManagedToolsSetting {
+    /// The setting this process was started with.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_values(
+            std::env::var_os("OKP_MANAGED_TOOLS").as_deref(),
+            std::env::var_os("OKP_MANAGED_TOOLS_SOURCE").as_deref(),
+        )
+    }
+
+    /// The setting for these values of `OKP_MANAGED_TOOLS` and
+    /// `OKP_MANAGED_TOOLS_SOURCE`. A relative or empty source is ignored.
+    #[must_use]
+    pub fn from_values(switch: Option<&std::ffi::OsStr>, source: Option<&std::ffi::OsStr>) -> Self {
+        let off = switch
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .is_some_and(|value| {
+                ["0", "off", "false", "no"]
+                    .iter()
+                    .any(|word| value.eq_ignore_ascii_case(word))
+            });
+        if off {
+            return Self::Off;
+        }
+        match source.map(PathBuf::from) {
+            Some(dir) if dir.is_absolute() => Self::Directory(dir),
+            _ => Self::Github,
+        }
+    }
+
+    /// The release source for this setting; `None` when the copies are off.
+    #[must_use]
+    pub fn release_source(&self) -> Option<std::sync::Arc<dyn ReleaseSource + Send + Sync>> {
+        match self {
+            Self::Off => None,
+            Self::Github => Some(std::sync::Arc::new(GithubRelease)),
+            Self::Directory(dir) => Some(std::sync::Arc::new(DirectoryRelease::new(dir.clone()))),
+        }
     }
 }
 
@@ -909,6 +993,56 @@ mod tests {
         assert!(copy.check_due(10_000 + 86_400, CHECK_INTERVAL));
         fs::remove_file(copy.executable_path()).unwrap();
         assert!(copy.check_due(10_001, CHECK_INTERVAL));
+    }
+
+    #[test]
+    fn a_local_release_folder_installs_through_the_same_verification() {
+        let release = tempfile::tempdir().expect("tempdir");
+        let binary = b"#!/bin/sh\necho local\n";
+        fs::write(
+            release.path().join("SHA2-256SUMS"),
+            format!("{}  yt-dlp_macos\n", sha256sums::sha256_hex(binary)),
+        )
+        .unwrap();
+        fs::write(release.path().join("yt-dlp_macos"), binary).unwrap();
+        let source = DirectoryRelease::new(release.path().to_path_buf());
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = managed(root.path());
+        assert!(matches!(
+            copy.update(&source, 1).expect("install"),
+            UpdateOutcome::Installed { .. }
+        ));
+        assert_eq!(fs::read(copy.executable_path()).unwrap(), binary);
+
+        // A file that does not match the folder's checksums is refused.
+        fs::write(release.path().join("yt-dlp_macos"), b"tampered").unwrap();
+        let other = tempfile::tempdir().expect("tempdir");
+        assert!(managed(other.path()).update(&source, 1).is_err());
+        assert!(managed(other.path()).installed().is_none());
+        // And one over the size limit is never read whole.
+        assert!(source.fetch("", "yt-dlp_macos", 4).is_err());
+        assert!(source.fetch("", "missing", 1024).is_err());
+    }
+
+    #[test]
+    fn the_managed_tools_setting_follows_its_two_variables() {
+        use std::ffi::OsStr;
+        let setting = |switch: Option<&str>, source: Option<&str>| {
+            ManagedToolsSetting::from_values(switch.map(OsStr::new), source.map(OsStr::new))
+        };
+        assert_eq!(setting(None, None), ManagedToolsSetting::Github);
+        assert_eq!(setting(Some("on"), None), ManagedToolsSetting::Github);
+        for off in ["off", "0", "OFF", " false ", "no"] {
+            assert_eq!(setting(Some(off), Some("/srv/r")), ManagedToolsSetting::Off);
+        }
+        assert_eq!(
+            setting(None, Some("/srv/release")),
+            ManagedToolsSetting::Directory(PathBuf::from("/srv/release"))
+        );
+        assert_eq!(setting(None, Some("relative")), ManagedToolsSetting::Github);
+        assert_eq!(setting(None, Some("")), ManagedToolsSetting::Github);
+        assert!(ManagedToolsSetting::Off.release_source().is_none());
+        assert!(ManagedToolsSetting::Github.release_source().is_some());
     }
 
     #[test]

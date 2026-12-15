@@ -3,6 +3,8 @@
 #
 # Submits a YouTube URL without yt-dlp and plays a generic web page with a
 # fixture resolver. Verify the canonical URL owns the only History row and its page thumbnail.
+# A fresh profile without yt-dlp on PATH installs the player's own copy from a local release
+# folder and resolves the page through it (#1230); the other cases keep the copy off.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,7 +28,7 @@ if [[ -n "$(ls -A "$OUT_DIR" 2>/dev/null)" && ! -f "$OUT_DIR/.okp-smoke-output" 
   exit 2
 fi
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/no-tools" "$OUT_DIR/tools" "$OUT_DIR/www"
+mkdir -p "$OUT_DIR/no-tools" "$OUT_DIR/tools" "$OUT_DIR/www" "$OUT_DIR/release"
 touch "$OUT_DIR/.okp-smoke-output"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i 'testsrc=s=320x180:r=24:d=20' \
@@ -40,6 +42,9 @@ import json, os, sys
 from pathlib import Path
 
 out = Path(os.environ["OKP_URL_FIXTURE"])
+if sys.argv[1:] == ["--version"]:
+    print("2026.12.15")
+    raise SystemExit(0)
 assert "--dump-single-json" in sys.argv, sys.argv
 assert sys.argv[-1] == "https://example.test/watch/fixture", sys.argv
 with (out / "resolver.log").open("a") as log:
@@ -50,6 +55,14 @@ print(json.dumps({"_type": "video", "title": "Resolved fixture", "duration": 20,
                   "thumbnail": f"http://127.0.0.1:{port}/poster.png"}))
 PYTHON
 chmod +x "$OUT_DIR/tools/yt-dlp"
+# The same fixture as a release of the player's own copy, named as the official release names it.
+case "$(uname -m)" in
+  x86_64) release_asset=yt-dlp_linux ;;
+  aarch64) release_asset=yt-dlp_linux_aarch64 ;;
+  *) echo "No yt-dlp release for $(uname -m)" >&2; exit 2 ;;
+esac
+cp "$OUT_DIR/tools/yt-dlp" "$OUT_DIR/release/$release_asset"
+(cd "$OUT_DIR/release" && sha256sum "$release_asset" >SHA2-256SUMS)
 
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
@@ -77,6 +90,7 @@ export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_DEBUG_PLAYLIST_SMOKE=1
 export OKP_URL_FIXTURE="$OUT_DIR"
+export OKP_MANAGED_TOOLS=off
 export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
 mkdir -m 0700 "$XDG_RUNTIME_DIR"
 
@@ -118,7 +132,7 @@ submit() {
   local state="$OUT_DIR/${4:-$name}-state"
   mkdir -p "$state/config/ok-player" "$state/state" "$state/cache" "$state/home" "$state/data"
   printf '%s\n' '{"version":2,"updates":{"auto_check":false},"online_video":{"replay_cache_enabled":false}}' >"$state/config/ok-player/settings.json"
-  env PATH="$path" XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" \
+  env "${CASE_ENV[@]}" PATH="$path" XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" \
     XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data" HOME="$state/home" "$BINARY" >"$log" 2>&1 &
   app_pid=$!
   local window_id=""
@@ -167,9 +181,12 @@ submit() {
   stop_app
 }
 
+CASE_ENV=()
 submit missing "$OUT_DIR/no-tools" 'https://www.youtube.com/watch?v=fixture01'
 submit available "$OUT_DIR/tools:/usr/bin:/bin" 'https://example.test/watch/fixture?t=4'
 submit reopened "$OUT_DIR/tools:/usr/bin:/bin" 'https://example.test/watch/fixture#t=6' available
+CASE_ENV=(OKP_MANAGED_TOOLS=on "OKP_MANAGED_TOOLS_SOURCE=$OUT_DIR/release")
+submit managed "$OUT_DIR/no-tools:/usr/bin:/bin" 'https://example.test/watch/fixture?t=8'
 
 python3 - "$OUT_DIR" <<'PY'
 import json
@@ -210,9 +227,22 @@ if plan != {"play_resolved": {"url": f"{PAGE}?t=4"}}:
 if notice is not None:
     failures.append(f"with yt-dlp a notice was shown: {notice!r}")
 
+state, plan, notice = read("managed")
+hints = {"Web page links (YouTube, X and others) open via yt-dlp.",
+         "Web page links (YouTube, X and others) open via yt-dlp, which the player is downloading now."}
+if not state or not state["yt_dlp_available"] or state["yt_dlp_hint"] not in hints:
+    failures.append(f"with the player's own yt-dlp the dialog showed {state}")
+if plan != {"play_resolved": {"url": f"{PAGE}?t=8"}}:
+    failures.append(f"with the player's own yt-dlp the plan was {plan}")
+if notice is not None:
+    failures.append(f"with the player's own yt-dlp a notice was shown: {notice!r}")
+managed = out / "managed-state/data/ok-player/tools/yt-dlp/yt-dlp"
+if not managed.is_file() or managed.read_bytes() != (out / "tools/yt-dlp").read_bytes():
+    failures.append(f"the player's own yt-dlp was not installed at {managed}")
+
 calls = (out / "resolver.log").read_text().splitlines()
-if calls != [PAGE, PAGE]:
-    failures.append(f"expected both session resolutions to use the canonical page, got {calls}")
+if calls != [PAGE, PAGE, PAGE]:
+    failures.append(f"expected every session resolution to use the canonical page, got {calls}")
 history = json.loads((out / "available-state/state/ok-player/history.json").read_text())
 entries = history["files"]
 if list(entries) != [PAGE] or entries[PAGE].get("title") != "Resolved fixture":
@@ -228,7 +258,7 @@ SMOKE
 then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
-  for log in missing available reopened; do
+  for log in missing available reopened managed; do
     [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'open-url|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
   done
   exit 1

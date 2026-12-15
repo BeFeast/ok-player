@@ -3808,14 +3808,11 @@ impl State {
                         }
                     }
 
-                    let executable = if needs_extractor {
-                        url_resolver.discover()
-                    } else {
-                        None
-                    };
-                    if let Some(executable) = executable {
+                    // While the first managed yt-dlp is being installed the
+                    // open waits for it instead of being refused (#1230).
+                    if needs_extractor && url_resolver.resolver_expected() {
                         engine.stop_for_resolution();
-                        url_resolver.start(executable, location.clone(), *resume_from, request_id);
+                        url_resolver.start_when_ready(location.clone(), *resume_from, request_id);
                         resolving_url = true;
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {

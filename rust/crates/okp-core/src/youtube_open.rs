@@ -100,6 +100,14 @@ pub fn youtube_support_hint(resolver_available: bool) -> String {
     }
 }
 
+/// The Open URL hint while the player is installing its own `yt-dlp` for the
+/// first time: a submitted page waits for it instead of being refused.
+pub fn youtube_support_preparing_hint() -> String {
+    format!(
+        "Web page links (YouTube, X and others) open via {YOUTUBE_RESOLVER}, which the player is downloading now."
+    )
+}
+
 /// The host component of a URL — everything after `scheme://` up to the first `/`, `?`, or
 /// `#`, with any `user:pass@` userinfo and `:port` stripped. `None` when the text has no
 /// `://` authority or the host is empty. Deliberately tiny (no URL-crate dependency): it
