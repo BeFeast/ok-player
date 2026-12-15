@@ -1150,7 +1150,12 @@ mod tests {
         let path_a = local("/media/a.mkv");
         let path_b = local("/media/b.mkv");
         let path_early = local("/media/early.mkv");
-        let items = vec![path_early.clone(), path_a.clone(), path_b, path_a.clone()];
+        let items = vec![
+            path_early.clone(),
+            path_a.clone(),
+            path_b.clone(),
+            path_a.clone(),
+        ];
         let mut playlist = Playlist::from_items(items.clone(), Some(&items[1]), false);
         playlist.set_current_index(3);
 
@@ -1166,7 +1171,12 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(
             playlist.items(),
-            [path_a.clone(), path_b, path_a, path_early]
+            [
+                path_a.clone(),
+                path_b,
+                path_a,
+                path_early.clone()
+            ]
         );
         assert_eq!(playlist.current_index(), Some(2));
         assert_eq!(playlist.peek_next(), Some(&path_early));
