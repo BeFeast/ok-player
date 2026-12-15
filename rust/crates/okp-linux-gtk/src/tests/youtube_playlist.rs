@@ -125,6 +125,20 @@ fn repeated_video_keeps_its_mpris_occurrence_and_duration() {
     assert_ne!(snapshot.track_id, snapshot.tracklist[0].id);
     assert_eq!(snapshot.tracklist[0].duration_us, None);
     assert_eq!(snapshot.tracklist[2].duration_us, Some(42_000_000));
+
+    let entries = up_next_entries(&SidePanelSnapshot {
+        playlist: state.playlist.list().items().to_vec(),
+        titled_queue: Some(state.playlist.queue_view(None)),
+        ..SidePanelSnapshot::default()
+    });
+    assert!(matches!(
+        &entries[0],
+        UpNextEntry::Pinned { row, .. } if row.index == 2 && row.title == "One"
+    ));
+    assert!(matches!(
+        &entries[3],
+        UpNextEntry::Item { row, .. } if row.index == 1 && row.title == "Two"
+    ));
 }
 
 #[test]
@@ -136,10 +150,15 @@ fn unavailable_playlist_stops_loading_and_keeps_canonical_retry() {
     settle(&state);
     let state = state.borrow();
     assert!(!state.url_resolver.is_resolving());
-    assert_eq!(state.media_load_state, network_media::MediaLoadState::Failed);
     assert_eq!(
-        state.current_url.as_deref(),
-        Some("https://www.youtube.com/playlist?list=PLfixture")
+        state.media_load_state,
+        network_media::MediaLoadState::Failed
+    );
+    let page = "https://www.youtube.com/playlist?list=PLfixture";
+    assert_eq!(state.current_url.as_deref(), Some(page));
+    assert_eq!(
+        state.retry_load_source,
+        Some(network_media::LoadFailureSource::url(page))
     );
     let diagnostic = state.last_load_diagnostic.as_ref().unwrap();
     assert_eq!(diagnostic.title, "No playable playlist entries");
