@@ -272,7 +272,13 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CloseMedia) => {
-                close_current_media(&state, &status_toast);
+                let closed = close_current_media(&state, &status_toast);
+                if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+                    eprintln!(
+                        "interaction: keyboard=close-media closed={closed} focus={}",
+                        keyboard_focus_label(&shortcut_window)
+                    );
+                }
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CopyFrame) => {
@@ -353,6 +359,34 @@ pub(crate) fn connect_keyboard(
         }
     });
     window.add_controller(controller);
+}
+
+/// Names the widget holding keyboard focus for an interaction trace: its most
+/// specific `okp-` style class (the last one added) when it has one, otherwise
+/// its GTK type, or `none`. A
+/// player shortcut is taken in the capture phase, before the focused widget
+/// sees the key, so the trace shows which control it was taken past.
+pub(crate) fn focus_label<'a>(
+    type_name: &'a str,
+    css_classes: impl IntoIterator<Item = &'a str>,
+) -> &'a str {
+    css_classes
+        .into_iter()
+        .filter(|class| class.starts_with("okp-"))
+        .last()
+        .unwrap_or(type_name)
+}
+
+fn keyboard_focus_label(window: &impl IsA<gtk::Window>) -> String {
+    let Some(widget) = gtk::prelude::GtkWindowExt::focus(window) else {
+        return "none".to_owned();
+    };
+    let classes = widget.css_classes();
+    focus_label(
+        widget.type_().name(),
+        classes.iter().map(glib::GString::as_str),
+    )
+    .to_owned()
 }
 
 fn log_keyboard_interaction(action: &str) {

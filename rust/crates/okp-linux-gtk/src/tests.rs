@@ -381,6 +381,55 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
 }
 
 #[test]
+fn bare_x_closes_media_with_lock_masks_ignored() {
+    let root = unique_temp_dir("okp-close-media-key");
+    let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    for (key, modifiers) in [
+        (gdk::Key::x, gdk::ModifierType::empty()),
+        (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
+        // Caps Lock reports the upper-case keyval with no Shift held.
+        (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(
+            keyboard_action_for_event(&settings, key, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "{key:?} with {modifiers:?}"
+        );
+    }
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
+        assert_ne!(
+            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "x with {modifiers:?} is not Close Media"
+        );
+    }
+}
+
+#[test]
+fn keyboard_traces_name_the_focused_control_by_its_own_class() {
+    // The pin keeps focus after the always-on-top click (#1233): the trace names it.
+    assert_eq!(
+        focus_label(
+            "GtkButton",
+            [
+                "flat",
+                "image-button",
+                "okp-player-window-control",
+                "okp-player-window-pin",
+                "is-selected",
+            ],
+        ),
+        "okp-player-window-pin"
+    );
+    assert_eq!(
+        focus_label("GtkMenuButton", ["popup", "okp-osc-speed"]),
+        "okp-osc-speed"
+    );
+    assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
+    assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
+}
+
+#[test]
 fn player_space_capture_precedes_button_activation_and_preserves_editors() {
     let keyboard = include_str!("keyboard.rs");
     for required in [
