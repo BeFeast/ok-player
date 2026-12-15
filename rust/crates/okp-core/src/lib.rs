@@ -54,6 +54,7 @@ pub mod player_commands;
 pub mod playlist;
 pub mod poster_frame;
 pub mod presentation_evidence;
+pub mod process_spawn;
 pub mod progress_report;
 pub mod project_health;
 pub mod raw_mpv_config;
