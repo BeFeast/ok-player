@@ -31,7 +31,10 @@ use okp_core::replay_cache::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::media_download::{DownloadControl, Notify, push_event, run_yt_dlp_download};
+use crate::media_download::{
+    DownloadControl, Notify, PROBE_FAILED_PREFIX, REPLAY_LIMIT_MESSAGE, TOOL_UNAVAILABLE,
+    push_event, run_yt_dlp_download,
+};
 
 /// Commands a shell sends to control replay caching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +189,9 @@ pub struct SessionReplayCache {
     private_session: bool,
     /// The `yt-dlp` that saves replays. Without it nothing is saved.
     yt_dlp: Option<PathBuf>,
+    /// The `yt-dlp` options of the player's own JavaScript runtime, the same the
+    /// playback resolver uses; empty when there is none.
+    js_runtime: Vec<String>,
     cache: Option<ReplayCache>,
     cache_open_attempted: bool,
     candidate: Option<StreamCandidate>,
@@ -235,6 +241,7 @@ impl SessionReplayCache {
             capacity_bytes,
             private_session: false,
             yt_dlp,
+            js_runtime: Vec::new(),
             cache: None,
             cache_open_attempted: false,
             candidate: None,
@@ -297,6 +304,15 @@ impl SessionReplayCache {
             }
         }
         false
+    }
+
+    /// Follow the playback resolver's tools: its `yt-dlp` ([`Self::set_yt_dlp`]) and
+    /// the options of its JavaScript runtime, so a replay probes and downloads with
+    /// the configuration that plays (#1239). Returns true when the shown status
+    /// changed.
+    pub fn set_tools(&mut self, executable: Option<PathBuf>, js_runtime: Vec<String>) -> bool {
+        self.js_runtime = js_runtime;
+        self.set_yt_dlp(executable)
     }
 
     /// The `yt-dlp` that saves replays, if one is installed.
@@ -902,6 +918,7 @@ impl SessionReplayCache {
         let worker_control = Arc::clone(&control);
         let events = Arc::clone(&self.events);
         let notify = Arc::clone(&self.notify);
+        let js_runtime = self.js_runtime.clone();
 
         push_event(&events, &notify, MediaDownloadEvent::Started { job_id });
 
@@ -912,6 +929,7 @@ impl SessionReplayCache {
                     job_id,
                     &request,
                     &executable,
+                    &js_runtime,
                     &worker_control,
                     &events,
                     &notify,
@@ -1022,7 +1040,7 @@ impl SessionReplayCache {
                         MediaDownloadOutcome::Failed { message } => {
                             self.abandon(active.staging);
                             eprintln!("Replay download failed: {message}");
-                            let display = "Replay download did not complete".to_owned();
+                            let display = replay_failure_label(&message).to_owned();
                             self.last_notice = Some(display.clone());
                             self.status = InternalStatus::Error(display);
                         }
@@ -1048,6 +1066,21 @@ impl SessionReplayCache {
 impl Drop for SessionReplayCache {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// The status a failed replay download shows: what went wrong, in words the user
+/// can act on, without the URL, title, exit status or `yt-dlp` output (#1239).
+/// Playback is unaffected; only the offline copy is missing.
+fn replay_failure_label(message: &str) -> &'static str {
+    if message.starts_with(PROBE_FAILED_PREFIX) {
+        "Replay not saved: yt-dlp could not read this video's details"
+    } else if message == TOOL_UNAVAILABLE {
+        "Replay not saved: yt-dlp could not be started"
+    } else if message == REPLAY_LIMIT_MESSAGE {
+        "Replay not saved: the video is larger than the replay cache limit"
+    } else {
+        "Replay download did not complete"
     }
 }
 
@@ -1411,6 +1444,108 @@ mod tests {
         assert!(cache.is_downloading());
         assert_eq!(cache.status_label(), "Saving replay…");
         assert_eq!(cache.status_label(), "Saving replay…");
+        cache.shutdown();
+    }
+
+    #[test]
+    fn a_failed_probe_label_is_useful_and_never_carries_the_raw_message() {
+        let probe = format!("{PROBE_FAILED_PREFIX} with exit status: 1 after 3 access step(s).");
+        assert_eq!(
+            replay_failure_label(&probe),
+            "Replay not saved: yt-dlp could not read this video's details"
+        );
+        assert_eq!(
+            replay_failure_label(TOOL_UNAVAILABLE),
+            "Replay not saved: yt-dlp could not be started"
+        );
+        assert_eq!(
+            replay_failure_label(REPLAY_LIMIT_MESSAGE),
+            "Replay not saved: the video is larger than the replay cache limit"
+        );
+        assert_eq!(
+            replay_failure_label("yt-dlp download failed with exit status: 1."),
+            "Replay download did not complete"
+        );
+    }
+
+    /// Two online items in a row whose metadata probe fails (#1239): neither is
+    /// saved, the status says why without the URL or the tool's output, and the
+    /// next item is offered and probed as usual.
+    #[cfg(unix)]
+    #[test]
+    fn consecutive_items_whose_probe_fails_are_never_saved_and_report_a_sanitized_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let log = root.path().join("runs.txt");
+        let fake = root.path().join("fake-yt-dlp");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 echo 'ERROR: Private Fixture Title https://private.example.test/?sig=secret' >&2\n\
+                 exit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cache = SessionReplayCache::new(
+            Some(root.path().to_path_buf()),
+            true,
+            MAX_REPLAY_CACHE_CAPACITY_BYTES,
+            Some(fake),
+            Arc::new(|| {}),
+        );
+        cache.set_tools(
+            cache.yt_dlp().map(Path::to_path_buf),
+            vec!["--js-runtimes".into(), "deno:/fixture/deno".into()],
+        );
+
+        let items = [
+            "https://www.youtube.com/watch?v=fixture0001",
+            "https://www.youtube.com/watch?v=fixture0002",
+        ];
+        for (generation, url) in (1u64..).zip(items) {
+            cache.offer_stream(url.to_owned(), generation, None);
+            cache.poll(generation, Some(url), Some(30.0), true, false);
+            assert!(cache.is_downloading(), "{url} is probed in the background");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while cache.is_downloading() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the probe never ended"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                cache.poll(generation, Some(url), Some(30.0), true, false);
+            }
+            let label = cache.status_label();
+            assert_eq!(
+                label,
+                "Replay not saved: yt-dlp could not read this video's details"
+            );
+            for leak in [
+                "youtube",
+                "fixture",
+                "Private",
+                "secret",
+                "exit status",
+                "ERROR",
+            ] {
+                assert!(!label.contains(leak), "{leak:?} leaked into {label:?}");
+            }
+            assert!(!cache.has_cached_entry(url, None), "{url} was never saved");
+            assert!(cache.acquire(url, None).is_none());
+            let stats = cache.read_only_stats();
+            assert_eq!(stats.entry_count, 0);
+            assert_eq!(stats.staged_bytes, 0, "the failed staging is removed");
+        }
+        // Three public steps per item (plain, JavaScript runtime, alternative
+        // clients), and never a download.
+        let runs = std::fs::read_to_string(&log).unwrap();
+        let runs: Vec<&str> = runs.lines().collect();
+        assert_eq!(runs.len(), 6, "{runs:?}");
+        assert!(runs.iter().all(|run| run.contains("--dump-single-json")));
         cache.shutdown();
     }
 }

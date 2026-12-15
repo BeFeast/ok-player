@@ -391,6 +391,15 @@ impl SessionUrlResolver {
             .and_then(ManagedTool::installed)
     }
 
+    /// The `yt-dlp` options that point it at [`Self::managed_js_runtime`], empty
+    /// without one: what background `yt-dlp` jobs pass to match playback.
+    #[must_use]
+    pub fn js_runtime_args(&self) -> Vec<String> {
+        self.managed_js_runtime()
+            .map(|deno| youtube_access::js_runtime_args(&deno))
+            .unwrap_or_default()
+    }
+
     fn check_managed(&mut self, interval: Duration) {
         let now = unix_now();
         let due: Vec<ManagedTool> = self
@@ -786,10 +795,7 @@ impl SessionUrlResolver {
         AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
             stream_check: Some(youtube_access::probe_stream),
-            js_runtime: self
-                .managed_js_runtime()
-                .map(|deno| youtube_access::js_runtime_args(&deno))
-                .unwrap_or_default(),
+            js_runtime: self.js_runtime_args(),
             ..material
         }
     }
