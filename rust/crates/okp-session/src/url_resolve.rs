@@ -683,6 +683,9 @@ impl SessionUrlResolver {
             .name("okp-youtube-playlist".to_owned())
             .spawn(move || {
                 let outcome = page.extract(&executable, timeout, &control);
+                if let Err(error) = &outcome {
+                    log_extractor_failure("Open playlist", error);
+                }
                 if !control.is_cancelled() {
                     publish_update(&updates, update(outcome), &notify);
                 }
@@ -1087,6 +1090,9 @@ impl SessionUrlResolver {
             "extractor finished ok={} cache={from_cache}",
             outcome.result.is_ok()
         ));
+        if let Err(error) = &outcome.result {
+            log_extractor_failure("Open URL", error);
+        }
         // Both workers may have finished before the session woke up. Give
         // the first successful probe the open and keep the full metadata.
         let earlier_guest = if outcome.result.is_ok()
@@ -1540,6 +1546,22 @@ fn completion(
         resume_from: job.resume_from,
         request_id: job.request_id,
         outcome,
+    }
+}
+
+/// The application-log line for a failed `yt-dlp` lookup: the failure class
+/// and the sanitized reason (#1251). A cancelled lookup is not a failure.
+#[must_use]
+pub fn extractor_failure_log_line(context: &str, error: &UrlResolveError) -> Option<String> {
+    if matches!(error, UrlResolveError::Cancelled) {
+        return None;
+    }
+    Some(format!("{context}: {}", error.log_line()))
+}
+
+fn log_extractor_failure(context: &str, error: &UrlResolveError) {
+    if let Some(line) = extractor_failure_log_line(context, error) {
+        eprintln!("{line}");
     }
 }
 

@@ -3915,6 +3915,12 @@ impl State {
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {
                         url_resolver.cancel();
+                        if let Some(line) = crate::url_resolve::extractor_failure_log_line(
+                            "Open URL",
+                            &UrlResolveError::ToolMissing,
+                        ) {
+                            eprintln!("{line}");
+                        }
                         let diagnostic =
                             url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
                         let message = diagnostic.message.clone();
@@ -7177,6 +7183,90 @@ exit 1"#,
             assert_eq!(card.source.location, login);
             assert!(card.detail.contains("log in"), "{card:?}");
             assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+        }
+
+        /// #1251: a failed `yt-dlp` lookup puts yt-dlp's reason on the card,
+        /// classified and without cookies, tokens or private query parameters.
+        #[test]
+        fn extractor_failures_show_a_sanitized_classified_reason_on_the_card() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"case "$*" in
+  *agegate*) echo "ERROR: [youtube] agegate001: Sign in to confirm your age. Cookie: SAPISID=SAPISIDsecret1" >&2 ;;
+  *) echo "[debug] Authorization: Bearer ya29.SecretBearer" >&2
+     echo "ERROR: [youtube] gone000001: Video unavailable. This video has been removed (https://www.youtube.com/watch?v=gone000001&si=sharetracker&pot=MnNlY3JldA)" >&2 ;;
+esac
+exit 1"#,
+            );
+            let (session, _engine) = fake_session();
+            configure_fake(&session, fake);
+            let card_for = |url: &str| {
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| matches!(
+                    session.query(&Query::StatusSurface {}),
+                    QueryResult::StatusSurface {
+                        surface: StatusSurface::Failed { ref card },
+                    } if card.source.location == url
+                )));
+                let QueryResult::StatusSurface {
+                    surface: StatusSurface::Failed { card },
+                } = session.query(&Query::StatusSurface {})
+                else {
+                    unreachable!();
+                };
+                card
+            };
+
+            let gone = card_for("https://www.youtube.com/watch?v=gone000001");
+            assert_eq!(gone.title, "No playable video found");
+            assert!(
+                gone.message.ends_with(
+                    "\nyt-dlp: [youtube] gone000001: Video unavailable. This video has been removed (https://www.youtube.com/watch?v=gone000001&…)"
+                ),
+                "{gone:?}"
+            );
+            let age = card_for("https://www.youtube.com/watch?v=agegate001");
+            assert_eq!(age.title, "Sign-in required");
+            assert!(
+                age.message
+                    .contains("yt-dlp: [youtube] agegate001: Sign in to confirm your age."),
+                "{age:?}"
+            );
+            for card in [&gone, &age] {
+                for text in [&card.title, &card.message] {
+                    for secret in ["SAPISIDsecret1", "ya29", "sharetracker", "MnNlY3JldA"] {
+                        assert!(!text.contains(secret), "{secret} leaked into {text}");
+                    }
+                }
+            }
+            // The Copy details reason carries the same sanitized text.
+            assert!(!age.detail.contains("SAPISIDsecret1"), "{age:?}");
+            assert!(age.detail.contains("Cookie: [redacted]"), "{age:?}");
+        }
+
+        #[test]
+        fn extractor_failure_log_lines_name_the_class_and_skip_cancellation() {
+            let error = okp_core::url_resolver::classify_yt_dlp_stderr(
+                "ERROR: [youtube] x: Video unavailable (https://www.youtube.com/watch?v=x&si=sharetracker)\n",
+                Some(1),
+            );
+            assert_eq!(
+                crate::url_resolve::extractor_failure_log_line("Open URL", &error).as_deref(),
+                Some(
+                    "Open URL: yt-dlp resolve failed: class=unavailable reason=\"[youtube] x: Video unavailable (https://www.youtube.com/watch?v=x&…)\""
+                )
+            );
+            assert_eq!(
+                crate::url_resolve::extractor_failure_log_line(
+                    "Open URL",
+                    &UrlResolveError::Cancelled
+                ),
+                None
+            );
         }
 
         /// Serve `body` as `image/png` to every request until the test ends.
