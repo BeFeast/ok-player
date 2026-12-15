@@ -395,10 +395,7 @@ fn bare_x_closes_media_with_lock_masks_ignored() {
             "{key:?} with {modifiers:?}"
         );
     }
-    for modifiers in [
-        gdk::ModifierType::CONTROL_MASK,
-        gdk::ModifierType::ALT_MASK,
-    ] {
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
         assert_ne!(
             keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
             Some(ShortcutAction::CloseMedia),
