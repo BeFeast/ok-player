@@ -12,6 +12,9 @@
 
 pub mod youtube_playlist;
 
+#[cfg(test)]
+mod extractor_failure_tests;
+
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -24,6 +27,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::extractor_error::{self, ExtractorFailureClass};
 use crate::media_formats;
 use crate::network_media;
 use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
@@ -231,11 +235,65 @@ pub enum UrlResolveError {
     NotPlayableMedia {
         detail: String,
     },
+    /// The site wants a signed-in account: a login, age or membership gate
+    /// that is not YouTube's bot wall (#1251).
+    SignInRequired {
+        detail: String,
+    },
     TimedOut,
     Cancelled,
     Failed {
         detail: String,
     },
+}
+
+impl UrlResolveError {
+    /// The failure's class for the log and the card (#1251).
+    #[must_use]
+    pub fn failure_class(&self) -> ExtractorFailureClass {
+        match self {
+            Self::ToolMissing => ExtractorFailureClass::ToolMissing,
+            Self::Unsupported { .. } => ExtractorFailureClass::Unsupported,
+            Self::OutdatedResolver { .. } => ExtractorFailureClass::OutdatedExtractor,
+            Self::BotWall { .. } => ExtractorFailureClass::BotCheck,
+            Self::NotPlayableMedia { .. } => ExtractorFailureClass::Unavailable,
+            Self::SignInRequired { .. } => ExtractorFailureClass::SignInRequired,
+            Self::TimedOut => ExtractorFailureClass::TimedOut,
+            Self::Cancelled => ExtractorFailureClass::Cancelled,
+            Self::Failed { .. } => ExtractorFailureClass::ExtractorError,
+        }
+    }
+
+    /// The sanitized reason `yt-dlp` (or the resolver) gave, if any.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        let detail = match self {
+            Self::Unsupported { detail }
+            | Self::OutdatedResolver { detail }
+            | Self::BotWall { detail, .. }
+            | Self::NotPlayableMedia { detail }
+            | Self::SignInRequired { detail }
+            | Self::Failed { detail } => detail,
+            Self::ToolMissing => return Some(format!("{YOUTUBE_RESOLVER} is not installed.")),
+            Self::TimedOut => {
+                return Some("yt-dlp timed out while resolving the stream.".to_owned());
+            }
+            Self::Cancelled => return None,
+        };
+        let reason = extractor_error::sanitize_extractor_reason(detail);
+        (!reason.is_empty()).then_some(reason)
+    }
+
+    /// One application-log line naming the class and the sanitized reason,
+    /// never cookies, tokens, headers or private query parameters.
+    #[must_use]
+    pub fn log_line(&self) -> String {
+        let class = self.failure_class().as_str();
+        match self.reason() {
+            Some(reason) => format!("yt-dlp resolve failed: class={class} reason=\"{reason}\""),
+            None => format!("yt-dlp resolve failed: class={class}"),
+        }
+    }
 }
 
 /// Cancellation handle shared between the session and an in-flight `yt-dlp` worker.
@@ -1030,11 +1088,53 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
         };
     }
 
+    // A login, age or membership gate. Checked before the outdated patterns:
+    // yt-dlp words an age gate "Sign in to confirm your age", which is not a
+    // stale extractor. A private video ("Private video. Sign in if you've been
+    // granted access") stays unavailable below.
+    const SIGN_IN_PATTERNS: &[&str] = &[
+        "confirm your age",
+        "age-restricted",
+        "age restricted",
+        "need to log in",
+        "login required",
+        "log in to",
+        "login to view",
+        "logged-in",
+        "members-only",
+        "members only",
+        "join this channel",
+        "requires authentication",
+        "authentication is required",
+        "only available to registered users",
+        "only available for registered users",
+        "account cookies",
+    ];
+    // Judge yt-dlp's own verdict, the ERROR line: a warning such as "Skipping
+    // age-restricted formats" must not turn a private video into a sign-in
+    // gate. Without an ERROR line every line counts.
+    let error_lines = stderr
+        .lines()
+        .filter(|line| line.trim_start().starts_with("ERROR:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let verdict = if error_lines.is_empty() {
+        lower.as_str()
+    } else {
+        error_lines.as_str()
+    };
+    if SIGN_IN_PATTERNS
+        .iter()
+        .any(|needle| verdict.contains(needle))
+    {
+        return UrlResolveError::SignInRequired { detail: summary };
+    }
+
     const OUTDATED_PATTERNS: &[&str] = &[
         "please update yt-dlp",
         "yt-dlp -u",
         "update yt-dlp",
-        "sign in to confirm",
         "nsig extraction failed",
         "unable to extract",
         "extractor error",
@@ -1079,15 +1179,11 @@ fn sanitize_stderr_summary(stderr: &str, exit_code: Option<i32>) -> String {
         .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()));
     match line {
         Some(raw) => {
-            let cleaned = raw
-                .strip_prefix("ERROR:")
-                .unwrap_or(raw)
-                .trim()
-                .replace(['\r', '\n'], " ");
-            let mut truncated: String = cleaned.chars().take(200).collect();
-            if cleaned.chars().count() > 200 {
-                truncated.push('…');
-            }
+            // Never the raw line: it can carry cookies, tokens and private
+            // query parameters (#1251).
+            let truncated = extractor_error::sanitize_extractor_reason(
+                raw.strip_prefix("ERROR:").unwrap_or(raw),
+            );
             if truncated.is_empty() {
                 fallback_exit_detail(exit_code)
             } else {
@@ -1108,6 +1204,33 @@ fn fallback_exit_detail(exit_code: Option<i32>) -> String {
 /// Convert a [`UrlResolveError`] into the shared failure card diagnostic.
 #[must_use]
 pub fn diagnose_resolve_error(error: &UrlResolveError) -> PlaybackFailureDiagnostic {
+    let mut diagnostic = diagnose_resolve_class(error);
+    // The card says why yt-dlp failed, sanitized (#1251). The bot wall keeps
+    // its own wording: the user never sees yt-dlp's cookie advice there.
+    if !matches!(
+        error,
+        UrlResolveError::BotWall { .. }
+            | UrlResolveError::ToolMissing
+            | UrlResolveError::TimedOut
+            | UrlResolveError::Cancelled
+    ) && let Some(reason) = error.reason()
+    {
+        diagnostic.message = with_extractor_reason(&diagnostic.message, &reason);
+        diagnostic.detail = reason;
+    }
+    diagnostic
+}
+
+/// `message` followed by the sanitized extractor `reason` on its own line.
+#[must_use]
+pub fn with_extractor_reason(message: &str, reason: &str) -> String {
+    format!("{message}\n{EXTRACTOR_REASON_PREFIX}{reason}")
+}
+
+/// How the failure card introduces the extractor's own reason.
+pub const EXTRACTOR_REASON_PREFIX: &str = "yt-dlp: ";
+
+fn diagnose_resolve_class(error: &UrlResolveError) -> PlaybackFailureDiagnostic {
     match error {
         UrlResolveError::ToolMissing => PlaybackFailureDiagnostic {
             kind: PlaybackFailureKind::Application,
@@ -1135,6 +1258,12 @@ pub fn diagnose_resolve_error(error: &UrlResolveError) -> PlaybackFailureDiagnos
             kind: PlaybackFailureKind::Application,
             title: "No playable video found".to_owned(),
             message: "This link does not point to a playable video stream.".to_owned(),
+            detail: detail.clone(),
+        },
+        UrlResolveError::SignInRequired { detail } => PlaybackFailureDiagnostic {
+            kind: PlaybackFailureKind::Application,
+            title: "Sign-in required".to_owned(),
+            message: "This site only plays this link for a signed-in account.".to_owned(),
             detail: detail.clone(),
         },
         UrlResolveError::TimedOut => PlaybackFailureDiagnostic {

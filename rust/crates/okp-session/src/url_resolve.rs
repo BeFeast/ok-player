@@ -638,12 +638,16 @@ impl SessionUrlResolver {
             );
             return None;
         }
+        // The first managed install failed or its wait ran out: the cold
+        // start's missing tool is logged like every other failed lookup.
+        let error = UrlResolveError::ToolMissing;
+        log_extractor_failure("Open URL", &error);
         Some(ResolveCompletion {
             generation: self.generation,
             original_url: waiting.original_url,
             resume_from: waiting.resume_from,
             request_id: waiting.request_id,
-            outcome: Err(UrlResolveError::ToolMissing),
+            outcome: Err(error),
         })
     }
 
@@ -683,6 +687,9 @@ impl SessionUrlResolver {
             .name("okp-youtube-playlist".to_owned())
             .spawn(move || {
                 let outcome = page.extract(&executable, timeout, &control);
+                if let Err(error) = &outcome {
+                    log_extractor_failure("Open playlist", error);
+                }
                 if !control.is_cancelled() {
                     publish_update(&updates, update(outcome), &notify);
                 }
@@ -1087,6 +1094,9 @@ impl SessionUrlResolver {
             "extractor finished ok={} cache={from_cache}",
             outcome.result.is_ok()
         ));
+        if let Err(error) = &outcome.result {
+            log_extractor_failure("Open URL", error);
+        }
         // Both workers may have finished before the session woke up. Give
         // the first successful probe the open and keep the full metadata.
         let earlier_guest = if outcome.result.is_ok()
@@ -1543,6 +1553,30 @@ fn completion(
     }
 }
 
+/// The application-log line for a failed `yt-dlp` lookup: the failure class
+/// and the sanitized reason (#1251). A cancelled lookup is not a failure.
+#[must_use]
+pub fn extractor_failure_log_line(context: &str, error: &UrlResolveError) -> Option<String> {
+    if matches!(error, UrlResolveError::Cancelled) {
+        return None;
+    }
+    Some(format!("{context}: {}", error.log_line()))
+}
+
+fn log_extractor_failure(context: &str, error: &UrlResolveError) {
+    if let Some(line) = extractor_failure_log_line(context, error) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        LOGGED_FAILURES.with(|logged| logged.borrow_mut().push(line));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The failure lines this thread logged, for tests.
+    static LOGGED_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1562,6 +1596,37 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Review of #1253: when the first managed install fails or its wait runs
+    /// out, the missing tool is logged once, like any other failed lookup.
+    #[test]
+    fn a_failed_managed_install_logs_the_missing_tool_once() {
+        LOGGED_FAILURES.with(|logged| logged.borrow_mut().clear());
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.mode = UrlResolverMode::Missing;
+        resolver.awaiting_tools = Some(AwaitingTools {
+            original_url: "https://www.youtube.com/watch?v=fixture0001".to_owned(),
+            resume_from: None,
+            request_id: 41,
+            // The install is over (or the wait expired) and no yt-dlp came.
+            deadline: Instant::now(),
+        });
+        let completion = resolver.poll().expect("the wait is over");
+        assert_eq!(completion.request_id, 41);
+        assert!(matches!(
+            completion.outcome,
+            Err(UrlResolveError::ToolMissing)
+        ));
+        assert!(resolver.poll().is_none());
+        let logged = LOGGED_FAILURES.with(|logged| logged.borrow().clone());
+        assert_eq!(
+            logged,
+            vec![format!(
+                "Open URL: {}",
+                UrlResolveError::ToolMissing.log_line()
+            )]
+        );
+    }
 
     #[test]
     fn guest_can_open_first_and_full_result_supplies_metadata_and_fallback() {
