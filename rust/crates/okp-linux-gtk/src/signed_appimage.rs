@@ -412,6 +412,9 @@ fn commit(child: &mut Child) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// How long `spawn_detached` keeps retrying an exec that fails with `ETXTBSY`.
+const EXEC_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
     // The old runtime can finish unmounting as soon as the player exits.
     // Execute from the managed filesystem, separate from the AppImage mount.
@@ -420,15 +423,39 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
         .tempdir_in(root)?;
     let executable = detached.path().join("okp-updater");
     std::fs::copy(command.get_program(), &executable)?;
-    let child = Command::new(executable)
-        .args(command.get_args())
+    let mut copy = Command::new(executable);
+    copy.args(command.get_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let child = spawn_when_not_busy(&mut copy, EXEC_BUSY_TIMEOUT)?;
     // spawn returns after exec, so Linux retains the open inode.
     drop(detached);
     Ok(child)
+}
+
+/// Spawn `command`, retrying while its executable is busy for writing.
+///
+/// `std::fs::copy` opens the copy with `O_CLOEXEC` and closes it before we
+/// exec, but a child another thread forks in between inherits that writable
+/// descriptor until its own exec runs. Until then the kernel refuses to
+/// execute the copy (`ETXTBSY`). The window closes within milliseconds, so
+/// a bounded retry is enough. Any other error, or a copy still busy at
+/// `timeout`, is returned unchanged.
+fn spawn_when_not_busy(command: &mut Command, timeout: Duration) -> std::io::Result<Child> {
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -562,6 +589,101 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(check.is_sensitive(), "updater did not finish");
+    }
+
+    fn echo_once(program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .args(["-c", r#"read -r message; printf '%s' "$message""#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn assert_echoes(mut child: Child) {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"verified\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"verified");
+    }
+
+    #[test]
+    fn restart_helper_waits_out_a_writer_that_briefly_holds_the_copy() {
+        // A forked sibling keeps the freshly copied helper open for writing
+        // until its own exec; the launch waits for it instead of failing.
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("okp-updater");
+        std::fs::copy("/bin/sh", &helper).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&helper)
+            .unwrap();
+        assert_eq!(
+            echo_once(&helper).spawn().unwrap_err().raw_os_error(),
+            Some(libc::ETXTBSY)
+        );
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let started = Instant::now();
+        let child = spawn_when_not_busy(&mut echo_once(&helper), Duration::from_secs(10)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        released.join().unwrap();
+        assert_echoes(child);
+    }
+
+    #[test]
+    fn restart_helper_reports_a_copy_that_stays_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("okp-updater");
+        std::fs::copy("/bin/sh", &helper).unwrap();
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&helper)
+            .unwrap();
+        let started = Instant::now();
+        let error =
+            spawn_when_not_busy(&mut echo_once(&helper), Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn restart_helper_survives_concurrent_child_spawns() {
+        // Other threads fork while each helper copy is written, which is the
+        // race behind #1199: their children briefly inherit the writable fd.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        let original = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let helper = original.path().join("okp-updater");
+        std::fs::copy("/bin/sh", &helper).unwrap();
+        let mut command = Command::new(&helper);
+        command.args(["-c", r#"read -r message; printf '%s' "$message""#]);
+        let result =
+            (0..100).try_for_each(|_| spawn_detached(&command, managed.path()).map(assert_echoes));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        result.unwrap();
     }
 
     #[test]
