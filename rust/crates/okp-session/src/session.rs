@@ -38,6 +38,7 @@ use okp_core::settings_store::{
 use okp_core::subtitle_search::SubtitleSearchSource;
 use okp_core::subtitle_style;
 use okp_core::subtitle_tracks;
+use okp_core::url_resolver::youtube_playlist::{self, FlatPlaylist, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
@@ -3052,6 +3053,14 @@ impl State {
                         self.status.url_title(title);
                         self.queue.push_once(Event::UrlOpenPreviewChanged {});
                     }
+                    UrlOpenUpdate::Playlist {
+                        request_id,
+                        resume_from,
+                        outcome,
+                    } => {
+                        self.finish_playlist_lookup(engine, request_id, resume_from, outcome);
+                        return;
+                    }
                 }
             }
         }
@@ -3081,6 +3090,14 @@ impl State {
                 )
         };
         if !still_opening_same_url {
+            return;
+        }
+        if matches!(
+            completion.outcome,
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ) && let Some(next) = self.playlist.skip_unavailable_start(completion.request_id)
+        {
+            self.open_first_playlist_track(engine, next, completion.request_id, None);
             return;
         }
         match completion.outcome {
@@ -3168,6 +3185,77 @@ impl State {
                     &diagnostic,
                 );
             }
+        }
+    }
+
+    fn finish_playlist_lookup(
+        &mut self,
+        engine: &dyn Engine,
+        request_id: u64,
+        resume_from: Option<f64>,
+        outcome: Result<FlatPlaylist, UrlResolveError>,
+    ) {
+        if !self.status.is_url_open(request_id) {
+            return;
+        }
+        self.url_resolver.cancel();
+        let Some(PlaylistItem::Url(page)) = self.machine.machine().snapshot().source.clone() else {
+            return;
+        };
+        let expanded = outcome.and_then(|playlist| {
+            if playlist.truncated {
+                self.queue.push(Event::Notice {
+                    text: format!(
+                        "Only the first {} playlist entries were read.",
+                        youtube_playlist::MAX_ENTRIES
+                    ),
+                });
+            }
+            self.playlist
+                .expand_playlist(playlist.entries, request_id)
+                .ok_or_else(|| UrlResolveError::Failed {
+                    detail: "Could not add the YouTube playlist to the queue.".to_owned(),
+                })
+        });
+        let first = match expanded {
+            Ok(first) => first,
+            Err(error) => {
+                let diagnostic = youtube_playlist::diagnose(&error);
+                self.fail_resolved_open(&page, request_id, &diagnostic);
+                return;
+            }
+        };
+        self.open_first_playlist_track(engine, first, request_id, resume_from);
+    }
+
+    /// The page is a container. Run the normal open path for its first
+    /// video so the engine, history, retry, and replay cache agree on it.
+    fn open_first_playlist_track(
+        &mut self,
+        engine: &dyn Engine,
+        first: PlaylistItem,
+        request_id: u64,
+        resume_from: Option<f64>,
+    ) {
+        let command = Command::Open {
+            source: MediaSource::from_item(&first),
+            resume_from,
+            audio_track: None,
+            subtitle_track: None,
+        };
+        let subtitles = self.pending_subtitles.take();
+        let tracks = std::mem::take(&mut self.pending_tracks);
+        if matches!(
+            self.forward_with_intent(
+                engine,
+                &command,
+                HistoryOpenIntent::Explicit,
+                Some(request_id)
+            ),
+            DispatchResult::Accepted { .. }
+        ) {
+            self.pending_subtitles = subtitles;
+            self.pending_tracks = tracks;
         }
     }
 
@@ -3406,7 +3494,7 @@ impl State {
             audio_track: None,
             subtitle_track: None,
         };
-        let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic);
+        let _ = self.forward_with_intent(engine, &fallback_cmd, HistoryOpenIntent::Automatic, None);
     }
 
     /// Open the page playing now again, from where it is, with a stream
@@ -3433,7 +3521,7 @@ impl State {
             audio_track: None,
             subtitle_track: None,
         };
-        let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic);
+        let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic, None);
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -3723,7 +3811,7 @@ impl State {
     /// The history has its say first: an open may resume where the media was
     /// left.
     fn forward(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
-        self.forward_with_intent(engine, command, HistoryOpenIntent::Explicit)
+        self.forward_with_intent(engine, command, HistoryOpenIntent::Explicit, None)
     }
 
     fn forward_with_intent(
@@ -3731,6 +3819,7 @@ impl State {
         engine: &dyn Engine,
         command: &Command,
         intent: HistoryOpenIntent,
+        playlist_request_id: Option<u64>,
     ) -> DispatchResult {
         // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
         // the source is the URL without it, so History, posters and yt-dlp see one
@@ -3785,12 +3874,14 @@ impl State {
                     ..
                 } => {
                     let needs_extractor = url_resolver::needs_yt_dlp(location);
+                    let playlist = PlaylistPage::parse(location);
                     let selector = url_resolver.replay_format_for(location);
                     replay_format_selector = selector.clone();
 
                     // Any open of a page saved before plays the saved copy: History,
                     // Open URL, a browser handoff or an `ok-player://` link alike.
-                    if !is_private
+                    if playlist.is_none()
+                        && !is_private
                         && let Some(cached) =
                             replay_cache.open_replay(location, selector.as_deref())
                     {
@@ -3811,8 +3902,15 @@ impl State {
                     // While the first managed yt-dlp is being installed the
                     // open waits for it instead of being refused (#1230).
                     if needs_extractor && url_resolver.resolver_expected() {
-                        engine.stop_for_resolution();
-                        url_resolver.start_when_ready(location.clone(), *resume_from, request_id);
+                        if playlist_request_id.is_none() {
+                            engine.stop_for_resolution();
+                        }
+                        // Keep Cancel valid through the first track's stream lookup.
+                        url_resolver.start_when_ready(
+                            location.clone(),
+                            *resume_from,
+                            playlist_request_id.unwrap_or(request_id),
+                        );
                         resolving_url = true;
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {
@@ -3913,7 +4011,7 @@ impl State {
                     .as_deref()
                     .and_then(youtube_access::preview_thumbnail);
                 let step = TimedUrlStep::new(
-                    request_id,
+                    playlist_request_id.unwrap_or(request_id),
                     if resolving_url {
                         UrlOpenStep::Resolve {
                             access: AccessStep::Default,
@@ -3929,7 +4027,12 @@ impl State {
                     });
                 }
                 self.status.begin_url_open(step, thumbnail_url);
-                if let Some(video_id) = video_id {
+                if let Some(item) = self.machine.machine().snapshot().source.as_ref()
+                    && let Some(title) = self.playlist.entry_title(item)
+                {
+                    self.status.url_title(title);
+                    self.queue.push_once(Event::UrlOpenPreviewChanged {});
+                } else if let Some(video_id) = video_id {
                     self.url_resolver.lookup_title(video_id);
                 }
             }
@@ -4081,7 +4184,7 @@ impl State {
         } else {
             HistoryOpenIntent::Explicit
         };
-        let result = self.forward_with_intent(engine, &open.command(), intent);
+        let result = self.forward_with_intent(engine, &open.command(), intent, None);
         if let DispatchResult::Accepted { request_id } = result {
             let mut paths = Vec::new();
             for path in open.subtitles() {
@@ -4536,6 +4639,13 @@ impl State {
 
     fn project(&self, observation: &Observation) -> SessionSnapshot {
         let core = self.machine.machine().snapshot();
+        let opening_title = || {
+            core.source.as_ref().map(|item| {
+                self.playlist
+                    .entry_title(item)
+                    .unwrap_or_else(|| source_title(item))
+            })
+        };
         let idle = core.status == PlaybackStatus::Idle;
         let loaded = is_loaded(core.status);
         SessionSnapshot {
@@ -4557,7 +4667,7 @@ impl State {
             title: if idle {
                 None
             } else if self.url_resolver.is_resolving() {
-                core.source.as_ref().map(source_title)
+                opening_title()
             } else {
                 let cached_filename = self
                     .replay_engine_path
@@ -4571,12 +4681,12 @@ impl State {
                 if loaded {
                     observed_title
                         .or_else(|| self.resolved_title.clone())
-                        .or_else(|| core.source.as_ref().map(source_title))
+                        .or_else(opening_title)
                 } else {
                     self.resolved_title
                         .clone()
                         .or(observed_title)
-                        .or_else(|| core.source.as_ref().map(source_title))
+                        .or_else(opening_title)
                 }
             },
             video: observation
@@ -4696,7 +4806,7 @@ fn media_info_sheet(
     })
 }
 
-/// `command` with the start time split off its URL source, when it names one.
+/// Split start time from the URL, and keep only the list id for playlist pages.
 fn split_url_start(command: &Command) -> Option<Command> {
     let Command::Open {
         source:
@@ -4713,14 +4823,17 @@ fn split_url_start(command: &Command) -> Option<Command> {
         return None;
     };
     let split = okp_core::url_start::split_start_time(location);
-    let start = split.start?;
+    let page = PlaylistPage::parse(&split.url);
+    if split.start.is_none() && page.is_none() {
+        return None;
+    }
     Some(Command::Open {
         source: MediaSource {
             kind: SourceKind::Url,
-            location: split.url,
+            location: page.map_or(split.url, PlaylistPage::into_url),
             path_bytes: None,
         },
-        resume_from: resume_from.or(Some(start)),
+        resume_from: resume_from.or(split.start),
         audio_track: *audio_track,
         subtitle_track: *subtitle_track,
     })
@@ -6589,6 +6702,8 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             assert_eq!(calls.lines().count(), 1, "Open must adopt the first run");
             assert!(calls.trim_end().ends_with("?v=fixture0001"));
         }
+
+        mod playlist;
 
         #[test]
         fn youtube_url_resolves_off_thread_preserves_original_identity_and_records_history() {

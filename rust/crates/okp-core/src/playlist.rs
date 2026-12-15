@@ -447,6 +447,21 @@ impl Playlist {
         self.rebuild_order();
     }
 
+    /// Replace a playlist page at its current position, preserving repeats,
+    /// surrounding items and anything queued while the page was being read.
+    /// The first new entry becomes current even if it also occurs earlier.
+    pub fn expand_current(&mut self, entries: Vec<PlaylistItem>) -> bool {
+        let Some(index) = self.current_index else {
+            return false;
+        };
+        if entries.is_empty() || !entries.iter().all(PlaylistItem::is_queueable) {
+            return false;
+        }
+        self.items.splice(index..=index, entries);
+        self.rebuild_order();
+        true
+    }
+
     /// Drop all items (media closed). Play modes and the RNG state survive.
     pub fn clear(&mut self) {
         self.items.clear();
@@ -1520,6 +1535,28 @@ mod tests {
         assert!(playlist.remove(0)); // removing before the cursor shifts it
         assert_eq!(playlist.current_index(), Some(0));
         assert_eq!(playlist.current(), Some(&local(r"C:\v\ep2.mkv")));
+    }
+
+    #[test]
+    fn expanding_a_page_keeps_the_current_occurrence_modes_and_surrounding_queue() {
+        let first = url("https://www.youtube.com/watch?v=fixture0001");
+        let second = url("https://www.youtube.com/watch?v=fixture0002");
+        let page = url("https://www.youtube.com/playlist?list=PLfixture");
+        let last = local("/media/end.mp4");
+        let items = vec![first.clone(), page.clone(), last.clone()];
+        let mut playlist = Playlist::from_items(items.clone(), Some(&page), false);
+        playlist.set_repeat(RepeatMode::All);
+        assert!(!playlist.expand_current(vec![]));
+        assert!(!playlist.expand_current(vec![url("smb://share/item.mp4")]));
+        assert_eq!(playlist.items(), items);
+        assert!(playlist.expand_current(vec![first.clone(), second.clone()]));
+        assert_eq!(
+            playlist.items(),
+            [first.clone(), first, second.clone(), last]
+        );
+        assert_eq!(playlist.current_index(), Some(1));
+        assert_eq!(playlist.peek_next(), Some(&second));
+        assert_eq!(playlist.repeat(), RepeatMode::All);
     }
 
     #[test]

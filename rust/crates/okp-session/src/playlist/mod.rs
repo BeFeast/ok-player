@@ -39,6 +39,7 @@
 
 pub(crate) mod scan;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use okp_core::m3u::{self, SaveM3uError, SavedM3u};
 use okp_core::media_formats;
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as CoreRepeatMode};
+use okp_core::url_resolver::youtube_playlist::{FlatEntry, PlaylistPage};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Command, DispatchResult, MediaSource, RejectReason};
@@ -362,6 +364,11 @@ enum JobKind {
 /// The session's playlist, its folder jobs and its change tracking.
 pub struct SessionPlaylist {
     list: Playlist,
+    /// Display labels only. The URL remains the identity for playback and history.
+    url_titles: HashMap<String, String>,
+    /// The opening request and how many more candidates it can try if the
+    /// first track turns out to be unavailable. Any queue edit ends this.
+    initial_candidates: Option<(u64, usize)>,
     active: Option<ActiveJob>,
     next_job: u64,
     /// The current item reached its end; what plays next is decided as soon
@@ -416,6 +423,8 @@ impl SessionPlaylist {
         list.reseed(clock_seed());
         Self {
             list,
+            url_titles: HashMap::new(),
+            initial_candidates: None,
             active: None,
             next_job: 0,
             advance_due: false,
@@ -466,7 +475,9 @@ impl SessionPlaylist {
                 .iter()
                 .map(|item| PlaylistEntry {
                     source: MediaSource::from_item(item),
-                    title: item.display_name(),
+                    title: self
+                        .entry_title(item)
+                        .unwrap_or_else(|| item.display_name()),
                 })
                 .collect(),
             current_index: self.list.current_index(),
@@ -477,7 +488,7 @@ impl SessionPlaylist {
     }
 
     pub fn queue_view(&self, media_title: Option<&str>) -> crate::queue::QueueView {
-        crate::queue::QueueView::project(
+        let mut view = crate::queue::QueueView::project(
             self.list.items(),
             self.list.current_index(),
             self.list.auto_advance_target_index(),
@@ -488,7 +499,91 @@ impl SessionPlaylist {
             self.list.repeat().into(),
             self.list.shuffle(),
             self.list.auto_advance(),
-        )
+        );
+        if self.url_titles.is_empty() {
+            return view;
+        }
+        for row in &mut view.rows {
+            if (Some(row.index) != view.current_index || media_title.is_none_or(str::is_empty))
+                && let Some(title) = self
+                    .list
+                    .get(row.index)
+                    .and_then(|item| self.entry_title(item))
+            {
+                row.title = title;
+            }
+        }
+        view
+    }
+
+    /// Whether the current queue carries titles from a playlist lookup.
+    #[must_use]
+    pub fn has_entry_titles(&self) -> bool {
+        !self.url_titles.is_empty()
+    }
+
+    #[must_use]
+    pub fn entry_title(&self, item: &PlaylistItem) -> Option<String> {
+        match item {
+            PlaylistItem::Url(url) => self.url_titles.get(url).cloned(),
+            PlaylistItem::Local(_) => None,
+        }
+    }
+
+    fn prune_titles(&mut self) {
+        if self.url_titles.is_empty() {
+            return;
+        }
+        let remaining: HashSet<_> = self
+            .list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                PlaylistItem::Url(url) => Some(url.as_str()),
+                PlaylistItem::Local(_) => None,
+            })
+            .collect();
+        self.url_titles
+            .retain(|url, _| remaining.contains(url.as_str()));
+    }
+
+    pub fn expand_playlist(
+        &mut self,
+        entries: Vec<FlatEntry>,
+        request_id: u64,
+    ) -> Option<PlaylistItem> {
+        // Flat metadata can be stale. Never turn an unavailable first video
+        // into an unbounded series of full stream lookups.
+        const MAX_INITIAL_ATTEMPTS: usize = 3;
+        let attempts = entries.len().min(MAX_INITIAL_ATTEMPTS);
+        let items = entries
+            .iter()
+            .map(|entry| PlaylistItem::Url(entry.url.clone()))
+            .collect();
+        if !self.list.expand_current(items) {
+            return None;
+        }
+        self.url_titles.extend(
+            entries
+                .into_iter()
+                .filter_map(|entry| Some((entry.url, entry.title?))),
+        );
+        self.touch();
+        self.initial_candidates = Some((request_id, attempts - 1));
+        self.list.current().cloned()
+    }
+
+    pub fn skip_unavailable_start(&mut self, request_id: u64) -> Option<PlaylistItem> {
+        let (opening, remaining) = self.initial_candidates.take()?;
+        if opening != request_id || remaining == 0 {
+            return None;
+        }
+        let index = self.list.current_index()?;
+        if !self.list.set_current_index(index + 1) || !self.remove(index) {
+            return None;
+        }
+        self.initial_candidates = Some((request_id, remaining - 1));
+        self.list.current().cloned()
     }
 
     /// Apply persisted playback defaults when a session starts.
@@ -544,6 +639,7 @@ impl SessionPlaylist {
     pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
         let removed = self.list.remove_unavailable_source(source) > 0;
         if removed {
+            self.prune_titles();
             self.touch();
         }
         removed
@@ -759,12 +855,18 @@ impl SessionPlaylist {
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
         let changed = self.list.remove(index);
+        if changed {
+            self.prune_titles();
+        }
         self.changed(changed)
     }
 
     /// Remove every item except the current one.
     pub fn clear_queue(&mut self) -> bool {
         let changed = self.list.clear_queue();
+        if changed {
+            self.prune_titles();
+        }
         self.changed(changed)
     }
 
@@ -846,6 +948,7 @@ impl SessionPlaylist {
     pub fn closed(&mut self) {
         self.stop_reading();
         self.list.clear();
+        self.url_titles.clear();
         self.touch();
     }
 
@@ -910,6 +1013,7 @@ impl SessionPlaylist {
                 self.list.set_current_index(index);
             }
             Effect::Folder { queued } => {
+                self.url_titles.clear();
                 let file = match &open.item {
                     PlaylistItem::Local(path) if accepted => Some(path.clone()),
                     _ => None,
@@ -945,9 +1049,15 @@ impl SessionPlaylist {
                     self.start(Job::Folder(file));
                 }
             }
-            Effect::List(items) => {
+            Effect::List(mut items) => {
+                self.url_titles.clear();
                 self.supersede();
-                self.list.reset(items, &open.item);
+                for item in &mut items {
+                    canonicalize_playlist_page(item);
+                }
+                let mut current = open.item;
+                canonicalize_playlist_page(&mut current);
+                self.list.reset(items, &current);
             }
         }
         self.touch();
@@ -1080,7 +1190,8 @@ impl SessionPlaylist {
         current: Option<&PlaylistItem>,
     ) -> QueueOutcome {
         let mut additions = Vec::new();
-        for item in items {
+        for mut item in items {
+            canonicalize_playlist_page(&mut item);
             if item.is_queueable() && !additions.contains(&item) {
                 additions.push(item);
             }
@@ -1145,6 +1256,7 @@ impl SessionPlaylist {
     }
 
     fn touch(&mut self) {
+        self.initial_candidates = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1184,6 +1296,16 @@ impl SessionPlaylist {
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Match the page identity used by the session while metadata is pending,
+/// including when more items are queued before the first video opens.
+fn canonicalize_playlist_page(item: &mut PlaylistItem) {
+    if let PlaylistItem::Url(url) = item
+        && let Some(page) = PlaylistPage::parse(url)
+    {
+        *url = page.into_url();
     }
 }
 

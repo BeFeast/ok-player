@@ -10,6 +10,8 @@
 //! to handing the URL to libmpv directly ([`falls_back_to_direct`]), so an
 //! extension-less direct stream still plays.
 
+pub mod youtube_playlist;
+
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -550,13 +552,27 @@ pub fn resolve_with_yt_dlp_args(
     control: &Arc<ResolveControl>,
     extra: &[String],
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
+    let args = yt_dlp_resolve_args_with(url, format, extra);
+    let stdout = run_yt_dlp(executable, &args, timeout, control, MAX_STDOUT_BYTES)?;
+    parse_yt_dlp_json(&stdout, url)
+}
+
+/// Both stream and flat playlist lookups use the configured executable, process
+/// group, deadline and output limits. A flat entry is never a playable stream.
+fn run_yt_dlp(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    control: &ResolveControl,
+    stdout_limit: usize,
+) -> Result<String, UrlResolveError> {
     if control.is_cancelled() {
         return Err(UrlResolveError::Cancelled);
     }
 
     let mut command = Command::new(executable);
     command
-        .args(yt_dlp_resolve_args_with(url, format, extra))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -598,7 +614,7 @@ pub fn resolve_with_yt_dlp_args(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_reader = thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
+    let stdout_reader = thread::spawn(move || read_bounded(stdout_pipe, stdout_limit));
     let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
 
     let deadline = Instant::now() + timeout;
@@ -657,10 +673,9 @@ pub fn resolve_with_yt_dlp_args(
         });
     }
 
-    let stdout_text = String::from_utf8(stdout_bytes).map_err(|_| UrlResolveError::Failed {
+    String::from_utf8(stdout_bytes).map_err(|_| UrlResolveError::Failed {
         detail: "yt-dlp returned non-UTF-8 metadata.".to_owned(),
-    })?;
-    parse_yt_dlp_json(&stdout_text, url)
+    })
 }
 
 fn terminate_child(child: &mut std::process::Child, control: &ResolveControl) {

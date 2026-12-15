@@ -1798,7 +1798,9 @@ pub(crate) fn connect_state_poll(
             now
         });
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
-        poll_url_resolution(&state);
+        if let Some(message) = poll_url_resolution(&state) {
+            status_toast.show(&message);
+        }
         poll_replay_cache(&state, &status_toast);
         refresh_history(&state);
         let poster_changed = poll_url_posters(&state);
