@@ -157,9 +157,9 @@ esac"#,
     let (session, engine) = fake_session();
     configure_fake(&session, fake);
     session.dispatch(&Command::Playlist {
-        action: PlaylistAction::OpenTitle {
-            source: MediaSource::from_item(&PlaylistItem::Url(PAGE.to_owned())),
-            resume_from: None,
+        action: PlaylistAction::Open {
+            sources: vec![MediaSource::from_item(&PlaylistItem::Url(PAGE.to_owned()))],
+            subtitles: Vec::new(),
         },
     });
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
