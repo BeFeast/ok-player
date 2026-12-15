@@ -135,8 +135,8 @@ jobs:
       # One cache entry per toolchain and lock file, written only by main. Keying on
       # the ref gave every pull request its own 2-3 GB entry, and compressing it after
       # the last smoke took over three minutes, long enough to push a green pull
-      # request past the runner's deadline (#1235). Pull requests restore main's
-      # entry, falling back to the newest one for this toolchain, and never save.
+      # request past the runner's deadline (#1235). Use a fixed main- prefix
+      # so fallback across lock files cannot restore old refs/pull/... entries.
       - name: Restore Cargo dependencies and build outputs
         id: cargo-cache
         uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -145,8 +145,8 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Forgejo declaration reader tests
         run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
