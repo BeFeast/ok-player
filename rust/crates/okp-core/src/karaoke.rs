@@ -531,13 +531,40 @@ impl LiveEvents {
     }
 }
 
+// A signal can interrupt a healthy socket, even partway through a frame. Keep
+// the same WebSocket and the original wait budget so cancellation stays prompt.
+fn read_live_message(
+    wait: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut read: impl FnMut(Duration) -> tungstenite::Result<tungstenite::Message>,
+) -> tungstenite::Result<tungstenite::Message> {
+    let mut remaining = wait.max(Duration::from_millis(1));
+    loop {
+        match read(remaining) {
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                remaining = wait.saturating_sub(elapsed());
+                if remaining.is_zero() {
+                    return Err(io::Error::from(ErrorKind::TimedOut).into());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 impl KaraokeEventStream for LiveEvents {
     fn next_text(&mut self, wait: Duration) -> Result<Option<String>, TransportError> {
         use tungstenite::{Error, Message};
-        self.tcp()
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-            .map_err(|error| TransportError::Network(error.to_string()))?;
-        match self.socket.read() {
+        let started = Instant::now();
+        let message = read_live_message(
+            wait,
+            || started.elapsed(),
+            |remaining| {
+                self.tcp().set_read_timeout(Some(remaining))?;
+                self.socket.read()
+            },
+        );
+        match message {
             Ok(Message::Text(text)) => Ok(Some(text.as_str().to_owned())),
             // Not part of the service's vocabulary: the caller treats it as a mismatch.
             Ok(Message::Binary(_)) => Ok(Some(String::new())),
@@ -2212,6 +2239,48 @@ mod tests {
             "cancel returned promptly"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn live_read_resumes_after_interruption_but_propagates_a_reset() {
+        use tungstenite::Message;
+
+        let mut reads = [
+            Err(io::Error::from(ErrorKind::Interrupted).into()),
+            Ok(Message::text("heartbeat")),
+            Err(io::Error::from(ErrorKind::ConnectionReset).into()),
+        ]
+        .into_iter();
+        let wait = Duration::from_millis(150);
+        let elapsed = || Duration::from_millis(40);
+        let mut receive = |_| reads.next().expect("unexpected extra read");
+        assert_eq!(
+            read_live_message(wait, elapsed, &mut receive).unwrap(),
+            Message::text("heartbeat")
+        );
+        assert!(matches!(
+            read_live_message(wait, elapsed, receive),
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::ConnectionReset
+        ));
+    }
+
+    #[test]
+    fn interrupted_live_reads_share_the_original_deadline() {
+        let mut elapsed_ms = [40, 120, 150].into_iter();
+        let mut waits = Vec::new();
+        let result = read_live_message(
+            Duration::from_millis(150),
+            || Duration::from_millis(elapsed_ms.next().expect("read after deadline")),
+            |remaining| {
+                waits.push(remaining.as_millis());
+                Err(io::Error::from(ErrorKind::Interrupted).into())
+            },
+        );
+        assert_eq!(waits, [150, 110, 30]);
+        assert!(matches!(
+            result,
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::TimedOut
+        ));
     }
 
     #[test]

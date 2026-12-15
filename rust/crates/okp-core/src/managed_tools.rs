@@ -578,13 +578,13 @@ fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
 /// 7.5 s against 1.8 s for the next runs) while the system checks its files;
 /// a warm-up after install keeps that wait off the first open.
 pub fn warm_up(executable: &Path, timeout: Duration) {
-    let Ok(mut child) = std::process::Command::new(executable)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+    let Ok(mut child) = crate::process_spawn::spawn(
+        std::process::Command::new(executable)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    ) else {
         return;
     };
     let deadline = std::time::Instant::now() + timeout;

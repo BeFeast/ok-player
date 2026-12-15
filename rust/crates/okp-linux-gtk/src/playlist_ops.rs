@@ -685,6 +685,12 @@ fn load_media_url_source(
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop_sync();
         }
+        if let Some(line) = okp_session::url_resolve::extractor_failure_log_line(
+            "Open URL",
+            &UrlResolveError::ToolMissing,
+        ) {
+            eprintln!("{line}");
+        }
         fail_url_resolution(
             state,
             url.clone(),
