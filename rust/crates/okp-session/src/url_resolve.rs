@@ -85,6 +85,9 @@ pub fn load_resolved_mpv(
 pub const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
 const PO_TOKEN_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(30);
+/// A queued track is reached minutes after its resolve started, so the queue's
+/// prefetch stays adoptable for longer than the Open URL dialog's.
+const QUEUE_PREFETCH_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// How long an open waits for the player's first own `yt-dlp` and Deno
 /// before it goes on with whatever is there.
 pub const MANAGED_TOOL_WAIT: Duration = Duration::from_secs(180);
@@ -203,7 +206,12 @@ pub struct SessionUrlResolver {
     mpv_options: Vec<(String, String)>,
     generation: u64,
     active: Option<ActiveResolution>,
+    /// The Open URL dialog's speculative resolve.
     prefetch: Option<Prefetch>,
+    /// The next queued track's speculative resolve (#1242). Separate from the
+    /// dialog's so neither evicts the other, and kept across [`Self::cancel`]
+    /// because the queue, not the open being replaced, owns it.
+    queue_prefetch: Option<Prefetch>,
     resolve_guest: Option<ResolveGuest>,
     guest_result: Option<GuestRace>,
     extractor_failure: Option<ResolveCompletion>,
@@ -250,6 +258,7 @@ impl SessionUrlResolver {
             generation: 0,
             active: None,
             prefetch: None,
+            queue_prefetch: None,
             resolve_guest: None,
             guest_result: None,
             extractor_failure: None,
@@ -299,6 +308,7 @@ impl SessionUrlResolver {
             return Err("executable mode requires a non-empty executable path".to_owned());
         }
         self.cancel_prefetch();
+        self.cancel_queue_prefetch();
         self.config = UrlResolverConfig {
             mode,
             executable: if mode == UrlResolverMode::Executable {
@@ -349,6 +359,7 @@ impl SessionUrlResolver {
     /// one is due.
     pub fn configure_access(&mut self, web_view: bool, managed_yt_dlp: bool) {
         self.cancel_prefetch();
+        self.cancel_queue_prefetch();
         self.web_view = web_view;
         self.managed = match (managed_yt_dlp, self.data_dir.as_deref()) {
             (true, Some(data_dir)) => [ToolSpec::yt_dlp(), ToolSpec::deno()]
@@ -372,6 +383,7 @@ impl SessionUrlResolver {
         self.private = private;
         if private {
             self.cancel_prefetch();
+            self.cancel_queue_prefetch();
         }
     }
 
@@ -528,11 +540,10 @@ impl SessionUrlResolver {
 
     /// Resolve the single YouTube URL currently in the open dialog. The
     /// result belongs to that dialog until an open adopts it. Speculation
-    /// never prompts for authentication or touches playback.
+    /// never prompts for authentication or touches playback. The queue's
+    /// prefetch ([`Self::prefetch_queue`]) is left alone.
     pub fn prefetch(&mut self, url: Option<&str>) {
-        let candidate = url.map(str::trim).filter(|url| {
-            !self.private && !self.is_resolving() && youtube_access::youtube_video_id(url).is_some()
-        });
+        let candidate = self.prefetch_candidate(url);
         if self.prefetch.as_ref().is_some_and(|prefetch| {
             candidate == Some(prefetch.url.as_str())
                 && prefetch.started.elapsed() < PREFETCH_MAX_AGE
@@ -540,14 +551,62 @@ impl SessionUrlResolver {
             return;
         }
         self.cancel_prefetch();
-        let Some(url) = candidate else { return };
-        let format = self.select_format_for(url);
-        if self.streams.get(url, &format, unix_now()).is_some() {
+        if let Some(url) = candidate {
+            self.prefetch = self.spawn_prefetch(url);
+        }
+    }
+
+    /// Keep the next queued track's stream resolving while the current one
+    /// plays (#1242), so Next and an end-of-file advance adopt it instead of
+    /// starting a cold `yt-dlp` run. `None` drops it. The Open URL dialog's
+    /// prefetch ([`Self::prefetch`]) is never cancelled or replaced here.
+    pub fn prefetch_queue(&mut self, url: Option<&str>) {
+        let candidate = self.prefetch_candidate(url);
+        if self.queue_prefetch.as_ref().is_some_and(|prefetch| {
+            candidate == Some(prefetch.url.as_str())
+                && prefetch.started.elapsed() < QUEUE_PREFETCH_MAX_AGE
+        }) {
             return;
         }
-        let Some(executable) = self.discover() else {
+        self.cancel_queue_prefetch();
+        let Some(url) = candidate else { return };
+        // The dialog is already resolving this page: an open adopts that one.
+        if self.prefetch.as_ref().is_some_and(|prefetch| {
+            prefetch.url == url && prefetch.started.elapsed() < PREFETCH_MAX_AGE
+        }) {
             return;
-        };
+        }
+        self.queue_prefetch = self.spawn_prefetch(url);
+    }
+
+    /// The URL the Open URL dialog's prefetch resolves, if one runs.
+    #[must_use]
+    pub fn dialog_prefetch_url(&self) -> Option<&str> {
+        self.prefetch.as_ref().map(|prefetch| prefetch.url.as_str())
+    }
+
+    /// The URL the queue's next-track prefetch resolves, if one runs.
+    #[must_use]
+    pub fn queue_prefetch_url(&self) -> Option<&str> {
+        self.queue_prefetch
+            .as_ref()
+            .map(|prefetch| prefetch.url.as_str())
+    }
+
+    fn prefetch_candidate<'a>(&self, url: Option<&'a str>) -> Option<&'a str> {
+        url.map(str::trim).filter(|url| {
+            !self.private
+                && youtube_access::youtube_video_id(url).is_some()
+                && !self.resolution_blocks_prefetch(url)
+        })
+    }
+
+    fn spawn_prefetch(&mut self, url: &str) -> Option<Prefetch> {
+        let format = self.select_format_for(url);
+        if self.streams.get(url, &format, unix_now()).is_some() {
+            return None;
+        }
+        let executable = self.discover()?;
         let po_token = youtube_access::youtube_video_id(url)
             .as_deref()
             .and_then(|id| self.po_tokens.get(id, Instant::now()));
@@ -578,22 +637,54 @@ impl SessionUrlResolver {
                 );
                 let _ = sender.send(PrefetchUpdate::Finished(Box::new(outcome)));
             });
-        if worker.is_ok() {
-            self.prefetch = Some(Prefetch {
-                url: url.to_owned(),
-                format,
-                executable,
-                started: Instant::now(),
-                control,
-                result,
-            });
-        }
+        worker.ok().map(|_| Prefetch {
+            url: url.to_owned(),
+            format,
+            executable,
+            started: Instant::now(),
+            control,
+            result,
+        })
     }
 
     fn cancel_prefetch(&mut self) {
         if let Some(prefetch) = self.prefetch.take() {
             prefetch.control.cancel();
         }
+    }
+
+    fn cancel_queue_prefetch(&mut self) {
+        if let Some(prefetch) = self.queue_prefetch.take() {
+            prefetch.control.cancel();
+        }
+    }
+
+    /// Prefetch is otherwise independent of the active open, except while that
+    /// same watch URL is still being resolved.
+    fn resolution_blocks_prefetch(&self, url: &str) -> bool {
+        if !self.is_resolving() {
+            return false;
+        }
+        self.resolution_target_url()
+            .is_some_and(|active| urls_match_for_prefetch(active, url))
+    }
+
+    fn resolution_target_url(&self) -> Option<&str> {
+        if let Some(pending) = &self.pending {
+            return Some(pending.job.original_url.as_str());
+        }
+        if let Some(waiting) = &self.awaiting_tools {
+            return Some(waiting.original_url.as_str());
+        }
+        if let Some(ready) = &self.ready {
+            return Some(ready.original_url.as_str());
+        }
+        if let Some(failure) = &self.extractor_failure {
+            return Some(failure.original_url.as_str());
+        }
+        self.served
+            .as_ref()
+            .map(|served| served.original_url.as_str())
     }
 
     /// Start resolving `original_url` with the `yt-dlp` discovery finds, or,
@@ -662,6 +753,7 @@ impl SessionUrlResolver {
         request_id: u64,
     ) {
         self.cancel();
+        self.cancel_queue_prefetch();
         let control = Arc::new(ResolveControl::new());
         self.active = Some(ActiveResolution {
             generation: self.generation,
@@ -753,21 +845,36 @@ impl SessionUrlResolver {
         } else {
             self.streams.get(&original_url, &format, unix_now())
         };
-        let prefetch = self.prefetch.take().and_then(|prefetch| {
-            if !self.private
+        let adoptable = |prefetch: &Prefetch, max_age: Duration| {
+            !self.private
                 && retry.is_none()
                 && kept.is_none()
-                && prefetch.url == original_url
+                && urls_match_for_prefetch(&prefetch.url, &original_url)
                 && prefetch.format == format
                 && prefetch.executable == executable
-                && prefetch.started.elapsed() < PREFETCH_MAX_AGE
-            {
-                Some(prefetch)
+                && prefetch.started.elapsed() < max_age
+        };
+        let dialog = self
+            .prefetch
+            .as_ref()
+            .is_some_and(|prefetch| adoptable(prefetch, PREFETCH_MAX_AGE));
+        let queued = !dialog
+            && self
+                .queue_prefetch
+                .as_ref()
+                .is_some_and(|prefetch| adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE));
+        // The dialog's prefetch belongs to that dialog's open: any other open
+        // ends it. The queue's prefetch stays for the queue to retarget.
+        let prefetch = if dialog {
+            self.prefetch.take()
+        } else {
+            self.cancel_prefetch();
+            if queued {
+                self.queue_prefetch.take()
             } else {
-                prefetch.control.cancel();
                 None
             }
-        });
+        };
         let job = Job {
             executable,
             original_url,
@@ -1005,7 +1112,9 @@ impl SessionUrlResolver {
         }
     }
 
-    /// Cancel any in-flight resolution and invalidate late completions.
+    /// Cancel any in-flight resolution and the Open URL dialog's prefetch, and
+    /// invalidate late completions. The queue's next-track prefetch survives:
+    /// the open that replaces this one may be the very track it resolves.
     pub fn cancel(&mut self) {
         self.cancel_prefetch();
         self.cancel_active();
@@ -1586,7 +1695,12 @@ fn unix_now() -> u64 {
 impl Drop for SessionUrlResolver {
     fn drop(&mut self) {
         self.cancel();
+        self.cancel_queue_prefetch();
     }
+}
+
+fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
+    okp_core::url_start::url_identity(left) == okp_core::url_start::url_identity(right)
 }
 
 #[cfg(all(test, unix))]
@@ -1680,6 +1794,58 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             1,
             "reuse the parallel extractor result"
         );
+    }
+
+    #[test]
+    fn queue_and_dialog_prefetches_keep_separate_slots() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-slots");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let dialog = "https://www.youtube.com/watch?v=fixture0001";
+        let queued = "https://www.youtube.com/watch?v=fixture0002";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+
+        resolver.prefetch(Some(dialog));
+        resolver.prefetch_queue(Some(queued));
+        assert_eq!(resolver.dialog_prefetch_url(), Some(dialog));
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+
+        // Re-syncing the queue (every playback tick) keeps the dialog's resolve.
+        for _ in 0..5 {
+            resolver.prefetch_queue(Some(queued));
+        }
+        resolver.prefetch_queue(None);
+        assert_eq!(resolver.dialog_prefetch_url(), Some(dialog));
+        assert_eq!(resolver.queue_prefetch_url(), None);
+
+        // The dialog closing or retyping leaves the queue's resolve alone.
+        resolver.prefetch_queue(Some(queued));
+        resolver.prefetch(None);
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+
+        // The shell's cancel before loading the next source keeps it too.
+        resolver.prefetch(Some(dialog));
+        resolver.cancel();
+        assert_eq!(resolver.dialog_prefetch_url(), None);
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+
+        // Next opens the queued track: the open adopts the queue's resolve.
+        resolver.start(executable, queued.to_owned(), None, 5);
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open adopts it");
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        let done = wait_for(|| resolver.poll());
+        assert_eq!(done.request_id, 5);
+        assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Full"));
     }
 
     #[test]

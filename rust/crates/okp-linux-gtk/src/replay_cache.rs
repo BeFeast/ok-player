@@ -89,6 +89,12 @@ impl ReplayCacheRuntime {
         self.cache.armed_url()
     }
 
+    /// The session cache itself, for shared session policy such as the queue
+    /// prefetch (#1242).
+    pub(crate) fn session_cache(&mut self) -> &mut SessionReplayCache {
+        &mut self.cache
+    }
+
     pub(crate) fn acquire(
         &mut self,
         source_url: &str,
