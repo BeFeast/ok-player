@@ -953,7 +953,7 @@ fn spawn_ffmpeg(ffmpeg_path: &Path, args: &[String]) -> io::Result<Child> {
         .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.spawn()
+    okp_core::process_spawn::spawn(&mut cmd)
 }
 
 fn run_ffmpeg_encode(
