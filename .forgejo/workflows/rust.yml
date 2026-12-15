@@ -198,6 +198,9 @@ jobs:
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
 
+      - name: Painted-window capture wait recovers only from a late first paint
+        run: ./scripts/tests/x11-painted-window-wait.Tests.sh
+
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh
 
