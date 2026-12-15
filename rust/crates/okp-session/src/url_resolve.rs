@@ -84,6 +84,9 @@ pub fn load_resolved_mpv(
 pub const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
 const PO_TOKEN_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(30);
+/// How long an open waits for the player's first own `yt-dlp` and Deno
+/// before it goes on with whatever is there.
+pub const MANAGED_TOOL_WAIT: Duration = Duration::from_secs(180);
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -180,6 +183,14 @@ struct Pending {
     deadline: Instant,
 }
 
+/// An open waiting for the first install of the managed tools (#1230).
+struct AwaitingTools {
+    original_url: String,
+    resume_from: Option<f64>,
+    request_id: u64,
+    deadline: Instant,
+}
+
 /// Manages `yt-dlp` configuration and at most one in-flight resolution job.
 pub struct SessionUrlResolver {
     config: UrlResolverConfig,
@@ -201,6 +212,7 @@ pub struct SessionUrlResolver {
     /// A completion decided on the session's thread (a shell answer ended the chain).
     ready: Option<ResolveCompletion>,
     pending: Option<Pending>,
+    awaiting_tools: Option<AwaitingTools>,
     access_events: Vec<YoutubeAccessEvent>,
     web_view: bool,
     private: bool,
@@ -243,6 +255,7 @@ impl SessionUrlResolver {
             notify,
             ready: None,
             pending: None,
+            awaiting_tools: None,
             access_events: Vec::new(),
             web_view: false,
             private: false,
@@ -391,6 +404,7 @@ impl SessionUrlResolver {
         }
         let running = Arc::clone(&self.update_running);
         let source = Arc::clone(&self.release_source);
+        let notify = Arc::clone(&self.notify);
         let spawned = thread::Builder::new()
             .name("okp-yt-dlp-update".to_owned())
             .spawn(move || {
@@ -406,6 +420,8 @@ impl SessionUrlResolver {
                     }
                 }
                 running.store(false, Ordering::Release);
+                // An open may be waiting for this install.
+                notify();
             });
         match spawned {
             Ok(handle) => self.update_thread = Some(handle),
@@ -431,16 +447,38 @@ impl SessionUrlResolver {
         }
     }
 
+    /// True while the managed tools are being installed and at least one of
+    /// them is not there yet: the first install on a fresh profile. A later
+    /// update replaces a working copy in place and is not waited for.
+    #[must_use]
+    pub fn installing_managed_tools(&self) -> bool {
+        self.update_running.load(Ordering::Acquire)
+            && self.managed.iter().any(|tool| tool.installed().is_none())
+    }
+
+    /// True when a page URL can be resolved now or once the first managed
+    /// install finishes ([`Self::start_when_ready`]).
+    #[must_use]
+    pub fn resolver_expected(&self) -> bool {
+        self.discover().is_some() || self.installing_managed_tools()
+    }
+
     /// Current Open URL presentation state (tooling hint and availability).
     #[must_use]
     pub fn open_url_state(&self) -> OpenUrlStateView {
-        OpenUrlStateView::new(self.discover().is_some())
+        if self.discover().is_some() {
+            OpenUrlStateView::new(true)
+        } else if self.installing_managed_tools() {
+            OpenUrlStateView::preparing()
+        } else {
+            OpenUrlStateView::new(false)
+        }
     }
 
     /// Validate and plan an Open URL / paste / drop string without touching playback.
     #[must_use]
     pub fn plan_open_url(&self, text: &str) -> OpenUrlPlan {
-        url_resolver::plan_open_url(text, self.discover().is_some())
+        url_resolver::plan_open_url(text, self.resolver_expected())
     }
 
     /// Format selector chosen for `original_url` given this session's mpv options.
@@ -477,6 +515,7 @@ impl SessionUrlResolver {
     pub fn is_resolving(&self) -> bool {
         (self.active.is_some() && !self.guest_started)
             || self.pending.is_some()
+            || self.awaiting_tools.is_some()
             || self.ready.is_some()
             || self.extractor_failure.is_some()
     }
@@ -549,6 +588,57 @@ impl SessionUrlResolver {
         if let Some(prefetch) = self.prefetch.take() {
             prefetch.control.cancel();
         }
+    }
+
+    /// Start resolving `original_url` with the `yt-dlp` discovery finds, or,
+    /// while the first managed install runs, once it has finished (or after
+    /// [`MANAGED_TOOL_WAIT`]). [`Self::poll`] starts the run then, or reports
+    /// [`UrlResolveError::ToolMissing`] when no `yt-dlp` came. Cancels any
+    /// previous in-flight resolution first.
+    pub fn start_when_ready(
+        &mut self,
+        original_url: String,
+        resume_from: Option<f64>,
+        request_id: u64,
+    ) {
+        if !self.installing_managed_tools()
+            && let Some(executable) = self.discover()
+        {
+            self.start(executable, original_url, resume_from, request_id);
+            return;
+        }
+        self.cancel_active();
+        okp_core::open_trace::mark("waiting for the managed yt-dlp");
+        self.awaiting_tools = Some(AwaitingTools {
+            original_url,
+            resume_from,
+            request_id,
+            deadline: Instant::now() + MANAGED_TOOL_WAIT,
+        });
+    }
+
+    fn poll_awaiting_tools(&mut self) -> Option<ResolveCompletion> {
+        let waiting = self.awaiting_tools.as_ref()?;
+        if self.installing_managed_tools() && Instant::now() < waiting.deadline {
+            return None;
+        }
+        let waiting = self.awaiting_tools.take()?;
+        if let Some(executable) = self.discover() {
+            self.start(
+                executable,
+                waiting.original_url,
+                waiting.resume_from,
+                waiting.request_id,
+            );
+            return None;
+        }
+        Some(ResolveCompletion {
+            generation: self.generation,
+            original_url: waiting.original_url,
+            resume_from: waiting.resume_from,
+            request_id: waiting.request_id,
+            outcome: Err(UrlResolveError::ToolMissing),
+        })
     }
 
     /// Start resolving `original_url` on a dedicated worker thread. Cancels any
@@ -846,6 +936,7 @@ impl SessionUrlResolver {
             active.control.cancel();
         }
         self.pending = None;
+        self.awaiting_tools = None;
         self.ready = None;
         self.served = None;
         if let Some(guest) = self.guest_result.take() {
@@ -871,6 +962,9 @@ impl SessionUrlResolver {
 
     /// Collect the completed resolution if it still belongs to the active generation.
     pub fn poll(&mut self) -> Option<ResolveCompletion> {
+        if self.awaiting_tools.is_some() {
+            return self.poll_awaiting_tools();
+        }
         if let Some(ready) = self.ready.take() {
             return self.finish_extractor(ready);
         }

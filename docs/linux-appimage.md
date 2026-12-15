@@ -30,6 +30,21 @@ The managed `OK-Player.AppImage` link identifies the installed build. For a manu
 rollback, close the player and point the link at the previous executable under
 `builds/<number>/`.
 
+## YouTube and other web pages
+
+The AppImage bundles neither `yt-dlp` nor Deno. At launch the player installs its own
+copies from the official [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) and
+[Deno](https://github.com/denoland/deno/releases) releases into
+`$XDG_DATA_HOME/ok-player/tools/`, verifies each against the release's published SHA-256,
+and checks for new releases once a day. The player's copy is preferred over a `yt-dlp` on
+`PATH`. On a fresh profile, **Open URL** accepts a page while the first copies download and
+starts the page once they are in place, for at most three minutes. If the download fails,
+it reports that `yt-dlp` is missing.
+
+`OKP_MANAGED_TOOLS=off` keeps discovery on `PATH` only. `OKP_MANAGED_TOOLS_SOURCE=<folder>`
+installs from a local folder laid out like a release (`SHA2-256SUMS` and `yt-dlp_linux`,
+`deno-x86_64-unknown-linux-gnu.zip` and its `.sha256sum`), for offline QA.
+
 ## Release workflow
 
 Dispatch **Linux AppImage** on canonical Forgejo `main`. `beta` builds the exact first-parent

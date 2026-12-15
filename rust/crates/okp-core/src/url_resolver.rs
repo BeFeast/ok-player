@@ -104,6 +104,17 @@ impl OpenUrlStateView {
             placeholder: OPEN_URL_PLACEHOLDER.to_owned(),
         }
     }
+
+    /// The player's own `yt-dlp` is being installed for the first time: page
+    /// links are accepted and wait for it.
+    #[must_use]
+    pub fn preparing() -> Self {
+        Self {
+            yt_dlp_available: true,
+            yt_dlp_hint: youtube_open::youtube_support_preparing_hint(),
+            placeholder: OPEN_URL_PLACEHOLDER.to_owned(),
+        }
+    }
 }
 
 /// What opening user-supplied URL text does (from Open URL modal, paste, or drop).

@@ -291,6 +291,33 @@ impl Default for ShellUrlResolver {
     }
 }
 
+impl ShellUrlResolver {
+    /// Keep the player's own `yt-dlp` and Deno under `$XDG_DATA_HOME/ok-player`
+    /// (#1230): the AppImage bundles neither, and without them a host with no
+    /// system `yt-dlp` cannot open YouTube. `OKP_MANAGED_TOOLS=off` keeps
+    /// discovery on `PATH` only; `OKP_MANAGED_TOOLS_SOURCE` installs from a
+    /// local release folder.
+    fn enable_managed_tools(&mut self) {
+        self.enable_managed_tools_with(
+            &okp_core::managed_tools::ManagedToolsSetting::from_env(),
+            integration::user_data_home(),
+        );
+    }
+
+    fn enable_managed_tools_with(
+        &mut self,
+        setting: &okp_core::managed_tools::ManagedToolsSetting,
+        data_home: Option<PathBuf>,
+    ) {
+        let (Some(source), Some(data_home)) = (setting.release_source(), data_home) else {
+            return;
+        };
+        self.0.set_data_dir(Some(data_home.join("ok-player")));
+        self.0.set_release_source(source);
+        self.0.configure_access(false, true);
+    }
+}
+
 impl Deref for ShellUrlResolver {
     type Target = SessionUrlResolver;
 

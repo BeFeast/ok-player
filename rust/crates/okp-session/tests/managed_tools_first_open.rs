@@ -1,0 +1,302 @@
+//! The first Open URL on a fresh profile of a host without a system `yt-dlp`
+//! (#1230). The Linux AppImage bundles neither `yt-dlp` nor Deno, so the
+//! shell turns the player's own copies on; an open that arrives while they are
+//! still being installed waits for them instead of being refused.
+//!
+//! This file runs as its own process with `PATH` pointed at an empty folder,
+//! so discovery sees a host without `yt-dlp` whatever the test machine has.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use okp_core::managed_tools::{DirectoryRelease, Packaging, ReleaseSource, ToolSpec};
+use okp_core::sha256sums::sha256_hex;
+use okp_core::url_resolver::{OpenUrlPlan, UrlResolveError, UrlResolverMode};
+use okp_core::youtube_open;
+use okp_session::url_resolve::{ResolveCompletion, SessionUrlResolver};
+use okp_test_fixtures::unique_temp_dir;
+use tempfile::TempDir;
+
+const YOUTUBE: &str = "https://www.youtube.com/watch?v=fixture01";
+
+/// Point `PATH` at an empty folder once, before any test discovers a tool.
+fn host_without_yt_dlp() {
+    static EMPTY: OnceLock<TempDir> = OnceLock::new();
+    EMPTY.get_or_init(|| {
+        let dir = unique_temp_dir("okp-no-system-tools");
+        // SAFETY: every test in this process calls this first and sets the
+        // same value under the `OnceLock`; nothing reads `PATH` before it.
+        unsafe { std::env::set_var("PATH", dir.path()) };
+        dir
+    });
+}
+
+fn supported() -> bool {
+    ToolSpec::yt_dlp().is_some()
+}
+
+/// A release folder laid out as the official releases name their files:
+/// a `yt-dlp` that resolves every page to a fixed stream and logs its runs,
+/// and a Deno that only exits.
+fn release_folder(root: &Path, log: &Path) -> PathBuf {
+    let dir = root.join("release");
+    fs::create_dir_all(&dir).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--version*) echo 2026.12.15; exit 0;; esac\nprintf '{{\"title\":\"Managed fixture\",\"duration\":120,\"is_live\":false,\"url\":\"http://127.0.0.1:9/managed.mp4\"}}'\n",
+        log.display()
+    );
+    let spec = ToolSpec::yt_dlp().expect("yt-dlp release");
+    let asset = match spec.packaging {
+        Packaging::ZipDir { entry } => zip_with(entry, script.as_bytes(), 0o755),
+        _ => script.into_bytes(),
+    };
+    fs::write(
+        dir.join("SHA2-256SUMS"),
+        format!("{}  {}\n", sha256_hex(&asset), spec.asset),
+    )
+    .unwrap();
+    fs::write(dir.join(spec.asset), &asset).unwrap();
+    if let Some(deno) = ToolSpec::deno() {
+        let archive = zip_with("deno", b"#!/bin/sh\nexit 0\n", 0o755);
+        fs::write(
+            dir.join(format!("{}.sha256sum", deno.asset)),
+            format!("{}  {}\n", sha256_hex(&archive), deno.asset),
+        )
+        .unwrap();
+        fs::write(dir.join(deno.asset), archive).unwrap();
+    }
+    dir
+}
+
+fn zip_with(entry: &str, bytes: &[u8], mode: u32) -> Vec<u8> {
+    let mut buffer = io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        writer
+            .start_file(
+                entry,
+                zip::write::SimpleFileOptions::default().unix_permissions(mode),
+            )
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap();
+    }
+    buffer.into_inner()
+}
+
+/// A release that holds every download until the test opens the gate, as a
+/// slow first download does.
+struct GatedRelease {
+    inner: DirectoryRelease,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ReleaseSource for GatedRelease {
+    fn fetch(&self, base_url: &str, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let (open, changed) = &*self.gate;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = changed.wait(open).unwrap();
+        }
+        drop(open);
+        self.inner.fetch(base_url, name, limit)
+    }
+}
+
+fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+    let (open, changed) = &**gate;
+    *open.lock().unwrap() = true;
+    changed.notify_all();
+}
+
+/// The resolver as the Linux shell configures it on a fresh profile.
+fn fresh_profile(data_dir: &Path, source: Arc<dyn ReleaseSource + Send + Sync>) -> SessionUrlResolver {
+    let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+    resolver
+        .configure(UrlResolverMode::System, None, Some(5_000))
+        .unwrap();
+    resolver.set_data_dir(Some(data_dir.to_path_buf()));
+    resolver.set_release_source(source);
+    resolver.configure_access(false, true);
+    resolver
+}
+
+fn settle(resolver: &mut SessionUrlResolver, within: Duration) -> Option<ResolveCompletion> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(done) = resolver.poll() {
+            return Some(done);
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn without_the_managed_copy_a_host_without_yt_dlp_cannot_open_youtube() {
+    // Negative control: what the AppImage from main did before #1230.
+    host_without_yt_dlp();
+    let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+    resolver
+        .configure(UrlResolverMode::System, None, None)
+        .unwrap();
+    let state = resolver.open_url_state();
+    assert!(!state.yt_dlp_available, "{state:?}");
+    assert_eq!(state.yt_dlp_hint, youtube_open::youtube_support_hint(false));
+    assert!(!resolver.resolver_expected());
+    assert_eq!(
+        resolver.plan_open_url(YOUTUBE),
+        OpenUrlPlan::ToolingMissing {
+            url: YOUTUBE.to_owned(),
+            message: youtube_open::tooling_missing_notice(),
+        }
+    );
+    // The same holds when the copies are on but nowhere to install them.
+    resolver.configure_access(false, true);
+    assert!(!resolver.open_url_state().yt_dlp_available);
+}
+
+#[test]
+fn the_first_open_waits_for_the_first_install_and_then_plays() {
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-first-open");
+    let log = root.path().join("runs.log");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let data_dir = root.path().join("data");
+    let mut resolver = fresh_profile(
+        &data_dir,
+        Arc::new(GatedRelease {
+            inner: DirectoryRelease::new(release_folder(root.path(), &log)),
+            gate: Arc::clone(&gate),
+        }),
+    );
+
+    // While the download runs, Open URL accepts the page and says why.
+    assert!(resolver.installing_managed_tools());
+    assert!(resolver.discover().is_none());
+    let state = resolver.open_url_state();
+    assert!(state.yt_dlp_available, "{state:?}");
+    assert_eq!(
+        state.yt_dlp_hint,
+        youtube_open::youtube_support_preparing_hint()
+    );
+    assert_eq!(
+        resolver.plan_open_url(YOUTUBE),
+        OpenUrlPlan::PlayResolved {
+            url: YOUTUBE.to_owned()
+        }
+    );
+
+    resolver.start_when_ready(YOUTUBE.to_owned(), Some(3.0), 11);
+    assert!(resolver.is_resolving());
+    assert!(
+        settle(&mut resolver, Duration::from_millis(300)).is_none(),
+        "the open waits while the install runs"
+    );
+    assert!(!log.exists(), "nothing ran yet");
+
+    open_gate(&gate);
+    let done = settle(&mut resolver, Duration::from_secs(20)).expect("the open finishes");
+    assert_eq!(done.original_url, YOUTUBE);
+    assert_eq!(done.resume_from, Some(3.0));
+    assert_eq!(done.request_id, 11);
+    let stream = done.outcome.expect("the managed yt-dlp resolves the page");
+    assert_eq!(stream.media_url, "http://127.0.0.1:9/managed.mp4");
+    assert!(!resolver.is_resolving());
+
+    // The page resolved through the player's own copy, after its warm-up,
+    // and the install also brought the Deno it runs YouTube's JavaScript with.
+    let managed = resolver.discover().expect("the managed copy is found");
+    assert!(managed.starts_with(&data_dir), "{}", managed.display());
+    if ToolSpec::deno().is_some() {
+        let deno = resolver.managed_js_runtime().expect("deno installed");
+        assert!(deno.starts_with(&data_dir));
+    }
+    let runs = fs::read_to_string(&log).unwrap();
+    let runs: Vec<&str> = runs.lines().collect();
+    assert_eq!(runs.first().copied(), Some("--version"), "{runs:?}");
+    assert!(
+        runs.iter().any(|run| run.contains("--dump-single-json")),
+        "{runs:?}"
+    );
+    assert!(!resolver.installing_managed_tools());
+    assert_eq!(
+        resolver.open_url_state().yt_dlp_hint,
+        youtube_open::youtube_support_hint(true)
+    );
+
+    // A later open starts at once.
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 12);
+    let again = settle(&mut resolver, Duration::from_secs(10)).expect("second open");
+    assert!(again.outcome.is_ok());
+}
+
+#[test]
+fn a_failed_first_install_reports_the_missing_tool() {
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-install-fails");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    // An empty folder: every download fails, as offline.
+    let empty = root.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let mut resolver = fresh_profile(
+        &root.path().join("data"),
+        Arc::new(GatedRelease {
+            inner: DirectoryRelease::new(empty),
+            gate: Arc::clone(&gate),
+        }),
+    );
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 5);
+    assert!(resolver.is_resolving());
+    open_gate(&gate);
+    let done = settle(&mut resolver, Duration::from_secs(10)).expect("the open ends");
+    assert_eq!(done.request_id, 5);
+    assert!(
+        matches!(done.outcome, Err(UrlResolveError::ToolMissing)),
+        "{:?}",
+        done.outcome.err()
+    );
+    assert!(!resolver.is_resolving());
+    assert!(!resolver.open_url_state().yt_dlp_available);
+}
+
+#[test]
+fn a_canceled_wait_never_starts_a_run() {
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-wait-cancel");
+    let log = root.path().join("runs.log");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut resolver = fresh_profile(
+        &root.path().join("data"),
+        Arc::new(GatedRelease {
+            inner: DirectoryRelease::new(release_folder(root.path(), &log)),
+            gate: Arc::clone(&gate),
+        }),
+    );
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 1);
+    resolver.cancel();
+    assert!(!resolver.is_resolving());
+    open_gate(&gate);
+    resolver.wait_for_managed_update();
+    assert!(resolver.poll().is_none());
+    let runs = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !runs.contains("--dump-single-json"),
+        "a canceled open never resolves: {runs}"
+    );
+}
