@@ -12,6 +12,7 @@ pub mod candidate_lock;
 pub mod chapter_math;
 pub mod clip_export;
 pub mod companion_window;
+pub mod extractor_error;
 pub mod fedora_acceptance;
 pub mod feedback;
 pub mod focus_trace;
