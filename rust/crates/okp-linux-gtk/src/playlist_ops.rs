@@ -1,4 +1,5 @@
 use super::*;
+use okp_core::url_resolver::youtube_playlist::{self, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::url_start::{UrlStart, split_start_time};
 use okp_session::history::EngineReport;
@@ -259,7 +260,13 @@ fn open_url_with_intent(
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
 ) {
-    if load_media_url_source(state, &url, intent) {
+    let mut url = url;
+    let page = PlaylistPage::parse(&url.url);
+    let arm_replay = arm_replay && page.is_none();
+    if let Some(page) = page {
+        url.url = page.into_url();
+    }
+    if load_media_url_source(state, &url, intent, None) {
         follow_open(state, PlaylistItem::Url(url.url.clone()));
         if arm_replay {
             arm_replay_cache_candidate(state, url.url);
@@ -638,6 +645,7 @@ fn load_media_url_source(
     state: &Rc<RefCell<PlayerState>>,
     split: &UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
+    playlist_request_id: Option<u64>,
 ) -> bool {
     let url = &split.url;
     if !is_media_url(url) {
@@ -658,12 +666,17 @@ fn load_media_url_source(
     if resolves {
         remember_opened_url_source(state, url.clone(), start, split.start, intent);
         let mut state = state.borrow_mut();
-        if let Some(mpv) = &state.mpv {
+        if playlist_request_id.is_none()
+            && let Some(mpv) = &state.mpv
+        {
             let _ = mpv.stop_sync();
         }
         let options = configured_raw_mpv_options(&state.settings);
         state.url_resolver.set_mpv_options(options);
-        state.url_resolver.start_when_ready(url.clone(), None, 0);
+        let request_id = playlist_request_id.unwrap_or(state.source_generation);
+        state
+            .url_resolver
+            .start_when_ready(url.clone(), None, request_id);
         return true;
     }
 
@@ -694,10 +707,75 @@ fn load_media_url_source(
     true
 }
 
-pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) {
-    let Some(completion) = state.borrow_mut().url_resolver.poll() else {
-        return;
+/// Replace only the page at the cursor. Opening the track via Open URL
+/// again would reset Up Next and discard the rest of the playlist.
+fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, request_id: u64) {
+    let PlaylistItem::Url(url) = item else { return };
+    let (subtitles, tracks, start) = {
+        let mut player = state.borrow_mut();
+        let start = player
+            .pending_resume
+            .filter(|resume| resume.target.origin == launch_args::ResumeOrigin::ExplicitLaunch)
+            .map(|resume| resume.target.seconds);
+        (
+            std::mem::take(&mut player.pending_subtitles),
+            player.pending_launch_tracks.take(),
+            start,
+        )
     };
+    let split = UrlStart { url, start };
+    if load_media_url_source(state, &split, open_intent(true), Some(request_id)) {
+        let mut player = state.borrow_mut();
+        player.pending_subtitles = subtitles;
+        player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
+            source_generation: player.source_generation,
+            ..tracks
+        });
+    }
+}
+
+pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    let completion = state.borrow_mut().url_resolver.poll();
+    let playlist = state.borrow_mut().url_resolver.take_playlist();
+    if let Some(outcome) = playlist {
+        let page = state.borrow().current_url.clone()?;
+        let request_id = state.borrow().source_generation;
+        let mut notice = None;
+        let first = outcome.and_then(|playlist| {
+            if playlist.truncated {
+                notice = Some(format!(
+                    "Only the first {} playlist entries were read.",
+                    youtube_playlist::MAX_ENTRIES
+                ));
+            }
+            state
+                .borrow_mut()
+                .playlist
+                .expand_playlist(playlist.entries, request_id)
+                .ok_or_else(|| UrlResolveError::Failed {
+                    detail: "Could not add the YouTube playlist to the queue.".to_owned(),
+                })
+        });
+        match first {
+            Ok(item) => open_playlist_track(state, item, request_id),
+            Err(error) => fail_url_resolution(state, page, youtube_playlist::diagnose(&error)),
+        }
+        return notice;
+    }
+    let completion = completion?;
+    if matches!(
+        completion.outcome,
+        Err(UrlResolveError::NotPlayableMedia { .. })
+    ) {
+        let next = state
+            .borrow_mut()
+            .playlist
+            .skip_unavailable_start(completion.request_id);
+        if let Some(item) = next {
+            open_playlist_track(state, item, completion.request_id);
+            return None;
+        }
+    }
     let url = completion.original_url;
     let load = match completion.outcome {
         Ok(resolved) => {
@@ -722,7 +800,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) {
         }
         Err(error) => {
             fail_url_resolution(state, url, url_resolver::diagnose_resolve_error(&error));
-            return;
+            return None;
         }
     };
     if let Some(Err(error)) = load {
@@ -734,6 +812,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) {
             )),
         );
     }
+    None
 }
 
 fn fail_url_resolution(
@@ -919,11 +998,16 @@ pub(crate) fn load_playlist_item(
     let loaded = match item {
         PlaylistItem::Local(path) => load_media_path_source(state, path, save_previous),
         PlaylistItem::Url(url) => {
-            let split = split_start_time(&url);
-            let loaded = load_media_url_source(state, &split, open_intent(save_previous));
+            let mut split = split_start_time(&url);
+            let page = PlaylistPage::parse(&split.url);
+            let arm_replay = page.is_none() && state.borrow().replay_on_reach.contains(&url);
+            if let Some(page) = page {
+                split.url = page.into_url();
+            }
+            let loaded = load_media_url_source(state, &split, open_intent(save_previous), None);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
-            if loaded && state.borrow().replay_on_reach.contains(&url) {
+            if loaded && arm_replay {
                 arm_replay_cache_candidate(state, split.url);
             }
             loaded

@@ -4,6 +4,8 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod youtube_playlist;
+
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
 }
@@ -2010,7 +2012,8 @@ fn mpris_tracklist_metadata_uses_current_track_id() {
         ..PlayerState::default()
     };
 
-    let tracks = mpris_tracklist_from_state(&state, Some(42_000_000));
+    let (tracks, current) = mpris_tracklist_from_state(&state, Some(42_000_000));
+    assert_eq!(current, Some(tracks[1].id.clone()));
 
     assert_eq!(tracks.len(), 3);
     assert_eq!(tracks[1].title, "Episode Two Curated");

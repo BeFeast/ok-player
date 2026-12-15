@@ -2160,6 +2160,7 @@ struct SidePanelSnapshot {
     current_url: Option<String>,
     current_title: Option<String>,
     playlist: Vec<PlaylistItem>,
+    titled_queue: Option<okp_session::queue::QueueView>,
     queue_current: Option<usize>,
     queue_next: Option<usize>,
     // Embedded chapters as mpv reports them, for the thumbnail cache warm-up.
