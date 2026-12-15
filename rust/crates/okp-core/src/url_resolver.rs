@@ -650,7 +650,7 @@ fn run_yt_dlp(
         }
     }
 
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = crate::process_spawn::spawn(&mut command).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             UrlResolveError::ToolMissing
         } else {

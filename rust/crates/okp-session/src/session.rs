@@ -6386,13 +6386,51 @@ mod tests {
             }
         }
 
+        /// The fake records each invocation's arguments in
+        /// [`fake_invocations`] before it runs `script`, so a failed wait can
+        /// tell whether the executable started at all.
         fn write_fake_yt_dlp(dir: &Path, script: &str) -> String {
             let path = dir.join("fake-yt-dlp");
-            fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write fake yt-dlp");
+            let invocations = dir.join(FAKE_INVOCATIONS);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\n",
+                    invocations.display()
+                ),
+            )
+            .expect("write fake yt-dlp");
             let mut perms = fs::metadata(&path).expect("metadata").permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&path, perms).expect("chmod");
             path.to_string_lossy().into_owned()
+        }
+
+        const FAKE_INVOCATIONS: &str = "fake-yt-dlp.invocations";
+
+        fn fake_invocations(dir: &Path) -> String {
+            fs::read_to_string(dir.join(FAKE_INVOCATIONS))
+                .unwrap_or_else(|_| "<the fake yt-dlp never started>".to_owned())
+        }
+
+        /// Wait until the resolver hands a stream to the engine. On a timeout
+        /// panic with what the resolver did instead (#1220): the session
+        /// status, its status surface (a failure card names the resolver
+        /// error) and the fake's invocations.
+        fn wait_for_resolved_open(session: &Session, engine: &FakeState, dir: &Path) {
+            if wait_for(|| !lock(&engine.resolved_opens).is_empty()) {
+                return;
+            }
+            let snapshot = session.snapshot();
+            let surface = session.query(&Query::StatusSurface {});
+            panic!(
+                "the engine received no resolved stream within the wait\n\
+                 status: {:?}\nsource: {:?}\nstatus surface: {surface:?}\n\
+                 fake yt-dlp invocations:\n{}",
+                snapshot.status,
+                snapshot.source.as_ref().map(|source| &source.location),
+                fake_invocations(dir),
+            );
         }
 
         fn open_url_cmd(url: &str) -> Command {
@@ -6700,7 +6738,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 "the in-flight prefetch reports its phase on adoption"
             );
             fs::write(tmp.path().join("release"), "").unwrap();
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let opens = lock(&engine.resolved_opens);
             assert_eq!(opens[0].0.title.as_deref(), Some("Prefetched"));
             assert_eq!(opens[0].1, Some(12.0));
@@ -6735,7 +6773,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 DispatchResult::Accepted { .. }
             ));
 
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let resolved_opens = lock(&engine.resolved_opens).clone();
             assert_eq!(resolved_opens.len(), 1);
             assert_eq!(
@@ -6824,7 +6862,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             engine.publish_for_loads(
                 |obs| {
                     obs.playback.duration = Some(60.0);
@@ -6901,7 +6939,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 origin: LinkOrigin::LaunchServices,
             });
             assert!(wait_for(|| runs() == 2), "a fresh resolve ran");
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             assert!(!failed(), "the old card is gone");
 
             // And once more through a plain open: never deduplicated. The
@@ -7134,7 +7172,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 session.dispatch(&open_url_cmd(story)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let resolved = lock(&engine.resolved_opens)[0].0.clone();
             assert_eq!(resolved.original_url, story);
             assert_eq!(resolved.media_url, "http://127.0.0.1:9005/story.mp4");
@@ -7331,7 +7369,7 @@ exit 1"#,
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let poster = okp_core::url_poster::url_poster_path(&cache, original);
             assert!(wait_for(|| poster.is_file()), "{}", poster.display());
             let bytes = fs::read(&poster).expect("poster");
@@ -7364,7 +7402,7 @@ exit 1"#,
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             thread::sleep(Duration::from_millis(300));
             assert_eq!(hits.load(Ordering::SeqCst), 0);
             assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
@@ -7567,7 +7605,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             engine.publish_for_loads(
                 |obs| {
                     obs.playback.duration = Some(45.0);
