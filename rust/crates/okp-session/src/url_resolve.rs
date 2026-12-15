@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::managed_tools::{self, GithubRelease, ManagedTool, ReleaseSource, ToolSpec};
 use okp_core::resolved_stream_cache::{self, ResolvedStreamCache};
+use okp_core::url_resolver::youtube_playlist::{FlatPlaylist, PlaylistPage};
 use okp_core::url_resolver::{
     self, DEFAULT_RESOLVE_TIMEOUT_MS, OpenUrlPlan, OpenUrlStateView, ResolveControl,
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
@@ -136,6 +137,11 @@ pub(crate) enum UrlOpenUpdate {
     Step(TimedUrlStep),
     DirectUnavailable(TimedUrlStep),
     Title(String),
+    Playlist {
+        request_id: u64,
+        resume_from: Option<f64>,
+        outcome: Result<FlatPlaylist, UrlResolveError>,
+    },
 }
 
 struct WorkerResult {
@@ -641,6 +647,68 @@ impl SessionUrlResolver {
         })
     }
 
+    /// Expand a page before starting a normal single-video open. The mailbox
+    /// belongs to this open only: cancel_active drops it even if the worker
+    /// finished just as another source replaced the playlist.
+    fn start_playlist(
+        &mut self,
+        executable: PathBuf,
+        page: PlaylistPage,
+        resume_from: Option<f64>,
+        request_id: u64,
+    ) {
+        self.cancel();
+        let control = Arc::new(ResolveControl::new());
+        self.active = Some(ActiveResolution {
+            generation: self.generation,
+            control: Arc::clone(&control),
+        });
+        let updates = Arc::clone(&self.updates);
+        let notify = Arc::clone(&self.notify);
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
+        let update = move |outcome| UrlOpenUpdate::Playlist {
+            request_id,
+            resume_from,
+            outcome,
+        };
+        let step = TimedUrlStep::new(
+            request_id,
+            UrlOpenStep::Resolve {
+                access: AccessStep::Default,
+            },
+            None,
+        );
+        publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
+        let worker = thread::Builder::new()
+            .name("okp-youtube-playlist".to_owned())
+            .spawn(move || {
+                let outcome = page.extract(&executable, timeout, &control);
+                if !control.is_cancelled() {
+                    publish_update(&updates, update(outcome), &notify);
+                }
+            });
+        if let Err(error) = worker {
+            let error = UrlResolveError::Failed {
+                detail: format!("Could not start playlist lookup: {error}"),
+            };
+            publish_update(&self.updates, update(Err(error)), &self.notify);
+        }
+    }
+
+    /// Collect a playlist expansion in a shell that owns its player and does
+    /// not present the session's progress steps. The shell commits the queue
+    /// and opens the first entry through the usual single-stream path.
+    pub fn take_playlist(&mut self) -> Option<Result<FlatPlaylist, UrlResolveError>> {
+        self.take_open_updates().into_iter().find_map(|update| {
+            if let UrlOpenUpdate::Playlist { outcome, .. } = update {
+                self.active = None;
+                Some(outcome)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Start resolving `original_url` on a dedicated worker thread. Cancels any
     /// previous in-flight resolution first.
     pub fn start(
@@ -650,6 +718,12 @@ impl SessionUrlResolver {
         resume_from: Option<f64>,
         request_id: u64,
     ) {
+        // Both an immediately available extractor and a just-completed
+        // managed install enter here. A watch URL with a list stays single.
+        if let Some(page) = PlaylistPage::parse(&original_url) {
+            self.start_playlist(executable, page, resume_from, request_id);
+            return;
+        }
         self.cancel_active();
         okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
