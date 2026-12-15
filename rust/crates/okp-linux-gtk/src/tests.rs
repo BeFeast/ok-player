@@ -3410,6 +3410,58 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
 }
 
 #[test]
+fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
+    use okp_core::managed_tools::{ManagedToolsSetting, ToolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    // The Open URL smoke exercises window startup with a fresh data home.
+    let Some(spec) = ToolSpec::yt_dlp() else {
+        return;
+    };
+    let root = unique_temp_dir("okp-gtk-managed-tools");
+    let release = root.path().join("release");
+    fs::create_dir_all(&release).unwrap();
+    let script = b"#!/bin/sh\necho 2026.12.15\n";
+    fs::write(
+        release.join("SHA2-256SUMS"),
+        format!(
+            "{}  {}\n",
+            okp_core::sha256sums::sha256_hex(script),
+            spec.asset
+        ),
+    )
+    .unwrap();
+    fs::write(release.join(spec.asset), script).unwrap();
+
+    // Off: discovery stays on PATH, nothing is installed (the negative control).
+    let off_home = root.path().join("off");
+    let mut off = ShellUrlResolver::default();
+    off.enable_managed_tools_with(&ManagedToolsSetting::Off, Some(off_home.clone()));
+    assert!(off.managed_executable().is_none());
+    assert!(!off.installing_managed_tools());
+    assert!(!off_home.exists());
+
+    let data_home = root.path().join("data");
+    let mut resolver = ShellUrlResolver::default();
+    resolver.enable_managed_tools_with(
+        &ManagedToolsSetting::Directory(release),
+        Some(data_home.clone()),
+    );
+    let expected = data_home.join("ok-player/tools/yt-dlp/yt-dlp");
+    assert_eq!(resolver.managed_executable(), Some(expected.as_path()));
+    resolver.wait_for_managed_update();
+    assert_eq!(resolver.discover(), Some(expected.clone()));
+    let mode = fs::metadata(&expected).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let open_url = resolver.open_url_state();
+    assert!(open_url.yt_dlp_available);
+    assert_eq!(
+        open_url.yt_dlp_hint,
+        youtube_open::youtube_support_hint(true)
+    );
+}
+
+#[test]
 fn youtube_resolver_probe_mirrors_a_path_lookup() {
     // The Open URL surface gates page URLs on the session resolver's probe, so on Linux it must
     // agree with a direct PATH lookup for the named resolver and never panic when it is absent.

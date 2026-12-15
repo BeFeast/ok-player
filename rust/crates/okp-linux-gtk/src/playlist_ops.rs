@@ -645,16 +645,17 @@ fn load_media_url_source(
     }
     let source = PlaylistItem::Url(url.clone());
     let start = prepare_history_open_at(state, &source, split.start);
-    let (has_engine, executable) = {
+    let (has_engine, resolves) = {
         let state = state.borrow();
         let has_engine = state.mpv.is_some();
-        let executable = (has_engine && url_resolver::needs_yt_dlp(url))
-            .then(|| state.url_resolver.discover())
-            .flatten();
-        (has_engine, executable)
+        // A fresh profile's first own yt-dlp may still be installing: the
+        // resolver then waits for it rather than refusing the page (#1230).
+        let resolves =
+            has_engine && url_resolver::needs_yt_dlp(url) && state.url_resolver.resolver_expected();
+        (has_engine, resolves)
     };
 
-    if let Some(executable) = executable {
+    if resolves {
         remember_opened_url_source(state, url.clone(), start, split.start, intent);
         let mut state = state.borrow_mut();
         if let Some(mpv) = &state.mpv {
@@ -662,7 +663,7 @@ fn load_media_url_source(
         }
         let options = configured_raw_mpv_options(&state.settings);
         state.url_resolver.set_mpv_options(options);
-        state.url_resolver.start(executable, url.clone(), None, 0);
+        state.url_resolver.start_when_ready(url.clone(), None, 0);
         return true;
     }
 

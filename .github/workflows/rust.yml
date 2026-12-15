@@ -24,6 +24,11 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     runs-on: ubuntu-latest
+    env:
+      # The smokes launch the player many times with fresh profiles: keep it
+      # from downloading its own yt-dlp and Deno on each launch. The Open URL
+      # smoke turns the copy on with a local release for its own case (#1230).
+      OKP_MANAGED_TOOLS: "off"
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
