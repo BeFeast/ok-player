@@ -523,21 +523,48 @@ struct LiveEvents {
 
 impl LiveEvents {
     fn tcp(&self) -> &TcpStream {
-        match self.socket.get_ref() {
-            tungstenite::stream::MaybeTlsStream::Rustls(stream) => &stream.sock,
-            tungstenite::stream::MaybeTlsStream::Plain(stream) => stream,
-            _ => unreachable!("only plain and rustls sockets are opened"),
-        }
+        live_tcp(&self.socket)
+    }
+}
+
+fn live_tcp(socket: &LiveSocket) -> &TcpStream {
+    match socket.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => &stream.sock,
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => stream,
+        _ => unreachable!("only plain and rustls sockets are opened"),
     }
 }
 
 impl KaraokeEventStream for LiveEvents {
     fn next_text(&mut self, wait: Duration) -> Result<Option<String>, TransportError> {
-        use tungstenite::{Error, Message};
-        self.tcp()
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+        next_live_text(&mut self.socket, wait, |socket, timeout| {
+            live_tcp(socket).set_read_timeout(Some(timeout))
+        })
+    }
+}
+
+/// Read the next frame of `socket` within `wait`. `set_timeout` bounds each blocking read.
+///
+/// A signal delivered to the process (for example `SIGCHLD` from a child that exits) makes a
+/// blocking socket read with a timeout fail with `EINTR` even under `SA_RESTART`. That is not a
+/// broken channel: the read is retried with the time that is left, and a deadline reached
+/// while retrying reports a quiet socket.
+fn next_live_text<S, F>(
+    socket: &mut tungstenite::WebSocket<S>,
+    wait: Duration,
+    mut set_timeout: F,
+) -> Result<Option<String>, TransportError>
+where
+    S: Read + Write,
+    F: FnMut(&tungstenite::WebSocket<S>, Duration) -> io::Result<()>,
+{
+    use tungstenite::{Error, Message};
+    let deadline = Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        set_timeout(socket, remaining.max(Duration::from_millis(1)))
             .map_err(|error| TransportError::Network(error.to_string()))?;
-        match self.socket.read() {
+        return match socket.read() {
             Ok(Message::Text(text)) => Ok(Some(text.as_str().to_owned())),
             // Not part of the service's vocabulary: the caller treats it as a mismatch.
             Ok(Message::Binary(_)) => Ok(Some(String::new())),
@@ -545,13 +572,20 @@ impl KaraokeEventStream for LiveEvents {
             Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => Err(
                 TransportError::Network("the service closed the live progress socket".to_owned()),
             ),
+            Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    Ok(None)
+                } else {
+                    continue;
+                }
+            }
             Err(Error::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
                 Ok(None)
             }
             Err(error) => Err(TransportError::Network(error.to_string())),
-        }
+        };
     }
 }
 
@@ -2212,6 +2246,139 @@ mod tests {
             "cancel returned promptly"
         );
         server.join().unwrap();
+    }
+
+    /// A scripted byte stream: each read pops one step, writes are discarded.
+    struct ScriptedStream {
+        steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        pending: Vec<u8>,
+        /// Returned once the script is exhausted (a quiet socket by default).
+        idle: ErrorKind,
+        idle_delay: Duration,
+    }
+
+    impl ScriptedStream {
+        fn new(steps: Vec<io::Result<Vec<u8>>>, idle: ErrorKind, idle_delay: Duration) -> Self {
+            Self {
+                steps: steps.into(),
+                pending: Vec::new(),
+                idle,
+                idle_delay,
+            }
+        }
+    }
+
+    impl Read for ScriptedStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pending.is_empty() {
+                match self.steps.pop_front() {
+                    Some(Ok(bytes)) => self.pending = bytes,
+                    Some(Err(error)) => return Err(error),
+                    None => {
+                        std::thread::sleep(self.idle_delay);
+                        return Err(io::Error::from(self.idle));
+                    }
+                }
+            }
+            let len = buf.len().min(self.pending.len());
+            buf[..len].copy_from_slice(&self.pending[..len]);
+            self.pending.drain(..len);
+            Ok(len)
+        }
+    }
+
+    impl Write for ScriptedStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn eintr() -> io::Result<Vec<u8>> {
+        Err(io::Error::from(ErrorKind::Interrupted))
+    }
+
+    /// An unmasked server text frame.
+    fn text_frame(text: &str) -> Vec<u8> {
+        assert!(text.len() < 126);
+        let mut frame = vec![0x81, text.len() as u8];
+        frame.extend_from_slice(text.as_bytes());
+        frame
+    }
+
+    fn client_socket(stream: ScriptedStream) -> tungstenite::WebSocket<ScriptedStream> {
+        tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None)
+    }
+
+    #[test]
+    fn live_text_retries_interrupted_reads_and_keeps_the_frame_intact() {
+        let frame = text_frame(r#"{"type":"heartbeat","job_id":7}"#);
+        let (head, rest) = frame.split_at(3);
+        let mut socket = client_socket(ScriptedStream::new(
+            vec![
+                eintr(),
+                eintr(),
+                Ok(head.to_vec()),
+                eintr(),
+                Ok(rest.to_vec()),
+            ],
+            ErrorKind::WouldBlock,
+            Duration::ZERO,
+        ));
+        let wait = Duration::from_secs(5);
+        let mut timeouts = Vec::new();
+        let text = next_live_text(&mut socket, wait, |_, timeout| {
+            timeouts.push(timeout);
+            Ok(())
+        });
+        assert_eq!(
+            text,
+            Ok(Some(r#"{"type":"heartbeat","job_id":7}"#.to_owned()))
+        );
+        // One bounded read per attempt, each within what is left of `wait`.
+        assert_eq!(timeouts.len(), 4, "{timeouts:?}");
+        assert!(timeouts.iter().all(|timeout| *timeout <= wait));
+        assert!(timeouts.windows(2).all(|pair| pair[1] <= pair[0]));
+
+        // The stream is still usable after the retries.
+        socket.get_mut().steps.push_back(Ok(text_frame("next")));
+        assert_eq!(
+            next_live_text(&mut socket, wait, |_, _| Ok(())),
+            Ok(Some("next".to_owned()))
+        );
+    }
+
+    #[test]
+    fn live_text_interrupted_until_the_deadline_reports_a_quiet_socket() {
+        let mut socket = client_socket(ScriptedStream::new(
+            Vec::new(),
+            ErrorKind::Interrupted,
+            Duration::from_millis(5),
+        ));
+        let wait = Duration::from_millis(120);
+        let started = Instant::now();
+        let mut attempts = 0;
+        assert_eq!(
+            next_live_text(&mut socket, wait, |_, timeout| {
+                attempts += 1;
+                assert!(timeout <= wait);
+                Ok(())
+            }),
+            Ok(None)
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= wait, "retried until the deadline: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(attempts > 1, "{attempts}");
+
+        // A real failure still surfaces.
+        socket.get_mut().idle = ErrorKind::ConnectionReset;
+        assert!(matches!(
+            next_live_text(&mut socket, wait, |_, _| Ok(())),
+            Err(TransportError::Network(_))
+        ));
     }
 
     #[test]
