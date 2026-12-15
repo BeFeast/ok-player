@@ -241,13 +241,13 @@ pub(crate) fn update_mpris_snapshot(
     state: &PlayerState,
     playback: Option<PlaybackState>,
 ) {
-    let next = mpris_snapshot_from_state(state, playback);
+    let mut next = mpris_snapshot_from_state(state, playback);
     let (invalidated, tracklist_invalidated, tracklist_replaced, seeked_position) =
         if let Ok(mut snapshot) = snapshot.lock() {
             let invalidated = mpris_invalidated_properties(&snapshot, &next);
             let tracklist_invalidated = mpris_tracklist_invalidated_properties(&snapshot, &next);
             let tracklist_replaced = mpris_tracklist_replaced_signal(&snapshot, &next);
-            let seeked_position = mpris_seeked_position(&snapshot, &next);
+            let seeked_position = mpris_track_transition_seek(&snapshot, &mut next);
             *snapshot = next;
             (
                 invalidated,
@@ -360,6 +360,20 @@ pub(crate) fn mpris_invalidated_properties(
     }
 
     properties
+}
+
+pub(crate) fn mpris_track_transition_seek(
+    previous: &MprisSnapshot,
+    next: &mut MprisSnapshot,
+) -> Option<i64> {
+    let track_changed = previous.has_media
+        && next.has_media
+        && (previous.track_id != next.track_id || previous.uri != next.uri);
+    if track_changed {
+        next.position_us = 0;
+        return Some(0);
+    }
+    mpris_seeked_position(previous, next)
 }
 
 pub(crate) fn mpris_seeked_position(previous: &MprisSnapshot, next: &MprisSnapshot) -> Option<i64> {

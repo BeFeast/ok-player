@@ -293,3 +293,122 @@ fn playlist_metadata_timeout_never_falls_back_to_playing_the_page() {
     assert!(lock(&engine.resolved_opens).is_empty());
     assert!(engine.forwarded().is_empty());
 }
+
+#[test]
+fn queue_prefetch_starts_for_the_next_track_while_the_current_one_plays() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--flat-playlist*) echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"}]}' ;;
+  *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let second = "https://www.youtube.com/watch?v=fixture0002";
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(
+        wait_for(|| session.test_prefetching_url(second)),
+        "the next watch URL should prefetch during playback"
+    );
+}
+
+#[test]
+fn jump_while_prefetching_retargets_the_upcoming_resolve() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--flat-playlist*)
+    echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"},{"id":"fixture0003"}]}' ;;
+  *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let second = "https://www.youtube.com/watch?v=fixture0002";
+    let third = "https://www.youtube.com/watch?v=fixture0003";
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(wait_for(|| session.test_prefetching_url(second)));
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 2 },
+    });
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    assert!(
+        wait_for(|| !session.test_prefetching_url(second)),
+        "stale prefetch for the skipped entry must be cancelled"
+    );
+    assert_eq!(session.snapshot().source.unwrap().location, third);
+    assert!(!session.test_prefetching_url(third), "last item has no follow-up prefetch");
+}
+
+#[test]
+fn manual_next_adopts_the_queue_prefetch_instead_of_starting_a_second_resolve() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+  *--flat-playlist*) echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"}]}' ;;
+  *fixture0002*)
+    while [ ! -f release ]; do sleep 0.02; done
+    echo '{"title":"Second","url":"http://127.0.0.1:9/second.mp4"}' ;;
+  *--no-playlist*) echo '{"title":"First","url":"http://127.0.0.1:9/first.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let calls = tmp.path().join("calls");
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(wait_for(|| calls.is_file() && fs::read_to_string(&calls).unwrap().contains("fixture0002")));
+    fs::write(tmp.path().join("release"), "").unwrap();
+    let resolves_before = fs::read_to_string(&calls).unwrap().lines().count();
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Next {},
+    });
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    let resolves_after = fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(
+        resolves_after,
+        resolves_before,
+        "Next should adopt the in-flight queue prefetch"
+    );
+}
+
+#[test]
+fn single_watch_link_with_list_does_not_prefetch_another_track() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--no-playlist*) echo '{"title":"Single","url":"http://127.0.0.1:9/item.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let video = "https://music.youtube.com/watch?v=fixture0001&list=PLfixture0001";
+    session.dispatch(&open_url_cmd(video));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(!session.test_prefetching_url("https://www.youtube.com/watch?v=fixture0002"));
+}

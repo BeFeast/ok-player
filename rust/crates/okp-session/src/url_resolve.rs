@@ -531,7 +531,9 @@ impl SessionUrlResolver {
     /// never prompts for authentication or touches playback.
     pub fn prefetch(&mut self, url: Option<&str>) {
         let candidate = url.map(str::trim).filter(|url| {
-            !self.private && !self.is_resolving() && youtube_access::youtube_video_id(url).is_some()
+            !self.private
+                && youtube_access::youtube_video_id(url).is_some()
+                && !self.resolution_blocks_prefetch(url)
         });
         if self.prefetch.as_ref().is_some_and(|prefetch| {
             candidate == Some(prefetch.url.as_str())
@@ -594,6 +596,40 @@ impl SessionUrlResolver {
         if let Some(prefetch) = self.prefetch.take() {
             prefetch.control.cancel();
         }
+    }
+
+    /// Prefetch is otherwise independent of the active open, except while that
+    /// same watch URL is still being resolved.
+    fn resolution_blocks_prefetch(&self, url: &str) -> bool {
+        if !self.is_resolving() {
+            return false;
+        }
+        self.resolution_target_url()
+            .is_some_and(|active| urls_match_for_prefetch(active, url))
+    }
+
+    fn resolution_target_url(&self) -> Option<&str> {
+        if let Some(pending) = &self.pending {
+            return Some(pending.job.original_url.as_str());
+        }
+        if let Some(waiting) = &self.awaiting_tools {
+            return Some(waiting.original_url.as_str());
+        }
+        if let Some(ready) = &self.ready {
+            return Some(ready.original_url.as_str());
+        }
+        if let Some(failure) = &self.extractor_failure {
+            return Some(failure.original_url.as_str());
+        }
+        self.served.as_ref().map(|served| served.original_url.as_str())
+    }
+
+    /// True while a speculative resolve is in flight for `url`.
+    #[cfg(test)]
+    pub(crate) fn prefetching_url(&self, url: &str) -> bool {
+        self.prefetch.as_ref().is_some_and(|prefetch| {
+            urls_match_for_prefetch(prefetch.url.as_str(), url)
+        })
     }
 
     /// Start resolving `original_url` with the `yt-dlp` discovery finds, or,
@@ -1553,6 +1589,10 @@ impl Drop for SessionUrlResolver {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+fn urls_match_for_prefetch(left: &str, right: &str) -> bool {
+    okp_core::url_start::url_identity(left) == okp_core::url_start::url_identity(right)
 }
 
 #[cfg(all(test, unix))]

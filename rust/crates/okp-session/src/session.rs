@@ -61,6 +61,7 @@ use crate::lyrics::SessionLyrics;
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
 use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
+use crate::queue_prefetch;
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
     EventBatch, KaraokeAction, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply,
@@ -2390,6 +2391,7 @@ impl State {
             self.add_pending_subtitles(engine);
         }
         self.advance_playlist(engine);
+        self.sync_queue_prefetch();
         let current = self.project(&observation);
         let video_signal = if current.video.is_some()
             && matches!(current.status, Status::Playing | Status::Paused)
@@ -4171,10 +4173,30 @@ impl State {
             self.queue.push(Event::Notice {
                 text: status::saved_playlist_notice(count),
             });
-        } else if let Some(text) = status::playlist_notice(action, &result) {
+        } else         if let Some(text) = status::playlist_notice(action, &result) {
             self.queue.push(Event::Notice { text });
         }
+        self.sync_queue_prefetch();
         result
+    }
+
+    /// Speculatively resolve the next queued YouTube watch URL while the
+    /// current item plays, so manual Next and EOF advance reuse the dialog prefetch path.
+    fn sync_queue_prefetch(&mut self) {
+        let core = self.machine.machine();
+        let upcoming = queue_prefetch::upcoming_youtube_watch_url(
+            core.status(),
+            self.playlist.list(),
+            core.snapshot().source.as_ref(),
+        );
+        let candidate = upcoming.as_deref().and_then(|url| {
+            if self.history.is_private() {
+                return None;
+            }
+            let format = self.url_resolver.replay_format_for(url)?;
+            (!self.replay_cache.can_replay(url, format.as_deref())).then_some(url)
+        });
+        self.url_resolver.prefetch(candidate);
     }
 
     /// Open an item the playlist chose, as an `open` command would.
@@ -4837,6 +4859,13 @@ fn split_url_start(command: &Command) -> Option<Command> {
         audio_track: *audio_track,
         subtitle_track: *subtitle_track,
     })
+}
+
+#[cfg(test)]
+impl Session {
+    pub(crate) fn test_prefetching_url(&self, url: &str) -> bool {
+        lock(&self.shared.state).url_resolver.prefetching_url(url)
+    }
 }
 
 #[cfg(test)]

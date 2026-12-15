@@ -2119,6 +2119,32 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
 }
 
 #[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=first".to_owned()),
+        track_id: glib::variant::OwnedObjectPath::try_from("/ok_player/queue/0")
+            .unwrap(),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=second".to_owned()),
+        track_id: glib::variant::OwnedObjectPath::try_from("/ok_player/queue/1")
+            .unwrap(),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
 fn mpris_volume_setter_maps_to_mpv_percent_range() {
     assert_eq!(mpris_volume_to_mpv_percent(0.0), Some(0.0));
     assert_eq!(mpris_volume_to_mpv_percent(0.42), Some(42.0));
