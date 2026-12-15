@@ -241,7 +241,7 @@ pub(crate) fn update_mpris_snapshot(
     state: &PlayerState,
     playback: Option<PlaybackState>,
 ) {
-    let next = mpris_snapshot_from_state(state, playback);
+    let mut next = mpris_snapshot_from_state(state, playback);
     let (invalidated, tracklist_invalidated, tracklist_replaced, seeked_position) =
         if let Ok(mut snapshot) = snapshot.lock() {
             let invalidated = mpris_invalidated_properties(&snapshot, &next);
