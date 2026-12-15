@@ -30,7 +30,7 @@ pub mod playlist;
 mod presentation;
 pub mod protocol;
 pub mod queue;
-mod queue_prefetch;
+pub mod queue_prefetch;
 pub mod reconcile;
 pub mod replay_cache;
 pub mod save_video;

@@ -362,13 +362,18 @@ pub(crate) fn mpris_invalidated_properties(
     properties
 }
 
+/// Reset the reported position to 0 when another source starts, so a
+/// controller never shows the previous track's last position on the new one.
+/// Keyed on the media identity (source generation and URI), not the tracklist
+/// id: an Up Next edit above the playing item renumbers its id mid-track and
+/// must not report `Seeked(0)` (#1242).
 pub(crate) fn mpris_track_transition_seek(
     previous: &MprisSnapshot,
     next: &mut MprisSnapshot,
 ) -> Option<i64> {
     let track_changed = previous.has_media
         && next.has_media
-        && (previous.track_id != next.track_id || previous.uri != next.uri);
+        && (previous.source_generation != next.source_generation || previous.uri != next.uri);
     if track_changed {
         next.position_us = 0;
         return Some(0);
@@ -446,6 +451,7 @@ pub(crate) fn mpris_snapshot_from_state(
         shuffle: state.playlist.list().shuffle(),
         can_go_next: state.playlist.list().len() > 1,
         can_go_previous: state.playlist.list().len() > 1,
+        source_generation: state.source_generation,
         track_id,
         title,
         uri,

@@ -61,7 +61,6 @@ use crate::lyrics::SessionLyrics;
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
 use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
-use crate::queue_prefetch;
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
     EventBatch, KaraokeAction, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply,
@@ -69,6 +68,7 @@ use crate::protocol::{
     SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status,
     Track, TrackKind, VideoGeometry, parse_envelope, to_json,
 };
+use crate::queue_prefetch;
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
 use crate::save_video::{
@@ -199,8 +199,6 @@ struct State {
     pending_replay_fallback: Option<String>,
     /// Deferred fresh resolve when libmpv cannot play a page's kept stream.
     pending_stream_retry: Option<String>,
-    /// Watch URL the session itself is prefetching for queue transitions.
-    queue_prefetch_target: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
     /// Monotonic counter incremented on every accepted seek or frame step.
@@ -561,7 +559,6 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 pending_stream_retry: None,
-                queue_prefetch_target: None,
                 source_generation: 0,
                 seek_generation: 0,
                 container_fps: None,
@@ -3294,6 +3291,7 @@ impl State {
     /// closing.
     fn quit(&mut self, engine: &dyn Engine) {
         self.url_resolver.cancel();
+        self.url_resolver.prefetch_queue(None);
         self.link_dispatcher.cancel();
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
@@ -4176,7 +4174,7 @@ impl State {
             self.queue.push(Event::Notice {
                 text: status::saved_playlist_notice(count),
             });
-        } else         if let Some(text) = status::playlist_notice(action, &result) {
+        } else if let Some(text) = status::playlist_notice(action, &result) {
             self.queue.push(Event::Notice { text });
         }
         self.sync_queue_prefetch();
@@ -4184,32 +4182,22 @@ impl State {
     }
 
     /// Speculatively resolve the next queued YouTube watch URL while the
-    /// current item plays, so manual Next and EOF advance reuse the dialog prefetch path.
+    /// current item plays, so manual Next and EOF advance adopt it (#1242). Uses
+    /// the resolver's queue slot, so the Open URL dialog's prefetch survives.
     fn sync_queue_prefetch(&mut self) {
         let core = self.machine.machine();
-        let upcoming = queue_prefetch::upcoming_youtube_watch_url(
-            core.status(),
+        let target = queue_prefetch::queue_prefetch_target(
+            matches!(
+                core.status(),
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            ),
+            self.history.is_private(),
             self.playlist.list(),
             core.snapshot().source.as_ref(),
+            &self.url_resolver,
+            &mut self.replay_cache,
         );
-        let candidate = upcoming.as_deref().and_then(|url| {
-            if self.history.is_private() {
-                return None;
-            }
-            let format = self.url_resolver.replay_format_for(url)?;
-            (!self.replay_cache.can_replay(url, Some(format.as_str()))).then_some(url)
-        });
-        match candidate {
-            Some(url) => {
-                self.queue_prefetch_target = Some(url.to_owned());
-                self.url_resolver.prefetch(Some(url));
-            }
-            None => {
-                if let Some(target) = self.queue_prefetch_target.take() {
-                    self.url_resolver.cancel_prefetch_if(&target);
-                }
-            }
-        }
+        self.url_resolver.prefetch_queue(target.as_deref());
     }
 
     /// Open an item the playlist chose, as an `open` command would.
@@ -4876,8 +4864,20 @@ fn split_url_start(command: &Command) -> Option<Command> {
 
 #[cfg(test)]
 impl Session {
+    /// True while the queue's next-track prefetch resolves `url`.
     pub(crate) fn test_prefetching_url(&self, url: &str) -> bool {
-        lock(&self.shared.state).url_resolver.prefetching_url(url)
+        lock(&self.shared.state)
+            .url_resolver
+            .queue_prefetch_url()
+            .is_some_and(|prefetched| prefetched == url)
+    }
+
+    /// The URL the Open URL dialog's prefetch resolves, if any.
+    pub(crate) fn test_dialog_prefetch_url(&self) -> Option<String> {
+        lock(&self.shared.state)
+            .url_resolver
+            .dialog_prefetch_url()
+            .map(str::to_owned)
     }
 }
 
