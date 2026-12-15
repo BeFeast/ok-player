@@ -5,6 +5,7 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod youtube_playlist;
+mod ytdlp_error;
 
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))

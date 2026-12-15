@@ -108,6 +108,15 @@ pub fn diagnose(error: &UrlResolveError) -> PlaybackFailureDiagnostic {
         UrlResolveError::TimedOut => diagnostic.title = "Playlist lookup timed out".to_owned(),
         _ => {}
     }
+    if matches!(
+        error,
+        UrlResolveError::NotPlayableMedia { .. }
+            | UrlResolveError::Failed { .. }
+            | UrlResolveError::Unsupported { .. }
+    ) && let Some(reason) = error.reason()
+    {
+        diagnostic.message = super::with_extractor_reason(&diagnostic.message, &reason);
+    }
     diagnostic.detail.clone_from(&diagnostic.message);
     diagnostic
 }
