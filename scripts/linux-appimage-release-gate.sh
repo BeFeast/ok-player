@@ -33,9 +33,12 @@ lyrics-lookup screenshots-session media-info-session open-url-session replay-cac
 clip-export-session save-video-session"
 
 if [[ "${1:-}" == --inner-ubuntu ]]; then
-  # Reduced stock Ubuntu 24.04 desktop check (#1163): GTK4, libadwaita, Mesa,
-  # desktop audio clients and VA-API clients, WITHOUT optional X11 extensions
-  # (libxpresent1, libxss1, libxv1) and WITHOUT the .deb Depends list or distro mpv.
+  # Reduced stock Ubuntu 24.04 desktop check (#1163): GTK4, libadwaita, Mesa and
+  # the PipeWire/Pulse clients, WITHOUT optional X11 extensions (libxpresent1,
+  # libxss1, libxv1) and WITHOUT the .deb Depends list or distro mpv. The JACK
+  # and VA-API clients are first absent, as on a clean desktop, so the AppRun
+  # host fallbacks have to close the gap (#1227); then they are installed and
+  # the host copies have to win.
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
   image_name=$2
@@ -53,10 +56,9 @@ if [[ "${1:-}" == --inner-ubuntu ]]; then
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     libgtk-4-1 libadwaita-1-0 libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri libegl-mesa0 \
-    libpipewire-0.3-0 libpulse0 libjack-jackd2-0 libasound2t64 \
-    libva2 libva-drm2 libva-wayland2 libva-x11-2 >/dev/null
+    libpipewire-0.3-0 libpulse0 libasound2t64 >/dev/null
   dpkg-query -W -f '${Package} ${Version}\n' >"$out/ubuntu-24.04-packages-minimal.txt"
-  if dpkg -l | grep -E '^ii +(libxpresent1|libxss1|libxv1|libmpv[0-9]*|mpv)(:amd64)? ' >"$out/ubuntu-24.04-unexpected-packages.txt"; then
+  if dpkg -l | grep -E '^ii +(libxpresent1|libxss1|libxv1|libjack[a-z0-9-]*|libva[a-z0-9-]*|libmpv[0-9]*|mpv)(:amd64)? ' >"$out/ubuntu-24.04-unexpected-packages.txt"; then
     verdict "ubuntu-24.04-minimal-runtime FAIL: unexpected packages $(awk '{print $2}' "$out/ubuntu-24.04-unexpected-packages.txt" | tr '\n' ' ')"
   else
     verdict "ubuntu-24.04-minimal-runtime PASS"
@@ -105,6 +107,55 @@ if [[ "${1:-}" == --inner-ubuntu ]]; then
       verdict "ubuntu-24.04-ldd-$label PASS"
     fi
   }
+
+  # Case 0 (#1227): no libjack and no libva on the host. The library path is the
+  # one the shipped AppRun computes, observed by swapping the player for a probe.
+  probe_root=$work/apprun-probe
+  as_okp mkdir -p "$probe_root/usr/bin"
+  as_okp cp -a "$root/AppRun" "$probe_root/AppRun"
+  as_okp cp -a "$root/usr/bin/host-fallback" "$probe_root/usr/bin/host-fallback"
+  cat >"$probe_root/usr/bin/ok-player" <<'PROBE'
+#!/bin/sh
+printf 'ld=%s\nunits=%s\n' "${LD_LIBRARY_PATH-}" "${OKP_APPIMAGE_HOST_FALLBACKS-}"
+PROBE
+  chmod 755 "$probe_root/usr/bin/ok-player"
+  apprun_fallback_path() {
+    as_okp env -i PATH=/usr/bin:/bin HOME="$okp_home" "$probe_root/AppRun" | sed -n "s#^$1=##p" |
+      sed "s#$probe_root#$root#g"
+  }
+  fallback_units=$(apprun_fallback_path units)
+  fallback_path=$(apprun_fallback_path ld)
+  printf 'units=%s\nld=%s\n' "$fallback_units" "$fallback_path" >"$out/ubuntu-24.04-host-fallbacks-absent.txt"
+  if [[ " $fallback_units " == *" jack "* && " $fallback_units " == *" va "* &&
+    " $fallback_units " == *" va-wayland "* ]]; then
+    verdict "ubuntu-24.04-host-fallback-selected PASS"
+  else
+    verdict "ubuntu-24.04-host-fallback-selected FAIL: units=[$fallback_units]"
+  fi
+  report="$out/ubuntu-24.04-ldd-host-fallback.txt"
+  : >"$report"
+  for bin in "$root/usr/bin/ok-player" "$root/usr/bin"/*.so* "$root"/usr/bin/host-fallback/*/*.so*; do
+    [[ -f "$bin" ]] || continue
+    echo "== ${bin#"$root"/}" >>"$report"
+    env LD_LIBRARY_PATH="$fallback_path" ldd "$bin" >>"$report" 2>&1 || true
+  done
+  if grep -q 'not found' "$report"; then
+    verdict "ubuntu-24.04-ldd-host-fallback FAIL: $(grep 'not found' "$report" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+  else
+    verdict "ubuntu-24.04-ldd-host-fallback PASS"
+  fi
+
+  # From here on the host owns its JACK and VA-API clients, so no fallback may load.
+  apt-get install -y -qq --no-install-recommends \
+    libjack-jackd2-0 libva2 libva-drm2 libva-wayland2 libva-x11-2 >/dev/null
+  fallback_units=$(apprun_fallback_path units)
+  printf 'units=%s\n' "$fallback_units" >"$out/ubuntu-24.04-host-fallbacks-present.txt"
+  if [[ -z "$fallback_units" ]]; then
+    verdict "ubuntu-24.04-host-clients-win PASS"
+  else
+    verdict "ubuntu-24.04-host-clients-win FAIL: units=[$fallback_units]"
+  fi
+  rm -rf "$probe_root"
 
   # Case 1: all three optional X11 extensions (libxpresent1, libxss1, libxv1) absent.
   ubuntu_ldd_check no-x11-extensions

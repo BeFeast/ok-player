@@ -128,6 +128,18 @@ The AppImage's `AppRun` is `rust/packaging/linux/AppRun`, not the generic Velopa
 shell built-ins only, so the player starts under any `PATH`, even one with no coreutils. It
 finds the payload from `APPDIR`, which the AppImage runtime sets, or from its own path in an
 extracted tree. It calls `readlink` only when it was started through a symlink.
+
+The bundled engine links the JACK client (`libjack.so.0`) and the VA-API clients
+(`libva.so.2`, `libva-drm.so.2`, `libva-x11.so.2`, `libva-wayland.so.2`), which belong to
+the host. `scripts/collect-linux-appimage-host-fallbacks.sh` copies the builder's versions
+into `usr/bin/host-fallback/<unit>/`: `jack`, `va` (libva, libva-drm and libva-x11, one
+release because they share the driver loader) and `va-wayland`. At launch `AppRun` reads
+the loader cache (`ldconfig -p`, or the standard library directories when `ldconfig` is
+missing) and appends a unit to `LD_LIBRARY_PATH`, after any caller entries, only when the
+host cannot resolve one of its SONAMEs. It exports the chosen units as
+`OKP_APPIMAGE_HOST_FALLBACKS`, and the player logs them. A host copy therefore always
+wins, and with it the host VA driver ABI (#809) (#1227).
+
 `scripts/tests/appimage-apprun.Tests.sh` covers these cases.
 
 ## Historical packages

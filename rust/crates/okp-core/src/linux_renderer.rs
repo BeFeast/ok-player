@@ -71,6 +71,18 @@ pub const fn allow_wayland_vaapi_interop(
     render_device_accessible && !software_gl_forced
 }
 
+/// Whether the native Wayland plane should hand video to mpv's `dmabuf-wayland`
+/// output rather than to the OpenGL render API.
+///
+/// That output presents only VA-API or DRM PRIME surfaces and uploads
+/// software-decoded frames to VA-API, so it needs a VA display that
+/// initializes. Without one (a GPU desktop with no VA driver installed) mpv
+/// cannot build the video chain even with `hwdec=no`, drops the video track,
+/// and a source without audio ends with `MPV_ERROR_NOTHING_TO_PLAY` (#1227).
+pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool {
+    vaapi_display_initializes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +121,12 @@ mod tests {
         assert!(mode.requires_software_surface());
         assert_eq!(mode.mpv_hwdec_override(), Some("no"));
         assert!(mode.environment_overrides().is_empty());
+    }
+
+    #[test]
+    fn wayland_dmabuf_output_requires_an_initialized_vaapi_display() {
+        assert!(use_wayland_dmabuf_output(true));
+        assert!(!use_wayland_dmabuf_output(false));
     }
 
     #[test]
