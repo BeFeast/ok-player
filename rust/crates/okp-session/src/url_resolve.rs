@@ -598,6 +598,15 @@ impl SessionUrlResolver {
         }
     }
 
+    /// Drop an in-flight speculative resolve only when it targets `url`.
+    pub fn cancel_prefetch_if(&mut self, url: &str) {
+        if self.prefetch.as_ref().is_some_and(|prefetch| {
+            urls_match_for_prefetch(prefetch.url.as_str(), url)
+        }) {
+            self.cancel_prefetch();
+        }
+    }
+
     /// Prefetch is otherwise independent of the active open, except while that
     /// same watch URL is still being resolved.
     fn resolution_blocks_prefetch(&self, url: &str) -> bool {

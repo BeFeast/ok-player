@@ -199,6 +199,8 @@ struct State {
     pending_replay_fallback: Option<String>,
     /// Deferred fresh resolve when libmpv cannot play a page's kept stream.
     pending_stream_retry: Option<String>,
+    /// Watch URL the session itself is prefetching for queue transitions.
+    queue_prefetch_target: Option<String>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
     /// Monotonic counter incremented on every accepted seek or frame step.
@@ -559,6 +561,7 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 pending_stream_retry: None,
+                queue_prefetch_target: None,
                 source_generation: 0,
                 seek_generation: 0,
                 container_fps: None,
@@ -4196,7 +4199,17 @@ impl State {
             let format = self.url_resolver.replay_format_for(url)?;
             (!self.replay_cache.can_replay(url, Some(format.as_str()))).then_some(url)
         });
-        self.url_resolver.prefetch(candidate);
+        match candidate {
+            Some(url) => {
+                self.queue_prefetch_target = Some(url.to_owned());
+                self.url_resolver.prefetch(Some(url));
+            }
+            None => {
+                if let Some(target) = self.queue_prefetch_target.take() {
+                    self.url_resolver.cancel_prefetch_if(&target);
+                }
+            }
+        }
     }
 
     /// Open an item the playlist chose, as an `open` command would.
