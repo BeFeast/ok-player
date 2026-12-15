@@ -476,17 +476,33 @@ impl Playlist {
         mode: QueueInsertMode,
     ) -> Option<usize> {
         let mut items = self.items.clone();
+        let mut cursor_index = self.current_index;
         if let Some(current) = current_file {
             if items.is_empty() {
                 items.push(PlaylistItem::Local(current.to_path_buf()));
+                cursor_index = Some(0);
             }
             if !items
                 .iter()
                 .any(|item| matches!(item, PlaylistItem::Local(path) if path.as_path() == current))
             {
                 items.insert(0, PlaylistItem::Local(current.to_path_buf()));
+                cursor_index = cursor_index.map(|index| index + 1).or(Some(0));
             }
         }
+
+        let mut current_index = cursor_index
+            .filter(|&index| {
+                items
+                    .get(index)
+                    .is_some_and(|item| item.is_current(current_file, current_url))
+            })
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|item| item.is_current(current_file, current_url))
+            })
+            .unwrap_or(0);
 
         let additions = additions
             .into_iter()
@@ -511,20 +527,33 @@ impl Playlist {
                 count
             }
             QueueInsertMode::PlayNext => {
-                items.retain(|item| !additions.contains(item));
-                let current_index = items
-                    .iter()
-                    .position(|item| item.is_current(current_file, current_url))
-                    .unwrap_or(0);
+                let mut retained = Vec::with_capacity(items.len());
+                for (index, item) in items.into_iter().enumerate() {
+                    if additions.contains(&item) {
+                        if index < current_index {
+                            current_index -= 1;
+                        }
+                        continue;
+                    }
+                    retained.push(item);
+                }
+                items = retained;
                 let count = additions.len();
                 items.splice(current_index + 1..current_index + 1, additions);
                 count
             }
         };
 
-        self.current_index = items
-            .iter()
-            .position(|item| item.is_current(current_file, current_url));
+        self.current_index = if items
+            .get(current_index)
+            .is_some_and(|item| item.is_current(current_file, current_url))
+        {
+            Some(current_index)
+        } else {
+            items
+                .iter()
+                .position(|item| item.is_current(current_file, current_url))
+        };
         self.items = items;
         self.rebuild_order();
         Some(count)
@@ -1055,6 +1084,92 @@ mod tests {
             ]
         );
         assert_eq!(playlist.current(), Some(&local("/media/current.mkv")));
+    }
+
+    #[test]
+    fn queue_append_keeps_cursor_on_later_duplicate_occurrence() {
+        let path_a = local("/media/a.mkv");
+        let path_b = local("/media/b.mkv");
+        let path_c = local("/media/c.mkv");
+        let items = vec![path_a.clone(), path_b, path_a.clone()];
+        let mut playlist = Playlist::from_items(items.clone(), Some(&items[0]), false);
+        playlist.set_current_index(2);
+
+        let count = playlist
+            .queue_insert(
+                Some(Path::new("/media/a.mkv")),
+                None,
+                vec![path_c.clone()],
+                QueueInsertMode::Append,
+            )
+            .expect("append should queue new media");
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            playlist.items(),
+            [path_a.clone(), local("/media/b.mkv"), path_a, path_c]
+        );
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), None);
+    }
+
+    #[test]
+    fn queue_play_next_inserts_after_later_duplicate_occurrence() {
+        let path_a = local("/media/a.mkv");
+        let path_b = local("/media/b.mkv");
+        let path_c = local("/media/c.mkv");
+        let items = vec![path_a.clone(), path_b, path_a.clone()];
+        let mut playlist = Playlist::from_items(items.clone(), Some(&items[0]), false);
+        playlist.set_current_index(2);
+
+        let count = playlist
+            .queue_insert(
+                Some(Path::new("/media/a.mkv")),
+                None,
+                vec![path_c.clone()],
+                QueueInsertMode::PlayNext,
+            )
+            .expect("play next should insert after the active duplicate");
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            playlist.items(),
+            [
+                path_a.clone(),
+                local("/media/b.mkv"),
+                path_a,
+                path_c.clone()
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&path_c));
+    }
+
+    #[test]
+    fn queue_play_next_moves_item_from_before_later_duplicate_current() {
+        let path_a = local("/media/a.mkv");
+        let path_b = local("/media/b.mkv");
+        let path_early = local("/media/early.mkv");
+        let items = vec![path_early.clone(), path_a.clone(), path_b, path_a.clone()];
+        let mut playlist = Playlist::from_items(items.clone(), Some(&items[1]), false);
+        playlist.set_current_index(3);
+
+        let count = playlist
+            .queue_insert(
+                Some(Path::new("/media/a.mkv")),
+                None,
+                vec![path_early.clone()],
+                QueueInsertMode::PlayNext,
+            )
+            .expect("play next should move the earlier file after the cursor");
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            playlist.items(),
+            [path_a.clone(), path_b, path_a, path_early]
+        );
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&path_early));
     }
 
     #[test]
