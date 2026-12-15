@@ -253,14 +253,7 @@ pub(crate) fn run_yt_dlp_download(
     }
 
     let output_path = match download_with_yt_dlp(
-        executable,
-        request,
-        &access,
-        job_id,
-        control,
-        events,
-        notify,
-        &request.target.staging_directory,
+        executable, request, &access, job_id, control, events, notify,
     ) {
         Ok(path) => path,
         Err(ProcessFailure::Cancelled) => return MediaDownloadOutcome::Cancelled,
@@ -515,8 +508,8 @@ fn download_with_yt_dlp(
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
-    staging: &Path,
 ) -> Result<Option<PathBuf>, ProcessFailure> {
+    let staging = request.target.staging_directory.as_path();
     let output_template = format!("{}.%(ext)s", request.target.file_stem);
     let mut command = base_yt_dlp_command(executable);
     command
