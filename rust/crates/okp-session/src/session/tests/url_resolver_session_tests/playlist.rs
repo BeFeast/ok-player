@@ -301,14 +301,14 @@ fn queue_prefetch_starts_for_the_next_track_while_the_current_one_plays() {
         tmp.path(),
         r#"
 case "$*" in
-  *--flat-playlist*) echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"}]}' ;;
+  *--flat-playlist*) echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"}]}' ;;
   *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
   *) exit 1 ;;
 esac"#,
     );
     let (session, engine) = fake_session();
     configure_fake(&session, fake);
-    let second = "https://www.youtube.com/watch?v=fixture0002";
+    let second = "https://www.youtube.com/watch?v=aaaaaaaaaa2";
     session.dispatch(&open_url_cmd(PAGE));
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
     loaded(&engine, 120.0);
@@ -327,15 +327,15 @@ fn jump_while_prefetching_retargets_the_upcoming_resolve() {
         r#"
 case "$*" in
   *--flat-playlist*)
-    echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"},{"id":"fixture0003"}]}' ;;
+    echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"},{"id":"aaaaaaaaaa3"}]}' ;;
   *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
   *) exit 1 ;;
 esac"#,
     );
     let (session, engine) = fake_session();
     configure_fake(&session, fake);
-    let second = "https://www.youtube.com/watch?v=fixture0002";
-    let third = "https://www.youtube.com/watch?v=fixture0003";
+    let second = "https://www.youtube.com/watch?v=aaaaaaaaaa2";
+    let third = "https://www.youtube.com/watch?v=aaaaaaaaaa3";
     session.dispatch(&open_url_cmd(PAGE));
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
     loaded(&engine, 120.0);
@@ -362,8 +362,8 @@ fn manual_next_adopts_the_queue_prefetch_instead_of_starting_a_second_resolve() 
 cd "$(dirname "$0")" || exit 1
 printf '%s\n' "$*" >> calls
 case "$*" in
-  *--flat-playlist*) echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"}]}' ;;
-  *fixture0002*)
+  *--flat-playlist*) echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"}]}' ;;
+  *aaaaaaaaaa2*)
     while [ ! -f release ]; do sleep 0.02; done
     echo '{"title":"Second","url":"http://127.0.0.1:9/second.mp4"}' ;;
   *--no-playlist*) echo '{"title":"First","url":"http://127.0.0.1:9/first.mp4"}' ;;
@@ -377,7 +377,7 @@ esac"#,
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
     loaded(&engine, 120.0);
     assert!(wait_for(|| session.snapshot().status == Status::Playing));
-    assert!(wait_for(|| calls.is_file() && fs::read_to_string(&calls).unwrap().contains("fixture0002")));
+    assert!(wait_for(|| calls.is_file() && fs::read_to_string(&calls).unwrap().contains("aaaaaaaaaa2")));
     fs::write(tmp.path().join("release"), "").unwrap();
     let resolves_before = fs::read_to_string(&calls).unwrap().lines().count();
     session.dispatch(&Command::Playlist {
@@ -410,5 +410,5 @@ esac"#,
     assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
     loaded(&engine, 120.0);
     assert!(wait_for(|| session.snapshot().status == Status::Playing));
-    assert!(!session.test_prefetching_url("https://www.youtube.com/watch?v=fixture0002"));
+    assert!(!session.test_prefetching_url("https://www.youtube.com/watch?v=aaaaaaaaaa2"));
 }
