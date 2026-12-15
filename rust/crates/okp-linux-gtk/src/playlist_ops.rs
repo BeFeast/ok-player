@@ -650,9 +650,8 @@ fn load_media_url_source(
         let has_engine = state.mpv.is_some();
         // A fresh profile's first own yt-dlp may still be installing: the
         // resolver then waits for it rather than refusing the page (#1230).
-        let resolves = has_engine
-            && url_resolver::needs_yt_dlp(url)
-            && state.url_resolver.resolver_expected();
+        let resolves =
+            has_engine && url_resolver::needs_yt_dlp(url) && state.url_resolver.resolver_expected();
         (has_engine, resolves)
     };
 

@@ -114,7 +114,10 @@ fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
 }
 
 /// The resolver as the Linux shell configures it on a fresh profile.
-fn fresh_profile(data_dir: &Path, source: Arc<dyn ReleaseSource + Send + Sync>) -> SessionUrlResolver {
+fn fresh_profile(
+    data_dir: &Path,
+    source: Arc<dyn ReleaseSource + Send + Sync>,
+) -> SessionUrlResolver {
     let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
     resolver
         .configure(UrlResolverMode::System, None, Some(5_000))
