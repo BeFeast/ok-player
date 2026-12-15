@@ -1107,7 +1107,12 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(
             playlist.items(),
-            [path_a.clone(), local("/media/b.mkv"), path_a, path_c.clone()]
+            [
+                path_a.clone(),
+                local("/media/b.mkv"),
+                path_a,
+                path_c.clone()
+            ]
         );
         assert_eq!(playlist.current_index(), Some(2));
         assert_eq!(playlist.peek_next(), Some(&path_c));
