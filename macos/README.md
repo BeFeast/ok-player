@@ -221,8 +221,15 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   is opened. The bridge waits up to 60 minutes, prints the run link, fails unless the
   run concluded `success` and its `ok-player-macos-arm64.zip` matches
   `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
-  branch. A newer push to the pull request cancels both the superseded Forgejo job and
-  its GitHub run.
+  branch. Before it looks for the ZIP, the check summary names the cause of a failed
+  run: a hosted runner allocation failure (a job that GitHub never gave a runner and
+  that ran no step, with or without GitHub's arm64 capacity notice), the bridge
+  deadline, a failed build, test or verification step, or a failed artifact upload
+  after the build ran. Each stays red until the same commit completes the build and
+  every verification shard in one run. Reading GitHub's notices needs **Checks** read
+  access (a classic `repo` token has it); without them, the bridge infers the
+  allocation failure from the job. A newer push to the pull request cancels both the
+  superseded Forgejo job and its GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run.
 
