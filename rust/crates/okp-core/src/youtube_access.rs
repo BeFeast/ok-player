@@ -646,6 +646,7 @@ pub fn resolve_with_recovery(
         checked(plain(&args))
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
+        let begun = Instant::now();
         let result = match step {
             AccessStep::Default => {
                 started(step);
@@ -696,6 +697,17 @@ pub fn resolve_with_recovery(
                 }
             }
         };
+        // `OKP_OPEN_TRACE` shows where an open's time goes (#1250).
+        crate::open_trace::mark(&format!(
+            "resolve step {step:?} ran {} ms: {}",
+            begun.elapsed().as_millis(),
+            match &result {
+                Ok(_) => "stream",
+                Err(UrlResolveError::BotWall { .. }) => "bot wall",
+                Err(UrlResolveError::Cancelled) => "cancelled",
+                Err(_) => "error",
+            }
+        ));
         tried.push(step);
         match result {
             Ok(stream) => {
