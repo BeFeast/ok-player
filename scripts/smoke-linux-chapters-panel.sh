@@ -145,23 +145,59 @@ app_pid=$!
 wait_for_line "$OUT_DIR/chaptered.log" 40 'interaction: chapters-panel=' 'Gamma Scene' '/chapter-0002-' || true
 stop_app
 
+# The model can render before the window maps. Match the panel's last layout
+# to the actual X11 size, including any initial fit to the video (#1201).
+detect_point() {
+  local id size
+  id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | head -n1 || true)"
+  [[ -n "$id" ]] || return 1
+  size="$(LC_ALL=C xwininfo -id "$id" | awk '/Width:/ {w=$2} /Height:/ {h=$2} END {print w,h}')" || return 1
+  python3 - "$OUT_DIR/plain.log" "$id" "$size" <<'PY'
+import sys
+from pathlib import Path
+
+log, window_id, size = sys.argv[1:]
+window = panel = {}
+for line in Path(log).read_text(encoding="utf-8", errors="replace").splitlines():
+    if line.startswith("interaction: geometry part=window "):
+        window = dict(pair.split("=", 1) for pair in line.split()[2:] if "=" in pair)
+    elif line.startswith("interaction: geometry part=side-panel "):
+        panel = dict(pair.split("=", 1) for pair in line.split()[2:] if "=" in pair)
+if not window or window.get("seq") != panel.get("seq") or panel.get("interactive") != "1":
+    raise SystemExit(1)
+scale = float(window["scale"])
+width, height = (round(float(window[k]) * scale) for k in ("w", "h"))
+if size != f"{width} {height}":
+    raise SystemExit(1)
+left, top, w, h = (float(panel["device-" + k]) for k in ("x", "y", "w", "h"))
+# The Detect action is the second row below the tabs.
+x, y = round(left + w / 2), round(top + 101 * scale)
+if not (0 <= left <= x < min(left + w, width) and 0 <= top <= y < min(top + h, height)):
+    raise SystemExit(1)
+print(f"window={window_id} size={size} panel={left},{top},{w},{h} target={x},{y}", file=sys.stderr)
+print(window_id, x, y)
+PY
+}
+
 # 2. No chapters: the empty state and Detect chapters, then the honest no-engine status.
 "$BINARY" "$OUT_DIR/plain/Plain.mkv" >"$OUT_DIR/plain.log" 2>&1 &
 app_pid=$!
 if wait_for_line "$OUT_DIR/plain.log" 40 'interaction: chapters-panel=' '"title":"Detect chapters"'; then
-  window_id="$(xdotool search --name "OK Player" | head -n1 || true)"
-  if [[ -n "$window_id" ]]; then
-    width="$(xwininfo -id "$window_id" | awk '/Width:/ { print $2; exit }')"
-    for _ in 1 2 3; do
-      # Wake the chrome first so the panel is shown, then activate the Detect row: the
-      # second row under the panel's 44 px top inset, as in the side panel smoke.
-      xdotool mousemove --window "$window_id" "$((width - 170))" 145
-      sleep 0.6
-      xdotool click 1
-      wait_for_line "$OUT_DIR/plain.log" 3 'interaction: chapter-detection=unavailable' && break
-    done
-    wait_for_line "$OUT_DIR/plain.log" 5 'interaction: chapters-panel=' "isn't available yet" || true
-  fi
+  deadline=$((SECONDS + 20))
+  clicks=0
+  while ((SECONDS < deadline && clicks < 3)) && kill -0 "$app_pid" 2>/dev/null; do
+    if ! point="$(detect_point)"; then sleep 0.2; continue; fi
+    read -r window_id x y <<<"$point"
+    xdotool mousemove --window "$window_id" "$x" "$y"
+    sleep 0.6
+    # The window can finish fitting while the pointer wakes the chrome.
+    if ! point="$(detect_point)"; then continue; fi
+    read -r window_id x y <<<"$point"
+    xdotool mousemove --window "$window_id" "$x" "$y" click 1
+    clicks=$((clicks + 1))
+    wait_for_line "$OUT_DIR/plain.log" 3 'interaction: chapter-detection=unavailable' && break
+  done
+  wait_for_line "$OUT_DIR/plain.log" 5 'interaction: chapters-panel=' "isn't available yet" || true
 fi
 stop_app
 trap - EXIT
