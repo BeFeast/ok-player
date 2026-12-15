@@ -121,6 +121,9 @@ export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_DISABLE_MPRIS=1
 export OKP_SKIP_UPDATE_CHECK=1
+# These cases must discover the fixture (or no tool) on PATH, even after
+# another session installed a managed copy. Open URL tests first-run installation.
+export OKP_MANAGED_TOOLS=off
 export OKP_SKIP_OPEN_INSTALLER=1
 export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_INTERACTIONS=1
@@ -194,7 +197,7 @@ launch() { # name
 }
 JSON
   env PATH="$OUT_DIR/$name-tools" OKP_SAVE_VIDEO_DESTINATION_DIR="$OUT_DIR/$name-saved" \
-    XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" XDG_CACHE_HOME="$state/cache" \
+    XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" XDG_DATA_HOME="$state/data" XDG_CACHE_HOME="$state/cache" \
     "$BINARY" "$URL" >"$LOG" 2>&1 &
   app_pid=$!
 }
