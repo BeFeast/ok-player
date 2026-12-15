@@ -1110,7 +1110,24 @@ pub fn classify_yt_dlp_stderr(stderr: &str, exit_code: Option<i32>) -> UrlResolv
         "only available for registered users",
         "account cookies",
     ];
-    if SIGN_IN_PATTERNS.iter().any(|needle| lower.contains(needle)) {
+    // Judge yt-dlp's own verdict, the ERROR line: a warning such as "Skipping
+    // age-restricted formats" must not turn a private video into a sign-in
+    // gate. Without an ERROR line every line counts.
+    let error_lines = stderr
+        .lines()
+        .filter(|line| line.trim_start().starts_with("ERROR:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let verdict = if error_lines.is_empty() {
+        lower.as_str()
+    } else {
+        error_lines.as_str()
+    };
+    if SIGN_IN_PATTERNS
+        .iter()
+        .any(|needle| verdict.contains(needle))
+    {
         return UrlResolveError::SignInRequired { detail: summary };
     }
 

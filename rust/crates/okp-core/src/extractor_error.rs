@@ -58,15 +58,16 @@ const LOCAL_PATH: &str = "[local path]";
 /// reads the same.
 const ELIDED: &str = "…";
 
-/// Header names whose value is private wherever they appear.
+/// Header names whose value is private wherever they appear, bare
+/// (`Cookie: …`) or quoted as in a Python or JSON dump (`"Cookie": "…"`).
 const PRIVATE_HEADERS: &[&str] = &[
-    "cookie:",
-    "set-cookie:",
-    "authorization:",
-    "proxy-authorization:",
-    "x-goog-authuser:",
-    "x-youtube-identity-token:",
-    "x-goog-visitor-id:",
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+    "x-goog-authuser",
+    "x-youtube-identity-token",
+    "x-goog-visitor-id",
 ];
 
 /// Command-line options whose next argument is a private file.
@@ -102,12 +103,29 @@ pub fn sanitize_extractor_text(text: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let flat = redact_private_headers(&flat);
+    // A quoted home path may hold spaces: replace it whole before the text is
+    // split into words.
+    let flat = redact_quoted_local_paths(&flat);
 
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     let mut path_next = false;
     let mut bearer_next = false;
+    // The previous word was an unquoted home path that may go on after a
+    // space (`C:\Users\Bob Smith\cookies.txt`).
+    let mut in_local_path = false;
     for word in flat.split_whitespace() {
+        if in_local_path {
+            let (_, core, tail) = split_punctuation(word);
+            if continues_local_path(core) {
+                if let Some(last) = out.last_mut() {
+                    last.push_str(tail);
+                }
+                in_local_path = tail.is_empty();
+                continue;
+            }
+            in_local_path = false;
+        }
         if redact_next {
             redact_next = false;
             out.push(REDACTED.to_owned());
@@ -123,7 +141,7 @@ pub fn sanitize_extractor_text(text: &str) -> String {
         }
         if bearer_next {
             bearer_next = false;
-            out.push(REDACTED.to_owned());
+            out.push(redact_core(word));
             continue;
         }
         let lower = word.to_ascii_lowercase();
@@ -143,11 +161,15 @@ pub fn sanitize_extractor_text(text: &str) -> String {
             out.push(word.to_owned());
             continue;
         }
-        if lower == "bearer" || lower == "basic" {
-            bearer_next = true;
+        let (_, core, tail) = split_punctuation(&lower);
+        if core == "bearer" || core == "basic" {
+            // A closing quote right after the scheme ends the value.
+            bearer_next = tail.is_empty();
             out.push(word.to_owned());
             continue;
         }
+        let (_, core, tail) = split_punctuation(word);
+        in_local_path = tail.is_empty() && is_local_path(core);
         out.push(sanitize_word(word));
     }
     out.join(" ")
@@ -165,61 +187,123 @@ pub fn sanitize_extractor_reason(text: &str) -> String {
     cut
 }
 
-/// Replace everything after a private header name with `[redacted]`, up to a
-/// closing quote or the end of the text.
+/// Replace the value of every private header with `[redacted]`. A quoted
+/// value (`Authorization: "Bearer abc"`) is replaced up to its closing
+/// quote; a bare one up to a quote, a closing bracket or the end of the text.
 fn redact_private_headers(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    let first = PRIVATE_HEADERS
+    let Some(value_start) = PRIVATE_HEADERS
         .iter()
-        .filter_map(|header| {
-            find_word_start(&lower, header).map(|start| (start, start + header.len()))
-        })
-        .min_by_key(|(start, _)| *start);
-    let Some((_, value_start)) = first else {
+        .filter_map(|name| header_value_start(&lower, name))
+        .min()
+    else {
         return text.to_owned();
     };
+    let head = &text[..value_start];
     let rest = &text[value_start..];
-    if let Some(after) = rest.trim_start().strip_prefix(REDACTED) {
-        // Already redacted: keep the marker, look further on.
-        let end = text.len() - after.len();
-        return format!("{}{}", &text[..end], redact_private_headers(after));
+    let value = rest.trim_start();
+    let gap = &rest[..rest.len() - value.len()];
+    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &value[1..];
+        return match find_closing_quote(inner, quote) {
+            Some(close) => format!(
+                "{head}{gap}{quote}{REDACTED}{quote}{}",
+                redact_private_headers(&inner[close + 1..])
+            ),
+            None => format!("{head}{gap}{quote}{REDACTED}"),
+        };
     }
-    let end = rest
-        .find(['"', '\'', ']', ')'])
-        .map_or(text.len(), |offset| value_start + offset);
-    let tail = redact_private_headers(&text[end..]);
-    format!("{} {REDACTED}{tail}", text[..value_start].trim_end())
+    if let Some(after) = value.strip_prefix(REDACTED) {
+        // Already redacted: keep the marker, look further on.
+        return format!("{head}{gap}{REDACTED}{}", redact_private_headers(after));
+    }
+    let end = value
+        .find(['"', '\'', ']', ')', '}'])
+        .unwrap_or(value.len());
+    format!(
+        "{} {REDACTED}{}",
+        head.trim_end(),
+        redact_private_headers(&value[end..])
+    )
 }
 
-/// The first occurrence of `needle` in `haystack` that starts a word.
-fn find_word_start(haystack: &str, needle: &str) -> Option<usize> {
+/// Where the value of header `name` starts in `lower`: just after the colon
+/// that follows the name, which may carry a closing quote (`'Cookie': …`).
+fn header_value_start(lower: &str, name: &str) -> Option<usize> {
     let mut from = 0;
-    while let Some(offset) = haystack[from..].find(needle) {
+    while let Some(offset) = lower[from..].find(name) {
         let at = from + offset;
-        let starts_word = haystack[..at]
+        from = at + name.len();
+        let starts_word = lower[..at]
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
-        if starts_word {
-            return Some(at);
+        if !starts_word {
+            continue;
         }
-        from = at + needle.len();
+        let after = &lower[from..];
+        let after = after
+            .strip_prefix(['"', '\''])
+            .unwrap_or(after)
+            .trim_start();
+        if let Some(value) = after.strip_prefix(':') {
+            return Some(lower.len() - value.len());
+        }
     }
     None
 }
 
-fn sanitize_word(word: &str) -> String {
-    // Keep surrounding punctuation (quotes, brackets, a trailing period) out of
-    // the token being judged.
+/// The byte offset of the first `quote` in `text` that a backslash does not
+/// escape.
+fn find_closing_quote(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Replace the inside of every quoted string that is a home-directory path
+/// with `[local path]`, spaces included.
+fn redact_quoted_local_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(['"', '\'']) {
+        let quote = char::from(rest.as_bytes()[open]);
+        let inner = &rest[open + 1..];
+        out.push_str(&rest[..=open]);
+        match inner.find(quote) {
+            Some(close) if is_local_path(&inner[..close]) => {
+                out.push_str(LOCAL_PATH);
+                out.push(quote);
+                rest = &inner[close + 1..];
+            }
+            // Not a path, or an apostrophe: the next quote may open one.
+            _ => rest = inner,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Split `word` into leading punctuation, the token being judged and
+/// trailing punctuation (quotes, brackets, a trailing period).
+fn split_punctuation(word: &str) -> (&str, &str, &str) {
     let start = word
-        .find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '<' | '`'))
+        .find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '<' | '`' | '{'))
         .unwrap_or(word.len());
     let core_and_tail = &word[start..];
     let end = core_and_tail
         .rfind(|c: char| {
             !matches!(
                 c,
-                '"' | '\'' | ')' | ']' | '>' | '`' | ',' | ';' | '.' | ':'
+                '"' | '\'' | ')' | ']' | '>' | '`' | ',' | ';' | '.' | ':' | '}'
             )
         })
         .map_or(0, |index| {
@@ -229,24 +313,71 @@ fn sanitize_word(word: &str) -> String {
                     .next()
                     .map_or(1, char::len_utf8)
         });
-    let (lead, core, tail) = (&word[..start], &core_and_tail[..end], &core_and_tail[end..]);
-    if core.is_empty() || word.contains(REDACTED) {
+    (&word[..start], &core_and_tail[..end], &core_and_tail[end..])
+}
+
+/// `word` with its token replaced by `[redacted]`, punctuation kept.
+fn redact_core(word: &str) -> String {
+    let quoted = word.trim_start_matches(['"', '\'', '(', '<', '`', '{']);
+    if let Some(rest) = quoted.strip_prefix(REDACTED) {
+        // Already redacted: keep the marker, judge what follows it.
+        let lead = &word[..word.len() - quoted.len()];
+        return format!("{lead}{REDACTED}{}", sanitize_word(rest));
+    }
+    let (lead, core, tail) = split_punctuation(word);
+    if core.is_empty() {
+        return word.to_owned();
+    }
+    format!("{lead}{REDACTED}{tail}")
+}
+
+fn sanitize_word(word: &str) -> String {
+    // Only the marker itself is left alone: whatever sits beside it
+    // (`token=[redacted]&password=…`) is judged on its own. A URL is judged
+    // whole, so its query and user info are dropped as usual.
+    if !word.contains("://")
+        && let Some((before, after)) = word.split_once(REDACTED)
+    {
+        return format!(
+            "{}{REDACTED}{}",
+            sanitize_word(before),
+            sanitize_word(after)
+        );
+    }
+    let (lead, core, tail) = split_punctuation(word);
+    if core.is_empty() {
         return word.to_owned();
     }
     let clean = if is_local_path(core) {
         LOCAL_PATH.to_owned()
     } else if core.contains("://") {
         sanitize_url(core)
-    } else if let Some((key, _)) = core.split_once('=')
-        && is_private_key(key)
-    {
-        format!("{key}={REDACTED}")
+    } else if core.contains('=') {
+        core.split('&')
+            .map(sanitize_pair)
+            .collect::<Vec<_>>()
+            .join("&")
     } else if is_opaque_token(core) {
         REDACTED.to_owned()
     } else {
         core.to_owned()
     };
     format!("{lead}{clean}{tail}")
+}
+
+/// One `key=value` pair (or a bare word between `&`s).
+fn sanitize_pair(pair: &str) -> String {
+    match pair.split_once('=') {
+        Some((key, value)) if is_private_key(key) => {
+            if value.is_empty() {
+                pair.to_owned()
+            } else {
+                format!("{key}={REDACTED}")
+            }
+        }
+        _ if is_opaque_token(pair) => REDACTED.to_owned(),
+        _ => pair.to_owned(),
+    }
 }
 
 fn sanitize_url(url: &str) -> String {
@@ -330,12 +461,23 @@ fn is_private_key(key: &str) -> bool {
 
 fn is_local_path(word: &str) -> bool {
     const HOME_PREFIXES: &[&str] = &["/home/", "/Users/", "/root/", "/var/home/", "~/"];
+    const HOME_VARIABLES: &[&str] = &["$home/", "${home}/", "%userprofile%", "%homepath%"];
     let lower = word.to_ascii_lowercase();
     HOME_PREFIXES.iter().any(|prefix| word.starts_with(prefix))
+        || HOME_VARIABLES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
         || lower.starts_with("file:")
-        || lower
-            .get(1..)
-            .is_some_and(|rest| rest.starts_with(":\\users\\"))
+        || lower.get(1..).is_some_and(|rest| {
+            // C:\Users\… and C:/Users/…
+            rest.starts_with(":\\users\\") || rest.starts_with(":/users/")
+        })
+}
+
+/// A word after an unquoted home path that still belongs to it: the rest of a
+/// directory name with a space, then more path (`Smith\AppData\…`).
+fn continues_local_path(core: &str) -> bool {
+    !core.is_empty() && !core.contains("://") && core.contains(['/', '\\'])
 }
 
 /// A long run of token characters with both letters and digits: a signature,
@@ -413,6 +555,95 @@ mod tests {
         assert_eq!(opaque, "token rejected: [redacted]");
     }
 
+    /// Review of #1253: a quoted header value, or a quoted header name as in
+    /// a Python or JSON dump, is redacted whole.
+    #[test]
+    fn quoted_header_names_and_values_are_redacted() {
+        assert_eq!(
+            sanitize_extractor_text(r#"request had Authorization: "Bearer abc123" set"#),
+            r#"request had Authorization: "[redacted]" set"#
+        );
+        assert_eq!(
+            sanitize_extractor_text(
+                "headers {'Authorization': 'Bearer abc123', 'Cookie': 'SID=xyz789; HSID=q1w2'}"
+            ),
+            "headers {'Authorization': '[redacted]', 'Cookie': '[redacted]'}"
+        );
+        assert_eq!(
+            sanitize_extractor_text(r#"{"Cookie": "SID=xyz789", "User-Agent": "Mozilla"}"#),
+            r#"{"Cookie": "[redacted]", "User-Agent": "Mozilla"}"#
+        );
+        assert_eq!(
+            sanitize_extractor_text(r#"{"authorization":"Basic dXNlcjpwYXNz \"x\" y"} ok"#),
+            r#"{"authorization":"[redacted]"} ok"#
+        );
+        // A quoted scheme outside any header still hides its credential.
+        let bare = sanitize_extractor_text(r#"server refused "Bearer abc123" and 'Basic zz99'."#);
+        assert_eq!(
+            bare,
+            r#"server refused "Bearer [redacted]" and 'Basic [redacted]'."#
+        );
+        for text in [
+            r#"Authorization: "Bearer abc123""#,
+            "{'Authorization': 'Bearer abc123'}",
+            r#"refused "Bearer abc123""#,
+        ] {
+            let clean = sanitize_extractor_text(text);
+            assert!(!clean.contains("abc123"), "{clean}");
+        }
+    }
+
+    /// Review of #1253: a `[redacted]` marker already in the text must not
+    /// shield the secrets beside it.
+    #[test]
+    fn a_redaction_marker_does_not_shield_its_neighbours() {
+        assert_eq!(
+            sanitize_extractor_text("token=[redacted]&password=canary"),
+            "token=[redacted]&password=[redacted]"
+        );
+        assert_eq!(
+            sanitize_extractor_text("x=1&session=canary&[redacted]"),
+            "x=1&session=[redacted]&[redacted]"
+        );
+        let url = sanitize_extractor_text(
+            "see https://user:canarypw@example.com/a?k=[redacted]&sig=canary#frag",
+        );
+        assert_eq!(url, "see https://example.com/a?…#…");
+        let glued =
+            sanitize_extractor_text("[redacted]MnRhbmQ0NWZpdmUxMjM0NTY3ODkwYWJjZGVmZ2hpams");
+        assert_eq!(glued, "[redacted][redacted]");
+        let path = sanitize_extractor_text("[redacted]/home/alice/cookies.txt");
+        assert!(!path.contains("alice"), "{path}");
+    }
+
+    /// Review of #1253: Windows paths with forward slashes and home paths with
+    /// spaces are hidden whole.
+    #[test]
+    fn home_paths_with_forward_slashes_or_spaces_are_hidden_whole() {
+        assert_eq!(
+            sanitize_extractor_text("cannot open C:/Users/alice/AppData/cookies.txt"),
+            "cannot open [local path]"
+        );
+        assert_eq!(
+            sanitize_extractor_text("could not read '/home/alice smith/.config/ok-player/c.txt'."),
+            "could not read '[local path]'."
+        );
+        assert_eq!(
+            sanitize_extractor_text(
+                r#"can't open "C:\Users\Alice Smith\AppData\Roaming\cookies.txt": denied"#
+            ),
+            r#"can't open "[local path]": denied"#
+        );
+        assert_eq!(
+            sanitize_extractor_text("cannot open /Users/alice smith/Library/c.sqlite: denied"),
+            "cannot open [local path]: denied"
+        );
+        assert_eq!(
+            sanitize_extractor_text(r"no file C:\Users\Alice Smith\cookies.txt here"),
+            "no file [local path] here"
+        );
+    }
+
     #[test]
     fn cookie_advice_is_not_mistaken_for_a_cookie_file() {
         assert_eq!(
@@ -434,6 +665,10 @@ mod tests {
             "see (https://www.youtube.com/watch?v=abc&si=x#frag) now",
             "--password=hunter2 po_token=abc '/home/alice/x'.",
             "https://rr3---sn-abc.googlevideo.com/videoplayback/ei/Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZg",
+            r#"Authorization: "Bearer abc123" and {'Cookie': 'a=b'}"#,
+            "token=[redacted]&password=canary x=1&[redacted]",
+            "open '/home/alice smith/x.txt' or C:/Users/bob/c.txt or /home/carol d/e.txt: no",
+            r#"refused "Bearer abc123""#,
         ] {
             let once = sanitize_extractor_text(text);
             assert_eq!(sanitize_extractor_text(&once), once, "{text}");

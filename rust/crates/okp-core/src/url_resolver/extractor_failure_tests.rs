@@ -208,3 +208,61 @@ exit 1
     .expect_err("no yt-dlp");
     assert_eq!(missing.failure_class(), ExtractorFailureClass::ToolMissing);
 }
+
+/// Review of #1253: quoted headers, a marker beside a secret and home paths
+/// with spaces or forward slashes stay out of the card and the log.
+#[test]
+fn review_counterexamples_never_reach_the_card_or_the_log() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "ERROR: [youtube] fixture0001: HTTP Error 401 with Authorization: \"Bearer abc123\"\n",
+            &["abc123"],
+        ),
+        (
+            "ERROR: [youtube] fixture0001: request {'Authorization': 'Bearer abc123', 'Cookie': 'SID=xyz789'} failed\n",
+            &["abc123", "xyz789"],
+        ),
+        (
+            "ERROR: [generic] Unable to download webpage: token=[redacted]&password=canary\n",
+            &["canary"],
+        ),
+        (
+            "ERROR: could not load cookies from C:/Users/alice/AppData/Roaming/ok-player/cookies.txt\n",
+            &["alice", "AppData"],
+        ),
+        (
+            "ERROR: could not load cookies from '/home/alice smith/.local/share/ok-player/cookies.txt'\n",
+            &["alice", "smith", ".local/share"],
+        ),
+    ];
+    for (stderr, secrets) in cases {
+        let error = classify_yt_dlp_stderr(stderr, Some(1));
+        let card = diagnose_resolve_error(&error);
+        let log = error.log_line();
+        for text in [&card.title, &card.message, &card.detail, &log] {
+            for secret in *secrets {
+                assert!(!text.contains(secret), "{secret:?} leaked into {text:?}");
+            }
+        }
+    }
+}
+
+/// Review of #1253: a warning about age-restricted formats does not overrule
+/// yt-dlp's own `ERROR:` verdict; without an ERROR line the warning counts.
+#[test]
+fn the_error_line_decides_the_sign_in_class() {
+    let private = classify_yt_dlp_stderr(
+        "WARNING: [youtube] fixture0001: Skipping age-restricted formats\n\
+         ERROR: [youtube] fixture0001: Private video. Sign in if you've been granted access to this video\n",
+        Some(1),
+    );
+    assert_eq!(private.failure_class(), ExtractorFailureClass::Unavailable);
+    let warning_only = classify_yt_dlp_stderr(
+        "WARNING: [youtube] fixture0001: This video is age-restricted\n",
+        Some(1),
+    );
+    assert_eq!(
+        warning_only.failure_class(),
+        ExtractorFailureClass::SignInRequired
+    );
+}
