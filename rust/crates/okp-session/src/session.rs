@@ -4194,7 +4194,7 @@ impl State {
                 return None;
             }
             let format = self.url_resolver.replay_format_for(url)?;
-            (!self.replay_cache.can_replay(url, format.as_deref())).then_some(url)
+            (!self.replay_cache.can_replay(url, Some(format.as_str()))).then_some(url)
         });
         self.url_resolver.prefetch(candidate);
     }
