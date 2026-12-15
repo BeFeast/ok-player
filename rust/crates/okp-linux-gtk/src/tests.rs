@@ -2123,17 +2123,13 @@ fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
     let previous = MprisSnapshot {
         has_media: true,
         position_us: 95_000_000,
-        uri: Some("https://www.youtube.com/watch?v=first".to_owned()),
-        track_id: glib::variant::OwnedObjectPath::try_from("/ok_player/queue/0")
-            .unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
         ..MprisSnapshot::default()
     };
     let mut next = MprisSnapshot {
         has_media: true,
         position_us: 95_000_000,
-        uri: Some("https://www.youtube.com/watch?v=second".to_owned()),
-        track_id: glib::variant::OwnedObjectPath::try_from("/ok_player/queue/1")
-            .unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
         ..MprisSnapshot::default()
     };
     assert_eq!(
