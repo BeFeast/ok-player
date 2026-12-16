@@ -662,15 +662,18 @@ mod tests {
             }
             context.iteration(false);
         }
+        let ran_under_load = ran.get();
         busy.remove();
         // Drain whatever is still queued so the next case starts clean.
         while context.iteration(false) {}
-        ran.get()
+        ran_under_load
     }
 
     #[test]
     fn test_picker_outcome_runs_while_default_priority_work_stays_ready() {
-        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK.lock().unwrap();
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let context = glib::MainContext::default();
         let _context_guard = context.acquire().unwrap();
 
@@ -692,13 +695,18 @@ mod tests {
                 },
                 64,
             );
-            assert!(dispatched, "the picker outcome starved behind default-priority work");
+            assert!(
+                dispatched,
+                "the picker outcome starved behind default-priority work"
+            );
         }
     }
 
     #[test]
     fn test_picker_outcome_stays_asynchronous() {
-        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK.lock().unwrap();
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let context = glib::MainContext::default();
         let _context_guard = context.acquire().unwrap();
         let ran = Rc::new(Cell::new(false));
