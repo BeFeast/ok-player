@@ -168,7 +168,10 @@ fn unavailable_playlist_stops_loading_and_keeps_canonical_retry() {
 fn wait_for_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !state.borrow_mut().url_resolver.queue_prefetch_ready() {
-        assert!(Instant::now() < deadline, "the queue prefetch never resolved");
+        assert!(
+            Instant::now() < deadline,
+            "the queue prefetch never resolved"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
