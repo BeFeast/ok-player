@@ -254,4 +254,7 @@ unsafe extern "C" {
     pub fn glXGetProcAddressARB(name: *const u8) -> *mut c_void;
     pub fn glGetIntegerv(pname: c_uint, data: *mut c_int);
     pub fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    pub fn glGetString(name: c_uint) -> *const u8;
 }
+
+pub const GL_RENDERER: c_uint = 0x1F01;

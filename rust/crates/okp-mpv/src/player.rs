@@ -3295,6 +3295,16 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
+/// `GL_RENDERER` of the current OpenGL context, if one is current.
+pub fn current_gl_renderer() -> Option<String> {
+    let name = unsafe { ffi::glGetString(ffi::GL_RENDERER) };
+    if name.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) };
+    Some(name.to_string_lossy().into_owned())
+}
+
 pub fn current_render_target_size() -> Option<RenderTargetSize> {
     let mut viewport: [c_int; 4] = [0; 4];
     unsafe {

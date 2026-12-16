@@ -1086,6 +1086,21 @@ fn schedule_gtk_mpv_fallback(
     });
 }
 
+fn resize_gtk_gl_area(
+    state: &RefCell<PlayerState>,
+    width: i32,
+    height: i32,
+    software_gl: bool,
+    queue_render: impl FnOnce(),
+) {
+    state.borrow_mut().render_target_size =
+        (width > 0 && height > 0).then_some(okp_mpv::RenderTargetSize { width, height });
+    // On llvmpipe a pooled texture can stay black until the next render (#1243).
+    if software_gl {
+        queue_render();
+    }
+}
+
 fn connect_gtk_mpv(
     video_area: &gtk::GLArea,
     state: Rc<RefCell<PlayerState>>,
@@ -1097,6 +1112,9 @@ fn connect_gtk_mpv(
     let after_paint = Rc::new(RefCell::new(
         None::<(gdk::FrameClock, glib::SignalHandlerId)>,
     ));
+    // Only this GLArea's resize handler needs to remember its renderer.
+    let software_gl = Rc::new(Cell::new(false));
+    let realize_software_gl = Rc::clone(&software_gl);
     let realize_timing = Rc::clone(&timing);
     let realize_binding = Rc::clone(&frame_binding);
     let realize_after_paint = Rc::clone(&after_paint);
@@ -1108,7 +1126,18 @@ fn connect_gtk_mpv(
             return;
         }
 
-        let Some(mut mpv) = create_configured_mpv(&realize_state) else {
+        let renderer = okp_mpv::current_gl_renderer();
+        let plan = mpv_creation_plan(&realize_state, renderer.as_deref());
+        realize_software_gl.set(plan.gtk_software_gl);
+        if let Some(renderer) = renderer {
+            if plan.gtk_software_gl {
+                eprintln!("GTK GLArea renderer: {renderer} — applying libmpv software-GL workarounds");
+            } else {
+                eprintln!("GTK GLArea renderer: {renderer}");
+            }
+        }
+
+        let Some(mut mpv) = create_configured_mpv(&realize_state, &plan) else {
             return;
         };
 
@@ -1176,9 +1205,15 @@ fn connect_gtk_mpv(
     });
 
     let resize_state = Rc::clone(&state);
-    video_area.connect_resize(move |_, width, height| {
-        resize_state.borrow_mut().render_target_size =
-            (width > 0 && height > 0).then_some(okp_mpv::RenderTargetSize { width, height });
+    let resize_software_gl = Rc::clone(&software_gl);
+    video_area.connect_resize(move |area, width, height| {
+        resize_gtk_gl_area(
+            &resize_state,
+            width,
+            height,
+            resize_software_gl.get(),
+            || area.queue_render(),
+        );
     });
 
     let render_timing = Rc::clone(&timing);
@@ -1260,6 +1295,7 @@ fn connect_gtk_mpv(
     }
     let unrealize_state = Rc::clone(&state);
     video_area.connect_unrealize(move |area| {
+        software_gl.set(false);
         finish_gtk_timing(&unrealize_state, &timing, &after_paint);
         area.make_current();
         let mut state = unrealize_state.borrow_mut();
@@ -1306,7 +1342,8 @@ fn connect_software_mpv(
 ) {
     let realize_state = Rc::clone(&state);
     video_area.connect_realize(move |area| {
-        let Some(mut mpv) = create_configured_mpv(&realize_state) else {
+        let plan = mpv_creation_plan(&realize_state, None);
+        let Some(mut mpv) = create_configured_mpv(&realize_state, &plan) else {
             fail_software_renderer(
                 &realize_state,
                 "libmpv software player initialization failed",
@@ -1474,9 +1511,8 @@ pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: i
     );
 }
 
-fn create_configured_mpv(state: &Rc<RefCell<PlayerState>>) -> Option<Mpv> {
-    let plan = mpv_creation_plan(state);
-    let (mpv, source) = create_regular_mpv(&plan)?;
+fn create_configured_mpv(state: &Rc<RefCell<PlayerState>>, plan: &MpvCreationPlan) -> Option<Mpv> {
+    let (mpv, source) = create_regular_mpv(plan)?;
     arm_hwdec_guard(state, source);
     Some(finish_configured_mpv(state, mpv))
 }
@@ -1487,7 +1523,7 @@ fn create_configured_native_mpv(
     size: okp_mpv::RenderTargetSize,
     scale: i32,
 ) -> Option<Mpv> {
-    let plan = mpv_creation_plan(state);
+    let plan = mpv_creation_plan(state, None);
     let presentation_log = state.borrow().presentation_recorder.is_some();
     if let Some(target) = target {
         let attempt = Mpv::try_new_with_wayland_dmabuf(
@@ -1504,7 +1540,7 @@ fn create_configured_native_mpv(
                 return Some(finish_configured_mpv(state, mpv));
             }
             Ok(None) => {}
-            Err(error) if !plan.raw_options.is_empty() => {
+            Err(error) if plan.raw_options != plan.fallback_options => {
                 eprintln!(
                     "Failed to create the Wayland DMA-BUF player with custom mpv.conf options: {error}; retrying without them"
                 );
@@ -1512,7 +1548,7 @@ fn create_configured_native_mpv(
                 // an unusable value there must not take the player down with it.
                 match Mpv::try_new_with_wayland_dmabuf(
                     &plan.fallback.value,
-                    &[],
+                    &plan.fallback_options,
                     target,
                     size,
                     scale,
@@ -1534,9 +1570,7 @@ fn create_configured_native_mpv(
         }
     }
 
-    let (mpv, source) = create_regular_mpv(&plan)?;
-    arm_hwdec_guard(state, source);
-    Some(finish_configured_mpv(state, mpv))
+    create_configured_mpv(state, &plan)
 }
 
 /// Arm this engine's hardware-decode guard with the provenance of the `hwdec`
@@ -1548,6 +1582,8 @@ fn arm_hwdec_guard(state: &Rc<RefCell<PlayerState>>, source: hwdec_policy::Hwdec
 
 /// Everything a new engine needs to choose its decoder.
 struct MpvCreationPlan {
+    /// Whether the current GLArea needs a fresh frame after resizing.
+    gtk_software_gl: bool,
     /// What to ask mpv for first.
     primary: HwdecPlan,
     /// What to ask for if the escape-hatch options have to be dropped. Computed
@@ -1555,6 +1591,8 @@ struct MpvCreationPlan {
     /// cannot take the retry down with it as well.
     fallback: HwdecPlan,
     raw_options: Vec<(String, String)>,
+    /// Renderer defaults survive retries that discard the user's mpv.conf.
+    fallback_options: Vec<(String, String)>,
 }
 
 /// The `hwdec` values and raw mpv.conf options for a new engine.
@@ -1564,15 +1602,31 @@ struct MpvCreationPlan {
 /// stack of issue #675 `auto-safe` resolved to `vaapi-copy` and playback ran at
 /// 0.02x realtime. Renderer policy and the raw mpv.conf escape hatch still
 /// overrule it, in that order.
-fn mpv_creation_plan(state: &Rc<RefCell<PlayerState>>) -> MpvCreationPlan {
+///
+/// Only GtkGLArea supplies a renderer, from the context it just made current.
+/// Native Wayland and libmpv software output can share the same player state.
+fn mpv_creation_plan(
+    state: &Rc<RefCell<PlayerState>>,
+    gtk_renderer: Option<&str>,
+) -> MpvCreationPlan {
+    let gtk_software_gl =
+        gtk_renderer.is_some_and(okp_core::linux_renderer::is_software_gl_renderer);
     let plan = {
         let state = state.borrow();
-        let raw_options = configured_raw_mpv_options(&state.settings);
+        let user_options = configured_raw_mpv_options(&state.settings);
+        let raw_options =
+            okp_core::linux_renderer::merge_software_gl_mpv_options(&user_options, gtk_software_gl);
+        let fallback_options =
+            okp_core::linux_renderer::merge_software_gl_mpv_options(&[], gtk_software_gl);
         let renderer_override = state.renderer_mode.mpv_hwdec_override();
         MpvCreationPlan {
+            gtk_software_gl,
             primary: state.settings.hwdec_plan(renderer_override, &raw_options),
-            fallback: state.settings.hwdec_plan(renderer_override, &[]),
+            fallback: state
+                .settings
+                .hwdec_plan(renderer_override, &fallback_options),
             raw_options,
+            fallback_options,
         }
     };
     eprintln!(
@@ -1679,32 +1733,42 @@ pub(crate) fn enforce_hwdec_policy(
 /// its options while keeping its `hwdec` would fail again and leave the user
 /// with no player at all.
 fn create_regular_mpv(plan: &MpvCreationPlan) -> Option<(Mpv, hwdec_policy::HwdecSource)> {
-    match Mpv::new_with_options(&plan.primary.value, &plan.raw_options) {
-        Ok(mpv) => return Some((mpv, plan.primary.source)),
-        Err(error) if !plan.raw_options.is_empty() => {
-            eprintln!(
-                "Failed to create mpv with custom mpv.conf options: {error}; retrying without them"
-            );
-            match Mpv::new_with_hwdec(&plan.fallback.value) {
-                Ok(mpv) => return Some((mpv, plan.fallback.source)),
-                Err(error) => eprintln!("Failed to create mpv: {error}"),
-            }
+    create_regular_mpv_with(plan, Mpv::new_with_options)
+}
+
+fn create_regular_mpv_with<T, E: std::fmt::Display>(
+    plan: &MpvCreationPlan,
+    mut create: impl FnMut(&str, &[(String, String)]) -> Result<T, E>,
+) -> Option<(T, hwdec_policy::HwdecSource)> {
+    let mut attempt = |hwdec: &str, options: &[(String, String)]| {
+        create(hwdec, options)
+            .inspect_err(|error| eprintln!("Failed to create mpv with hwdec={hwdec}: {error}"))
+            .ok()
+    };
+    if let Some(mpv) = attempt(&plan.primary.value, &plan.raw_options) {
+        return Some((mpv, plan.primary.source));
+    }
+    if plan.raw_options != plan.fallback_options {
+        eprintln!("Retrying mpv without custom mpv.conf options");
+        if let Some(mpv) = attempt(&plan.fallback.value, &plan.fallback_options) {
+            return Some((mpv, plan.fallback.source));
         }
-        Err(error) => eprintln!("Failed to create mpv: {error}"),
     }
 
-    // Last resort: a player that decodes on the CPU beats no player at all.
-    if plan.fallback.value == hwdec_policy::HWDEC_OFF {
-        return None;
-    }
-    eprintln!("Retrying mpv with hwdec={}", hwdec_policy::HWDEC_OFF);
-    match Mpv::new_with_hwdec(hwdec_policy::HWDEC_OFF) {
-        Ok(mpv) => Some((mpv, hwdec_policy::HwdecSource::RendererForced)),
-        Err(error) => {
-            eprintln!("Failed to create mpv: {error}");
-            None
+    // Disabling hardware decoding does not change the GL renderer.
+    let mut source = plan.fallback.source;
+    if plan.fallback.value != hwdec_policy::HWDEC_OFF {
+        source = hwdec_policy::HwdecSource::RendererForced;
+        if let Some(mpv) = attempt(hwdec_policy::HWDEC_OFF, &plan.fallback_options) {
+            return Some((mpv, source));
         }
     }
+    // Keep a bare CPU startup for libmpv builds that reject a GL option.
+    if plan.fallback_options.is_empty() {
+        return None;
+    }
+    eprintln!("Retrying mpv without software GL defaults");
+    attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
 }
 
 fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
@@ -2613,6 +2677,143 @@ pub(crate) fn show_player_context_menu(
     );
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();
+}
+
+#[cfg(test)]
+mod gtk_gl_tests {
+    use super::*;
+
+    const LLVMPIPE: Option<&str> = Some("llvmpipe (LLVM 20.1.2)");
+
+    fn test_player(root: &tempfile::TempDir) -> PlayerState {
+        PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }
+    }
+
+    #[test]
+    fn mpv_creation_uses_software_defaults_only_for_the_current_renderer() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        assert_eq!(
+            mpv_creation_plan(&state, LLVMPIPE).raw_options,
+            [
+                ("opengl-pbo".into(), "no".into()),
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+            ]
+        );
+
+        state
+            .borrow_mut()
+            .settings
+            .set_raw_mpv_config("opengl-pbo=yes\ncache=yes");
+        assert_eq!(
+            mpv_creation_plan(&state, LLVMPIPE).raw_options,
+            [
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+                ("opengl-pbo".into(), "yes".into()),
+                ("cache".into(), "yes".into()),
+            ]
+        );
+        for renderer in [Some("Mesa Intel(R) UHD Graphics 620"), None] {
+            assert_eq!(
+                mpv_creation_plan(&state, renderer).raw_options,
+                [
+                    ("opengl-pbo".into(), "yes".into()),
+                    ("cache".into(), "yes".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn non_gtk_startup_after_llvmpipe_does_not_inherit_gl_options() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        state
+            .borrow_mut()
+            .settings
+            .set_raw_mpv_config("opengl-pbo=yes\ncache=yes");
+
+        let gtk = mpv_creation_plan(&state, LLVMPIPE);
+        assert_eq!(gtk.fallback_options.len(), 3);
+        let non_gtk = mpv_creation_plan(&state, None);
+        assert_eq!(
+            non_gtk.raw_options,
+            [
+                ("opengl-pbo".into(), "yes".into()),
+                ("cache".into(), "yes".into()),
+            ]
+        );
+        assert!(non_gtk.fallback_options.is_empty());
+    }
+
+    #[test]
+    fn software_gl_retries_drop_user_options_before_renderer_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(true);
+        player
+            .settings
+            .set_raw_mpv_config("hwdec=invalid\nopengl-pbo=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.to_vec()));
+            match hwdec {
+                "invalid" => Err("bad user option"),
+                "no" => Ok(()),
+                _ => Err("unavailable decoder"),
+            }
+        });
+        assert_eq!(
+            result,
+            Some(((), hwdec_policy::HwdecSource::RendererForced))
+        );
+        let defaults = vec![
+            ("opengl-pbo".into(), "no".into()),
+            ("fbo-format".into(), "rgba8".into()),
+            ("gpu-dumb-mode".into(), "yes".into()),
+        ];
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "invalid");
+        assert_eq!(calls[1].0, hwdec_policy::LINUX_ZERO_COPY_HWDEC);
+        assert_eq!(calls[1].1, defaults);
+        assert_eq!(calls[2], ("no".into(), defaults));
+    }
+
+    #[test]
+    fn unsupported_gl_options_still_allow_a_bare_cpu_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            options.is_empty().then_some(()).ok_or("unsupported option")
+        });
+        assert_eq!(calls, [("no".into(), 3), ("no".into(), 0)]);
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+    }
+
+    #[test]
+    fn resize_requests_a_fresh_frame_only_on_software_gl() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(test_player(&root)));
+        let mut requests = Vec::new();
+        for (renderer, width) in [(LLVMPIPE, 800), (Some("AMD Radeon"), 1024)] {
+            let plan = mpv_creation_plan(&state, renderer);
+            resize_gtk_gl_area(&state, width, 600, plan.gtk_software_gl, || {
+                requests.push(state.borrow().render_target_size.unwrap().width);
+            });
+            assert_eq!(state.borrow().render_target_size.unwrap().width, width);
+        }
+        assert_eq!(requests, [800]);
+    }
 }
 
 #[cfg(test)]

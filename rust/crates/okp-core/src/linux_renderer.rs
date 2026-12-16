@@ -83,6 +83,47 @@ pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool 
     vaapi_display_initializes
 }
 
+/// OpenGL `GL_RENDERER` strings that name CPU rasterizers (Mesa llvmpipe,
+/// softpipe or swrast, SwiftShader). Playback through libmpv's OpenGL VO on
+/// these stacks can intermittently paint a black texture while audio advances
+/// (#1243).
+pub fn is_software_gl_renderer(renderer: &str) -> bool {
+    let renderer = renderer.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "software rasterizer",
+        "swiftshader",
+    ]
+    .iter()
+    .any(|name| renderer.contains(name))
+}
+
+/// libmpv GPU options that stabilize the OpenGL renderer on CPU rasterizers.
+pub const SOFTWARE_GL_MPV_WORKAROUNDS: &[(&str, &str)] = &[
+    ("opengl-pbo", "no"),
+    ("fbo-format", "rgba8"),
+    ("gpu-dumb-mode", "yes"),
+];
+
+/// Prepend only missing software GL defaults. User options are ordered and
+/// may repeat, e.g. each `vf-add` appends another filter.
+pub fn merge_software_gl_mpv_options(
+    options: &[(String, String)],
+    active: bool,
+) -> Vec<(String, String)> {
+    if !active {
+        return options.to_vec();
+    }
+    SOFTWARE_GL_MPV_WORKAROUNDS
+        .iter()
+        .filter(|(name, _)| !options.iter().any(|(key, _)| key == *name))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .chain(options.iter().cloned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +176,49 @@ mod tests {
         assert!(!allow_wayland_vaapi_interop(false, false));
         assert!(!allow_wayland_vaapi_interop(true, true));
         assert!(!allow_wayland_vaapi_interop(false, true));
+    }
+
+    #[test]
+    fn software_gl_renderer_names_cpu_rasterizers_only() {
+        for renderer in [
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+            "softpipe",
+            "Software Rasterizer",
+            "Mesa X11 swrast",
+            "Google SwiftShader",
+        ] {
+            assert!(is_software_gl_renderer(renderer), "{renderer}");
+        }
+        for renderer in [
+            "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+            "AMD Radeon RX 6600 (radeonsi, navi23, LLVM 17.0.6, DRM 3.54)",
+            "NVIDIA GeForce RTX 3060/PCIe/SSE2",
+            "virgl (Mesa)",
+            "zink Vulkan 1.3(NVIDIA GeForce RTX 3060 (NVIDIA_PROPRIETARY))",
+            "",
+        ] {
+            assert!(!is_software_gl_renderer(renderer), "{renderer}");
+        }
+    }
+
+    #[test]
+    fn software_gl_defaults_preserve_user_overrides_and_repeated_filters_in_order() {
+        let user = vec![
+            ("vf-add".into(), "hflip".into()),
+            ("opengl-pbo".into(), "yes".into()),
+            ("vf-add".into(), "vflip".into()),
+        ];
+        let merged = merge_software_gl_mpv_options(&user, true);
+        assert_eq!(
+            merged,
+            vec![
+                ("fbo-format".into(), "rgba8".into()),
+                ("gpu-dumb-mode".into(), "yes".into()),
+                ("vf-add".into(), "hflip".into()),
+                ("opengl-pbo".into(), "yes".into()),
+                ("vf-add".into(), "vflip".into()),
+            ]
+        );
+        assert_eq!(merge_software_gl_mpv_options(&user, false), user);
     }
 }
