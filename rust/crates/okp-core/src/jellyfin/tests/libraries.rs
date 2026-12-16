@@ -762,3 +762,85 @@ fn folder_pages_assign_same_movie_key_for_partial_provider_copies_and_split_rema
     assert_ne!(key_a, key_remake);
     calls.join().unwrap();
 }
+
+#[test]
+fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
+    let item = format!("{:032x}", 2);
+    let (origin, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Clips", "homevideos")]),
+        page(vec![child(1, 2, "Clip", "Video")]),
+        body(
+            &json!({"MediaSources":[
+                {"Protocol":"File","SupportsTranscoding":true,"Id":"x&api_key=bad"},
+                {"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+                 "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}],
+                 "TranscodingUrl":"https://other.example.com/private-token"}
+            ]})
+            .to_string(),
+        ),
+        body("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nmain.m3u8?api_key=private-token\n"),
+        body("#EXTM3U\n#EXTINF:4,\nhls1/main/0.ts?api_key=private-token\n#EXT-X-ENDLIST\n"),
+        body("media"),
+        (204, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &origin);
+    configure(&mut client, false);
+    let play = json!({"action":"tvplay","id":item});
+    assert!(request(&mut client, play.clone())["error"].is_string());
+    let folder = children(&mut client, 1, 1, 0);
+    assert_eq!(folder["entries"][0]["video"]["id"], item);
+    let result = request(&mut client, play);
+    let url = result["stream"].as_str().expect("missing TV stream");
+    let base = format!(
+        "http://{}",
+        url.parse::<ureq::http::Uri>().unwrap().authority().unwrap()
+    );
+    let get = |uri: &str| {
+        let mut response = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(uri)
+            .call()
+            .unwrap();
+        response.body_mut().read_to_string().unwrap()
+    };
+    let master = get(url);
+    let main = get(&format!("{base}{}", master.lines().last().unwrap()));
+    for value in [url, &master, &main] {
+        assert!(!value.contains("private-token") && !value.contains(&item));
+    }
+    let segment = main.lines().find(|line| line.ends_with(".ts")).unwrap();
+    assert_eq!(get(&format!("{base}{segment}")), "media");
+    assert_eq!(request(&mut client, json!({"action":"tvstop"})), json!({}));
+    let requests = calls.join().unwrap();
+    let start = &requests[4].line;
+    assert!(start.starts_with(&format!(
+        "GET /jf/Videos/{item}/master.m3u8?MediaSourceId=source&"
+    )));
+    assert!(start.contains("VideoCodec=h264&AudioCodec=aac"));
+    let session = start
+        .split("PlaySessionId=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    assert!(Uuid::parse_str(session).is_ok());
+    assert!(
+        requests[7]
+            .line
+            .starts_with("DELETE /jf/Videos/ActiveEncodings?deviceId=")
+    );
+    assert!(
+        requests[7]
+            .line
+            .contains(&format!("&playSessionId={session} "))
+    );
+    for req in &requests[3..] {
+        assert!(req.auth.contains("private-token"));
+        assert!(!req.line.contains("api_key") && !req.line.contains("/Sessions/Playing"));
+    }
+}
