@@ -129,6 +129,7 @@ mod toast_text;
 mod track_popovers;
 mod up_next_view;
 mod updates;
+mod vaapi_probe;
 mod window;
 mod window_frame;
 pub(crate) use about::*;
@@ -288,6 +289,33 @@ struct ShellUrlResolver(SessionUrlResolver);
 impl Default for ShellUrlResolver {
     fn default() -> Self {
         Self(SessionUrlResolver::new(Arc::new(|| {}), Vec::new()))
+    }
+}
+
+impl ShellUrlResolver {
+    /// Keep the player's own `yt-dlp` and Deno under `$XDG_DATA_HOME/ok-player`
+    /// (#1230): the AppImage bundles neither, and without them a host with no
+    /// system `yt-dlp` cannot open YouTube. `OKP_MANAGED_TOOLS=off` keeps
+    /// discovery on `PATH` only; `OKP_MANAGED_TOOLS_SOURCE` installs from a
+    /// local release folder.
+    fn enable_managed_tools(&mut self) {
+        self.enable_managed_tools_with(
+            &okp_core::managed_tools::ManagedToolsSetting::from_env(),
+            integration::user_data_home(),
+        );
+    }
+
+    fn enable_managed_tools_with(
+        &mut self,
+        setting: &okp_core::managed_tools::ManagedToolsSetting,
+        data_home: Option<PathBuf>,
+    ) {
+        let (Some(source), Some(data_home)) = (setting.release_source(), data_home) else {
+            return;
+        };
+        self.0.set_data_dir(Some(data_home.join("ok-player")));
+        self.0.set_release_source(source);
+        self.0.configure_access(false, true);
     }
 }
 
@@ -551,6 +579,9 @@ struct MprisSnapshot {
     shuffle: bool,
     can_go_next: bool,
     can_go_previous: bool,
+    /// The shell's source generation: changes only when another source loads,
+    /// unlike `track_id`, which follows the item's Up Next index (#1242).
+    source_generation: u64,
     track_id: OwnedObjectPath,
     title: String,
     uri: Option<String>,
@@ -581,6 +612,7 @@ impl Default for MprisSnapshot {
             shuffle: false,
             can_go_next: false,
             can_go_previous: false,
+            source_generation: 0,
             track_id: mpris_track_id(),
             title: "OK Player".to_owned(),
             uri: None,
@@ -1610,8 +1642,22 @@ impl ChromeVisibility {
     }
 
     fn show_now(&self) {
-        self.is_revealed.set(true);
+        if !self.is_revealed.replace(true) {
+            Self::report_revealed(true);
+        }
         self.set_all_revealed(true);
+    }
+
+    /// Trace each auto-hide edge at the moment the shell commits it.
+    ///
+    /// A harness cannot read this off the screen: under a software GL stack the
+    /// first fade can hold the main thread in shader compilation for seconds, so
+    /// a screenshot taken after a fixed delay still shows the last painted frame
+    /// with the OSC up (#1197). The line is printed before any of that work.
+    fn report_revealed(revealed: bool) {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: chrome revealed={revealed}");
+        }
     }
 
     fn set_all_revealed(&self, revealed: bool) {
@@ -1683,7 +1729,9 @@ impl ChromeVisibility {
         let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
             hide_source.borrow_mut().take();
             if auto_hide_enabled.get() && pin_count.get() == 0 {
-                is_revealed.set(false);
+                if is_revealed.replace(false) {
+                    Self::report_revealed(false);
+                }
                 Self::apply_osc_visibility(
                     &revealer,
                     has_media.get(),
@@ -2132,6 +2180,7 @@ struct SidePanelSnapshot {
     current_url: Option<String>,
     current_title: Option<String>,
     playlist: Vec<PlaylistItem>,
+    titled_queue: Option<okp_session::queue::QueueView>,
     queue_current: Option<usize>,
     queue_next: Option<usize>,
     // Embedded chapters as mpv reports them, for the thumbnail cache warm-up.

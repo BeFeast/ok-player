@@ -406,6 +406,33 @@ impl InitialFitState {
         true
     }
 
+    /// Record the current source's latest valid dimensions while its fit is
+    /// still owed. A size reported before the source settles (a rotated video
+    /// read before its rotation is known) is replaced by the settled one, so the
+    /// fit a shell takes matches the size it has seen. Once taken, later sizes
+    /// never become a fit.
+    pub fn observe_latest_dimensions(
+        &mut self,
+        source_generation: u64,
+        video_width: i32,
+        video_height: i32,
+    ) -> bool {
+        if self.source_generation != Some(source_generation)
+            || self.consumed
+            || video_width <= 0
+            || video_height <= 0
+        {
+            return false;
+        }
+        let video = WindowSize {
+            width: video_width,
+            height: video_height,
+        };
+        let changed = self.video != Some(video);
+        self.video = Some(video);
+        changed
+    }
+
     /// Whether a valid fit is ready without consuming it.
     pub fn is_ready(&self, source_generation: u64) -> bool {
         self.source_generation == Some(source_generation) && self.video.is_some() && !self.consumed
@@ -1016,6 +1043,27 @@ mod tests {
         assert!(state.observe_dimensions(8, 1920, 1080));
         assert_eq!(state.take(7), None);
         assert_eq!(state.take(8).map(|request| request.video.width), Some(1920));
+    }
+
+    #[test]
+    fn an_owed_fit_follows_the_latest_size_until_it_is_taken() {
+        let mut state = InitialFitState::default();
+        state.begin_source(3);
+        assert!(!state.observe_latest_dimensions(2, 2160, 3840));
+        assert!(!state.observe_latest_dimensions(3, 2160, 0));
+        // A rotated phone video first reads as its stored landscape frame.
+        assert!(state.observe_latest_dimensions(3, 3840, 2160));
+        assert!(state.observe_latest_dimensions(3, 2160, 3840));
+        assert!(!state.observe_latest_dimensions(3, 2160, 3840));
+        assert_eq!(
+            state.take(3).map(|request| request.video),
+            Some(WindowSize {
+                width: 2160,
+                height: 3840,
+            })
+        );
+        assert!(!state.observe_latest_dimensions(3, 1920, 1080));
+        assert_eq!(state.take(3), None, "a later size never refits");
     }
 
     #[test]

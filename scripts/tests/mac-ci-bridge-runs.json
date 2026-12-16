@@ -1,0 +1,1099 @@
+{
+ "allocation_with_capacity_annotation": {
+  "source": "GitHub run 49380016817 (Forgejo 4359 attempt 2): jobs and check-run annotations as recorded",
+  "run": {
+   "status": "completed",
+   "conclusion": "failure"
+  },
+  "jobs": [
+   {
+    "id": 151975818810,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "runner_id": 0,
+    "runner_name": "",
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-14T20:03:13Z",
+    "completed_at": "2026-12-14T20:21:57Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49380016817/job/151975818810",
+    "steps": []
+   },
+   {
+    "id": 151989500574,
+    "name": "Aggregate macOS build and verification",
+    "status": "completed",
+    "conclusion": "failure",
+    "runner_id": 1000064207,
+    "runner_name": "GitHub Actions 1000064207",
+    "labels": [
+     "ubuntu-latest"
+    ],
+    "created_at": "2026-12-14T20:21:58Z",
+    "completed_at": "2026-12-14T20:22:15Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49380016817/job/151989500574",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download verification shard artifacts",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Merge evidence and verify shard completeness",
+      "status": "completed",
+      "conclusion": "failure"
+     },
+     {
+      "name": "Upload player and native evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 151989504814,
+    "name": "Verify relocated ZIP at 2× (shard ${{ matrix.shard }}/${{ matrix.total }})",
+    "status": "completed",
+    "conclusion": "skipped",
+    "runner_id": null,
+    "runner_name": null,
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-14T20:21:58Z",
+    "completed_at": "2026-12-14T20:21:57Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49380016817/job/151989504814",
+    "steps": []
+   }
+  ],
+  "annotations": {
+   "151975818810": [
+    {
+     "title": "",
+     "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+     "annotation_level": "failure"
+    },
+    {
+     "title": "",
+     "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+     "annotation_level": "notice"
+    }
+   ]
+  }
+ },
+ "allocation_without_annotation": {
+  "source": "GitHub run 49426609043 (Forgejo 4381 attempt 4): jobs as recorded; annotations omitted, as when GitHub adds none or the token cannot read check runs",
+  "run": {
+   "status": "completed",
+   "conclusion": "failure"
+  },
+  "jobs": [
+   {
+    "id": 152140497713,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "completed",
+    "conclusion": "success",
+    "runner_id": 1000064394,
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-15T00:10:51Z",
+    "started_at": "2026-12-15T00:19:12Z",
+    "completed_at": "2026-12-15T00:29:58Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49426609043/job/152140497713",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Plan verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Prepare directories and the pinned Rust toolchain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Assemble the pinned libmpv runtime from upstream",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Generate playback and subtitle fixtures with a pinned ffmpeg",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Signing identity self-test (throwaway certificate)",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Build app",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check bundled libraries, rpaths and signature",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check the document types macOS resolves",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Bounded smoke from a relocated copy",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Record the app checksum, version and signing",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload build receipt for verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152150941296,
+    "name": "Verify relocated ZIP at 2× (shard 1/3)",
+    "status": "completed",
+    "conclusion": "success",
+    "runner_id": 1000064399,
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-15T00:29:59Z",
+    "started_at": "2026-12-15T00:30:01Z",
+    "completed_at": "2026-12-15T00:51:01Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49426609043/job/152150941296",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Verify downloaded app archive checksum",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Fetch pinned ffmpeg for scenario fixtures",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Make GnuPG available to the isolated update fixture",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run assigned 2× verification shard",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload shard verification evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152150941335,
+    "name": "Verify relocated ZIP at 2× (shard 2/3)",
+    "status": "completed",
+    "conclusion": "success",
+    "runner_id": 1000064400,
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-15T00:29:59Z",
+    "started_at": "2026-12-15T00:35:02Z",
+    "completed_at": "2026-12-15T01:02:14Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49426609043/job/152150941335",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Verify downloaded app archive checksum",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Fetch pinned ffmpeg for scenario fixtures",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Make GnuPG available to the isolated update fixture",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run assigned 2× verification shard",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload shard verification evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152150941361,
+    "name": "Verify relocated ZIP at 2× (shard 3/3)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "runner_id": 0,
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-15T00:29:59Z",
+    "started_at": "2026-12-15T00:29:59Z",
+    "completed_at": "2026-12-15T00:44:59Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49426609043/job/152150941361",
+    "steps": []
+   },
+   {
+    "id": 152168169151,
+    "name": "Aggregate macOS build and verification",
+    "status": "completed",
+    "conclusion": "failure",
+    "runner_id": 1000064419,
+    "labels": [
+     "ubuntu-latest"
+    ],
+    "created_at": "2026-12-15T01:02:14Z",
+    "started_at": "2026-12-15T01:02:16Z",
+    "completed_at": "2026-12-15T01:02:33Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49426609043/job/152168169151",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download verification shard artifacts",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Merge evidence and verify shard completeness",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload player and native evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   }
+  ],
+  "annotations": {}
+ },
+ "verification_failure_after_steps_ran": {
+  "source": "GitHub run 49382394709 (Forgejo 4381 attempt 1): shard 2/3 cancelled in 'Run assigned 2× verification shard' after it ran",
+  "run": {
+   "status": "completed",
+   "conclusion": "failure"
+  },
+  "jobs": [
+   {
+    "id": 151984291385,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Plan verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Prepare directories and the pinned Rust toolchain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Assemble the pinned libmpv runtime from upstream",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Generate playback and subtitle fixtures with a pinned ffmpeg",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Signing identity self-test (throwaway certificate)",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Build app",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check bundled libraries, rpaths and signature",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check the document types macOS resolves",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Bounded smoke from a relocated copy",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Record the app checksum, version and signing",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload build receipt for verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152004294562,
+    "name": "Verify relocated ZIP at 2× (shard 2/3)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Verify downloaded app archive checksum",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Fetch pinned ffmpeg for scenario fixtures",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Make GnuPG available to the isolated update fixture",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run assigned 2× verification shard",
+      "status": "completed",
+      "conclusion": "cancelled"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload shard verification evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152004294609,
+    "name": "Verify relocated ZIP at 2× (shard 1/3)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Verify downloaded app archive checksum",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Fetch pinned ffmpeg for scenario fixtures",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Make GnuPG available to the isolated update fixture",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run assigned 2× verification shard",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload shard verification evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152004294801,
+    "name": "Verify relocated ZIP at 2× (shard 3/3)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Verify downloaded app archive checksum",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Fetch pinned ffmpeg for scenario fixtures",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Make GnuPG available to the isolated update fixture",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run assigned 2× verification shard",
+      "status": "completed",
+      "conclusion": "cancelled"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload shard verification evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152028048213,
+    "name": "Aggregate macOS build and verification",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "steps": []
+   }
+  ],
+  "annotations": {}
+ },
+ "build_failure": {
+  "source": "derived from GitHub run 49434350903 (Forgejo 4359 attempt 7): 'Build app' set to failure, later steps and jobs as GitHub reports them then",
+  "run": {
+   "status": "completed",
+   "conclusion": "failure"
+  },
+  "jobs": [
+   {
+    "id": 152167322985,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Plan verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Prepare directories and the pinned Rust toolchain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Assemble the pinned libmpv runtime from upstream",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Generate playback and subtitle fixtures with a pinned ffmpeg",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Signing identity self-test (throwaway certificate)",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Build app",
+      "status": "completed",
+      "conclusion": "failure"
+     },
+     {
+      "name": "Check bundled libraries, rpaths and signature",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Check the document types macOS resolves",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Bounded smoke from a relocated copy",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Record the app checksum, version and signing",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Upload build receipt for verification shards",
+      "status": "completed",
+      "conclusion": "skipped"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152175559907,
+    "name": "Verify relocated ZIP at 2× (shard 2/3)",
+    "status": "completed",
+    "conclusion": "skipped",
+    "steps": []
+   },
+   {
+    "id": 152187837143,
+    "name": "Aggregate macOS build and verification",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download verification shard artifacts",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Merge evidence and verify shard completeness",
+      "status": "completed",
+      "conclusion": "failure"
+     },
+     {
+      "name": "Upload player and native evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   }
+  ],
+  "annotations": {}
+ },
+ "artifact_upload_failure_after_build_ran": {
+  "source": "derived from GitHub run 49434350903 (Forgejo 4359 attempt 7): 'Upload build receipt for verification shards' set to failure",
+  "run": {
+   "status": "completed",
+   "conclusion": "failure"
+  },
+  "jobs": [
+   {
+    "id": 152167322985,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Plan verification shards",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Prepare directories and the pinned Rust toolchain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Assemble the pinned libmpv runtime from upstream",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Generate playback and subtitle fixtures with a pinned ffmpeg",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Signing identity self-test (throwaway certificate)",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Import the stable signing identity, if configured",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Build app",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check bundled libraries, rpaths and signature",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Check the document types macOS resolves",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Bounded smoke from a relocated copy",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Record the app checksum, version and signing",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Remove the temporary signing keychain",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Upload build receipt for verification shards",
+      "status": "completed",
+      "conclusion": "failure"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   },
+   {
+    "id": 152175559907,
+    "name": "Verify relocated ZIP at 2× (shard 2/3)",
+    "status": "completed",
+    "conclusion": "skipped",
+    "steps": []
+   },
+   {
+    "id": 152187837143,
+    "name": "Aggregate macOS build and verification",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download built app receipt",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Download verification shard artifacts",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Merge evidence and verify shard completeness",
+      "status": "completed",
+      "conclusion": "failure"
+     },
+     {
+      "name": "Upload player and native evidence",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Post Run actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   }
+  ],
+  "annotations": {}
+ },
+ "bridge_deadline_while_queued": {
+  "source": "GitHub run 49380016817 (Forgejo 4359 attempt 2) at the point the build job was still queued; the bridge deadline is shorter than the queue time",
+  "run": {
+   "status": "in_progress",
+   "conclusion": null
+  },
+  "jobs": [
+   {
+    "id": 151975818810,
+    "name": "Build Apple Silicon app (GitHub-hosted)",
+    "status": "queued",
+    "conclusion": null,
+    "runner_id": 0,
+    "runner_name": "",
+    "labels": [
+     "macos-26"
+    ],
+    "created_at": "2026-12-14T20:03:13Z",
+    "html_url": "https://github.com/BeFeast/ok-player/actions/runs/49380016817/job/151975818810",
+    "steps": []
+   }
+  ],
+  "annotations": {}
+ }
+}

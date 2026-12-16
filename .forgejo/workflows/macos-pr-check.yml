@@ -118,4 +118,4 @@ jobs:
           name: macos-player-${{ env.HEAD_SHA }}
           path: mac-ci-artifact/
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 3

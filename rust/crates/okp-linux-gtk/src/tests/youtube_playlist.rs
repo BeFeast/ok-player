@@ -1,0 +1,318 @@
+use super::*;
+use okp_core::url_resolver::UrlResolverMode;
+use std::os::unix::fs::PermissionsExt;
+
+const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture&si=discard";
+const WATCH: &str = "https://music.youtube.com/watch?v=fixture0007&list=PLfixture";
+
+fn player(root: &Path) -> Rc<RefCell<PlayerState>> {
+    let executable = root.join("yt-dlp");
+    let entries: Vec<_> = (1..=48)
+        .map(|i| serde_json::json!({"id":format!("fixture{i:04}"),"title":format!("Song {i}")}))
+        .collect();
+    fs::write(
+        root.join("flat.json"),
+        serde_json::json!({"entries":entries}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+for url do :; done
+printf '%s\n' "$url" >> calls
+case "$*" in
+    *--flat-playlist*) cat flat.json ;;
+    *--no-playlist*) echo '{"url":"http://127.0.0.1:9/stream.mp4"}' ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut state = PlayerState {
+        mpv: Some(Mpv::new().unwrap()),
+        history: history::HistoryStore::open_test(root.join("history.json")),
+        ..PlayerState::default()
+    };
+    state
+        .url_resolver
+        .configure(
+            UrlResolverMode::Executable,
+            Some(executable.to_string_lossy().into_owned()),
+            Some(3000),
+        )
+        .unwrap();
+    Rc::new(RefCell::new(state))
+}
+
+fn settle(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.borrow().url_resolver.is_resolving() {
+        poll_url_resolution(state);
+        assert!(Instant::now() < deadline, "Open URL failed to complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn open_url_expands_youtube_music_in_order_and_resolves_only_reached_tracks() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    let calls = || fs::read_to_string(root.path().join("calls")).unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    {
+        let state = state.borrow();
+        assert_eq!(state.playlist.list().len(), 48);
+        let snapshot = mpris_snapshot_from_state(&state, None);
+        assert!(snapshot.can_go_next);
+        assert_eq!(snapshot.title, "Song 1");
+        assert_eq!(snapshot.tracklist.len(), 48);
+        for (index, track) in snapshot.tracklist.iter().enumerate() {
+            let i = index + 1;
+            assert_eq!(track.title, format!("Song {i}"));
+            assert_eq!(
+                track.uri,
+                Some(format!("https://www.youtube.com/watch?v=fixture{i:04}"))
+            );
+        }
+        assert_eq!(
+            calls().lines().count(),
+            2,
+            "flat lookup and first track only"
+        );
+        assert!(!calls().contains("si="));
+    }
+    assert!(navigate_playlist(&state, 1));
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Song 2");
+    assert!(advance_playlist_on_eof(&state));
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Song 3");
+    assert_eq!(calls().lines().count(), 4);
+    assert_eq!(route_open_url_text(&state, WATCH.to_owned()), None);
+    settle(&state);
+    let state = state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(WATCH));
+    assert_eq!(state.playlist.list().len(), 1);
+    assert!(!mpris_snapshot_from_state(&state, None).can_go_next);
+    assert_eq!(calls().matches("/playlist?").count(), 1);
+}
+
+#[test]
+fn repeated_video_keeps_its_mpris_occurrence_and_duration() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"},{"id":"fixture0001","title":"One"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert!(jump_playlist_index(&state, 2));
+    settle(&state);
+    let state = state.borrow();
+    let snapshot = mpris_snapshot_from_state(
+        &state,
+        Some(PlaybackState {
+            duration: Some(42.0),
+            ..PlaybackState::default()
+        }),
+    );
+    assert_eq!(snapshot.track_id, snapshot.tracklist[2].id);
+    assert_ne!(snapshot.track_id, snapshot.tracklist[0].id);
+    assert_eq!(snapshot.tracklist[0].duration_us, None);
+    assert_eq!(snapshot.tracklist[2].duration_us, Some(42_000_000));
+
+    let entries = up_next_entries(&SidePanelSnapshot {
+        playlist: state.playlist.list().items().to_vec(),
+        titled_queue: Some(state.playlist.queue_view(None)),
+        ..SidePanelSnapshot::default()
+    });
+    assert!(matches!(
+        &entries[0],
+        UpNextEntry::Pinned { row, .. } if row.index == 2 && row.title == "One"
+    ));
+    assert!(matches!(
+        &entries[3],
+        UpNextEntry::Item { row, .. } if row.index == 1 && row.title == "Two"
+    ));
+}
+
+#[test]
+fn unavailable_playlist_stops_loading_and_keeps_canonical_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(root.path().join("flat.json"), r#"{"entries":[]}"#).unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    let state = state.borrow();
+    assert!(!state.url_resolver.is_resolving());
+    assert_eq!(
+        state.media_load_state,
+        network_media::MediaLoadState::Failed
+    );
+    let page = "https://www.youtube.com/playlist?list=PLfixture";
+    assert_eq!(state.current_url.as_deref(), Some(page));
+    assert_eq!(
+        state.retry_load_source,
+        Some(network_media::LoadFailureSource::url(page))
+    );
+    let diagnostic = state.last_load_diagnostic.as_ref().unwrap();
+    assert_eq!(diagnostic.title, "No playable playlist entries");
+    assert!(!diagnostic.detail.contains("PLfixture"));
+}
+
+fn wait_for_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.borrow_mut().url_resolver.queue_prefetch_ready() {
+        assert!(
+            Instant::now() < deadline,
+            "the queue prefetch never resolved"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_calls(calls: &dyn Fn() -> String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !calls().contains(needle) {
+        assert!(Instant::now() < deadline, "yt-dlp never ran for {needle}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The engine's `FileLoaded` for the current source, which these tests never receive.
+fn file_loaded(state: &Rc<RefCell<PlayerState>>) {
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+}
+
+#[test]
+fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"},{"id":"fixture0003","title":"Three"}]}"#,
+    )
+    .unwrap();
+    let calls = || fs::read_to_string(root.path().join("calls")).unwrap_or_default();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert_eq!(calls().lines().count(), 2, "flat lookup and first track");
+
+    // Resolved but not loaded yet: the engine is still opening One.
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+    assert_eq!(calls().lines().count(), 2, "nothing beside One's open");
+
+    // The shell's poll tick starts resolving the next track while One plays.
+    file_loaded(&state);
+    sync_queue_prefetch(&state);
+    assert_eq!(
+        state.borrow().url_resolver.queue_prefetch_url(),
+        Some("https://www.youtube.com/watch?v=fixture0002")
+    );
+    wait_for_calls(&calls, "fixture0002");
+    for _ in 0..5 {
+        sync_queue_prefetch(&state);
+    }
+    assert_eq!(
+        calls().lines().count(),
+        3,
+        "ticks never restart the prefetch"
+    );
+
+    // Manual Next adopts it once resolved: no further yt-dlp run.
+    wait_for_queue_prefetch(&state);
+    assert!(navigate_playlist(&state, 1));
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Two");
+    assert_eq!(
+        calls().lines().count(),
+        3,
+        "Next reused the prefetched stream"
+    );
+
+    // The end of Two auto-advances to the prefetched Three.
+    file_loaded(&state);
+    sync_queue_prefetch(&state);
+    wait_for_calls(&calls, "fixture0003");
+    wait_for_queue_prefetch(&state);
+    assert!(advance_playlist_on_eof(&state));
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Three");
+    assert_eq!(
+        calls().lines().count(),
+        4,
+        "EOF advance reused the prefetch"
+    );
+
+    // Last item without Repeat: nothing left to prefetch.
+    file_loaded(&state);
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+}
+
+#[test]
+fn private_session_does_not_prefetch_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    state.borrow_mut().private_session = true;
+    file_loaded(&state);
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+}
+
+#[test]
+fn up_next_edit_above_the_playing_track_keeps_the_mpris_position() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"},{"id":"fixture0003","title":"Three"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert!(jump_playlist_index(&state, 1));
+    settle(&state);
+    let playing = Some(PlaybackState {
+        time_pos: Some(95.0),
+        duration: Some(200.0),
+        ..PlaybackState::default()
+    });
+    let previous = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_eq!(previous.position_us, 95_000_000);
+
+    // Removing One renumbers Two's tracklist id while Two keeps playing.
+    assert!(remove_playlist_item(&state, 0));
+    let mut edited = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_ne!(
+        edited.track_id, previous.track_id,
+        "the edit renumbers the id"
+    );
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut edited),
+        None,
+        "a queue edit must not emit Seeked(0)"
+    );
+    assert_eq!(edited.position_us, 95_000_000);
+
+    // A real track change still resets the position.
+    assert!(navigate_playlist(&state, 1));
+    settle(&state);
+    let mut changed = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_eq!(mpris_track_transition_seek(&edited, &mut changed), Some(0));
+    assert_eq!(changed.position_us, 0);
+}

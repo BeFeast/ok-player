@@ -4,6 +4,10 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod stream_refusal;
+mod youtube_playlist;
+mod ytdlp_error;
+
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
 }
@@ -296,6 +300,22 @@ fn floating_volume_control_keeps_a_fixed_osc_footprint() {
 }
 
 #[test]
+fn volume_fill_ends_at_the_thumb_centre_gtk_places() {
+    // GtkRange places a 14px thumb at (122 - 14) * fraction, so its centre runs 7..115;
+    // the drawn fill must end there, not on the bare 3..119 rail (#1183).
+    let width = f64::from(VOLUME_TRACK_WIDTH);
+    let thumb = f64::from(VOLUME_THUMB_SIZE);
+    for level in [0.0, 13.0, 64.0, 100.0, 124.0, 130.0] {
+        let gtk_centre = (width - thumb) * (level / okp_core::volume::MAX_VOLUME) + thumb / 2.0;
+        let fill = volume_fill_end(width, okp_core::volume::VolumeState::new(level));
+        assert!(
+            (fill - gtk_centre).abs() < 1e-9,
+            "level {level}: {fill} vs {gtk_centre}"
+        );
+    }
+}
+
+#[test]
 fn timeline_layers_share_one_vertical_center_at_normal_and_live_widths() {
     for width in [300, 900] {
         let geometry = timeline_geometry(width, TIMELINE_HEIGHT, 0.25, 0.70);
@@ -326,7 +346,8 @@ fn floating_volume_css_pins_capsule_geometry_motion_and_state_colors() {
     }
 
     let controls = include_str!("controls.rs");
-    assert!(controls.contains("VolumeState::unity_fraction()"));
+    // The unity marker sits on the thumb-centre geometry the pointer maps through.
+    assert!(controls.contains("x_for_level(volume::UNITY_VOLUME)"));
 }
 
 #[test]
@@ -358,6 +379,55 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
         gdk::Key::Return,
         gdk::ModifierType::empty()
     ));
+}
+
+#[test]
+fn bare_x_closes_media_with_lock_masks_ignored() {
+    let root = unique_temp_dir("okp-close-media-key");
+    let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    for (key, modifiers) in [
+        (gdk::Key::x, gdk::ModifierType::empty()),
+        (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
+        // Caps Lock reports the upper-case keyval with no Shift held.
+        (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(
+            keyboard_action_for_event(&settings, key, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "{key:?} with {modifiers:?}"
+        );
+    }
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
+        assert_ne!(
+            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "x with {modifiers:?} is not Close Media"
+        );
+    }
+}
+
+#[test]
+fn keyboard_traces_name_the_focused_control_by_its_own_class() {
+    // The pin keeps focus after the always-on-top click (#1233): the trace names it.
+    assert_eq!(
+        focus_label(
+            "GtkButton",
+            [
+                "flat",
+                "image-button",
+                "okp-player-window-control",
+                "okp-player-window-pin",
+                "is-selected",
+            ],
+        ),
+        "okp-player-window-pin"
+    );
+    assert_eq!(
+        focus_label("GtkMenuButton", ["popup", "okp-osc-speed"]),
+        "okp-osc-speed"
+    );
+    assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
+    assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
 }
 
 #[test]
@@ -1993,7 +2063,8 @@ fn mpris_tracklist_metadata_uses_current_track_id() {
         ..PlayerState::default()
     };
 
-    let tracks = mpris_tracklist_from_state(&state, Some(42_000_000));
+    let (tracks, current) = mpris_tracklist_from_state(&state, Some(42_000_000));
+    assert_eq!(current, Some(tracks[1].id.clone()));
 
     assert_eq!(tracks.len(), 3);
     assert_eq!(tracks[1].title, "Episode Two Curated");
@@ -2096,6 +2167,69 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
         ..previous.clone()
     };
     assert_eq!(mpris_seeked_position(&previous, &different_media), None);
+}
+
+#[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
+fn mpris_track_transition_ignores_a_renumbered_tracklist_id_for_the_same_source() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t3_abc").unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    // An item inserted above the playing one: same source, new index-based id.
+    let mut renumbered = MprisSnapshot {
+        position_us: 95_200_000,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t4_abc").unwrap(),
+        ..previous.clone()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut renumbered),
+        None
+    );
+    assert_eq!(renumbered.position_us, 95_200_000);
+}
+
+#[test]
+fn mpris_track_transition_resets_when_a_new_source_of_the_same_page_loads() {
+    // A repeated entry of the same video: same URI, but another source loaded.
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        source_generation: 5,
+        ..previous.clone()
+    };
+    assert_eq!(mpris_track_transition_seek(&previous, &mut next), Some(0));
+    assert_eq!(next.position_us, 0);
 }
 
 #[test]
@@ -3390,6 +3524,80 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
     );
     assert_eq!(startup_id_from_platform_data(Some(&data(&[]))), None);
     assert_eq!(startup_id_from_platform_data(None), None);
+}
+
+#[test]
+fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
+    use okp_core::managed_tools::{ManagedToolsSetting, Packaging, ToolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    // The Open URL smoke exercises window startup with a fresh data home.
+    let Some(spec) = ToolSpec::yt_dlp() else {
+        return;
+    };
+    let root = unique_temp_dir("okp-gtk-managed-tools");
+    let release = root.path().join("release");
+    fs::create_dir_all(&release).unwrap();
+    let script = b"#!/bin/sh\necho 2026.12.15\n";
+    // Packed as this platform's release ships it: on Linux the unpacked
+    // ("onedir") build in a zip (#1250).
+    let asset = match spec.packaging {
+        Packaging::ZipDir { entry } => {
+            use std::io::Write;
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            writer
+                .start_file(
+                    entry,
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+                )
+                .unwrap();
+            writer.write_all(script).unwrap();
+            writer.finish().unwrap();
+            buffer.into_inner()
+        }
+        _ => script.to_vec(),
+    };
+    fs::write(
+        release.join("SHA2-256SUMS"),
+        format!(
+            "{}  {}\n",
+            okp_core::sha256sums::sha256_hex(&asset),
+            spec.asset
+        ),
+    )
+    .unwrap();
+    fs::write(release.join(spec.asset), &asset).unwrap();
+
+    // Off: discovery stays on PATH, nothing is installed (the negative control).
+    let off_home = root.path().join("off");
+    let mut off = ShellUrlResolver::default();
+    off.enable_managed_tools_with(&ManagedToolsSetting::Off, Some(off_home.clone()));
+    assert!(off.managed_executable().is_none());
+    assert!(!off.installing_managed_tools());
+    assert!(!off_home.exists());
+
+    let data_home = root.path().join("data");
+    let mut resolver = ShellUrlResolver::default();
+    resolver.enable_managed_tools_with(
+        &ManagedToolsSetting::Directory(release),
+        Some(data_home.clone()),
+    );
+    let expected = match spec.packaging {
+        Packaging::ZipDir { entry } => data_home.join("ok-player/tools/yt-dlp/current").join(entry),
+        _ => data_home.join("ok-player/tools/yt-dlp/yt-dlp"),
+    };
+    assert_eq!(resolver.managed_executable(), Some(expected.as_path()));
+    resolver.wait_for_managed_update();
+    assert_eq!(resolver.discover(), Some(expected.clone()));
+    let mode = fs::metadata(&expected).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let open_url = resolver.open_url_state();
+    assert!(open_url.yt_dlp_available);
+    assert_eq!(
+        open_url.yt_dlp_hint,
+        youtube_open::youtube_support_hint(true)
+    );
 }
 
 #[test]
@@ -8784,21 +8992,46 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
     use fullscreen_toggle::{FullscreenAction, FullscreenToggle};
     use video_click::Intent;
 
-    // Single click schedules the delayed play/pause and never toggles fullscreen.
+    // The press count still classifies a release the same way.
     assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-
-    // A double click cancels that pending single click before toggling, so the
-    // canvas never flashes a pause between the two presses.
     assert_eq!(
         video_click::release_intent(2),
         Intent::CancelPlayPauseAndToggleFullscreen
     );
 
+    // A single click toggles play/pause at once instead of waiting out the
+    // double-click interval (#1182) and never toggles fullscreen.
+    let mut arbiter = video_click::ClickArbiter::new();
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // The second click of a double-click undoes that toggle, so playback ends
+    // where it was, and toggles fullscreen.
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::UndoPlayPauseAndToggleFullscreen
+    );
+
     // A slow double click — two releases beyond the platform double-click window —
     // arrives as two independent single clicks (two play/pause), not a fullscreen
     // toggle. Both are honoured; neither is silently dropped.
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
-    assert_eq!(video_click::release_intent(1), Intent::SchedulePlayPause);
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+    assert_eq!(
+        arbiter.release(1, Some(1)),
+        video_click::ClickAction::TogglePlayPause
+    );
+
+    // A click that became a window drag is never undone by the next release.
+    arbiter.cancel();
+    assert_eq!(
+        arbiter.release(2, Some(1)),
+        video_click::ClickAction::ToggleFullscreen
+    );
 
     // A stationary double-click press stays under the move threshold, so the
     // second click still reaches the toggle instead of starting a window move.
@@ -8827,11 +9060,25 @@ fn video_double_click_fullscreen_contract_covers_each_gesture_state() {
 }
 
 #[test]
+fn video_click_source_tracks_open_and_closed_media() {
+    let mut state = PlayerState {
+        source_generation: 7,
+        current_file: Some(PathBuf::from("movie.mkv")),
+        ..PlayerState::default()
+    };
+    assert_eq!(video_click_source(&state), Some(7));
+    state.current_file = None;
+    assert_eq!(video_click_source(&state), None);
+    state.source_generation += 1;
+    state.current_url = Some("https://example.com/video".to_owned());
+    assert_eq!(video_click_source(&state), Some(8));
+}
+
+#[test]
 fn fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state() {
-    // The double-click path routes through the intent policy, cancelling the
-    // pending single click before toggling.
+    // The double-click path routes through the click arbiter, undoing the
+    // first click's play/pause toggle before toggling fullscreen.
     let mpv_bridge = include_str!("mpv_bridge.rs");
-    assert!(mpv_bridge.contains("video_click::release_intent(press_count)"));
     assert!(mpv_bridge.contains("toggle_fullscreen(&click_window, &click_state)"));
 
     // The toggle resolves Enter/Leave from the eagerly flipped intent rather

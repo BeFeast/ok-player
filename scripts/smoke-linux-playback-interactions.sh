@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-mpv interaction smoke for the canonical player canvas. It proves the
-# delayed single-click commit, double-click cancellation/fullscreen, clickable
+# immediate single-click commit (#1182), double-click undo/fullscreen, clickable
 # total/remaining label, always-on-top action, and gesture isolation from the
 # seek bar and side-panel control.
 set -euo pipefail
@@ -8,19 +8,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-playback-interactions-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
 IDLE_OSC_ASSERT="$ROOT/scripts/assert-linux-idle-osc-absent.sh"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo import magick xprop python3 ffmpeg; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing required tool: $tool" >&2
     exit 127
   fi
 done
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR/media"
+
+# A dedicated two-minute video, alone in its folder so no subtitle or other
+# sidecar is picked up. The shared subtest.mkv has only 3 s of video, so it
+# ended long before the clicks below; the bright preview plane hides the
+# content either way.
+FIXTURE="$OUT_DIR/media/playback-interactions-120s.mkv"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
@@ -31,6 +36,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
+  "$ROOT/scripts/measure-linux-video-click.py" \
     >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
@@ -38,6 +44,7 @@ BINARY="$1"
 FIXTURE="$2"
 OUT_DIR="$3"
 IDLE_OSC_ASSERT="$4"
+CLICK_PROBE="$5"
 
 export GDK_BACKEND=x11
 export GTK_USE_PORTAL=0
@@ -63,7 +70,7 @@ cleanup() {
 trap cleanup EXIT
 sleep 1
 
-timeout 40s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
+timeout 90s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 sleep 6
 window_id="$(xdotool search --name 'OK Player' | head -n1)"
@@ -71,9 +78,13 @@ window_id="$(xdotool search --name 'OK Player' | head -n1)"
 xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 sleep 1
 
-# A single canvas click commits after the desktop double-click interval. Paused
-# playback pins the OSC, so it remains visible well past the 2.5s idle timeout.
-xdotool mousemove --window "$window_id" 560 330 click 1
+# Use the same release-to-submit measurement as CI. The delivery time is
+# reported separately. Paused playback pins the OSC beyond its idle timeout.
+xdotool mousemove --window "$window_id" 560 330
+sleep 0.3
+timing="$(python3 -I "$CLICK_PROBE" "$OUT_DIR/app.log" "${OKP_CLICK_LATENCY_LIMIT_MS:-250}")"
+read -r _ single_click_latency_ms input_ms end_to_end_ms <<<"$timing"
+echo "$single_click_latency_ms" >"$OUT_DIR/single-click-latency-ms.txt"
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
 paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop 1088x80+16+582 -colorspace gray -format '%[fx:maxima]' info:)"
@@ -90,33 +101,50 @@ grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
   exit 1
 }
 
-# Seek and panel actions live above the GLArea. They must not schedule a video
-# click while remaining functional targets of their own.
-commits_before="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+# Seek and panel actions live above the GLArea. They must not reach the video
+# click handler while remaining functional targets of their own.
+commits_before="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 400 638 click 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
 xdotool mousemove --window "$window_id" 914 638 click 1
 sleep 1
-commits_after="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+commits_after="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before" == "$commits_after" ]] || {
   echo "seek/panel interaction leaked into video click handling" >&2
   exit 1
 }
 
-# Resume with one click, then wait for playing-idle chrome to clear.
+# Resume with one click, then wait for playing-idle chrome to clear. The
+# assertion reads the auto-hide edge the shell traces, not pixels: under the
+# software GL stack the first fade can keep the main thread compiling shaders
+# for seconds, so a screenshot after a fixed delay still shows the last frame
+# painted with the OSC up (#1197). After the seek and panel clicks keyboard
+# focus stays in the OSC; that must not keep it pinned.
+resume_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
 xdotool mousemove --window "$window_id" 560 330 click 1
-sleep 4
+resumed="" chrome_state=""
+for _ in $(seq 1 100); do
+  since_resume="$(tail -n +"$resume_from" "$OUT_DIR/app.log")"
+  grep -q 'interaction: play-button paused=false' <<<"$since_resume" && resumed=1
+  chrome_state="$(grep -o 'interaction: chrome revealed=[a-z]*' <<<"$since_resume" | tail -n1 || true)"
+  [[ -n "$resumed" && "$chrome_state" == *revealed=false ]] && break
+  sleep 0.2
+done
 import -window "$window_id" "$OUT_DIR/single-click-playing.png"
-playing_bottom_mean="$(magick "$OUT_DIR/single-click-playing.png" -crop 900x54+110+604 -colorspace gray -format '%[fx:mean]' info:)"
-awk -v value="$playing_bottom_mean" 'BEGIN { exit !(value > 0.80) }' || {
-  echo "second single click did not resume/auto-hide: bottom mean=$playing_bottom_mean" >&2
+[[ -n "$resumed" ]] || {
+  echo "second single click did not resume playback" >&2
+  exit 1
+}
+[[ "$chrome_state" == *revealed=false ]] || {
+  echo "OSC did not auto-hide within 20 s of resuming: last chrome trace '${chrome_state:-none}'" >&2
   exit 1
 }
 
-# Double-click must cancel its pending single-click and enter fullscreen without
-# a pause flash. A playing fullscreen surface still clears its OSC after idle.
+# The first click of a double-click toggles play/pause at once; the second one
+# undoes it and enters fullscreen, so playback ends where it was.
 commits_before_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
+undos_before_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
 xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
 sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
@@ -128,8 +156,9 @@ fs_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
 }
 sleep 4
 commits_after_double="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
-[[ "$commits_before_double" == "$commits_after_double" ]] || {
-  echo "double click committed the pending single click" >&2
+undos_after_double="$(grep -c 'video-double-click-undo-play-pause' "$OUT_DIR/app.log" || true)"
+(( commits_after_double - commits_before_double == 1 && undos_after_double - undos_before_double == 1 )) || {
+  echo "double click did not undo exactly its own first-click toggle: commits=$((commits_after_double - commits_before_double)) undos=$((undos_after_double - undos_before_double))" >&2
   exit 1
 }
 grep -q 'interaction: video-double-click-fullscreen' "$OUT_DIR/app.log" || {
@@ -197,9 +226,52 @@ fi
 # painting, focus traversal, and hit testing; the core projection covers the
 # latter two, while this real-window capture guards the actual unmap/render
 # transition after the X shortcut unloads mpv.
+#
+# The pin keeps keyboard focus after the click above, so this also proves the
+# shortcut is taken past a focused control. Each stage waits on what the shell
+# records rather than a fixed delay (#1233): the key and its result, then the
+# first idle layout, then a painted idle frame. Under the software GL stack the
+# first idle paint can trail the layout by seconds while llvmpipe compiles
+# shaders, and a capture taken earlier still shows the last playing frame.
+close_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
 xdotool key --clearmodifiers x
-sleep 2
-import -window "$window_id" "$OUT_DIR/close-media.png"
+close_trace="" idle_seq=""
+for _ in $(seq 1 100); do
+  since_close="$(tail -n +"$close_from" "$OUT_DIR/app.log")"
+  close_trace="$(grep -o 'interaction: keyboard=close-media .*' <<<"$since_close" | tail -n1 || true)"
+  idle_seq="$(sed -n 's/^interaction: geometry part=idle-headline-0 reason=[a-z]* seq=\([0-9]*\) .*/\1/p' <<<"$since_close" | head -n1)"
+  [[ -n "$close_trace" && -n "$idle_seq" ]] && break
+  sleep 0.2
+done
+[[ -n "$close_trace" ]] || {
+  echo "Close Media shortcut was not handled within 20 s of the X key" >&2
+  exit 1
+}
+[[ "$close_trace" == *" closed=true "* ]] || {
+  echo "Close Media shortcut did not close the media: '$close_trace'" >&2
+  exit 1
+}
+[[ "$close_trace" == *" focus=okp-"* ]] || {
+  echo "Close Media ran without a player control focused, so the focus case is untested: '$close_trace'" >&2
+  exit 1
+}
+[[ -n "$idle_seq" ]] || {
+  echo "no idle-canvas layout within 20 s of Close Media" >&2
+  exit 1
+}
+if grep -q "^interaction: geometry part=osc reason=[a-z]* seq=$idle_seq " <<<"$since_close"; then
+  echo "Close Media idle layout $idle_seq still maps the standard OSC" >&2
+  exit 1
+fi
+for _ in $(seq 1 40); do
+  import -window "$window_id" "$OUT_DIR/close-media.png"
+  if "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+# Assert on the last capture and report its residual: a frame still showing
+# the OSC 20 s after the idle layout is a real leak, not a late paint.
 "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas"
 closed_identity_max="$(magick "$OUT_DIR/close-media.png" -crop 260x150+430+165 -colorspace gray -format '%[fx:maxima]' info:)"
 awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
@@ -207,10 +279,13 @@ awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
   exit 1
 }
 
-scheduled="$(grep -c 'video-single-click-scheduled' "$OUT_DIR/app.log" || true)"
+released="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 committed="$(grep -c 'video-single-click-committed' "$OUT_DIR/app.log" || true)"
 printf '%s\n' \
-  "single_click_scheduled=$scheduled" \
+  "single_click_released=$released" \
+  "single_click_latency_ms=$single_click_latency_ms" \
+  "single_click_input_ms=$input_ms" \
+  "single_click_end_to_end_ms=$end_to_end_ms" \
   "single_click_committed=$committed" \
   "double_click_fullscreen=pass" \
   "repeated_double_click_cycles=pass" \
@@ -218,6 +293,7 @@ printf '%s\n' \
   "seek_panel_isolation=pass" \
   "always_on_top=pass" \
   "close_media_idle_osc=pass" \
+  "close_media_focus=${close_trace##* focus=}" \
   "always_on_top_pin_delta=$pin_delta_normalized" >"$OUT_DIR/results.txt"
 
 cat >"$OUT_DIR/results.json" <<JSON

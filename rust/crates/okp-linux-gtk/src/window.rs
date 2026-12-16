@@ -158,6 +158,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
     state.borrow_mut().signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
+    state.borrow_mut().url_resolver.enable_managed_tools();
     let retention = state.borrow().settings.history_retention();
     match state
         .borrow_mut()

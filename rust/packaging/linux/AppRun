@@ -41,5 +41,57 @@ if [ -n "${APPIMAGE:-}" ] && [ -n "${APPDIR:-}" ] && command -v md5sum >/dev/nul
     ) >/dev/null 2>&1
 fi
 
+# Host fallbacks (#1227). The bundled engine links the JACK client and the
+# VA-API clients, which belong to the host (its VA driver must match its libva,
+# #809). The AppImage carries builder copies in usr/bin/host-fallback/<unit>/
+# for hosts that lack them, such as a clean Ubuntu 24.04 desktop (no libjack,
+# no libva) or Ubuntu 26.04 (libva without libva-wayland). A unit joins the
+# library path only when the host cannot resolve one of its SONAMEs, and after
+# any caller entries, so whatever the host or the caller provides wins.
+fallback_root=${HERE}/usr/bin/host-fallback
+if [ -d "$fallback_root" ]; then
+    ldcache=
+    for tool in /sbin/ldconfig /usr/sbin/ldconfig /usr/bin/ldconfig /bin/ldconfig; do
+        [ -x "$tool" ] || continue
+        if ldcache=$("$tool" -p 2>/dev/null) && [ -n "$ldcache" ]; then
+            break
+        fi
+        ldcache=
+    done
+    tab=$(printf '\t')
+    fallbacks=
+    units=
+    for unit_dir in "$fallback_root"/*; do
+        [ -d "$unit_dir" ] || continue
+        for library in "$unit_dir"/*.so*; do
+            [ -f "$library" ] || continue
+            soname=${library##*/}
+            if [ -n "$ldcache" ]; then
+                case $ldcache in
+                    *"${tab}${soname} (libc6,x86-64"*) continue ;;
+                esac
+            else
+                found=
+                for dir in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64 /usr/lib /lib; do
+                    if [ -e "$dir/$soname" ]; then
+                        found=1
+                        break
+                    fi
+                done
+                [ -n "$found" ] && continue
+            fi
+            fallbacks=${fallbacks:+${fallbacks}:}${unit_dir}
+            units=${units:+${units} }${unit_dir##*/}
+            break
+        done
+    done
+    if [ -n "$fallbacks" ]; then
+        LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${fallbacks}
+        OKP_APPIMAGE_HOST_FALLBACKS=$units
+        export LD_LIBRARY_PATH OKP_APPIMAGE_HOST_FALLBACKS
+    fi
+    unset ldcache tab fallbacks units unit_dir library soname found dir tool
+fi
+
 export PATH="${HERE}/usr/bin/${PATH:+:${PATH}}"
 exec "${HERE}/usr/bin/ok-player" "$@"

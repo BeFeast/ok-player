@@ -7,14 +7,76 @@ pub enum Intent {
     CancelPlayPauseAndToggleFullscreen,
 }
 
-/// Classify a primary-button release count. The shell owns the platform timer,
-/// while this pure policy guarantees a double-click cancels the pending single
-/// click instead of briefly pausing before fullscreen.
+/// Classify a primary-button release count. A shell that holds a single click
+/// back owns the platform timer, and this policy makes a double-click cancel the
+/// pending single click instead of briefly pausing before fullscreen. A shell
+/// that commits at once uses [`ClickArbiter`] on top of it.
 pub fn release_intent(press_count: i32) -> Intent {
     match press_count {
         1 => Intent::SchedulePlayPause,
         2 => Intent::CancelPlayPauseAndToggleFullscreen,
         _ => Intent::Ignore,
+    }
+}
+
+/// What the shell does on a primary-button release over the video when the
+/// click commits at once (#1182).
+///
+/// Holding a single click back for the platform double-click interval made
+/// play/pause feel late: the toggle landed only after the whole interval had
+/// passed. Instead the first click toggles play/pause immediately, and a click
+/// that turns out to be the first half of a double-click is undone when the
+/// second one arrives, so a double-click still leaves playback as it was and
+/// only toggles fullscreen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClickAction {
+    Ignore,
+    /// Toggle play/pause now.
+    TogglePlayPause,
+    /// Toggle fullscreen; the first click of the pair did not toggle playback,
+    /// so there is nothing to undo.
+    ToggleFullscreen,
+    /// Toggle play/pause back to where it was before the first click of the
+    /// pair, then toggle fullscreen.
+    UndoPlayPauseAndToggleFullscreen,
+}
+
+/// A double-click can only undo a toggle sent to the same playback source.
+/// Reopening even the same file starts a new source generation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClickArbiter {
+    toggled_source: Option<u64>,
+}
+
+impl ClickArbiter {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            toggled_source: None,
+        }
+    }
+
+    /// Pass the loaded source's generation, or None when no media is open.
+    pub fn release(&mut self, press_count: i32, source: Option<u64>) -> ClickAction {
+        let previous = self.toggled_source.take();
+        match release_intent(press_count) {
+            Intent::SchedulePlayPause if source.is_some() => {
+                self.toggled_source = source;
+                ClickAction::TogglePlayPause
+            }
+            Intent::SchedulePlayPause | Intent::Ignore => ClickAction::Ignore,
+            Intent::CancelPlayPauseAndToggleFullscreen
+                if previous.is_some() && previous == source =>
+            {
+                ClickAction::UndoPlayPauseAndToggleFullscreen
+            }
+            Intent::CancelPlayPauseAndToggleFullscreen => ClickAction::ToggleFullscreen,
+        }
+    }
+
+    /// A drag or a failed play/pause command leaves nothing to undo.
+    pub fn cancel(&mut self) {
+        self.toggled_source = None;
     }
 }
 
@@ -99,6 +161,66 @@ mod tests {
             Intent::CancelPlayPauseAndToggleFullscreen
         );
         assert_eq!(release_intent(3), Intent::Ignore);
+    }
+
+    #[test]
+    fn a_single_click_toggles_play_pause_at_once() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        // A slow second click is another single click: it toggles back at once.
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+    }
+
+    #[test]
+    fn a_double_click_undoes_its_first_click_and_toggles_fullscreen() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        assert_eq!(
+            arbiter.release(2, Some(1)),
+            ClickAction::UndoPlayPauseAndToggleFullscreen
+        );
+        // The undo is spent: a triple click's third release changes nothing.
+        assert_eq!(arbiter.release(3, Some(1)), ClickAction::Ignore);
+        // The next double-click undoes only its own first click.
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        assert_eq!(
+            arbiter.release(2, Some(1)),
+            ClickAction::UndoPlayPauseAndToggleFullscreen
+        );
+    }
+
+    #[test]
+    fn without_media_a_click_does_nothing_and_a_double_click_only_toggles_fullscreen() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, None), ClickAction::Ignore);
+        assert_eq!(arbiter.release(2, None), ClickAction::ToggleFullscreen);
+    }
+
+    #[test]
+    fn closing_media_between_clicks_only_toggles_fullscreen() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        assert_eq!(arbiter.release(2, None), ClickAction::ToggleFullscreen);
+    }
+
+    #[test]
+    fn a_double_click_never_toggles_pause_on_a_replacement_source() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        assert_eq!(arbiter.release(2, Some(2)), ClickAction::ToggleFullscreen);
+        assert_eq!(arbiter.release(2, Some(1)), ClickAction::ToggleFullscreen);
+    }
+
+    #[test]
+    fn a_cancelled_click_is_never_undone() {
+        let mut arbiter = ClickArbiter::new();
+        assert_eq!(arbiter.release(1, Some(1)), ClickAction::TogglePlayPause);
+        arbiter.cancel();
+        assert_eq!(arbiter.release(2, Some(1)), ClickAction::ToggleFullscreen);
+        // A double-click whose second release arrives without a first one
+        // (the first was swallowed) only toggles fullscreen.
+        let mut fresh = ClickArbiter::new();
+        assert_eq!(fresh.release(2, Some(1)), ClickAction::ToggleFullscreen);
     }
 
     #[test]
