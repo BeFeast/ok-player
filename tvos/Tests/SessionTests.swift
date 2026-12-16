@@ -3,6 +3,7 @@ import XCTest
 
 private final class MemoryStore: TVStore {
     var grant: TVGrant?
+    var source: TVGrantSource = .keychain
     init(_ grant: TVGrant? = nil) { self.grant = grant }
     func save(_ grant: TVGrant?) throws { self.grant = grant }
     func load() throws -> TVGrant? { grant }
@@ -68,6 +69,13 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(session.user, "Ada")
         XCTAssertEqual(session.entries, [album])
         XCTAssertTrue(session.verifiedLAN)
+        XCTAssertEqual(session.connectivity.source, .keychain)
+        XCTAssertTrue(session.connectivity.folderLoaded)
+        let data = try JSONEncoder().encode(session.connectivity)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(report.keys), Set(["source", "authenticated", "saved", "verifiedLAN",
+                                              "libraries", "entries", "folderLoaded", "busy", "failed"]))
+        XCTAssertEqual(report["entries"] as? Int, 1)
     }
 
     @MainActor func testUnavailableServerKeepsKeychainGrantAndExpiredSessionClearsIt() async throws {
@@ -99,6 +107,8 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(session.entries, [album])
         await session.open([root, album])
         XCTAssertEqual(session.error, "Access denied")
+        XCTAssertTrue(session.connectivity.failed)
+        XCTAssertFalse(session.connectivity.folderLoaded)
         XCTAssertTrue(session.path.isEmpty)
         XCTAssertTrue(session.libraries.isEmpty)
         XCTAssertTrue(session.entries.isEmpty)
@@ -126,6 +136,7 @@ final class SessionTests: XCTestCase {
             XCTAssertNil(session.code)
             await session.signOut()
             XCTAssertNil(session.user)
+            XCTAssertEqual(session.connectivity.source, .none)
             XCTAssertNil(store.grant)
         }
     }

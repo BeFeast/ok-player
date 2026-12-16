@@ -42,6 +42,9 @@ struct OKPlayerTV: App {
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .task { await session.start() }
+            .onChange(of: session.connectivity, initial: true) { _, snapshot in
+                TVReceipt.record(snapshot)
+            }
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
                 Button("Sign Out", role: .destructive) { Task { await session.signOut() } }

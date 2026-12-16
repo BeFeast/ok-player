@@ -32,6 +32,7 @@ final class TVSession {
     private let send: Send
     private let store: TVStore
     private let waitForPoll: () async throws -> Void
+    private var source = TVGrantSource.none
     private var epoch = 0
     private var privateLibraries: [String] = []
     private(set) var started = false
@@ -64,6 +65,7 @@ final class TVSession {
         do {
             guard let grant = try store.load() else { return }
             saved = true
+            source = store.source
             address = grant.server
             privateLibraries = grant.privateLibraries
             let current = begin("Checking server and account…")
@@ -90,6 +92,7 @@ final class TVSession {
     }
 
     func pair() async {
+        source = .quickConnect
         let current = begin("Requesting a code…")
         var reply = await send(["action": "connect", "server": address, "allow_lan_http": allowHTTP])
         for _ in 0..<36 {
@@ -131,6 +134,7 @@ final class TVSession {
     }
 
     private func clearAccount() {
+        source = .none
         user = nil
         verifiedLAN = false
         code = nil
@@ -237,5 +241,28 @@ final class TVSession {
         }
         error = message
         return false
+    }
+}
+
+/// The only fields that can be written to the local connectivity receipt.
+/// Never include account, server, library, content or exception text here.
+struct TVConnectivity: Codable, Equatable {
+    let source: TVGrantSource
+    let authenticated: Bool
+    let saved: Bool
+    let verifiedLAN: Bool
+    let libraries: Int
+    let entries: Int
+    let folderLoaded: Bool
+    let busy: Bool
+    let failed: Bool
+}
+
+extension TVSession {
+    var connectivity: TVConnectivity {
+        TVConnectivity(source: source, authenticated: user != nil, saved: saved,
+                       verifiedLAN: verifiedLAN, libraries: libraries.count, entries: entries.count,
+                       folderLoaded: !path.isEmpty && status == nil && error == nil,
+                       busy: status != nil, failed: error != nil)
     }
 }

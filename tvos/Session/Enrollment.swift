@@ -61,7 +61,12 @@ struct TVGrant: Codable, Equatable {
     }
 }
 
+enum TVGrantSource: String, Codable {
+    case none, environment, enrollment, keychain, quickConnect
+}
+
 protocol TVStore {
+    var source: TVGrantSource { get }
     func load() throws -> TVGrant?
     func save(_ grant: TVGrant?) throws
 }

@@ -1,8 +1,9 @@
 import Foundation
 import Security
 
-/// Serializes calls to the blocking C ABI off the UI thread.
-final class TVConnection {
+/// Only this serial queue touches the opaque handle. Its work items retain
+/// the owner, so releasing the handle cannot race an in-flight request.
+final class TVConnection: @unchecked Sendable {
     private let worker = DispatchQueue(label: "OKPlayer.TV.Jellyfin", qos: .userInitiated)
     private let handle = okp_jellyfin_new()
 
@@ -27,7 +28,10 @@ final class TVConnection {
     }
 }
 
-struct TVKeychain: TVStore {
+final class TVKeychain: TVStore {
+    private var importedLaunchGrant = false
+    private(set) var source = TVGrantSource.none
+
     private var query: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -39,9 +43,12 @@ struct TVKeychain: TVStore {
 
     func load() throws -> TVGrant? {
         let env = ProcessInfo.processInfo.environment
-        if env["OKP_TV_ACCESS_TOKEN"] != nil {
+        source = .none
+        if !importedLaunchGrant && env["OKP_TV_ACCESS_TOKEN"] != nil {
             let grant = try TVGrant.enroll(env)
             try save(grant)
+            importedLaunchGrant = true
+            source = .environment
             return grant
         }
         // An operator may transfer a single file to the installed app's data
@@ -55,6 +62,7 @@ struct TVKeychain: TVStore {
                 let grant = try TVGrant.enroll(file: Data(contentsOf: url))
                 try save(grant)
                 try FileManager.default.removeItem(at: url)
+                source = .enrollment
                 return grant
             }
         }
@@ -64,7 +72,9 @@ struct TVKeychain: TVStore {
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw TVFailure.storage }
-        return try JSONDecoder().decode(TVGrant.self, from: data)
+        let grant = try JSONDecoder().decode(TVGrant.self, from: data)
+        source = .keychain
+        return grant
     }
 
     func save(_ grant: TVGrant?) throws {
