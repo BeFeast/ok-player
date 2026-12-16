@@ -165,6 +165,14 @@ fn unavailable_playlist_stops_loading_and_keeps_canonical_retry() {
     assert!(!diagnostic.detail.contains("PLfixture"));
 }
 
+fn wait_for_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.borrow_mut().url_resolver.queue_prefetch_ready() {
+        assert!(Instant::now() < deadline, "the queue prefetch never resolved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn wait_for_calls(calls: &dyn Fn() -> String, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !calls().contains(needle) {
@@ -214,7 +222,8 @@ fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
         "ticks never restart the prefetch"
     );
 
-    // Manual Next adopts it: no further yt-dlp run.
+    // Manual Next adopts it once resolved: no further yt-dlp run.
+    wait_for_queue_prefetch(&state);
     assert!(navigate_playlist(&state, 1));
     assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
     settle(&state);
@@ -229,6 +238,7 @@ fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
     file_loaded(&state);
     sync_queue_prefetch(&state);
     wait_for_calls(&calls, "fixture0003");
+    wait_for_queue_prefetch(&state);
     assert!(advance_playlist_on_eof(&state));
     settle(&state);
     assert_eq!(current_media_title(&state.borrow()), "Three");

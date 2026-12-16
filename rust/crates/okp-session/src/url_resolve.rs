@@ -113,6 +113,29 @@ struct Prefetch {
     started: Instant,
     control: Arc<ResolveControl>,
     result: Receiver<PrefetchUpdate>,
+    /// The outcome, once [`SessionUrlResolver::poll_queue_prefetch`] has
+    /// taken it off `result`.
+    finished: Option<Box<RecoveryOutcome>>,
+}
+
+impl Prefetch {
+    /// True once the resolve is over and gave a stream.
+    fn resolved(&self) -> bool {
+        self.finished
+            .as_ref()
+            .is_some_and(|outcome| outcome.result.is_ok())
+    }
+
+    /// Hand a finished outcome back through `result`, as the worker sent it,
+    /// for the open that adopts this prefetch.
+    fn replay_finished(mut self) -> Self {
+        if let Some(outcome) = self.finished.take() {
+            let (sender, result) = mpsc::channel();
+            let _ = sender.send(PrefetchUpdate::Finished(outcome));
+            self.result = result;
+        }
+        self
+    }
 }
 
 enum PrefetchUpdate {
@@ -658,7 +681,29 @@ impl SessionUrlResolver {
             started: Instant::now(),
             control,
             result,
+            finished: None,
         })
+    }
+
+    /// Take the queue prefetch's outcome off its channel once the worker sent it.
+    fn poll_queue_prefetch(&mut self) {
+        let Some(prefetch) = self.queue_prefetch.as_mut() else {
+            return;
+        };
+        while prefetch.finished.is_none() {
+            match prefetch.result.try_recv() {
+                Ok(PrefetchUpdate::Finished(outcome)) => prefetch.finished = Some(outcome),
+                Ok(PrefetchUpdate::Step(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// True once the queue's prefetch has resolved its track, so the open of
+    /// that track would start from it at once.
+    pub fn queue_prefetch_ready(&mut self) -> bool {
+        self.poll_queue_prefetch();
+        self.queue_prefetch.as_ref().is_some_and(Prefetch::resolved)
     }
 
     fn cancel_prefetch(&mut self) {
@@ -838,6 +883,7 @@ impl SessionUrlResolver {
             return;
         }
         self.cancel_active();
+        self.poll_queue_prefetch();
         okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
@@ -872,20 +918,32 @@ impl SessionUrlResolver {
             .prefetch
             .as_ref()
             .is_some_and(|prefetch| adoptable(prefetch, PREFETCH_MAX_AGE));
-        let queued = !dialog
-            && self
-                .queue_prefetch
-                .as_ref()
-                .is_some_and(|prefetch| adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE));
+        // The queue's prefetch is adopted only once it has resolved. One still
+        // running (often slowed by the playback it ran beside) or one that
+        // failed would make this open wait for it and then resolve anyway, so
+        // the open resolves now instead: speculation never makes Next or an
+        // end-of-file advance slower than a cold open.
+        let queue_target = !dialog
+            && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
+                urls_match_for_prefetch(&prefetch.url, &original_url)
+            });
+        let queued = queue_target
+            && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
+                prefetch.resolved() && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
+            });
         // The dialog's prefetch belongs to that dialog's open: any other open
-        // ends it. The queue's prefetch stays for the queue to retarget.
+        // ends it. The queue's prefetch stays for the queue to retarget unless
+        // it was for this very track.
         let prefetch = if dialog {
             self.prefetch.take()
         } else {
             self.cancel_prefetch();
             if queued {
-                self.queue_prefetch.take()
+                self.queue_prefetch.take().map(Prefetch::replay_finished)
             } else {
+                if queue_target {
+                    self.cancel_queue_prefetch();
+                }
                 None
             }
         };
@@ -1853,9 +1911,10 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         assert_eq!(resolver.dialog_prefetch_url(), None);
         assert_eq!(resolver.queue_prefetch_url(), Some(queued));
 
-        // Next opens the queued track: the open adopts the queue's resolve.
+        // Next opens the queued track before its prefetch is through: the open
+        // drops it and resolves the track itself.
         resolver.start(executable, queued.to_owned(), None, 5);
-        assert_eq!(resolver.queue_prefetch_url(), None, "the open adopts it");
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open ends it");
         fs::write(directory.path().join("proceed"), "").unwrap();
         let done = wait_for(|| resolver.poll());
         assert_eq!(done.request_id, 5);
@@ -1918,6 +1977,55 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         resolver.prefetch_queue(Some(queued));
         assert_eq!(resolver.queue_prefetch_url(), Some(queued));
         wait_for(|| calls().contains(queued).then_some(()));
+    }
+
+    /// Linux Beta gate of aa48ea33: Next adopted a queue prefetch that was
+    /// still running beside playback; when it timed out, the open only then
+    /// started its own resolve, and the track took longer than a cold open.
+    #[test]
+    fn an_open_never_waits_for_an_unfinished_queue_prefetch() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-unfinished");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+if [ ! -f first ]; then
+  : > first
+  while [ ! -f proceed ]; do sleep 0.02; done
+fi
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
+        let second = "https://www.youtube.com/watch?v=fixture0002";
+        let third = "https://www.youtube.com/watch?v=fixture0003";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+
+        // The prefetch of the next track hangs; Next does not wait for it.
+        resolver.prefetch_queue(Some(second));
+        wait_for(|| calls().contains("fixture0002").then_some(()));
+        assert!(!resolver.queue_prefetch_ready());
+        resolver.start(executable.clone(), second.to_owned(), None, 8);
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open ends it");
+        let opened = wait_for(|| resolver.poll());
+        assert_eq!(opened.request_id, 8);
+        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Full"));
+        assert_eq!(calls().lines().count(), 2, "the open resolved itself");
+
+        // A prefetch that has resolved is adopted without another run.
+        resolver.prefetch_queue(Some(third));
+        wait_for(|| resolver.queue_prefetch_ready().then_some(()));
+        resolver.start(executable, third.to_owned(), None, 9);
+        let adopted = wait_for(|| resolver.poll());
+        assert_eq!(adopted.request_id, 9);
+        assert_eq!(adopted.outcome.unwrap().title.as_deref(), Some("Full"));
+        assert_eq!(calls().lines().count(), 3, "the open adopted the prefetch");
+        fs::write(directory.path().join("proceed"), "").unwrap();
     }
 
     #[test]

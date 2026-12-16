@@ -4878,6 +4878,13 @@ impl Session {
             .is_some_and(|prefetched| prefetched == url)
     }
 
+    /// True once the queue's next-track prefetch has resolved.
+    pub(crate) fn test_queue_prefetch_ready(&self) -> bool {
+        lock(&self.shared.state)
+            .url_resolver
+            .queue_prefetch_ready()
+    }
+
     /// The URL the Open URL dialog's prefetch resolves, if any.
     pub(crate) fn test_dialog_prefetch_url(&self) -> Option<String> {
         lock(&self.shared.state)
