@@ -83,9 +83,48 @@ pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool 
     vaapi_display_initializes
 }
 
+/// Whether an OpenGL `GL_RENDERER` string names a CPU rasterizer (Mesa
+/// llvmpipe, softpipe or swrast, or SwiftShader).
+///
+/// Such a rasterizer finishes a draw on its own worker threads after the GL
+/// call returns, and a texture drawn in one context is not waited for when a
+/// context it is shared with samples it. GTK draws a `GtkGLArea` texture in the
+/// area's context and composites it in the renderer's, so libmpv's frame must
+/// be finished before the area hands the texture over, or the window can keep
+/// showing a black texture while audio and the clock advance (#1243).
+pub fn is_software_gl_renderer(renderer: &str) -> bool {
+    let renderer = renderer.to_ascii_lowercase();
+    ["llvmpipe", "softpipe", "swrast", "software rasterizer", "swiftshader"]
+        .iter()
+        .any(|name| renderer.contains(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_gl_renderer_names_cpu_rasterizers_only() {
+        for renderer in [
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+            "softpipe",
+            "Software Rasterizer",
+            "Mesa X11 swrast",
+            "Google SwiftShader",
+        ] {
+            assert!(is_software_gl_renderer(renderer), "{renderer}");
+        }
+        for renderer in [
+            "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+            "AMD Radeon RX 6600 (radeonsi, navi23, LLVM 17.0.6, DRM 3.54)",
+            "NVIDIA GeForce RTX 3060/PCIe/SSE2",
+            "virgl (Mesa)",
+            "zink Vulkan 1.3(NVIDIA GeForce RTX 3060 (NVIDIA_PROPRIETARY))",
+            "",
+        ] {
+            assert!(!is_software_gl_renderer(renderer), "{renderer}");
+        }
+    }
 
     #[test]
     fn flatpak_without_dri_selects_cpu_software_surface() {

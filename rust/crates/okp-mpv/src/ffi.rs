@@ -161,6 +161,7 @@ pub const MPV_FORMAT_NODE_MAP: c_int = 8;
 pub const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
 pub const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
 pub const GL_VIEWPORT: c_uint = 0x0BA2;
+pub const GL_RENDERER: c_uint = 0x1F01;
 
 unsafe extern "C" {
     pub fn mpv_error_string(error: c_int) -> *const c_char;
@@ -254,4 +255,6 @@ unsafe extern "C" {
     pub fn glXGetProcAddressARB(name: *const u8) -> *mut c_void;
     pub fn glGetIntegerv(pname: c_uint, data: *mut c_int);
     pub fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    pub fn glGetString(name: c_uint) -> *const u8;
+    pub fn glFinish();
 }

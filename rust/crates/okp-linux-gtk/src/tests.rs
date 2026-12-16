@@ -11415,3 +11415,16 @@ fn history_page_lists_a_deleted_file_as_missing_and_keeps_it_removable() {
         drop(css);
     });
 }
+
+#[test]
+fn glarea_frames_are_finished_only_on_cpu_rasterizers() {
+    // #1243: on llvmpipe GTK composited the GLArea texture before libmpv's
+    // frame finished, and the window stayed black while audio played.
+    assert!(crate::mpv_bridge::glarea_frames_need_finish(Some(
+        "llvmpipe (LLVM 20.1.2, 256 bits)"
+    )));
+    assert!(!crate::mpv_bridge::glarea_frames_need_finish(Some(
+        "Mesa Intel(R) UHD Graphics 620 (KBL GT2)"
+    )));
+    assert!(!crate::mpv_bridge::glarea_frames_need_finish(None));
+}

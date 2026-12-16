@@ -1084,6 +1084,10 @@ fn connect_gtk_mpv(
     let after_paint = Rc::new(RefCell::new(
         None::<(gdk::FrameClock, glib::SignalHandlerId)>,
     ));
+    // Set at realize: a CPU rasterizer must finish libmpv's frame before GTK
+    // composites the area's texture from its own context (#1243).
+    let finish_frames = Rc::new(std::cell::Cell::new(false));
+    let realize_finish = Rc::clone(&finish_frames);
     let realize_timing = Rc::clone(&timing);
     let realize_binding = Rc::clone(&frame_binding);
     let realize_after_paint = Rc::clone(&after_paint);
@@ -1094,6 +1098,13 @@ fn connect_gtk_mpv(
             eprintln!("GTK GLArea error: {error}");
             return;
         }
+        let renderer = okp_mpv::current_gl_renderer();
+        let finish = glarea_frames_need_finish(renderer.as_deref());
+        realize_finish.set(finish);
+        eprintln!(
+            "GTK GLArea renderer: {} finish-frames={finish}",
+            renderer.as_deref().unwrap_or("unknown")
+        );
 
         let Some(mut mpv) = create_configured_mpv(&realize_state) else {
             return;
@@ -1201,6 +1212,9 @@ fn connect_gtk_mpv(
                     .map(|sample| timing_sample = sample)
             } else { mpv.render(target_size.width, target_size.height) };
             if let Err(error) = result { eprintln!("mpv render failed: {error}"); }
+            if finish_frames.get() {
+                okp_mpv::finish_gl_commands();
+            }
         }
         if let Some(recorder) = recorder.as_ref() {
             recorder.record_present(target_size, "gtk-glarea-render");
@@ -1252,6 +1266,13 @@ fn connect_gtk_mpv(
         tick_area.queue_render();
         glib::ControlFlow::Continue
     });
+}
+
+/// Whether the GtkGLArea path must wait for libmpv's frame to complete before
+/// GTK takes the area's texture. Only CPU rasterizers need it; a GPU driver
+/// orders the texture through GTK's fence and must not stall the main thread.
+pub(crate) fn glarea_frames_need_finish(renderer: Option<&str>) -> bool {
+    renderer.is_some_and(okp_core::linux_renderer::is_software_gl_renderer)
 }
 
 fn finish_gtk_timing(
