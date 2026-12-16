@@ -173,6 +173,11 @@ fn wait_for_calls(calls: &dyn Fn() -> String, needle: &str) {
     }
 }
 
+/// The engine's `FileLoaded` for the current source, which these tests never receive.
+fn file_loaded(state: &Rc<RefCell<PlayerState>>) {
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+}
+
 #[test]
 fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
     let root = tempfile::tempdir().unwrap();
@@ -187,7 +192,13 @@ fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
     settle(&state);
     assert_eq!(calls().lines().count(), 2, "flat lookup and first track");
 
+    // Resolved but not loaded yet: the engine is still opening One.
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+    assert_eq!(calls().lines().count(), 2, "nothing beside One's open");
+
     // The shell's poll tick starts resolving the next track while One plays.
+    file_loaded(&state);
     sync_queue_prefetch(&state);
     assert_eq!(
         state.borrow().url_resolver.queue_prefetch_url(),
@@ -215,6 +226,7 @@ fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
     );
 
     // The end of Two auto-advances to the prefetched Three.
+    file_loaded(&state);
     sync_queue_prefetch(&state);
     wait_for_calls(&calls, "fixture0003");
     assert!(advance_playlist_on_eof(&state));
@@ -227,6 +239,7 @@ fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
     );
 
     // Last item without Repeat: nothing left to prefetch.
+    file_loaded(&state);
     sync_queue_prefetch(&state);
     assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
 }
@@ -243,6 +256,7 @@ fn private_session_does_not_prefetch_the_queue() {
     assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
     settle(&state);
     state.borrow_mut().private_session = true;
+    file_loaded(&state);
     sync_queue_prefetch(&state);
     assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
 }

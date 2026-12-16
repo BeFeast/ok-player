@@ -570,6 +570,11 @@ impl SessionUrlResolver {
         }
         self.cancel_queue_prefetch();
         let Some(url) = candidate else { return };
+        // A speculative resolve never competes with the open in front of it:
+        // two `yt-dlp` and Deno runs at once slow both on a small machine.
+        if !self.open_settled() {
+            return;
+        }
         // The dialog is already resolving this page: an open adopts that one.
         if self.prefetch.as_ref().is_some_and(|prefetch| {
             prefetch.url == url && prefetch.started.elapsed() < PREFETCH_MAX_AGE
@@ -577,6 +582,15 @@ impl SessionUrlResolver {
             return;
         }
         self.queue_prefetch = self.spawn_prefetch(url);
+    }
+
+    /// True once nothing of the current open is still in flight: no `yt-dlp`
+    /// run (also the one that keeps going for metadata after the guest stream
+    /// won), no guest race and no wait for the shell or the managed tools.
+    /// [`Self::prefetch_queue`] starts only then.
+    #[must_use]
+    pub fn open_settled(&self) -> bool {
+        !self.is_resolving() && self.active.is_none() && self.guest_result.is_none()
     }
 
     /// The URL the Open URL dialog's prefetch resolves, if one runs.
@@ -1846,6 +1860,61 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let done = wait_for(|| resolver.poll());
         assert_eq!(done.request_id, 5);
         assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Full"));
+    }
+
+    /// Linux Beta gate of aa48ea33: the queue's prefetch ran its own `yt-dlp`
+    /// and Deno while the current track's open was still resolving, and on the
+    /// three-core Ubuntu VM every later track took too long to start.
+    #[test]
+    fn queue_prefetch_waits_until_the_current_open_settles() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-settled");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+for url do :; done
+printf '%s\n' "$url" >> calls
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
+        let current = "https://www.youtube.com/watch?v=fixture0001";
+        let queued = "https://www.youtube.com/watch?v=fixture0002";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        let stream = guest_fixture(current, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.start(executable, current.to_owned(), None, 7);
+
+        // The open's own extractor runs: the queue waits.
+        resolver.prefetch_queue(Some(queued));
+        assert_eq!(resolver.queue_prefetch_url(), None);
+
+        // The guest stream wins and plays while the extractor goes on for the
+        // metadata. The open no longer counts as resolving, yet it is not done.
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert!(!resolver.is_resolving());
+        assert!(!resolver.open_settled());
+        for _ in 0..5 {
+            resolver.prefetch_queue(Some(queued));
+        }
+        assert_eq!(resolver.queue_prefetch_url(), None);
+        assert!(!calls().contains(queued), "no second yt-dlp beside the open");
+
+        // Once the extractor is through, the next track is prefetched.
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        wait_for(|| {
+            let _ = resolver.poll();
+            resolver.open_settled().then_some(())
+        });
+        resolver.prefetch_queue(Some(queued));
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+        wait_for(|| calls().contains(queued).then_some(()));
     }
 
     #[test]
