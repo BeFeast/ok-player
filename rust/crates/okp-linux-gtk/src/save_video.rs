@@ -179,9 +179,15 @@ fn open_save_destination_dialog(
     };
 
     // Test-only: skip the picker and save into this folder under the suggested name.
+    // The choice arrives at default priority, as the native picker's answer does: while a
+    // video plays its area is redrawn on a 16 ms timer, and when a frame costs more than
+    // that (software rendering on a busy host) the loop never goes idle, so an idle
+    // callback here would wait until the window closes (#1276).
     if let Some(dir) = env::var_os("OKP_SAVE_VIDEO_DESTINATION_DIR") {
         let path = PathBuf::from(dir).join(&suggested_filename);
-        glib::idle_add_local_once(move || on_outcome(SavePickerOutcome::Selected(path)));
+        glib::timeout_add_local_once(Duration::ZERO, move || {
+            on_outcome(SavePickerOutcome::Selected(path));
+        });
         return;
     }
 

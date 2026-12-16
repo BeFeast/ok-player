@@ -118,6 +118,9 @@ export GDK_DEBUG=no-portals
 export GSK_RENDERER=cairo
 export GIO_USE_PORTALS=0
 export GTK_USE_PORTAL=0
+# Local files only: otherwise GIO activates gvfsd on the private bus, and gvfsd prints
+# "A connection to the bus can't be made" when that bus goes away after the verdict.
+export GIO_USE_VFS=local
 export GTK_A11Y=none
 export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
