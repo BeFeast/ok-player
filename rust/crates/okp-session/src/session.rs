@@ -4880,9 +4880,7 @@ impl Session {
 
     /// True once the queue's next-track prefetch has resolved.
     pub(crate) fn test_queue_prefetch_ready(&self) -> bool {
-        lock(&self.shared.state)
-            .url_resolver
-            .queue_prefetch_ready()
+        lock(&self.shared.state).url_resolver.queue_prefetch_ready()
     }
 
     /// The URL the Open URL dialog's prefetch resolves, if any.
