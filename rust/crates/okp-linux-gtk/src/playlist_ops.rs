@@ -864,11 +864,13 @@ fn load_new_source(
     load: impl FnOnce(&Mpv) -> Result<(), okp_mpv::MpvError>,
 ) -> Option<Result<(), okp_mpv::MpvError>> {
     let mpv = state.mpv.as_ref()?;
-    Some(load_new_source_with_global_subtitle_scale(
-        mpv,
-        state.settings.subtitle_scale(),
-        load,
-    ))
+    crate::load_steps::log_load_step("loadfile-begin");
+    let result =
+        load_new_source_with_global_subtitle_scale(mpv, state.settings.subtitle_scale(), load);
+    if result.is_ok() {
+        crate::load_steps::log_load_step("loadfile-sent");
+    }
+    Some(result)
 }
 
 fn load_new_url_source(state: &PlayerState, url: &str) -> Option<Result<(), okp_mpv::MpvError>> {

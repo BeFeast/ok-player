@@ -212,7 +212,7 @@ fn open_save_destination_dialog(
     };
 
     // Test-only: skip the picker and save into this folder under the suggested name.
-    // Still asynchronous like the native dialog, but at default priority (#1209).
+    // Still asynchronous like the native dialog, but at default priority (#1209, #1276).
     if let Some(dir) = env::var_os("OKP_SAVE_VIDEO_DESTINATION_DIR") {
         let path = PathBuf::from(dir).join(&suggested_filename);
         log_save_timing("destination-queued");
