@@ -7,6 +7,7 @@ struct TVItem: Decodable, Identifiable, Equatable {
     let kind: String
     let folder: Bool
     let collection: String?
+    var video: TVVideo?
 }
 
 struct TVReply: Decodable {
@@ -21,6 +22,7 @@ struct TVReply: Decodable {
     var nextOffset: Int?
     var server: String?
     var credential: String?
+    var stream: String?
 }
 
 /// Only presentation lives here. The production Jellyfin client owns network
@@ -47,6 +49,10 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
+    private(set) var presentation: TVPresentation?
+    private(set) var playback = TVPlayback()
+    @ObservationIgnored private var streamOwner: UUID?
+    @ObservationIgnored private var stopping: Task<Void, Never>?
     var address: String
     var allowHTTP = false
 
@@ -134,6 +140,8 @@ final class TVSession {
     }
 
     private func clearAccount() {
+        if let presentation { closeVideo(presentation) }
+        playback = TVPlayback()
         source = .none
         user = nil
         verifiedLAN = false
@@ -264,5 +272,58 @@ extension TVSession {
                        verifiedLAN: verifiedLAN, libraries: libraries.count, entries: entries.count,
                        folderLoaded: !path.isEmpty && status == nil && error == nil,
                        busy: status != nil, failed: error != nil)
+    }
+}
+
+extension TVSession {
+    func play(_ item: TVItem) {
+        guard user != nil, status == nil, presentation == nil, !item.folder,
+              item.video != nil, entries.contains(item) else { return }
+        playback = TVPlayback(phase: .loading)
+        presentation = TVPresentation(item: item)
+    }
+
+    func stream(_ request: TVPresentation) async -> URL? {
+        await stopping?.value
+        guard presentation?.id == request.id, !Task.isCancelled, streamOwner == nil,
+              let video = request.item.video else { return nil }
+        streamOwner = request.id
+        playback = TVPlayback(phase: .loading)
+        let reply = await send(["action": "tvplay", "id": video.id])
+        guard presentation?.id == request.id else { return nil }
+        if reply.expired == true || reply.accessDenied == true {
+            closeVideo(request, phase: .failed)
+            _ = accept(reply, epoch)
+            return nil
+        }
+        guard reply.error == nil, let url = TVStream.manifest(reply.stream) else {
+            playback.phase = .failed
+            return nil
+        }
+        return url
+    }
+
+    func report(_ request: TVPresentation, phase: TVPlayback.Phase, seconds: Double,
+                hasVideo: Bool, errorCode: Int? = nil) {
+        guard presentation?.id == request.id else { return }
+        playback = TVPlayback(phase: phase, playedSeconds: seconds,
+                              hasVideo: hasVideo, errorCode: errorCode)
+    }
+
+    func releaseStream(_ request: TVPresentation) {
+        guard presentation?.id == request.id, streamOwner == request.id else { return }
+        streamOwner = nil
+        let previous = stopping
+        stopping = Task { [send] in
+            await previous?.value
+            _ = await send(["action": "tvstop"])
+        }
+    }
+
+    func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {
+        guard presentation?.id == request.id else { return }
+        releaseStream(request)
+        if playback.phase != .failed { playback.phase = phase }
+        presentation = nil
     }
 }

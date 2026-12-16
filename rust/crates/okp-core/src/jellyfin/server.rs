@@ -452,6 +452,75 @@ impl Server {
         Ok(response.into_body().into_reader())
     }
 
+    /// Request a finite HLS presentation. Only the server can decide whether to
+    /// copy compatible streams or transcode them to the advertised profile.
+    pub(super) fn tv_stream(
+        self: &Arc<Self>,
+        item: Uuid,
+    ) -> Result<super::tv_proxy::Proxy, Failure> {
+        let info = self.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+        let source = info["MediaSources"]
+            .as_array()
+            .ok_or(Failure::InvalidReply)?
+            .iter()
+            .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
+            .find_map(super::direct::file_source_id)
+            .ok_or(Failure::Denied)?;
+        let session = Uuid::new_v4().simple();
+        let device = self.device_id;
+        let master = format!(
+            "/Videos/{}/master.m3u8?MediaSourceId={source}&DeviceId={device}&PlaySessionId={session}\
+             &VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
+             &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
+             &SegmentLength=4&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
+             &MaxVideoBitDepth=8&EnableAutoStreamCopy=true",
+            item.simple()
+        );
+        let reader = Arc::clone(self);
+        let owner = Arc::clone(self);
+        super::tv_proxy::Proxy::start(
+            self.origin(),
+            item,
+            &master,
+            move |path, range| reader.tv_resource(path, range),
+            move || {
+                // Scope cancellation to this player even when a new session
+                // on the same device has already started.
+                let _ = owner
+                    .agent
+                    .delete(format!("{}/Videos/ActiveEncodings", owner.base))
+                    .header("Authorization", owner.auth.clone())
+                    .query("deviceId", device.to_string())
+                    .query("playSessionId", session.to_string())
+                    .call();
+            },
+        )
+    }
+
+    fn tv_resource(
+        &self,
+        path: &str,
+        range: Option<&str>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let mut get = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity");
+        if let Some(value) = range {
+            get = get.header("Range", value);
+        }
+        let response = get
+            .config()
+            .timeout_global(Some(Duration::from_secs(42)))
+            .build()
+            .call();
+        Self::checked(path, response)
+    }
+
     /// Fetch only one closed range of the original file from the signed-in origin.
     /// Do not forward server-supplied paths, transcoding URLs or headers to libmpv.
     pub(super) fn video(

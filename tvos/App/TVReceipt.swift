@@ -8,9 +8,10 @@ struct TVReceipt: Encodable {
     let launchUTC: Date
     let recordedUTC: Date
     let state: TVConnectivity
+    let playback: TVPlayback
 
-    static func record(_ state: TVConnectivity) {
-        let receipt = TVReceipt(launchUTC: launched, recordedUTC: Date(), state: state)
+    static func record(_ state: TVConnectivity, playback: TVPlayback) {
+        let receipt = TVReceipt(launchUTC: launched, recordedUTC: Date(), state: state, playback: playback)
         writer.async {
             guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
             let url = directory.appendingPathComponent("OKPlayerConnectivity.json")

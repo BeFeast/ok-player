@@ -43,7 +43,15 @@ struct OKPlayerTV: App {
             .preferredColorScheme(.dark)
             .task { await session.start() }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in
-                TVReceipt.record(snapshot)
+                TVReceipt.record(snapshot, playback: session.playback)
+            }
+            .onChange(of: session.playback) { _, playback in
+                TVReceipt.record(session.connectivity, playback: playback)
+            }
+            .fullScreenCover(item: Binding(get: { session.presentation }, set: { value in
+                if value == nil, let current = session.presentation { session.closeVideo(current) }
+            })) { request in
+                TVVideoScreen(session: session, request: request)
             }
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
@@ -117,7 +125,7 @@ private struct SignInScreen: View {
 
 private struct LibraryScreen: View {
     let session: TVSession
-    @State private var detail: TVItem?
+    @FocusState private var focusedEntry: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
@@ -175,16 +183,20 @@ private struct LibraryScreen: View {
                             (session.nextOffset == nil ? "No visible items here." : "No visible items on this page."))
                 }
                 contents
-                Text("Connectivity alpha · Browse only").font(.caption).foregroundStyle(Color(.textMuted))
+                if session.entries.contains(where: { $0.video != nil }) {
+                    Label("Select a video to play", systemImage: "play.circle")
+                        .font(.caption).foregroundStyle(Color(.textMuted))
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .alert(detail?.title ?? "", isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Jellyfin returned this item. Playback is unavailable in the connectivity alpha.")
+        .modifier(FolderExit(enabled: session.path.count > 1 && session.presentation == nil, back: back))
+        .onChange(of: session.presentation?.id) { old, current in
+            if old != nil, current == nil { focusedEntry = lastPlayed }
         }
     }
+
+    @State private var lastPlayed: String?
 
     private var contents: some View {
         ScrollView {
@@ -194,21 +206,34 @@ private struct LibraryScreen: View {
                         if item.folder {
                             Task { await session.open(session.path + [item]) }
                         } else {
-                            detail = item
+                            lastPlayed = item.id
+                            session.play(item)
                         }
                     } label: {
                         HStack(spacing: 24) {
                             Image(systemName: symbol(item)).frame(width: 48).foregroundStyle(Color(.focus))
-                            Text(item.title).lineLimit(1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title).lineLimit(1)
+                                if let video = item.video, let series = video.series {
+                                    Text(episodeLabel(series, video))
+                                        .font(.caption).foregroundStyle(Color(.textMuted)).lineLimit(1)
+                                }
+                            }
                             Spacer()
+                            if let year = item.video?.year {
+                                Text(String(year)).font(.caption).foregroundStyle(Color(.textMuted))
+                            }
                             Text(item.kind).font(.caption).foregroundStyle(Color(.textMuted))
                             if item.folder { Image(systemName: "chevron.right") }
+                            else if item.video != nil { Image(systemName: "play.fill") }
                         }
                         .padding(.horizontal, 28)
                         .frame(maxWidth: .infinity, minHeight: 80)
                         .background(Color(.surface))
                     }
                     .buttonStyle(.card)
+                    .disabled(!item.folder && item.video == nil)
+                    .focused($focusedEntry, equals: item.id)
                 }
                 if let offset = session.nextOffset {
                     Button("Load More") { Task { await session.open(session.path, offset: offset) } }
@@ -218,6 +243,11 @@ private struct LibraryScreen: View {
         }
         .id(session.path.last?.id)
         .focusSection()
+    }
+
+    private func episodeLabel(_ series: String, _ video: TVVideo) -> String {
+        guard let season = video.season, let episode = video.episode else { return series }
+        return "\(series) · S\(season) E\(episode)"
     }
 
     private func back() {
@@ -232,5 +262,15 @@ private struct LibraryScreen: View {
         case "photos", "photo": "photo"
         default: item.folder ? "folder" : "play.rectangle"
         }
+    }
+}
+
+private struct FolderExit: ViewModifier {
+    let enabled: Bool
+    let back: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.onExitCommand(perform: back) }
+        else { content }
     }
 }

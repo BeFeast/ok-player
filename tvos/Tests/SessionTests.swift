@@ -141,3 +141,115 @@ final class SessionTests: XCTestCase {
         }
     }
 }
+
+extension SessionTests {
+    func testManifestCannotRedirectPlayerOffLoopbackOrCarryCredentials() {
+        let local = "http://127.0.0.1:45678/record/master.m3u8"
+        XCTAssertEqual(TVStream.manifest(local)?.absoluteString, local)
+        for rejected in [
+            "https://example.org:4810/master.m3u8", "http://127.0.0.1:81/track.mp4",
+            "http://127.0.0.1:81@example.org/master.m3u8", "http://name@127.0.0.1:81/master.m3u8",
+            local + "?api_key=example", local + "#extra", "file:///movie.m3u8",
+        ] {
+            XCTAssertNil(TVStream.manifest(rejected))
+        }
+    }
+
+    @MainActor func testMovieRequiresManualSelectionAndUsesVideoGrantThenReturnsToSameFolder() async throws {
+        let movie = TVItem(id: "movie", title: "Example", kind: "Movie", folder: false,
+                           collection: nil, video: TVVideo(id: "ExactMovie"))
+        let episode = TVItem(id: "episode", title: "Example", kind: "Episode", folder: false,
+                             collection: nil, video: TVVideo(id: "ExactEpisode"))
+        let view = TVItem(id: "view", title: "Films", kind: "CollectionFolder", folder: true, collection: "movies")
+        let store = MemoryStore(try TVGrant.enroll(fields))
+        var calls = [String]()
+        let session = TVSession(store: store) { [self] request in
+            let action = request["action"] as? String ?? ""
+            calls.append(action)
+            switch action {
+            case "restore": return TVReply(user: "Ada")
+            case "visibility": return TVReply(libraries: [view])
+            case "children": return TVReply(entries: [movie, episode, album])
+            case "tvplay":
+                XCTAssertEqual(request["id"] as? String, calls.contains("tvstop") ? "ExactEpisode" : "ExactMovie")
+                return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8")
+            case "tvstop": return TVReply()
+            default: XCTFail("Unexpected request"); return TVReply()
+            }
+        }
+        await session.start()
+        XCTAssertEqual(calls, ["restore", "visibility", "children"])
+        XCTAssertNil(session.presentation)
+        session.play(album)
+        var stale = movie
+        stale.video = TVVideo(id: "Other")
+        session.play(stale)
+        XCTAssertNil(session.presentation)
+        session.play(movie)
+        let first = try XCTUnwrap(session.presentation)
+        let url = await session.stream(first)
+        XCTAssertNotNil(url)
+        session.report(first, phase: .playing, seconds: 4, hasVideo: true)
+        session.closeVideo(first)
+        XCTAssertEqual(session.playback.phase, .stopped)
+        XCTAssertEqual(session.playback.playedSeconds, 4)
+        XCTAssertEqual(session.entries, [movie, episode, album])
+        XCTAssertEqual(session.path, [view])
+        session.play(episode)
+        let second = try XCTUnwrap(session.presentation)
+        let secondURL = await session.stream(second)
+        XCTAssertNotNil(secondURL)
+        XCTAssertEqual(Array(calls.suffix(3)), ["tvplay", "tvstop", "tvplay"])
+        session.closeVideo(first)
+        XCTAssertEqual(session.presentation?.id, second.id)
+        session.closeVideo(second, phase: .ended)
+        XCTAssertEqual(session.playback.phase, .ended)
+        XCTAssertNotNil(store.grant)
+    }
+
+    @MainActor func testPlaybackErrorAllowsRetryAndRetainsAccount() async throws {
+        let film = TVItem(id: "movie", title: "Film", kind: "Movie", folder: false,
+                          collection: nil, video: TVVideo(id: "actual"))
+        let store = MemoryStore(try TVGrant.enroll(fields))
+        var retry = false
+        let session = TVSession(store: store) { [self] request in
+            switch request["action"] as? String {
+            case "restore": return TVReply(user: "Ada")
+            case "visibility": return TVReply(libraries: [root])
+            case "children": return TVReply(entries: [film])
+            case "tvstop": retry = true; return TVReply()
+            default:
+                return retry ? TVReply(stream: "http://127.0.0.1:3999/a/master.m3u8") : TVReply(error: "Offline")
+            }
+        }
+        await session.start()
+        session.play(film)
+        let request = try XCTUnwrap(session.presentation)
+        let failed = await session.stream(request)
+        XCTAssertNil(failed)
+        XCTAssertEqual(session.playback.phase, .failed)
+        session.releaseStream(request)
+        let recovered = await session.stream(request)
+        XCTAssertNotNil(recovered)
+        session.closeVideo(request)
+        XCTAssertNotNil(store.grant)
+        XCTAssertEqual(session.user, "Ada")
+    }
+
+    func testReceiptProgressRequiresRealAdvancementAndVideo() throws {
+        var progress = TVVideoProgress()
+        for time in [0.0, 0.25, 0.5] {
+            progress.observe(position: time, playing: true, displaying: false)
+        }
+        progress.observe(position: 1, playing: true, displaying: true)
+        progress.observe(position: 20, playing: true, displaying: true)
+        progress.observe(position: 20.25, playing: false, displaying: true)
+        XCTAssertEqual(progress.seconds, 0)
+        progress.observe(position: 20.25, playing: true, displaying: true)
+        progress.observe(position: 20.5, playing: true, displaying: true)
+        XCTAssertEqual(progress.seconds, 0.25)
+        let data = try JSONEncoder().encode(TVPlayback(phase: .playing, playedSeconds: progress.seconds, hasVideo: true))
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(report.keys), Set(["phase", "playedSeconds", "hasVideo"]))
+    }
+}

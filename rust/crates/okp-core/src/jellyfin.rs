@@ -33,6 +33,7 @@ mod subtitles;
 pub(crate) mod tests;
 mod transport;
 mod trickplay;
+mod tv_proxy;
 mod viewing;
 mod visibility;
 
@@ -124,6 +125,10 @@ enum Action {
         parent: Uuid,
         ids: Vec<Uuid>,
     },
+    TvPlay {
+        id: String,
+    },
+    TvStop,
     PlayMusic {
         root: Uuid,
         parent: Uuid,
@@ -296,6 +301,7 @@ enum Scope {
 pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
+    tv_stream: Option<tv_proxy::Proxy>,
     music: direct::Music,
     catalogue: Catalogue,
     scope: Scope,
@@ -507,6 +513,7 @@ impl Jellyfin {
                         self.page_focus = None;
                         self.scout = None;
                         self.handoff = None;
+                        self.tv_stream = None;
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
                             self.scope = Scope::Closed;
@@ -538,6 +545,7 @@ impl Jellyfin {
                         )?;
                         if reply["accessDenied"] == true {
                             self.saved = direct::saved::Playlists::default();
+                            self.tv_stream = None;
                             self.music = direct::Music::default();
                             reply["queued"] = self.queue.revoke_folders(&self.catalogue);
                         }
@@ -546,6 +554,19 @@ impl Jellyfin {
                     Action::QueueMusic { root, parent, ids } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
                         return self.music.queue(server, parent, tracks, ids);
+                    }
+                    Action::TvPlay { id } => {
+                        self.catalogue.title(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        self.tv_stream = None;
+                        let stream = server.tv_stream(item)?;
+                        let reply = json!({"stream":stream.url()});
+                        self.tv_stream = Some(stream);
+                        return Ok(reply);
+                    }
+                    Action::TvStop => {
+                        self.tv_stream = None;
+                        return Ok(json!({}));
                     }
                     Action::PlayMusic { root, parent, id } => {
                         let key = id.simple().to_string();
@@ -931,6 +952,7 @@ impl Jellyfin {
         self.page_focus = None;
         self.scout = None;
         self.handoff = None;
+        self.tv_stream = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
         self.libraries = libraries::Libraries::default();
