@@ -924,9 +924,10 @@ impl SessionUrlResolver {
         // the open resolves now instead: speculation never makes Next or an
         // end-of-file advance slower than a cold open.
         let queue_target = !dialog
-            && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
-                urls_match_for_prefetch(&prefetch.url, &original_url)
-            });
+            && self
+                .queue_prefetch
+                .as_ref()
+                .is_some_and(|prefetch| urls_match_for_prefetch(&prefetch.url, &original_url));
         let queued = queue_target
             && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
                 prefetch.resolved() && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
