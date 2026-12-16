@@ -1248,10 +1248,35 @@ fn connect_gtk_mpv(
     });
 
     let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_render();
-        glib::ControlFlow::Continue
-    });
+    add_video_redraw_tick(move || tick_area.queue_render());
+}
+
+/// Interval of the video area's redraw tick.
+pub(crate) const VIDEO_REDRAW_TICK_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Main-loop priority of the video area's redraw tick (#1231).
+///
+/// GTK registers a window with the AT-SPI registry from an idle source at
+/// `G_PRIORITY_DEFAULT_IDLE`. When a frame takes longer than the tick interval
+/// (software GL such as llvmpipe, a clean VM, a weak host), a tick at the
+/// default priority is ready on every main-loop iteration and that idle source
+/// never runs: the player never appears on the accessibility bus, so screen
+/// readers and AT-SPI clients cannot reach it. At the idle priority the tick
+/// is dispatched together with GTK's idle work instead of ahead of it; the
+/// frame clock still paints at its own, higher, redraw priority.
+pub(crate) const VIDEO_REDRAW_TICK_PRIORITY: glib::Priority = glib::Priority::DEFAULT_IDLE;
+
+/// Ask for a video redraw every [`VIDEO_REDRAW_TICK_INTERVAL`] without starving
+/// GTK's idle work.
+fn add_video_redraw_tick(redraw: impl Fn() + 'static) -> glib::SourceId {
+    glib::timeout_add_local_full(
+        VIDEO_REDRAW_TICK_INTERVAL,
+        VIDEO_REDRAW_TICK_PRIORITY,
+        move || {
+            redraw();
+            glib::ControlFlow::Continue
+        },
+    )
 }
 
 fn finish_gtk_timing(
@@ -1396,10 +1421,7 @@ fn connect_software_mpv(
     });
 
     let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_draw();
-        glib::ControlFlow::Continue
-    });
+    add_video_redraw_tick(move || tick_area.queue_draw());
 }
 
 pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: impl Into<String>) {
@@ -2553,6 +2575,84 @@ pub(crate) fn show_player_context_menu(
     );
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();
+}
+
+#[cfg(test)]
+mod video_redraw_tick_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    /// GTK's frame clock paints at `GDK_PRIORITY_REDRAW` (120), between the
+    /// default and the idle priorities; `HIGH_IDLE` (100) stands in for it.
+    const FRAME_CLOCK_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+
+    /// Models the video area under software GL: every tick asks for a frame,
+    /// and painting that frame (at the frame clock's priority) outlasts the
+    /// tick interval. Next to it sits an idle source at GTK's idle priority,
+    /// the one GTK registers the AT-SPI root from. Returns whether that idle
+    /// source ran within a bounded number of main-loop iterations.
+    fn idle_runs_beside_slow_frames(tick_priority: glib::Priority) -> bool {
+        let context = glib::MainContext::new();
+        let idle_ran = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicUsize::new(0));
+        context
+            .with_thread_default(|| {
+                let frame_count = Arc::clone(&frames);
+                let paint_context = context.clone();
+                let tick = glib::timeout_source_new(
+                    Duration::from_millis(2),
+                    None,
+                    tick_priority,
+                    move || {
+                        let frame_count = Arc::clone(&frame_count);
+                        // `queue_render`: one frame at the frame clock's priority.
+                        glib::idle_source_new(None, FRAME_CLOCK_PRIORITY, move || {
+                            frame_count.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(4));
+                            glib::ControlFlow::Break
+                        })
+                        .attach(Some(&paint_context));
+                        glib::ControlFlow::Continue
+                    },
+                );
+                tick.attach(Some(&context));
+                while frames.load(Ordering::SeqCst) < 2 {
+                    context.iteration(true);
+                }
+                let flag = Arc::clone(&idle_ran);
+                let idle = glib::idle_source_new(None, glib::Priority::DEFAULT_IDLE, move || {
+                    flag.store(true, Ordering::SeqCst);
+                    glib::ControlFlow::Break
+                });
+                idle.attach(Some(&context));
+                for _ in 0..60 {
+                    context.iteration(true);
+                    if idle_ran.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                tick.destroy();
+                if !idle_ran.load(Ordering::SeqCst) {
+                    idle.destroy();
+                }
+                while context.iteration(false) {}
+            })
+            .expect("fresh context becomes thread default");
+        idle_ran.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_default_priority_tick_with_slow_frames_starves_gtk_idle_work() {
+        // The #1231 failure mode: GTK's AT-SPI registration never runs.
+        assert!(!idle_runs_beside_slow_frames(glib::Priority::DEFAULT));
+    }
+
+    #[test]
+    fn the_video_redraw_tick_leaves_room_for_gtk_idle_work() {
+        assert_eq!(VIDEO_REDRAW_TICK_PRIORITY, glib::Priority::DEFAULT_IDLE);
+        assert!(idle_runs_beside_slow_frames(VIDEO_REDRAW_TICK_PRIORITY));
+    }
 }
 
 #[cfg(test)]
