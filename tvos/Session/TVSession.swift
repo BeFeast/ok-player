@@ -32,6 +32,7 @@ final class TVSession {
     typealias Send = ([String: Any]) async -> TVReply
 
     private let send: Send
+    private let recordPlayback: ((TVConnectivity, TVPlayback) -> Void)?
     private let store: TVStore
     private let waitForPoll: () async throws -> Void
     private var source = TVGrantSource.none
@@ -50,7 +51,12 @@ final class TVSession {
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
     private(set) var presentation: TVPresentation?
-    private(set) var playback = TVPlayback()
+    // The library's SwiftUI observers can be suspended under a full-screen player.
+    private(set) var playback = TVPlayback() {
+        didSet {
+            if playback != oldValue { recordPlayback?(connectivity, playback) }
+        }
+    }
     @ObservationIgnored private var streamOwner: UUID?
     @ObservationIgnored private var stopping: Task<Void, Never>?
     var address: String
@@ -58,8 +64,10 @@ final class TVSession {
 
     init(store: TVStore, address: String = "",
          waitForPoll: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(5)) },
+         recordPlayback: ((TVConnectivity, TVPlayback) -> Void)? = nil,
          send: @escaping Send) {
         self.store = store
+        self.recordPlayback = recordPlayback
         self.address = address
         self.waitForPoll = waitForPoll
         self.send = send
@@ -292,22 +300,32 @@ extension TVSession {
         let reply = await send(["action": "tvplay", "id": video.id])
         guard presentation?.id == request.id else { return nil }
         if reply.expired == true || reply.accessDenied == true {
+            reportFailure(request, at: .openStream)
             closeVideo(request, phase: .failed)
             _ = accept(reply, epoch)
             return nil
         }
         guard reply.error == nil, let url = TVStream.manifest(reply.stream) else {
-            playback.phase = .failed
+            reportFailure(request, at: .openStream)
             return nil
         }
         return url
     }
 
-    func report(_ request: TVPresentation, phase: TVPlayback.Phase, seconds: Double,
-                hasVideo: Bool, errorCode: Int? = nil) {
+    func report(_ request: TVPresentation, phase: TVPlayback.Phase, seconds: Double, hasVideo: Bool) {
         guard presentation?.id == request.id else { return }
-        playback = TVPlayback(phase: phase, playedSeconds: seconds,
-                              hasVideo: hasVideo, errorCode: errorCode)
+        playback = TVPlayback(phase: phase, playedSeconds: seconds, hasVideo: hasVideo)
+    }
+
+    func reportFailure(_ request: TVPresentation, at stage: TVPlayback.FailureStage,
+                       error: Error? = nil, streamCode: Int? = nil) {
+        guard presentation?.id == request.id else { return }
+        let cause = error as NSError?
+        let underlying = cause?.userInfo[NSUnderlyingErrorKey] as? NSError
+        playback = TVPlayback(phase: .failed, playedSeconds: playback.playedSeconds,
+                              hasVideo: playback.hasVideo, failureStage: stage,
+                              errorCode: cause?.code, underlyingCode: underlying?.code,
+                              streamCode: streamCode)
     }
 
     func releaseStream(_ request: TVPresentation) {

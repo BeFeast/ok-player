@@ -30,10 +30,16 @@ struct TVPlayback: Encodable, Equatable {
     enum Phase: String, Encodable {
         case idle, loading, playing, paused, failed, ended, stopped
     }
+    enum FailureStage: String, Encodable {
+        case openStream, audioSession, player, playToEnd, timeout
+    }
     var phase = Phase.idle
     var playedSeconds = 0.0
     var hasVideo = false
+    var failureStage: FailureStage?
     var errorCode: Int?
+    var underlyingCode: Int?
+    var streamCode: Int?
 }
 
 struct TVVideoProgress {

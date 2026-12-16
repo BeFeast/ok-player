@@ -1,11 +1,26 @@
 # OK Player for Apple TV
 
-This development alpha exercises the same Jellyfin client as the desktop player.
-It verifies a saved HTTPS server and account, loads the visible libraries in server
-order and opens the first page automatically. Select another library, open folders
-and albums, or choose **Load More** to test pagination. **Refresh** requests
-fresh grants. Playback, changes to watch history and permanent media downloads
-are outside the scope of this build.
+This development alpha uses the desktop player's Rust Jellyfin client. It checks
+the saved server and account, lists visible libraries in server order and opens
+the first page. Browse folders with the Siri Remote. **Load More** requests
+another page. **Refresh** renews library access.
+
+## Play a video
+
+Starting with 0.1.0 (3), select a movie, episode, home video or music video
+with a play symbol to open the full-screen player. Use the remote to pause,
+resume or scrub. **Back** returns to the same folder. If the connection
+fails, choose **Try Again** or **Back to Library**. Opening a folder never
+starts playback.
+
+AVKit receives a temporary loopback HLS URL for the selected video. The core
+keeps the Jellyfin token and server URLs out of the player, and requests an
+H.264/AAC stream up to 1080p with stereo audio. The server needs to allow
+remuxing or transcoding for the account and be able to process the source.
+Closing the video retires the URL and requests cleanup for that play session.
+The player skips optional Jellyfin Trickplay thumbnail playlists when opening
+the video. This alpha does not report playback to Jellyfin History, save a resume point,
+download media for offline use or play audio-only albums.
 
 ## Build
 
@@ -86,5 +101,11 @@ initial `source` is `enrollment` or `environment`. On a subsequent launch it
 is `keychain`. Check that `authenticated` and `folderLoaded` are true and
 `busy` and `failed` are false, then inspect the visible library and entry
 counts. A request that returns no visible entries may still succeed. Sign-out
-clears the session state. This diagnostic contains no server addresses, user
-or media names, content identifiers, credential material or error messages.
+clears the session state.
+
+The separate `playback` record contains the phase, approximate played seconds,
+video readiness and, on failure, the playback stage and available numeric
+error codes. The session records these changes during full-screen playback. A successful start should
+show `hasVideo` and increasing `playedSeconds`. Seeking does not count as time
+watched. This diagnostic contains no server addresses, user or media names,
+content identifiers, credentials or error messages.

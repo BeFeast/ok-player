@@ -252,4 +252,42 @@ extension SessionTests {
         let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(Set(report.keys), Set(["phase", "playedSeconds", "hasVideo"]))
     }
+
+    @MainActor func testFullScreenFailureRecordsOnlyStageAndCodesWithoutLibraryObserver() async throws {
+        let film = TVItem(id: "movie", title: "Film", kind: "Movie", folder: false,
+                          collection: nil, video: TVVideo(id: "actual"))
+        let store = MemoryStore(try TVGrant.enroll(fields))
+        var records = [TVPlayback]()
+        let session = TVSession(store: store, recordPlayback: { state, playback in
+            XCTAssertTrue(state.authenticated && state.folderLoaded)
+            records.append(playback)
+        }) { [self] request in
+            switch request["action"] as? String {
+            case "restore": return TVReply(user: "Ada")
+            case "visibility": return TVReply(libraries: [root])
+            case "children": return TVReply(entries: [film])
+            default: return TVReply(stream: "http://127.0.0.1:3999/a/master.m3u8")
+            }
+        }
+        await session.start()
+        session.play(film)
+        let request = try XCTUnwrap(session.presentation)
+        _ = await session.stream(request)
+        let underlying = NSError(domain: NSURLErrorDomain, code: -1004)
+        let error = NSError(domain: "Player", code: -11800, userInfo: [
+            NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "private error text"
+        ])
+        session.reportFailure(request, at: .player, error: error, streamCode: 502)
+        XCTAssertEqual(records.map(\.phase), [.loading, .failed])
+        let data = try JSONEncoder().encode(XCTUnwrap(records.last))
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(report.keys), Set(["phase", "playedSeconds", "hasVideo", "failureStage",
+                                              "errorCode", "underlyingCode", "streamCode"]))
+        XCTAssertEqual(report["failureStage"] as? String, "player")
+        XCTAssertEqual(report["errorCode"] as? Int, -11800)
+        XCTAssertEqual(report["underlyingCode"] as? Int, -1004)
+        XCTAssertEqual(report["streamCode"] as? Int, 502)
+        session.closeVideo(request)
+        XCTAssertEqual(records.count, 2)
+    }
 }

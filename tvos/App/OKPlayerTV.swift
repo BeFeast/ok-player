@@ -19,6 +19,7 @@ struct OKPlayerTV: App {
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
+                                               recordPlayback: TVReceipt.record,
                                                send: TVConnection().send))
     }
 
@@ -44,9 +45,6 @@ struct OKPlayerTV: App {
             .task { await session.start() }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in
                 TVReceipt.record(snapshot, playback: session.playback)
-            }
-            .onChange(of: session.playback) { _, playback in
-                TVReceipt.record(session.connectivity, playback: playback)
             }
             .fullScreenCover(item: Binding(get: { session.presentation }, set: { value in
                 if value == nil, let current = session.presentation { session.closeVideo(current) }

@@ -63,7 +63,8 @@ struct TVVideoScreen: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
             guard let item = note.object as? AVPlayerItem, item === controller.player?.currentItem else { return }
-            failed(item.error)
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            failed(.playToEnd, error ?? item.error)
         }
         .onExitCommand { finish(.stopped) }
         .onDisappear { finish(.stopped) }
@@ -83,7 +84,7 @@ struct TVVideoScreen: View {
             try audio.setActive(true)
             audioActive = true
         } catch {
-            failed(error)
+            failed(.audioSession, error)
             return
         }
         let player = AVPlayer(url: url)
@@ -93,7 +94,7 @@ struct TVVideoScreen: View {
         var waitingSince = ContinuousClock.now
         while !Task.isCancelled, controller.player === player, let item = player.currentItem {
             if player.status == .failed || item.status == .failed {
-                failed(item.error ?? player.error)
+                failed(.player, item.error ?? player.error)
                 return
             }
             let visible = controller.isReadyForDisplay
@@ -103,7 +104,7 @@ struct TVVideoScreen: View {
             let waiting = !visible || (!playing && !paused)
             if !waiting { waitingSince = .now }
             if waitingSince.duration(to: .now) > .seconds(45) {
-                failed(nil)
+                failed(.timeout, nil)
                 return
             }
             loading = waiting
@@ -128,12 +129,19 @@ struct TVVideoScreen: View {
         }
     }
 
-    private func failed(_ error: Error?) {
+    private func failed(_ stage: TVPlayback.FailureStage, _ error: Error?) {
+        let code = controller.player?.currentItem?.errorLog()?.events.last?.errorStatusCode
+        session.reportFailure(request, at: stage, error: error, streamCode: code)
         releasePlayer()
-        session.report(request, phase: .failed, seconds: session.playback.playedSeconds,
-                       hasVideo: session.playback.hasVideo, errorCode: (error as NSError?)?.code)
         session.releaseStream(request)
-        failure = "The video could not be played. Check your connection or try again."
+        switch stage {
+        case .audioSession:
+            failure = "Apple TV could not start the audio session."
+        case .timeout:
+            failure = "The video took too long to load."
+        default:
+            failure = "The video stream could not be played."
+        }
     }
 
     private func finish(_ phase: TVPlayback.Phase) {
