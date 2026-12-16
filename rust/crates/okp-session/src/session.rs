@@ -4465,7 +4465,7 @@ impl State {
                     && self.resolved_engine_url.is_some()
                     && let Some(PlaylistItem::Url(url)) =
                         self.machine.machine().snapshot().source.clone()
-                    && self.url_resolver.retry_after_engine_failure(&url)
+                    && self.retry_engine_failure(&url, &diagnostic_messages)
                 {
                     self.pending_stream_retry = Some(url);
                     return false;
@@ -4554,8 +4554,38 @@ impl State {
             MpvEvent::PlaybackRestart { .. } => okp_core::open_trace::mark("mpv playback-restart"),
             MpvEvent::VideoReconfig { .. } => okp_core::open_trace::mark("mpv video-reconfig"),
             MpvEvent::DecoderWarning { .. } => {}
+            MpvEvent::ExternalFileFailed {
+                diagnostic_messages,
+                ..
+            } => {
+                // The separate audio stream of a resolved page was refused: the
+                // video would play on silent, so resolve the page again (#1273).
+                okp_core::open_trace::mark("mpv external file failed");
+                if !self.url_resolver.is_resolving()
+                    && self.is_current_load(entry)
+                    && self.resolved_engine_url.is_some()
+                    && okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
+                        .is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                    && self.url_resolver.retry_after_engine_refusal(&url)
+                {
+                    self.pending_stream_retry = Some(url);
+                }
+            }
         }
         false
+    }
+
+    /// The engine failed `url`'s resolved stream: true when the page should be
+    /// opened again. A host refusal (HTTP 403, 410, 429) of any resolved stream
+    /// resolves it again once; any other failure only a kept stream's.
+    fn retry_engine_failure(&mut self, url: &str, diagnostic_messages: &[String]) -> bool {
+        if okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some() {
+            self.url_resolver.retry_after_engine_refusal(url)
+        } else {
+            self.url_resolver.retry_after_engine_failure(url)
+        }
     }
 
     /// Whether an end-of-file ends the current media, rather than media it

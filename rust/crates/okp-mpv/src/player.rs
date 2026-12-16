@@ -335,6 +335,14 @@ pub enum MpvEvent {
         path: Option<String>,
         diagnostic_messages: Vec<String>,
     },
+    /// libmpv could not open an external file it was given with the source,
+    /// such as the separate audio stream of a resolved page. The source plays
+    /// on without it (a silent video), so no `EndFile` follows. Carries the
+    /// log lines up to the failure, which name the HTTP status of a refusal.
+    ExternalFileFailed {
+        path: Option<String>,
+        diagnostic_messages: Vec<String>,
+    },
     EndFile {
         reason: EndFileReason,
         path: Option<String>,
