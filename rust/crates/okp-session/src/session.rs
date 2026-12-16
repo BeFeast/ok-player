@@ -690,7 +690,8 @@ impl Session {
                     let live_changed = {
                         let mut state = lock(&self.shared.state);
                         let yt_dlp = state.url_resolver.discover();
-                        state.replay_cache.set_yt_dlp(yt_dlp);
+                        let js_runtime = state.url_resolver.js_runtime_args();
+                        state.replay_cache.set_tools(yt_dlp, js_runtime);
                         let changed = state.replay_cache.set_enabled(*enabled);
                         if changed || saved_changed {
                             state.queue.push(Event::Notice {
@@ -1019,7 +1020,8 @@ impl Session {
                     Ok(()) => {
                         // The replay cache saves through the same `yt-dlp`.
                         let yt_dlp = state.url_resolver.discover();
-                        if state.replay_cache.set_yt_dlp(yt_dlp) {
+                        let js_runtime = state.url_resolver.js_runtime_args();
+                        if state.replay_cache.set_tools(yt_dlp, js_runtime) {
                             state.queue.push_once(Event::ReplayCacheChanged {});
                         }
                         DispatchResult::Applied {}
@@ -1063,7 +1065,8 @@ impl Session {
                 Ok(()) => {
                     // The replay cache saves through the same `yt-dlp`.
                     let yt_dlp = state.url_resolver.discover();
-                    if state.replay_cache.set_yt_dlp(yt_dlp) {
+                    let js_runtime = state.url_resolver.js_runtime_args();
+                    if state.replay_cache.set_tools(yt_dlp, js_runtime) {
                         state.queue.push_once(Event::ReplayCacheChanged {});
                     }
                     DispatchResult::Applied {}
@@ -4064,7 +4067,8 @@ impl State {
                 } = &*command
                 {
                     let yt_dlp = self.url_resolver.discover();
-                    self.replay_cache.set_yt_dlp(yt_dlp);
+                    let js_runtime = self.url_resolver.js_runtime_args();
+                    self.replay_cache.set_tools(yt_dlp, js_runtime);
                     self.replay_cache.offer_stream(
                         location.clone(),
                         self.source_generation,
@@ -4465,7 +4469,7 @@ impl State {
                     && self.resolved_engine_url.is_some()
                     && let Some(PlaylistItem::Url(url)) =
                         self.machine.machine().snapshot().source.clone()
-                    && self.url_resolver.retry_after_engine_failure(&url)
+                    && self.retry_engine_failure(&url, &diagnostic_messages)
                 {
                     self.pending_stream_retry = Some(url);
                     return false;
@@ -4554,8 +4558,38 @@ impl State {
             MpvEvent::PlaybackRestart { .. } => okp_core::open_trace::mark("mpv playback-restart"),
             MpvEvent::VideoReconfig { .. } => okp_core::open_trace::mark("mpv video-reconfig"),
             MpvEvent::DecoderWarning { .. } => {}
+            MpvEvent::ExternalFileFailed {
+                diagnostic_messages,
+                ..
+            } => {
+                // The separate audio stream of a resolved page was refused: the
+                // video would play on silent, so resolve the page again (#1273).
+                okp_core::open_trace::mark("mpv external file failed");
+                if !self.url_resolver.is_resolving()
+                    && self.is_current_load(entry)
+                    && self.resolved_engine_url.is_some()
+                    && okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
+                        .is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                    && self.url_resolver.retry_after_engine_refusal(&url)
+                {
+                    self.pending_stream_retry = Some(url);
+                }
+            }
         }
         false
+    }
+
+    /// The engine failed `url`'s resolved stream: true when the page should be
+    /// opened again. A host refusal (HTTP 403, 410, 429) of any resolved stream
+    /// resolves it again once; any other failure only a kept stream's.
+    fn retry_engine_failure(&mut self, url: &str, diagnostic_messages: &[String]) -> bool {
+        if okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some() {
+            self.url_resolver.retry_after_engine_refusal(url)
+        } else {
+            self.url_resolver.retry_after_engine_failure(url)
+        }
     }
 
     /// Whether an end-of-file ends the current media, rather than media it
@@ -4880,6 +4914,11 @@ impl Session {
             .url_resolver
             .queue_prefetch_url()
             .is_some_and(|prefetched| prefetched == url)
+    }
+
+    /// True once the queue's next-track prefetch has resolved.
+    pub(crate) fn test_queue_prefetch_ready(&self) -> bool {
+        lock(&self.shared.state).url_resolver.queue_prefetch_ready()
     }
 
     /// The URL the Open URL dialog's prefetch resolves, if any.
@@ -8635,6 +8674,157 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
                     Some(request_id),
                 )],
             );
+        }
+
+        /// Two online items in a row (#1239): `yt-dlp` resolves both for playback,
+        /// but the replay cache's separate metadata probe exits with an error.
+        /// Playback and Next carry on, neither item becomes a saved replay, and the
+        /// status names the cause without a URL, title or the tool's output.
+        #[cfg(unix)]
+        #[test]
+        fn playback_and_next_continue_when_the_replay_probe_fails_for_consecutive_items() {
+            use crate::protocol::PlaylistAction;
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = TestDir::new();
+            let cache_dir = root.path().join("cache");
+            let settings_path = root.path().join("settings.json");
+            let store = SettingsStore::open_at(settings_path);
+            let log = root.path().join("runs.log");
+            let executable = root.path().join("fake-yt-dlp");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+set -eu
+url="${{@: -1}}"
+case " $* " in
+  *" --flat-playlist "*)
+    echo "probe $url" >> '{log}'
+    echo 'ERROR: Private Fixture Title https://private.example.test/?sig=secret' >&2
+    exit 1 ;;
+  *" --paths "*)
+    echo "download $url" >> '{log}'
+    exit 1 ;;
+  *" --dump-single-json "*)
+    echo "resolve $url" >> '{log}'
+    id="${{url##*v=}}"
+    printf '{{"title":"Private Fixture Title","url":"http://127.0.0.1:9/%s.mp4","duration":12}}' "$id"
+    exit 0 ;;
+esac
+exit 2
+"#,
+                log = log.display()
+            );
+            fs::write(&executable, script).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            let runs = || -> Vec<String> {
+                fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            };
+
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(store),
+                Some(cache_dir),
+            );
+            use_yt_dlp(&session, Some(&executable));
+
+            let first = "https://www.youtube.com/watch?v=fixture0001";
+            let second = "https://www.youtube.com/watch?v=fixture0002";
+            let url_source = |location: &str| MediaSource {
+                kind: SourceKind::Url,
+                location: location.to_owned(),
+                path_bytes: None,
+            };
+            assert!(matches!(
+                session.dispatch(&Command::Playlist {
+                    action: PlaylistAction::Open {
+                        sources: vec![url_source(first), url_source(second)],
+                        subtitles: Vec::new(),
+                    },
+                }),
+                DispatchResult::Accepted { .. } | DispatchResult::Applied {}
+            ));
+
+            let failed_label = "Replay not saved: yt-dlp could not read this video's details";
+            for (index, page) in [first, second].into_iter().enumerate() {
+                // Playback resolves the page and plays it.
+                assert!(
+                    wait_for(|| lock(&handle.resolved_opens).len() > index),
+                    "{page} never reached the engine; runs: {:?}",
+                    runs()
+                );
+                let load = handle.loads.load(Ordering::SeqCst);
+                play_loaded(&handle, load);
+                assert!(wait_for(|| {
+                    let snapshot = session.snapshot();
+                    snapshot.status == Status::Playing
+                        && snapshot.source.as_ref().map(|s| s.location.as_str()) == Some(page)
+                }));
+
+                // The background probe fails, at every public access step.
+                assert!(
+                    wait_for(|| replay_query(&session).status_label == failed_label),
+                    "status for {page}: {:?}; runs: {:?}",
+                    replay_query(&session).status_label,
+                    runs()
+                );
+                let view = replay_query(&session);
+                assert_eq!(view.status, ReplayCacheStatusKind::Error);
+                assert_eq!(view.entry_count, 0, "a failed probe is never saved");
+                assert_eq!(view.staged_bytes, 0);
+                assert!(!view.downloading);
+                assert_ne!(
+                    view.active_source_state,
+                    ReplayCacheSourceState::CachedReady
+                );
+                let shown = format!(
+                    "{} {} {}",
+                    view.status_label,
+                    view.active_source_label,
+                    view.last_notice.clone().unwrap_or_default()
+                );
+                for leak in [
+                    "youtube",
+                    "fixture",
+                    "Private",
+                    "secret",
+                    "exit status",
+                    "ERROR",
+                ] {
+                    assert!(!shown.contains(leak), "{leak:?} leaked into {shown:?}");
+                }
+                // Still playing the item after the probe failed.
+                let snapshot = session.snapshot();
+                assert_eq!(snapshot.status, Status::Playing);
+                assert_eq!(
+                    snapshot.source.as_ref().map(|s| s.location.as_str()),
+                    Some(page)
+                );
+
+                if index == 0 {
+                    assert!(matches!(
+                        session.dispatch(&Command::Playlist {
+                            action: PlaylistAction::Next {},
+                        }),
+                        DispatchResult::Accepted { .. } | DispatchResult::Applied {}
+                    ));
+                }
+            }
+
+            let runs = runs();
+            let probes = runs.iter().filter(|run| run.starts_with("probe ")).count();
+            assert_eq!(probes, 4, "two public steps per item: {runs:?}");
+            assert!(
+                !runs.iter().any(|run| run.starts_with("download ")),
+                "nothing downloads after a failed probe: {runs:?}"
+            );
+            assert!(runs.iter().any(|run| run == &format!("resolve {first}")));
+            assert!(runs.iter().any(|run| run == &format!("resolve {second}")));
         }
 
         #[cfg(unix)]

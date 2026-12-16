@@ -113,6 +113,29 @@ struct Prefetch {
     started: Instant,
     control: Arc<ResolveControl>,
     result: Receiver<PrefetchUpdate>,
+    /// The outcome, once [`SessionUrlResolver::poll_queue_prefetch`] has
+    /// taken it off `result`.
+    finished: Option<Box<RecoveryOutcome>>,
+}
+
+impl Prefetch {
+    /// True once the resolve is over and gave a stream.
+    fn resolved(&self) -> bool {
+        self.finished
+            .as_ref()
+            .is_some_and(|outcome| outcome.result.is_ok())
+    }
+
+    /// Hand a finished outcome back through `result`, as the worker sent it,
+    /// for the open that adopts this prefetch.
+    fn replay_finished(mut self) -> Self {
+        if let Some(outcome) = self.finished.take() {
+            let (sender, result) = mpsc::channel();
+            let _ = sender.send(PrefetchUpdate::Finished(outcome));
+            self.result = result;
+        }
+        self
+    }
 }
 
 enum PrefetchUpdate {
@@ -134,6 +157,10 @@ struct Job {
     tried: Vec<AccessStep>,
     asked_po_token: bool,
     asked_cookies: bool,
+    /// This open already resolves the page again because its previous stream
+    /// was refused or could not be played (#1273); a failure of this one is
+    /// final.
+    refusal_retry: bool,
 }
 
 pub(crate) enum UrlOpenUpdate {
@@ -169,14 +196,31 @@ struct GuestRace {
     max_attempts: usize,
 }
 
-/// A kept stream the current open started with, while that open lasts. It
-/// was handed out without a `yt-dlp` run or a check, so when YouTube refuses
-/// it or the engine cannot play it, the page resolves afresh once.
+/// The stream the current open started with, while that open lasts. A kept
+/// or guest stream was handed out without a `yt-dlp` run or a check, so when
+/// YouTube refuses it or the engine cannot play it, the page resolves afresh
+/// once. A fresh stream can still be refused by the host when the engine
+/// opens it (#1273): then the page resolves again once, from the next step.
 struct Served {
     generation: u64,
     original_url: String,
     format: String,
     guest: bool,
+    /// Resolved by `yt-dlp` for this open (cold or prefetched), not reused.
+    fresh: bool,
+    /// The step that resolved a fresh stream.
+    produced_by: Option<AccessStep>,
+    /// This open is already a re-resolve: its failure is final.
+    refusal_retry: bool,
+}
+
+/// How the next start of a page resolves after its stream was given up.
+struct RetryHint {
+    page: String,
+    /// Skip the resolved-stream cache.
+    fresh: bool,
+    start: AccessStep,
+    refusal_retry: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +284,7 @@ pub struct SessionUrlResolver {
     check_inbox: Arc<Mutex<Option<(u64, StreamCheck)>>>,
     /// The page the next start opens without the guest race. For a refused
     /// cached stream, skip the resolved-stream cache as well.
-    retry_hint: Option<(String, bool)>,
+    retry_hint: Option<RetryHint>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -409,6 +453,15 @@ impl SessionUrlResolver {
             .and_then(ManagedTool::installed)
     }
 
+    /// The `yt-dlp` options that point it at [`Self::managed_js_runtime`], empty
+    /// without one: what background `yt-dlp` jobs pass to match playback.
+    #[must_use]
+    pub fn js_runtime_args(&self) -> Vec<String> {
+        self.managed_js_runtime()
+            .map(|deno| youtube_access::js_runtime_args(&deno))
+            .unwrap_or_default()
+    }
+
     fn check_managed(&mut self, interval: Duration) {
         let now = unix_now();
         let due: Vec<ManagedTool> = self
@@ -570,6 +623,11 @@ impl SessionUrlResolver {
         }
         self.cancel_queue_prefetch();
         let Some(url) = candidate else { return };
+        // A speculative resolve never competes with the open in front of it:
+        // two `yt-dlp` and Deno runs at once slow both on a small machine.
+        if !self.open_settled() {
+            return;
+        }
         // The dialog is already resolving this page: an open adopts that one.
         if self.prefetch.as_ref().is_some_and(|prefetch| {
             prefetch.url == url && prefetch.started.elapsed() < PREFETCH_MAX_AGE
@@ -577,6 +635,15 @@ impl SessionUrlResolver {
             return;
         }
         self.queue_prefetch = self.spawn_prefetch(url);
+    }
+
+    /// True once nothing of the current open is still in flight: no `yt-dlp`
+    /// run (also the one that keeps going for metadata after the guest stream
+    /// won), no guest race and no wait for the shell or the managed tools.
+    /// [`Self::prefetch_queue`] starts only then.
+    #[must_use]
+    pub fn open_settled(&self) -> bool {
+        !self.is_resolving() && self.active.is_none() && self.guest_result.is_none()
     }
 
     /// The URL the Open URL dialog's prefetch resolves, if one runs.
@@ -644,7 +711,29 @@ impl SessionUrlResolver {
             started: Instant::now(),
             control,
             result,
+            finished: None,
         })
+    }
+
+    /// Take the queue prefetch's outcome off its channel once the worker sent it.
+    fn poll_queue_prefetch(&mut self) {
+        let Some(prefetch) = self.queue_prefetch.as_mut() else {
+            return;
+        };
+        while prefetch.finished.is_none() {
+            match prefetch.result.try_recv() {
+                Ok(PrefetchUpdate::Finished(outcome)) => prefetch.finished = Some(outcome),
+                Ok(PrefetchUpdate::Step(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// True once the queue's prefetch has resolved its track, so the open of
+    /// that track would start from it at once.
+    pub fn queue_prefetch_ready(&mut self) -> bool {
+        self.poll_queue_prefetch();
+        self.queue_prefetch.as_ref().is_some_and(Prefetch::resolved)
     }
 
     fn cancel_prefetch(&mut self) {
@@ -824,6 +913,7 @@ impl SessionUrlResolver {
             return;
         }
         self.cancel_active();
+        self.poll_queue_prefetch();
         okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
@@ -839,8 +929,8 @@ impl SessionUrlResolver {
             1
         };
         let page = resolved_stream_cache::page_key(&original_url);
-        let retry = self.retry_hint.take().filter(|(hinted, _)| hinted == &page);
-        let kept = if self.private || retry.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        let retry = self.retry_hint.take().filter(|hint| hint.page == page);
+        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
             None
         } else {
             self.streams.get(&original_url, &format, unix_now())
@@ -858,20 +948,33 @@ impl SessionUrlResolver {
             .prefetch
             .as_ref()
             .is_some_and(|prefetch| adoptable(prefetch, PREFETCH_MAX_AGE));
-        let queued = !dialog
+        // The queue's prefetch is adopted only once it has resolved. One still
+        // running (often slowed by the playback it ran beside) or one that
+        // failed would make this open wait for it and then resolve anyway, so
+        // the open resolves now instead: speculation never makes Next or an
+        // end-of-file advance slower than a cold open.
+        let queue_target = !dialog
             && self
                 .queue_prefetch
                 .as_ref()
-                .is_some_and(|prefetch| adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE));
+                .is_some_and(|prefetch| urls_match_for_prefetch(&prefetch.url, &original_url));
+        let queued = queue_target
+            && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
+                prefetch.resolved() && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
+            });
         // The dialog's prefetch belongs to that dialog's open: any other open
-        // ends it. The queue's prefetch stays for the queue to retarget.
+        // ends it. The queue's prefetch stays for the queue to retarget unless
+        // it was for this very track.
         let prefetch = if dialog {
             self.prefetch.take()
         } else {
             self.cancel_prefetch();
             if queued {
-                self.queue_prefetch.take()
+                self.queue_prefetch.take().map(Prefetch::replay_finished)
             } else {
+                if queue_target {
+                    self.cancel_queue_prefetch();
+                }
                 None
             }
         };
@@ -886,7 +989,11 @@ impl SessionUrlResolver {
             tried: Vec::new(),
             asked_po_token: false,
             asked_cookies: false,
+            refusal_retry: retry.as_ref().is_some_and(|hint| hint.refusal_retry),
         };
+        let first_step = retry
+            .as_ref()
+            .map_or(AccessStep::Default, |hint| hint.start);
         let race_guest = !self.private
             && retry.is_none()
             && self.config.mode == UrlResolverMode::System
@@ -898,7 +1005,7 @@ impl SessionUrlResolver {
             && kept.is_none();
         self.spawn_with(
             job,
-            AccessStep::Default,
+            first_step,
             AccessMaterial {
                 po_token,
                 ..AccessMaterial::default()
@@ -974,10 +1081,7 @@ impl SessionUrlResolver {
         AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
             stream_check: Some(youtube_access::probe_stream),
-            js_runtime: self
-                .managed_js_runtime()
-                .map(|deno| youtube_access::js_runtime_args(&deno))
-                .unwrap_or_default(),
+            js_runtime: self.js_runtime_args(),
             ..material
         }
     }
@@ -1243,6 +1347,17 @@ impl SessionUrlResolver {
             self.guest_metadata = outcome.result.ok();
             return earlier_guest;
         }
+        if !from_cache && outcome.result.is_ok() {
+            self.served = Some(Served {
+                generation,
+                original_url: job.original_url.clone(),
+                format: job.format.clone(),
+                guest: false,
+                fresh: true,
+                produced_by: job.tried.last().copied(),
+                refusal_retry: job.refusal_retry,
+            });
+        }
         match outcome.result {
             Err(UrlResolveError::BotWall { .. }) => {
                 if outcome.tried.contains(&AccessStep::PoToken)
@@ -1312,6 +1427,9 @@ impl SessionUrlResolver {
             original_url: candidate.job.original_url.clone(),
             format: candidate.job.format.clone(),
             guest: true,
+            fresh: false,
+            produced_by: None,
+            refusal_retry: candidate.job.refusal_retry,
         });
         self.check_alongside(self.generation, &candidate.stream, |stream| {
             let check = youtube_access::check_guest_stream(stream);
@@ -1358,6 +1476,9 @@ impl SessionUrlResolver {
             original_url: job.original_url.clone(),
             format: job.format.clone(),
             guest: false,
+            fresh: false,
+            produced_by: None,
+            refusal_retry: job.refusal_retry,
         });
         if job.video_id.is_none() {
             return;
@@ -1408,13 +1529,50 @@ impl SessionUrlResolver {
 
     /// The engine could not play `url`'s kept stream: true when the page
     /// should be opened again, resolving afresh. A fresh stream is never
-    /// retried this way.
+    /// retried this way; see [`Self::retry_after_engine_refusal`].
     pub fn retry_after_engine_failure(&mut self, url: &str) -> bool {
-        let matches = self.served.as_ref().is_some_and(|served| {
+        self.serves(url).is_some_and(|served| !served.fresh) && self.retry_served().is_some()
+    }
+
+    /// The stream host refused `url`'s stream when the engine opened it
+    /// (HTTP 403, 410 or 429 on the media or the separate audio URL), although
+    /// it was resolved, and maybe checked, a moment ago (#1273). True when the
+    /// page should be opened again: the refused stream leaves the
+    /// resolved-stream cache, and the next [`Self::start`] of the page resolves
+    /// it afresh, from the step after the one that gave the refused stream. A
+    /// kept or guest stream resolves afresh as after any engine failure. Once
+    /// per open: the refusal of a stream that was itself resolved again is
+    /// final.
+    pub fn retry_after_engine_refusal(&mut self, url: &str) -> bool {
+        let Some(served) = self.serves(url) else {
+            return false;
+        };
+        if served.refusal_retry {
+            okp_core::open_trace::mark("stream refused again after a re-resolve: giving up");
+            return false;
+        }
+        if !served.fresh {
+            return self.retry_served().is_some();
+        }
+        let Some(served) = self.served.take() else {
+            return false;
+        };
+        okp_core::open_trace::mark("stream refused by the host: resolving afresh");
+        self.streams.remove(&served.original_url, &served.format);
+        self.retry_hint = Some(RetryHint {
+            page: resolved_stream_cache::page_key(&served.original_url),
+            fresh: true,
+            start: AccessStep::after_engine_refusal(served.produced_by),
+            refusal_retry: true,
+        });
+        true
+    }
+
+    fn serves(&self, url: &str) -> Option<&Served> {
+        self.served.as_ref().filter(|served| {
             resolved_stream_cache::page_key(&served.original_url)
                 == resolved_stream_cache::page_key(url)
-        });
-        matches && self.retry_served().is_some()
+        })
     }
 
     fn retry_served(&mut self) -> Option<String> {
@@ -1422,10 +1580,12 @@ impl SessionUrlResolver {
         if !served.guest {
             self.streams.remove(&served.original_url, &served.format);
         }
-        self.retry_hint = Some((
-            resolved_stream_cache::page_key(&served.original_url),
-            !served.guest,
-        ));
+        self.retry_hint = Some(RetryHint {
+            page: resolved_stream_cache::page_key(&served.original_url),
+            fresh: !served.guest,
+            start: AccessStep::Default,
+            refusal_retry: true,
+        });
         Some(served.original_url)
     }
 
@@ -1839,13 +1999,121 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         assert_eq!(resolver.dialog_prefetch_url(), None);
         assert_eq!(resolver.queue_prefetch_url(), Some(queued));
 
-        // Next opens the queued track: the open adopts the queue's resolve.
+        // Next opens the queued track before its prefetch is through: the open
+        // drops it and resolves the track itself.
         resolver.start(executable, queued.to_owned(), None, 5);
-        assert_eq!(resolver.queue_prefetch_url(), None, "the open adopts it");
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open ends it");
         fs::write(directory.path().join("proceed"), "").unwrap();
         let done = wait_for(|| resolver.poll());
         assert_eq!(done.request_id, 5);
         assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Full"));
+    }
+
+    /// Linux Beta gate of aa48ea33: the queue's prefetch ran its own `yt-dlp`
+    /// and Deno while the current track's open was still resolving, and on the
+    /// three-core Ubuntu VM every later track took too long to start.
+    #[test]
+    fn queue_prefetch_waits_until_the_current_open_settles() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-settled");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+for url do :; done
+printf '%s\n' "$url" >> calls
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
+        let current = "https://www.youtube.com/watch?v=fixture0001";
+        let queued = "https://www.youtube.com/watch?v=fixture0002";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        let stream = guest_fixture(current, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.start(executable, current.to_owned(), None, 7);
+
+        // The open's own extractor runs: the queue waits.
+        resolver.prefetch_queue(Some(queued));
+        assert_eq!(resolver.queue_prefetch_url(), None);
+
+        // The guest stream wins and plays while the extractor goes on for the
+        // metadata. The open no longer counts as resolving, yet it is not done.
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert!(!resolver.is_resolving());
+        assert!(!resolver.open_settled());
+        for _ in 0..5 {
+            resolver.prefetch_queue(Some(queued));
+        }
+        assert_eq!(resolver.queue_prefetch_url(), None);
+        assert!(
+            !calls().contains(queued),
+            "no second yt-dlp beside the open"
+        );
+
+        // Once the extractor is through, the next track is prefetched.
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        wait_for(|| {
+            let _ = resolver.poll();
+            resolver.open_settled().then_some(())
+        });
+        resolver.prefetch_queue(Some(queued));
+        assert_eq!(resolver.queue_prefetch_url(), Some(queued));
+        wait_for(|| calls().contains(queued).then_some(()));
+    }
+
+    /// Linux Beta gate of aa48ea33: Next adopted a queue prefetch that was
+    /// still running beside playback; when it timed out, the open only then
+    /// started its own resolve, and the track took longer than a cold open.
+    #[test]
+    fn an_open_never_waits_for_an_unfinished_queue_prefetch() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-queue-prefetch-unfinished");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+if [ ! -f first ]; then
+  : > first
+  while [ ! -f proceed ]; do sleep 0.02; done
+fi
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || fs::read_to_string(directory.path().join("calls")).unwrap_or_default();
+        let second = "https://www.youtube.com/watch?v=fixture0002";
+        let third = "https://www.youtube.com/watch?v=fixture0003";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+
+        // The prefetch of the next track hangs; Next does not wait for it.
+        resolver.prefetch_queue(Some(second));
+        wait_for(|| calls().contains("fixture0002").then_some(()));
+        assert!(!resolver.queue_prefetch_ready());
+        resolver.start(executable.clone(), second.to_owned(), None, 8);
+        assert_eq!(resolver.queue_prefetch_url(), None, "the open ends it");
+        let opened = wait_for(|| resolver.poll());
+        assert_eq!(opened.request_id, 8);
+        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Full"));
+        assert_eq!(calls().lines().count(), 2, "the open resolved itself");
+
+        // A prefetch that has resolved is adopted without another run.
+        resolver.prefetch_queue(Some(third));
+        wait_for(|| resolver.queue_prefetch_ready().then_some(()));
+        resolver.start(executable, third.to_owned(), None, 9);
+        let adopted = wait_for(|| resolver.poll());
+        assert_eq!(adopted.request_id, 9);
+        assert_eq!(adopted.outcome.unwrap().title.as_deref(), Some("Full"));
+        assert_eq!(calls().lines().count(), 3, "the open adopted the prefetch");
+        fs::write(directory.path().join("proceed"), "").unwrap();
     }
 
     #[test]
@@ -1939,6 +2207,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             tried: vec![AccessStep::Default, AccessStep::AlternativeClients],
             asked_po_token: true,
             asked_cookies: false,
+            refusal_retry: false,
         };
         resolver.pending = Some(Pending {
             generation: resolver.generation,

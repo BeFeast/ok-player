@@ -223,6 +223,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         });
     }
     connect_aspect_resize_shift(&window, &aspect_resize_state);
+    connect_resize_authority(&window, &aspect_resize_state);
 
     let (video_host, renderer_mode) =
         VideoHost::for_display(&gtk::prelude::WidgetExt::display(&window));
@@ -2319,6 +2320,11 @@ pub(crate) struct AspectResizeState {
     work_area: Rc<Cell<Option<window_fit::WindowRect>>>,
     start_position_x11: Rc<Cell<Option<window_fit::WindowPoint>>>,
     last_requested: Rc<Cell<Option<window_fit::WindowSize>>>,
+    /// Which side owns the toplevel size on Wayland, and whether the app pins it (#1166).
+    authority: Rc<Cell<resize_authority::ResizeAuthority>>,
+    /// Last laid-out size and whether it was maximized/fullscreen, to tell compositor-made
+    /// size changes from the app's own requests.
+    last_layout: Rc<Cell<Option<(window_fit::WindowSize, bool)>>>,
 }
 
 impl AspectResizeState {
@@ -2329,8 +2335,108 @@ impl AspectResizeState {
             work_area: Rc::new(Cell::new(None)),
             start_position_x11: Rc::new(Cell::new(None)),
             last_requested: Rc::new(Cell::new(None)),
+            authority: Rc::new(Cell::new(resize_authority::ResizeAuthority::new())),
+            last_layout: Rc::new(Cell::new(None)),
         }
     }
+
+    fn update_authority<R>(
+        &self,
+        change: impl FnOnce(&mut resize_authority::ResizeAuthority) -> R,
+    ) -> R {
+        let mut authority = self.authority.get();
+        let result = change(&mut authority);
+        self.authority.set(authority);
+        result
+    }
+}
+
+/// Pin the toplevel at its current size: a non-resizable GDK toplevel advertises
+/// `min == max == default size`, and GDK constrains even a stale `resizing` configure by those
+/// hints, so each later `set_default_size` takes effect. See `okp_core::resize_authority`.
+fn pin_window_size(window: &gtk::ApplicationWindow) {
+    if window.is_resizable() {
+        let size = current_client_size(window);
+        window.set_default_size(size.width, size.height);
+        window.set_resizable(false);
+    }
+}
+
+fn apply_pin_action(window: &gtk::ApplicationWindow, action: resize_authority::PinAction) {
+    if action == resize_authority::PinAction::Release {
+        window.set_resizable(true);
+        if env::var_os("OKP_DEBUG_WINDOW_RESIZE").is_some() {
+            eprintln!(
+                "resize pin released at {}x{}",
+                window.width(),
+                window.height()
+            );
+        }
+    }
+}
+
+/// End the app's part of an interactive resize and release the pin when that is safe.
+fn finish_aspect_resize(window: &gtk::ApplicationWindow, state: &AspectResizeState) {
+    clear_aspect_resize_session(state);
+    let action = state.update_authority(|authority| authority.end_drag());
+    apply_pin_action(window, action);
+}
+
+/// Feed toplevel observations into the resize authority: any state change arrives in a fresh
+/// configure, and a size change the app did not request came from the compositor.
+pub(crate) fn connect_resize_authority(window: &gtk::ApplicationWindow, state: &AspectResizeState) {
+    let realize_state = state.clone();
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            return;
+        };
+        if !is_wayland_display(surface.display().type_().name()) {
+            return;
+        }
+        let Ok(toplevel) = surface.clone().downcast::<gdk::Toplevel>() else {
+            return;
+        };
+        let state_window = window.downgrade();
+        let state_resize = realize_state.clone();
+        toplevel.connect_state_notify(move |_| {
+            let Some(window) = state_window.upgrade() else {
+                return;
+            };
+            let action = state_resize.update_authority(|authority| authority.configure_refreshed());
+            apply_pin_action(&window, action);
+        });
+        let layout_window = window.downgrade();
+        let layout_state = realize_state.clone();
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let motion_state = realize_state.clone();
+        motion.connect_motion(move |_, _, _| {
+            motion_state.update_authority(|authority| authority.pointer_seen());
+        });
+        let enter_state = realize_state.clone();
+        motion.connect_enter(move |_, _, _| {
+            enter_state.update_authority(|authority| authority.pointer_seen());
+        });
+        window.add_controller(motion);
+        // Compare the window's own size: the surface size can include CSD shadow margins.
+        surface.connect_layout(move |_, _, _| {
+            let Some(window) = layout_window.upgrade() else {
+                return;
+            };
+            let size = current_client_size(&window);
+            let (width, height) = (size.width, size.height);
+            let fixed_state = window.is_maximized() || window.is_fullscreen();
+            let previous = layout_state.last_layout.replace(Some((size, fixed_state)));
+            let Some((previous_size, previous_fixed)) = previous else {
+                return;
+            };
+            let requested = layout_state.last_requested.get() == Some(size)
+                || window.default_size() == (width, height);
+            if previous_size != size && !fixed_state && !previous_fixed && !requested {
+                layout_state.update_authority(|authority| authority.compositor_resized());
+            }
+        });
+    });
 }
 
 fn current_client_size(window: &gtk::ApplicationWindow) -> window_fit::WindowSize {
@@ -2409,9 +2515,12 @@ pub(crate) fn connect_aspect_resize_shift(
     let legacy = gtk::EventControllerLegacy::new();
     legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
     let end_state = state.clone();
+    let end_window = window.downgrade();
     legacy.connect_event(move |_, event| {
-        if event.event_type() == gdk::EventType::ButtonRelease {
-            clear_aspect_resize_session(&end_state);
+        if event.event_type() == gdk::EventType::ButtonRelease
+            && let Some(window) = end_window.upgrade()
+        {
+            finish_aspect_resize(&window, &end_state);
         }
         glib::Propagation::Proceed
     });
@@ -2631,22 +2740,40 @@ pub(crate) fn connect_player_window_resize(
                 .current_event_state()
                 .contains(gdk::ModifierType::SHIFT_MASK),
         );
-        // Only the compositor can move the top or left origin on Wayland.
-        // Hand it the press while the seat's implicit grab is still valid.
-        // Shift-initiated drags keep the app's aspect-locked geometry.
+        // Only the compositor can move the top or left origin on Wayland, so ordinary
+        // drags are handed to it while the seat's implicit grab is still valid.
+        // Shift-initiated drags keep the app's aspect-locked geometry, and so does every
+        // drag while the app pins the size after a compositor resize (#1166). Shift pressed
+        // after the compositor took a drag never reaches the app: that drag stays unlocked.
         clear_aspect_resize_session(&resize_state);
-        if !resize_state.shift_held.get()
-            && let Some(surface) = resize_window.surface()
-            && is_wayland_display(surface.display().type_().name())
-            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
-            && let Some(device) = gesture.current_event_device()
-            && let Some(point) = current_event_surface_position(gesture)
-        {
-            toplevel.begin_resize(
-                edge, Some(&device), gesture.current_button() as i32,
-                point.x, point.y, gesture.current_event_time(),
-            );
-            return;
+        let wayland_toplevel = resize_window
+            .surface()
+            .filter(|surface| is_wayland_display(surface.display().type_().name()))
+            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok());
+        let compositor_input = gesture
+            .current_event_device()
+            .zip(current_event_surface_position(gesture));
+        let route = resize_state.update_authority(|authority| {
+            authority.begin_drag(
+                resize_state.shift_held.get(),
+                wayland_toplevel.is_some() && compositor_input.is_some(),
+            )
+        });
+        if debug_resize {
+            eprintln!("resize route edge={edge:?} {route:?}");
+        }
+        match route {
+            resize_authority::DragRoute::Compositor => {
+                if let (Some(toplevel), Some((device, point))) = (wayland_toplevel, compositor_input) {
+                    toplevel.begin_resize(
+                        edge, Some(&device), gesture.current_button() as i32,
+                        point.x, point.y, gesture.current_event_time(),
+                    );
+                }
+                return;
+            }
+            resize_authority::DragRoute::Client { pin: true } => pin_window_size(&resize_window),
+            resize_authority::DragRoute::Client { pin: false } => {}
         }
         let start_size = current_client_size(&resize_window);
         let start_position = current_player_position_on_x11(&resize_window);
@@ -2660,6 +2787,7 @@ pub(crate) fn connect_player_window_resize(
             if debug_resize {
                 eprintln!("resize drag begin edge={edge:?}: no stable pointer origin, aborting");
             }
+            finish_aspect_resize(&resize_window, &resize_state);
             return;
         };
         resize_state
@@ -2742,7 +2870,12 @@ pub(crate) fn connect_player_window_resize(
     });
 
     let end_state = aspect_resize_state.clone();
-    gesture.connect_drag_end(move |_, _, _| clear_aspect_resize_session(&end_state));
+    let end_window = window.downgrade();
+    gesture.connect_drag_end(move |_, _, _| {
+        if let Some(window) = end_window.upgrade() {
+            finish_aspect_resize(&window, &end_state);
+        }
+    });
     widget.add_controller(gesture);
 }
 

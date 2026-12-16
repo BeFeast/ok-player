@@ -25,6 +25,8 @@ use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadRejection, DownloadedMedia,
     MediaDownloadEvent, MediaDownloadOutcome, MediaDownloadProgress, MediaDownloadRequest,
 };
+use okp_core::youtube_access::alternative_clients_args;
+use okp_core::youtube_open::is_youtube_url;
 
 /// Called from a download worker whenever it has queued an event.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -36,8 +38,16 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const PROGRESS_PREFIX: &str = "OKP-PROGRESS\t";
 const OUTPUT_PREFIX: &str = "OKP-OUTPUT\t";
-const TOOL_UNAVAILABLE: &str =
+pub(crate) const TOOL_UNAVAILABLE: &str =
     "yt-dlp could not be started; install it and ensure it is executable.";
+/// Starts every failure message of the metadata probe that ran and exited.
+pub(crate) const PROBE_FAILED_PREFIX: &str = "yt-dlp metadata probe failed";
+/// The replay-cache message for a download over its staged byte limit.
+pub(crate) const REPLAY_LIMIT_MESSAGE: &str = "Exceeds replay cache limit";
+/// The format a request without its own selector downloads, and probes.
+const DEFAULT_FORMAT: &str = "bestvideo+bestaudio/best";
+/// Same per-request network bound as the playback resolver.
+const SOCKET_TIMEOUT_SECONDS: &str = "15";
 
 #[derive(Default)]
 pub(crate) struct DownloadControl {
@@ -129,10 +139,83 @@ struct ProbeResult {
     live: bool,
 }
 
+/// The `yt-dlp` options each probe attempt adds, in the playback resolver's
+/// order of public access steps (#1239): the plain run, then the player's own
+/// JavaScript runtime (`js_runtime`, empty when none is installed), then the
+/// alternative player clients with it. Only YouTube pages walk the steps, as
+/// in the resolver. No step uses cookies, a sign-in or a web-view token: a
+/// replay is a public copy.
+fn probe_attempts(url: &str, js_runtime: &[String]) -> Vec<Vec<String>> {
+    let mut attempts = vec![Vec::new()];
+    if is_youtube_url(url) {
+        if !js_runtime.is_empty() {
+            attempts.push(js_runtime.to_vec());
+        }
+        attempts.push(
+            js_runtime
+                .iter()
+                .cloned()
+                .chain(alternative_clients_args())
+                .collect(),
+        );
+    }
+    attempts
+}
+
+/// Probe `request` through [`probe_attempts`] and return the classification
+/// with the options of the attempt that answered, which the download reuses.
+fn probe_with_access_steps(
+    executable: &Path,
+    request: &MediaDownloadRequest,
+    js_runtime: &[String],
+    control: &Arc<DownloadControl>,
+) -> Result<(ProbeResult, Vec<String>), MediaDownloadOutcome> {
+    let attempts = probe_attempts(&request.source_url, js_runtime);
+    let count = attempts.len();
+    let mut last_exit = None;
+    for extra in attempts {
+        match probe_source(executable, request, &extra, control) {
+            Ok(probe) => return Ok((probe, extra)),
+            Err(ProcessFailure::Cancelled) => return Err(MediaDownloadOutcome::Cancelled),
+            Err(ProcessFailure::ToolUnavailable) => {
+                return Err(MediaDownloadOutcome::Failed {
+                    message: TOOL_UNAVAILABLE.to_owned(),
+                });
+            }
+            Err(ProcessFailure::OutputLimit) => {
+                return Err(MediaDownloadOutcome::Failed {
+                    message: format!(
+                        "{PROBE_FAILED_PREFIX}: yt-dlp returned more metadata than the downloader can safely inspect."
+                    ),
+                });
+            }
+            Err(ProcessFailure::Io) => {
+                return Err(MediaDownloadOutcome::Failed {
+                    message: format!("{PROBE_FAILED_PREFIX}: its output could not be read."),
+                });
+            }
+            Err(ProcessFailure::Exit(status)) => {
+                if control.is_cancelled() {
+                    return Err(MediaDownloadOutcome::Cancelled);
+                }
+                last_exit = Some(status);
+            }
+        }
+    }
+    let status = last_exit.map_or_else(|| "no result".to_owned(), |status| status.to_string());
+    Err(MediaDownloadOutcome::Failed {
+        message: format!("{PROBE_FAILED_PREFIX} with {status} after {count} access step(s)."),
+    })
+}
+
+/// Probe and download `request`. `js_runtime` are the `yt-dlp` options that point
+/// it at the player's own JavaScript runtime, the same the playback resolver
+/// uses; empty when there is none.
 pub(crate) fn run_yt_dlp_download(
     job_id: DownloadJobId,
     request: &MediaDownloadRequest,
     executable: &Path,
+    js_runtime: &[String],
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
@@ -151,34 +234,13 @@ pub(crate) fn run_yt_dlp_download(
     }
 
     let limit_message = match request.purpose {
-        DownloadPurpose::ReplayCache => "Exceeds replay cache limit",
+        DownloadPurpose::ReplayCache => REPLAY_LIMIT_MESSAGE,
         DownloadPurpose::UserSave => "The download exceeded its staged byte limit.",
     };
 
-    let probe = match probe_source(executable, request, control) {
-        Ok(probe) => probe,
-        Err(ProcessFailure::Cancelled) => return MediaDownloadOutcome::Cancelled,
-        Err(ProcessFailure::ToolUnavailable) => {
-            return MediaDownloadOutcome::Failed {
-                message: TOOL_UNAVAILABLE.to_owned(),
-            };
-        }
-        Err(ProcessFailure::OutputLimit) => {
-            return MediaDownloadOutcome::Failed {
-                message: "yt-dlp returned more metadata than the downloader can safely inspect."
-                    .to_owned(),
-            };
-        }
-        Err(ProcessFailure::Io) => {
-            return MediaDownloadOutcome::Failed {
-                message: "The media metadata probe failed.".to_owned(),
-            };
-        }
-        Err(ProcessFailure::Exit(status)) => {
-            return MediaDownloadOutcome::Failed {
-                message: format!("yt-dlp metadata probe failed with {status}."),
-            };
-        }
+    let (probe, access) = match probe_with_access_steps(executable, request, js_runtime, control) {
+        Ok(answer) => answer,
+        Err(outcome) => return outcome,
     };
     if probe.playlist {
         return MediaDownloadOutcome::Rejected(DownloadRejection::Playlist);
@@ -191,13 +253,7 @@ pub(crate) fn run_yt_dlp_download(
     }
 
     let output_path = match download_with_yt_dlp(
-        executable,
-        request,
-        job_id,
-        control,
-        events,
-        notify,
-        &request.target.staging_directory,
+        executable, request, &access, job_id, control, events, notify,
     ) {
         Ok(path) => path,
         Err(ProcessFailure::Cancelled) => return MediaDownloadOutcome::Cancelled,
@@ -275,6 +331,18 @@ impl MediaDownloadJob {
         executable: PathBuf,
         notify: Notify,
     ) -> io::Result<Self> {
+        Self::start_with_js_runtime(job_id, request, executable, Vec::new(), notify)
+    }
+
+    /// [`Self::start`] with the `yt-dlp` options of the player's own JavaScript
+    /// runtime, which the probe tries as the playback resolver does.
+    pub fn start_with_js_runtime(
+        job_id: DownloadJobId,
+        request: MediaDownloadRequest,
+        executable: PathBuf,
+        js_runtime: Vec<String>,
+        notify: Notify,
+    ) -> io::Result<Self> {
         let control = Arc::new(DownloadControl::default());
         let events = Arc::new(Mutex::new(VecDeque::new()));
         events
@@ -290,6 +358,7 @@ impl MediaDownloadJob {
                     job_id,
                     &request,
                     &executable,
+                    &js_runtime,
                     &worker_control,
                     &worker_events,
                     &notify,
@@ -363,13 +432,19 @@ fn base_yt_dlp_command(executable: &Path) -> Command {
         .arg("--no-cache-dir")
         .arg("--no-playlist")
         .arg("--no-mark-watched")
-        .arg("--no-color");
+        .arg("--no-color")
+        .arg("--no-warnings")
+        .arg("--socket-timeout")
+        .arg(SOCKET_TIMEOUT_SECONDS);
     command
 }
 
+/// One metadata probe. It asks for the format the download will ask for, so a
+/// probe that answers means the same options can also download.
 fn probe_source(
     executable: &Path,
     request: &MediaDownloadRequest,
+    extra: &[String],
     control: &Arc<DownloadControl>,
 ) -> Result<ProbeResult, ProcessFailure> {
     let mut command = base_yt_dlp_command(executable);
@@ -379,6 +454,9 @@ fn probe_source(
         .arg("1")
         .arg("--dump-single-json")
         .arg("--skip-download")
+        .arg("--format")
+        .arg(request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT))
+        .args(extra)
         .arg("--")
         .arg(&request.source_url);
 
@@ -425,12 +503,13 @@ fn probe_source(
 fn download_with_yt_dlp(
     executable: &Path,
     request: &MediaDownloadRequest,
+    access: &[String],
     job_id: DownloadJobId,
     control: &Arc<DownloadControl>,
     events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
     notify: &Notify,
-    staging: &Path,
 ) -> Result<Option<PathBuf>, ProcessFailure> {
+    let staging = request.target.staging_directory.as_path();
     let output_template = format!("{}.%(ext)s", request.target.file_stem);
     let mut command = base_yt_dlp_command(executable);
     command
@@ -440,12 +519,7 @@ fn download_with_yt_dlp(
         .arg("--max-filesize")
         .arg(request.max_bytes.to_string())
         .arg("--format")
-        .arg(
-            request
-                .format_selector
-                .as_deref()
-                .unwrap_or("bestvideo+bestaudio/best"),
-        )
+        .arg(request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT))
         .arg("--paths")
         .arg(staging)
         .arg("--output")
@@ -467,7 +541,7 @@ fn download_with_yt_dlp(
             .arg("--remux-video")
             .arg("mkv");
     }
-    command.arg("--").arg(&request.source_url);
+    command.args(access).arg("--").arg(&request.source_url);
 
     let mut child = spawn_grouped(&mut command, control)?;
     let stdout = child.stdout.take().ok_or(ProcessFailure::Io)?;
@@ -1230,5 +1304,176 @@ while :; do sleep 1; done
                 ..
             }
         )));
+    }
+
+    fn youtube_request(root: &Path) -> MediaDownloadRequest {
+        let staging = root.join("staging");
+        fs::create_dir(&staging).expect("staging directory");
+        MediaDownloadRequest::public_vod(
+            "https://www.youtube.com/watch?v=fixture0001",
+            DownloadTarget::new(&staging, "media").expect("safe staging target"),
+            DownloadPurpose::ReplayCache,
+            DownloadContainer::Preserve,
+            1024,
+        )
+        .expect("public VOD request")
+    }
+
+    /// Each run's arguments on one line, so a test can tell the runs apart.
+    fn runs(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_youtube_probe_walks_the_resolvers_public_steps_and_the_download_reuses_the_answer() {
+        let root = TempDir::new().expect("temp root");
+        let log = root.path().join("runs.txt");
+        // Like a YouTube page that only the alternative clients serve (#1239): the
+        // plain run and the JavaScript runtime alone fail with exit status 1.
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *" --dump-single-json "*)
+    case " $* " in
+      *"player_client="*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+    esac
+    echo 'ERROR: [youtube] fixture0001: Requested format is not available' >&2
+    exit 1 ;;
+esac
+{STAGE_FROM_ARGS}
+printf 'complete-media' > "$stage/media.mp4"
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mp4"
+"#,
+                log = log.display()
+            ),
+        );
+        let request = youtube_request(root.path());
+        let job = MediaDownloadJob::start_with_js_runtime(
+            DownloadJobId(7),
+            request,
+            program,
+            vec!["--js-runtimes".into(), "deno:/fixture/deno".into()],
+            Arc::new(|| {}),
+        )
+        .expect("worker should start");
+        let events = wait_for_terminal(&job);
+        assert!(
+            matches!(
+                terminal_outcome(&events),
+                MediaDownloadOutcome::Completed(_)
+            ),
+            "{events:?}"
+        );
+
+        let runs = runs(&log);
+        assert_eq!(runs.len(), 4, "three probes and one download: {runs:?}");
+        let probes = &runs[..3];
+        for probe in probes {
+            assert!(probe.contains("--dump-single-json"));
+            assert!(
+                probe.contains("--format bestvideo+bestaudio/best"),
+                "the probe asks for the download's format: {probe}"
+            );
+            assert!(probe.contains("--no-cookies"));
+            assert!(!probe.contains("--cookies "));
+        }
+        assert!(!probes[0].contains("--js-runtimes"));
+        assert!(!probes[0].contains("player_client="));
+        assert!(probes[1].contains("--js-runtimes deno:/fixture/deno"));
+        assert!(!probes[1].contains("player_client="));
+        assert!(probes[2].contains("--js-runtimes deno:/fixture/deno"));
+        assert!(probes[2].contains("--extractor-args youtube:player_client="));
+        let download = &runs[3];
+        assert!(download.contains("--paths"));
+        assert!(
+            download.contains("--js-runtimes deno:/fixture/deno")
+                && download.contains("--extractor-args youtube:player_client="),
+            "the download reuses the options the probe answered with: {download}"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_fails_every_step_reports_a_sanitized_failure_and_never_downloads() {
+        let root = TempDir::new().expect("temp root");
+        let log = root.path().join("runs.txt");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+printf '%s\n' "$*" >> '{log}'
+case " $* " in
+  *" --dump-single-json "*)
+    echo 'ERROR: Private Fixture Title https://private.example.test/?token=secret' >&2
+    exit 1 ;;
+esac
+printf 'download\n' >> '{log}'
+exit 0
+"#,
+                log = log.display()
+            ),
+        );
+        let job = start(youtube_request(root.path()), program);
+        let events = wait_for_terminal(&job);
+        let MediaDownloadOutcome::Failed { message } = terminal_outcome(&events) else {
+            panic!("the probe must fail: {events:?}");
+        };
+        assert!(message.starts_with(PROBE_FAILED_PREFIX), "{message}");
+        assert!(message.contains("after 2 access step(s)"), "{message}");
+        for leak in [
+            "youtube.com",
+            "fixture0001",
+            "Private",
+            "token",
+            "secret",
+            "ERROR",
+        ] {
+            assert!(!message.contains(leak), "{leak:?} leaked into {message:?}");
+        }
+        let runs = runs(&log);
+        assert_eq!(
+            runs.len(),
+            2,
+            "no JavaScript runtime: plain and alternative clients"
+        );
+        assert!(runs.iter().all(|run| run.contains("--dump-single-json")));
+        assert!(
+            entries(&root.path().join("staging")).is_empty(),
+            "a failed probe leaves nothing staged"
+        );
+    }
+
+    #[test]
+    fn a_non_youtube_probe_runs_once_without_youtube_options() {
+        let root = TempDir::new().expect("temp root");
+        let log = root.path().join("runs.txt");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+printf '%s\n' "$*" >> '{log}'
+exit 1
+"#,
+                log = log.display()
+            ),
+        );
+        let job = start(
+            request(root.path(), DownloadContainer::Preserve, 1024),
+            program,
+        );
+        let events = wait_for_terminal(&job);
+        let MediaDownloadOutcome::Failed { message } = terminal_outcome(&events) else {
+            panic!("the probe must fail: {events:?}");
+        };
+        assert!(message.contains("after 1 access step(s)"), "{message}");
+        let runs = runs(&log);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(!runs[0].contains("player_client="));
     }
 }

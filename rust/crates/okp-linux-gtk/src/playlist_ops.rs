@@ -474,7 +474,11 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let mut guard = state.borrow_mut();
     let state = &mut *guard;
     let current = current_history_source(state);
-    let media_active = has_loaded_media_state(state) && !state.url_resolver.is_resolving();
+    // Only once the engine took the current source: a URL becomes the source as its resolve
+    // starts, and a prefetch then would race that open. The resolver also waits for the
+    // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
+    let media_active = has_loaded_media_state(state)
+        && state.media_load_state == network_media::MediaLoadState::Playing;
     let target = okp_session::queue_prefetch::queue_prefetch_target(
         media_active,
         state.private_session,
@@ -806,7 +810,8 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         Ok(resolved) => {
             let mut state = state.borrow_mut();
             let result = load_new_source(&state, |mpv| {
-                okp_session::url_resolve::load_resolved_mpv(mpv, &resolved, None).map(|_| ())
+                okp_session::url_resolve::load_resolved_mpv(mpv, &resolved, completion.resume_from)
+                    .map(|_| ())
             });
             if matches!(result, Some(Ok(()))) {
                 state.resolved_engine_url = Some(resolved.media_url);
@@ -1881,6 +1886,60 @@ pub(crate) fn current_engine_path_matches(
         },
         |url| url == engine_path,
     )
+}
+
+/// The stream host refused the resolved stream of the current page when libmpv
+/// opened it: HTTP 403, 410 or 429 on the media URL (an `EndFile` error) or on
+/// the separate audio URL (an external file libmpv could not open, which would
+/// leave the video playing silent). The shared resolver drops the refused
+/// stream from its cache and decides whether to resolve the page again, once
+/// per open (#1273); the page then resolves in place, keeping Up Next, the
+/// History row and the position. False when the event is about anything else,
+/// is stale, or the retry is spent: the usual failure handling applies.
+pub(crate) fn retry_refused_stream(
+    state: &Rc<RefCell<PlayerState>>,
+    engine_path: Option<&str>,
+    diagnostic_messages: &[String],
+) -> bool {
+    let Some(status) = okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages) else {
+        return false;
+    };
+    if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
+        return false;
+    }
+    let url = {
+        let state = state.borrow();
+        if state.resolved_engine_url.is_none() || state.replay_engine_path.is_some() {
+            return false;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return false;
+        };
+        url
+    };
+    let mut player = state.borrow_mut();
+    if !player.url_resolver.retry_after_engine_refusal(&url) {
+        return false;
+    }
+    eprintln!("The stream host refused the resolved stream (HTTP {status}); resolving it again");
+    let resume_from = player
+        .mpv
+        .as_ref()
+        .and_then(|mpv| mpv.observed_playback_state().time_pos)
+        .filter(|position| *position > 1.0);
+    if let Some(mpv) = &player.mpv {
+        let _ = mpv.stop_sync();
+    }
+    player.resolved_engine_url = None;
+    player.media_load_state = network_media::MediaLoadState::Loading;
+    player.last_load_diagnostic = None;
+    let options = configured_raw_mpv_options(&player.settings);
+    player.url_resolver.set_mpv_options(options);
+    let request_id = player.source_generation;
+    player
+        .url_resolver
+        .start_when_ready(url, resume_from, request_id);
+    true
 }
 
 /// Invalidate a cached local target that the engine rejected and immediately retry its

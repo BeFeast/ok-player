@@ -70,7 +70,7 @@ cleanup() {
 trap cleanup EXIT
 sleep 1
 
-timeout 40s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
+timeout 90s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 sleep 6
 window_id="$(xdotool search --name 'OK Player' | head -n1)"
@@ -115,13 +115,29 @@ commits_after="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || tru
   exit 1
 }
 
-# Resume with one click, then wait for playing-idle chrome to clear.
+# Resume with one click, then wait for playing-idle chrome to clear. The
+# assertion reads the auto-hide edge the shell traces, not pixels: under the
+# software GL stack the first fade can keep the main thread compiling shaders
+# for seconds, so a screenshot after a fixed delay still shows the last frame
+# painted with the OSC up (#1197). After the seek and panel clicks keyboard
+# focus stays in the OSC; that must not keep it pinned.
+resume_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
 xdotool mousemove --window "$window_id" 560 330 click 1
-sleep 4
+resumed="" chrome_state=""
+for _ in $(seq 1 100); do
+  since_resume="$(tail -n +"$resume_from" "$OUT_DIR/app.log")"
+  grep -q 'interaction: play-button paused=false' <<<"$since_resume" && resumed=1
+  chrome_state="$(grep -o 'interaction: chrome revealed=[a-z]*' <<<"$since_resume" | tail -n1 || true)"
+  [[ -n "$resumed" && "$chrome_state" == *revealed=false ]] && break
+  sleep 0.2
+done
 import -window "$window_id" "$OUT_DIR/single-click-playing.png"
-playing_bottom_mean="$(magick "$OUT_DIR/single-click-playing.png" -crop 900x54+110+604 -colorspace gray -format '%[fx:mean]' info:)"
-awk -v value="$playing_bottom_mean" 'BEGIN { exit !(value > 0.80) }' || {
-  echo "second single click did not resume/auto-hide: bottom mean=$playing_bottom_mean" >&2
+[[ -n "$resumed" ]] || {
+  echo "second single click did not resume playback" >&2
+  exit 1
+}
+[[ "$chrome_state" == *revealed=false ]] || {
+  echo "OSC did not auto-hide within 20 s of resuming: last chrome trace '${chrome_state:-none}'" >&2
   exit 1
 }
 
