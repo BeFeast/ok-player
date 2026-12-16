@@ -94,9 +94,15 @@ pub const fn use_wayland_dmabuf_output(vaapi_display_initializes: bool) -> bool 
 /// showing a black texture while audio and the clock advance (#1243).
 pub fn is_software_gl_renderer(renderer: &str) -> bool {
     let renderer = renderer.to_ascii_lowercase();
-    ["llvmpipe", "softpipe", "swrast", "software rasterizer", "swiftshader"]
-        .iter()
-        .any(|name| renderer.contains(name))
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "software rasterizer",
+        "swiftshader",
+    ]
+    .iter()
+    .any(|name| renderer.contains(name))
 }
 
 #[cfg(test)]
