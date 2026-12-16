@@ -99,6 +99,10 @@ pub(crate) fn update_up_next_panel(
                 .then(|| current_media_title(&state))
                 .filter(|title| !title.is_empty()),
             playlist: state.playlist.list().items().to_vec(),
+            titled_queue: state
+                .playlist
+                .has_entry_titles()
+                .then(|| state.playlist.queue_view(None)),
             queue_current,
             queue_next,
             chapters,
@@ -973,6 +977,7 @@ pub(crate) fn side_panel_preview_sample() -> SidePanelSnapshot {
         current_url: None,
         current_title: None,
         playlist,
+        titled_queue: None,
         queue_current: Some(1),
         queue_next: Some(2),
         chapters,
@@ -1011,6 +1016,7 @@ pub(crate) fn side_panel_empty_chapters_sample() -> SidePanelSnapshot {
         current_url: None,
         current_title: None,
         playlist: vec![PlaylistItem::Local(current_file)],
+        titled_queue: None,
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),
@@ -1042,6 +1048,7 @@ pub(crate) fn side_panel_empty_up_next_sample() -> SidePanelSnapshot {
         current_url: Some(url.clone()),
         current_title: None,
         playlist: vec![PlaylistItem::Url(url)],
+        titled_queue: None,
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),
@@ -1068,6 +1075,7 @@ pub(crate) fn side_panel_interval_preview_sample() -> SidePanelSnapshot {
         current_url: None,
         current_title: None,
         playlist: vec![PlaylistItem::Local(current_file)],
+        titled_queue: None,
         queue_current: Some(0),
         queue_next: None,
         chapters: Vec::new(),

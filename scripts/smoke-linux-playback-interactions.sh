@@ -226,9 +226,52 @@ fi
 # painting, focus traversal, and hit testing; the core projection covers the
 # latter two, while this real-window capture guards the actual unmap/render
 # transition after the X shortcut unloads mpv.
+#
+# The pin keeps keyboard focus after the click above, so this also proves the
+# shortcut is taken past a focused control. Each stage waits on what the shell
+# records rather than a fixed delay (#1233): the key and its result, then the
+# first idle layout, then a painted idle frame. Under the software GL stack the
+# first idle paint can trail the layout by seconds while llvmpipe compiles
+# shaders, and a capture taken earlier still shows the last playing frame.
+close_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
 xdotool key --clearmodifiers x
-sleep 2
-import -window "$window_id" "$OUT_DIR/close-media.png"
+close_trace="" idle_seq=""
+for _ in $(seq 1 100); do
+  since_close="$(tail -n +"$close_from" "$OUT_DIR/app.log")"
+  close_trace="$(grep -o 'interaction: keyboard=close-media .*' <<<"$since_close" | tail -n1 || true)"
+  idle_seq="$(sed -n 's/^interaction: geometry part=idle-headline-0 reason=[a-z]* seq=\([0-9]*\) .*/\1/p' <<<"$since_close" | head -n1)"
+  [[ -n "$close_trace" && -n "$idle_seq" ]] && break
+  sleep 0.2
+done
+[[ -n "$close_trace" ]] || {
+  echo "Close Media shortcut was not handled within 20 s of the X key" >&2
+  exit 1
+}
+[[ "$close_trace" == *" closed=true "* ]] || {
+  echo "Close Media shortcut did not close the media: '$close_trace'" >&2
+  exit 1
+}
+[[ "$close_trace" == *" focus=okp-"* ]] || {
+  echo "Close Media ran without a player control focused, so the focus case is untested: '$close_trace'" >&2
+  exit 1
+}
+[[ -n "$idle_seq" ]] || {
+  echo "no idle-canvas layout within 20 s of Close Media" >&2
+  exit 1
+}
+if grep -q "^interaction: geometry part=osc reason=[a-z]* seq=$idle_seq " <<<"$since_close"; then
+  echo "Close Media idle layout $idle_seq still maps the standard OSC" >&2
+  exit 1
+fi
+for _ in $(seq 1 40); do
+  import -window "$window_id" "$OUT_DIR/close-media.png"
+  if "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+# Assert on the last capture and report its residual: a frame still showing
+# the OSC 20 s after the idle layout is a real leak, not a late paint.
 "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas"
 closed_identity_max="$(magick "$OUT_DIR/close-media.png" -crop 260x150+430+165 -colorspace gray -format '%[fx:maxima]' info:)"
 awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
@@ -250,6 +293,7 @@ printf '%s\n' \
   "seek_panel_isolation=pass" \
   "always_on_top=pass" \
   "close_media_idle_osc=pass" \
+  "close_media_focus=${close_trace##* focus=}" \
   "always_on_top_pin_delta=$pin_delta_normalized" >"$OUT_DIR/results.txt"
 
 cat >"$OUT_DIR/results.json" <<JSON

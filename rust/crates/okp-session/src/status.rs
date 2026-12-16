@@ -56,7 +56,12 @@ pub enum StatusSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UrlOpenStep {
-    Resolve { access: AccessStep },
+    /// The first open on a fresh profile waits for the player's own `yt-dlp`
+    /// and Deno to download (#1230, #1250).
+    InstallingTools {},
+    Resolve {
+        access: AccessStep,
+    },
     GettingDirect {},
     WaitingForVerification {},
     VerificationTimedOut {},
@@ -128,6 +133,9 @@ impl UrlOpenStatus {
             UrlOpenStep::Resolve {
                 access: AccessStep::Default,
             } => ("Getting stream addresses", false),
+            UrlOpenStep::InstallingTools {} => {
+                ("Downloading yt-dlp and Deno for the first web link", false)
+            }
             UrlOpenStep::GettingDirect {} => ("Getting stream addresses (direct)", false),
             UrlOpenStep::Resolve {
                 access: AccessStep::JsRuntime | AccessStep::AlternativeClients,

@@ -129,6 +129,7 @@ mod toast_text;
 mod track_popovers;
 mod up_next_view;
 mod updates;
+mod vaapi_probe;
 mod window;
 mod window_frame;
 pub(crate) use about::*;
@@ -288,6 +289,33 @@ struct ShellUrlResolver(SessionUrlResolver);
 impl Default for ShellUrlResolver {
     fn default() -> Self {
         Self(SessionUrlResolver::new(Arc::new(|| {}), Vec::new()))
+    }
+}
+
+impl ShellUrlResolver {
+    /// Keep the player's own `yt-dlp` and Deno under `$XDG_DATA_HOME/ok-player`
+    /// (#1230): the AppImage bundles neither, and without them a host with no
+    /// system `yt-dlp` cannot open YouTube. `OKP_MANAGED_TOOLS=off` keeps
+    /// discovery on `PATH` only; `OKP_MANAGED_TOOLS_SOURCE` installs from a
+    /// local release folder.
+    fn enable_managed_tools(&mut self) {
+        self.enable_managed_tools_with(
+            &okp_core::managed_tools::ManagedToolsSetting::from_env(),
+            integration::user_data_home(),
+        );
+    }
+
+    fn enable_managed_tools_with(
+        &mut self,
+        setting: &okp_core::managed_tools::ManagedToolsSetting,
+        data_home: Option<PathBuf>,
+    ) {
+        let (Some(source), Some(data_home)) = (setting.release_source(), data_home) else {
+            return;
+        };
+        self.0.set_data_dir(Some(data_home.join("ok-player")));
+        self.0.set_release_source(source);
+        self.0.configure_access(false, true);
     }
 }
 
@@ -551,6 +579,9 @@ struct MprisSnapshot {
     shuffle: bool,
     can_go_next: bool,
     can_go_previous: bool,
+    /// The shell's source generation: changes only when another source loads,
+    /// unlike `track_id`, which follows the item's Up Next index (#1242).
+    source_generation: u64,
     track_id: OwnedObjectPath,
     title: String,
     uri: Option<String>,
@@ -581,6 +612,7 @@ impl Default for MprisSnapshot {
             shuffle: false,
             can_go_next: false,
             can_go_previous: false,
+            source_generation: 0,
             track_id: mpris_track_id(),
             title: "OK Player".to_owned(),
             uri: None,
@@ -2148,6 +2180,7 @@ struct SidePanelSnapshot {
     current_url: Option<String>,
     current_title: Option<String>,
     playlist: Vec<PlaylistItem>,
+    titled_queue: Option<okp_session::queue::QueueView>,
     queue_current: Option<usize>,
     queue_next: Option<usize>,
     // Embedded chapters as mpv reports them, for the thumbnail cache warm-up.

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -649,6 +651,170 @@ raise SystemExit(code)
         self.assertEqual(by_id["feedback-dialog"]["attempts"], 2)
 
 
+RECORDED_RUNS = ROOT / "scripts" / "tests" / "mac-ci-bridge-runs.json"
+
+
+class EarlierJobCauseTests(unittest.TestCase):
+    """#1226: the aggregate names why the build or a shard failed before any download."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="okp-jobs-test-")
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.recorded = json.loads(RECORDED_RUNS.read_text(encoding="utf-8"))
+
+    def jobs_file(self, case, jobs=None, annotations=None):
+        recorded = self.recorded[case]
+        path = self.root / f"{case}.json"
+        path.write_text(json.dumps({
+            "jobs": recorded["jobs"] if jobs is None else jobs,
+            "annotations": recorded["annotations"] if annotations is None else annotations,
+        }), encoding="utf-8")
+        return path
+
+    def classify(self, case, **kwargs):
+        summary = self.root / f"{case}-summary.md"
+        output = self.root / f"{case}-output.txt"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = shards_mod.main([
+                "classify-jobs", "--source-sha", SHA,
+                "--jobs-json", str(self.jobs_file(case, **kwargs)),
+                "--summary", str(summary), "--github-output", str(output),
+            ])
+        self.assertEqual(code, 0)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        text = summary.read_text() if summary.exists() else ""
+        return values, text, stdout.getvalue()
+
+    def test_build_that_never_got_a_runner_is_named_with_the_capacity_notice(self):
+        values, summary, log = self.classify("allocation_with_capacity_annotation")
+        self.assertEqual(values, {"cause": "runner_allocation", "runner_allocation": "true"})
+        self.assertIn("### Why this run failed", summary)
+        self.assertIn("::error::Cause: hosted runner allocation failure: "
+                      "'Build Apple Silicon app (GitHub-hosted)' never got a macos-26 runner", log)
+        self.assertIn("GitHub noted a macOS arm64 capacity constraint.", summary)
+
+    def test_zero_step_shard_without_an_annotation_is_a_runner_allocation_failure(self):
+        values, summary, _ = self.classify("allocation_without_annotation")
+        self.assertEqual(values["cause"], "runner_allocation")
+        self.assertIn("'Verify relocated ZIP at 2× (shard 3/3)' never got a macos-26 runner "
+                      "(no runner was assigned and no step ran)", summary)
+        self.assertNotIn("capacity constraint", summary)
+
+    def test_build_failure_is_an_application_failure_not_allocation(self):
+        values, summary, _ = self.classify("build_failure")
+        self.assertEqual(values, {"cause": "application", "runner_allocation": "false"})
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", summary)
+        self.assertNotIn("allocation", summary)
+
+    def test_shard_that_failed_while_running_is_a_verification_failure(self):
+        values, summary, _ = self.classify("verification_failure_after_steps_ran")
+        self.assertEqual(values["cause"], "application")
+        self.assertNotIn("allocation", summary)
+
+    def test_failed_receipt_upload_is_an_artifact_upload_failure(self):
+        values, summary, _ = self.classify("artifact_upload_failure_after_build_ran")
+        self.assertEqual(values, {"cause": "artifact_upload", "runner_allocation": "false"})
+        self.assertIn("Cause: artifact upload failed after 'Build Apple Silicon app (GitHub-hosted)' ran", summary)
+
+    def test_jobs_still_queued_are_not_an_allocation_failure_inside_the_run(self):
+        # The bridge deadline (#1154) is the bridge's call; inside the run a job that is
+        # still queued has not failed, so the aggregate names no cause for it.
+        values, summary, log = self.classify("bridge_deadline_while_queued")
+        self.assertEqual(values["cause"], "none")
+        self.assertEqual(summary, "")
+        self.assertIn("No build or verify job failed.", log)
+
+    def test_the_aggregate_job_itself_is_ignored(self):
+        recorded = self.recorded["allocation_with_capacity_annotation"]
+        aggregate = [dict(job, status="in_progress", conclusion=None) for job in recorded["jobs"]
+                     if job["name"] == "Aggregate macOS build and verification"]
+        values, _, _ = self.classify("allocation_with_capacity_annotation", jobs=aggregate, annotations={})
+        self.assertEqual(values["cause"], "none")
+
+    def test_live_read_saves_jobs_and_annotations_of_zero_step_jobs_only(self):
+        recorded = self.recorded["allocation_with_capacity_annotation"]
+        bridge = shards_mod.load_bridge()
+        reads = []
+
+        class FakeGitHub:
+            def __init__(self, repo, token, api):
+                self.repo, self.token = repo, token
+
+            def jobs(self, run_id):
+                return recorded["jobs"]
+
+            def annotations(self, job_id):
+                reads.append(job_id)
+                return recorded["annotations"][str(job_id)]
+
+        saved = self.root / "run-jobs.json"
+        output = self.root / "live-output.txt"
+        with patch.object(bridge, "GitHub", FakeGitHub), \
+                patch.object(shards_mod, "load_bridge", return_value=bridge), \
+                patch.dict(os.environ, {"GITHUB_TOKEN": "t"}), redirect_stdout(io.StringIO()):
+            code = shards_mod.main(["classify-jobs", "--source-sha", SHA, "--repo", "o/r", "--run-id", "1",
+                                    "--write-jobs", str(saved), "--github-output", str(output)])
+        self.assertEqual(code, 0)
+        self.assertEqual(reads, [151975818810])
+        self.assertIn("runner_allocation=true", output.read_text())
+        jobs, annotations = shards_mod.read_recorded_jobs(saved)
+        self.assertEqual(len(jobs), len(recorded["jobs"]))
+        self.assertEqual(list(annotations), [151975818810])
+
+    def test_unreadable_jobs_are_a_warning_and_name_no_cause(self):
+        bridge = shards_mod.load_bridge()
+
+        class DeniedGitHub:
+            def __init__(self, *args):
+                pass
+
+            def jobs(self, run_id):
+                raise bridge.BridgeError("GitHub GET jobs answered 403")
+
+        output = self.root / "denied-output.txt"
+        stdout = io.StringIO()
+        with patch.object(bridge, "GitHub", DeniedGitHub), \
+                patch.object(shards_mod, "load_bridge", return_value=bridge), redirect_stdout(stdout):
+            code = shards_mod.main(["classify-jobs", "--source-sha", SHA, "--repo", "o/r", "--run-id", "1",
+                                    "--github-output", str(output)])
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::could not read this run's jobs", stdout.getvalue())
+        self.assertIn("runner_allocation=false", output.read_text())
+
+    def test_aggregate_lists_the_allocation_cause_before_the_missing_receipt(self):
+        merged = self.root / "merged"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = shards_mod.main([
+                "aggregate", "--mode", "", "--source-sha", SHA,
+                "--build-dir", str(self.root / "absent-build"),
+                "--shards-dir", str(self.root / "absent-shards"),
+                "--output", str(merged),
+                "--build-result", "cancelled", "--verify-result", "skipped",
+                "--jobs-json", str(self.jobs_file("allocation_with_capacity_annotation")),
+            ])
+        self.assertEqual(code, 1)
+        errors = [line for line in stdout.getvalue().splitlines() if line.startswith("::error::")]
+        self.assertTrue(errors[0].startswith("::error::Cause: hosted runner allocation failure: "
+                                             "'Build Apple Silicon app (GitHub-hosted)'"), errors)
+        self.assertIn("::error::Build job did not succeed (result=cancelled)", errors)
+        self.assertIn("Cause: hosted runner allocation failure", (merged / "verify-summary.txt").read_text())
+
+    def test_aggregate_without_a_jobs_file_behaves_as_before(self):
+        merged = self.root / "merged-plain"
+        with redirect_stdout(io.StringIO()):
+            code = shards_mod.main([
+                "aggregate", "--mode", "", "--source-sha", SHA, "--output", str(merged),
+                "--build-result", "cancelled", "--verify-result", "skipped",
+                "--jobs-json", str(self.root / "never-written.json"),
+            ])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Cause:", (merged / "verify-summary.txt").read_text())
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_workflow_builds_once_shards_verify_and_publishes_one_final_player_artifact(self):
         try:
@@ -672,6 +838,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(player_uploads), 1, uploaded)
         self.assertEqual(player_uploads[0][0], "aggregate")
         self.assertEqual(player_uploads[0][1], "macos-player-${{ env.SOURCE_SHA }}-${{ github.run_id }}")
+
+    def test_aggregate_names_the_cause_before_it_downloads_anything(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
+        aggregate = workflow["jobs"]["aggregate"]
+        self.assertEqual(aggregate["permissions"].get("actions"), "read")
+        self.assertEqual(aggregate["permissions"].get("checks"), "read")
+        steps = aggregate["steps"]
+        names = [step.get("name", step.get("uses", "")) for step in steps]
+        classify = names.index("Name why an earlier job failed")
+        downloads = [i for i, step in enumerate(steps)
+                     if step.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertTrue(downloads and all(classify < i for i in downloads), names)
+        self.assertIn("classify-jobs", steps[classify]["run"])
+        self.assertTrue(steps[classify].get("continue-on-error"))
+        receipt = steps[names.index("Download built app receipt")]
+        self.assertIn("steps.earlier.outputs.runner_allocation", receipt["if"])
+        merge = steps[names.index("Merge evidence and verify shard completeness")]
+        self.assertIn('--jobs-json "$RUNNER_TEMP/run-jobs.json"', merge["run"])
 
 
 if __name__ == "__main__":

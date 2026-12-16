@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/ok-player-scratch.sh"
 export OKP_CANDIDATE_TOOLCHAIN_GATE_SCRIPTS="$ROOT/scripts/package-linux-velopack.sh
 $ROOT/scripts/collect-linux-bundled-mpv-runtime.sh
+$ROOT/scripts/collect-linux-appimage-host-fallbacks.sh
 $ROOT/scripts/verify-linux-bundled-mpv.sh"
 export OKP_CANDIDATE_TOOLCHAIN_REQUIRE_DOTNET_TOOLS=true
 VERSION="${1:-0.1.0-linux-alpha.1}"
@@ -70,6 +71,10 @@ printf '%s\n' \
 install -Dm755 "$TARGET_DIR/release/okp-linux-gtk" "$PACK_DIR/ok-player"
 install -Dm755 "$TARGET_DIR/release/okp-updater" "$PACK_DIR/okp-updater"
 cp -a "$OKP_BUNDLED_MPV_RUNTIME_DIR/." "$PACK_DIR/"
+# The JACK and VA-API clients the bundled engine links stay host-owned; the
+# AppImage carries builder copies that AppRun uses only where the host has none
+# (#1227). The .deb declares them as Depends instead.
+"$ROOT/scripts/collect-linux-appimage-host-fallbacks.sh" "$PACK_DIR" "$PACK_DIR/host-fallback" >/dev/null
 install -Dm644 "$ICON" "$PACK_DIR/com.befeast.okplayer.svg"
 install -Dm644 "$ICON" "$PACK_DIR/usr/share/icons/hicolor/scalable/apps/com.befeast.okplayer.svg"
 install -Dm644 "$METAINFO" "$PACK_DIR/usr/share/metainfo/com.befeast.okplayer.metainfo.xml"
@@ -118,6 +123,20 @@ trap 'rm -rf "$APPIMAGE_INSPECT"' EXIT
   "$ROOT/scripts/verify-linux-bundled-mpv.sh" \
     squashfs-root/usr/bin/ok-player \
     squashfs-root/usr/bin
+  # The host fallbacks shipped as whole policy units (#1227).
+  (
+    source "$ROOT/scripts/linux-bundled-mpv-runtime-policy.sh"
+    okp_verify_linux_appimage_host_fallbacks squashfs-root/usr/bin/host-fallback
+  ) || {
+    echo "AppImage host fallbacks do not match the policy" >&2
+    exit 1
+  }
+  for required in jack/libjack.so.0 va/libva.so.2 va-wayland/libva-wayland.so.2; do
+    [[ -f "squashfs-root/usr/bin/host-fallback/$required" ]] || {
+      echo "AppImage carries no host fallback $required" >&2
+      exit 1
+    }
+  done
   # The entry point that shipped is ours, not the generic one (#1084).
   [[ -x squashfs-root/AppRun && "$(<squashfs-root/AppRun)" == "$(<"$APPRUN")" ]] || {
     echo "AppImage AppRun is not rust/packaging/linux/AppRun" >&2

@@ -148,6 +148,33 @@ pub fn is_mpv_codec_failure(message: &str) -> bool {
     is_runtime_codec_failure(&message.to_ascii_lowercase())
 }
 
+/// The HTTP status a stream host refused libmpv with (403, 410 or 429), read
+/// from the log lines libmpv reported for the source. A resolved stream that a
+/// host refuses this way is worth resolving again; any other failure is not.
+#[must_use]
+pub fn mpv_stream_refusal(engine_messages: &[String]) -> Option<u16> {
+    engine_messages.iter().find_map(|message| {
+        let message = message.to_ascii_lowercase();
+        let (_, rest) = message.split_once("http error ")?;
+        let status: u16 = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        matches!(status, 403 | 410 | 429).then_some(status)
+    })
+}
+
+/// libmpv could not open an external file it was given with the source, such
+/// as the separate audio stream of a resolved page. The source itself goes on
+/// playing without it, so no `EndFile` reports this.
+#[must_use]
+pub fn is_mpv_external_file_failure(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("can not open external file")
+}
+
 /// libmpv probes hardware decoders before falling back to software, and a
 /// failed probe is logged with the same wording as a genuinely missing codec.
 /// Reporting one of those would accuse a file that plays perfectly on the
@@ -255,6 +282,40 @@ fn is_renderer_failure(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stream_refusal_is_read_from_the_libmpv_log() {
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["ffmpeg: https: HTTP error 403 Forbidden"])),
+            Some(403)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&[
+                "vd: x",
+                "ffmpeg: https: HTTP error 429 Too Many Requests"
+            ])),
+            Some(429)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["stream: HTTP error 410 Gone"])),
+            Some(410)
+        );
+        assert_eq!(
+            mpv_stream_refusal(&messages(&["stream: HTTP error 404"])),
+            None
+        );
+        assert_eq!(mpv_stream_refusal(&messages(&["Loading failed."])), None);
+    }
+
+    #[test]
+    fn an_external_file_failure_is_recognised() {
+        assert!(is_mpv_external_file_failure(
+            "cplayer: Can not open external file https://example.invalid/videoplayback?itag=251."
+        ));
+        assert!(!is_mpv_external_file_failure(
+            "cplayer: Setting option 'audio-files-append'"
+        ));
+    }
     use super::*;
 
     fn messages(values: &[&str]) -> Vec<String> {

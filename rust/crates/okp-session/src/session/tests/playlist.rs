@@ -1390,3 +1390,112 @@ fn playback_settings_persist_apply_to_session_and_gate_resume_and_gapless() {
         "relaunch must apply the persisted default volume"
     );
 }
+
+/// What every shell sends when one episode is opened, at launch or while running
+/// (#1178): a playlist `open` of that one file.
+fn open_one_episode(session: &Session, path: &str) -> DispatchResult {
+    act(
+        session,
+        PlaylistAction::Open {
+            sources: vec![source(path)],
+            subtitles: Vec::new(),
+        },
+    )
+}
+
+#[test]
+fn a_single_episode_open_lists_its_siblings_and_plays_the_next_at_its_end() {
+    // #1178: opening one episode (Finder at launch, Open With, a drop) queues the
+    // other episodes of its folder and advances at EOF, on a local disk and on a
+    // network mount whose listing arrives after the episode starts. AppleDouble
+    // sidecars of a copied folder are never queued.
+    let names = [
+        "S01E03.mp4",
+        "._S01E02.mp4",
+        "S01E01.mp4",
+        ".DS_Store",
+        "._S01E01.mp4",
+        "S01E02.mp4",
+    ];
+    for (dir, slow) in [("/local/Show", false), ("/Volumes/NAS/Show", true)] {
+        let folders = FakeFolders::default().folder(dir, &names);
+        let (folders, gate) = if slow {
+            let (folders, gate) = folders.gated(dir);
+            (folders, Some(gate))
+        } else {
+            (folders, None)
+        };
+        let _release = gate.clone().map(ReleaseOnDrop);
+        let (session, engine, folders) = session_with(folders);
+        let episode = |n: u8| format!("{dir}/S01E0{n}.mp4");
+
+        let reply = open_one_episode(&session, &episode(1));
+        assert!(
+            matches!(reply, DispatchResult::Accepted { .. }),
+            "{dir}: {reply:?}"
+        );
+        assert!(wait_for(|| folders.reading.load(Ordering::SeqCst) == 1));
+        assert_eq!(
+            opened(&engine),
+            [episode(1)],
+            "{dir}: the episode plays at once"
+        );
+        playing(&session, &engine);
+        if let Some(gate) = &gate {
+            assert!(
+                playlist(&session).scanning,
+                "{dir}: the mount is still listed"
+            );
+            gate.release();
+        }
+        let expected = [episode(1), episode(2), episode(3)];
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let queued = settled_on(&session, &expected);
+        assert_eq!(queued.current_index, Some(0), "{dir}");
+
+        end_of_file(&engine);
+        assert!(
+            wait_for(|| opened(&engine) == [episode(1), episode(2)]),
+            "{dir}: the next episode plays at EOF: {:?}",
+            opened(&engine)
+        );
+        assert_eq!(playlist(&session).current_index, Some(1), "{dir}");
+        assert_ne!(session.snapshot().status, Status::Ended, "{dir}");
+    }
+}
+
+#[test]
+fn opening_chosen_episodes_plays_only_those_and_stops_after_the_last() {
+    // Control for #1178: sibling discovery belongs to a single-file open. Several
+    // chosen files play as given, and the end of the last one stops.
+    let folders =
+        FakeFolders::default().folder("/Show", &["S01E01.mp4", "S01E02.mp4", "S01E03.mp4"]);
+    let (session, engine, folders) = session_with(folders);
+    let _ = act(
+        &session,
+        PlaylistAction::Open {
+            sources: vec![source("/Show/S01E01.mp4"), source("/Show/S01E03.mp4")],
+            subtitles: Vec::new(),
+        },
+    );
+    settled_on(&session, &["/Show/S01E01.mp4", "/Show/S01E03.mp4"]);
+    assert_eq!(
+        folders.reading.load(Ordering::SeqCst),
+        0,
+        "no folder is read"
+    );
+    playing(&session, &engine);
+    end_of_file(&engine);
+    assert!(wait_for(
+        || opened(&engine) == ["/Show/S01E01.mp4", "/Show/S01E03.mp4"]
+    ));
+    playing(&session, &engine);
+    end_of_file(&engine);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        opened(&engine).len(),
+        2,
+        "nothing after the last chosen file"
+    );
+}

@@ -77,6 +77,19 @@ impl AccessStep {
         Self::SignedIn,
     ];
 
+    /// Where a fresh resolve starts after the engine was refused the stream
+    /// that `produced_by` resolved (#1273). The step after it, so the new
+    /// stream comes from another client set; never past the alternative
+    /// clients, the last step that needs nothing from the shell. The chain
+    /// goes on from there as usual.
+    #[must_use]
+    pub fn after_engine_refusal(produced_by: Option<Self>) -> Self {
+        match produced_by {
+            None | Some(Self::Default) => Self::JsRuntime,
+            Some(_) => Self::AlternativeClients,
+        }
+    }
+
     /// What the step is, as the failure message lists it.
     #[must_use]
     pub fn description(self) -> &'static str {
@@ -646,6 +659,7 @@ pub fn resolve_with_recovery(
         checked(plain(&args))
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
+        let begun = Instant::now();
         let result = match step {
             AccessStep::Default => {
                 started(step);
@@ -696,6 +710,17 @@ pub fn resolve_with_recovery(
                 }
             }
         };
+        // `OKP_OPEN_TRACE` shows where an open's time goes (#1250).
+        crate::open_trace::mark(&format!(
+            "resolve step {step:?} ran {} ms: {}",
+            begun.elapsed().as_millis(),
+            match &result {
+                Ok(_) => "stream",
+                Err(UrlResolveError::BotWall { .. }) => "bot wall",
+                Err(UrlResolveError::Cancelled) => "cancelled",
+                Err(_) => "error",
+            }
+        ));
         tried.push(step);
         match result {
             Ok(stream) => {

@@ -156,6 +156,18 @@ these permissive support libraries alongside `libmpv`:
 - **libdecor (`libdecor-0`)** — MIT License (<https://gitlab.freedesktop.org/libdecor/libdecor>).
 - **libwebpmux** — BSD-3-Clause License (<https://chromium.googlesource.com/webm/libwebp>).
 
+## AppImage host fallback libraries (JACK client, VA-API)
+
+The bundled FFmpeg and libmpv link the JACK client library and the VA-API client libraries. The
+host normally provides them; for hosts that do not, the Linux AppImage carries the builder's
+Debian 13 copies in `usr/bin/host-fallback/`, used only when the host lacks a library:
+
+- **JACK client library (`libjack.so.0`, JACK2)** — LGPL-2.1-or-later. **Copyright:** © the JACK
+  developers. <https://jackaudio.org>, source in the Debian `jackd2` source package.
+- **VA-API (`libva`, `libva-drm`, `libva-x11`, `libva-wayland`)** — MIT License. **Copyright:**
+  © Intel Corporation and the libva contributors. <https://github.com/intel/libva>, source in the
+  Debian `libva` source package.
+
 ## Sequoia OpenPGP
 
 The macOS ZIP and Linux AppImage include Sequoia OpenPGP for detached

@@ -31,10 +31,18 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     runs-on: ubuntu-latest
+    # Not every runner behind ubuntu-latest honours this: a runner's own job
+    # timeout wins when it is shorter, and one of them stops a job at 60
+    # minutes, post steps included (#1235). Keep a cold-cache pull request
+    # well inside 60 minutes rather than relying on this value.
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
+      # The smokes launch the player many times with fresh profiles: keep it
+      # from downloading its own yt-dlp and Deno on each launch. The Open URL
+      # smoke turns the copy on with a local release for its own case (#1230).
+      OKP_MANAGED_TOOLS: "off"
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
@@ -94,11 +102,18 @@ jobs:
           echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: Install Linux dependencies
+        shell: bash
         run: |
           sudo apt-get update
+          # Avoid per-file syncs during the large Docker install (#1235).
+          # Keep host defaults and never write a persistent dpkg configuration.
+          apt_options=()
+          if [[ -f /.dockerenv ]]; then
+            apt_options=(-o DPkg::Options::=--force-unsafe-io)
+          fi
           # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
           # display-backed toast and window-geometry smokes.
-          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick gnupg
+          sudo apt-get "${apt_options[@]}" install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick gnupg
 
       # Named one by one rather than globbed: a suite CI never reaches looks exactly like
       # a suite with nothing to say (#720). It runs after the dependency step because it
@@ -120,14 +135,21 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 -c clippy -c rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Cache Cargo dependencies and build outputs
-        uses: https://code.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # One cache entry per toolchain and lock file, written only by main. Keying on
+      # the ref gave every pull request its own 2-3 GB entry, and compressing it after
+      # the last smoke took over three minutes, long enough to push a green pull
+      # request past the runner's deadline (#1235). Use a fixed main- prefix
+      # so fallback across lock files cannot restore old refs/pull/... entries.
+      - name: Restore Cargo dependencies and build outputs
+        id: cargo-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/
             ~/.cargo/git/db/
             rust/target/
-          key: ${{ runner.os }}-ok-player-cargo-1.98.1-${{ github.ref }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Forgejo declaration reader tests
         run: python3 scripts/tests/read-forgejo-pr-declaration.Tests.py
@@ -175,6 +197,9 @@ jobs:
 
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
+
+      - name: Painted-window capture wait recovers only from a late first paint
+        run: ./scripts/tests/x11-painted-window-wait.Tests.sh
 
       - name: Linux package version scheme tests
         run: ./scripts/tests/linux-package-version.Tests.sh
@@ -331,3 +356,14 @@ jobs:
       # progress window cancels a hanging download and leaves nothing behind.
       - name: Save video downloads through the session worker
         run: ./scripts/smoke-linux-save-video-session.sh
+
+      # Last, so a pull request never pays for it and a failing main run saves nothing.
+      - name: Save Cargo dependencies and build outputs
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

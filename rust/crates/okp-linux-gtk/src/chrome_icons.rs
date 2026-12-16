@@ -655,7 +655,7 @@ mod tests {
                                 "{name}: <{element} {key}=…> is outside GTK's node parser vocabulary"
                             );
                             assert!(
-                                !(key == "fill" && value == "none") && !key.starts_with("stroke"),
+                                (key != "fill" || value != "none") && !key.starts_with("stroke"),
                                 "{name}: <{element} {key}=\"{value}\"> - the node parser always \
                                  fills and never strokes a class-less shape"
                             );

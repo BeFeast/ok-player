@@ -28,6 +28,17 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
         flatpak,
         dri_accessible,
     });
+    // The native Wayland plane asks whether VA-API works before it picks mpv's
+    // DMA-BUF output (#1227); answer that while GTK starts.
+    if dri_accessible && env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
+        crate::vaapi_probe::prefetch();
+    }
+    if let Some(units) = env::var_os("OKP_APPIMAGE_HOST_FALLBACKS") {
+        eprintln!(
+            "AppImage host fallback libraries in use: {}",
+            units.to_string_lossy()
+        );
+    }
 
     for (name, value) in mode.environment_overrides() {
         // SAFETY: this is the first statement in `main`, before GTK,
@@ -646,7 +657,23 @@ fn start_native_mpv(
         );
         return;
     }
-    let dmabuf_target = wayland_dmabuf_target(area, &plane).ok();
+    // mpv's DMA-BUF output only presents VA-API (or DRM PRIME) surfaces; without
+    // a VA driver that initializes it cannot build the video chain at all, even
+    // with hardware decoding off, and playback ends with error -16 (#1227). The
+    // OpenGL render API on the same native plane needs no VA-API.
+    let vaapi = crate::vaapi_probe::probe();
+    match vaapi {
+        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+            "Wayland DMA-BUF video output: VA-API {major}.{minor} on {}",
+            node.display()
+        ),
+        crate::vaapi_probe::VaapiProbe::Unavailable(reason) => eprintln!(
+            "Wayland DMA-BUF video output needs VA-API ({reason}); using the OpenGL render API"
+        ),
+    }
+    let dmabuf_target = okp_core::linux_renderer::use_wayland_dmabuf_output(vaapi.is_usable())
+        .then(|| wayland_dmabuf_target(area, &plane).ok())
+        .flatten();
     let render_size = native_render_size(area.width(), area.height(), native_surface_scale(area));
     let Some(mut mpv) =
         create_configured_native_mpv(state, dmabuf_target, render_size, wayland_scale_units(area))
@@ -1771,7 +1798,9 @@ pub(crate) fn connect_state_poll(
             now
         });
         let auto_fit_dimensions = drain_mpv_events(&state, &status_toast);
-        poll_url_resolution(&state);
+        if let Some(message) = poll_url_resolution(&state) {
+            status_toast.show(&message);
+        }
         poll_replay_cache(&state, &status_toast);
         refresh_history(&state);
         let poster_changed = poll_url_posters(&state);
@@ -1786,6 +1815,7 @@ pub(crate) fn connect_state_poll(
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }
+        sync_queue_prefetch(&state);
         // Only a loaded source may size the window. libmpv can still publish a dimension
         // payload for a source that has just been retired, and taking it used to arm a fit
         // that fired after the return to idle - re-fitting the window to media that is no
