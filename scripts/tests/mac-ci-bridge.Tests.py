@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -75,6 +76,9 @@ class FakeGitHub:
     def jobs(self, run_id):
         return [{"id": 1, "name": "Build Apple Silicon app (GitHub-hosted)", "conclusion": "failure",
                  "steps": [{"name": "Build app", "conclusion": "failure"}]}]
+
+    def annotations(self, job_id):
+        return []
 
     def job_log(self, job_id):
         return "error: cannot find 'PaletteRole' in scope\n"
@@ -252,6 +256,173 @@ class BridgeOutcomeTests(unittest.TestCase):
         self.assertIn("Conclusion: failure", report)
         self.assertIn("  ::error::Scenario osc-status returned 1, expected 0", lines)
         self.assertIn("  ::error::Task osc-status (shard 2) exited 1, expected 0", lines)
+
+
+# Job lists and check-run annotations recorded from real GitHub runs of the macOS
+# workflow; mac-ci-bridge-runs.json says per case which run it comes from.
+RECORDED = json.loads((Path(__file__).with_name("mac-ci-bridge-runs.json")).read_text(encoding="utf-8"))
+
+
+class RecordedGitHub(FakeGitHub):
+    """A run that ends as a recorded GitHub run did, with that run's jobs."""
+
+    def __init__(self, case, artifact=None):
+        recorded = RECORDED[case]
+        state = (recorded["run"]["status"], recorded["run"]["conclusion"])
+        super().__init__([state], artifact)
+        self.recorded = recorded
+        self.annotation_reads = []
+
+    def jobs(self, run_id):
+        return self.recorded["jobs"]
+
+    def annotations(self, job_id):
+        self.annotation_reads.append(job_id)
+        if str(job_id) not in self.recorded["annotations"]:
+            raise bridge.BridgeError("GitHub GET check-runs annotations answered 403")
+        return self.recorded["annotations"][str(job_id)]
+
+    def job_log(self, job_id):
+        return f"log of job {job_id}\n"
+
+
+def diagnose_recorded(case, deadline=False):
+    recorded = RECORDED[case]
+    annotations = {int(job_id): notes for job_id, notes in recorded["annotations"].items()}
+    return bridge.diagnose(recorded["jobs"], annotations, SHA, deadline=deadline)
+
+
+class DiagnosisTests(unittest.TestCase):
+    """#1226: say why a run failed before looking for its ZIP."""
+
+    def assert_retry_hint(self, diagnosis):
+        self.assertIn(f"The check stays failed until {SHA[:12]} completes the build and every "
+                      "verification shard in one run; rerun the macOS PR check for this commit.",
+                      diagnosis.lines)
+
+    def test_zero_step_cancellation_with_the_capacity_annotation_is_a_runner_allocation_failure(self):
+        diagnosis = diagnose_recorded("allocation_with_capacity_annotation")
+        self.assertEqual(diagnosis.kind, "runner_allocation")
+        self.assertIn("Cause: hosted runner allocation failure: 'Build Apple Silicon app (GitHub-hosted)' "
+                      "never got a macos-26 runner (GitHub: the job was not acquired by a hosted runner). "
+                      "It ran no step and built nothing.", diagnosis.lines)
+        self.assertIn("GitHub noted a macOS arm64 capacity constraint.", diagnosis.lines)
+        self.assertFalse(any("build or test failure" in line for line in diagnosis.lines), diagnosis.lines)
+        self.assert_retry_hint(diagnosis)
+
+    def test_zero_step_cancellation_without_an_annotation_is_still_a_runner_allocation_failure(self):
+        diagnosis = diagnose_recorded("allocation_without_annotation")
+        self.assertEqual(diagnosis.kind, "runner_allocation")
+        self.assertIn("Cause: hosted runner allocation failure: 'Verify relocated ZIP at 2× (shard 3/3)' "
+                      "never got a macos-26 runner (no runner was assigned and no step ran). "
+                      "It ran no step and built nothing.", diagnosis.lines)
+        self.assertNotIn("GitHub noted a macOS arm64 capacity constraint.", diagnosis.lines)
+        self.assert_retry_hint(diagnosis)
+
+    def test_zero_step_job_cancelled_by_a_person_is_not_an_allocation_failure(self):
+        recorded = RECORDED["allocation_without_annotation"]
+        job = next(job for job in recorded["jobs"] if job["runner_id"] == 0)
+        notes = {job["id"]: [{"message": "The run was canceled by @someone.", "annotation_level": "failure"}]}
+        diagnosis = bridge.diagnose(recorded["jobs"], notes, SHA)
+        self.assertNotEqual(diagnosis.kind, "runner_allocation")
+
+    def test_build_failure_is_an_application_failure(self):
+        diagnosis = diagnose_recorded("build_failure")
+        self.assertEqual(diagnosis.kind, "application")
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", diagnosis.lines)
+        self.assertFalse(any("allocation" in line for line in diagnosis.lines), diagnosis.lines)
+        self.assertEqual(diagnosis.quiet_jobs, set())
+
+    def test_shard_cancelled_while_its_tests_ran_is_a_verification_failure_not_allocation(self):
+        diagnosis = diagnose_recorded("verification_failure_after_steps_ran")
+        self.assertEqual(diagnosis.kind, "application")
+        self.assertIn("Cause: build or test failure in 'Verify relocated ZIP at 2× (shard 2/3)': "
+                      "'Run assigned 2× verification shard' cancelled.", diagnosis.lines)
+        self.assertFalse(any("allocation" in line for line in diagnosis.lines), diagnosis.lines)
+
+    def test_failed_upload_after_the_build_ran_is_an_artifact_upload_failure(self):
+        diagnosis = diagnose_recorded("artifact_upload_failure_after_build_ran")
+        self.assertEqual(diagnosis.kind, "artifact_upload")
+        self.assertIn("Cause: artifact upload failed after 'Build Apple Silicon app (GitHub-hosted)' ran: "
+                      "'Upload build receipt for verification shards'.", diagnosis.lines)
+        self.assertFalse(any("build or test failure" in line or "allocation" in line
+                             for line in diagnosis.lines), diagnosis.lines)
+
+    def test_bridge_deadline_is_its_own_cause(self):
+        diagnosis = diagnose_recorded("bridge_deadline_while_queued", deadline=True)
+        self.assertEqual(diagnosis.kind, "bridge_deadline")
+        self.assertTrue(diagnosis.lines[0].startswith("Cause: bridge deadline (#1154)"), diagnosis.lines)
+        self.assertIn("Still waiting for a hosted runner at the deadline: "
+                      "'Build Apple Silicon app (GitHub-hosted)'", diagnosis.lines)
+        self.assertFalse(any("allocation failure" in line for line in diagnosis.lines), diagnosis.lines)
+
+
+class RecordedBridgeTests(unittest.TestCase):
+    """The bridge's summary, log and exit for the recorded runs."""
+
+    def test_allocation_failure_is_reported_before_the_missing_zip_and_stays_red(self):
+        github = RecordedGitHub("allocation_with_capacity_annotation", artifact=None)
+        passed, report, lines, remote = run_bridge(github)
+        self.assertFalse(passed)
+        cause = next(i for i, line in enumerate(report) if line.startswith("Cause: hosted runner allocation"))
+        missing = report.index("The run published no macOS artifact: a job never got a runner.")
+        self.assertLess(report.index("Conclusion: failure"), cause)
+        self.assertLess(cause, missing)
+        self.assertIn("::error::" + report[cause], lines)
+        # The aggregate job only failed because the build never ran: its log is noise.
+        self.assertNotIn("Last 1 log lines of 'Aggregate macOS build and verification':", lines)
+        self.assertEqual(github.annotation_reads, [151975818810])
+        self.assertNotIn(REF, remote.refs)
+
+    def test_allocation_failure_without_readable_annotations_is_reported_and_red(self):
+        github = RecordedGitHub("allocation_without_annotation", artifact_zip())
+        passed, report, lines, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertTrue(any(line.startswith("Cause: hosted runner allocation failure: "
+                                            "'Verify relocated ZIP at 2× (shard 3/3)'") for line in report), report)
+        self.assertTrue(any(line.startswith("warning: could not read the annotations") for line in lines), lines)
+
+    def test_build_failure_prints_the_failing_logs(self):
+        github = RecordedGitHub("build_failure", artifact=None)
+        passed, report, lines, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertIn("Cause: build or test failure in 'Build Apple Silicon app (GitHub-hosted)': "
+                      "'Build app' failure.", report)
+        self.assertIn("Last 1 log lines of 'Build Apple Silicon app (GitHub-hosted)':", lines)
+        self.assertIn("Last 1 log lines of 'Aggregate macOS build and verification':", lines)
+        self.assertIn("The run published no macOS artifact.", report)
+
+    def test_upload_failure_is_reported(self):
+        github = RecordedGitHub("artifact_upload_failure_after_build_ran", artifact=None)
+        passed, report, _, _ = run_bridge(github)
+        self.assertFalse(passed)
+        self.assertIn("The build ran; its artifact did not reach GitHub, so later jobs had nothing to verify.",
+                      report)
+
+    def test_bridge_deadline_reads_the_jobs_cancels_and_stays_red(self):
+        github = RecordedGitHub("bridge_deadline_while_queued", artifact=None)
+        passed, report, _, remote = run_bridge(github, timeout=600)
+        self.assertFalse(passed)
+        self.assertIn("Conclusion: timed out (bridge deadline)", report)
+        self.assertTrue(any(line.startswith("Cause: bridge deadline (#1154)") for line in report), report)
+        self.assertEqual(github.cancelled, [100])
+        self.assertNotIn(REF, remote.refs)
+
+    def test_forgejo_status_names_the_cause(self):
+        class Statuses:
+            def __init__(self):
+                self.posted = []
+
+            def status(self, sha, state, description, target_url=None):
+                self.posted.append((state, description))
+
+        statuses, clock = Statuses(), Clock()
+        subject = bridge.Bridge(RecordedGitHub("allocation_with_capacity_annotation"), FakeRemote(),
+                                out=lambda line: None, sleep=clock.sleep, clock=clock, forgejo=statuses)
+        passed, _ = subject.run(SHA, REF, 3600)
+        self.assertFalse(passed)
+        self.assertEqual(statuses.posted[-1], ("failure", "macOS build failure: hosted runner not allocated"))
 
 
 class CommandLineTests(unittest.TestCase):

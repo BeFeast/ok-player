@@ -467,6 +467,25 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     outcome
 }
 
+/// Keep the next queued YouTube track resolving while the current one plays (#1242), so Next
+/// and an end-of-file advance adopt the result instead of a cold `yt-dlp` run. The session
+/// decides which track ([`okp_session::queue_prefetch`]); the shell only hands over its state.
+pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
+    let mut guard = state.borrow_mut();
+    let state = &mut *guard;
+    let current = current_history_source(state);
+    let media_active = has_loaded_media_state(state) && !state.url_resolver.is_resolving();
+    let target = okp_session::queue_prefetch::queue_prefetch_target(
+        media_active,
+        state.private_session,
+        state.playlist.list(),
+        current.as_ref(),
+        &state.url_resolver,
+        state.replay_cache.session_cache(),
+    );
+    state.url_resolver.prefetch_queue(target.as_deref());
+}
+
 /// What a [`poll_playlist`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlaylistPoll {
@@ -684,6 +703,12 @@ fn load_media_url_source(
         remember_opened_url_source(state, url.clone(), start, split.start, intent);
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop_sync();
+        }
+        if let Some(line) = okp_session::url_resolve::extractor_failure_log_line(
+            "Open URL",
+            &UrlResolveError::ToolMissing,
+        ) {
+            eprintln!("{line}");
         }
         fail_url_resolution(
             state,

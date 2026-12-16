@@ -491,6 +491,12 @@ impl Playlist {
         mode: QueueInsertMode,
     ) -> Option<usize> {
         let mut items = self.items.clone();
+        let is_current = |item: &PlaylistItem| item.is_current(current_file, current_url);
+        // Keep the cursor on the occurrence it already points at: when the playlist repeats
+        // the playing item, the first match is not necessarily the one playing.
+        let mut cursor = self
+            .current_index
+            .filter(|&index| items.get(index).is_some_and(is_current));
         if let Some(current) = current_file {
             if items.is_empty() {
                 items.push(PlaylistItem::Local(current.to_path_buf()));
@@ -500,8 +506,10 @@ impl Playlist {
                 .any(|item| matches!(item, PlaylistItem::Local(path) if path.as_path() == current))
             {
                 items.insert(0, PlaylistItem::Local(current.to_path_buf()));
+                cursor = cursor.map(|index| index + 1);
             }
         }
+        let mut cursor = cursor.or_else(|| items.iter().position(is_current));
 
         let additions = additions
             .into_iter()
@@ -526,20 +534,24 @@ impl Playlist {
                 count
             }
             QueueInsertMode::PlayNext => {
+                // The playing item is never among `additions`, so it survives the move; only
+                // the entries removed before it shift the cursor.
+                cursor = cursor.map(|current| {
+                    current
+                        - items[..current]
+                            .iter()
+                            .filter(|item| additions.contains(item))
+                            .count()
+                });
                 items.retain(|item| !additions.contains(item));
-                let current_index = items
-                    .iter()
-                    .position(|item| item.is_current(current_file, current_url))
-                    .unwrap_or(0);
+                let insert_at = cursor.map_or(1, |current| current + 1).min(items.len());
                 let count = additions.len();
-                items.splice(current_index + 1..current_index + 1, additions);
+                items.splice(insert_at..insert_at, additions);
                 count
             }
         };
 
-        self.current_index = items
-            .iter()
-            .position(|item| item.is_current(current_file, current_url));
+        self.current_index = cursor;
         self.items = items;
         self.rebuild_order();
         Some(count)
@@ -1383,6 +1395,130 @@ mod tests {
             ]
         );
         assert_eq!(playlist.current_index(), Some(0));
+    }
+
+    /// `[A, B, A, D]` with the cursor on the second `A`, as a click on that row leaves it.
+    fn repeated_current_on_last_occurrence() -> Playlist {
+        let mut playlist = Playlist::from_items(
+            vec![
+                local("/media/a.mkv"),
+                local("/media/b.mkv"),
+                local("/media/a.mkv"),
+                local("/media/d.mkv"),
+            ],
+            Some(&local("/media/a.mkv")),
+            false,
+        );
+        assert!(playlist.set_current_index(2));
+        playlist
+    }
+
+    #[test]
+    fn queue_append_keeps_the_cursor_on_a_repeated_current_occurrence() {
+        let mut playlist = repeated_current_on_last_occurrence();
+
+        let count = playlist.queue_insert(
+            Some(Path::new("/media/a.mkv")),
+            None,
+            vec![local("/media/c.mkv")],
+            QueueInsertMode::Append,
+        );
+
+        assert_eq!(count, Some(1));
+        assert_eq!(
+            playlist.items(),
+            [
+                local("/media/a.mkv"),
+                local("/media/b.mkv"),
+                local("/media/a.mkv"),
+                local("/media/d.mkv"),
+                local("/media/c.mkv"),
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&local("/media/d.mkv")));
+    }
+
+    #[test]
+    fn queue_play_next_inserts_after_the_repeated_current_occurrence() {
+        let mut playlist = repeated_current_on_last_occurrence();
+
+        let count = playlist.queue_insert(
+            Some(Path::new("/media/a.mkv")),
+            None,
+            vec![local("/media/c.mkv")],
+            QueueInsertMode::PlayNext,
+        );
+
+        assert_eq!(count, Some(1));
+        assert_eq!(
+            playlist.items(),
+            [
+                local("/media/a.mkv"),
+                local("/media/b.mkv"),
+                local("/media/a.mkv"),
+                local("/media/c.mkv"),
+                local("/media/d.mkv"),
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&local("/media/c.mkv")));
+    }
+
+    #[test]
+    fn queue_play_next_moving_an_earlier_item_keeps_the_repeated_current_occurrence() {
+        let mut playlist = repeated_current_on_last_occurrence();
+
+        let count = playlist.queue_insert(
+            Some(Path::new("/media/a.mkv")),
+            None,
+            vec![local("/media/b.mkv")],
+            QueueInsertMode::PlayNext,
+        );
+
+        assert_eq!(count, Some(1));
+        assert_eq!(
+            playlist.items(),
+            [
+                local("/media/a.mkv"),
+                local("/media/a.mkv"),
+                local("/media/b.mkv"),
+                local("/media/d.mkv"),
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(1));
+        assert_eq!(playlist.peek_prev(), Some(&local("/media/a.mkv")));
+        assert_eq!(playlist.peek_next(), Some(&local("/media/b.mkv")));
+    }
+
+    #[test]
+    fn queue_play_next_after_a_repeated_url_current_uses_the_playing_occurrence() {
+        let stream = "https://example.test/live";
+        let mut playlist = Playlist::from_items(
+            vec![url(stream), local("/media/b.mkv"), url(stream)],
+            Some(&url(stream)),
+            false,
+        );
+        assert!(playlist.set_current_index(2));
+
+        let count = playlist.queue_insert(
+            None,
+            Some(stream),
+            vec![local("/media/b.mkv"), local("/media/c.mkv")],
+            QueueInsertMode::PlayNext,
+        );
+
+        assert_eq!(count, Some(2));
+        assert_eq!(
+            playlist.items(),
+            [
+                url(stream),
+                url(stream),
+                local("/media/b.mkv"),
+                local("/media/c.mkv"),
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(1));
     }
 
     #[test]
