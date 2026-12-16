@@ -2367,6 +2367,7 @@ pub(crate) fn drain_mpv_events(
                 }
             }
             MpvEvent::FileLoaded { video_dimensions } => {
+                crate::load_steps::log_load_step("file-loaded");
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
                 // The source is loaded; its first frame can arrive later at PlaybackRestart.
                 // `Failed` here can only come from a failure libmpv confirmed
@@ -2386,6 +2387,7 @@ pub(crate) fn drain_mpv_events(
                     }
                 };
                 if loaded {
+                    crate::load_steps::log_load_step("playing");
                     // The session history follows the loaded media and hands back the
                     // choices remembered for it.
                     history_media_loaded(state);

@@ -11,7 +11,10 @@
 #   cancel  the stand-in writes a partial file and never finishes; Escape on the progress
 #           window cancels: the toast says "Save canceled", the stand-in's process group is
 #           gone and nothing is left in the destination folder.
-# The app prints each stage and toast under OKP_DEBUG_INTERACTIONS.
+# The app prints each stage and toast under OKP_DEBUG_INTERACTIONS, and each step of the
+# launch on the way to playing (`load-step=`, #1276), so a run that never plays names
+# where it stopped. OKP_SMOKE_STALL_HOOK, when set, is run as `HOOK <app pid> <out dir>`
+# before a launch that missed its first deadline is stopped (for example to dump stacks).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -181,6 +184,12 @@ fail() {
   echo "$*" >>"$OUT_DIR/failures.txt"
 }
 
+stall_hook() { # name
+  [[ -n "${OKP_SMOKE_STALL_HOOK:-}" && -n "$app_pid" ]] || return 0
+  kill -0 "$app_pid" 2>/dev/null || return 0
+  "$OKP_SMOKE_STALL_HOOK" "$app_pid" "$OUT_DIR/$1-stall" >/dev/null 2>&1 || true
+}
+
 launch() { # name
   local name="$1"
   local state="$OUT_DIR/$name-state"
@@ -206,6 +215,7 @@ JSON
 launch save
 if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
   fail "save: the download never started"
+  stall_hook save
 elif ! wait_for 60 'interaction: save-video-notice=Video saved to '; then
   fail "save: the video was never saved"
 fi
@@ -216,6 +226,7 @@ stop_app
 launch cancel
 if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
   fail "cancel: the download never started"
+  stall_hook cancel
 else
   for _ in $(seq 1 50); do
     [[ -s "$OUT_DIR/cancel-tools/pid" ]] && break
@@ -320,7 +331,7 @@ then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
   for log in save cancel; do
-    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'save-video|Save|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'load-step|save-video|Save|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
   done
   exit 1
 fi

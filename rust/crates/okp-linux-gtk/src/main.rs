@@ -103,6 +103,7 @@ mod history_view;
 mod integration;
 mod keyboard;
 mod link_dispatch;
+mod load_steps;
 mod lyrics;
 mod media_info;
 mod mimeapps;

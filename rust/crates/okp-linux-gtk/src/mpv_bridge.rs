@@ -426,6 +426,7 @@ pub(crate) fn mark_startup_window_mapped(
     if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
         eprintln!("startup launch lifecycle: window mapped");
     }
+    crate::load_steps::log_load_step("window-mapped");
     let released = launch_delivery.borrow_mut().mark_window_mapped();
     apply_ready_startup_launch(launch_delivery, state, released);
 }
@@ -437,6 +438,7 @@ pub(crate) fn mark_startup_player_ready(
     if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
         eprintln!("startup launch lifecycle: player ready");
     }
+    crate::load_steps::log_load_step("engine-created");
     let released = launch_delivery.borrow_mut().mark_player_ready();
     apply_ready_startup_launch(launch_delivery, state, released);
 }
@@ -1711,6 +1713,7 @@ pub(crate) fn apply_launch_args(
     }
 
     if launch_args.has_media_payload() {
+        crate::load_steps::log_load_step("launch-applied");
         state.borrow_mut().next_launch_directives = Some(launch_args.directives);
     }
 
