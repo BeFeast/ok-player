@@ -564,3 +564,26 @@ wall
         assert!(outcome.result.is_err());
     }
 }
+
+#[test]
+fn an_engine_refusal_resolves_again_from_the_next_step_the_shell_needs_nothing_for() {
+    assert_eq!(
+        AccessStep::after_engine_refusal(None),
+        AccessStep::JsRuntime
+    );
+    assert_eq!(
+        AccessStep::after_engine_refusal(Some(AccessStep::Default)),
+        AccessStep::JsRuntime
+    );
+    for step in [
+        AccessStep::JsRuntime,
+        AccessStep::AlternativeClients,
+        AccessStep::PoToken,
+        AccessStep::SignedIn,
+    ] {
+        assert_eq!(
+            AccessStep::after_engine_refusal(Some(step)),
+            AccessStep::AlternativeClients
+        );
+    }
+}

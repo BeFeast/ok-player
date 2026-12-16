@@ -134,6 +134,10 @@ struct Job {
     tried: Vec<AccessStep>,
     asked_po_token: bool,
     asked_cookies: bool,
+    /// This open already resolves the page again because its previous stream
+    /// was refused or could not be played (#1273); a failure of this one is
+    /// final.
+    refusal_retry: bool,
 }
 
 pub(crate) enum UrlOpenUpdate {
@@ -169,14 +173,31 @@ struct GuestRace {
     max_attempts: usize,
 }
 
-/// A kept stream the current open started with, while that open lasts. It
-/// was handed out without a `yt-dlp` run or a check, so when YouTube refuses
-/// it or the engine cannot play it, the page resolves afresh once.
+/// The stream the current open started with, while that open lasts. A kept
+/// or guest stream was handed out without a `yt-dlp` run or a check, so when
+/// YouTube refuses it or the engine cannot play it, the page resolves afresh
+/// once. A fresh stream can still be refused by the host when the engine
+/// opens it (#1273): then the page resolves again once, from the next step.
 struct Served {
     generation: u64,
     original_url: String,
     format: String,
     guest: bool,
+    /// Resolved by `yt-dlp` for this open (cold or prefetched), not reused.
+    fresh: bool,
+    /// The step that resolved a fresh stream.
+    produced_by: Option<AccessStep>,
+    /// This open is already a re-resolve: its failure is final.
+    refusal_retry: bool,
+}
+
+/// How the next start of a page resolves after its stream was given up.
+struct RetryHint {
+    page: String,
+    /// Skip the resolved-stream cache.
+    fresh: bool,
+    start: AccessStep,
+    refusal_retry: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +261,7 @@ pub struct SessionUrlResolver {
     check_inbox: Arc<Mutex<Option<(u64, StreamCheck)>>>,
     /// The page the next start opens without the guest race. For a refused
     /// cached stream, skip the resolved-stream cache as well.
-    retry_hint: Option<(String, bool)>,
+    retry_hint: Option<RetryHint>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
@@ -839,8 +860,8 @@ impl SessionUrlResolver {
             1
         };
         let page = resolved_stream_cache::page_key(&original_url);
-        let retry = self.retry_hint.take().filter(|(hinted, _)| hinted == &page);
-        let kept = if self.private || retry.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        let retry = self.retry_hint.take().filter(|hint| hint.page == page);
+        let kept = if self.private || retry.as_ref().is_some_and(|hint| hint.fresh) {
             None
         } else {
             self.streams.get(&original_url, &format, unix_now())
@@ -886,7 +907,11 @@ impl SessionUrlResolver {
             tried: Vec::new(),
             asked_po_token: false,
             asked_cookies: false,
+            refusal_retry: retry.as_ref().is_some_and(|hint| hint.refusal_retry),
         };
+        let first_step = retry
+            .as_ref()
+            .map_or(AccessStep::Default, |hint| hint.start);
         let race_guest = !self.private
             && retry.is_none()
             && self.config.mode == UrlResolverMode::System
@@ -898,7 +923,7 @@ impl SessionUrlResolver {
             && kept.is_none();
         self.spawn_with(
             job,
-            AccessStep::Default,
+            first_step,
             AccessMaterial {
                 po_token,
                 ..AccessMaterial::default()
@@ -1243,6 +1268,17 @@ impl SessionUrlResolver {
             self.guest_metadata = outcome.result.ok();
             return earlier_guest;
         }
+        if !from_cache && outcome.result.is_ok() {
+            self.served = Some(Served {
+                generation,
+                original_url: job.original_url.clone(),
+                format: job.format.clone(),
+                guest: false,
+                fresh: true,
+                produced_by: job.tried.last().copied(),
+                refusal_retry: job.refusal_retry,
+            });
+        }
         match outcome.result {
             Err(UrlResolveError::BotWall { .. }) => {
                 if outcome.tried.contains(&AccessStep::PoToken)
@@ -1312,6 +1348,9 @@ impl SessionUrlResolver {
             original_url: candidate.job.original_url.clone(),
             format: candidate.job.format.clone(),
             guest: true,
+            fresh: false,
+            produced_by: None,
+            refusal_retry: candidate.job.refusal_retry,
         });
         self.check_alongside(self.generation, &candidate.stream, |stream| {
             let check = youtube_access::check_guest_stream(stream);
@@ -1358,6 +1397,9 @@ impl SessionUrlResolver {
             original_url: job.original_url.clone(),
             format: job.format.clone(),
             guest: false,
+            fresh: false,
+            produced_by: None,
+            refusal_retry: job.refusal_retry,
         });
         if job.video_id.is_none() {
             return;
@@ -1408,13 +1450,50 @@ impl SessionUrlResolver {
 
     /// The engine could not play `url`'s kept stream: true when the page
     /// should be opened again, resolving afresh. A fresh stream is never
-    /// retried this way.
+    /// retried this way; see [`Self::retry_after_engine_refusal`].
     pub fn retry_after_engine_failure(&mut self, url: &str) -> bool {
-        let matches = self.served.as_ref().is_some_and(|served| {
+        self.serves(url).is_some_and(|served| !served.fresh) && self.retry_served().is_some()
+    }
+
+    /// The stream host refused `url`'s stream when the engine opened it
+    /// (HTTP 403, 410 or 429 on the media or the separate audio URL), although
+    /// it was resolved, and maybe checked, a moment ago (#1273). True when the
+    /// page should be opened again: the refused stream leaves the
+    /// resolved-stream cache, and the next [`Self::start`] of the page resolves
+    /// it afresh, from the step after the one that gave the refused stream. A
+    /// kept or guest stream resolves afresh as after any engine failure. Once
+    /// per open: the refusal of a stream that was itself resolved again is
+    /// final.
+    pub fn retry_after_engine_refusal(&mut self, url: &str) -> bool {
+        let Some(served) = self.serves(url) else {
+            return false;
+        };
+        if served.refusal_retry {
+            okp_core::open_trace::mark("stream refused again after a re-resolve: giving up");
+            return false;
+        }
+        if !served.fresh {
+            return self.retry_served().is_some();
+        }
+        let Some(served) = self.served.take() else {
+            return false;
+        };
+        okp_core::open_trace::mark("stream refused by the host: resolving afresh");
+        self.streams.remove(&served.original_url, &served.format);
+        self.retry_hint = Some(RetryHint {
+            page: resolved_stream_cache::page_key(&served.original_url),
+            fresh: true,
+            start: AccessStep::after_engine_refusal(served.produced_by),
+            refusal_retry: true,
+        });
+        true
+    }
+
+    fn serves(&self, url: &str) -> Option<&Served> {
+        self.served.as_ref().filter(|served| {
             resolved_stream_cache::page_key(&served.original_url)
                 == resolved_stream_cache::page_key(url)
-        });
-        matches && self.retry_served().is_some()
+        })
     }
 
     fn retry_served(&mut self) -> Option<String> {
@@ -1422,10 +1501,12 @@ impl SessionUrlResolver {
         if !served.guest {
             self.streams.remove(&served.original_url, &served.format);
         }
-        self.retry_hint = Some((
-            resolved_stream_cache::page_key(&served.original_url),
-            !served.guest,
-        ));
+        self.retry_hint = Some(RetryHint {
+            page: resolved_stream_cache::page_key(&served.original_url),
+            fresh: !served.guest,
+            start: AccessStep::Default,
+            refusal_retry: true,
+        });
         Some(served.original_url)
     }
 
@@ -1939,6 +2020,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             tried: vec![AccessStep::Default, AccessStep::AlternativeClients],
             asked_po_token: true,
             asked_cookies: false,
+            refusal_retry: false,
         };
         resolver.pending = Some(Pending {
             generation: resolver.generation,

@@ -569,6 +569,15 @@ fn drain_events(
                         }
                         messages.push_back(message.clone());
                     }
+                    if okp_core::playback_failure::is_mpv_external_file_failure(&message) {
+                        lifecycle.push(MpvEvent::ExternalFileFailed {
+                            path: shared.reader.path(),
+                            diagnostic_messages: lock(&shared.diagnostic_messages)
+                                .iter()
+                                .cloned()
+                                .collect(),
+                        });
+                    }
                     if is_audio_graph_failure(&message) {
                         lifecycle.push(MpvEvent::AudioGraphFailed {
                             message: message.clone(),

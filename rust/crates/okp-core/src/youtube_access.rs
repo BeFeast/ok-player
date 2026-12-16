@@ -77,6 +77,19 @@ impl AccessStep {
         Self::SignedIn,
     ];
 
+    /// Where a fresh resolve starts after the engine was refused the stream
+    /// that `produced_by` resolved (#1273). The step after it, so the new
+    /// stream comes from another client set; never past the alternative
+    /// clients, the last step that needs nothing from the shell. The chain
+    /// goes on from there as usual.
+    #[must_use]
+    pub fn after_engine_refusal(produced_by: Option<Self>) -> Self {
+        match produced_by {
+            None | Some(Self::Default) => Self::JsRuntime,
+            Some(_) => Self::AlternativeClients,
+        }
+    }
+
     /// What the step is, as the failure message lists it.
     #[must_use]
     pub fn description(self) -> &'static str {

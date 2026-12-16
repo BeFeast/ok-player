@@ -2414,6 +2414,14 @@ pub(crate) fn drain_mpv_events(
                     );
                 }
             }
+            MpvEvent::ExternalFileFailed {
+                path,
+                diagnostic_messages,
+            } => {
+                // A refused separate audio URL leaves the video playing silent:
+                // resolve the page again instead (#1273).
+                retry_refused_stream(state, path.as_deref(), &diagnostic_messages);
+            }
             MpvEvent::PlaybackRestart { path } => {
                 record_ready_url_poster(state, path.as_deref());
             }
@@ -2457,7 +2465,7 @@ pub(crate) fn drain_mpv_events(
                 // `apply_endfile_error` so it is unit-testable without an engine.
                 if fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else {
+                } else if !retry_refused_stream(state, path.as_deref(), &diagnostic_messages) {
                     apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
                 }
             }
