@@ -43,10 +43,15 @@ fn supported() -> bool {
 /// a `yt-dlp` that resolves every page to a fixed stream and logs its runs,
 /// and a Deno that only exits.
 fn release_folder(root: &Path, log: &Path) -> PathBuf {
+    release_folder_with(root, log, "echo 2026.12.15")
+}
+
+/// [`release_folder`] whose `yt-dlp --version` runs `version` instead.
+fn release_folder_with(root: &Path, log: &Path, version: &str) -> PathBuf {
     let dir = root.join("release");
     fs::create_dir_all(&dir).unwrap();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--version*) echo 2026.12.15; exit 0;; esac\nprintf '{{\"title\":\"Managed fixture\",\"duration\":120,\"is_live\":false,\"url\":\"http://127.0.0.1:9/managed.mp4\"}}'\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--version*) {version}; exit 0;; *--flat-playlist*) echo '{{\"entries\":[{{\"id\":\"fixture0001\",\"title\":\"First\"}}]}}'; exit 0;; esac\nprintf '{{\"title\":\"Managed fixture\",\"duration\":120,\"is_live\":false,\"url\":\"http://127.0.0.1:9/managed.mp4\"}}'\n",
         log.display()
     );
     let spec = ToolSpec::yt_dlp().expect("yt-dlp release");
@@ -244,6 +249,40 @@ fn the_first_open_waits_for_the_first_install_and_then_plays() {
 }
 
 #[test]
+fn the_first_open_waits_for_the_yt_dlp_warm_up() {
+    // The first `--version` of a fresh copy takes seconds on macOS; the open
+    // must not pay that wait on top of its own run (#1250).
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-warm-up-wait");
+    let log = root.path().join("runs.log");
+    let version = format!("sleep 1; echo warmed >> '{}'", log.display());
+    let mut resolver = fresh_profile(
+        &root.path().join("data"),
+        Arc::new(DirectoryRelease::new(release_folder_with(
+            root.path(),
+            &log,
+            &version,
+        ))),
+    );
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 21);
+    let done = settle(&mut resolver, Duration::from_secs(20)).expect("the open finishes");
+    assert!(done.outcome.is_ok(), "{:?}", done.outcome.err());
+    let runs = fs::read_to_string(&log).unwrap();
+    let runs: Vec<&str> = runs.lines().collect();
+    let warmed = runs.iter().position(|run| *run == "warmed");
+    let resolved = runs
+        .iter()
+        .position(|run| run.contains("--dump-single-json"));
+    assert!(
+        warmed.is_some() && resolved.is_some() && warmed < resolved,
+        "the open resolved before the warm-up finished: {runs:?}"
+    );
+}
+
+#[test]
 fn a_failed_first_install_reports_the_missing_tool() {
     host_without_yt_dlp();
     if !supported() {
@@ -302,4 +341,48 @@ fn a_canceled_wait_never_starts_a_run() {
         !runs.contains("--dump-single-json"),
         "a canceled open never resolves: {runs}"
     );
+}
+
+#[test]
+fn playlist_open_waits_for_managed_tools_and_then_expands_before_stream_resolution() {
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-first-playlist");
+    let log = root.path().join("runs.log");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut resolver = fresh_profile(
+        &root.path().join("data"),
+        Arc::new(GatedRelease {
+            inner: DirectoryRelease::new(release_folder(root.path(), &log)),
+            gate: Arc::clone(&gate),
+        }),
+    );
+    let page = "https://music.youtube.com/playlist?list=PLfixture&si=discard";
+    resolver.start_when_ready(page.to_owned(), None, 42);
+    assert!(resolver.is_resolving());
+    assert!(resolver.poll().is_none());
+    assert!(resolver.take_playlist().is_none());
+    assert!(!log.exists());
+
+    open_gate(&gate);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let playlist = loop {
+        assert!(resolver.poll().is_none(), "page is not a playable stream");
+        if let Some(playlist) = resolver.take_playlist() {
+            break playlist.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(playlist.entries[0].title.as_deref(), Some("First"));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("--flat-playlist"));
+    assert!(!calls.contains("si=discard"));
+    let video = playlist.entries[0].url.clone();
+    resolver.start_when_ready(video.clone(), None, 42);
+    let done = settle(&mut resolver, Duration::from_secs(10)).unwrap();
+    assert_eq!(done.original_url, video);
+    assert!(done.outcome.is_ok());
 }

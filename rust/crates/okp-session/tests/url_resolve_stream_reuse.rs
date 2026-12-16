@@ -245,3 +245,78 @@ fn a_private_session_neither_keeps_nor_reuses_streams() {
     assert_eq!(rig.runs(), 2);
     assert_eq!(rig.resolver.cached_streams(), 0);
 }
+
+#[test]
+fn a_fresh_stream_the_engine_is_refused_is_dropped_and_resolved_again_once_from_the_next_step() {
+    let mut rig = Rig::new();
+    let url = "https://youtu.be/Tai4Dh1suDY";
+    rig.open(url).outcome.expect("a fresh stream");
+    assert_eq!(rig.runs(), 1);
+    assert_eq!(rig.resolver.cached_streams(), 1);
+    assert!(
+        !rig.resolver.retry_after_engine_failure(url),
+        "a plain engine failure of a fresh stream is final"
+    );
+
+    // The host refused the media or audio URL when the engine opened it (#1273).
+    assert!(rig.resolver.retry_after_engine_refusal(url));
+    assert_eq!(
+        rig.resolver.cached_streams(),
+        0,
+        "the refused stream left the cache"
+    );
+    rig.open(url).outcome.expect("resolved again");
+    assert_eq!(rig.runs(), 2, "a fresh yt-dlp run, not the refused stream");
+    assert!(
+        rig.calls()[1].contains("--extractor-args"),
+        "the retry starts at the next step: {:?}",
+        rig.calls()
+    );
+
+    // At most one re-resolve per refusal: a refusal of the retried stream is final.
+    assert!(!rig.resolver.retry_after_engine_refusal(url));
+    assert!(
+        !rig.resolver
+            .retry_after_engine_refusal("https://youtu.be/aaaaaaaaaaa"),
+        "another page is not this open's"
+    );
+}
+
+#[test]
+fn a_kept_stream_the_engine_is_refused_resolves_afresh_once_per_open() {
+    let mut rig = Rig::new();
+    let url = "https://youtu.be/Tai4Dh1suDY";
+    rig.open(url).outcome.expect("resolves");
+    rig.open(url).outcome.expect("reopen from the kept stream");
+    assert_eq!(rig.runs(), 1);
+
+    // The kept stream was refused: drop it and resolve from the first step.
+    assert!(rig.resolver.retry_after_engine_refusal(url));
+    assert_eq!(rig.resolver.cached_streams(), 0);
+    rig.open(url).outcome.expect("fresh stream");
+    assert_eq!(rig.runs(), 2);
+    assert!(!rig.calls()[1].contains("--extractor-args"));
+
+    // That fresh stream refused too: the open's one re-resolve is spent.
+    assert!(!rig.resolver.retry_after_engine_refusal(url));
+    assert!(!rig.resolver.retry_after_engine_failure(url));
+    assert_eq!(rig.runs(), 2, "no loop of re-resolves");
+}
+
+#[test]
+fn a_refusal_retry_does_not_outlive_another_open() {
+    let mut rig = Rig::new();
+    let url = "https://youtu.be/Tai4Dh1suDY";
+    rig.open(url).outcome.expect("resolves");
+    assert!(rig.resolver.retry_after_engine_refusal(url));
+    rig.open(url).outcome.expect("resolved again");
+    assert!(!rig.resolver.retry_after_engine_refusal(url));
+
+    // A new open by the user gets its own retry again.
+    rig.open("https://youtu.be/aaaaaaaaaaa")
+        .outcome
+        .expect("other page");
+    rig.resolver.cancel();
+    rig.open(url).outcome.expect("reopened");
+    assert!(rig.resolver.retry_after_engine_refusal(url));
+}

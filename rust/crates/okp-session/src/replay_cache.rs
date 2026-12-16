@@ -508,7 +508,8 @@ impl SessionReplayCache {
         self.acquire(source_url, format_selector)
     }
 
-    pub(crate) fn can_replay(&mut self, url: &str, format_selector: Option<&str>) -> bool {
+    /// Whether a saved copy of `url` would play instead of a fresh resolve.
+    pub fn can_replay(&mut self, url: &str, format_selector: Option<&str>) -> bool {
         self.enabled
             && !self.private_session
             && self.open_cache().is_some()

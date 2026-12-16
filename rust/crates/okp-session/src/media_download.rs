@@ -604,7 +604,7 @@ fn spawn_grouped(
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = okp_core::process_spawn::spawn(command).map_err(|error| {
         if matches!(
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied

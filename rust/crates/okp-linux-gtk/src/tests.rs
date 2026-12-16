@@ -4,6 +4,10 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod stream_refusal;
+mod youtube_playlist;
+mod ytdlp_error;
+
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
 }
@@ -375,6 +379,55 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
         gdk::Key::Return,
         gdk::ModifierType::empty()
     ));
+}
+
+#[test]
+fn bare_x_closes_media_with_lock_masks_ignored() {
+    let root = unique_temp_dir("okp-close-media-key");
+    let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    for (key, modifiers) in [
+        (gdk::Key::x, gdk::ModifierType::empty()),
+        (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
+        // Caps Lock reports the upper-case keyval with no Shift held.
+        (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(
+            keyboard_action_for_event(&settings, key, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "{key:?} with {modifiers:?}"
+        );
+    }
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
+        assert_ne!(
+            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "x with {modifiers:?} is not Close Media"
+        );
+    }
+}
+
+#[test]
+fn keyboard_traces_name_the_focused_control_by_its_own_class() {
+    // The pin keeps focus after the always-on-top click (#1233): the trace names it.
+    assert_eq!(
+        focus_label(
+            "GtkButton",
+            [
+                "flat",
+                "image-button",
+                "okp-player-window-control",
+                "okp-player-window-pin",
+                "is-selected",
+            ],
+        ),
+        "okp-player-window-pin"
+    );
+    assert_eq!(
+        focus_label("GtkMenuButton", ["popup", "okp-osc-speed"]),
+        "okp-osc-speed"
+    );
+    assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
+    assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
 }
 
 #[test]
@@ -2010,7 +2063,8 @@ fn mpris_tracklist_metadata_uses_current_track_id() {
         ..PlayerState::default()
     };
 
-    let tracks = mpris_tracklist_from_state(&state, Some(42_000_000));
+    let (tracks, current) = mpris_tracklist_from_state(&state, Some(42_000_000));
+    assert_eq!(current, Some(tracks[1].id.clone()));
 
     assert_eq!(tracks.len(), 3);
     assert_eq!(tracks[1].title, "Episode Two Curated");
@@ -2113,6 +2167,69 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
         ..previous.clone()
     };
     assert_eq!(mpris_seeked_position(&previous, &different_media), None);
+}
+
+#[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
+fn mpris_track_transition_ignores_a_renumbered_tracklist_id_for_the_same_source() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t3_abc").unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    // An item inserted above the playing one: same source, new index-based id.
+    let mut renumbered = MprisSnapshot {
+        position_us: 95_200_000,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t4_abc").unwrap(),
+        ..previous.clone()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut renumbered),
+        None
+    );
+    assert_eq!(renumbered.position_us, 95_200_000);
+}
+
+#[test]
+fn mpris_track_transition_resets_when_a_new_source_of_the_same_page_loads() {
+    // A repeated entry of the same video: same URI, but another source loaded.
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        source_generation: 5,
+        ..previous.clone()
+    };
+    assert_eq!(mpris_track_transition_seek(&previous, &mut next), Some(0));
+    assert_eq!(next.position_us, 0);
 }
 
 #[test]
@@ -3411,7 +3528,7 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
 
 #[test]
 fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
-    use okp_core::managed_tools::{ManagedToolsSetting, ToolSpec};
+    use okp_core::managed_tools::{ManagedToolsSetting, Packaging, ToolSpec};
     use std::os::unix::fs::PermissionsExt;
 
     // The Open URL smoke exercises window startup with a fresh data home.
@@ -3422,16 +3539,35 @@ fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
     let release = root.path().join("release");
     fs::create_dir_all(&release).unwrap();
     let script = b"#!/bin/sh\necho 2026.12.15\n";
+    // Packed as this platform's release ships it: on Linux the unpacked
+    // ("onedir") build in a zip (#1250).
+    let asset = match spec.packaging {
+        Packaging::ZipDir { entry } => {
+            use std::io::Write;
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            writer
+                .start_file(
+                    entry,
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+                )
+                .unwrap();
+            writer.write_all(script).unwrap();
+            writer.finish().unwrap();
+            buffer.into_inner()
+        }
+        _ => script.to_vec(),
+    };
     fs::write(
         release.join("SHA2-256SUMS"),
         format!(
             "{}  {}\n",
-            okp_core::sha256sums::sha256_hex(script),
+            okp_core::sha256sums::sha256_hex(&asset),
             spec.asset
         ),
     )
     .unwrap();
-    fs::write(release.join(spec.asset), script).unwrap();
+    fs::write(release.join(spec.asset), &asset).unwrap();
 
     // Off: discovery stays on PATH, nothing is installed (the negative control).
     let off_home = root.path().join("off");
@@ -3447,7 +3583,10 @@ fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
         &ManagedToolsSetting::Directory(release),
         Some(data_home.clone()),
     );
-    let expected = data_home.join("ok-player/tools/yt-dlp/yt-dlp");
+    let expected = match spec.packaging {
+        Packaging::ZipDir { entry } => data_home.join("ok-player/tools/yt-dlp/current").join(entry),
+        _ => data_home.join("ok-player/tools/yt-dlp/yt-dlp"),
+    };
     assert_eq!(resolver.managed_executable(), Some(expected.as_path()));
     resolver.wait_for_managed_update();
     assert_eq!(resolver.discover(), Some(expected.clone()));

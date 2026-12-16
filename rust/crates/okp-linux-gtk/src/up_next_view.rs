@@ -123,13 +123,15 @@ pub(crate) fn up_next_entries(snapshot: &SidePanelSnapshot) -> Vec<UpNextEntry> 
             )
         })
     });
-    let queue = QueueView::project(
-        &snapshot.playlist,
-        current_index,
-        snapshot.queue_next,
-        snapshot.current_title.as_deref(),
-        false,
-    );
+    let queue = snapshot.titled_queue.clone().unwrap_or_else(|| {
+        QueueView::project(
+            &snapshot.playlist,
+            current_index,
+            snapshot.queue_next,
+            snapshot.current_title.as_deref(),
+            false,
+        )
+    });
     let mut entries = Vec::with_capacity(queue.rows.len() + 2);
     let pinned = queue
         .current_index

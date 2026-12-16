@@ -634,6 +634,38 @@ fn an_end_while_an_open_is_read_waits_for_what_it_plays() {
 }
 
 #[test]
+fn play_next_after_a_repeated_current_plays_the_new_item_next() {
+    let (mut playlist, current) = playing_local(vec![
+        local("/media/current.mkv"),
+        local("/media/other.mkv"),
+        local("/media/current.mkv"),
+        local("/media/last.mkv"),
+    ]);
+    let repeat = playlist.jump(2).expect("the repeated row");
+    playlist.opened(repeat, OpenOutcome::Opened);
+    assert_eq!(playlist.list.current_index(), Some(2));
+
+    let added = local("/media/added.mkv");
+    assert_eq!(
+        queue(
+            &mut playlist,
+            Some(&current),
+            vec![added.clone()],
+            QueueMode::PlayNext
+        ),
+        applied()
+    );
+    assert_eq!(playlist.list.current_index(), Some(2));
+
+    playlist.end_of_file();
+    let steps = playlist.poll(Some(&current));
+    let [Background::Open(next)] = steps.as_slice() else {
+        panic!("expected an advance, got {steps:?}")
+    };
+    assert_eq!(next.item(), &added);
+}
+
+#[test]
 fn queue_outcomes_say_why_nothing_was_queued() {
     let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
     assert_eq!(

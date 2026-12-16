@@ -241,13 +241,13 @@ pub(crate) fn update_mpris_snapshot(
     state: &PlayerState,
     playback: Option<PlaybackState>,
 ) {
-    let next = mpris_snapshot_from_state(state, playback);
+    let mut next = mpris_snapshot_from_state(state, playback);
     let (invalidated, tracklist_invalidated, tracklist_replaced, seeked_position) =
         if let Ok(mut snapshot) = snapshot.lock() {
             let invalidated = mpris_invalidated_properties(&snapshot, &next);
             let tracklist_invalidated = mpris_tracklist_invalidated_properties(&snapshot, &next);
             let tracklist_replaced = mpris_tracklist_replaced_signal(&snapshot, &next);
-            let seeked_position = mpris_seeked_position(&snapshot, &next);
+            let seeked_position = mpris_track_transition_seek(&snapshot, &mut next);
             *snapshot = next;
             (
                 invalidated,
@@ -362,6 +362,25 @@ pub(crate) fn mpris_invalidated_properties(
     properties
 }
 
+/// Reset the reported position to 0 when another source starts, so a
+/// controller never shows the previous track's last position on the new one.
+/// Keyed on the media identity (source generation and URI), not the tracklist
+/// id: an Up Next edit above the playing item renumbers its id mid-track and
+/// must not report `Seeked(0)` (#1242).
+pub(crate) fn mpris_track_transition_seek(
+    previous: &MprisSnapshot,
+    next: &mut MprisSnapshot,
+) -> Option<i64> {
+    let track_changed = previous.has_media
+        && next.has_media
+        && (previous.source_generation != next.source_generation || previous.uri != next.uri);
+    if track_changed {
+        next.position_us = 0;
+        return Some(0);
+    }
+    mpris_seeked_position(previous, next)
+}
+
 pub(crate) fn mpris_seeked_position(previous: &MprisSnapshot, next: &MprisSnapshot) -> Option<i64> {
     let same_media = previous.has_media
         && next.has_media
@@ -414,16 +433,7 @@ pub(crate) fn mpris_snapshot_from_state(
         .duration
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         .map(secs_to_mpris_us);
-    let tracklist = mpris_tracklist_from_state(state, duration_us);
-    let current_track_id = tracklist
-        .iter()
-        .find(|track| {
-            track
-                .uri
-                .as_ref()
-                .is_some_and(|track_uri| uri.as_ref() == Some(track_uri))
-        })
-        .map(|track| track.id.clone());
+    let (tracklist, current_track_id) = mpris_tracklist_from_state(state, duration_us);
     let track_id = current_track_id.clone().unwrap_or_else(mpris_track_id);
 
     MprisSnapshot {
@@ -441,6 +451,7 @@ pub(crate) fn mpris_snapshot_from_state(
         shuffle: state.playlist.list().shuffle(),
         can_go_next: state.playlist.list().len() > 1,
         can_go_previous: state.playlist.list().len() > 1,
+        source_generation: state.source_generation,
         track_id,
         title,
         uri,
@@ -453,15 +464,23 @@ pub(crate) fn mpris_snapshot_from_state(
 pub(crate) fn mpris_tracklist_from_state(
     state: &PlayerState,
     current_duration_us: Option<i64>,
-) -> Vec<MprisTrack> {
+) -> (Vec<MprisTrack>, Option<OwnedObjectPath>) {
     let items = mpris_tracklist_items_from_state(state);
-    if items.is_empty() {
-        return Vec::new();
-    }
-
-    let current_index = mpris_current_tracklist_index(state, &items).unwrap_or(0);
-    let (start, end) = mpris_tracklist_window(items.len(), current_index);
-    items
+    let current_index = mpris_current_tracklist_index(state, &items);
+    // Preserve the whole bounded flat playlist for remote controllers.
+    // Large local queues still use the normal moving window.
+    let (start, end) = if state.playlist.has_entry_titles()
+        && items.len() <= okp_core::url_resolver::youtube_playlist::MAX_ENTRIES
+        && items
+            .iter()
+            .all(|item| matches!(item, PlaylistItem::Url(_)))
+    {
+        (0, items.len())
+    } else {
+        mpris_tracklist_window(items.len(), current_index.unwrap_or(0))
+    };
+    let mut current_track_id = None;
+    let tracks = items
         .iter()
         .enumerate()
         .skip(start)
@@ -469,7 +488,10 @@ pub(crate) fn mpris_tracklist_from_state(
         .map(|(index, item)| {
             let id = mpris_tracklist_id_for_item(index, item);
             let uri = mpris_playlist_item_uri(item);
-            let is_current = index == current_index;
+            let is_current = Some(index) == current_index;
+            if is_current {
+                current_track_id = Some(id.clone());
+            }
             MprisTrack {
                 id,
                 title: playlist_item_title(state, item),
@@ -478,7 +500,8 @@ pub(crate) fn mpris_tracklist_from_state(
                 art_url: mpris_playlist_item_art_url(item),
             }
         })
-        .collect()
+        .collect();
+    (tracks, current_track_id)
 }
 
 pub(crate) fn mpris_tracklist_items_from_state(state: &PlayerState) -> Vec<PlaylistItem> {
@@ -501,9 +524,17 @@ pub(crate) fn mpris_current_tracklist_index(
     state: &PlayerState,
     items: &[PlaylistItem],
 ) -> Option<usize> {
-    items.iter().position(|item| {
+    // A playlist can contain the same video more than once. The queue
+    // cursor disambiguates the occurrences, including after a jump.
+    let matches = |item: &PlaylistItem| {
         item.is_current(state.current_file.as_deref(), state.current_url.as_deref())
-    })
+    };
+    state
+        .playlist
+        .list()
+        .current_index()
+        .filter(|&index| items.get(index).is_some_and(matches))
+        .or_else(|| items.iter().position(matches))
 }
 
 pub(crate) fn mpris_tracklist_window(len: usize, current_index: usize) -> (usize, usize) {
@@ -586,7 +617,10 @@ pub(crate) fn mpris_title_uri_and_art(
 
     if let Some(url) = state.current_url.as_ref() {
         return (
-            url.to_owned(),
+            state
+                .playlist
+                .entry_title(&PlaylistItem::Url(url.clone()))
+                .unwrap_or_else(|| url.to_owned()),
             Some(url.to_owned()),
             mpris_app_icon_art_url(),
         );
