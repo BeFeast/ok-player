@@ -131,6 +131,7 @@ mod track_popovers;
 mod up_next_view;
 mod updates;
 mod vaapi_probe;
+mod video_redraw;
 mod window;
 mod window_frame;
 pub(crate) use about::*;
@@ -419,6 +420,8 @@ struct PlayerState {
     render_target_size: Option<okp_mpv::RenderTargetSize>,
     native_video_plane: Option<Arc<NativeVideoPlane>>,
     native_render_loop: Option<NativeRenderLoop>,
+    /// Demand-driven redraw of the GtkGLArea / software video area (#1277).
+    video_redraw: Option<video_redraw::VideoRedrawSignal>,
     presentation_recorder: Option<Arc<PresentationRecorder>>,
     presentation_exercise: Option<okp_core::presentation_evidence::PresentationExercise>,
     video_transform: VideoGeometry,

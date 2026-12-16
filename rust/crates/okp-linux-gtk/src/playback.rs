@@ -315,9 +315,11 @@ fn present_screenshot_event(
     match event {
         ScreenshotEvent::CaptureDispatched { .. } => {
             // `vo=libmpv` completes a paused capture only once a frame is rendered.
-            if let Some(render_loop) = state.borrow().native_render_loop.as_ref() {
+            let state = state.borrow();
+            if let Some(render_loop) = state.native_render_loop.as_ref() {
                 render_loop.render_for_screenshot();
             }
+            crate::mpv_bridge::request_video_redraw(&state);
         }
         ScreenshotEvent::Saved { .. } => {
             let path = event.file_path().unwrap_or_default();
@@ -395,6 +397,7 @@ fn dispatch_screenshot_capture(
             if let Some(render_loop) = state.native_render_loop.as_ref() {
                 render_loop.render_for_screenshot();
             }
+            crate::mpv_bridge::request_video_redraw(&state);
         }
         Err(error) => {
             screenshots::remove_temporary_capture(&target.temp_path);

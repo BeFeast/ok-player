@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::video_redraw::{
+    VideoRedrawEdges, VideoRedrawSignal, VideoRedrawTarget, video_redraw_trampoline,
+};
 #[cfg(target_os = "linux")]
 use gtk::glib::translate::ToGlibPtr;
 use okp_core::playback_failure::PlaybackFailureDiagnostic;
@@ -266,9 +269,9 @@ impl NativeRenderLoop {
     }
 
     pub(crate) fn render_for_screenshot(&self) {
-        // The native Wayland path is callback-driven, unlike GtkGLArea's 16 ms
-        // tick. A paused video may otherwise have no render after mpv accepts
-        // screenshot-to-file, starving the capture of the current libmpv frame.
+        // The video paths are callback-driven. A paused video may otherwise have
+        // no render after mpv accepts screenshot-to-file, starving the capture
+        // of the current libmpv frame.
         self.request_render();
     }
 
@@ -1130,6 +1133,13 @@ fn connect_gtk_mpv(
             eprintln!("Failed to create mpv render context: {error}");
             return;
         }
+        let redraw = VideoRedrawSignal::new(area, VideoRedrawTarget::GlArea);
+        if let Err(error) = install_video_redraw_callback(&mut mpv, &redraw) {
+            eprintln!("Failed to install the mpv render update callback: {error}");
+            mpv.destroy_render_context();
+            return;
+        }
+        realize_state.borrow_mut().video_redraw = Some(redraw);
         if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
             eprintln!("mpv render context initialized before source load");
         }
@@ -1252,16 +1262,16 @@ fn connect_gtk_mpv(
     video_area.connect_unrealize(move |area| {
         finish_gtk_timing(&unrealize_state, &timing, &after_paint);
         area.make_current();
-        if let Some(mpv) = unrealize_state.borrow_mut().mpv.as_mut() {
+        let mut state = unrealize_state.borrow_mut();
+        if let Some(redraw) = state.video_redraw.take() {
+            redraw.disable();
+        }
+        if let Some(mpv) = state.mpv.as_mut() {
             mpv.destroy_render_context();
         }
     });
-
-    let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_render();
-        glib::ControlFlow::Continue
-    });
+    // No fixed-rate tick: libmpv's update callback, playback edges and GTK's own
+    // resize handling request every render (#1277).
 }
 
 fn finish_gtk_timing(
@@ -1295,7 +1305,7 @@ fn connect_software_mpv(
     launch_delivery: LaunchDeliveryGate,
 ) {
     let realize_state = Rc::clone(&state);
-    video_area.connect_realize(move |_| {
+    video_area.connect_realize(move |area| {
         let Some(mut mpv) = create_configured_mpv(&realize_state) else {
             fail_software_renderer(
                 &realize_state,
@@ -1311,6 +1321,16 @@ fn connect_software_mpv(
             );
             return;
         }
+        let redraw = VideoRedrawSignal::new(area, VideoRedrawTarget::DrawingArea);
+        if let Err(error) = install_video_redraw_callback(&mut mpv, &redraw) {
+            mpv.destroy_render_context();
+            fail_software_renderer(
+                &realize_state,
+                format!("libmpv software render update callback failed: {error}"),
+            );
+            return;
+        }
+        realize_state.borrow_mut().video_redraw = Some(redraw);
         let format = okp_mpv::software_render_format();
         if realize_state.borrow().renderer_mode == LinuxRendererMode::FlatpakSoftwareNoDri {
             eprintln!(
@@ -1400,16 +1420,39 @@ fn connect_software_mpv(
 
     let unrealize_state = Rc::clone(&state);
     video_area.connect_unrealize(move |_| {
-        if let Some(mpv) = unrealize_state.borrow_mut().mpv.as_mut() {
+        let mut state = unrealize_state.borrow_mut();
+        if let Some(redraw) = state.video_redraw.take() {
+            redraw.disable();
+        }
+        if let Some(mpv) = state.mpv.as_mut() {
             mpv.destroy_render_context();
         }
     });
+    // No fixed-rate tick: see connect_gtk_mpv (#1277).
+}
 
-    let tick_area = video_area.clone();
-    glib::timeout_add_local(Duration::from_millis(16), move || {
-        tick_area.queue_draw();
-        glib::ControlFlow::Continue
-    });
+/// Route libmpv's render update callback to a coalesced main-thread redraw.
+/// libmpv calls it once on installation, which paints the first frame.
+fn install_video_redraw_callback(
+    mpv: &mut Mpv,
+    redraw: &VideoRedrawSignal,
+) -> Result<(), okp_mpv::MpvError> {
+    // SAFETY: the context is a leaked strong reference that outlives the engine,
+    // and the trampoline only schedules main-thread work.
+    unsafe {
+        mpv.set_render_update_callback(
+            Some(video_redraw_trampoline),
+            redraw.leak_callback_context(),
+        )
+    }
+}
+
+/// Ask the GtkGLArea / software video area for one fresh render. A no-op on the
+/// native Wayland path, which has its own render loop.
+pub(crate) fn request_video_redraw(state: &PlayerState) {
+    if let Some(redraw) = state.video_redraw.as_ref() {
+        redraw.request();
+    }
 }
 
 pub(crate) fn fail_software_renderer(state: &Rc<RefCell<PlayerState>>, detail: impl Into<String>) {
@@ -1799,6 +1842,8 @@ pub(crate) fn connect_state_poll(
     // edge instead of a state.
     let playing_media = Cell::new(false);
     let last_poll_started = Cell::new(None);
+    // Edges libmpv does not announce through its update callback (#1277).
+    let mut redraw_edges = VideoRedrawEdges::default();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         let recorder = state.borrow().presentation_recorder.clone();
         let started_ns = recorder.as_ref().map(|recorder| {
@@ -1879,6 +1924,10 @@ pub(crate) fn connect_state_poll(
         // edge out of playback rather than on every idle poll, so a window the user resizes
         // while already idle is left alone.
         let left_playback = playing_media.replace(has_media) && !has_media;
+        let paused = playback.is_some_and(|playback| playback.paused);
+        if redraw_edges.observe(has_media, paused) {
+            request_video_redraw(&state.borrow());
+        }
         // Compact mode auto-exits later in this same poll, so a restore deferred for it is
         // retried on the polls that follow rather than being lost with the edge that raised it.
         let restore_still_pending = !has_media && state.borrow().pre_playback_geometry.is_pending();

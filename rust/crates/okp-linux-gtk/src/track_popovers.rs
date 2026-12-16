@@ -2429,6 +2429,11 @@ pub(crate) fn drain_mpv_events(
             }
             MpvEvent::VideoReconfig { video_dimensions } => {
                 auto_fit_dimensions = auto_fit_dimensions.or(video_dimensions);
+                // libmpv also reports a reconfig after it tears the video output down
+                // (close media, end of a video), and its render update callback stays
+                // silent then: repaint once so the area clears instead of keeping the
+                // last frame (#1277).
+                crate::mpv_bridge::request_video_redraw(&state.borrow());
             }
             MpvEvent::EndFile {
                 reason,
