@@ -420,12 +420,13 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
         .tempdir_in(root)?;
     let executable = detached.path().join("okp-updater");
     std::fs::copy(command.get_program(), &executable)?;
-    let child = Command::new(executable)
+    let mut child_command = Command::new(executable);
+    child_command
         .args(command.get_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let child = okp_core::process_spawn::spawn(&mut child_command)?;
     // spawn returns after exec, so Linux retains the open inode.
     drop(detached);
     Ok(child)
@@ -569,7 +570,8 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         let original = tempfile::tempdir().unwrap();
         let managed = tempfile::tempdir().unwrap();
         let helper = original.path().join("okp-updater");
-        std::fs::copy("/bin/sh", &helper).unwrap();
+        // Symlink instead of copy so no write descriptor is open while other test threads fork.
+        std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
         let mut command = Command::new(helper);
         command.args(["-c", r#"read -r message; printf '%s' "$message""#]);
         let mut child = spawn_detached(&command, managed.path()).unwrap();
