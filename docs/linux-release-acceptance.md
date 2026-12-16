@@ -204,6 +204,20 @@ changed result; compositor configure sizes are observations only and never feed 
 session. X11 also applies the core's opposite-edge position delta. Wayland cannot position a normal
 toplevel, so it uses the closest stable size-only anchor and leaves placement safety to Mutter.
 
+On Wayland an ordinary drag belongs to the compositor, and Mutter ends that grab with a configure
+that still says `resizing`. GDK keeps applying a `resizing` configure until the compositor sends
+another one, so a client-sized Shift drag after it would stall until something like a focus change
+(issue #1166). `okp_core::resize_authority` decides when the app pins the toplevel instead: a
+non-resizable GDK toplevel advertises `min == max == requested size`, which GDK applies even over
+the stale configure. The pin stays after the drag until the next toplevel state change (focus,
+maximize, fullscreen, tiling) brings a fresh configure. Releasing it earlier would snap the window
+back. While the pin is held, ordinary grip drags are client-sized too (top-left origin fixed), and
+Mutter's own resize and maximize shortcuts are refused because the window reports a fixed size.
+App maximize and fullscreen still work and end the hold. Shift pressed after the compositor took
+an ordinary drag never reaches the app, so that drag finishes unlocked. The live check is
+ordinary → Shift → ordinary from the lower-right corner without refocusing, shrinking and
+expanding, then maximize/restore.
+
 Continuous, non-jittering resize and a stable aspect ratio within a small rounding tolerance are a
 `gnome-wayland-operator` row and cannot be proven under Xvfb. The operator confirms, in a real
 GNOME/Wayland session, that a Shift-drag from every edge/corner follows the pointer monotonically,
