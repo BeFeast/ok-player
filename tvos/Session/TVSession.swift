@@ -1,0 +1,241 @@
+import Foundation
+import Observation
+
+struct TVItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let kind: String
+    let folder: Bool
+    let collection: String?
+}
+
+struct TVReply: Decodable {
+    var error: String?
+    var expired: Bool?
+    var accessDenied: Bool?
+    var code: String?
+    var user: String?
+    var verifiedLAN: Bool?
+    var libraries: [TVItem]?
+    var entries: [TVItem]?
+    var nextOffset: Int?
+    var server: String?
+    var credential: String?
+}
+
+/// Only presentation lives here. The production Jellyfin client owns network
+/// access, policy, pairing, navigation grants and response validation.
+@MainActor @Observable
+final class TVSession {
+    typealias Send = ([String: Any]) async -> TVReply
+
+    private let send: Send
+    private let store: TVStore
+    private let waitForPoll: () async throws -> Void
+    private var epoch = 0
+    private var privateLibraries: [String] = []
+    private(set) var started = false
+    private(set) var user: String?
+    private(set) var verifiedLAN = false
+    private(set) var code: String?
+    private(set) var status: String?
+    private(set) var error: String?
+    private(set) var warning: String?
+    private(set) var saved = false
+    private(set) var libraries: [TVItem] = []
+    private(set) var path: [TVItem] = []
+    private(set) var entries: [TVItem] = []
+    private(set) var nextOffset: Int?
+    var address: String
+    var allowHTTP = false
+
+    init(store: TVStore, address: String = "",
+         waitForPoll: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(5)) },
+         send: @escaping Send) {
+        self.store = store
+        self.address = address
+        self.waitForPoll = waitForPoll
+        self.send = send
+    }
+
+    func start() async {
+        guard !started else { return }
+        started = true
+        do {
+            guard let grant = try store.load() else { return }
+            saved = true
+            address = grant.server
+            privateLibraries = grant.privateLibraries
+            let current = begin("Checking server and account…")
+            var request: [String: Any] = [
+                "action": "restore", "server": grant.server, "credential": grant.credential,
+            ]
+            if let route = grant.route { request["route"] = route }
+            let reply = await send(request)
+            guard accept(reply, current) else { return }
+            await signedIn(reply, remember: false)
+        } catch {
+            self.error = "Could not read the secure sign-in. Retry or use Quick Connect."
+        }
+    }
+
+    func retry() async {
+        let current = begin("Reconnecting…")
+        _ = await send(["action": "disconnect"])
+        guard current == epoch else { return }
+        clearAccount()
+        status = nil
+        started = false
+        await start()
+    }
+
+    func pair() async {
+        let current = begin("Requesting a code…")
+        var reply = await send(["action": "connect", "server": address, "allow_lan_http": allowHTTP])
+        for _ in 0..<36 {
+            guard accept(reply, current) else { return }
+            if reply.user != nil {
+                code = nil
+                await signedIn(reply, remember: true)
+                return
+            }
+            guard let digits = reply.code else { break }
+            code = digits
+            status = "Waiting for approval…"
+            do { try await waitForPoll() } catch { break }
+            guard current == epoch else { return }
+            reply = await send(["action": "poll"])
+        }
+        guard current == epoch else { return }
+        if reply.user != nil {
+            code = nil
+            await signedIn(reply, remember: true)
+            return
+        }
+        await signOut()
+        error = "Quick Connect timed out. Request another code."
+    }
+
+    func signOut() async {
+        let current = begin("Signing out…")
+        clearAccount()
+        do {
+            try store.save(nil)
+            saved = false
+        } catch {
+            warning = "Could not remove the saved account from Keychain."
+        }
+        _ = await send(["action": "logout"])
+        guard current == epoch else { return }
+        status = nil
+    }
+
+    private func clearAccount() {
+        user = nil
+        verifiedLAN = false
+        code = nil
+        warning = nil
+        libraries = []
+        path = []
+        entries = []
+        nextOffset = nil
+    }
+
+    private func signedIn(_ reply: TVReply, remember: Bool) async {
+        guard let name = reply.user else {
+            status = nil
+            error = "Jellyfin did not provide a user."
+            return
+        }
+        user = name
+        verifiedLAN = reply.verifiedLAN == true
+        await refresh(remember: remember)
+    }
+
+    func refresh(remember: Bool = false) async {
+        let current = begin("Loading libraries…")
+        let selected = path.first?.id
+        libraries = []
+        path = []
+        entries = []
+        nextOffset = nil
+        let result = await send([
+            "action": "visibility", "private_libraries": privateLibraries,
+            "show_adult": false, "libraries": true,
+        ])
+        guard accept(result, current) else { return }
+        guard let roots = result.libraries else {
+            error = "Jellyfin did not return a library list."
+            return
+        }
+        if remember && !address.lowercased().hasPrefix("http://") {
+            status = "Saving this account…"
+            let grant = await send(["action": "credential"])
+            guard current == epoch else { return }
+            do {
+                guard let origin = grant.server, let data = grant.credential else { throw TVFailure.storage }
+                try store.save(TVGrant(server: origin, credential: data, privateLibraries: privateLibraries))
+                saved = true
+            } catch {
+                warning = "Could not save this connection. Sign in again next time."
+            }
+            status = nil
+        }
+        libraries = roots
+        if let root = roots.first(where: { $0.id == selected }) ?? roots.first {
+            await open([root])
+        }
+    }
+
+    func open(_ destination: [TVItem], offset: Int = 0) async {
+        guard let root = destination.first, let parent = destination.last,
+              libraries.contains(root), parent.folder else { return }
+        let current = begin("Loading \(parent.title)…")
+        let music = root.collection?.lowercased() == "music"
+        path = destination
+        if offset == 0 { entries = [] }
+        nextOffset = nil
+        let reply = await send([
+            "action": "children", "root": root.id, "parent": parent.id,
+            "offset": offset, "music": music,
+        ])
+        guard accept(reply, current) else { return }
+        guard let page = reply.entries else {
+            error = "Jellyfin did not return the folder contents."
+            return
+        }
+        var seen = Set(entries.map(\.id))
+        entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
+        nextOffset = reply.nextOffset
+    }
+
+    private func begin(_ message: String) -> Int {
+        epoch &+= 1
+        error = nil
+        status = message
+        return epoch
+    }
+
+    private func accept(_ reply: TVReply, _ current: Int) -> Bool {
+        guard epoch == current else { return false }
+        status = nil
+        guard let message = reply.error else { return true }
+        code = nil
+        if reply.expired == true {
+            clearAccount()
+            do {
+                try store.save(nil)
+                saved = false
+            } catch {
+                warning = "Could not remove the expired connection."
+            }
+        } else if reply.accessDenied == true {
+            libraries = []
+            path = []
+            entries = []
+            nextOffset = nil
+        }
+        error = message
+        return false
+    }
+}

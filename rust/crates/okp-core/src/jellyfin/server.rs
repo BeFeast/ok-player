@@ -207,8 +207,13 @@ impl Server {
     }
 
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
+        let device = if cfg!(target_os = "tvos") {
+            "Apple TV"
+        } else {
+            "Desktop"
+        };
         let auth = format!(
-            r#"MediaBrowser Client="OK Player", Device="Desktop", DeviceId="{device_id}", Version="{}""#,
+            r#"MediaBrowser Client="OK Player", Device="{device}", DeviceId="{device_id}", Version="{}""#,
             env!("CARGO_PKG_VERSION")
         );
         HeaderValue::from_str(&auth).map_err(|_| Failure::InvalidRequest)

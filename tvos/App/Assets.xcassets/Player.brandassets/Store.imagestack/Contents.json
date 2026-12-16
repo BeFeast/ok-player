@@ -1,0 +1,17 @@
+{
+  "layers": [
+    {
+      "filename": "Play.imagestacklayer"
+    },
+    {
+      "filename": "Ticks.imagestacklayer"
+    },
+    {
+      "filename": "Background.imagestacklayer"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}
