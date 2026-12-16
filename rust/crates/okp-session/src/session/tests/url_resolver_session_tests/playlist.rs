@@ -384,6 +384,7 @@ esac"#,
         || calls.is_file() && fs::read_to_string(&calls).unwrap().contains("aaaaaaaaaa2")
     ));
     fs::write(tmp.path().join("release"), "").unwrap();
+    assert!(wait_for(|| session.test_queue_prefetch_ready()));
     let resolves_before = fs::read_to_string(&calls).unwrap().lines().count();
     session.dispatch(&Command::Playlist {
         action: PlaylistAction::Next {},
@@ -392,7 +393,7 @@ esac"#,
     let resolves_after = fs::read_to_string(&calls).unwrap().lines().count();
     assert_eq!(
         resolves_after, resolves_before,
-        "Next should adopt the in-flight queue prefetch"
+        "Next should adopt the resolved queue prefetch"
     );
 }
 
