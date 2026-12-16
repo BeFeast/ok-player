@@ -133,8 +133,17 @@ mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
 
 server_pid=""
 app_pid=""
+# The app prints its Save video steps on the same monotonic clock (save-video-timing=...),
+# so a failure shows whether the smoke's deadline or SIGTERM came before the destination.
+monotonic_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+timing() {
+  echo "smoke: $* monotonic_ms=$(monotonic_ms)" >>"$OUT_DIR/smoke-timing.txt"
+}
 stop_app() {
   [[ -n "$app_pid" ]] || return 0
+  timing "${LOG##*/}: SIGTERM"
   kill -TERM "$app_pid" 2>/dev/null || true
   for _ in $(seq 1 50); do
     kill -0 "$app_pid" 2>/dev/null || break
@@ -178,6 +187,7 @@ wait_for() { # timeout needle
 }
 
 fail() {
+  timing "deadline: $*"
   echo "$*" >>"$OUT_DIR/failures.txt"
 }
 
@@ -319,8 +329,9 @@ SMOKE
 then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
+  [[ -f "$OUT_DIR/smoke-timing.txt" ]] && { echo "--- smoke timing ---" >&2; cat "$OUT_DIR/smoke-timing.txt" >&2; }
   for log in save cancel; do
-    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'save-video|Save|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'save-video|Save|panic|rror|^signal [0-9]+:' "$OUT_DIR/$log.log" | tail -30 >&2; }
   done
   exit 1
 fi
