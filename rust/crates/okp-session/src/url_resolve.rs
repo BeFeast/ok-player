@@ -1904,7 +1904,10 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             resolver.prefetch_queue(Some(queued));
         }
         assert_eq!(resolver.queue_prefetch_url(), None);
-        assert!(!calls().contains(queued), "no second yt-dlp beside the open");
+        assert!(
+            !calls().contains(queued),
+            "no second yt-dlp beside the open"
+        );
 
         // Once the extractor is through, the next track is prefetched.
         fs::write(directory.path().join("proceed"), "").unwrap();
