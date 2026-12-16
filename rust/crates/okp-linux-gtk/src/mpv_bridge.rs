@@ -358,8 +358,16 @@ fn wayland_display_resource(_display: &gdk::Display) -> Option<NativeWaylandDisp
 fn start_event_pump_for_session(mpv: &mut Mpv) {
     let headless_fit_session = std::env::var_os("OKP_MAIN_WINDOW_FIT_ONLY")
         .is_some_and(|value| value == std::ffi::OsStr::new("1"));
+    // Headless smokes with no desktop audio service: libmpv's PipeWire device
+    // enumeration can then stall the engine core inside `pw_thread_loop_stop`, and the
+    // next synchronous property write on the UI thread waits with it (#1276).
+    let audio_devices_disabled = std::env::var_os("OKP_DISABLE_AUDIO_DEVICES")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"));
     if headless_fit_session {
         eprintln!("headless fit smoke: audio-device observation disabled");
+        mpv.start_event_pump_without_audio_devices();
+    } else if audio_devices_disabled {
+        eprintln!("audio-device observation disabled (OKP_DISABLE_AUDIO_DEVICES)");
         mpv.start_event_pump_without_audio_devices();
     } else {
         mpv.start_event_pump();

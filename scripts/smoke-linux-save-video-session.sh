@@ -126,6 +126,9 @@ export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export OKP_DISABLE_MPRIS=1
+# No desktop audio service here: listing PipeWire devices can stall the engine at
+# startup (#1276), and this smoke plays through the null audio output anyway.
+export OKP_DISABLE_AUDIO_DEVICES=1
 export OKP_SKIP_UPDATE_CHECK=1
 # These cases must discover the fixture (or no tool) on PATH, even after
 # another session installed a managed copy. Open URL tests first-run installation.
