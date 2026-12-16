@@ -1642,8 +1642,22 @@ impl ChromeVisibility {
     }
 
     fn show_now(&self) {
-        self.is_revealed.set(true);
+        if !self.is_revealed.replace(true) {
+            Self::report_revealed(true);
+        }
         self.set_all_revealed(true);
+    }
+
+    /// Trace each auto-hide edge at the moment the shell commits it.
+    ///
+    /// A harness cannot read this off the screen: under a software GL stack the
+    /// first fade can hold the main thread in shader compilation for seconds, so
+    /// a screenshot taken after a fixed delay still shows the last painted frame
+    /// with the OSC up (#1197). The line is printed before any of that work.
+    fn report_revealed(revealed: bool) {
+        if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+            eprintln!("interaction: chrome revealed={revealed}");
+        }
     }
 
     fn set_all_revealed(&self, revealed: bool) {
@@ -1715,7 +1729,9 @@ impl ChromeVisibility {
         let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
             hide_source.borrow_mut().take();
             if auto_hide_enabled.get() && pin_count.get() == 0 {
-                is_revealed.set(false);
+                if is_revealed.replace(false) {
+                    Self::report_revealed(false);
+                }
                 Self::apply_osc_visibility(
                     &revealer,
                     has_media.get(),
