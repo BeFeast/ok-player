@@ -43,10 +43,15 @@ fn supported() -> bool {
 /// a `yt-dlp` that resolves every page to a fixed stream and logs its runs,
 /// and a Deno that only exits.
 fn release_folder(root: &Path, log: &Path) -> PathBuf {
+    release_folder_with(root, log, "echo 2026.12.15")
+}
+
+/// [`release_folder`] whose `yt-dlp --version` runs `version` instead.
+fn release_folder_with(root: &Path, log: &Path, version: &str) -> PathBuf {
     let dir = root.join("release");
     fs::create_dir_all(&dir).unwrap();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--version*) echo 2026.12.15; exit 0;; *--flat-playlist*) echo '{{\"entries\":[{{\"id\":\"fixture0001\",\"title\":\"First\"}}]}}'; exit 0;; esac\nprintf '{{\"title\":\"Managed fixture\",\"duration\":120,\"is_live\":false,\"url\":\"http://127.0.0.1:9/managed.mp4\"}}'\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *--version*) {version}; exit 0;; *--flat-playlist*) echo '{{\"entries\":[{{\"id\":\"fixture0001\",\"title\":\"First\"}}]}}'; exit 0;; esac\nprintf '{{\"title\":\"Managed fixture\",\"duration\":120,\"is_live\":false,\"url\":\"http://127.0.0.1:9/managed.mp4\"}}'\n",
         log.display()
     );
     let spec = ToolSpec::yt_dlp().expect("yt-dlp release");
@@ -241,6 +246,40 @@ fn the_first_open_waits_for_the_first_install_and_then_plays() {
     resolver.start_when_ready(YOUTUBE.to_owned(), None, 12);
     let again = settle(&mut resolver, Duration::from_secs(10)).expect("second open");
     assert!(again.outcome.is_ok());
+}
+
+#[test]
+fn the_first_open_waits_for_the_yt_dlp_warm_up() {
+    // The first `--version` of a fresh copy takes seconds on macOS; the open
+    // must not pay that wait on top of its own run (#1250).
+    host_without_yt_dlp();
+    if !supported() {
+        return;
+    }
+    let root = unique_temp_dir("okp-managed-warm-up-wait");
+    let log = root.path().join("runs.log");
+    let version = format!("sleep 1; echo warmed >> '{}'", log.display());
+    let mut resolver = fresh_profile(
+        &root.path().join("data"),
+        Arc::new(DirectoryRelease::new(release_folder_with(
+            root.path(),
+            &log,
+            &version,
+        ))),
+    );
+    resolver.start_when_ready(YOUTUBE.to_owned(), None, 21);
+    let done = settle(&mut resolver, Duration::from_secs(20)).expect("the open finishes");
+    assert!(done.outcome.is_ok(), "{:?}", done.outcome.err());
+    let runs = fs::read_to_string(&log).unwrap();
+    let runs: Vec<&str> = runs.lines().collect();
+    let warmed = runs.iter().position(|run| *run == "warmed");
+    let resolved = runs
+        .iter()
+        .position(|run| run.contains("--dump-single-json"));
+    assert!(
+        warmed.is_some() && resolved.is_some() && warmed < resolved,
+        "the open resolved before the warm-up finished: {runs:?}"
+    );
 }
 
 #[test]

@@ -55,13 +55,24 @@ print(json.dumps({"_type": "video", "title": "Resolved fixture", "duration": 20,
                   "thumbnail": f"http://127.0.0.1:{port}/poster.png"}))
 PYTHON
 chmod +x "$OUT_DIR/tools/yt-dlp"
-# The same fixture as a release of the player's own copy, named as the official release names it.
+# The same fixture as a release of the player's own copy, named and packed as
+# the official release ships it: the unpacked ("onedir") build in a zip.
 case "$(uname -m)" in
-  x86_64) release_asset=yt-dlp_linux ;;
-  aarch64) release_asset=yt-dlp_linux_aarch64 ;;
+  x86_64) release_entry=yt-dlp_linux ;;
+  aarch64) release_entry=yt-dlp_linux_aarch64 ;;
   *) echo "No yt-dlp release for $(uname -m)" >&2; exit 2 ;;
 esac
-cp "$OUT_DIR/tools/yt-dlp" "$OUT_DIR/release/$release_asset"
+release_asset="$release_entry.zip"
+python3 - "$OUT_DIR/tools/yt-dlp" "$OUT_DIR/release/$release_asset" "$release_entry" <<'PYTHON'
+import sys
+import zipfile
+
+source, target, entry = sys.argv[1:4]
+info = zipfile.ZipInfo(entry)
+info.external_attr = 0o100755 << 16
+with open(source, "rb") as script, zipfile.ZipFile(target, "w") as archive:
+    archive.writestr(info, script.read())
+PYTHON
 (cd "$OUT_DIR/release" && sha256sum "$release_asset" >SHA2-256SUMS)
 
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
@@ -190,6 +201,7 @@ submit managed "$OUT_DIR/no-tools:/usr/bin:/bin" 'https://example.test/watch/fix
 
 python3 - "$OUT_DIR" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -236,7 +248,8 @@ if plan != {"play_resolved": {"url": f"{PAGE}?t=8"}}:
     failures.append(f"with the player's own yt-dlp the plan was {plan}")
 if notice is not None:
     failures.append(f"with the player's own yt-dlp a notice was shown: {notice!r}")
-managed = out / "managed-state/data/ok-player/tools/yt-dlp/yt-dlp"
+release_entry = "yt-dlp_linux_aarch64" if os.uname().machine == "aarch64" else "yt-dlp_linux"
+managed = out / "managed-state/data/ok-player/tools/yt-dlp/current" / release_entry
 if not managed.is_file() or managed.read_bytes() != (out / "tools/yt-dlp").read_bytes():
     failures.append(f"the player's own yt-dlp was not installed at {managed}")
 
