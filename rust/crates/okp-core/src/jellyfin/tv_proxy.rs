@@ -216,7 +216,10 @@ impl Routes {
         for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
             if !line.starts_with('#') {
                 result.push_str(&self.register(line, false)?);
-            } else if !line.starts_with("#EXT") {
+            } else if !line.starts_with("#EXT") || line.starts_with("#EXT-X-IMAGE-STREAM-INF:") {
+                // Jellyfin advertises optional Trickplay thumbnails in the
+                // master. They have their own authenticated playlist outside
+                // the video routes. Omit it without granting access to it.
                 continue;
             } else if let Some((before, attr)) = line.split_once("URI=\"") {
                 let (uri, after) = attr.split_once('"').ok_or(Failure::InvalidReply)?;
@@ -474,6 +477,48 @@ mod tests {
         drop(proxy);
         stopped.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(TcpStream::connect(url.authority().unwrap().as_str()).is_err());
+    }
+
+    #[test]
+    fn jellyfin_trickplay_does_not_block_the_video_or_expose_its_key() {
+        let id = Uuid::new_v4();
+        let (sent, received) = mpsc::channel();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            move |path, _| {
+                sent.send(path.to_owned()).unwrap();
+                let data = if path.ends_with("master.m3u8") {
+                    concat!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4283994,RESOLUTION=1920x800\n",
+                        "main.m3u8?MediaSourceId=film\n",
+                        "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=7934,RESOLUTION=320x132,",
+                        "CODECS=\"jpeg\",URI=\"Trickplay/320/tiles.m3u8?ApiKey=secret&MediaSourceId=film\"\n"
+                    )
+                } else {
+                    "#EXTM3U\n#EXTINF:4,\nhls1/main/0.ts\n#EXT-X-ENDLIST\n"
+                };
+                Ok(Response::new(ureq::Body::builder().data(data)))
+            },
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        assert!(master.starts_with("HTTP/1.1 200"), "{master}");
+        assert!(master.contains("#EXT-X-STREAM-INF:BANDWIDTH=4283994"));
+        assert!(!master.contains("IMAGE-STREAM") && !master.contains("secret"));
+        let child = master.lines().last().unwrap();
+        assert!(child.ends_with(".m3u8"));
+        assert!(load(&url, child, "").contains(".ts\n#EXT-X-ENDLIST"));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                format!("/Videos/{id}/master.m3u8"),
+                format!("/Videos/{id}/main.m3u8?MediaSourceId=film"),
+            ]
+        );
     }
 
     #[test]
