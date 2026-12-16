@@ -27,6 +27,7 @@ enum UrlAccessStep: String, Codable {
 }
 
 enum UrlOpenStep: Codable, Equatable {
+    case installingTools
     case resolve(access: UrlAccessStep)
     case gettingDirect
     case waitingForVerification

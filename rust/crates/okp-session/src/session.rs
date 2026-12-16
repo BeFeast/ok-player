@@ -4021,7 +4021,9 @@ impl State {
                     .and_then(youtube_access::preview_thumbnail);
                 let step = TimedUrlStep::new(
                     playlist_request_id.unwrap_or(request_id),
-                    if resolving_url {
+                    if resolving_url && self.url_resolver.installing_managed_tools() {
+                        UrlOpenStep::InstallingTools {}
+                    } else if resolving_url {
                         UrlOpenStep::Resolve {
                             access: AccessStep::Default,
                         }
@@ -4030,7 +4032,9 @@ impl State {
                     },
                     None,
                 );
-                if !resolving_url {
+                // The resolver reports its own steps; the wait for the tools
+                // and the stream open are reported here.
+                if !matches!(step.progress.step, UrlOpenStep::Resolve { .. }) {
                     self.queue.push(Event::UrlOpenProgress {
                         progress: step.progress.clone(),
                     });
@@ -6619,6 +6623,87 @@ exit 1"#,
                     ),
                     (UrlOpenStep::OpeningStream {}, None, None),
                 ],
+            );
+        }
+
+        #[test]
+        fn a_first_open_on_a_fresh_profile_says_it_waits_for_the_tools_download() {
+            use okp_core::managed_tools::ReleaseSource;
+            use okp_core::youtube_access::AccessStep;
+            use std::sync::Condvar;
+
+            /// A release whose downloads hang until the gate opens, then fail.
+            struct Gated(Arc<(Mutex<bool>, Condvar)>);
+            impl ReleaseSource for Gated {
+                fn fetch(&self, _: &str, name: &str, _: u64) -> std::io::Result<Vec<u8>> {
+                    let (open, changed) = &*self.0;
+                    let mut open = lock(open);
+                    while !*open {
+                        open = changed.wait(open).unwrap_or_else(|p| p.into_inner());
+                    }
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        name.to_owned(),
+                    ))
+                }
+            }
+
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"printf '{"title":"Fresh","url":"http://127.0.0.1:9/fresh.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            configure_fake(&session, fake);
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            {
+                let mut state = lock(&session.shared.state);
+                state
+                    .url_resolver
+                    .set_data_dir(Some(dir.path().join("data")));
+                state
+                    .url_resolver
+                    .set_release_source(Arc::new(Gated(Arc::clone(&gate))));
+                state.url_resolver.configure_access(false, true);
+                assert!(state.url_resolver.installing_managed_tools());
+            }
+            let DispatchResult::Accepted { request_id } =
+                session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"))
+            else {
+                panic!("URL open should be accepted");
+            };
+            let QueryResult::StatusSurface {
+                surface: StatusSurface::UrlOpening { view },
+            } = session.query(&Query::StatusSurface {})
+            else {
+                panic!("the open shows its progress while the tools download");
+            };
+            assert_eq!(view.progress.step, UrlOpenStep::InstallingTools {});
+            assert_eq!(view.progress.request_id, request_id);
+            assert_eq!(
+                view.label,
+                "Downloading yt-dlp and Deno for the first web link…"
+            );
+            assert!(lock(&engine.resolved_opens).is_empty());
+
+            let (open, changed) = &*gate;
+            *lock(open) = true;
+            changed.notify_all();
+            let mut phases = Vec::new();
+            assert!(wait_for(|| {
+                for event in session.drain_events() {
+                    if let Event::UrlOpenProgress { progress } = event {
+                        phases.push(progress.step);
+                    }
+                }
+                !lock(&engine.resolved_opens).is_empty()
+            }));
+            assert_eq!(phases.first(), Some(&UrlOpenStep::InstallingTools {}));
+            assert!(
+                phases.contains(&UrlOpenStep::Resolve {
+                    access: AccessStep::Default
+                }),
+                "{phases:?}"
             );
         }
 
