@@ -22,7 +22,10 @@ Environment:
 
 The bridge never reports success unless the GitHub run concluded `success` and its
 artifact holds the app archive with a matching SHA-256. A failed, cancelled or
-timed-out run, or a run that never starts, is a failure. A missing token is a failure
+timed-out run, or a run that never starts, is a failure. Before it looks for the
+artifact, the bridge names why a run failed (see `diagnose`): GitHub gave a job no
+hosted runner, the bridge deadline passed, a job that ran failed a build, test or
+verification step, or only an artifact upload failed. A missing token is a failure
 too, unless `--without-token skip` is given: then nothing is built, the log carries a
 warning and the exit code is 0, so a repository that has not configured the token yet
 gets no failing check from it.
@@ -76,6 +79,126 @@ STATUS_CONTEXT = "macOS PR check / manual bridge"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
+AGGREGATE_JOB = "Aggregate macOS build and verification"
+# GitHub's own words on a job it could not place on a hosted runner, and the notice
+# it adds while macOS arm64 capacity is short.
+NOT_ACQUIRED = "not acquired by runner"
+CAPACITY = "capacity constraints"
+# Annotations of a job cancelled by a person or by a newer run, not by GitHub.
+CANCELLED_ON_PURPOSE = ("was canceled by", "was cancelled by", "higher priority waiting request")
+FAILED_STEP = ("failure", "cancelled", "timed_out")
+
+
+class Diagnosis:
+    """Why a macOS run did not pass, read from its jobs before the artifact is checked.
+
+    kind is one of:
+      runner_allocation  a job never got a hosted runner: no runner, no steps
+      bridge_deadline    the run was still going when the bridge gave up (#1154)
+      application        a job that ran failed a build, test or verification step
+      artifact_upload    the jobs that ran failed only in an artifact upload step
+      cancelled          cancelled or failed with nothing more specific to say
+    """
+
+    def __init__(self, kind, short, lines, quiet_jobs=()):
+        self.kind, self.short, self.lines, self.quiet_jobs = kind, short, lines, set(quiet_jobs)
+
+
+def _messages(annotations, job):
+    return [str(item.get("message", "")) for item in annotations.get(job.get("id"), [])]
+
+
+def _failed_steps(job):
+    return [step for step in job.get("steps") or [] if step.get("conclusion") in FAILED_STEP]
+
+
+def _is_upload(step):
+    return str(step.get("name", "")).startswith("Upload ")
+
+
+def unallocated(job, annotations):
+    """(no hosted runner, GitHub said so, capacity notice) for a finished job."""
+    if job.get("conclusion") not in ("cancelled", "failure") or job.get("steps"):
+        return False, False, False
+    notes = [note.lower() for note in _messages(annotations, job)]
+    said = any(NOT_ACQUIRED in note for note in notes)
+    capacity = any(CAPACITY in note for note in notes)
+    on_purpose = any(marker in note for note in notes for marker in CANCELLED_ON_PURPOSE)
+    # Without GitHub's annotation, a cancelled job that never got a runner and ran no
+    # step is the same failure, unless someone or a newer run cancelled it.
+    inferred = job.get("runner_id") == 0 and not on_purpose
+    return said or inferred, said, capacity
+
+
+def diagnose(jobs, annotations, sha, deadline=False):
+    """Classify a failed run from its jobs and their check-run annotations."""
+    retry = (f"The check stays failed until {head_label(sha)} completes the build and every "
+             "verification shard in one run; rerun the macOS PR check for this commit.")
+    if deadline:
+        waiting = [job.get("name") for job in jobs
+                   if job.get("status") in ("queued", "waiting", "pending") and not job.get("runner_id")]
+        lines = ["Cause: bridge deadline (#1154): the GitHub run was still going when the bridge "
+                 "stopped waiting, so it was cancelled. This is not a build or test failure."]
+        if waiting:
+            lines.append("Still waiting for a hosted runner at the deadline: "
+                         + ", ".join(f"'{name}'" for name in waiting))
+        return Diagnosis("bridge_deadline", "bridge deadline", lines + [retry])
+
+    allocation, uploads, application, aggregate_failed = [], [], [], False
+    for job in jobs:
+        missing, said, capacity = unallocated(job, annotations)
+        if missing:
+            allocation.append((job, said, capacity))
+            continue
+        if job.get("conclusion") not in ("failure", "cancelled", "timed_out"):
+            continue
+        if job.get("name") == AGGREGATE_JOB:
+            aggregate_failed = True
+            continue
+        failed = _failed_steps(job)
+        if failed and all(_is_upload(step) for step in failed):
+            uploads.append((job, failed))
+        else:
+            application.append((job, failed))
+
+    lines = []
+    for job, failed in application:
+        steps = ", ".join(f"'{step.get('name')}' {step.get('conclusion')}" for step in failed) \
+            or f"job {job.get('conclusion')}"
+        lines.append(f"Cause: build or test failure in '{job.get('name')}': {steps}.")
+    for job, said, capacity in allocation:
+        labels = ", ".join(job.get("labels") or []) or "hosted"
+        evidence = ("GitHub: the job was not acquired by a hosted runner"
+                    if said else "no runner was assigned and no step ran")
+        lines.append(f"Cause: hosted runner allocation failure: '{job.get('name')}' never got a "
+                     f"{labels} runner ({evidence}). It ran no step and built nothing.")
+        if capacity:
+            lines.append("GitHub noted a macOS arm64 capacity constraint.")
+    for job, failed in uploads:
+        lines.append(f"Cause: artifact upload failed after '{job.get('name')}' ran: "
+                     + ", ".join(f"'{step.get('name')}'" for step in failed) + ".")
+    aggregate = [job["id"] for job in jobs if job.get("name") == AGGREGATE_JOB and "id" in job]
+
+    if application:
+        kind, short = "application", "build or test failure"
+    elif allocation:
+        kind, short = "runner_allocation", "hosted runner not allocated"
+        lines.append("Not a build, test or artifact upload failure and not the bridge deadline: "
+                     "any missing build artifact follows from the job that never ran.")
+    elif uploads:
+        kind, short = "artifact_upload", "artifact upload failed"
+        lines.append("The build ran; its artifact did not reach GitHub, so later jobs had nothing to verify.")
+    elif aggregate_failed:
+        kind, short = "application", "verification failure"
+        lines.append(f"Cause: '{AGGREGATE_JOB}' failed: the build or verification evidence is incomplete.")
+        aggregate = []
+    else:
+        kind, short = "cancelled", "cancelled"
+        lines.append("Cause: the run was cancelled or failed without a failing step.")
+    # The aggregate job's log only repeats what a job that never ran or never uploaded
+    # caused, so it is printed only when it is the failure itself.
+    quiet = aggregate if kind in ("runner_allocation", "artifact_upload") else []
+    return Diagnosis(kind, short, lines + [retry], quiet)
 
 
 def pattern_regex(pattern):
@@ -197,6 +320,10 @@ class GitHub:
     def jobs(self, run_id):
         return self._json("GET", f"actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
 
+    def annotations(self, job_id):
+        # A job of an Actions run is also a check run; GitHub notes runner trouble there.
+        return self._json("GET", f"check-runs/{job_id}/annotations?per_page=50")
+
     def job_log(self, job_id):
         return self._open("GET", f"{self.api}/repos/{self.repo}/actions/jobs/{job_id}/logs").decode(
             "utf-8", "replace")
@@ -280,23 +407,35 @@ class Bridge:
             report.append(f"GitHub run: {run['html_url']}")
             self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
             run = self._wait_for_completion(run, timeout_seconds)
-            finished = run.get("status") == "completed"
-            conclusion = run.get("conclusion") if finished else "timed out (bridge deadline)"
+            completed = run.get("status") == "completed"
+            finished = completed
+            conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
             report.append(f"Conclusion: {conclusion}")
             self.out(f"GitHub run concluded: {conclusion}")
-            if not finished:
+            passed = conclusion == "success"
+            diagnosis, jobs = None, []
+            if not passed:
+                # Read the jobs before cancelling and before looking for the artifact:
+                # a job that never got a runner explains a missing ZIP.
+                jobs = self._jobs(run_id)
+                diagnosis = diagnose(jobs, self._annotations(jobs), sha, deadline=not completed)
+                for line in diagnosis.lines:
+                    self.out(f"::error::{line}" if line.startswith("Cause:") else line)
+                report += diagnosis.lines
+            if not completed:
                 self._cancel(run_id)
                 finished = True
-            passed = conclusion == "success"
-            if conclusion != "success" and run.get("status") == "completed":
-                self._print_failure(run_id)
-            app_ok, lines = self._collect(run_id, download_dir)
+            if diagnosis and completed:
+                self._print_failure(jobs, diagnosis.quiet_jobs)
+            app_ok, lines = self._collect(run_id, download_dir, diagnosis)
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
                 passed = False
-            self._status(sha, "success" if passed else "failure",
-                         f"macOS build {conclusion}", run["html_url"])
+            description = f"macOS build {conclusion}"
+            if diagnosis:
+                description += f": {diagnosis.short}"
+            self._status(sha, "success" if passed else "failure", description, run["html_url"])
             return passed, report
         except BridgeError as error:
             report.append(f"Bridge error: {error}")
@@ -348,14 +487,33 @@ class Bridge:
             self.sleep(self.poll_seconds)
             run = self.github.run(run["id"])
 
-    def _print_failure(self, run_id):
+    def _jobs(self, run_id):
         try:
-            for job in self.github.jobs(run_id):
+            return self.github.jobs(run_id)
+        except BridgeError as error:
+            self.out(f"warning: could not read the run's jobs: {error}")
+            return []
+
+    def _annotations(self, jobs):
+        """Check-run annotations of the jobs that ran no step, keyed by job id."""
+        found = {}
+        for job in jobs:
+            if job.get("steps") or job.get("conclusion") not in ("cancelled", "failure"):
+                continue
+            try:
+                found[job.get("id")] = self.github.annotations(job.get("id"))
+            except BridgeError as error:
+                self.out(f"warning: could not read the annotations of '{job.get('name')}': {error}")
+        return found
+
+    def _print_failure(self, jobs, quiet_jobs=()):
+        try:
+            for job in jobs:
                 self.out(f"Job '{job.get('name')}': {job.get('conclusion')}")
-                for step in job.get("steps", []):
+                for step in job.get("steps") or []:
                     if step.get("conclusion") not in ("success", "skipped", None):
                         self.out(f"  step '{step.get('name')}': {step.get('conclusion')}")
-                if job.get("conclusion") == "failure":
+                if job.get("conclusion") == "failure" and job.get("id") not in quiet_jobs:
                     tail = self.github.job_log(job["id"]).splitlines()[-150:]
                     self.out(f"Last {len(tail)} log lines of '{job.get('name')}':")
                     for line in tail:
@@ -363,12 +521,14 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run_id, download_dir):
+    def _collect(self, run_id, download_dir, diagnosis=None):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
         artifacts = [a for a in self.github.artifacts(run_id)
                      if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")]
         if not artifacts:
+            if diagnosis and diagnosis.kind == "runner_allocation":
+                return False, ["The run published no macOS artifact: a job never got a runner."]
             return False, ["The run published no macOS artifact."]
         target = Path(download_dir) if download_dir else None
         for artifact in artifacts:

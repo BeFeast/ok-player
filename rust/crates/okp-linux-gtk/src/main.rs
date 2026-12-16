@@ -579,6 +579,9 @@ struct MprisSnapshot {
     shuffle: bool,
     can_go_next: bool,
     can_go_previous: bool,
+    /// The shell's source generation: changes only when another source loads,
+    /// unlike `track_id`, which follows the item's Up Next index (#1242).
+    source_generation: u64,
     track_id: OwnedObjectPath,
     title: String,
     uri: Option<String>,
@@ -609,6 +612,7 @@ impl Default for MprisSnapshot {
             shuffle: false,
             can_go_next: false,
             can_go_previous: false,
+            source_generation: 0,
             track_id: mpris_track_id(),
             title: "OK Player".to_owned(),
             uri: None,

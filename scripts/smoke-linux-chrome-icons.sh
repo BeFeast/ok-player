@@ -185,9 +185,18 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   xdotool windowactivate --sync "$settings_id" >/dev/null 2>&1 || true
   # The inventory is reported at startup; the rail's own icons resolve as the
-  # page draws. Give the first frame time to settle before reading either back.
-  sleep 4
-  import -window "$settings_id" "$OUT_DIR/settings.png"
+  # page draws. A viewable window can still be waiting for its first GTK frame
+  # (#1217), so the capture waits for the shell to report the Integration page
+  # and for a painted, settled frame while the process is alive, instead of
+  # sampling once after a fixed sleep.
+  "$ROOT/scripts/wait-for-x11-painted-window.sh" \
+    "$app_pid" "$settings_id" "$OUT_DIR/settings.png" "$OUT_DIR/settings-paint.txt" \
+    "$OUT_DIR/app.log" \
+    '^interaction: settings-geometry part=window seq=[0-9]+ page=integration ' || {
+    cat "$OUT_DIR/settings-paint.txt" >&2
+    tail -40 "$OUT_DIR/app.log" >&2
+    exit 1
+  }
   player_id="$(xdotool search --onlyvisible --name '^OK Player' 2>/dev/null | head -1 || true)"
   [[ -n "$player_id" ]] && import -window "$player_id" "$OUT_DIR/player.png"
 
@@ -279,6 +288,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     "unresolved_shipped_names=0" \
     "image_missing_fallbacks=0" \
     "settings_screenshot_colours=${colours}" \
+    "settings_paint_samples=$(awk -F= '$1 == "samples" { v = $2 } END { print v }' "$OUT_DIR/settings-paint.txt")" \
     'fatal_diagnostics=absent' \
     'status=pass' >"$OUT_DIR/results.txt"
   exit 0

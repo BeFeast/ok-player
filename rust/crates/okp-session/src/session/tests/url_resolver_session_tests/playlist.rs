@@ -293,3 +293,218 @@ fn playlist_metadata_timeout_never_falls_back_to_playing_the_page() {
     assert!(lock(&engine.resolved_opens).is_empty());
     assert!(engine.forwarded().is_empty());
 }
+
+#[test]
+fn queue_prefetch_starts_for_the_next_track_while_the_current_one_plays() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--flat-playlist*) echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"}]}' ;;
+  *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let second = "https://www.youtube.com/watch?v=aaaaaaaaaa2";
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(
+        wait_for(|| session.test_prefetching_url(second)),
+        "the next watch URL should prefetch during playback"
+    );
+}
+
+#[test]
+fn jump_while_prefetching_retargets_the_upcoming_resolve() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--flat-playlist*)
+    echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"},{"id":"aaaaaaaaaa3"}]}' ;;
+  *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let second = "https://www.youtube.com/watch?v=aaaaaaaaaa2";
+    let third = "https://www.youtube.com/watch?v=aaaaaaaaaa3";
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(wait_for(|| session.test_prefetching_url(second)));
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 2 },
+    });
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    assert!(
+        wait_for(|| !session.test_prefetching_url(second)),
+        "stale prefetch for the skipped entry must be cancelled"
+    );
+    assert_eq!(session.snapshot().source.unwrap().location, third);
+    assert!(
+        !session.test_prefetching_url(third),
+        "last item has no follow-up prefetch"
+    );
+}
+
+#[test]
+fn manual_next_adopts_the_queue_prefetch_instead_of_starting_a_second_resolve() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+  *--flat-playlist*) echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"}]}' ;;
+  *aaaaaaaaaa2*)
+    while [ ! -f release ]; do sleep 0.02; done
+    echo '{"title":"Second","url":"http://127.0.0.1:9/second.mp4"}' ;;
+  *--no-playlist*) echo '{"title":"First","url":"http://127.0.0.1:9/first.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let calls = tmp.path().join("calls");
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(wait_for(
+        || calls.is_file() && fs::read_to_string(&calls).unwrap().contains("aaaaaaaaaa2")
+    ));
+    fs::write(tmp.path().join("release"), "").unwrap();
+    let resolves_before = fs::read_to_string(&calls).unwrap().lines().count();
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Next {},
+    });
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    let resolves_after = fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(
+        resolves_after, resolves_before,
+        "Next should adopt the in-flight queue prefetch"
+    );
+}
+
+#[test]
+fn single_watch_link_with_list_does_not_prefetch_another_track() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+case "$*" in
+  *--no-playlist*) echo '{"title":"Single","url":"http://127.0.0.1:9/item.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let video = "https://music.youtube.com/watch?v=fixture0001&list=PLfixture0001";
+    session.dispatch(&open_url_cmd(video));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(!session.test_prefetching_url("https://www.youtube.com/watch?v=aaaaaaaaaa2"));
+}
+
+#[test]
+fn open_url_dialog_prefetch_survives_queue_prefetch_ticks_and_edits() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+  *--flat-playlist*) echo '{"entries":[{"id":"aaaaaaaaaa1"},{"id":"aaaaaaaaaa2"}]}' ;;
+  *dddddddddd1*)
+    while [ ! -f release ]; do sleep 0.02; done
+    echo '{"title":"Dialog","url":"http://127.0.0.1:9/dialog.mp4"}' ;;
+  *--no-playlist*) echo '{"title":"Track","url":"http://127.0.0.1:9/stream.mp4"}' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let _release = ReleaseFile(tmp.path().join("release"));
+    let (session, engine) = fake_session();
+    configure_fake(&session, fake);
+    let second = "https://www.youtube.com/watch?v=aaaaaaaaaa2";
+    let third = "https://www.youtube.com/watch?v=aaaaaaaaaa3";
+    let dialog = "https://www.youtube.com/watch?v=dddddddddd1";
+    session.dispatch(&open_url_cmd(PAGE));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 120.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(wait_for(|| session.test_prefetching_url(second)));
+
+    // The dialog starts its own speculative resolve while the queue plays.
+    assert_eq!(
+        session.dispatch(&Command::PrefetchUrl {
+            url: Some(dialog.to_owned())
+        }),
+        DispatchResult::Applied {}
+    );
+    assert_eq!(session.test_dialog_prefetch_url().as_deref(), Some(dialog));
+    assert!(
+        session.test_prefetching_url(second),
+        "the dialog's prefetch must not evict the queue's"
+    );
+
+    // Periodic observations re-sync the queue prefetch: the dialog's stays.
+    for _ in 0..10 {
+        let _ = session.snapshot();
+        let _ = session.query(&Query::Playlist {});
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(session.test_dialog_prefetch_url().as_deref(), Some(dialog));
+
+    // A queue edit retargets the queue's prefetch only.
+    assert_eq!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Queue {
+                sources: vec![MediaSource {
+                    kind: SourceKind::Url,
+                    location: third.to_owned(),
+                    path_bytes: None,
+                }],
+                mode: crate::protocol::QueueMode::PlayNext,
+            },
+        }),
+        DispatchResult::Applied {}
+    );
+    assert!(wait_for(|| session.test_prefetching_url(third)));
+    assert_eq!(
+        session.test_dialog_prefetch_url().as_deref(),
+        Some(dialog),
+        "queue commands must not cancel the dialog's prefetch"
+    );
+    let calls = fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.matches("dddddddddd1").count(),
+        1,
+        "the dialog's resolve ran once, never restarted by queue ticks"
+    );
+
+    // Cancelling the dialog leaves the queue's prefetch alone.
+    session.dispatch(&Command::PrefetchUrl { url: None });
+    assert_eq!(session.test_dialog_prefetch_url(), None);
+    assert!(session.test_prefetching_url(third));
+}
+
+/// Lets a blocked fake `yt-dlp` finish when the test ends, pass or fail.
+struct ReleaseFile(PathBuf);
+
+impl Drop for ReleaseFile {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
+}

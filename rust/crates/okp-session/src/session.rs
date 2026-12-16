@@ -68,6 +68,7 @@ use crate::protocol::{
     SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status,
     Track, TrackKind, VideoGeometry, parse_envelope, to_json,
 };
+use crate::queue_prefetch;
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
 use crate::replay_cache::SessionReplayCache;
 use crate::save_video::{
@@ -2390,6 +2391,7 @@ impl State {
             self.add_pending_subtitles(engine);
         }
         self.advance_playlist(engine);
+        self.sync_queue_prefetch();
         let current = self.project(&observation);
         let video_signal = if current.video.is_some()
             && matches!(current.status, Status::Playing | Status::Paused)
@@ -3289,6 +3291,7 @@ impl State {
     /// closing.
     fn quit(&mut self, engine: &dyn Engine) {
         self.url_resolver.cancel();
+        self.url_resolver.prefetch_queue(None);
         self.link_dispatcher.cancel();
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
@@ -3915,6 +3918,12 @@ impl State {
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {
                         url_resolver.cancel();
+                        if let Some(line) = crate::url_resolve::extractor_failure_log_line(
+                            "Open URL",
+                            &UrlResolveError::ToolMissing,
+                        ) {
+                            eprintln!("{line}");
+                        }
                         let diagnostic =
                             url_resolver::diagnose_resolve_error(&UrlResolveError::ToolMissing);
                         let message = diagnostic.message.clone();
@@ -4174,7 +4183,27 @@ impl State {
         } else if let Some(text) = status::playlist_notice(action, &result) {
             self.queue.push(Event::Notice { text });
         }
+        self.sync_queue_prefetch();
         result
+    }
+
+    /// Speculatively resolve the next queued YouTube watch URL while the
+    /// current item plays, so manual Next and EOF advance adopt it (#1242). Uses
+    /// the resolver's queue slot, so the Open URL dialog's prefetch survives.
+    fn sync_queue_prefetch(&mut self) {
+        let core = self.machine.machine();
+        let target = queue_prefetch::queue_prefetch_target(
+            matches!(
+                core.status(),
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            ),
+            self.history.is_private(),
+            self.playlist.list(),
+            core.snapshot().source.as_ref(),
+            &self.url_resolver,
+            &mut self.replay_cache,
+        );
+        self.url_resolver.prefetch_queue(target.as_deref());
     }
 
     /// Open an item the playlist chose, as an `open` command would.
@@ -4837,6 +4866,25 @@ fn split_url_start(command: &Command) -> Option<Command> {
         audio_track: *audio_track,
         subtitle_track: *subtitle_track,
     })
+}
+
+#[cfg(test)]
+impl Session {
+    /// True while the queue's next-track prefetch resolves `url`.
+    pub(crate) fn test_prefetching_url(&self, url: &str) -> bool {
+        lock(&self.shared.state)
+            .url_resolver
+            .queue_prefetch_url()
+            .is_some_and(|prefetched| prefetched == url)
+    }
+
+    /// The URL the Open URL dialog's prefetch resolves, if any.
+    pub(crate) fn test_dialog_prefetch_url(&self) -> Option<String> {
+        lock(&self.shared.state)
+            .url_resolver
+            .dialog_prefetch_url()
+            .map(str::to_owned)
+    }
 }
 
 #[cfg(test)]
@@ -6380,13 +6428,51 @@ mod tests {
             }
         }
 
+        /// The fake records each invocation's arguments in
+        /// [`fake_invocations`] before it runs `script`, so a failed wait can
+        /// tell whether the executable started at all.
         fn write_fake_yt_dlp(dir: &Path, script: &str) -> String {
             let path = dir.join("fake-yt-dlp");
-            fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write fake yt-dlp");
+            let invocations = dir.join(FAKE_INVOCATIONS);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\n",
+                    invocations.display()
+                ),
+            )
+            .expect("write fake yt-dlp");
             let mut perms = fs::metadata(&path).expect("metadata").permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&path, perms).expect("chmod");
             path.to_string_lossy().into_owned()
+        }
+
+        const FAKE_INVOCATIONS: &str = "fake-yt-dlp.invocations";
+
+        fn fake_invocations(dir: &Path) -> String {
+            fs::read_to_string(dir.join(FAKE_INVOCATIONS))
+                .unwrap_or_else(|_| "<the fake yt-dlp never started>".to_owned())
+        }
+
+        /// Wait until the resolver hands a stream to the engine. On a timeout
+        /// panic with what the resolver did instead (#1220): the session
+        /// status, its status surface (a failure card names the resolver
+        /// error) and the fake's invocations.
+        fn wait_for_resolved_open(session: &Session, engine: &FakeState, dir: &Path) {
+            if wait_for(|| !lock(&engine.resolved_opens).is_empty()) {
+                return;
+            }
+            let snapshot = session.snapshot();
+            let surface = session.query(&Query::StatusSurface {});
+            panic!(
+                "the engine received no resolved stream within the wait\n\
+                 status: {:?}\nsource: {:?}\nstatus surface: {surface:?}\n\
+                 fake yt-dlp invocations:\n{}",
+                snapshot.status,
+                snapshot.source.as_ref().map(|source| &source.location),
+                fake_invocations(dir),
+            );
         }
 
         fn open_url_cmd(url: &str) -> Command {
@@ -6694,7 +6780,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 "the in-flight prefetch reports its phase on adoption"
             );
             fs::write(tmp.path().join("release"), "").unwrap();
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let opens = lock(&engine.resolved_opens);
             assert_eq!(opens[0].0.title.as_deref(), Some("Prefetched"));
             assert_eq!(opens[0].1, Some(12.0));
@@ -6729,7 +6815,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 DispatchResult::Accepted { .. }
             ));
 
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let resolved_opens = lock(&engine.resolved_opens).clone();
             assert_eq!(resolved_opens.len(), 1);
             assert_eq!(
@@ -6818,7 +6904,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             engine.publish_for_loads(
                 |obs| {
                     obs.playback.duration = Some(60.0);
@@ -6895,7 +6981,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 origin: LinkOrigin::LaunchServices,
             });
             assert!(wait_for(|| runs() == 2), "a fresh resolve ran");
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             assert!(!failed(), "the old card is gone");
 
             // And once more through a plain open: never deduplicated. The
@@ -7128,7 +7214,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 session.dispatch(&open_url_cmd(story)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let resolved = lock(&engine.resolved_opens)[0].0.clone();
             assert_eq!(resolved.original_url, story);
             assert_eq!(resolved.media_url, "http://127.0.0.1:9005/story.mp4");
@@ -7177,6 +7263,90 @@ exit 1"#,
             assert_eq!(card.source.location, login);
             assert!(card.detail.contains("log in"), "{card:?}");
             assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+        }
+
+        /// #1251: a failed `yt-dlp` lookup puts yt-dlp's reason on the card,
+        /// classified and without cookies, tokens or private query parameters.
+        #[test]
+        fn extractor_failures_show_a_sanitized_classified_reason_on_the_card() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"case "$*" in
+  *agegate*) echo "ERROR: [youtube] agegate001: Sign in to confirm your age. Cookie: SAPISID=SAPISIDsecret1" >&2 ;;
+  *) echo "[debug] Authorization: Bearer ya29.SecretBearer" >&2
+     echo "ERROR: [youtube] gone000001: Video unavailable. This video has been removed (https://www.youtube.com/watch?v=gone000001&si=sharetracker&pot=MnNlY3JldA)" >&2 ;;
+esac
+exit 1"#,
+            );
+            let (session, _engine) = fake_session();
+            configure_fake(&session, fake);
+            let card_for = |url: &str| {
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| matches!(
+                    session.query(&Query::StatusSurface {}),
+                    QueryResult::StatusSurface {
+                        surface: StatusSurface::Failed { ref card },
+                    } if card.source.location == url
+                )));
+                let QueryResult::StatusSurface {
+                    surface: StatusSurface::Failed { card },
+                } = session.query(&Query::StatusSurface {})
+                else {
+                    unreachable!();
+                };
+                card
+            };
+
+            let gone = card_for("https://www.youtube.com/watch?v=gone000001");
+            assert_eq!(gone.title, "No playable video found");
+            assert!(
+                gone.message.ends_with(
+                    "\nyt-dlp: [youtube] gone000001: Video unavailable. This video has been removed (https://www.youtube.com/watch?v=gone000001&…)"
+                ),
+                "{gone:?}"
+            );
+            let age = card_for("https://www.youtube.com/watch?v=agegate001");
+            assert_eq!(age.title, "Sign-in required");
+            assert!(
+                age.message
+                    .contains("yt-dlp: [youtube] agegate001: Sign in to confirm your age."),
+                "{age:?}"
+            );
+            for card in [&gone, &age] {
+                for text in [&card.title, &card.message] {
+                    for secret in ["SAPISIDsecret1", "ya29", "sharetracker", "MnNlY3JldA"] {
+                        assert!(!text.contains(secret), "{secret} leaked into {text}");
+                    }
+                }
+            }
+            // The Copy details reason carries the same sanitized text.
+            assert!(!age.detail.contains("SAPISIDsecret1"), "{age:?}");
+            assert!(age.detail.contains("Cookie: [redacted]"), "{age:?}");
+        }
+
+        #[test]
+        fn extractor_failure_log_lines_name_the_class_and_skip_cancellation() {
+            let error = okp_core::url_resolver::classify_yt_dlp_stderr(
+                "ERROR: [youtube] x: Video unavailable (https://www.youtube.com/watch?v=x&si=sharetracker)\n",
+                Some(1),
+            );
+            assert_eq!(
+                crate::url_resolve::extractor_failure_log_line("Open URL", &error).as_deref(),
+                Some(
+                    "Open URL: yt-dlp resolve failed: class=unavailable reason=\"[youtube] x: Video unavailable (https://www.youtube.com/watch?v=x&…)\""
+                )
+            );
+            assert_eq!(
+                crate::url_resolve::extractor_failure_log_line(
+                    "Open URL",
+                    &UrlResolveError::Cancelled
+                ),
+                None
+            );
         }
 
         /// Serve `body` as `image/png` to every request until the test ends.
@@ -7241,7 +7411,7 @@ exit 1"#,
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             let poster = okp_core::url_poster::url_poster_path(&cache, original);
             assert!(wait_for(|| poster.is_file()), "{}", poster.display());
             let bytes = fs::read(&poster).expect("poster");
@@ -7274,7 +7444,7 @@ exit 1"#,
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             thread::sleep(Duration::from_millis(300));
             assert_eq!(hits.load(Ordering::SeqCst), 0);
             assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
@@ -7477,7 +7647,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                 session.dispatch(&open_url_cmd(original)),
                 DispatchResult::Accepted { .. }
             ));
-            assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+            wait_for_resolved_open(&session, &engine, tmp.path());
             engine.publish_for_loads(
                 |obs| {
                     obs.playback.duration = Some(45.0);

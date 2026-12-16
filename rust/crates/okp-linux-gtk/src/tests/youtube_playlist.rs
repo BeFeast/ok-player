@@ -164,3 +164,128 @@ fn unavailable_playlist_stops_loading_and_keeps_canonical_retry() {
     assert_eq!(diagnostic.title, "No playable playlist entries");
     assert!(!diagnostic.detail.contains("PLfixture"));
 }
+
+fn wait_for_calls(calls: &dyn Fn() -> String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !calls().contains(needle) {
+        assert!(Instant::now() < deadline, "yt-dlp never ran for {needle}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn next_and_eof_adopt_the_queue_prefetch_instead_of_a_cold_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"},{"id":"fixture0003","title":"Three"}]}"#,
+    )
+    .unwrap();
+    let calls = || fs::read_to_string(root.path().join("calls")).unwrap_or_default();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert_eq!(calls().lines().count(), 2, "flat lookup and first track");
+
+    // The shell's poll tick starts resolving the next track while One plays.
+    sync_queue_prefetch(&state);
+    assert_eq!(
+        state.borrow().url_resolver.queue_prefetch_url(),
+        Some("https://www.youtube.com/watch?v=fixture0002")
+    );
+    wait_for_calls(&calls, "fixture0002");
+    for _ in 0..5 {
+        sync_queue_prefetch(&state);
+    }
+    assert_eq!(
+        calls().lines().count(),
+        3,
+        "ticks never restart the prefetch"
+    );
+
+    // Manual Next adopts it: no further yt-dlp run.
+    assert!(navigate_playlist(&state, 1));
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Two");
+    assert_eq!(
+        calls().lines().count(),
+        3,
+        "Next reused the prefetched stream"
+    );
+
+    // The end of Two auto-advances to the prefetched Three.
+    sync_queue_prefetch(&state);
+    wait_for_calls(&calls, "fixture0003");
+    assert!(advance_playlist_on_eof(&state));
+    settle(&state);
+    assert_eq!(current_media_title(&state.borrow()), "Three");
+    assert_eq!(
+        calls().lines().count(),
+        4,
+        "EOF advance reused the prefetch"
+    );
+
+    // Last item without Repeat: nothing left to prefetch.
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+}
+
+#[test]
+fn private_session_does_not_prefetch_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    state.borrow_mut().private_session = true;
+    sync_queue_prefetch(&state);
+    assert_eq!(state.borrow().url_resolver.queue_prefetch_url(), None);
+}
+
+#[test]
+fn up_next_edit_above_the_playing_track_keeps_the_mpris_position() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    fs::write(
+        root.path().join("flat.json"),
+        r#"{"entries":[{"id":"fixture0001","title":"One"},{"id":"fixture0002","title":"Two"},{"id":"fixture0003","title":"Three"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert!(jump_playlist_index(&state, 1));
+    settle(&state);
+    let playing = Some(PlaybackState {
+        time_pos: Some(95.0),
+        duration: Some(200.0),
+        ..PlaybackState::default()
+    });
+    let previous = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_eq!(previous.position_us, 95_000_000);
+
+    // Removing One renumbers Two's tracklist id while Two keeps playing.
+    assert!(remove_playlist_item(&state, 0));
+    let mut edited = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_ne!(
+        edited.track_id, previous.track_id,
+        "the edit renumbers the id"
+    );
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut edited),
+        None,
+        "a queue edit must not emit Seeked(0)"
+    );
+    assert_eq!(edited.position_us, 95_000_000);
+
+    // A real track change still resets the position.
+    assert!(navigate_playlist(&state, 1));
+    settle(&state);
+    let mut changed = mpris_snapshot_from_state(&state.borrow(), playing);
+    assert_eq!(mpris_track_transition_seek(&edited, &mut changed), Some(0));
+    assert_eq!(changed.position_us, 0);
+}

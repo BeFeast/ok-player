@@ -5,6 +5,7 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod youtube_playlist;
+mod ytdlp_error;
 
 fn local_item(path: &str) -> PlaylistItem {
     PlaylistItem::Local(PathBuf::from(path))
@@ -377,6 +378,55 @@ fn bare_space_is_the_canonical_player_command_with_lock_masks_ignored() {
         gdk::Key::Return,
         gdk::ModifierType::empty()
     ));
+}
+
+#[test]
+fn bare_x_closes_media_with_lock_masks_ignored() {
+    let root = unique_temp_dir("okp-close-media-key");
+    let settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+    for (key, modifiers) in [
+        (gdk::Key::x, gdk::ModifierType::empty()),
+        (gdk::Key::x, gdk::ModifierType::LOCK_MASK),
+        // Caps Lock reports the upper-case keyval with no Shift held.
+        (gdk::Key::X, gdk::ModifierType::LOCK_MASK),
+    ] {
+        assert_eq!(
+            keyboard_action_for_event(&settings, key, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "{key:?} with {modifiers:?}"
+        );
+    }
+    for modifiers in [gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK] {
+        assert_ne!(
+            keyboard_action_for_event(&settings, gdk::Key::x, modifiers),
+            Some(ShortcutAction::CloseMedia),
+            "x with {modifiers:?} is not Close Media"
+        );
+    }
+}
+
+#[test]
+fn keyboard_traces_name_the_focused_control_by_its_own_class() {
+    // The pin keeps focus after the always-on-top click (#1233): the trace names it.
+    assert_eq!(
+        focus_label(
+            "GtkButton",
+            [
+                "flat",
+                "image-button",
+                "okp-player-window-control",
+                "okp-player-window-pin",
+                "is-selected",
+            ],
+        ),
+        "okp-player-window-pin"
+    );
+    assert_eq!(
+        focus_label("GtkMenuButton", ["popup", "okp-osc-speed"]),
+        "okp-osc-speed"
+    );
+    assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
+    assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
 }
 
 #[test]
@@ -2116,6 +2166,69 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
         ..previous.clone()
     };
     assert_eq!(mpris_seeked_position(&previous, &different_media), None);
+}
+
+#[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
+fn mpris_track_transition_ignores_a_renumbered_tracklist_id_for_the_same_source() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t3_abc").unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    // An item inserted above the playing one: same source, new index-based id.
+    let mut renumbered = MprisSnapshot {
+        position_us: 95_200_000,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t4_abc").unwrap(),
+        ..previous.clone()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut renumbered),
+        None
+    );
+    assert_eq!(renumbered.position_us, 95_200_000);
+}
+
+#[test]
+fn mpris_track_transition_resets_when_a_new_source_of_the_same_page_loads() {
+    // A repeated entry of the same video: same URI, but another source loaded.
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        source_generation: 5,
+        ..previous.clone()
+    };
+    assert_eq!(mpris_track_transition_seek(&previous, &mut next), Some(0));
+    assert_eq!(next.position_us, 0);
 }
 
 #[test]
