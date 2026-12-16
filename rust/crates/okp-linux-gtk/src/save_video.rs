@@ -132,6 +132,7 @@ pub(crate) fn start_save_video(
         let input = prepare_input(&mut player, original_url, requested_title);
         player.save_video.save.prepare(input)
     };
+    log_save_timing("prepare");
     report_save_result("prepare", &result);
     match result {
         SaveVideoActionResult::Prepared {
@@ -154,6 +155,38 @@ pub(crate) fn start_save_video(
         | SaveVideoActionResult::ChooseAgain { .. }
         | SaveVideoActionResult::Done {} => {}
     }
+}
+
+/// Run a picker outcome on a later main-loop turn, as the native dialog's callback does.
+///
+/// An idle source (priority 200) never runs while default-priority work stays ready: a busy
+/// player under CI load kept the test picker waiting until the smoke gave up and closed the
+/// session, and the destination then met a closing coordinator (#1209). A zero-delay timeout
+/// at default priority takes its turn alongside that work.
+fn dispatch_picker_outcome(outcome: impl FnOnce() + 'static) -> glib::SourceId {
+    glib::timeout_add_local_once(Duration::ZERO, outcome)
+}
+
+/// Under `OKP_DEBUG_INTERACTIONS`, print when a Save video step happened on the monotonic
+/// clock, so a failed smoke shows the order of prepare, destination and shutdown.
+pub(crate) fn log_save_timing(event: &str) {
+    if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
+        eprintln!(
+            "interaction: save-video-timing={event} monotonic_ms={}",
+            monotonic_millis()
+        );
+    }
+}
+
+/// `CLOCK_MONOTONIC` in milliseconds, comparable with `time.monotonic()` in the smokes.
+pub(crate) fn monotonic_millis() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    (now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000
 }
 
 fn report_save_result(action: &str, result: &SaveVideoActionResult) {
@@ -179,13 +212,12 @@ fn open_save_destination_dialog(
     };
 
     // Test-only: skip the picker and save into this folder under the suggested name.
-    // The choice arrives at default priority, as the native picker's answer does: while a
-    // video plays its area is redrawn on a 16 ms timer, and when a frame costs more than
-    // that (software rendering on a busy host) the loop never goes idle, so an idle
-    // callback here would wait until the window closes (#1276).
+    // Still asynchronous like the native dialog, but at default priority (#1209, #1276).
     if let Some(dir) = env::var_os("OKP_SAVE_VIDEO_DESTINATION_DIR") {
         let path = PathBuf::from(dir).join(&suggested_filename);
-        glib::timeout_add_local_once(Duration::ZERO, move || {
+        log_save_timing("destination-queued");
+        dispatch_picker_outcome(move || {
+            log_save_timing("destination-dispatch");
             on_outcome(SavePickerOutcome::Selected(path));
         });
         return;
@@ -427,6 +459,7 @@ fn apply_save_events(
 /// On window close: stop the coordinator for good. A canceled copy's worker comes back
 /// so the loop can let it remove its partial file before the app quits.
 pub(crate) fn shutdown_save_video(state: &Rc<RefCell<PlayerState>>) -> Option<JoinHandle<()>> {
+    log_save_timing("shutdown");
     let mut player = state.borrow_mut();
     if let Some(poller) = player.save_video.poller.take() {
         poller.remove();
@@ -611,6 +644,82 @@ mod tests {
             ))),
             SavePickerOutcome::Failed(error) if error.contains("portal unavailable")
         ));
+    }
+
+    /// Iterate `context` up to `turns` times while a default-priority source stays ready,
+    /// and report whether the callback queued by `queue` ran (#1209).
+    fn runs_under_default_priority_load(
+        context: &glib::MainContext,
+        queue: impl FnOnce(Rc<Cell<bool>>),
+        turns: usize,
+    ) -> bool {
+        let busy = glib::timeout_add_local(Duration::ZERO, || glib::ControlFlow::Continue);
+        let ran = Rc::new(Cell::new(false));
+        queue(Rc::clone(&ran));
+        for _ in 0..turns {
+            if ran.get() {
+                break;
+            }
+            context.iteration(false);
+        }
+        let ran_under_load = ran.get();
+        busy.remove();
+        // Drain whatever is still queued so the next case starts clean.
+        while context.iteration(false) {}
+        ran_under_load
+    }
+
+    #[test]
+    fn test_picker_outcome_runs_while_default_priority_work_stays_ready() {
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context = glib::MainContext::default();
+        let _context_guard = context.acquire().unwrap();
+
+        // Negative control: the idle source the test picker used before #1209 starves.
+        let idle_ran = runs_under_default_priority_load(
+            &context,
+            |ran| {
+                glib::idle_add_local_once(move || ran.set(true));
+            },
+            64,
+        );
+        assert!(!idle_ran, "an idle source ran under default-priority load");
+
+        for _ in 0..20 {
+            let dispatched = runs_under_default_priority_load(
+                &context,
+                |ran| {
+                    dispatch_picker_outcome(move || ran.set(true));
+                },
+                64,
+            );
+            assert!(
+                dispatched,
+                "the picker outcome starved behind default-priority work"
+            );
+        }
+    }
+
+    #[test]
+    fn test_picker_outcome_stays_asynchronous() {
+        let _serial = SAVE_SHUTDOWN_CONTEXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context = glib::MainContext::default();
+        let _context_guard = context.acquire().unwrap();
+        let ran = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&ran);
+        dispatch_picker_outcome(move || flag.set(true));
+        assert!(!ran.get(), "the picker outcome ran inside the caller");
+        for _ in 0..8 {
+            if ran.get() {
+                break;
+            }
+            context.iteration(false);
+        }
+        assert!(ran.get());
     }
 
     #[test]

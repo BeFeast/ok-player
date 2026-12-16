@@ -599,6 +599,13 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     prefix: "window-pin",
                     css_class: "okp-player-window-pin",
                 },
+                // The Chapters panel Detect chapters row, so headless smokes press the real
+                // action after the window fits to the video instead of guessing from width.
+                NestedPlanes {
+                    host: "side-panel",
+                    prefix: "chapters-detect",
+                    css_class: "okp-detect-row",
+                },
             ],
         },
     );
