@@ -529,7 +529,10 @@ fn connect_termination_signals(window: &gtk::ApplicationWindow) {
         }
         match window.upgrade() {
             Some(window) => {
-                eprintln!("signal {signal}: closing the window");
+                eprintln!(
+                    "signal {signal}: closing the window (monotonic_ms={})",
+                    crate::save_video::monotonic_millis()
+                );
                 window.close();
             }
             None => exit_without_destructors(128 + signal),
