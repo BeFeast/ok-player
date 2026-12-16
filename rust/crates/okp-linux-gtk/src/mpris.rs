@@ -241,13 +241,13 @@ pub(crate) fn update_mpris_snapshot(
     state: &PlayerState,
     playback: Option<PlaybackState>,
 ) {
-    let next = mpris_snapshot_from_state(state, playback);
+    let mut next = mpris_snapshot_from_state(state, playback);
     let (invalidated, tracklist_invalidated, tracklist_replaced, seeked_position) =
         if let Ok(mut snapshot) = snapshot.lock() {
             let invalidated = mpris_invalidated_properties(&snapshot, &next);
             let tracklist_invalidated = mpris_tracklist_invalidated_properties(&snapshot, &next);
             let tracklist_replaced = mpris_tracklist_replaced_signal(&snapshot, &next);
-            let seeked_position = mpris_seeked_position(&snapshot, &next);
+            let seeked_position = mpris_track_transition_seek(&snapshot, &mut next);
             *snapshot = next;
             (
                 invalidated,
@@ -362,6 +362,25 @@ pub(crate) fn mpris_invalidated_properties(
     properties
 }
 
+/// Reset the reported position to 0 when another source starts, so a
+/// controller never shows the previous track's last position on the new one.
+/// Keyed on the media identity (source generation and URI), not the tracklist
+/// id: an Up Next edit above the playing item renumbers its id mid-track and
+/// must not report `Seeked(0)` (#1242).
+pub(crate) fn mpris_track_transition_seek(
+    previous: &MprisSnapshot,
+    next: &mut MprisSnapshot,
+) -> Option<i64> {
+    let track_changed = previous.has_media
+        && next.has_media
+        && (previous.source_generation != next.source_generation || previous.uri != next.uri);
+    if track_changed {
+        next.position_us = 0;
+        return Some(0);
+    }
+    mpris_seeked_position(previous, next)
+}
+
 pub(crate) fn mpris_seeked_position(previous: &MprisSnapshot, next: &MprisSnapshot) -> Option<i64> {
     let same_media = previous.has_media
         && next.has_media
@@ -432,6 +451,7 @@ pub(crate) fn mpris_snapshot_from_state(
         shuffle: state.playlist.list().shuffle(),
         can_go_next: state.playlist.list().len() > 1,
         can_go_previous: state.playlist.list().len() > 1,
+        source_generation: state.source_generation,
         track_id,
         title,
         uri,

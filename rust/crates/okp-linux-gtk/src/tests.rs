@@ -2169,6 +2169,69 @@ fn mpris_seeked_signal_tracks_large_position_jumps_only() {
 }
 
 #[test]
+fn mpris_track_transition_seek_resets_position_when_metadata_changes() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa1".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut next),
+        Some(0),
+        "a new track must not reuse the previous position"
+    );
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
+fn mpris_track_transition_ignores_a_renumbered_tracklist_id_for_the_same_source() {
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t3_abc").unwrap(),
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    // An item inserted above the playing one: same source, new index-based id.
+    let mut renumbered = MprisSnapshot {
+        position_us: 95_200_000,
+        track_id: OwnedObjectPath::try_from("/com/okplayer/track/t4_abc").unwrap(),
+        ..previous.clone()
+    };
+    assert_eq!(
+        mpris_track_transition_seek(&previous, &mut renumbered),
+        None
+    );
+    assert_eq!(renumbered.position_us, 95_200_000);
+}
+
+#[test]
+fn mpris_track_transition_resets_when_a_new_source_of_the_same_page_loads() {
+    // A repeated entry of the same video: same URI, but another source loaded.
+    let previous = MprisSnapshot {
+        has_media: true,
+        position_us: 95_000_000,
+        source_generation: 4,
+        uri: Some("https://www.youtube.com/watch?v=aaaaaaaaaa2".to_owned()),
+        ..MprisSnapshot::default()
+    };
+    let mut next = MprisSnapshot {
+        source_generation: 5,
+        ..previous.clone()
+    };
+    assert_eq!(mpris_track_transition_seek(&previous, &mut next), Some(0));
+    assert_eq!(next.position_us, 0);
+}
+
+#[test]
 fn mpris_volume_setter_maps_to_mpv_percent_range() {
     assert_eq!(mpris_volume_to_mpv_percent(0.0), Some(0.0));
     assert_eq!(mpris_volume_to_mpv_percent(0.42), Some(42.0));
