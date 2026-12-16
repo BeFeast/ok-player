@@ -474,7 +474,11 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let mut guard = state.borrow_mut();
     let state = &mut *guard;
     let current = current_history_source(state);
-    let media_active = has_loaded_media_state(state) && !state.url_resolver.is_resolving();
+    // Only once the engine took the current source: a URL becomes the source as its resolve
+    // starts, and a prefetch then would race that open. The resolver also waits for the
+    // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
+    let media_active = has_loaded_media_state(state)
+        && state.media_load_state == network_media::MediaLoadState::Playing;
     let target = okp_session::queue_prefetch::queue_prefetch_target(
         media_active,
         state.private_session,

@@ -11,11 +11,13 @@
 //! Each tool is the official release binary for this platform, kept in the
 //! player's data directory, verified against the release's published SHA-256,
 //! staged next to its target and renamed into place, so a failed or tampered
-//! download never replaces a working copy. On macOS `yt-dlp` is the unpacked
-//! ("onedir") build, `yt-dlp_macos.zip`: the single-file `yt-dlp_macos`
-//! unpacks its whole Python runtime to a temporary folder on every run, which
-//! measured about 5.9 s before `--version` printed, against 0.2 s for the
-//! unpacked build, and so made every YouTube open wait that long.
+//! download never replaces a working copy. On macOS and Linux `yt-dlp` is the
+//! unpacked ("onedir") build, `yt-dlp_macos.zip` / `yt-dlp_linux.zip`: the
+//! single-file build unpacks its whole Python runtime to a temporary folder on
+//! every run. That measured about 5.9 s before `--version` printed on a Mac,
+//! against 0.2 s unpacked; on Linux every run of a YouTube open paid it again
+//! (#1250). A single-file copy an earlier version installed keeps working
+//! until the unpacked release replaces it.
 //!
 //! The player checks for a new release on a schedule ([`CHECK_INTERVAL`]) and
 //! after a bot-wall failure ([`BOT_WALL_RECHECK`]). Discovery prefers the
@@ -105,16 +107,26 @@ impl ToolSpec {
     #[must_use]
     pub fn yt_dlp_for(os: &str, arch: &str) -> Option<Self> {
         let (asset, packaging) = match (os, arch) {
-            // The unpacked build: the single-file one spends seconds unpacking
-            // itself on every run (module docs).
+            // The unpacked builds: the single-file ones spend seconds
+            // unpacking themselves on every run (module docs).
             ("macos", _) => (
                 "yt-dlp_macos.zip",
                 Packaging::ZipDir {
                     entry: "yt-dlp_macos",
                 },
             ),
-            ("linux", "x86_64") => ("yt-dlp_linux", Packaging::Binary),
-            ("linux", "aarch64") => ("yt-dlp_linux_aarch64", Packaging::Binary),
+            ("linux", "x86_64") => (
+                "yt-dlp_linux.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_linux",
+                },
+            ),
+            ("linux", "aarch64") => (
+                "yt-dlp_linux_aarch64.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_linux_aarch64",
+                },
+            ),
             ("windows", "x86_64") => ("yt-dlp.exe", Packaging::Binary),
             ("windows", "aarch64") => ("yt-dlp_arm64.exe", Packaging::Binary),
             _ => return None,
@@ -867,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_gets_the_unpacked_yt_dlp_build_and_others_keep_theirs() {
+    fn macos_and_linux_get_the_unpacked_yt_dlp_build_and_windows_keeps_its_own() {
         let mac = ToolSpec::yt_dlp_for("macos", "aarch64").expect("macOS release");
         assert_eq!(mac.asset, "yt-dlp_macos.zip");
         assert_eq!(
@@ -880,7 +892,27 @@ mod tests {
         let linux = ToolSpec::yt_dlp_for("linux", "x86_64").expect("Linux release");
         assert_eq!(
             (linux.asset, linux.packaging),
-            ("yt-dlp_linux", Packaging::Binary)
+            (
+                "yt-dlp_linux.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_linux"
+                }
+            )
+        );
+        let arm = ToolSpec::yt_dlp_for("linux", "aarch64").expect("Linux arm release");
+        assert_eq!(
+            (arm.asset, arm.packaging),
+            (
+                "yt-dlp_linux_aarch64.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_linux_aarch64"
+                }
+            )
+        );
+        let windows = ToolSpec::yt_dlp_for("windows", "x86_64").expect("Windows release");
+        assert_eq!(
+            (windows.asset, windows.packaging),
+            ("yt-dlp.exe", Packaging::Binary)
         );
         assert_eq!(ToolSpec::yt_dlp_for("freebsd", "x86_64"), None);
     }

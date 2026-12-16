@@ -3528,7 +3528,7 @@ fn a_launching_process_hands_over_its_startup_id_in_the_platform_data() {
 
 #[test]
 fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
-    use okp_core::managed_tools::{ManagedToolsSetting, ToolSpec};
+    use okp_core::managed_tools::{ManagedToolsSetting, Packaging, ToolSpec};
     use std::os::unix::fs::PermissionsExt;
 
     // The Open URL smoke exercises window startup with a fresh data home.
@@ -3539,16 +3539,35 @@ fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
     let release = root.path().join("release");
     fs::create_dir_all(&release).unwrap();
     let script = b"#!/bin/sh\necho 2026.12.15\n";
+    // Packed as this platform's release ships it: on Linux the unpacked
+    // ("onedir") build in a zip (#1250).
+    let asset = match spec.packaging {
+        Packaging::ZipDir { entry } => {
+            use std::io::Write;
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            writer
+                .start_file(
+                    entry,
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+                )
+                .unwrap();
+            writer.write_all(script).unwrap();
+            writer.finish().unwrap();
+            buffer.into_inner()
+        }
+        _ => script.to_vec(),
+    };
     fs::write(
         release.join("SHA2-256SUMS"),
         format!(
             "{}  {}\n",
-            okp_core::sha256sums::sha256_hex(script),
+            okp_core::sha256sums::sha256_hex(&asset),
             spec.asset
         ),
     )
     .unwrap();
-    fs::write(release.join(spec.asset), script).unwrap();
+    fs::write(release.join(spec.asset), &asset).unwrap();
 
     // Off: discovery stays on PATH, nothing is installed (the negative control).
     let off_home = root.path().join("off");
@@ -3564,7 +3583,10 @@ fn the_shell_keeps_its_own_yt_dlp_under_the_data_home() {
         &ManagedToolsSetting::Directory(release),
         Some(data_home.clone()),
     );
-    let expected = data_home.join("ok-player/tools/yt-dlp/yt-dlp");
+    let expected = match spec.packaging {
+        Packaging::ZipDir { entry } => data_home.join("ok-player/tools/yt-dlp/current").join(entry),
+        _ => data_home.join("ok-player/tools/yt-dlp/yt-dlp"),
+    };
     assert_eq!(resolver.managed_executable(), Some(expected.as_path()));
     resolver.wait_for_managed_update();
     assert_eq!(resolver.discover(), Some(expected.clone()));
