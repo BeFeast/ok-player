@@ -2209,7 +2209,15 @@ pub(crate) fn connect_state_poll(
         let surface_owns_window = has_media && (music_owns || browsing_overlay);
         lyrics_surface.widget().set_visible(!music_owns);
         chrome.widget().set_visible(!surface_owns_window);
-        window_chrome.widget().set_visible(!surface_owns_window);
+        // The window controls stay; the film's title and browse pills give way to the
+        // surface's own navigation.
+        // (`set_title` above shows them again on every poll that the video owns.)
+        if surface_owns_window {
+            window_chrome.browse_home_button.set_visible(false);
+            window_chrome.browse_history_button.set_visible(false);
+            window_chrome.media_icon.set_visible(false);
+            window_chrome.title_label.set_visible(false);
+        }
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);
 

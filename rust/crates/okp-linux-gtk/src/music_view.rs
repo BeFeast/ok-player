@@ -33,6 +33,9 @@ pub(crate) struct MusicNow {
     pub(crate) live: bool,
 }
 
+/// Opens Music or Now Playing in the surrounding idle surface.
+pub(crate) type MusicNavigator = Rc<dyn Fn(MusicNav)>;
+
 /// The Music queue as listed in the bar's Up Next: items and the current index.
 type MusicQueueView = (Vec<PlaylistItem>, Option<usize>);
 
@@ -114,7 +117,7 @@ pub(crate) struct MusicSurface {
     now_key: RefCell<Option<NowKey>>,
     queue_key: RefCell<Option<MusicQueueView>>,
     now_playing: RefCell<Option<MusicNow>>,
-    nav: RefCell<Option<Rc<dyn Fn(MusicNav)>>>,
+    nav: RefCell<Option<MusicNavigator>>,
     weak_self: RefCell<std::rc::Weak<MusicSurface>>,
 }
 
@@ -422,7 +425,7 @@ impl MusicSurface {
         self.weak_self.borrow().upgrade()
     }
 
-    pub(crate) fn set_nav(&self, nav: Rc<dyn Fn(MusicNav)>) {
+    pub(crate) fn set_nav(&self, nav: MusicNavigator) {
         *self.nav.borrow_mut() = Some(nav);
     }
 
