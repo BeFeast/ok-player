@@ -249,6 +249,20 @@ class AppImageGateTests(unittest.TestCase):
         self.assertFalse((out / "launch-5-attempt1.log").exists())
 
 
+class PortablePackageOwnershipTests(unittest.TestCase):
+    def test_container_lane_pre_creates_workspace_parents_before_run(self):
+        script = SCRIPT.with_name("build-linux-portable-package.sh")
+        text = script.read_text(encoding="utf-8")
+        prepare = 'mkdir -p "$ROOT/artifacts" "$ROOT/rust/target"'
+        run = '"$CONTAINER_RUNTIME" run'
+        self.assertIn(prepare, text, "host must own artifacts/ and rust/target/ before bind-mount (#1262)")
+        self.assertLess(
+            text.index(prepare),
+            text.index(run),
+            "parent dirs must exist on the host before container run (#1262)",
+        )
+
+
 class AppImageBuildTests(unittest.TestCase):
     def test_build_handoff_binds_image_to_first_parent_source(self):
         with tempfile.TemporaryDirectory() as directory:

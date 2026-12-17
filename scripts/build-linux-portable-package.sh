@@ -58,6 +58,11 @@ fi
   --file "$ROOT/scripts/linux-portable-builder.Dockerfile" \
   "$ROOT/scripts"
 
+# Pre-create top-level output parents on the host so a rootful container does
+# not leave root-owned artifacts/ or rust/target/ when only nested lanes exist
+# (#1262). Fixup still walks ancestors for any root-created intermediates.
+mkdir -p "$ROOT/artifacts" "$ROOT/rust/target"
+
 "$CONTAINER_RUNTIME" run --rm \
   --mount "type=bind,src=$ROOT,dst=/workspace" \
   --mount "type=volume,src=ok-player-cargo-registry,dst=/root/.cargo/registry" \
