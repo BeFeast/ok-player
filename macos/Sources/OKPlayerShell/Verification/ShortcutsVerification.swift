@@ -1,5 +1,50 @@
 import AppKit
 
+/// Decides when a Play/Pause toggle has landed in the engine rather than only in
+/// the core's optimistic status. `TogglePause` sets the snapshot status at once
+/// and sends mpv an async `cycle pause`; the `pause` echo of an earlier toggle can
+/// still arrive afterwards and flip the status back for a moment (#1290).
+///
+/// Playing is settled once the media clock advances by `advance` seconds and
+/// `frames` new frames swap while the status stays playing. Paused is settled once
+/// the clock holds still for `hold` seconds while the status stays paused. Any
+/// other status, a missing clock, or (for paused) a clock that still moves starts
+/// the measurement again.
+struct PlaybackSettle {
+    let target: Status
+    let advance: Double
+    let frames: Int
+    let hold: TimeInterval
+    private var anchor: (time: Double, swaps: Int, at: TimeInterval)?
+
+    init(target: Status, advance: Double = 0.25, frames: Int = 3, hold: TimeInterval = 0.5) {
+        self.target = target
+        self.advance = advance
+        self.frames = frames
+        self.hold = hold
+    }
+
+    mutating func observe(status: Status, timePos: Double?, swaps: Int, now: TimeInterval) -> Bool {
+        guard status == target, let time = timePos else {
+            anchor = nil
+            return false
+        }
+        guard let start = anchor else {
+            anchor = (time, swaps, now)
+            return false
+        }
+        if target == .playing {
+            if time < start.time { anchor = (time, swaps, now); return false }
+            return time >= start.time + advance && swaps >= start.swaps + frames
+        }
+        if time != start.time {
+            anchor = (time, swaps, now)
+            return false
+        }
+        return now - start.at >= hold
+    }
+}
+
 @MainActor
 extension VerifyRun {
     private var playPauseID: String { "play-pause" }
@@ -98,9 +143,9 @@ extension VerifyRun {
         try verifyShortcutInvocation("primary") {
             try pressKey("r", code: 15, modifiers: .command)
         }
-        try await wait("primary shortcut pauses playback", timeout: 3) { self.snapshot.status == .paused }
+        try await waitForPlayback("primary shortcut pauses playback", .paused)
         try verifyShortcutInvocation("secondary") { try pressKey("u", code: 32) }
-        try await wait("secondary shortcut resumes playback", timeout: 3) { self.snapshot.status == .playing }
+        try await waitForPlayback("secondary shortcut resumes playback", .playing)
 
         let (menu, item) = try playPauseMenu()
         menu.update()
@@ -109,7 +154,7 @@ extension VerifyRun {
             let event = try shortcutEvent("r", code: 15, modifiers: .command, window: app.window)
             checkShortcut(NSApp.mainMenu?.performKeyEquivalent(with: event) == true, "menu_takes_key")
         }
-        try await wait("AppKit menu pauses playback", timeout: 3) { self.snapshot.status == .paused }
+        try await waitForPlayback("AppKit menu pauses playback", .paused)
 
         let context = app.commandPopover
         guard context.show() else { throw VerifyError("Could not open the player command menu") }
@@ -121,8 +166,19 @@ extension VerifyRun {
         }
         checkShortcut(button.accessibilityHelp() == "Cmd+R or U", "context_hints")
         try verifyShortcutInvocation("context") { button.performClick(nil) }
-        try await wait("context command resumes playback", timeout: 3) { self.snapshot.status == .playing }
+        try await waitForPlayback("context command resumes playback", .playing)
         guard context.show() else { throw VerifyError("Could not reopen the context menu for capture") }
+    }
+
+    /// Wait until the engine itself has applied the last Play/Pause toggle.
+    /// The snapshot flips at once while mpv receives an async `cycle pause`, so a
+    /// status check alone can pass before the engine reports back (#1290).
+    private func waitForPlayback(_ step: String, _ target: Status, timeout: TimeInterval = 5) async throws {
+        var settle = PlaybackSettle(target: target)
+        try await wait(step, timeout: timeout) {
+            settle.observe(status: self.snapshot.status, timePos: self.snapshot.timePos, swaps: self.swaps,
+                           now: ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     private func resetShortcutBindings() throws {
