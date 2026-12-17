@@ -1242,17 +1242,29 @@ pub(crate) fn build_controls(
     up_next_button.set_tooltip_text(Some("Toggle Up Next panel"));
     up_next_button.set_sensitive(false);
 
-    let media_thumb_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    media_thumb_box.add_css_class("okp-osc-thumb");
-    media_thumb_box.set_size_request(48, 27);
-    media_thumb_box.set_valign(gtk::Align::Center);
-    media_thumb_box.set_halign(gtk::Align::Center);
+    let media_thumb_overlay = gtk::Overlay::new();
+    media_thumb_overlay.add_css_class("okp-osc-thumb");
+    media_thumb_overlay.set_size_request(64, 36);
+    media_thumb_overlay.set_valign(gtk::Align::Center);
+    media_thumb_overlay.set_halign(gtk::Align::Center);
+    media_thumb_overlay.set_overflow(gtk::Overflow::Hidden);
+
+    let media_thumb_placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    media_thumb_placeholder.set_size_request(64, 36);
     let media_thumb_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
     media_thumb_icon.set_pixel_size(14);
     media_thumb_icon.set_halign(gtk::Align::Center);
     media_thumb_icon.set_valign(gtk::Align::Center);
     media_thumb_icon.set_hexpand(true);
-    media_thumb_box.append(&media_thumb_icon);
+    media_thumb_placeholder.append(&media_thumb_icon);
+    media_thumb_overlay.set_child(Some(&media_thumb_placeholder));
+
+    let media_thumb_picture = gtk::Picture::new();
+    media_thumb_picture.set_size_request(64, 36);
+    media_thumb_picture.set_can_shrink(true);
+    media_thumb_picture.set_content_fit(gtk::ContentFit::Cover);
+    media_thumb_picture.set_visible(false);
+    media_thumb_overlay.add_overlay(&media_thumb_picture);
 
     let media_title_label = gtk::Label::new(Some("OK Player"));
     media_title_label.add_css_class("okp-osc-media-title");
@@ -1272,10 +1284,10 @@ pub(crate) fn build_controls(
     media_text_box.append(&media_title_label);
     media_text_box.append(&media_meta_label);
 
-    let media_info_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let media_info_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     media_info_box.add_css_class("okp-osc-media-info");
     media_info_box.set_valign(gtk::Align::Center);
-    media_info_box.append(&media_thumb_box);
+    media_info_box.append(&media_thumb_overlay);
     media_info_box.append(&media_text_box);
 
     let panel_divider = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1421,7 +1433,7 @@ pub(crate) fn build_controls(
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
-    up_next_revealer.set_margin_end(0);
+    up_next_revealer.set_margin_end(16);
     up_next_revealer.set_margin_bottom(SIDE_PANEL_BOTTOM_INSET);
     up_next_revealer.set_transition_duration(if playback_animations_enabled() {
         SIDE_PANEL_TRANSITION_MS
@@ -1739,6 +1751,8 @@ pub(crate) fn build_controls(
         chapters_button,
         up_next_button,
         media_info_box,
+        media_thumb_picture,
+        media_thumb_path: RefCell::new(None),
         media_title_label,
         media_meta_label,
         panel_divider,

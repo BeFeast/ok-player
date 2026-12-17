@@ -607,6 +607,13 @@ mod imp {
             } else {
                 self.obj().remove_css_class("is-narrow");
             }
+            for (child, kind) in children.iter() {
+                if *kind == VideoIIIKind::MediaInfo
+                    && let Some(first) = child.first_child()
+                {
+                    first.set_visible(!layout.narrow);
+                }
+            }
 
             if let Some(sink) = self.collapsed_sink.borrow().as_ref()
                 && *sink.borrow() != layout.collapsed

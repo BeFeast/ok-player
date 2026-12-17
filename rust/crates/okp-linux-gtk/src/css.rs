@@ -4996,57 +4996,139 @@ pub(crate) const OKP_STYLESHEET: &str = "
             background: rgba(255, 255, 255, 0.18);
         }
 
+        /* Light Home/History top chrome: no dark gradient scrim, crisp dark window control icons. */
+        .okp-root.is-light:not(.has-video-scrim) .okp-window-title-scrim {
+            background: transparent;
+        }
+
+        .okp-root.is-light:not(.has-video-scrim) .okp-player-window-controls button,
+        .okp-root.is-light:not(.has-video-scrim) button.okp-player-window-control,
+        .okp-root.is-light:not(.has-video-scrim) label.okp-player-window-control-glyph {
+            color: @okp_light_text;
+        }
+
+        .okp-root.is-light:not(.has-video-scrim) .okp-player-window-controls button:hover,
+        .okp-root.is-light:not(.has-video-scrim) button.okp-player-window-control:hover {
+            background: alpha(@okp_light_text, 0.08);
+            color: @okp_light_text;
+        }
+
+        /* Full-bleed edge-to-edge Home Hero matching macOS OK Player III (1392.25). */
+        .okp-welcome-recents.okp-home-full-bleed {
+            padding: 0;
+        }
+
         .okp-home-hero {
-            border-radius: 12px;
-            margin-bottom: 12px;
-            border: 1px solid alpha(@okp_dark_border_subtle, 0.60);
+            border-radius: 0;
+            margin: 0;
+            border: none;
+        }
+
+        .okp-home-hero-backdrop {
+            background: @okp_dark_surface;
+        }
+
+        .is-light .okp-home-hero-backdrop {
+            background: @okp_light_surface_raised;
         }
 
         .okp-home-hero-backdrop progressbar.okp-history-thumb-progress {
             opacity: 0;
         }
 
-        .is-light .okp-home-hero {
-            border-color: @okp_light_border_subtle;
+        .is-light .okp-home-hero-scrim {
+            background: linear-gradient(
+                90deg,
+                @okp_light_canvas 0%,
+                alpha(@okp_light_canvas, 0.96) 16%,
+                alpha(@okp_light_canvas, 0.82) 32%,
+                alpha(@okp_light_canvas, 0.48) 46%,
+                alpha(@okp_light_canvas, 0.0) 62%
+            );
         }
 
-        .okp-home-hero-scrim {
-            background: linear-gradient(95deg, rgba(10, 12, 20, 0.88) 0%, rgba(10, 12, 20, 0.62) 52%, rgba(10, 12, 20, 0.18) 100%);
+        .is-dark .okp-home-hero-scrim {
+            background: linear-gradient(
+                90deg,
+                @okp_dark_canvas 0%,
+                alpha(@okp_dark_canvas, 0.94) 16%,
+                alpha(@okp_dark_canvas, 0.78) 34%,
+                alpha(@okp_dark_canvas, 0.42) 48%,
+                alpha(@okp_dark_canvas, 0.0) 64%
+            );
+        }
+
+        .is-light .okp-home-hero-bottom-fade {
+            background: linear-gradient(
+                to bottom,
+                alpha(@okp_light_canvas, 0.0) 68%,
+                @okp_light_canvas 100%
+            );
+        }
+
+        .is-dark .okp-home-hero-bottom-fade {
+            background: linear-gradient(
+                to bottom,
+                alpha(@okp_dark_canvas, 0.0) 68%,
+                @okp_dark_canvas 100%
+            );
         }
 
         .okp-home-hero-content {
-            padding: 16px 22px;
+            padding: 32px 40px 26px 40px;
         }
 
         .okp-home-hero-eyebrow {
-            color: rgba(255, 255, 255, 0.72);
-            font-size: 10.5px;
+            font-size: 11px;
             font-weight: 700;
-            letter-spacing: 0.08em;
+            letter-spacing: 0.10em;
+        }
+
+        .is-light .okp-home-hero-eyebrow {
+            color: @okp_light_accent;
+        }
+
+        .is-dark .okp-home-hero-eyebrow {
+            color: @okp_dark_text_muted;
         }
 
         .okp-home-hero-title {
-            color: #ffffff;
-            font-size: 24px;
+            font-size: 42px;
             font-weight: 760;
         }
 
+        .is-light .okp-home-hero-title {
+            color: @okp_light_text;
+        }
+
+        .is-dark .okp-home-hero-title {
+            color: @okp_dark_text;
+        }
+
         .okp-home-hero-meta {
-            color: rgba(255, 255, 255, 0.78);
-            font-size: 12.5px;
+            font-size: 13.5px;
+            font-weight: 500;
+        }
+
+        .is-light .okp-home-hero-meta {
+            color: @okp_light_text_muted;
+        }
+
+        .is-dark .okp-home-hero-meta {
+            color: @okp_dark_text_muted;
         }
 
         .okp-home-hero-actions {
-            margin-top: 8px;
+            margin-top: 10px;
         }
 
         button.okp-home-hero-button {
-            min-height: 36px;
-            padding: 6px 18px;
+            min-height: 44px;
+            padding: 8px 24px;
             border-radius: 999px;
             border: none;
             box-shadow: none;
-            font-size: 13px;
+            font-size: 14px;
             font-weight: 700;
         }
 
@@ -5060,6 +5142,27 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_on_accent;
         }
 
+        button.okp-home-show-all-pill {
+            min-height: 30px;
+            padding: 4px 14px;
+            border-radius: 999px;
+            box-shadow: none;
+            font-size: 12px;
+            font-weight: 650;
+        }
+
+        .is-light button.okp-home-show-all-pill {
+            background: alpha(@okp_light_surface, 0.88);
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+
+        .is-dark button.okp-home-show-all-pill {
+            background: alpha(@okp_dark_surface, 0.78);
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+
         progressbar.okp-home-hero-progress,
         progressbar.okp-home-hero-progress trough,
         progressbar.okp-home-hero-progress progress {
@@ -5068,8 +5171,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border: none;
         }
 
-        progressbar.okp-home-hero-progress trough {
-            background: rgba(255, 255, 255, 0.24);
+        .is-light progressbar.okp-home-hero-progress trough {
+            background: alpha(@okp_light_text, 0.18);
+        }
+
+        .is-dark progressbar.okp-home-hero-progress trough {
+            background: alpha(@okp_dark_text, 0.22);
         }
 
         .is-light progressbar.okp-home-hero-progress progress {
@@ -5081,17 +5188,69 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-home-hero-state {
-            color: rgba(255, 255, 255, 0.82);
-            font-size: 11px;
+            font-size: 11.5px;
             font-weight: 600;
         }
 
-        .okp-home-section-header {
-            margin-top: 4px;
+        .is-light .okp-home-hero-state {
+            color: @okp_light_text_muted;
         }
 
-        .okp-home-section-title {
+        .is-dark .okp-home-hero-state {
+            color: @okp_dark_text_muted;
+        }
+
+        .okp-home-history-section {
+            padding: 18px 40px 28px 40px;
+        }
+
+        button.okp-home-history-heading {
+            padding: 2px 0;
+            border: none;
+            background: transparent;
+            box-shadow: none;
             font-size: 20px;
+            font-weight: 740;
+        }
+
+        .is-light button.okp-home-history-heading {
+            color: @okp_light_text;
+        }
+
+        .is-dark button.okp-home-history-heading {
+            color: @okp_dark_text;
+        }
+
+        .okp-home-card-thumb {
+            border-radius: 10px;
+        }
+
+        button.okp-footer-pill-button {
+            min-height: 30px;
+            padding: 4px 12px;
+            margin-right: 8px;
+            border-radius: 999px;
+            box-shadow: none;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .is-light button.okp-footer-pill-button {
+            background: @okp_light_surface_raised;
+            border: 1px solid @okp_light_border_subtle;
+            color: @okp_light_text;
+        }
+
+        .is-dark button.okp-footer-pill-button {
+            background: @okp_dark_surface_raised;
+            border: 1px solid @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+
+        /* Floating 4-corner rounded shared right panel. */
+        .okp-up-next-panel {
+            border-radius: 14px;
+            border-width: 1px;
         }
 
         /* Video III palette-aware bottom transport panel */

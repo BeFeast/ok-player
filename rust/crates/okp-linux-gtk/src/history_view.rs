@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const WELCOME_ITEM_LIMIT: usize = 7;
 const HISTORY_LOADING_MILLIS: u64 = 180;
-const HOME_HERO_HEIGHT: i32 = 176;
+const HOME_HERO_HEIGHT: i32 = 300;
+const HOME_CARD_WIDTH: i32 = 228;
+const HOME_CARD_HEIGHT: i32 = 128;
 
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
@@ -30,7 +32,7 @@ const WELCOME_DROP_TARGET_WIDTH: i32 =
     WELCOME_CONTENT_WIDTH - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP;
 const WELCOME_ACTION_ROW_HEIGHT: i32 = 84;
 const WELCOME_ACTION_BUTTON_GAP: i32 = 8;
-const HISTORY_WRAPPER_WIDTH: i32 = 792;
+const HISTORY_WRAPPER_WIDTH: i32 = 1220;
 const HISTORY_ROW_MIN_HEIGHT: i32 = 60;
 const HISTORY_METADATA_WIDTH: i32 = 104;
 
@@ -255,14 +257,16 @@ fn welcome_page(
     scroller.set_hexpand(true);
     scroller.set_vexpand(true);
 
-    let center = gtk::CenterBox::new();
-    center.set_hexpand(true);
-    center.set_vexpand(true);
-    let (page, history_button) = match model {
-        WelcomeShelf::Empty => (
-            first_run_welcome(parent, Rc::clone(&state), Rc::clone(&status_toast)),
-            None,
-        ),
+    match model {
+        WelcomeShelf::Empty => {
+            let center = gtk::CenterBox::new();
+            center.set_hexpand(true);
+            center.set_vexpand(true);
+            let page = first_run_welcome(parent, Rc::clone(&state), Rc::clone(&status_toast));
+            center.set_center_widget(Some(&page));
+            scroller.set_child(Some(&center));
+            (scroller, None)
+        }
         WelcomeShelf::Items(items) => {
             let (page, button) = continue_watching_welcome(
                 surface.clone(),
@@ -271,12 +275,10 @@ fn welcome_page(
                 Rc::clone(&status_toast),
                 items,
             );
-            (page, Some(button))
+            scroller.set_child(Some(&page));
+            (scroller, Some(button))
         }
-    };
-    center.set_center_widget(Some(&page));
-    scroller.set_child(Some(&center));
-    (scroller, history_button)
+    }
 }
 
 fn first_run_welcome(
@@ -315,81 +317,87 @@ fn continue_watching_welcome(
 ) -> (gtk::Box, gtk::Button) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("okp-welcome-recents");
-    content.set_halign(gtk::Align::Center);
+    content.add_css_class("okp-home-full-bleed");
+    content.set_hexpand(true);
+    content.set_halign(gtk::Align::Fill);
     content.set_valign(gtk::Align::Start);
+
+    let total_count = items.len();
+    let show_all_button = gtk::Button::with_label(&format!("Show all ({total_count}) ›"));
+    show_all_button.add_css_class("okp-home-show-all-pill");
+    show_all_button.set_has_frame(false);
+    show_all_button.set_halign(gtk::Align::End);
+    show_all_button.set_valign(gtk::Align::Start);
+    {
+        let sa_surface = surface.clone();
+        let sa_parent = parent.clone();
+        let sa_state = Rc::clone(&state);
+        let sa_toast = Rc::clone(&status_toast);
+        show_all_button.connect_clicked(move |_| {
+            sa_surface.show_history(&sa_parent, Rc::clone(&sa_state), Rc::clone(&sa_toast));
+        });
+    }
 
     if let Some(hero_item) = items.first() {
         content.append(&home_hero_card(
             hero_item,
+            &show_all_button,
             surface.clone(),
             Rc::clone(&state),
             Rc::clone(&status_toast),
         ));
     }
 
-    let section_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    section_header.add_css_class("okp-home-section-header");
-    let title = gtk::Label::new(Some("Continue watching"));
-    title.add_css_class("okp-welcome-recents-title");
-    title.add_css_class("okp-home-section-title");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    reflowing_copy(&title);
-    section_header.append(&title);
-    content.append(&section_header);
+    let history_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    history_section.add_css_class("okp-home-history-section");
+    history_section.set_hexpand(true);
+    history_section.set_halign(gtk::Align::Fill);
 
-    let subtitle = gtk::Label::new(Some("Pick up where you left off — or open something new."));
-    subtitle.add_css_class("okp-welcome-recents-subtitle");
-    subtitle.set_xalign(0.0);
-    reflowing_copy(&subtitle);
-    content.append(&subtitle);
+    let history_heading = gtk::Button::with_label("History ›");
+    history_heading.add_css_class("okp-home-history-heading");
+    history_heading.set_has_frame(false);
+    history_heading.set_halign(gtk::Align::Start);
+    {
+        let hh_surface = surface.clone();
+        let hh_parent = parent.clone();
+        let hh_state = Rc::clone(&state);
+        let hh_toast = Rc::clone(&status_toast);
+        history_heading.connect_clicked(move |_| {
+            hh_surface.show_history(&hh_parent, Rc::clone(&hh_state), Rc::clone(&hh_toast));
+        });
+    }
+    history_section.append(&history_heading);
 
     let shelf = gtk::FlowBox::new();
     shelf.add_css_class("okp-recents-shelf");
+    shelf.add_css_class("okp-home-history-shelf");
     shelf.set_selection_mode(gtk::SelectionMode::None);
     shelf.set_homogeneous(false);
     shelf.set_min_children_per_line(1);
-    shelf.set_max_children_per_line(4);
-    shelf.set_column_spacing(RECENT_GAP as u32);
-    shelf.set_row_spacing(RECENT_GAP as u32);
+    shelf.set_max_children_per_line(6);
+    shelf.set_column_spacing(16);
+    shelf.set_row_spacing(16);
     shelf.set_hexpand(true);
     shelf.set_halign(gtk::Align::Fill);
     let secondary_items = if items.len() > 1 { &items[1..] } else { items };
     for item in secondary_items {
-        let card = recent_card(item, Rc::clone(&state), Rc::clone(&status_toast));
-        let card_surface = surface.clone();
-        card.connect_clicked(move |_| card_surface.close_browse());
+        let card = home_continuation_card(
+            item,
+            surface.clone(),
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        );
         shelf.insert(&card, -1);
     }
-    let (history_child, history_button) = recent_history_column(
-        surface.clone(),
-        parent,
-        Rc::clone(&state),
-        Rc::clone(&status_toast),
-    );
-    shelf.insert(&history_child, -1);
-    content.append(&shelf);
+    history_section.append(&shelf);
+    content.append(&history_section);
 
-    let action_column = gtk::Box::new(gtk::Orientation::Vertical, WELCOME_ACTION_BUTTON_GAP);
-    action_column.add_css_class("okp-welcome-action-column");
-    action_column.set_size_request(WELCOME_ACTION_COLUMN_WIDTH, WELCOME_ACTION_ROW_HEIGHT);
-    action_column.set_hexpand(false);
-    action_column.set_halign(gtk::Align::Start);
-    let open_file = open_file_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
-    open_file.set_hexpand(true);
-    action_column.append(&open_file);
-    let open_url = open_url_button(parent, Rc::clone(&state), Rc::clone(&status_toast));
-    open_url.set_hexpand(true);
-    action_column.append(&open_url);
-    let drop_target = welcome_drop_target(parent, state, status_toast, false);
-    drop_target.set_size_request(-1, WELCOME_ACTION_ROW_HEIGHT);
-    drop_target.set_hexpand(true);
-    let actions = WelcomeActionRow::new(&action_column, &drop_target);
-    actions.add_css_class("okp-welcome-action-row");
-    actions.set_hexpand(true);
-    actions.set_halign(gtk::Align::Fill);
-    content.append(&actions);
-    (content, history_button)
+    let _ = (
+        WELCOME_ACTION_COLUMN_WIDTH,
+        WELCOME_ACTION_ROW_HEIGHT,
+        WELCOME_ACTION_BUTTON_GAP,
+    );
+    (content, show_all_button)
 }
 
 pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static str {
@@ -401,6 +409,7 @@ pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static s
 
 fn home_hero_card(
     item: &HistoryItem,
+    show_all_button: &gtk::Button,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
@@ -412,12 +421,25 @@ fn home_hero_card(
     hero.set_size_request(-1, HOME_HERO_HEIGHT);
     hero.set_overflow(gtk::Overflow::Hidden);
 
-    let backdrop = history_thumbnail(item, WELCOME_CONTENT_WIDTH, HOME_HERO_HEIGHT, false);
+    let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
     backdrop.add_css_class("okp-home-hero-backdrop");
     backdrop.set_hexpand(true);
     backdrop.set_vexpand(true);
-    backdrop.set_halign(gtk::Align::Fill);
-    backdrop.set_valign(gtk::Align::Fill);
+    backdrop.set_size_request(-1, HOME_HERO_HEIGHT);
+    if let Some(path) = item
+        .poster_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_file())
+    {
+        let picture = gtk::Picture::for_filename(path);
+        picture.add_css_class("okp-home-hero-picture");
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        backdrop.append(&picture);
+    }
     hero.set_child(Some(&backdrop));
 
     let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -427,11 +449,22 @@ fn home_hero_card(
     scrim.set_can_target(false);
     hero.add_overlay(&scrim);
 
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let bottom_fade = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    bottom_fade.add_css_class("okp-home-hero-bottom-fade");
+    bottom_fade.set_hexpand(true);
+    bottom_fade.set_vexpand(true);
+    bottom_fade.set_can_target(false);
+    hero.add_overlay(&bottom_fade);
+
+    show_all_button.set_margin_top(24);
+    show_all_button.set_margin_end(28);
+    hero.add_overlay(show_all_button);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.add_css_class("okp-home-hero-content");
-    body.set_halign(gtk::Align::Fill);
-    body.set_valign(gtk::Align::End);
-    body.set_hexpand(true);
+    body.set_halign(gtk::Align::Start);
+    body.set_valign(gtk::Align::Center);
+    body.set_hexpand(false);
 
     let eyebrow_text = if item.state_kind == HistoryStateKind::Progress {
         "CONTINUE WATCHING"
@@ -447,12 +480,13 @@ fn home_hero_card(
     title.add_css_class("okp-home-hero-title");
     title.set_xalign(0.0);
     title.set_width_chars(1);
+    title.set_max_width_chars(28);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
 
     let meta_text = if item.duration.is_finite() && item.duration > 0.0 {
         format!(
-            "{} · {}",
+            "{}  ·  {}",
             item.location,
             okp_core::recents_shelf::runtime_label(item.duration)
         )
@@ -463,10 +497,11 @@ fn home_hero_card(
     meta.add_css_class("okp-home-hero-meta");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
+    meta.set_max_width_chars(44);
     meta.set_ellipsize(pango::EllipsizeMode::Middle);
     body.append(&meta);
 
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     actions.add_css_class("okp-home-hero-actions");
     actions.set_valign(gtk::Align::Center);
 
@@ -487,7 +522,7 @@ fn home_hero_card(
     });
     actions.append(&primary);
 
-    let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 5);
     progress_box.set_valign(gtk::Align::Center);
     if item.progress > 0.0 {
         let progress = gtk::ProgressBar::new();
@@ -510,6 +545,102 @@ fn home_hero_card(
     body.append(&actions);
     hero.add_overlay(&body);
     hero
+}
+
+fn home_continuation_card(
+    item: &HistoryItem,
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("okp-recent-card");
+    button.add_css_class("okp-home-card");
+    button.set_has_frame(false);
+    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
+    button.set_size_request(HOME_CARD_WIDTH, -1);
+    button.set_hexpand(false);
+    button.set_halign(gtk::Align::Start);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.set_size_request(HOME_CARD_WIDTH, -1);
+
+    let thumb_wrap = gtk::Overlay::new();
+    thumb_wrap.add_css_class("okp-home-card-thumb");
+    thumb_wrap.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+    thumb_wrap.set_overflow(gtk::Overflow::Hidden);
+
+    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    placeholder.add_css_class("okp-history-thumbnail-placeholder");
+    placeholder.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+    let icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    icon.add_css_class("okp-history-thumbnail-icon");
+    icon.set_pixel_size(24);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_vexpand(true);
+    placeholder.append(&icon);
+    thumb_wrap.set_child(Some(&placeholder));
+
+    if let Some(path) = item
+        .poster_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_file())
+    {
+        let picture = gtk::Picture::for_filename(path);
+        picture.add_css_class("okp-history-thumbnail-picture");
+        picture.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        thumb_wrap.add_overlay(&picture);
+    }
+
+    if item.progress > 0.0 {
+        let progress = gtk::ProgressBar::new();
+        progress.add_css_class("okp-recent-progress");
+        progress.set_size_request(HOME_CARD_WIDTH - 12, -1);
+        progress.set_fraction(item.progress);
+        progress.set_valign(gtk::Align::End);
+        progress.set_halign(gtk::Align::Fill);
+        progress.set_margin_start(6);
+        progress.set_margin_end(6);
+        progress.set_margin_bottom(6);
+        thumb_wrap.add_overlay(&progress);
+    }
+    content.append(&thumb_wrap);
+
+    let title = gtk::Label::new(Some(&item.title));
+    title.add_css_class("okp-recent-title");
+    title.set_xalign(0.0);
+    title.set_width_chars(1);
+    title.set_max_width_chars(1);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    content.append(&title);
+
+    let state_short = if item.state_kind == HistoryStateKind::Finished {
+        "✓ Finished"
+    } else {
+        item.state_label.as_str()
+    };
+    let meta = gtk::Label::new(Some(&format!("{state_short} · {}", item.location)));
+    meta.add_css_class("okp-recent-location");
+    meta.set_xalign(0.0);
+    meta.set_width_chars(1);
+    meta.set_max_width_chars(1);
+    meta.set_ellipsize(pango::EllipsizeMode::End);
+    content.append(&meta);
+
+    button.set_child(Some(&content));
+    let source = item.source();
+    button.connect_clicked(move |_| {
+        if load_history_source(&state, source.clone()) {
+            surface.close_browse();
+        } else {
+            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        }
+    });
+    button
 }
 
 /// One Continue-watching card: a fixed-width tile, never a text-shaped one.
@@ -610,6 +741,7 @@ pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: Play
     }
 }
 
+#[allow(dead_code)]
 fn recent_history_column(
     surface: EmptySurface,
     parent: &gtk::ApplicationWindow,
@@ -648,6 +780,7 @@ fn recent_history_column(
     (child, button)
 }
 
+#[allow(dead_code)]
 fn open_file_button(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
@@ -662,6 +795,7 @@ fn open_file_button(
     button
 }
 
+#[allow(dead_code)]
 fn open_url_button(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
@@ -868,6 +1002,35 @@ pub(crate) fn idle_footer_widgets() -> (gtk::Box, gtk::Button, gtk::Image, gtk::
     (footer, left, icon, label, status)
 }
 
+pub(crate) fn idle_footer_open_actions(
+    footer: &gtk::Box,
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) {
+    let open_file = icon_text_button("okp-document-open-symbolic", "Open File…");
+    open_file.add_css_class("okp-footer-pill-button");
+    open_file.set_has_frame(false);
+    let of_parent = parent.clone();
+    let of_state = Rc::clone(&state);
+    let of_toast = Rc::clone(&status_toast);
+    open_file.connect_clicked(move |_| {
+        open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
+    });
+    footer.prepend(&open_file);
+
+    let open_url = icon_text_button("okp-insert-link-symbolic", "Open URL…");
+    open_url.add_css_class("okp-footer-pill-button");
+    open_url.set_has_frame(false);
+    let ou_parent = parent.clone();
+    let ou_state = Rc::clone(&state);
+    let ou_toast = Rc::clone(&status_toast);
+    open_url.connect_clicked(move |_| {
+        open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
+    });
+    footer.insert_child_after(&open_url, Some(&open_file));
+}
+
 pub(crate) fn idle_footer_settings_button(
     footer: &gtk::Box,
     parent: &gtk::ApplicationWindow,
@@ -968,18 +1131,57 @@ fn history_page(
 ) -> gtk::ScrolledWindow {
     let (page, content) = history_page_shell();
 
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 11);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     header.add_css_class("okp-history-header");
     let back = gtk::Button::from_icon_name("okp-go-previous-symbolic");
     back.add_css_class("okp-history-back-button");
+    back.set_tooltip_text(Some("Back to Home"));
     let back_surface = surface.clone();
     back.connect_clicked(move |_| back_surface.show_welcome());
     header.append(&back);
-    let title = gtk::Label::new(Some("History"));
-    title.add_css_class("okp-history-title");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    header.append(&title);
+
+    let search = chrome_search_entry();
+    search.add_css_class("okp-history-search");
+    search.set_placeholder_text(Some("Search history"));
+    search.set_hexpand(true);
+    header.append(&search);
+
+    let view_mode = Rc::new(Cell::new(true)); // true = Covers grid, false = List
+    let view_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    view_toggle.add_css_class("okp-settings-segmented");
+    let covers_btn = gtk::Button::with_label("Covers");
+    covers_btn.add_css_class("okp-settings-segment-button");
+    covers_btn.add_css_class("is-selected");
+    covers_btn.set_has_frame(false);
+    let list_btn = gtk::Button::with_label("List");
+    list_btn.add_css_class("okp-settings-segment-button");
+    list_btn.set_has_frame(false);
+    view_toggle.append(&covers_btn);
+    view_toggle.append(&list_btn);
+    header.append(&view_toggle);
+
+    let private_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    private_box.set_valign(gtk::Align::Center);
+    let private_label = gtk::Label::new(Some("Private session"));
+    private_label.add_css_class("okp-history-subtitle");
+    let private_switch = gtk::Switch::new();
+    private_switch.set_active(model.private_session);
+    private_switch.set_valign(gtk::Align::Center);
+    {
+        let ps_state = Rc::clone(&state);
+        let ps_surface = surface.clone();
+        let ps_parent = parent.clone();
+        let ps_toast = Rc::clone(&status_toast);
+        private_switch.connect_state_set(move |_, active| {
+            set_private_session(&mut ps_state.borrow_mut(), active);
+            ps_surface.mark_stale();
+            ps_surface.refresh(&ps_parent, &ps_state, Rc::clone(&ps_toast));
+            glib::Propagation::Proceed
+        });
+    }
+    private_box.append(&private_label);
+    private_box.append(&private_switch);
+    header.append(&private_box);
     content.append(&header);
 
     let subtitle = gtk::Label::new(Some(&history_format::retention_summary(model.retention)));
@@ -1015,18 +1217,20 @@ fn history_page(
 
     let rows_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let all_items = Rc::new(model.items);
-    let render_rows = {
+    let render_rows = Rc::new({
         let rows_host = rows_host.clone();
         let all_items = Rc::clone(&all_items);
         let state = Rc::clone(&state);
         let parent = parent.clone();
         let status_toast = Rc::clone(&status_toast);
         let retention = model.retention;
+        let view_mode = Rc::clone(&view_mode);
         move |query: &str| {
             render_history_rows(
                 &rows_host,
                 &all_items,
                 query,
+                view_mode.get(),
                 surface.clone(),
                 Rc::clone(&state),
                 &parent,
@@ -1034,17 +1238,38 @@ fn history_page(
                 retention,
             );
         }
-    };
+    });
 
-    let search = chrome_search_entry();
-    search.add_css_class("okp-history-search");
-    search.set_placeholder_text(Some("Search history…"));
-    search.set_width_chars(24);
-    header.append(&search);
-    let render = Rc::new(render_rows);
-    let render_changed = Rc::clone(&render);
+    {
+        let render_covers = Rc::clone(&render_rows);
+        let vm = Rc::clone(&view_mode);
+        let cb = covers_btn.clone();
+        let lb = list_btn.clone();
+        let s = search.clone();
+        covers_btn.connect_clicked(move |_| {
+            vm.set(true);
+            cb.add_css_class("is-selected");
+            lb.remove_css_class("is-selected");
+            render_covers(s.text().as_str());
+        });
+    }
+    {
+        let render_list = Rc::clone(&render_rows);
+        let vm = Rc::clone(&view_mode);
+        let cb = covers_btn.clone();
+        let lb = list_btn.clone();
+        let s = search.clone();
+        list_btn.connect_clicked(move |_| {
+            vm.set(false);
+            lb.add_css_class("is-selected");
+            cb.remove_css_class("is-selected");
+            render_list(s.text().as_str());
+        });
+    }
+
+    let render_changed = Rc::clone(&render_rows);
     search.connect_search_changed(move |entry| render_changed(entry.text().as_str()));
-    render("");
+    render_rows("");
     content.append(&rows_host);
     page
 }
@@ -1069,6 +1294,7 @@ fn render_history_rows(
     host: &gtk::Box,
     items: &[HistoryPageRow],
     query: &str,
+    covers_grid: bool,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
@@ -1089,6 +1315,41 @@ fn render_history_rows(
         host.append(&history_no_matches_state());
         return;
     }
+    let append_group = |target: &gtk::Box, group: &[&HistoryPageRow]| {
+        if covers_grid {
+            let grid = gtk::FlowBox::new();
+            grid.add_css_class("okp-recents-shelf");
+            grid.set_selection_mode(gtk::SelectionMode::None);
+            grid.set_homogeneous(false);
+            grid.set_min_children_per_line(1);
+            grid.set_max_children_per_line(5);
+            grid.set_column_spacing(16);
+            grid.set_row_spacing(16);
+            grid.set_hexpand(true);
+            for row in group {
+                grid.insert(
+                    &home_continuation_card(
+                        &row.item,
+                        surface.clone(),
+                        Rc::clone(&state),
+                        Rc::clone(&status_toast),
+                    ),
+                    -1,
+                );
+            }
+            target.append(&grid);
+        } else {
+            for row in group {
+                target.append(&history_row(
+                    row,
+                    surface.clone(),
+                    Rc::clone(&state),
+                    parent,
+                    Rc::clone(&status_toast),
+                ));
+            }
+        }
+    };
     if !query.is_empty() {
         let caption = gtk::Label::new(Some(&format!(
             "{} result{}",
@@ -1098,15 +1359,7 @@ fn render_history_rows(
         caption.add_css_class("okp-history-result-caption");
         caption.set_xalign(0.0);
         host.append(&caption);
-        for item in filtered {
-            host.append(&history_row(
-                item,
-                surface.clone(),
-                Rc::clone(&state),
-                parent,
-                Rc::clone(&status_toast),
-            ));
-        }
+        append_group(host, &filtered);
         return;
     }
 
@@ -1132,15 +1385,7 @@ fn render_history_rows(
         header.add_css_class("okp-history-bucket");
         header.set_xalign(0.0);
         host.append(&header);
-        for item in bucket_items {
-            host.append(&history_row(
-                item,
-                surface.clone(),
-                Rc::clone(&state),
-                parent,
-                Rc::clone(&status_toast),
-            ));
-        }
+        append_group(host, &bucket_items);
     }
     let end = gtk::Label::new(Some(&history_format::retention_end_cap(retention)));
     end.add_css_class("okp-history-end-cap");

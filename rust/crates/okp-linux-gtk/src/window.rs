@@ -198,12 +198,21 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(&identity.name)
-        .default_width(1120)
-        .default_height(680)
+        .default_width(1280)
+        .default_height(800)
         .decorated(false)
         .build();
-    if env::var_os("OKP_NARROW_COMMAND_PREVIEW").is_some() {
-        window.set_default_size(480, 270);
+    if let Some((w, h)) = env::var("OKP_WINDOW_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (w, h) = raw.trim().split_once('x')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        })
+        .filter(|(w, h)| *w >= 320 && *h >= 240)
+    {
+        window.set_default_size(w, h);
+    } else if env::var_os("OKP_NARROW_COMMAND_PREVIEW").is_some() {
+        window.set_default_size(440, 520);
     }
     window.add_css_class("okp-player-window");
     window_frame::custom_title(&window);
@@ -3011,6 +3020,7 @@ pub(crate) fn build_empty_surface(
 
     let (footer, footer_left, footer_left_icon, footer_left_label, footer_status) =
         idle_footer_widgets();
+    idle_footer_open_actions(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
     idle_footer_settings_button(&footer, window, Rc::clone(&state), Rc::clone(&status_toast));
     root.append(&footer);
 

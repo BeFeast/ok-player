@@ -1012,6 +1012,8 @@ struct Controls {
     chapters_button: gtk::Button,
     up_next_button: gtk::Button,
     media_info_box: gtk::Box,
+    media_thumb_picture: gtk::Picture,
+    media_thumb_path: RefCell<Option<String>>,
     media_title_label: gtk::Label,
     media_meta_label: gtk::Label,
     panel_divider: gtk::Box,
