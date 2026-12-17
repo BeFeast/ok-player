@@ -15,6 +15,33 @@ final class ShortcutsSettingsTests: XCTestCase {
         XCTAssertEqual(control.phase, "edit")
     }
 
+    func testPlaybackSettleWaitsForTheEngineClockAfterAnOptimisticResume() {
+        var settle = PlaybackSettle(target: .playing)
+        // The optimistic resume alone is only the anchor.
+        XCTAssertFalse(settle.observe(status: .playing, timePos: 4.0, swaps: 10, now: 0))
+        // A late pause echo of the earlier toggle (#1290) restarts the measurement.
+        XCTAssertFalse(settle.observe(status: .paused, timePos: 4.0, swaps: 10, now: 0.1))
+        XCTAssertFalse(settle.observe(status: .playing, timePos: 4.0, swaps: 10, now: 0.2))
+        // The clock must advance and new frames must swap.
+        XCTAssertFalse(settle.observe(status: .playing, timePos: 4.3, swaps: 11, now: 0.5))
+        XCTAssertFalse(settle.observe(status: .playing, timePos: 4.1, swaps: 14, now: 0.6))
+        XCTAssertTrue(settle.observe(status: .playing, timePos: 4.3, swaps: 14, now: 0.8))
+    }
+
+    func testPlaybackSettleNeedsAStillClockForPause() {
+        var settle = PlaybackSettle(target: .paused)
+        XCTAssertFalse(settle.observe(status: .paused, timePos: 2.0, swaps: 5, now: 0))
+        // The engine has not applied the pause yet: the clock still moves.
+        XCTAssertFalse(settle.observe(status: .paused, timePos: 2.1, swaps: 6, now: 0.4))
+        XCTAssertFalse(settle.observe(status: .paused, timePos: 2.1, swaps: 6, now: 0.8))
+        XCTAssertTrue(settle.observe(status: .paused, timePos: 2.1, swaps: 6, now: 1.0))
+        // Any other status or a missing clock never settles.
+        var missing = PlaybackSettle(target: .paused)
+        XCTAssertFalse(missing.observe(status: .paused, timePos: nil, swaps: 0, now: 0))
+        XCTAssertFalse(missing.observe(status: .paused, timePos: nil, swaps: 0, now: 5))
+        XCTAssertFalse(missing.observe(status: .playing, timePos: 1, swaps: 0, now: 6))
+    }
+
     @MainActor
     func testRecorderRetainsRejectedBindingAndUpdatesExistingMenuItemOnRetry() throws {
         _ = NSApplication.shared
