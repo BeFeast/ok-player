@@ -174,6 +174,21 @@ throwaway certificate with the recipe below, signs two different builds through 
 same script and requires one designated requirement for both, and different ones for
 two ad-hoc builds.
 
+Distribution builds use the original arm64 Keychain client in
+`Helpers/okp-jellyfin-keychain.signed`. Its source is
+[`Helpers/JellyfinKeychain.m`](Helpers/JellyfinKeychain.m), distributed under
+the same GPL-3.0-or-later license as the app. The compiler and signing steps
+for building from source with your own identity are in
+[`build-macos-jellyfin-keychain.sh`](../scripts/build-macos-jellyfin-keychain.sh).
+A rebuild can change the client identity and prevent access to saved logins.
+
+The distribution package requires SHA-256
+`05898083c2426cf969b90c9d0aee2d165fb9bd733802d284fb29b531f7c21455`,
+CDHash `80aff669bff64444045f6bb0b7a82d029054a9be` and the exact requirement
+`identifier "uk.oklabs.ok-player.jellyfin-keychain" and certificate leaf = H"c559d043379c4cb20ab2a1432b593e89aa7706a6"`.
+Leave `OKP_MACOS_JELLYFIN_HELPER` unset to use the bundled input. Any explicit
+override must pass the same checks. Plan a login migration before replacing it.
+
 One-time setup, on any machine with OpenSSL and `gh` logged in to the mirror. The
 certificate must stay the same for the life of the app, because replacing it changes
 the designated requirement; keep `identity.p12` and its password in the team's secret

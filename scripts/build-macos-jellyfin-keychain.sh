@@ -18,7 +18,9 @@ mkdir -p "$app/Contents/Helpers"
 leaf="$(printf '%s' "$identity" | tr '[:upper:]' '[:lower:]')"
 requirement="identifier \"uk.oklabs.ok-player.jellyfin-keychain\" and certificate leaf = H\"$leaf\""
 if [[ "$leaf" == c559d043379c4cb20ab2a1432b593e89aa7706a6 ]]; then
-    input="${OKP_MACOS_JELLYFIN_HELPER:-}"
+    # Only an unset override selects the in-tree client. An explicit
+    # empty, absent or modified input must fail closed.
+    input="${OKP_MACOS_JELLYFIN_HELPER-$root/macos/Helpers/okp-jellyfin-keychain.signed}"
     if [[ ! -f "$input" || -L "$input" || -d "$helper" || -L "$helper" ]]; then
         echo 'Supply the original signed Keychain helper via OKP_MACOS_JELLYFIN_HELPER.' >&2
         exit 1

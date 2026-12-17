@@ -2,6 +2,7 @@
 """Test the release admission checks before the operator's signing key is loaded."""
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -26,6 +27,61 @@ def entry(name, mode):
     info.create_system = 3
     info.external_attr = (0o100000 | mode) << 16
     return info
+
+
+class DistributionKeychainClient(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="keychain-client-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app = self.root / "OK Player.app"
+        self.output = self.app / "Contents/Helpers/okp-jellyfin-keychain"
+        self.client = SCRIPT.parents[1] / "macos/Helpers/okp-jellyfin-keychain.signed"
+        # Exercise the packaging decisions on Linux. Real codesign runs on macOS.
+        codesign = self.root / "codesign"
+        codesign.write_text("""#!/bin/sh
+case "$1" in
+  --verify) test "$FAIL" != signature ;;
+  -dv) echo "CDHash=$HASH" ;;
+  -d) echo "designated => $REQUIREMENT" ;;
+  *) exit 1 ;;
+esac
+""")
+        codesign.chmod(0o755)
+
+    def package(self, **overrides):
+        env = {
+            "PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+            "OKP_CODESIGN_IDENTITY": publisher.SIGNING_CERTIFICATE,
+            "HASH": "80aff669bff64444045f6bb0b7a82d029054a9be",
+            "REQUIREMENT": 'identifier "uk.oklabs.ok-player.jellyfin-keychain" and certificate leaf = '
+                           f'H"{publisher.SIGNING_CERTIFICATE.lower()}"',
+        }
+        return subprocess.run(["bash", SCRIPT.with_name("build-macos-jellyfin-keychain.sh"), self.app],
+                              env={**env, **overrides}, text=True, capture_output=True)
+
+    def test_default_client_matches_the_distribution_pin(self):
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), self.client.read_bytes())
+        self.assertEqual(hashlib.sha256(self.output.read_bytes()).hexdigest(), publisher.KEYCHAIN_SHA256)
+        self.assertEqual(self.output.stat().st_mode & 0o7777, 0o755)
+
+    def test_invalid_explicit_override_never_uses_the_default(self):
+        changed = self.root / "changed"
+        changed.write_bytes(self.client.read_bytes() + b"changed")
+        link = self.root / "link"
+        link.symlink_to(self.client)
+        for path in ("", self.root, self.root / "absent", changed, link):
+            with self.subTest(path=path):
+                self.assertNotEqual(self.package(OKP_MACOS_JELLYFIN_HELPER=str(path)).returncode, 0)
+                self.assertFalse(self.output.exists())
+
+    def test_signature_cdhash_and_designated_requirement_must_all_match(self):
+        for failure in ({"FAIL": "signature"}, {"HASH": "f" * 40}, {"REQUIREMENT": "anchor apple"}):
+            with self.subTest(failure=failure):
+                self.assertNotEqual(self.package(**failure).returncode, 0)
+                self.assertEqual(list(self.output.parent.iterdir()), [])
 
 
 class MacReleaseAdmission(unittest.TestCase):

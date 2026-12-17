@@ -8,7 +8,7 @@ set -Eeuo pipefail
 #                           the identity scripts/macos-signing-identity.sh import chose;
 #                           without them the app is signed ad hoc
 #   OKP_MACOS_JELLYFIN_HELPER
-#                           original signed Keychain client, required for distribution
+#                           optional override for the pinned distribution Keychain client
 #   OKP_SIGNING_MODE        optional; when set it must agree with OKP_CODESIGN_IDENTITY
 #
 # Info.plist OKPUpdateSigningMode follows the identity that actually signs the app.
