@@ -571,10 +571,52 @@ wall
         let calls = fake.calls();
         assert!(calls[2].contains("--js-runtimes deno:/opt/okp/deno"));
         assert!(calls[2].contains("player_client=tv,android_vr,"));
+        assert!(calls[2].contains("tv_embedded"));
+        assert!(calls[2].contains("android_sdkless"));
         assert!(
             !calls[2].contains("player_client=default,"),
             "AlternativeClients must not re-run default after Default and JsRuntime already tried it"
         );
+    }
+
+    #[test]
+    fn a_refused_guest_track_hands_off_before_the_other_http_deadline() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let video = TcpListener::bind("127.0.0.1:0").unwrap();
+        let audio = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = url_resolver::parse_yt_dlp_json(
+            &format!(
+                r#"{{"url":"http://{}/video"}}"#,
+                video.local_addr().unwrap()
+            ),
+            "https://youtu.be/fixture0001",
+        )
+        .unwrap();
+        stream.audio_url = Some(format!("http://{}/audio", audio.local_addr().unwrap()));
+        let (send, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(check_guest_stream(&stream));
+        });
+        let (mut socket, _) = audio.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut input = BufReader::new(&mut socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(input.read_line(&mut headers).unwrap(), 0);
+        }
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        drop(socket);
+        // Video never answers: a refused audio track still hands off quickly.
+        let check = result.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(check, StreamCheck::Refused(403));
+        drop(video);
+        worker.join().unwrap();
     }
 
     fn refuse_marked(stream: &ResolvedUrlStream) -> StreamCheck {

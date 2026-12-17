@@ -38,14 +38,18 @@ use crate::youtube_open;
 /// The YouTube player clients tried after the default ones hit the bot wall:
 /// `tv` (which resolved a bot-walled video on the affected Mac, #1117), then
 /// those yt-dlp documents as working without a PO token or an account
-/// (`android_vr`, `web_embedded`, `ios_producer`). `default` is left out:
-/// [`AccessStep::Default`] and [`AccessStep::JsRuntime`] already ran yt-dlp's
-/// default clients, and repeating them adds seconds to every bot-walled open
-/// (#1250). `tv_simply`, `web_safari` and `mweb` are left out: there they
-/// failed with "The page needs to be reloaded" or "Requested format is not
-/// available". yt-dlp asks every client in one run and keeps the formats of
-/// those that answer, so one run covers the set.
-pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "tv,android_vr,web_embedded,ios_producer";
+/// (`android_vr`, `web_embedded`, `ios_producer`, `tv_embedded`,
+/// `android_sdkless`). `tv_embedded` and `android_sdkless` recover adaptive
+/// streams when `tv` hits bot-check/DRM, `android_vr` skips HTTPS formats
+/// without a GVS PO token, and `web_embedded` hits SABR-only (#1331).
+/// `default` is left out: [`AccessStep::Default`] and [`AccessStep::JsRuntime`]
+/// already ran yt-dlp's default clients, and repeating them adds seconds to
+/// every bot-walled open (#1250). `tv_simply`, `web_safari` and `mweb` are
+/// left out: there they failed with "The page needs to be reloaded" or
+/// "Requested format is not available". yt-dlp asks every client in one run
+/// and keeps the formats of those that answer, so one run covers the set.
+pub const ALTERNATIVE_PLAYER_CLIENTS: &str =
+    "tv,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
 
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.
@@ -646,16 +650,60 @@ pub fn probe_stream(stream: &ResolvedUrlStream) -> StreamCheck {
 /// network failure, a missing audio URL) hands the open to the extractor.
 #[must_use]
 pub fn check_guest_stream(stream: &ResolvedUrlStream) -> StreamCheck {
-    let statuses = probe_statuses(stream, Duration::from_secs(3));
-    if statuses.len() != 2 {
+    if stream.audio_url.is_none() {
         return StreamCheck::Refused(0);
     }
-    statuses
-        .into_iter()
-        .find(|status| !matches!(status, Some(200 | 206)))
-        .map_or(StreamCheck::Served, |status| {
-            StreamCheck::Refused(status.unwrap_or(0))
-        })
+    // A single failure hands playback to the racing extractor. Do not wait out
+    // the other track's HTTP deadline once the pair cannot play (#1316, #1331).
+    let responses = parallel_probes(stream, Duration::from_secs(3));
+    for _ in 0..2 {
+        match responses.recv() {
+            Ok(Some(200 | 206)) => {}
+            Ok(status) => return StreamCheck::Refused(status.unwrap_or(0)),
+            Err(_) => return StreamCheck::Refused(0),
+        }
+    }
+    StreamCheck::Served
+}
+
+fn parallel_probes(
+    stream: &ResolvedUrlStream,
+    timeout: Duration,
+) -> std::sync::mpsc::Receiver<Option<u16>> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(2))))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build(),
+    );
+    let (send, responses) = std::sync::mpsc::channel();
+    for url in std::iter::once(&stream.media_url).chain(stream.audio_url.as_ref()) {
+        let send = send.clone();
+        let agent = agent.clone();
+        let url = url.clone();
+        let user_agent = stream.user_agent.clone();
+        let referrer = stream.referrer.clone();
+        let _ = std::thread::Builder::new()
+            .name("okp-stream-probe".to_owned())
+            .spawn(move || {
+                let mut request = agent.get(&url).header("Range", "bytes=0-1023");
+                if let Some(user_agent) = &user_agent {
+                    request = request.header("User-Agent", user_agent);
+                }
+                if let Some(referrer) = &referrer {
+                    request = request.header("Referer", referrer);
+                }
+                let status = request
+                    .call()
+                    .ok()
+                    .map(|response| response.status().as_u16());
+                let _ = send.send(status);
+            });
+    }
+    drop(send);
+    responses
 }
 
 fn probe_statuses(stream: &ResolvedUrlStream, timeout: Duration) -> Vec<Option<u16>> {

@@ -773,29 +773,6 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
         let completion = player.url_resolver.poll();
         let playlist = player.url_resolver.take_playlist();
-        if let Some(metadata) = player.url_resolver.take_guest_metadata()
-            && player.current_url.as_deref() == Some(metadata.original_url.as_str())
-        {
-            if !metadata.chapters.is_empty()
-                && let Some(mpv) = player.mpv.as_ref()
-            {
-                let chapters: Vec<_> = metadata
-                    .chapters
-                    .iter()
-                    .map(|chapter| (chapter.start, chapter.title.as_deref()))
-                    .collect();
-                let _ = mpv.set_chapters(&chapters);
-            }
-            if let Some(title) = metadata.title {
-                player.resolved_url_title = Some(title);
-            }
-            let private = player.private_session;
-            let posters = player.url_posters.get_or_insert_with(|| {
-                okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
-            });
-            posters.set_private(private);
-            posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
-        }
         (completion, playlist)
     };
     if let Some(outcome) = playlist {
@@ -823,7 +800,10 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
         return notice;
     }
-    let completion = completion?;
+    let Some(completion) = completion else {
+        apply_guest_metadata(state);
+        return None;
+    };
     if matches!(
         completion.outcome,
         Err(UrlResolveError::NotPlayableMedia { .. })
@@ -909,7 +889,36 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             );
         }
     }
+    apply_guest_metadata(state);
     None
+}
+
+fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
+    let guest_metadata = state.borrow_mut().url_resolver.take_guest_metadata();
+    if let Some(metadata) = guest_metadata {
+        let mut player = state.borrow_mut();
+        if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            if !metadata.chapters.is_empty()
+                && let Some(mpv) = player.mpv.as_ref()
+            {
+                let chapters: Vec<_> = metadata
+                    .chapters
+                    .iter()
+                    .map(|chapter| (chapter.start, chapter.title.as_deref()))
+                    .collect();
+                let _ = mpv.set_chapters(&chapters);
+            }
+            if let Some(title) = metadata.title {
+                player.resolved_url_title = Some(title);
+            }
+            let private = player.private_session;
+            let posters = player.url_posters.get_or_insert_with(|| {
+                okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
+            });
+            posters.set_private(private);
+            posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+        }
+    }
 }
 
 fn fail_url_resolution(
@@ -2042,6 +2051,15 @@ pub(crate) fn retry_refused_stream(
         url
     };
     let mut player = state.borrow_mut();
+    if player.url_resolver.fall_back_from_guest(&url) {
+        player.resolved_engine_url = None;
+        player.media_load_state = network_media::MediaLoadState::Loading;
+        player.last_load_diagnostic = None;
+        eprintln!(
+            "The stream host refused the guest stream (HTTP {status}); handing off to the extractor"
+        );
+        return true;
+    }
     if !player.url_resolver.retry_after_engine_refusal(&url) {
         return false;
     }
