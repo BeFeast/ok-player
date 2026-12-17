@@ -464,6 +464,9 @@ struct PlayerState {
     lanes: music_lane::Lanes,
     /// Set while a lane change loads its item, so that open is not taken for an outside one.
     lane_opening: bool,
+    /// Where a lane change starts its local file, handed to libmpv with the load itself so the
+    /// position never depends on a poll seeing the new file's duration.
+    lane_start: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -189,18 +189,18 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
         let Some(index) = state.playlist.list().current_index() else {
             return false;
         };
-        state.next_launch_directives = Some(LaunchDirectives {
-            resume_seconds: Some(start.max(0.0)),
-            ..LaunchDirectives::default()
-        });
+        // The lane's own position wins over what History remembers for the item.
+        state.next_launch_directives = None;
+        state.lane_start = Some(start.max(0.0));
         state.lane_opening = true;
         state.playlist.jump(index)
     };
     let loaded = open.is_some_and(|open| crate::playlist_ops::play_planned(state, open));
     let mut state = state.borrow_mut();
     state.lane_opening = false;
-    if !loaded {
-        state.next_launch_directives = None;
+    state.lane_start = None;
+    if loaded {
+        state.pending_resume = None;
     }
     loaded
 }

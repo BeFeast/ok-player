@@ -190,7 +190,12 @@ fn install_exercise(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>, al
                 let pending = state.borrow().pending_resume.is_some();
                 let resumed = match film_resumed {
                     Some(value) => value,
-                    None if !pending && position > 0.5 && lane == MediaLane::Video => {
+                    None if !pending
+                        && lane == MediaLane::Video
+                        && since.elapsed() > Duration::from_millis(900)
+                        && state.borrow().media_load_state
+                            == network_media::MediaLoadState::Playing =>
+                    {
                         eprintln!(
                             "media-lanes-exercise film resumed at {position:.3}s queue={queue_len}"
                         );
@@ -238,7 +243,12 @@ fn install_exercise(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>, al
                 let pending = state.borrow().pending_resume.is_some();
                 let resumed = match album_resumed {
                     Some(value) => value,
-                    None if !pending && position > 0.5 && lane == MediaLane::Music => {
+                    None if !pending
+                        && lane == MediaLane::Music
+                        && since.elapsed() > Duration::from_millis(900)
+                        && state.borrow().media_load_state
+                            == network_media::MediaLoadState::Playing =>
+                    {
                         eprintln!(
                             "media-lanes-exercise album resumed at {position:.3}s queue={queue_len}"
                         );
@@ -257,8 +267,10 @@ fn install_exercise(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>, al
                 if since.elapsed() < Duration::from_secs(3) {
                     return glib::ControlFlow::Continue;
                 }
-                let film_ok = (film_resumed - film_left).abs() <= 1.0;
-                let album_ok = (resumed - album_left).abs() <= 1.0;
+                // Read about a second after each swap: the lane resumes where it left off
+                // and has played on for up to that second.
+                let film_ok = (film_left - 0.25..=film_left + 1.6).contains(&film_resumed);
+                let album_ok = (album_left - 0.25..=album_left + 1.6).contains(&resumed);
                 let parked_film = state
                     .borrow()
                     .lanes

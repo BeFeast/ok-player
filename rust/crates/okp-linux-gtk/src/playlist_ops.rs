@@ -551,10 +551,16 @@ fn load_media_path_source(
     }
     let source = PlaylistItem::Local(path.clone());
     let start = prepare_history_open(state, &source);
+    let lane_start = state.borrow_mut().lane_start.take();
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file(&path))
+        load_new_source(&state, |mpv| match (lane_start, path.to_str()) {
+            (Some(seconds), Some(target)) => mpv
+                .load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
+                .map(|_| ()),
+            _ => mpv.load_file(&path),
+        })
     };
 
     match result {
