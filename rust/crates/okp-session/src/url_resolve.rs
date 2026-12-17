@@ -47,7 +47,9 @@ use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
-type ResolveGuest = Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
+/// Custom direct guest resolver callback for tests and shells.
+pub type ResolveGuest =
+    Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
 
 /// Load the resolved streams and their per-file metadata in libmpv.
 pub fn load_resolved_mpv(
@@ -223,6 +225,9 @@ struct RetryHint {
     fresh: bool,
     start: AccessStep,
     refusal_retry: bool,
+    /// True when the refused stream came from the direct guest player, so the
+    /// retry lets the extractor resolve without immediately re-racing guest.
+    from_guest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +270,9 @@ pub struct SessionUrlResolver {
     /// because the queue, not the open being replaced, owns it.
     queue_prefetch: Option<Prefetch>,
     resolve_guest: Option<ResolveGuest>,
+    /// Ephemeral guest resolver (fresh visitor per call, never reads/writes the
+    /// session's cached visitor) for Private Sessions and refusal retries (#1331).
+    resolve_guest_ephemeral: Option<ResolveGuest>,
     guest_result: Option<GuestRace>,
     extractor_failure: Option<ResolveCompletion>,
     guest_started: bool,
@@ -326,6 +334,7 @@ impl SessionUrlResolver {
             prefetch: None,
             queue_prefetch: None,
             resolve_guest: None,
+            resolve_guest_ephemeral: None,
             guest_result: None,
             extractor_failure: None,
             guest_started: false,
@@ -410,7 +419,26 @@ impl SessionUrlResolver {
         let _ = thread::Builder::new()
             .name("okp-youtube-guest-warm".to_owned())
             .spawn(move || warm.warm());
+        let ephemeral = Arc::clone(&guest);
         self.resolve_guest = Some(Arc::new(move |url, control| guest.resolve(url, control)));
+        self.resolve_guest_ephemeral = Some(Arc::new(move |url, control| {
+            ephemeral.resolve_ephemeral(url, control)
+        }));
+    }
+
+    /// Override the direct guest resolvers (tests pass a fake).
+    pub fn set_guest_resolvers(
+        &mut self,
+        cached: Option<ResolveGuest>,
+        ephemeral: Option<ResolveGuest>,
+    ) {
+        self.resolve_guest = cached;
+        self.resolve_guest_ephemeral = ephemeral;
+    }
+
+    /// Override the direct guest resolver (tests pass a deterministic fake).
+    pub fn set_guest_resolver(&mut self, resolver: ResolveGuest) {
+        self.resolve_guest = Some(resolver);
     }
 
     /// Where the temporary sign-in cookies file is written (the system's
@@ -1104,8 +1132,8 @@ impl SessionUrlResolver {
         let first_step = retry
             .as_ref()
             .map_or(AccessStep::Default, |hint| hint.start);
-        let race_guest = !self.private
-            && retry.is_none()
+        let guest_allowed = retry.as_ref().is_none_or(|hint| !hint.from_guest);
+        let race_guest = guest_allowed
             && self.config.mode == UrlResolverMode::System
             && self
                 .mpv_options
@@ -1113,6 +1141,7 @@ impl SessionUrlResolver {
                 .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
             && job.video_id.is_some()
             && kept.is_none();
+        let ephemeral_guest = self.private || retry.is_some();
         self.spawn_with(
             job,
             first_step,
@@ -1123,11 +1152,22 @@ impl SessionUrlResolver {
             kept,
             prefetch,
             race_guest,
+            ephemeral_guest,
         );
     }
 
-    fn start_guest(&mut self, job: Job, control: Arc<ResolveControl>) {
-        let Some(resolve) = self.resolve_guest.clone() else {
+    fn start_guest(&mut self, job: Job, control: Arc<ResolveControl>, ephemeral: bool) {
+        let resolve = if self.private {
+            // Private Session must never touch or fall back to the shared guest cache (#1331).
+            self.resolve_guest_ephemeral.clone()
+        } else if ephemeral {
+            self.resolve_guest_ephemeral
+                .clone()
+                .or_else(|| self.resolve_guest.clone())
+        } else {
+            self.resolve_guest.clone()
+        };
+        let Some(resolve) = resolve else {
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -1185,7 +1225,7 @@ impl SessionUrlResolver {
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
-        self.spawn_with(job, start, material, None, None, false);
+        self.spawn_with(job, start, material, None, None, false, false);
     }
 
     fn worker_material(&self, material: AccessMaterial) -> AccessMaterial {
@@ -1208,6 +1248,7 @@ impl SessionUrlResolver {
     /// Run the chain from `start` on a worker thread, or hand a `kept` stream
     /// back at once: it is checked alongside playback, not before
     /// ([`Self::take_refused`] reports the check).
+    #[allow(clippy::too_many_arguments)]
     fn spawn_with(
         &mut self,
         job: Job,
@@ -1216,6 +1257,7 @@ impl SessionUrlResolver {
         kept: Option<ResolvedUrlStream>,
         prefetch: Option<Prefetch>,
         race_guest: bool,
+        ephemeral_guest: bool,
     ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -1233,7 +1275,7 @@ impl SessionUrlResolver {
         let worker_job = job.clone();
 
         if race_guest {
-            self.start_guest(job.clone(), Arc::clone(&control));
+            self.start_guest(job.clone(), Arc::clone(&control), ephemeral_guest);
         }
         let guest_started = race_guest && self.guest_result.is_some();
         self.active = Some(ActiveResolution {
@@ -1703,6 +1745,15 @@ impl SessionUrlResolver {
         if !current || check == StreamCheck::Served {
             return None;
         }
+        if let Some(url) = self
+            .served
+            .as_ref()
+            .filter(|served| served.guest)
+            .map(|served| served.original_url.clone())
+            && self.fall_back_from_guest(&url)
+        {
+            return None;
+        }
         self.retry_served()
     }
 
@@ -1743,6 +1794,7 @@ impl SessionUrlResolver {
             fresh: true,
             start: AccessStep::after_engine_refusal(served.produced_by),
             refusal_retry: true,
+            from_guest: false,
         });
         true
     }
@@ -1764,6 +1816,7 @@ impl SessionUrlResolver {
             fresh: !served.guest,
             start: AccessStep::Default,
             refusal_retry: true,
+            from_guest: served.guest,
         });
         Some(served.original_url)
     }
@@ -2485,6 +2538,200 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
                 "audio status {status}"
             );
         }
+    }
+
+    #[test]
+    fn refusal_retry_recovers_via_ephemeral_guest_when_extractor_hits_bot_wall() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-refusal-botwall-guest");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> invocations
+case "$*" in
+  *--extractor-args*|*--js-runtimes*)
+    echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2
+    exit 1
+    ;;
+esac
+printf '{"title":"Initial","duration":50,"url":"http://127.0.0.1:9/initial.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let guest_stream = guest_fixture(url, 206);
+        let ephemeral_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ephemeral_seen = Arc::clone(&ephemeral_calls);
+        // Initial open: cached guest returns None so yt-dlp Default wins.
+        resolver.resolve_guest = Some(Arc::new(|_, _| None));
+        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _| {
+            ephemeral_seen.fetch_add(1, Ordering::AcqRel);
+            Some(guest_stream.clone())
+        }));
+
+        resolver.start(executable.clone(), url.to_owned(), None, 1);
+        let initial = wait_for(|| resolver.poll());
+        assert_eq!(initial.outcome.unwrap().title.as_deref(), Some("Initial"));
+        assert_eq!(ephemeral_calls.load(Ordering::Acquire), 0);
+
+        // Engine refuses the initial stream: retry jumps past Default where
+        // JsRuntime/AlternativeClients hit BotWall, and ephemeral guest rescues.
+        assert!(resolver.retry_after_engine_refusal(url));
+        resolver.start(executable, url.to_owned(), None, 2);
+        let recovered = wait_for(|| resolver.poll());
+        assert_eq!(
+            recovered.outcome.unwrap().title.as_deref(),
+            Some("Guest"),
+            "refusal retry should recover via ephemeral guest instead of BotWall"
+        );
+        assert_eq!(ephemeral_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn private_session_recovers_via_ephemeral_guest_without_cookies_or_cache() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-ephemeral-guest");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> invocations
+echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_external_cookies(Some(youtube_access::ExternalCookies::Browser(
+            "firefox".to_owned(),
+        )));
+        resolver.set_private(true);
+
+        let cached_guest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cached_seen = Arc::clone(&cached_guest_calls);
+        let ephemeral_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ephemeral_seen = Arc::clone(&ephemeral_calls);
+        let guest_stream = guest_fixture(url, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| {
+            cached_seen.fetch_add(1, Ordering::AcqRel);
+            None
+        }));
+        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _| {
+            ephemeral_seen.fetch_add(1, Ordering::AcqRel);
+            Some(guest_stream.clone())
+        }));
+
+        resolver.start(executable, url.to_owned(), None, 1);
+        let opened = wait_for(|| resolver.poll());
+        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert_eq!(
+            cached_guest_calls.load(Ordering::Acquire),
+            0,
+            "private session must not use the cached-visitor guest lane"
+        );
+        assert_eq!(ephemeral_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            resolver.cached_streams(),
+            0,
+            "private session must not write to the stream cache"
+        );
+        let invocations =
+            fs::read_to_string(directory.path().join("invocations")).unwrap_or_default();
+        assert!(
+            !invocations.contains("--cookies"),
+            "private session must never pass cookies: {invocations}"
+        );
+    }
+
+    #[test]
+    fn private_session_never_falls_back_to_shared_guest_when_ephemeral_absent() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-no-shared-guest");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_private(true);
+
+        let cached_guest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cached_seen = Arc::clone(&cached_guest_calls);
+        let guest_stream = guest_fixture(url, 206);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| {
+            cached_seen.fetch_add(1, Ordering::AcqRel);
+            Some(guest_stream.clone())
+        }));
+        resolver.resolve_guest_ephemeral = None;
+
+        resolver.start(executable, url.to_owned(), None, 1);
+        let opened = wait_for(|| resolver.poll());
+        assert!(
+            matches!(opened.outcome, Err(UrlResolveError::BotWall { .. })),
+            "expected BotWall when ephemeral guest is absent in Private Session"
+        );
+        assert_eq!(
+            cached_guest_calls.load(Ordering::Acquire),
+            0,
+            "private session must never fall back to the shared guest resolver"
+        );
+    }
+
+    #[test]
+    fn take_refused_on_guest_stream_hands_off_to_racing_extractor() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-guest-refused-handoff");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let stream = guest_fixture(url, 403);
+        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+
+        resolver.start(executable, url.to_owned(), None, 1);
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+
+        // Alongside check detects the 403 audio track while extractor is racing.
+        wait_for(|| resolver.check_inbox.lock().unwrap().is_some().then_some(()));
+        assert_eq!(
+            resolver.take_refused(),
+            None,
+            "refused guest stream hands off to the racing extractor instead of reopening"
+        );
+        assert!(resolver.is_resolving());
+
+        fs::write(directory.path().join("proceed"), "").unwrap();
+        let recovered = wait_for(|| resolver.poll());
+        assert_eq!(
+            recovered.outcome.unwrap().title.as_deref(),
+            Some("Extractor")
+        );
+        let invocations = fs::read_to_string(directory.path().join("invocations")).unwrap();
+        assert_eq!(
+            invocations.lines().count(),
+            1,
+            "did not restart yt-dlp when the racing extractor was already running"
+        );
     }
 
     fn guest_fixture(url: &str, audio_status: u16) -> ResolvedUrlStream {
