@@ -5070,7 +5070,7 @@ fn side_panel_preview_sample_covers_chapters_and_queue() {
 fn side_panel_redline_matches_the_shipped_player_contract() {
     assert_eq!(SIDE_PANEL_WIDTH, 316);
     assert_eq!(SIDE_PANEL_TOP_INSET, 44);
-    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 80);
+    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 114);
     assert_eq!(SIDE_PANEL_TRANSITION_MS, 250);
 }
 

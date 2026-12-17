@@ -4998,8 +4998,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-home-hero {
             border-radius: 12px;
-            margin-bottom: 20px;
+            margin-bottom: 12px;
             border: 1px solid alpha(@okp_dark_border_subtle, 0.60);
+        }
+
+        .okp-home-hero-backdrop progressbar.okp-history-thumb-progress {
+            opacity: 0;
         }
 
         .is-light .okp-home-hero {
@@ -5011,7 +5015,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-home-hero-content {
-            padding: 22px 24px;
+            padding: 16px 22px;
         }
 
         .okp-home-hero-eyebrow {
@@ -5023,7 +5027,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-home-hero-title {
             color: #ffffff;
-            font-size: 28px;
+            font-size: 24px;
             font-weight: 760;
         }
 
@@ -5206,6 +5210,97 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-palette-segmented button.okp-settings-segment-button {
             padding: 0 10px;
+        }
+
+        /* Keep Home hero + shelf + actions comfortably visible above the footer without clipping. */
+        .okp-welcome-recents {
+            padding: 16px 32px 24px;
+        }
+
+        .okp-welcome-recents .okp-recents-shelf {
+            margin-top: 10px;
+        }
+
+        .okp-welcome-recents .okp-welcome-action-row {
+            margin-top: 14px;
+        }
+
+        /* Palette-accurate progress bars and primary buttons in Light and Dark schemes. */
+        .is-light progressbar.okp-recent-progress progress {
+            background: @okp_light_accent;
+        }
+
+        .is-dark progressbar.okp-recent-progress progress {
+            background: @okp_dark_accent;
+        }
+
+        .is-dark button.okp-idle-primary-button {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        .is-dark button.okp-idle-primary-button:hover {
+            background: @okp_dark_accent_hover;
+        }
+
+        /* Dark-palette Chapters / Up Next shared right panel (Scope Dark & BeFeast Dark). */
+        .okp-root.is-dark .okp-up-next-panel {
+            background: alpha(@okp_dark_surface, 0.96);
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-side-panel-tabs {
+            background: @okp_dark_surface_raised;
+        }
+
+        .okp-root.is-dark button.okp-side-panel-tab {
+            color: @okp_dark_text_muted;
+        }
+
+        .okp-root.is-dark button.okp-side-panel-tab:hover {
+            background: alpha(@okp_dark_selected, 0.55);
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark button.okp-side-panel-tab.is-selected {
+            background: @okp_dark_selected;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark button.okp-side-panel-close {
+            color: @okp_dark_text_muted;
+        }
+
+        .okp-root.is-dark button.okp-side-panel-close:hover {
+            background: @okp_dark_surface_raised;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-panel-heading,
+        .okp-root.is-dark .okp-up-next-title,
+        .okp-root.is-dark .okp-chapter-title {
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-up-next-meta,
+        .okp-root.is-dark .okp-chapter-time,
+        .okp-root.is-dark .okp-panel-empty-label {
+            color: @okp_dark_text_muted;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-panel-action-card,
+        .okp-root.is-dark .okp-up-next-panel .okp-panel-empty-card {
+            background: @okp_dark_surface_raised;
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-panel-primary-button {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
         }
         ";
 

@@ -2337,7 +2337,7 @@ enum SidePanelMode {
 
 const SIDE_PANEL_WIDTH: i32 = 316;
 const SIDE_PANEL_TOP_INSET: i32 = 44;
-const SIDE_PANEL_BOTTOM_INSET: i32 = 80;
+const SIDE_PANEL_BOTTOM_INSET: i32 = 114;
 const SIDE_PANEL_TRANSITION_MS: u32 = 250;
 
 fn main() -> glib::ExitCode {

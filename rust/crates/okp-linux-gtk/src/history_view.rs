@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const WELCOME_ITEM_LIMIT: usize = 7;
 const HISTORY_LOADING_MILLIS: u64 = 180;
-const HOME_HERO_HEIGHT: i32 = 224;
+const HOME_HERO_HEIGHT: i32 = 176;
 
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
