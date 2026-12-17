@@ -140,6 +140,7 @@ impl Default for Snapshot {
 
 #[derive(Default, Clone, Copy)]
 struct RecomputeFlags {
+    restarted: bool,
     tracks: bool,
     chapters: bool,
     media_info: bool,
@@ -149,6 +150,7 @@ struct RecomputeFlags {
 impl RecomputeFlags {
     fn all() -> Self {
         Self {
+            restarted: false,
             tracks: true,
             chapters: true,
             // No media is loaded at startup, so a full metadata walk here only
@@ -645,6 +647,16 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_PLAYBACK_RESTART => {
+                if okp_core::open_trace::enabled() {
+                    // Timestamp event receipt before the path lookup. The values
+                    // are from the last published pass, not a synchronous poll.
+                    let previous = {
+                        let snapshot = lock(&shared.snapshot);
+                        CacheTrace::new(&snapshot.playback, &snapshot.playback_diagnostics)
+                    };
+                    previous.mark("mpv restart-previous");
+                    flags.restarted = true;
+                }
                 lifecycle.push(MpvEvent::PlaybackRestart {
                     path: shared.reader.path(),
                 });
@@ -872,6 +884,55 @@ fn c_string(pointer: *const libc::c_char) -> String {
     }
 }
 
+// Never include a position, locator or log message in a cache sample.
+// Distinguish missing values (-1) from an empty cache (0).
+struct CacheTrace {
+    paused: bool,
+    seeking: bool,
+    idle: bool,
+    ahead_ms: i64,
+    percent: i64,
+}
+
+impl CacheTrace {
+    fn new(playback: &PlaybackState, diagnostics: &PlaybackDiagnostics) -> Self {
+        Self {
+            paused: diagnostics.paused_for_cache,
+            seeking: diagnostics.seeking,
+            idle: diagnostics.core_idle,
+            ahead_ms: playback
+                .cache_duration
+                .map_or(-1, |s| (s * 1000.0).round() as i64),
+            percent: diagnostics
+                .cache_buffering_state
+                .map_or(-1, |p| p.clamp(0, 100)),
+        }
+    }
+
+    fn changed(&self, previous: &Self) -> bool {
+        // Log every wait transition. While waiting, also show the cache
+        // approaching its restart threshold without logging every packet.
+        self.paused != previous.paused
+            || self.seeking != previous.seeking
+            || self.idle != previous.idle
+            || ((self.paused || self.seeking || self.idle)
+                && (self.ahead_ms.min(2000).div_euclid(250)
+                    != previous.ahead_ms.min(2000).div_euclid(250)
+                    || self.percent.div_euclid(25) != previous.percent.div_euclid(25)))
+    }
+
+    fn mark(&self, label: &'static str) {
+        okp_core::open_trace::mark(&format!(
+            "{label} paused_for_cache={} seeking={} core_idle={} cache_ahead_ms={} cache_percent={}",
+            u8::from(self.paused),
+            u8::from(self.seeking),
+            u8::from(self.idle),
+            self.ahead_ms,
+            self.percent,
+        ));
+    }
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -902,8 +963,20 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
+    let mut trace = None;
     {
         let mut snapshot = lock(&shared.snapshot);
+        if okp_core::open_trace::enabled() {
+            let sample = CacheTrace::new(&playback, &playback_diagnostics);
+            if flags.restarted
+                || sample.changed(&CacheTrace::new(
+                    &snapshot.playback,
+                    &snapshot.playback_diagnostics,
+                ))
+            {
+                trace = Some(sample);
+            }
+        }
         snapshot.playback = playback;
         snapshot.playback_diagnostics = playback_diagnostics;
         snapshot.avsync = avsync;
@@ -919,6 +992,14 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         if let Some(audio_metadata) = audio_metadata {
             snapshot.audio_metadata = audio_metadata;
         }
+    }
+
+    if let Some(sample) = trace {
+        sample.mark(if flags.restarted {
+            "mpv restart-current"
+        } else {
+            "mpv cache-state"
+        });
     }
 
     // Publish track changes before the larger chapter/media-info walks. A
@@ -1152,6 +1233,29 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn cache_trace_distinguishes_a_seek_from_a_refill_and_skips_playback_ticks() {
+        let mut state = PlaybackState::default();
+        let mut diagnostics = PlaybackDiagnostics::default();
+        let playing = CacheTrace::new(&state, &diagnostics);
+        state.cache_duration = Some(1.0);
+        assert!(!CacheTrace::new(&state, &diagnostics).changed(&playing));
+        diagnostics.seeking = true;
+        let seek = CacheTrace::new(&state, &diagnostics);
+        assert!(seek.changed(&playing));
+        diagnostics.paused_for_cache = true;
+        let refill = CacheTrace::new(&state, &diagnostics);
+        assert!(refill.changed(&seek));
+        state.cache_duration = Some(1.02);
+        assert!(!CacheTrace::new(&state, &diagnostics).changed(&refill));
+        state.cache_duration = Some(1.25);
+        let filled = CacheTrace::new(&state, &diagnostics);
+        assert!(filled.changed(&refill));
+        diagnostics.core_idle = true;
+        assert!(CacheTrace::new(&state, &diagnostics).changed(&filled));
+        assert!(playing.changed(&refill));
+    }
 
     #[test]
     fn audio_graph_failures_are_recognised_from_the_engine_log() {

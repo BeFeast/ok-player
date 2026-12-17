@@ -385,6 +385,7 @@ fn probe_vod_track_with_budget(
         // `timeout_global(None)` lets `run_prewarm` stream the body using
         // `timeout_recv_body`. If a slow body ever hits `remaining`,
         // `run_prewarm` resumes cleanly from `drain.end_offset`.
+        trace_range(is_audio, Flight::Prewarm, "probe", 0);
         let Ok(resp) = req
             .config()
             .max_redirects(0)
@@ -406,6 +407,7 @@ fn probe_vod_track_with_budget(
         };
 
         let status = resp.status().as_u16();
+        trace_range(is_audio, Flight::Prewarm, "headers", status);
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = resp
                 .headers()
@@ -1033,6 +1035,22 @@ impl Flight {
             Self::Foreground(generation) | Self::Readahead(generation) => generation == seek_gen,
         }
     }
+}
+
+// Keep an opt-in timing trace free of URLs, media offsets and HTTP bodies.
+fn trace_range(audio: bool, flight: Flight, phase: &'static str, status: u16) {
+    if !crate::open_trace::enabled() {
+        return;
+    }
+    let (role, generation) = match flight {
+        Flight::Prewarm => ("head", 0),
+        Flight::Foreground(g) => ("read", g),
+        Flight::Readahead(g) => ("ahead", g),
+    };
+    crate::open_trace::mark(&format!(
+        "range {phase} {role} audio={} gen={generation} status={status}",
+        u8::from(audio),
+    ));
 }
 
 struct InFlightChunk {
@@ -2298,8 +2316,19 @@ fn open_range_request(
         if let Some(referer) = &core.spec.referrer {
             req = req.header("Referer", referer);
         }
+        if !core.spec.private {
+            trace_range(core.spec.is_audio, flight, "request", 0);
+        }
         match req.call() {
             Ok(resp) => {
+                if !core.spec.private {
+                    trace_range(
+                        core.spec.is_audio,
+                        flight,
+                        "headers",
+                        resp.status().as_u16(),
+                    );
+                }
                 let mut state = core.state_for(flight).ok_or(FetchFailure::Cancelled)?;
                 let status = resp.status().as_u16();
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -2506,6 +2535,7 @@ fn drain_response_into_cache(
     budget: usize,
 ) -> DrainOutcome {
     let (_, flight) = flight_key;
+    let initial_offset = offset;
     let cancelled = |end_offset| DrainOutcome {
         end_offset,
         err: Some(FetchFailure::Cancelled),
@@ -2537,6 +2567,9 @@ fn drain_response_into_cache(
                 let Some(mut state) = core.state_for(flight) else {
                     return cancelled(offset);
                 };
+                if !core.spec.private {
+                    trace_range(core.spec.is_audio, flight, "bytes", 0);
+                }
                 state.header_validated = true;
                 state.prewarm_headers_done = true;
                 let pinned = state.pin_rule(offset);
@@ -2615,6 +2648,9 @@ fn drain_response_into_cache(
                 };
             }
             Ok(n) => {
+                if offset == initial_offset && !core.spec.private {
+                    trace_range(core.spec.is_audio, flight, "bytes", 0);
+                }
                 let Some(mut state) = core.state_for(flight) else {
                     return cancelled(offset);
                 };
