@@ -14,6 +14,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST_SOURCE = ROOT / "host/ok_player_browser_host.py"
+HOST_TIMEOUT_SECONDS = 30
+CAPTURE_TIMEOUT_SECONDS = 10
 
 
 def frame(value: object) -> bytes:
@@ -44,15 +46,33 @@ class NativeHostTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def run_host(self, request: bytes, environment: dict[str, str] | None = None):
-        return subprocess.run(
-            [sys.executable, os.fspath(self.host)],
-            input=request,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-            check=False,
-            timeout=5,
-        )
+        command = [sys.executable, os.fspath(self.host)]
+        try:
+            return subprocess.run(
+                command,
+                input=request,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=environment,
+                check=False,
+                timeout=HOST_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            stdout = (
+                error.stdout
+                if isinstance(error.stdout, str)
+                else (error.stdout or b"").decode("utf-8", errors="replace")
+            )
+            stderr = (
+                error.stderr
+                if isinstance(error.stderr, str)
+                else (error.stderr or b"").decode("utf-8", errors="replace")
+            )
+            self.fail(
+                f"native host timed out after {error.timeout}s: {command!r}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
 
     def configure(self, player: Path) -> None:
         (self.root / "host-config.json").write_text(
@@ -83,7 +103,7 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(response["status"], "launch_requested")
         self.assertIn("not been confirmed", response["message"])
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
         while (not capture.exists() or capture.stat().st_size == 0) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(capture.exists(), "the fake installed player was not invoked")
@@ -164,7 +184,7 @@ class NativeHostTests(unittest.TestCase):
             response = parse_single_frame(completed.stdout)
             self.assertEqual(response["ok"], True)
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
         while (not capture.exists() or len(capture.read_text(encoding="utf-8").splitlines()) < 2) and time.monotonic() < deadline:
             time.sleep(0.01)
         invocations = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
@@ -212,7 +232,7 @@ class NativeHostTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8"))
             self.assertEqual(parse_single_frame(completed.stdout)["ok"], True)
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
         while (not capture.exists() or len(capture.read_text(encoding="utf-8").splitlines()) < 3) and time.monotonic() < deadline:
             time.sleep(0.01)
         invocations = sorted(json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines())

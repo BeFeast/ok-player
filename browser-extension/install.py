@@ -101,7 +101,7 @@ def read_small_regular_file(path: Path) -> tuple[bytes, int] | None:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
-def atomic_write(path: Path, content: bytes, mode: int) -> None:
+def atomic_write(path: Path, content: bytes, mode: int, *, sync: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name: str | None = None
     try:
@@ -111,7 +111,8 @@ def atomic_write(path: Path, content: bytes, mode: int) -> None:
             temporary_name = stream.name
             stream.write(content)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                os.fsync(stream.fileno())
         os.chmod(temporary_name, mode)
         os.replace(temporary_name, path)
         temporary_name = None
@@ -419,7 +420,7 @@ def install(args, user_home: Path, dry_run: bool) -> int:
         "extension_id": public_id,
         "targets": records,
     }
-    atomic_write(state, json_bytes(state_document), 0o600)
+    atomic_write(state, json_bytes(state_document), 0o600, sync=True)
     try:
         for target in targets:
             atomic_write(target.path, target.content, target.mode)

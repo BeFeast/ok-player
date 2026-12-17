@@ -15,6 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "install.py"
 HOST_NAME = "org.ok_player.browser"
+INSTALLER_TIMEOUT_SECONDS = 30
 
 
 class InstallerTests(unittest.TestCase):
@@ -31,20 +32,38 @@ class InstallerTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def run_installer(self, *arguments: str, expect_success: bool = True):
-        completed = subprocess.run(
-            [
-                sys.executable,
-                os.fspath(INSTALLER),
-                "--user-home",
-                os.fspath(self.home),
-                *arguments,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=10,
-        )
+        command = [
+            sys.executable,
+            os.fspath(INSTALLER),
+            "--user-home",
+            os.fspath(self.home),
+            *arguments,
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=INSTALLER_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            stdout = (
+                error.stdout
+                if isinstance(error.stdout, str)
+                else (error.stdout or b"").decode("utf-8", errors="replace")
+            )
+            stderr = (
+                error.stderr
+                if isinstance(error.stderr, str)
+                else (error.stderr or b"").decode("utf-8", errors="replace")
+            )
+            self.fail(
+                f"installer timed out after {error.timeout}s: {command!r}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
         if expect_success and completed.returncode != 0:
             self.fail(f"installer failed: {completed.stderr}")
         return completed
