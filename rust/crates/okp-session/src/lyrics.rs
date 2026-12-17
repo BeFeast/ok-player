@@ -1049,7 +1049,7 @@ fn project_lookup(
                     },
                     text: text.to_owned(),
                     is_gap,
-                    words: if projection == LyricsProjection::Native {
+                    words: if projection != LyricsProjection::Lines {
                         line.words
                             .iter()
                             .map(|word| LyricsWordView {
