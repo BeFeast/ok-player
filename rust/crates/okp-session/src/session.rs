@@ -220,6 +220,10 @@ struct State {
     stream_recovery_used: bool,
     /// The pump can clear time-pos and duration before delivering EndFile.
     last_vod_position: Option<f64>,
+    /// Only the speculative public guest path may hold a new load silently.
+    guest_start: Option<GuestStart>,
+    /// In-memory only. A re-resolve must not replay a refused signed URL.
+    youtube_handoff: Option<YoutubeHandoff>,
     /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
     last_seek_at: Option<Instant>,
     /// Monotonic counter incremented on every accepted Open or Close.
@@ -261,6 +265,21 @@ struct State {
 struct PendingSubtitles {
     request_id: u64,
     paths: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum GuestStart {
+    Loading,
+    Checking(Instant),
+    Releasing(Instant),
+}
+
+struct YoutubeHandoff {
+    request_id: u64,
+    video: String,
+    audio: Option<String>,
+    refused: bool,
+    preparing: bool,
 }
 
 /// Wakes the event thread: set by the engine listener, by commands and by
@@ -604,6 +623,8 @@ impl Session {
                 pending_stream_retry: None,
                 stream_recovery_used: false,
                 last_vod_position: None,
+                guest_start: None,
+                youtube_handoff: None,
                 last_seek_at: None,
                 source_generation: 0,
                 video_click: ClickArbiter::new(),
@@ -2678,6 +2699,7 @@ impl State {
         for event in events {
             loaded |= self.reconcile_event(event, &observation);
         }
+        loaded |= self.check_youtube_transport(engine, &observation, now);
         if let Some(fallback_url) = self.pending_replay_fallback.take() {
             okp_core::open_trace::mark("replay fallback to stream");
             self.fallback_cached_replay_to_stream(engine, fallback_url);
@@ -2910,6 +2932,10 @@ impl State {
             wait,
             self.history.next_save(),
             self.dialogue.deadline(),
+            match self.guest_start {
+                Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
+                _ => None,
+            },
         ]
         .into_iter()
         .flatten()
@@ -3569,6 +3595,8 @@ impl State {
         self.resolved_is_live = false;
         self.stream_recovery_used = false;
         self.last_vod_position = None;
+        self.guest_start = None;
+        self.youtube_handoff = None;
         self.last_seek_at = None;
     }
 
@@ -3657,6 +3685,19 @@ impl State {
         let Some(mut completion) = completion else {
             return;
         };
+        let renewing = self.youtube_handoff.as_mut().is_some_and(|active| {
+            active.request_id == completion.request_id && std::mem::take(&mut active.preparing)
+        });
+        if renewing && self.machine.machine().status().is_active() {
+            // The old stream kept playing during resolution. Take the
+            // position now, not the one when its first range failed.
+            self.pending_guest_resume = Some(
+                self.last_vod_position
+                    .or(self.resolved_resume_from)
+                    .unwrap_or(0.0),
+            );
+            okp_core::open_trace::mark("youtube replacement ready");
+        }
         let retry_at = self.pending_guest_resume;
         let still_opening_same_url = {
             let core = self.machine.machine();
@@ -3673,10 +3714,41 @@ impl State {
         // A racing extractor carries the original Open position. A failure
         // during playback (for example after a seek) must keep the newer one.
         completion.resume_from = retry_at.or(completion.resume_from);
-        if matches!(
-            completion.outcome,
-            Err(UrlResolveError::NotPlayableMedia { .. })
-        ) && let Some(next) = self.playlist.skip_unavailable_start(completion.request_id)
+        if let Ok(replacement) = &completion.outcome
+            && let Some(active) = &self.youtube_handoff
+            && active.refused
+            && (active.video == replacement.media_url
+                || active
+                    .audio
+                    .as_ref()
+                    .is_some_and(|audio| Some(audio) == replacement.audio_url.as_ref()))
+        {
+            okp_core::open_trace::mark("youtube replacement repeated refused track");
+            self.url_resolver
+                .forget_refused_stream(&completion.original_url);
+            completion.outcome = Err(UrlResolveError::Failed {
+                detail: "YouTube did not provide a replacement for the unavailable stream.".into(),
+            });
+        }
+        if renewing && completion.outcome.is_err() && retry_at.is_some() {
+            // A failed renewal must not advance the playlist. Preserve any
+            // playable prefix. A premature EOF will surface the failure.
+            self.pending_guest_resume = None;
+            if engine
+                .observe()
+                .playback
+                .cache_duration
+                .is_some_and(|ahead| ahead > 0.0)
+            {
+                return;
+            }
+        }
+        if !self.stream_recovery_used
+            && matches!(
+                completion.outcome,
+                Err(UrlResolveError::NotPlayableMedia { .. })
+            )
+            && let Some(next) = self.playlist.skip_unavailable_start(completion.request_id)
         {
             self.open_first_playlist_track(engine, next, completion.request_id, None);
             return;
@@ -3711,13 +3783,25 @@ impl State {
                 let probed_tracks = (!private_open)
                     .then(|| completion.probed_tracks.take())
                     .flatten();
-                match engine.forward_resolved_url_with_probe(
+                let check_guest = !private_open
+                    && !self.stream_recovery_used
+                    && self.url_resolver.checking_guest_start();
+                match engine.start_resolved_url(
                     &resolved,
                     completion.resume_from,
                     private_open,
                     probed_tracks,
+                    check_guest,
                 ) {
-                    Ok((entry, target)) => {
+                    Ok((entry, target, held)) => {
+                        self.guest_start = held.then_some(GuestStart::Loading);
+                        self.youtube_handoff = resolved.is_youtube_vod().then(|| YoutubeHandoff {
+                            request_id: completion.request_id,
+                            video: resolved.media_url.clone(),
+                            audio: resolved.audio_url.clone(),
+                            refused: false,
+                            preparing: false,
+                        });
                         self.resolved_engine_url = Some(target);
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
@@ -5185,6 +5269,122 @@ impl State {
         }
     }
 
+    fn accept_loaded(&mut self, observation: &Observation) {
+        self.url_resolver.current_file_loaded();
+        self.pending_guest_resume = None;
+        self.machine.apply_event(PlayerEvent::Loaded {
+            duration: (!self.is_unseekable_live(&observation.playback))
+                .then_some(observation.playback.duration)
+                .flatten(),
+        });
+        // Pause persists across loads in the engine; take its current
+        // value for the new media whatever it was before.
+        self.observed_paused = None;
+    }
+
+    fn recover_resolved_stream(
+        &mut self,
+        interrupted: bool,
+        diagnostic_messages: &[String],
+    ) -> bool {
+        if self.stream_recovery_used || self.resolved_engine_url.is_none() {
+            return false;
+        }
+        let core = self.machine.machine();
+        let Some(PlaylistItem::Url(url)) = core.snapshot().source.as_ref() else {
+            return false;
+        };
+        if self.url_resolver.fall_back_from_guest(url) {
+            self.stream_recovery_used = true;
+            if core.status().is_active() {
+                self.pending_guest_resume = Some(
+                    core.snapshot()
+                        .time_pos
+                        .or(self.last_vod_position)
+                        .or(self.resolved_resume_from)
+                        .unwrap_or(0.0),
+                );
+            }
+            okp_core::open_trace::mark("guest stream failed: the racing extractor takes over");
+            return true;
+        }
+        let url = url.clone();
+        if self.retry_engine_failure(&url, diagnostic_messages)
+            || (interrupted && self.url_resolver.retry_interrupted_vod(&url))
+        {
+            self.pending_stream_retry = Some(url);
+            return true;
+        }
+        false
+    }
+
+    /// A terminal refusal can arrive before the first audible sample, long
+    /// before mpv drains the playable prefix and emits a clean EOF.
+    fn check_youtube_transport(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        now: Instant,
+    ) -> bool {
+        let status = self.machine.machine().status();
+        if !self.stream_recovery_used
+            && self.youtube_handoff.is_some()
+            && !self.url_resolver.is_resolving()
+            && (self.guest_start.is_some()
+                || (status == PlaybackStatus::Playing && !observation.playback.paused))
+            && let Some(code) = engine.youtube_handoff_refusal()
+        {
+            // Keep playing a useful prefix while a replacement is prepared.
+            // The startup hold, on the other hand, must never be released.
+            if self.guest_start.is_none()
+                && self.url_resolver.waiting_for_guest_replacement()
+                && observation
+                    .playback
+                    .cache_duration
+                    .is_some_and(|ahead| ahead > 2.0)
+            {
+                return false;
+            }
+            okp_core::open_trace::mark(&format!("youtube handoff refused {code}"));
+            if self.recover_resolved_stream(true, &[]) {
+                if let Some(active) = &mut self.youtube_handoff {
+                    active.refused = true;
+                    if self.guest_start.take().is_some() {
+                        if self.pending_stream_retry.is_none() {
+                            engine.stop_for_resolution();
+                        }
+                    } else if let Some(url) = self.pending_stream_retry.as_ref()
+                        && let Some(executable) = self.url_resolver.discover()
+                    {
+                        okp_core::open_trace::mark("youtube preparing replacement");
+                        active.preparing = true;
+                        self.stream_recovery_used = true;
+                        self.url_resolver
+                            .start(executable, url.clone(), None, active.request_id);
+                        self.pending_stream_retry = None;
+                    }
+                }
+                return false;
+            }
+        }
+        match self.guest_start {
+            Some(GuestStart::Checking(at)) if now >= at => {
+                if engine.release_guest_start().is_ok() {
+                    okp_core::open_trace::mark("youtube guest released");
+                    self.guest_start = Some(GuestStart::Releasing(
+                        now + std::time::Duration::from_secs(1),
+                    ));
+                    return false;
+                }
+            }
+            Some(GuestStart::Releasing(at)) if !observation.playback.paused || now >= at => {}
+            _ => return false,
+        }
+        self.guest_start = None;
+        self.accept_loaded(observation);
+        true
+    }
+
     /// mpv can report a clean EOF when a network response runs out of bytes.
     /// Compare the pump's final duration with the last position *before*
     /// unloading. A seek to the end can leave that position stale.
@@ -5221,16 +5421,19 @@ impl State {
                 if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
                     return false;
                 }
-                self.url_resolver.current_file_loaded();
-                self.pending_guest_resume = None;
-                self.machine.apply_event(PlayerEvent::Loaded {
-                    duration: (!self.is_unseekable_live(&observation.playback))
-                        .then_some(observation.playback.duration)
-                        .flatten(),
-                });
-                // Pause persists across loads in the engine; take its current
-                // value for the new media whatever it was before.
-                self.observed_paused = None;
+                if self.guest_start.is_some() {
+                    // The first request may succeed even when the immediately
+                    // following range is refused. Keep the entry silent only
+                    // for the public guest's first read-ahead window.
+                    if matches!(self.guest_start, Some(GuestStart::Loading)) {
+                        okp_core::open_trace::mark("youtube guest checking");
+                        self.guest_start = Some(GuestStart::Checking(
+                            Instant::now() + std::time::Duration::from_millis(100),
+                        ));
+                    }
+                    return false;
+                }
+                self.accept_loaded(observation);
                 return true;
             }
             MpvEvent::EndFile {
@@ -5249,6 +5452,7 @@ impl State {
                 if !current {
                     return false;
                 }
+                self.guest_start = None;
                 let interrupted = reason == EndFileReason::Eof
                     && error.is_none()
                     && self.interrupted_youtube_vod(last_duration);
@@ -5265,37 +5469,8 @@ impl State {
                     return false;
                 }
                 if error.is_some()
-                    && self.resolved_engine_url.is_some()
-                    && let Some(PlaylistItem::Url(url)) =
-                        self.machine.machine().snapshot().source.clone()
-                    && self.url_resolver.fall_back_from_guest(&url)
+                    && self.recover_resolved_stream(interrupted, &diagnostic_messages)
                 {
-                    let core = self.machine.machine();
-                    self.stream_recovery_used = true;
-                    if core.status().is_active() {
-                        self.pending_guest_resume = Some(
-                            core.snapshot()
-                                .time_pos
-                                .or(self.last_vod_position)
-                                .or(self.resolved_resume_from)
-                                .unwrap_or(0.0),
-                        );
-                    }
-                    okp_core::open_trace::mark(
-                        "guest stream failed: the racing extractor takes over",
-                    );
-                    return false;
-                }
-                if error.is_some()
-                    && self.resolved_engine_url.is_some()
-                    && let Some(PlaylistItem::Url(url)) =
-                        self.machine.machine().snapshot().source.clone()
-                    && (self.retry_engine_failure(&url, &diagnostic_messages)
-                        || (interrupted
-                            && !self.stream_recovery_used
-                            && self.url_resolver.retry_interrupted_vod(&url)))
-                {
-                    self.pending_stream_retry = Some(url);
                     return false;
                 }
                 self.pending_subtitles = None;
@@ -5408,7 +5583,8 @@ impl State {
                 // The separate audio stream of a resolved page was refused: the
                 // video would play on silent, so resolve the page again (#1273).
                 okp_core::open_trace::mark("mpv external file failed");
-                if !self.url_resolver.is_resolving()
+                if !self.stream_recovery_used
+                    && !self.url_resolver.is_resolving()
                     && self.is_current_load(entry)
                     && self.resolved_engine_url.is_some()
                     && okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
@@ -5630,7 +5806,14 @@ impl State {
                     height: video.height,
                     display_aspect: f64::from(video.width) / f64::from(video.height),
                 }),
-            buffering: !idle && (observation.buffering || self.pending_guest_resume.is_some()),
+            buffering: !idle
+                && (observation.buffering
+                    || self.pending_guest_resume.is_some()
+                    || (observation.playback.time_pos.is_none()
+                        && self
+                            .youtube_handoff
+                            .as_ref()
+                            .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
         }
     }
@@ -5840,6 +6023,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         forwarded: Mutex<Vec<(Command, u64)>>,
+        youtube_refusal: Mutex<Option<u16>>,
         resolved_opens: Mutex<Vec<(okp_core::url_resolver::ResolvedUrlStream, Option<f64>)>>,
         stopped_for_resolution: AtomicUsize,
         on_resolution_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -5961,6 +6145,10 @@ mod tests {
             let reports = self.0.report_loads.load(Ordering::SeqCst);
             let entry = reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1);
             Ok((entry, resolved.media_url.clone()))
+        }
+
+        fn youtube_handoff_refusal(&self) -> Option<u16> {
+            *lock(&self.0.youtube_refusal)
         }
 
         fn stop_for_resolution(&self) {

@@ -96,9 +96,32 @@ pub(crate) trait Engine: Send + Sync {
         resolved: &ResolvedUrlStream,
         resume_from: Option<f64>,
         private: bool,
-        _probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+        probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
     ) -> Result<(Option<i64>, String), String> {
+        self.start_resolved_url(resolved, resume_from, private, probed, false)
+            .map(|(entry, target, _)| (entry, target))
+    }
+
+    /// Return whether this load is held silently for a transport check.
+    fn start_resolved_url(
+        &self,
+        resolved: &ResolvedUrlStream,
+        resume_from: Option<f64>,
+        private: bool,
+        _probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+        _check_guest: bool,
+    ) -> Result<(Option<i64>, String, bool), String> {
         self.forward_resolved_url(resolved, resume_from, private)
+            .map(|(entry, target)| (entry, target, false))
+    }
+
+    fn youtube_handoff_refusal(&self) -> Option<u16> {
+        None
+    }
+
+    fn release_guest_start(&self) -> Result<(), String> {
+        self.forward(&Command::SetPaused { paused: false }, 0)
+            .map(|_| ())
     }
 
     /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
@@ -858,13 +881,14 @@ impl Engine for MpvEngine {
         self.forward_resolved_url_with_probe(resolved, resume_from, private, None)
     }
 
-    fn forward_resolved_url_with_probe(
+    fn start_resolved_url(
         &self,
         resolved: &ResolvedUrlStream,
         resume_from: Option<f64>,
         private: bool,
         probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
-    ) -> Result<(Option<i64>, String), String> {
+        check_guest: bool,
+    ) -> Result<(Option<i64>, String, bool), String> {
         self.cancel_active_youtube_streams(true);
         let mut options: Vec<(&str, String)> = Vec::new();
         let (target, registered_uris) = resolved_engine_target(
@@ -877,6 +901,15 @@ impl Engine for MpvEngine {
             self.mpv_version.as_deref(),
             probed,
         );
+        // Pause is an entry option. Queueing it after loadfile can already
+        // have sent samples from a refused guest stream to the audio output.
+        let held = check_guest
+            && !private
+            && !registered_uris.is_empty()
+            && !self.mpv.observed_playback_state().paused;
+        if held {
+            options.push(("pause", "yes".to_owned()));
+        }
         if let Some(seconds) = resume_from {
             options.push(("start", media_position(seconds).to_string()));
         }
@@ -899,12 +932,29 @@ impl Engine for MpvEngine {
         }
         okp_core::open_trace::mark("mpv loadfile");
         match self.mpv.load_with_file_options(&target, &options) {
-            Ok(entry) => Ok((entry, target)),
+            Ok(entry) => Ok((entry, target, held)),
             Err(error) => {
                 self.cancel_active_youtube_streams(false);
                 Err(error.to_string())
             }
         }
+    }
+
+    fn youtube_handoff_refusal(&self) -> Option<u16> {
+        let uris = self
+            .active_youtube_uris
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if uris.is_empty() {
+            return None;
+        }
+        okp_core::youtube_stream::handoff_refusal(&uris)
+    }
+
+    fn release_guest_start(&self) -> Result<(), String> {
+        self.mpv
+            .set_paused(false)
+            .map_err(|error| error.to_string())
     }
 
     fn stop_for_resolution(&self) {

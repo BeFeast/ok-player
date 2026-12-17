@@ -539,6 +539,14 @@ fn split_vod_bounded_ranges_eliminate_cdn_throttle_and_keep_seeks_fast() {
 }
 
 fn spawn_static_payload(content_type: &'static str, body: Vec<u8>) -> String {
+    spawn_ranged_payload(content_type, body, false)
+}
+
+fn spawn_ranged_payload(
+    content_type: &'static str,
+    body: Vec<u8>,
+    refuse_after_first_range: bool,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let body = std::sync::Arc::new(body);
@@ -576,6 +584,13 @@ fn spawn_static_payload(content_type: &'static str, body: Vec<u8>) -> String {
                         (start < total && end >= start).then_some((start, end))
                     })
                     .unwrap_or((0, total.saturating_sub(1)));
+                if refuse_after_first_range && start > 0 {
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
                 let slice = if total == 0 {
                     &[][..]
                 } else {
@@ -771,6 +786,13 @@ fn split_vod_rejects_playlist_edl_payloads_and_never_leaks_load_unsafe_playlists
 }
 
 fn test_engine(root: &std::path::Path) -> MpvEngine {
+    test_engine_with_options(
+        root,
+        &[("vo".into(), "null".into()), ("ao".into(), "null".into())],
+    )
+}
+
+fn test_engine_with_options(root: &std::path::Path, options: &[(String, String)]) -> MpvEngine {
     let config = SessionConfig {
         schema_version: crate::protocol::SCHEMA_VERSION,
         app: AppIdentity {
@@ -784,8 +806,65 @@ fn test_engine(root: &std::path::Path) -> MpvEngine {
         mpv_options: vec![],
         shell_commands: vec![],
     };
-    let options = [("vo".into(), "null".into()), ("ao".into(), "null".into())];
-    MpvEngine::new(&config, "no", &options).unwrap()
+    MpvEngine::new(&config, "no", options).unwrap()
+}
+
+#[test]
+fn youtube_guest_refusal_emits_no_pcm_and_the_replacement_can_play() {
+    let root = tempfile::tempdir().unwrap();
+    let sink = root.path().join("output.pcm");
+    let engine = test_engine_with_options(
+        root.path(),
+        &[
+            ("vo".into(), "null".into()),
+            ("ao".into(), "pcm".into()),
+            ("ao-pcm-file".into(), sink.to_string_lossy().into_owned()),
+            ("ao-pcm-waveheader".into(), "no".into()),
+        ],
+    );
+    let bytes = || std::fs::metadata(&sink).map_or(0, |meta| meta.len());
+    let page = |refuse| {
+        let body = audio();
+        let size = body.len();
+        let url = spawn_ranged_payload("audio/wav", body, refuse);
+        parse_yt_dlp_json(
+            &format!(r#"{{"duration":{LEN},"url":"{url}","ext":"wav","filesize":{size}}}"#),
+            "https://youtu.be/fixture01",
+        )
+        .unwrap()
+    };
+    let (_, _, held) = engine
+        .start_resolved_url(&page(true), None, false, None, true)
+        .unwrap();
+    assert!(held);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.youtube_handoff_refusal() != Some(403) {
+        assert!(
+            Instant::now() < deadline,
+            "the test must exercise a real range refusal"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    engine.stop_for_resolution();
+    assert_eq!(
+        bytes(),
+        0,
+        "no samples from a rejected guest may reach the output"
+    );
+    let (_, _, held) = engine
+        .start_resolved_url(&page(false), None, false, None, false)
+        .unwrap();
+    assert!(!held);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bytes() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the same output must accept the replacement"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.youtube_handoff_refusal(), None);
+    engine.stop_for_resolution();
 }
 
 fn split_vod_page(

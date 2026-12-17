@@ -1332,6 +1332,14 @@ impl SessionUrlResolver {
                 .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
     }
 
+    pub(crate) fn checking_guest_start(&self) -> bool {
+        self.guest_started && !self.private
+    }
+
+    pub(crate) fn waiting_for_guest_replacement(&self) -> bool {
+        self.guest_started && self.guest_fallback.is_none() && self.active.is_some()
+    }
+
     fn guest_request(
         &self,
         resolver: Option<ResolveGuest>,
@@ -2183,9 +2191,7 @@ impl SessionUrlResolver {
         {
             return false;
         }
-        if !self.private {
-            self.streams.remove(url, &self.select_format_for(url));
-        }
+        self.forget_refused_stream(url);
         self.served = None;
         self.retry_hint = Some(RetryHint {
             page: resolved_stream_cache::page_key(url),
@@ -2195,6 +2201,12 @@ impl SessionUrlResolver {
             allow_ephemeral: false,
         });
         true
+    }
+
+    pub(crate) fn forget_refused_stream(&mut self, url: &str) {
+        if !self.private {
+            self.streams.remove(url, &self.select_format_for(url));
+        }
     }
 
     /// A successful initial range check does not guarantee a later seek.
