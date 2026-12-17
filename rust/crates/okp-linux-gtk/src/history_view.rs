@@ -1884,6 +1884,7 @@ glib::wrapper! {
 }
 
 impl WelcomeActionRow {
+    #[allow(dead_code)]
     fn new(action: &impl IsA<gtk::Widget>, drop_target: &impl IsA<gtk::Widget>) -> Self {
         use gtk::subclass::prelude::ObjectSubclassIsExt;
 
