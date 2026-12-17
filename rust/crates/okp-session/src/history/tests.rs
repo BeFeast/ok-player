@@ -2,6 +2,7 @@
 //! session forwards on open, what lands in the history file and when, and what
 //! the history queries and events report.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -259,6 +260,53 @@ fn two_of_each() -> Vec<okp_mpv::Track> {
 
 fn history_path(dir: &Path) -> PathBuf {
     dir.join(HISTORY_FILE_NAME)
+}
+
+#[test]
+fn youtube_titles_recover_matching_aliases_without_writing_at_startup() {
+    let root = unique_temp_dir("okp-history-youtube-titles");
+    let path = history_path(root.path());
+    let mut previous = History::default();
+    let target = "https://youtu.be/fixture0001?si=example";
+    let missing = "https://www.youtube.com/watch?v=fixture0002&list=example";
+    for (url, title, updated) in [
+        (target, "Untitled media", 8),
+        (missing, "Untitled media", 7),
+        ("https://www.youtube.com/watch?v=fixture0001", "Episode", 4),
+        ("https://www.youtube.com/shorts/fixture0001", "Older", 3),
+        (
+            "https://www.youtube.com/watch?v=fixture0002&v=fixture0001",
+            "Ambiguous",
+            5,
+        ),
+    ] {
+        previous.files.insert(
+            url.to_owned(),
+            FileEntry {
+                position: 22.0,
+                duration: 160.0,
+                updated_at_unix: updated,
+                title: Some(title.to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let bytes = serde_json::to_vec(&previous).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    {
+        let mut store = super::store::HistoryStore::open_path(path.clone());
+        store.recover_youtube_titles(&BTreeMap::new());
+        let rows = store.search("");
+        assert_eq!(rows[0].path, target);
+        assert_eq!(rows[0].title, "Episode");
+        assert_eq!(rows[0].updated_at_unix, 8);
+        assert_eq!(rows[1].path, missing);
+        assert_eq!(rows[1].title, "YouTube · fixture0002");
+        assert!(!store.is_dirty());
+    }
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    let history = SessionHistory::open(root.path());
+    assert_eq!(history.title_for_url(target), Some("Episode".to_owned()));
 }
 
 fn saved(dir: &Path, key: &str) -> Option<FileEntry> {

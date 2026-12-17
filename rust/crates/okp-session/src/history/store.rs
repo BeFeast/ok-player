@@ -137,6 +137,19 @@ impl HistoryStore {
         (self.clock)()
     }
 
+    pub(super) fn document(&self) -> &History {
+        &self.data
+    }
+
+    /// Display-time repair must never initiate a write. The next real
+    /// history edit can persist this metadata along with the user's changes.
+    pub(super) fn recover_youtube_titles(
+        &mut self,
+        saved: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        self.data.recover_youtube_titles(saved)
+    }
+
     /// Record a progress sample for `source`.
     pub fn record_source_with_title(
         &mut self,
@@ -188,6 +201,9 @@ impl HistoryStore {
             mode,
         );
         if result == HistoryWriteResult::Changed {
+            if okp_core::youtube_open::is_youtube_url(&key) {
+                self.data.recover_youtube_titles(&Default::default());
+            }
             self.listable_paths.insert(key);
             self.cleared = false;
             self.dirty = true;

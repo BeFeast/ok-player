@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::nfo_metadata::HistoryTitleUpdate;
 use crate::playlist::PlaylistItem;
 use crate::video_geometry::VideoGeometry;
+use crate::youtube_access::{YoutubeVideo, is_video_title, youtube_video_id};
 
 /// Version stamped into the canonical document. Bumped from the Linux alpha `1` to mark
 /// the unified cross-platform schema; a loaded `1` document upgrades to this.
@@ -265,6 +266,68 @@ impl History {
         }
     }
 
+    /// Public YouTube pages in History that still lack a trusted title.
+    pub fn missing_youtube_pages(&self) -> BTreeSet<String> {
+        self.files
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.title.as_deref().is_some_and(is_video_title) {
+                    return None;
+                }
+                YoutubeVideo::from_page(key, youtube_video_id(key).as_deref(), None)
+                    .map(|page| page.page_url)
+            })
+            .collect()
+    }
+
+    /// Recover old decoder placeholders from the newest known name of the
+    /// same video. Saved queue labels are a fallback only.
+    pub fn recover_youtube_titles(&mut self, saved: &BTreeMap<String, String>) -> bool {
+        let mut known = BTreeMap::<String, (i64, String)>::new();
+        let mut to_repair = Vec::<(String, String)>::new();
+        for (key, entry) in &self.files {
+            if !crate::youtube_open::is_youtube_url(key) {
+                continue;
+            }
+            let Some(page) = YoutubeVideo::from_page(key, youtube_video_id(key).as_deref(), None)
+                .map(|video| video.page_url)
+            else {
+                continue;
+            };
+            if entry.title.as_deref().is_some_and(is_video_title) {
+                let slot = known.entry(page).or_insert((i64::MIN, String::new()));
+                if slot.0 <= entry.updated_at_unix {
+                    *slot = (
+                        entry.updated_at_unix,
+                        entry.title.as_ref().unwrap().trim().to_owned(),
+                    );
+                }
+            } else {
+                to_repair.push((page, key.clone()));
+            }
+        }
+        let mut changed = false;
+        for (page, key) in to_repair {
+            let Some(title) = known
+                .get(&page)
+                .map(|(_, title)| title.clone())
+                .or_else(|| {
+                    saved
+                        .get(&page)
+                        .cloned()
+                        .filter(|title| is_video_title(title))
+                })
+            else {
+                continue;
+            };
+            if let Some(entry) = self.files.get_mut(&key) {
+                entry.title = Some(title);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Record progress without disturbing bookmarks, chapters, poster state, or
     /// unrelated preferences already carried by the file entry.
     pub fn record_progress(
@@ -318,11 +381,7 @@ impl History {
             record.finished = true;
         }
         record.updated_at_unix = update.updated_at_unix;
-        match update.title {
-            HistoryTitleUpdate::Preserve => {}
-            HistoryTitleUpdate::Clear => record.title = None,
-            HistoryTitleUpdate::Set(title) => record.title = Some(title),
-        }
+        record.update_title(key, update.title);
         HistoryWriteResult::Changed
     }
 
@@ -350,11 +409,7 @@ impl History {
             record.duration = duration;
         }
         record.updated_at_unix = update.updated_at_unix;
-        match update.title {
-            HistoryTitleUpdate::Preserve => {}
-            HistoryTitleUpdate::Clear => record.title = None,
-            HistoryTitleUpdate::Set(title) => record.title = Some(title),
-        }
+        record.update_title(key, update.title);
         HistoryWriteResult::Changed
     }
 
@@ -566,6 +621,20 @@ pub struct FileEntry {
     pub chapters: Vec<ChapterMark>,
     #[serde(default, skip_serializing_if = "Preferences::is_empty")]
     pub preferences: Preferences,
+}
+
+impl FileEntry {
+    fn update_title(&mut self, key: &str, update: HistoryTitleUpdate) {
+        match update {
+            HistoryTitleUpdate::Preserve => {}
+            HistoryTitleUpdate::Clear => self.title = None,
+            HistoryTitleUpdate::Set(title) => {
+                if !crate::youtube_open::is_youtube_url(key) || is_video_title(&title) {
+                    self.title = Some(title);
+                }
+            }
+        }
+    }
 }
 
 /// A user-authored chapter mark (Windows `ChapterMark`).
@@ -954,6 +1023,41 @@ mod resume_journeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_titles_survive_placeholder_opens_and_final_progress_samples() {
+        let url = "https://youtu.be/fixture0001";
+        let mut history = History::default();
+        for title in [
+            "Actual episode",
+            " Untitled media ",
+            "videoplayback?sig=discard",
+        ] {
+            history.record_opened(
+                url,
+                HistoryOpenUpdate {
+                    duration: Some(80.0),
+                    updated_at_unix: 1,
+                    title: HistoryTitleUpdate::Set(title.to_owned()),
+                },
+                HistoryWriteMode::Record,
+            );
+            assert_eq!(history.files[url].title.as_deref(), Some("Actual episode"));
+        }
+        history.record_progress(
+            url,
+            HistoryProgressUpdate {
+                position: 46.0,
+                duration: 80.0,
+                finished: false,
+                updated_at_unix: 2,
+                title: HistoryTitleUpdate::Set("Untitled media".to_owned()),
+            },
+            HistoryWriteMode::Record,
+        );
+        assert_eq!(history.files[url].title.as_deref(), Some("Actual episode"));
+        assert_eq!(history.resume_position(url), Some(46.0));
+    }
 
     #[test]
     fn bookmark_suppressed_notice_names_the_private_session_or_the_reopen_rule() {
