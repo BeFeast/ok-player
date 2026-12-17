@@ -3868,7 +3868,7 @@ impl State {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
             let replay_cache = &mut self.replay_cache;
-            machine.dispatch(&core, |_, request_id| match &*command {
+            machine.dispatch(&core, |resolved, request_id| match &*command {
                 Command::Open {
                     source:
                         MediaSource {
@@ -3958,6 +3958,16 @@ impl State {
                     }
                     result.map(|entry| load = entry)
                 }
+                // The core resolved the toggle; the engine sets that flag rather
+                // than cycling its own, which may not include an earlier toggle yet.
+                Command::TogglePause {} => engine
+                    .forward(
+                        &Command::SetPaused {
+                            paused: matches!(resolved, PlayerCommand::SetPaused(true)),
+                        },
+                        request_id,
+                    )
+                    .map(|entry| load = entry),
                 _ => engine
                     .forward(&command, request_id)
                     .map(|entry| load = entry),
@@ -4673,7 +4683,14 @@ impl State {
                     playback.duration
                 },
             )));
-        if self.observed_paused != Some(playback.paused) {
+        // A changed report goes to the core. So does an unchanged one that the core
+        // disagrees with once no pause of its own is in flight: the core ignored
+        // it as stale while one was, and the engine has since settled (#1300).
+        let core = self.machine.machine();
+        let disagrees = core.pause_request().is_none()
+            && core.status().is_active()
+            && (core.status() == PlaybackStatus::Paused) != playback.paused;
+        if self.observed_paused != Some(playback.paused) || disagrees {
             self.observed_paused = Some(playback.paused);
             self.machine
                 .apply_event(PlayerEvent::Property(PropertyChange::Paused(
@@ -5377,7 +5394,7 @@ mod tests {
         ));
         assert_eq!(
             engine.forwarded(),
-            vec![open("/media/a.mkv"), Command::TogglePause {}]
+            vec![open("/media/a.mkv"), Command::SetPaused { paused: true }]
         );
     }
 
@@ -5715,6 +5732,89 @@ mod tests {
         publish_and_settle(&engine, |observation| observation.playback.paused = true);
         publish_and_settle(&engine, |observation| observation.playback.paused = false);
         assert_eq!(session.snapshot().status, Status::Playing);
+    }
+
+    /// #1300: pause, then resume before the engine reports the pause. The late
+    /// `paused` report must not show Paused again, and the engine is told the
+    /// flag the core decided on rather than a relative cycle.
+    #[test]
+    fn a_late_pause_report_after_a_quick_resume_does_not_flip_the_status() {
+        let (session, engine) = fake_session();
+        let _ = session.dispatch(&open("/media/a.mkv"));
+        loaded(&engine, 10.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+
+        let DispatchResult::Accepted { request_id: pause } =
+            session.dispatch(&Command::TogglePause {})
+        else {
+            panic!("pause rejected")
+        };
+        let DispatchResult::Accepted { request_id: resume } =
+            session.dispatch(&Command::TogglePause {})
+        else {
+            panic!("resume rejected")
+        };
+        assert_eq!(session.snapshot().status, Status::Playing);
+        assert_eq!(
+            engine.forwarded()[1..],
+            [
+                Command::SetPaused { paused: true },
+                Command::SetPaused { paused: false },
+            ]
+        );
+
+        // The engine has carried out only the pause so far.
+        engine.publish(
+            |observation| observation.playback.paused = true,
+            vec![MpvEvent::CommandReply {
+                request_id: pause,
+                error: 0,
+            }],
+        );
+        assert_eq!(session.snapshot().status, Status::Playing);
+
+        // The resume lands.
+        engine.publish(
+            |observation| observation.playback.paused = false,
+            vec![MpvEvent::CommandReply {
+                request_id: resume,
+                error: 0,
+            }],
+        );
+        assert_eq!(session.snapshot().status, Status::Playing);
+
+        // End of file with keep-open, a media key or mpv itself pausing applies
+        // at once again.
+        engine.publish(|observation| observation.playback.paused = true, vec![]);
+        assert_eq!(session.snapshot().status, Status::Paused);
+    }
+
+    #[test]
+    fn an_engine_pause_hidden_behind_a_resume_applies_once_the_resume_settles() {
+        let (session, engine) = fake_session();
+        let _ = session.dispatch(&open("/media/a.mkv"));
+        loaded(&engine, 10.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        let _ = session.dispatch(&Command::SetPaused { paused: true });
+        publish_and_settle(&engine, |observation| observation.playback.paused = true);
+        assert_eq!(session.snapshot().status, Status::Paused);
+
+        let DispatchResult::Accepted { request_id: resume } =
+            session.dispatch(&Command::TogglePause {})
+        else {
+            panic!("resume rejected")
+        };
+        assert_eq!(session.snapshot().status, Status::Playing);
+        // The engine resumed and paused again on its own before the pump read the
+        // flag: its report never changes, only the reply arrives.
+        engine.publish(
+            |_| {},
+            vec![MpvEvent::CommandReply {
+                request_id: resume,
+                error: 0,
+            }],
+        );
+        assert_eq!(session.snapshot().status, Status::Paused);
     }
 
     #[test]
@@ -6291,7 +6391,10 @@ mod tests {
             DispatchResult::Accepted { .. }
         ));
         assert_eq!(session.snapshot().status, Status::Paused);
-        assert_eq!(engine.forwarded().last(), Some(&Command::TogglePause {}));
+        assert_eq!(
+            engine.forwarded().last(),
+            Some(&Command::SetPaused { paused: true })
+        );
     }
 
     #[test]
