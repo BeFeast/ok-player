@@ -19,7 +19,12 @@ final class PaletteTests: XCTestCase {
     func testPlayerIIIIsTheDefaultAndPreservesExistingLightAndAppearanceChoices() throws {
         let name = "test-player-appearance-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: name))
-        defer { preferences.removePersistentDomain(forName: name) }
+        // Registration is process-wide even for a named suite.
+        let registration = preferences.volatileDomain(forName: UserDefaults.registrationDomain)
+        defer {
+            preferences.setVolatileDomain(registration, forName: UserDefaults.registrationDomain)
+            preferences.removePersistentDomain(forName: name)
+        }
         Riviera.registerDefaults(in: preferences)
         XCTAssertTrue(preferences.bool(forKey: Riviera.key))
         XCTAssertNil(preferences.persistentDomain(forName: name)?[Riviera.key])
@@ -32,6 +37,12 @@ final class PaletteTests: XCTestCase {
     }
 
     func testEveryRoleResolvesToItsLightValueInAquaAndItsDarkValueInDarkAqua() throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
+        var arguments = original
+        arguments[Riviera.key] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         // Without a role whose two values differ, the dark half would prove nothing.
         XCTAssertTrue(PaletteRole.allCases.contains { $0.srgb.light != $0.srgb.dark })
         for role in PaletteRole.allCases {
@@ -67,6 +78,7 @@ final class PaletteTests: XCTestCase {
         defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
         var arguments = original
         arguments["OKPlayerRivieraScope"] = true
+        arguments[Riviera.azureKey] = false
         defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         let expected: [(PaletteRole, UInt32, UInt32)] = [
             (.canvas, 0xF9FCFB, 0x23152F), (.text, 0x102E3A, 0xFFF8F4),
@@ -155,6 +167,12 @@ final class PaletteTests: XCTestCase {
     }
 
     func testTransportKeepsItsDarkForegroundOverVideoInBothAppearances() throws {
+        let defaults = UserDefaults.standard
+        let original = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(original, forName: UserDefaults.argumentDomain) }
+        var arguments = original
+        arguments[Riviera.key] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         let transport = TransportOverlay()
         let play = try XCTUnwrap(transport.playButton.contentTintColor)
         let next = try XCTUnwrap(transport.nextButton.contentTintColor)
