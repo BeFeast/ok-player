@@ -47,6 +47,7 @@ use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+/// Custom direct guest resolver callback for tests and shells.
 pub type ResolveGuest =
     Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
 
@@ -433,6 +434,11 @@ impl SessionUrlResolver {
     ) {
         self.resolve_guest = cached;
         self.resolve_guest_ephemeral = ephemeral;
+    }
+
+    /// Override the direct guest resolver (tests pass a deterministic fake).
+    pub fn set_guest_resolver(&mut self, resolver: ResolveGuest) {
+        self.resolve_guest = Some(resolver);
     }
 
     /// Where the temporary sign-in cookies file is written (the system's

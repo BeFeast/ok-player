@@ -4,6 +4,7 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod karaoke;
 mod stream_refusal;
 mod youtube_playlist;
 mod youtube_ttff;
