@@ -83,6 +83,52 @@ impl GuestPlayer {
         None
     }
 
+    /// Resolve a direct audio/video pair with a single fresh, uncached guest
+    /// identity for Private Sessions and refusal retries: never reads or writes
+    /// the session's cached visitor id, cookies, or disk state, and terminates
+    /// immediately on `LOGIN_REQUIRED` without rotating identity (#1331).
+    pub fn resolve_ephemeral(
+        &self,
+        url: &str,
+        control: &ResolveControl,
+    ) -> Option<ResolvedUrlStream> {
+        self.resolve_ephemeral_with(
+            url,
+            control,
+            |id| self.fresh_visitor(id),
+            |id, visitor| self.player(id, visitor),
+        )
+    }
+
+    fn resolve_ephemeral_with(
+        &self,
+        url: &str,
+        control: &ResolveControl,
+        mut fetch_visitor: impl FnMut(&str) -> Option<String>,
+        mut fetch_player: impl FnMut(&str, &str) -> Option<Value>,
+    ) -> Option<ResolvedUrlStream> {
+        let id = youtube_video_id(url)?;
+        let start = Instant::now();
+        if control.is_cancelled() || start.elapsed() > START_BUDGET {
+            return None;
+        }
+        let visitor = fetch_visitor(&id)?;
+        crate::open_trace::mark("guest identity ready");
+        if control.is_cancelled() || start.elapsed() > START_BUDGET {
+            return None;
+        }
+        let reply = fetch_player(&id, &visitor)?;
+        let status = reply
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        crate::open_trace::mark(&format!("guest player reply {status}"));
+        if control.is_cancelled() || start.elapsed() > START_BUDGET || status == "LOGIN_REQUIRED" {
+            return None;
+        }
+        parse_player_reply(&reply, &id, url)
+    }
+
     /// Fetch a guest identity ahead of the first open, so that open costs one
     /// player request instead of two.
     pub fn warm(&self) {
@@ -125,11 +171,14 @@ impl GuestPlayer {
         {
             return Some(value.clone());
         }
-        let value = self
-            .service_worker_visitor()
-            .or_else(|| self.watch_page_visitor(id))?;
+        let value = self.fresh_visitor(id)?;
         *self.visitor.lock().ok()? = Some((value.clone(), Instant::now()));
         Some(value)
+    }
+
+    fn fresh_visitor(&self, id: &str) -> Option<String> {
+        self.service_worker_visitor()
+            .or_else(|| self.watch_page_visitor(id))
     }
 
     /// The small service-worker bootstrap (about 3 KB) carries a fresh guest
@@ -348,5 +397,47 @@ mod tests {
         assert!(parse_player_reply(&response, "wrong", url).is_none());
         response["streamingData"]["adaptiveFormats"][3]["drmFamilies"] = json!(["DRM"]);
         assert!(parse_player_reply(&response, id, url).is_none());
+    }
+
+    #[test]
+    fn ephemeral_resolve_stops_on_login_required_without_rotating_or_touching_cache() {
+        let guest = GuestPlayer::default();
+        *guest.visitor.lock().unwrap() = Some(("CACHED_VISITOR".to_owned(), Instant::now()));
+        let control = ResolveControl::new();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut visitor_calls = 0usize;
+        let mut player_calls = 0usize;
+        let result = guest.resolve_ephemeral_with(
+            url,
+            &control,
+            |_| {
+                visitor_calls += 1;
+                Some("FRESH_VISITOR".to_owned())
+            },
+            |_, visitor| {
+                player_calls += 1;
+                assert_eq!(visitor, "FRESH_VISITOR");
+                Some(json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED" } }))
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            visitor_calls, 1,
+            "must not rotate visitor after LOGIN_REQUIRED"
+        );
+        assert_eq!(
+            player_calls, 1,
+            "must terminate immediately on LOGIN_REQUIRED"
+        );
+        assert_eq!(
+            guest
+                .visitor
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(v, _)| v.as_str()),
+            Some("CACHED_VISITOR"),
+            "ephemeral resolve must never read or mutate the cached session visitor"
+        );
     }
 }
