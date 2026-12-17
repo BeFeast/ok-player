@@ -107,25 +107,15 @@ pub fn sanitize_extractor_text(text: &str) -> String {
     // split into words.
     let flat = redact_quoted_local_paths(&flat);
 
+    let words: Vec<&str> = flat.split_whitespace().collect();
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     let mut path_next = false;
     let mut bearer_next = false;
-    // The previous word was an unquoted home path that may go on after a
-    // space (`C:\Users\Bob Smith\cookies.txt`).
-    let mut in_local_path = false;
-    for word in flat.split_whitespace() {
-        if in_local_path {
-            let (_, core, tail) = split_punctuation(word);
-            if continues_local_path(core) {
-                if let Some(last) = out.last_mut() {
-                    last.push_str(tail);
-                }
-                in_local_path = tail.is_empty();
-                continue;
-            }
-            in_local_path = false;
-        }
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        index += 1;
         if redact_next {
             redact_next = false;
             out.push(REDACTED.to_owned());
@@ -133,8 +123,13 @@ pub fn sanitize_extractor_text(text: &str) -> String {
         }
         if path_next {
             path_next = false;
-            // "--cookies for the authentication" is advice, not a file.
-            if word.contains(['/', '\\', '.']) {
+            // An unquoted file argument may hold spaces
+            // (`--cookies D:/My Files/cookies.txt`): hide all of it. A bare
+            // word that no path part follows ("--cookies for the
+            // authentication") is advice, not a file.
+            let end = path_span_end(&words, index - 1);
+            if end > index - 1 || word.contains(['/', '\\', '.']) {
+                index = end + 1;
                 out.push(REDACTED.to_owned());
                 continue;
             }
@@ -168,8 +163,17 @@ pub fn sanitize_extractor_text(text: &str) -> String {
             out.push(word.to_owned());
             continue;
         }
-        let (_, core, tail) = split_punctuation(word);
-        in_local_path = tail.is_empty() && is_local_path(core);
+        let (lead, core, _) = split_punctuation(word);
+        if is_local_path(core) {
+            // An unquoted home path may hold spaces
+            // (`/home/Alice Mary Smith/cookies.txt`): hide the whole span and
+            // keep only the punctuation around it.
+            let end = path_span_end(&words, index - 1);
+            let (_, _, tail) = split_punctuation(words[end]);
+            out.push(format!("{lead}{LOCAL_PATH}{tail}"));
+            index = end + 1;
+            continue;
+        }
         out.push(sanitize_word(word));
     }
     out.join(" ")
@@ -474,10 +478,51 @@ fn is_local_path(word: &str) -> bool {
         })
 }
 
-/// A word after an unquoted home path that still belongs to it: the rest of a
-/// directory name with a space, then more path (`Smith\AppData\…`).
-fn continues_local_path(core: &str) -> bool {
-    !core.is_empty() && !core.contains("://") && core.contains(['/', '\\'])
+/// How many space-separated words without a path separator an unquoted path
+/// may hold before its next separator (`C:/Users/Anna Maria de/…` holds two).
+const MAX_PATH_NAME_WORDS: usize = 3;
+
+/// The index of the last word of the unquoted path that starts at
+/// `words[start]`. A directory or file name with spaces keeps the path going
+/// (`/home/Alice Mary Smith/cookies.txt`): a later word with a path separator
+/// after only bare name words belongs to it. Trailing punctuation (`c.txt:`),
+/// an option, a URL or a new path ends it.
+fn path_span_end(words: &[&str], start: usize) -> usize {
+    let mut end = start;
+    loop {
+        let (_, _, tail) = split_punctuation(words[end]);
+        if !tail.is_empty() {
+            return end;
+        }
+        let mut next = None;
+        for (offset, word) in words[end + 1..]
+            .iter()
+            .take(MAX_PATH_NAME_WORDS + 1)
+            .enumerate()
+        {
+            let (lead, core, tail) = split_punctuation(word);
+            if !lead.is_empty()
+                || core.is_empty()
+                || core.starts_with(['-', '/', '\\'])
+                || core.contains("://")
+                || core.contains(REDACTED)
+                || is_local_path(core)
+            {
+                break;
+            }
+            if core.contains(['/', '\\']) {
+                next = Some(end + 1 + offset);
+                break;
+            }
+            if !tail.is_empty() {
+                break;
+            }
+        }
+        match next {
+            Some(index) => end = index,
+            None => return end,
+        }
+    }
 }
 
 /// A long run of token characters with both letters and digits: a signature,
@@ -644,6 +689,100 @@ mod tests {
         );
     }
 
+    /// #1257: an unquoted home path whose directory names hold several
+    /// words is hidden whole, not up to its first bare word.
+    #[test]
+    fn unquoted_multi_word_home_paths_are_hidden_whole() {
+        for (text, expected) in [
+            (
+                "cannot open C:/Users/Alice Mary Smith/cookies.txt",
+                "cannot open [local path]",
+            ),
+            (
+                "cannot open /home/Alice Mary Smith/cookies.txt",
+                "cannot open [local path]",
+            ),
+            (
+                r"no file C:\Users\Alice Mary Smith\AppData\cookies.txt here",
+                "no file [local path] here",
+            ),
+            (
+                "open /Users/Alice Mary/My Cookies/c.txt: Permission denied",
+                "open [local path]: Permission denied",
+            ),
+            (
+                "from (/home/Alice Mary Smith/c.txt) failed",
+                "from ([local path]) failed",
+            ),
+        ] {
+            let clean = sanitize_extractor_text(text);
+            assert_eq!(clean, expected, "{text}");
+            for secret in ["Alice", "Mary", "Smith", "Cookies", "AppData"] {
+                assert!(!clean.contains(secret), "{secret:?} leaked into {clean:?}");
+            }
+        }
+    }
+
+    /// #1257: an unquoted `--cookies` argument with spaces is hidden whole.
+    #[test]
+    fn unquoted_multi_word_cookie_file_arguments_are_hidden_whole() {
+        for (text, expected) in [
+            (
+                "invalid --cookies C:/Users/Alice Mary Smith/cookies.txt given",
+                "invalid --cookies [redacted] given",
+            ),
+            (
+                "invalid --cookies /home/Alice Mary Smith/cookies.txt --password hunter2",
+                "invalid --cookies [redacted] --password [redacted]",
+            ),
+            (
+                r"--cookies D:\My Private Files\cookies.txt is not a Netscape file",
+                "--cookies [redacted] is not a Netscape file",
+            ),
+            (
+                "--cookies My Cookies/cookies.txt: No such file or directory",
+                "--cookies [redacted] No such file or directory",
+            ),
+        ] {
+            let clean = sanitize_extractor_text(text);
+            assert_eq!(clean, expected, "{text}");
+            for secret in [
+                "Alice", "Mary", "Smith", "Private", "Files", "Cookies/", "hunter2",
+            ] {
+                assert!(!clean.contains(secret), "{secret:?} leaked into {clean:?}");
+            }
+        }
+    }
+
+    /// #1257 negative controls: the error words after a path stay readable.
+    #[test]
+    fn error_words_after_a_home_path_are_kept() {
+        for (text, expected) in [
+            (
+                "ERROR: /home/alice/c.txt does not look like a Netscape format cookies file",
+                "ERROR: [local path] does not look like a Netscape format cookies file",
+            ),
+            (
+                "unable to open /home/alice/c.txt: No such file or directory",
+                "unable to open [local path]: No such file or directory",
+            ),
+            (
+                "C:/Users/Alice Mary/c.txt and /home/bob/d.txt are both missing",
+                "[local path] and [local path] are both missing",
+            ),
+            (
+                "/home/alice/c.txt failed, see https://example.com/help/x for help",
+                "[local path] failed, see https://example.com/help/x for help",
+            ),
+            (
+                "--cookies /home/alice/c.txt --add-header X-Token:42 ok",
+                "--cookies [redacted] --add-header [redacted] ok",
+            ),
+        ] {
+            assert_eq!(sanitize_extractor_text(text), expected, "{text}");
+        }
+    }
+
     #[test]
     fn cookie_advice_is_not_mistaken_for_a_cookie_file() {
         assert_eq!(
@@ -669,6 +808,7 @@ mod tests {
             "token=[redacted]&password=canary x=1&[redacted]",
             "open '/home/alice smith/x.txt' or C:/Users/bob/c.txt or /home/carol d/e.txt: no",
             r#"refused "Bearer abc123""#,
+            "open C:/Users/Alice Mary Smith/c.txt or --cookies /home/A B/c d/e.txt now",
         ] {
             let once = sanitize_extractor_text(text);
             assert_eq!(sanitize_extractor_text(&once), once, "{text}");

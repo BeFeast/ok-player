@@ -234,6 +234,23 @@ fn review_counterexamples_never_reach_the_card_or_the_log() {
             "ERROR: could not load cookies from '/home/alice smith/.local/share/ok-player/cookies.txt'\n",
             &["alice", "smith", ".local/share"],
         ),
+        // #1257: unquoted home paths and `--cookies` arguments with spaces.
+        (
+            "ERROR: could not load cookies from C:/Users/Alice Mary Smith/AppData/cookies.txt\n",
+            &["Alice", "Mary", "Smith", "AppData"],
+        ),
+        (
+            "ERROR: could not load cookies from /home/Alice Mary Smith/.config/cookies.txt: denied\n",
+            &["Alice", "Mary", "Smith", ".config"],
+        ),
+        (
+            "ERROR: bad option --cookies C:/Users/Alice Mary Smith/cookies.txt given\n",
+            &["Alice", "Mary", "Smith", "cookies.txt"],
+        ),
+        (
+            "ERROR: bad option --cookies /home/Alice Mary Smith/cookies.txt given\n",
+            &["Alice", "Mary", "Smith", "cookies.txt"],
+        ),
     ];
     for (stderr, secrets) in cases {
         let error = classify_yt_dlp_stderr(stderr, Some(1));
@@ -245,6 +262,33 @@ fn review_counterexamples_never_reach_the_card_or_the_log() {
             }
         }
     }
+}
+
+/// #1257: the redacted multi-word path leaves yt-dlp's own words after it
+/// readable on the card and in the log.
+#[test]
+fn multi_word_home_paths_leave_the_error_words_readable() {
+    let error = classify_yt_dlp_stderr(
+        "ERROR: --cookies /home/Alice Mary Smith/cookies.txt does not look like a Netscape format cookies file\n",
+        Some(1),
+    );
+    let expected = "--cookies [redacted] does not look like a Netscape format cookies file";
+    assert_eq!(error.reason().as_deref(), Some(expected));
+    assert!(error.log_line().contains(expected), "{}", error.log_line());
+    let card = diagnose_resolve_error(&error);
+    for text in [&card.title, &card.message, &card.detail] {
+        for secret in ["Alice", "Mary", "Smith"] {
+            assert!(!text.contains(secret), "{secret:?} leaked into {text:?}");
+        }
+    }
+
+    let error = classify_yt_dlp_stderr(
+        "ERROR: unable to open C:/Users/Alice Mary Smith/c.txt: No such file or directory\n",
+        Some(1),
+    );
+    let expected = "unable to open [local path]: No such file or directory";
+    assert_eq!(error.reason().as_deref(), Some(expected));
+    assert!(error.log_line().contains(expected), "{}", error.log_line());
 }
 
 /// Review of #1253: a warning about age-restricted formats does not overrule
