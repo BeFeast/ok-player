@@ -287,10 +287,13 @@ impl EmptySurface {
             .set_visible(!(narrow && (pill || music)));
         self.nav_history_button
             .set_visible(!(narrow && pill && music_page));
+        // Beside the return pill a narrow Music page keeps only its own pill.
+        self.nav_home_button
+            .set_visible(!(narrow && pill && music_page));
         self.nav_return_label
             .set_max_width_chars(if narrow { 12 } else { 22 });
         self.nav_return_button
-            .set_margin_end(if narrow { 150 } else { 196 });
+            .set_margin_end(if narrow { 176 } else { 196 });
         // The pill already clears the window controls: the pills beside it need no reserve.
         if let Some(nav_group) = self.nav_music_button.parent() {
             nav_group.set_margin_end(if narrow && pill { 8 } else { 148 });

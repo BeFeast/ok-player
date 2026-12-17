@@ -56,7 +56,8 @@ fn install_scene(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>, scene
         let film_ready = {
             let s = state.borrow();
             crate::playback::has_loaded_media_state(&s) && s.pending_resume.is_none()
-        } && observed(&state).is_some_and(|p| p.duration.unwrap_or(0.0) > 0.0);
+        } && observed(&state)
+            .is_some_and(|p| p.duration.unwrap_or(0.0) > 0.0 && p.time_pos.unwrap_or(0.0) > 1.0);
         let waited = since.elapsed() > Duration::from_secs(8);
         if wants_film && !film_ready && !waited {
             return glib::ControlFlow::Continue;
