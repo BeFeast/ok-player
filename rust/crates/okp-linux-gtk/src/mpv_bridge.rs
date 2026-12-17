@@ -1591,6 +1591,8 @@ struct MpvCreationPlan {
     /// cannot take the retry down with it as well.
     fallback: HwdecPlan,
     raw_options: Vec<(String, String)>,
+    /// User mpv.conf options without renderer-injected software-GL defaults.
+    user_options: Vec<(String, String)>,
     /// Renderer defaults survive retries that discard the user's mpv.conf.
     fallback_options: Vec<(String, String)>,
 }
@@ -1626,6 +1628,7 @@ fn mpv_creation_plan(
                 .settings
                 .hwdec_plan(renderer_override, &fallback_options),
             raw_options,
+            user_options,
             fallback_options,
         }
     };
@@ -1766,6 +1769,12 @@ fn create_regular_mpv_with<T, E: std::fmt::Display>(
     // Keep a bare CPU startup for libmpv builds that reject a GL option.
     if plan.fallback_options.is_empty() {
         return None;
+    }
+    if !plan.user_options.is_empty() {
+        eprintln!("Retrying mpv with user mpv.conf options only");
+        if let Some(mpv) = attempt(hwdec_policy::HWDEC_OFF, &plan.user_options) {
+            return Some((mpv, source));
+        }
     }
     eprintln!("Retrying mpv without software GL defaults");
     attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
@@ -2798,6 +2807,103 @@ mod gtk_gl_tests {
         });
         assert_eq!(calls, [("no".into(), 3), ("no".into(), 0)]);
         assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+    }
+
+    fn rejects_options_containing(
+        key: &str,
+    ) -> impl Fn(&str, &[(String, String)]) -> Result<(), &'static str> {
+        let key = key.to_owned();
+        move |_hwdec, options| {
+            if options.iter().any(|(name, _)| name == &key) {
+                Err("rejected option")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_injected_gl_default_preserves_valid_user_mpv_conf_options() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let create = rejects_options_containing("gpu-dumb-mode");
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.to_vec()));
+            create(hwdec, options)
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, hwdec_policy::HWDEC_OFF);
+        assert!(calls[0].1.iter().any(|(name, _)| name == "gpu-dumb-mode"));
+        assert!(calls[0].1.iter().any(|(name, _)| name == "cache"));
+        assert_eq!(
+            calls[1],
+            (hwdec_policy::HWDEC_OFF.into(), plan.fallback_options)
+        );
+        assert_eq!(
+            calls[2],
+            (
+                hwdec_policy::HWDEC_OFF.into(),
+                vec![("cache".into(), "yes".into())]
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_user_mpv_conf_still_tries_injected_gl_defaults_before_bare_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=not-a-bool");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let create = rejects_options_containing("gpu-dumb-mode");
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            if options.iter().any(|(name, _)| name == "cache") {
+                Err("invalid user option")
+            } else {
+                create(hwdec, options)
+            }
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(
+            calls,
+            [
+                (hwdec_policy::HWDEC_OFF.into(), 4),
+                (hwdec_policy::HWDEC_OFF.into(), 3),
+                (hwdec_policy::HWDEC_OFF.into(), 1),
+                (hwdec_policy::HWDEC_OFF.into(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_injected_and_user_options_fall_back_to_bare_cpu_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut player = test_player(&root);
+        player.settings.set_hardware_decode_enabled(false);
+        player.settings.set_raw_mpv_config("cache=yes");
+        let plan = mpv_creation_plan(&Rc::new(RefCell::new(player)), LLVMPIPE);
+        let mut calls = Vec::new();
+        let result = create_regular_mpv_with(&plan, |hwdec, options| {
+            calls.push((hwdec.to_owned(), options.len()));
+            options.is_empty().then_some(()).ok_or("rejected option")
+        });
+        assert_eq!(result, Some(((), hwdec_policy::HwdecSource::UserDisabled)));
+        assert_eq!(
+            calls,
+            [
+                (hwdec_policy::HWDEC_OFF.into(), 4),
+                (hwdec_policy::HWDEC_OFF.into(), 3),
+                (hwdec_policy::HWDEC_OFF.into(), 1),
+                (hwdec_policy::HWDEC_OFF.into(), 0),
+            ]
+        );
     }
 
     #[test]
