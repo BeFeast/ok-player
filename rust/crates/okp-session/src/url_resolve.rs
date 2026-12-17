@@ -246,6 +246,12 @@ struct AwaitingTools {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct CurrentOpenStep {
+    step: UrlOpenStep,
+    attempts: Option<(usize, usize)>,
+}
+
 /// Manages `yt-dlp` configuration and at most one in-flight resolution job.
 pub struct SessionUrlResolver {
     config: UrlResolverConfig,
@@ -268,6 +274,10 @@ pub struct SessionUrlResolver {
     guest_fallback: Option<ResolveCompletion>,
     inbox: Arc<Mutex<Option<WorkerResult>>>,
     updates: Arc<Mutex<Vec<UrlOpenUpdate>>>,
+    /// Current open stage for shells that drive [`SessionUrlResolver`] directly
+    /// (Linux GTK, #1250), reset on each cancel/new open so stale workers cannot
+    /// overwrite it.
+    current_step: Arc<Mutex<Option<CurrentOpenStep>>>,
     notify: Notify,
     /// A completion decided on the session's thread (a shell answer ended the chain).
     ready: Option<ResolveCompletion>,
@@ -323,6 +333,7 @@ impl SessionUrlResolver {
             guest_fallback: None,
             inbox: Arc::new(Mutex::new(None)),
             updates: Arc::default(),
+            current_step: Arc::default(),
             notify,
             ready: None,
             pending: None,
@@ -393,7 +404,7 @@ impl SessionUrlResolver {
 
     /// Enable direct guest playback for a session whose engine can apply
     /// extractor metadata after playback has begun.
-    pub(crate) fn enable_guest_start(&mut self) {
+    pub fn enable_guest_start(&mut self) {
         let guest = Arc::new(GuestPlayer::default());
         let warm = Arc::clone(&guest);
         let _ = thread::Builder::new()
@@ -885,6 +896,7 @@ impl SessionUrlResolver {
         }
         self.cancel_active();
         okp_core::open_trace::mark("waiting for the managed yt-dlp");
+        set_current_step(&self.current_step, UrlOpenStep::InstallingTools {}, None);
         self.awaiting_tools = Some(AwaitingTools {
             original_url,
             resume_from,
@@ -910,6 +922,7 @@ impl SessionUrlResolver {
         }
         // The first managed install failed or its wait ran out: the cold
         // start's missing tool is logged like every other failed lookup.
+        clear_current_step(&self.current_step);
         let error = UrlResolveError::ToolMissing;
         log_extractor_failure("Open URL", &error);
         Some(ResolveCompletion {
@@ -948,6 +961,13 @@ impl SessionUrlResolver {
         };
         let step = TimedUrlStep::new(
             request_id,
+            UrlOpenStep::Resolve {
+                access: AccessStep::Default,
+            },
+            None,
+        );
+        set_current_step(
+            &self.current_step,
             UrlOpenStep::Resolve {
                 access: AccessStep::Default,
             },
@@ -1137,6 +1157,7 @@ impl SessionUrlResolver {
             });
         if worker.is_ok() {
             self.guest_result = Some(race);
+            set_current_step(&self.current_step, UrlOpenStep::GettingDirect {}, None);
             publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
         }
     }
@@ -1206,6 +1227,7 @@ impl SessionUrlResolver {
         let worker_control = Arc::clone(&control);
         let inbox = Arc::clone(&self.inbox);
         let updates = Arc::clone(&self.updates);
+        let current_step = Arc::clone(&self.current_step);
         let notify = Arc::clone(&self.notify);
         let material = self.worker_material(material);
         let worker_job = job.clone();
@@ -1234,6 +1256,11 @@ impl SessionUrlResolver {
                         let report = |access, attempt| {
                             let step = TimedUrlStep::new(
                                 worker_job.request_id,
+                                UrlOpenStep::Resolve { access },
+                                Some((attempt, worker_job.max_attempts)),
+                            );
+                            set_current_step(
+                                &current_step,
                                 UrlOpenStep::Resolve { access },
                                 Some((attempt, worker_job.max_attempts)),
                             );
@@ -1340,6 +1367,7 @@ impl SessionUrlResolver {
         self.guest_fallback = None;
         self.access_events.clear();
         self.updates = Arc::default();
+        self.current_step = Arc::default();
         self.check_inbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1488,6 +1516,11 @@ impl SessionUrlResolver {
         if let Some(guest) = self.guest_result.take() {
             guest.control.cancel();
         }
+        if completion.outcome.is_ok() {
+            set_current_step(&self.current_step, UrlOpenStep::OpeningStream {}, None);
+        } else {
+            clear_current_step(&self.current_step);
+        }
         Some(completion)
     }
 
@@ -1497,6 +1530,7 @@ impl SessionUrlResolver {
             Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                 let guest = self.guest_result.take()?;
                 if let Some(failure) = self.extractor_failure.take() {
+                    clear_current_step(&self.current_step);
                     return Some(failure);
                 }
                 let step = TimedUrlStep::new(
@@ -1506,6 +1540,15 @@ impl SessionUrlResolver {
                     },
                     Some((1, guest.max_attempts)),
                 );
+                if self.open_progress_step() == Some(UrlOpenStep::GettingDirect {}) {
+                    set_current_step(
+                        &self.current_step,
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::Default,
+                        },
+                        Some((1, guest.max_attempts)),
+                    );
+                }
                 publish_update(
                     &self.updates,
                     UrlOpenUpdate::DirectUnavailable(step),
@@ -1519,6 +1562,7 @@ impl SessionUrlResolver {
 
     fn begin_guest_playback(&mut self, candidate: GuestCandidate) -> ResolveCompletion {
         okp_core::open_trace::mark("guest stream wins");
+        set_current_step(&self.current_step, UrlOpenStep::OpeningStream {}, None);
         self.guest_result = None;
         self.extractor_failure = None;
         self.guest_started = true;
@@ -1557,6 +1601,14 @@ impl SessionUrlResolver {
             self.ready = Some(ready);
         } else if self.active.is_none() {
             return false;
+        } else if self.open_progress_step() == Some(UrlOpenStep::OpeningStream {}) {
+            set_current_step(
+                &self.current_step,
+                UrlOpenStep::Resolve {
+                    access: AccessStep::Default,
+                },
+                None,
+            );
         }
         self.guest_started = false;
         self.guest_metadata = None;
@@ -1565,8 +1617,34 @@ impl SessionUrlResolver {
         true
     }
 
-    pub(crate) fn take_guest_metadata(&mut self) -> Option<ResolvedUrlStream> {
+    /// Full extractor metadata that arrived after a direct guest stream began
+    /// playback (chapters and poster), for shells that drive the resolver directly.
+    pub fn take_guest_metadata(&mut self) -> Option<ResolvedUrlStream> {
         self.guest_metadata.take()
+    }
+
+    /// Current URL-open stage for shells that render loading progress directly
+    /// (#1250). `None` when no URL open is in progress or after a terminal error.
+    #[must_use]
+    pub fn open_progress_step(&self) -> Option<UrlOpenStep> {
+        self.current_step
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|current| current.step)
+    }
+
+    /// Human-readable label for the current URL-open stage, formatted with the
+    /// shared [`UrlOpenStep::progress_label`] copy (#1250).
+    #[must_use]
+    pub fn open_progress_label(&self) -> Option<String> {
+        let current = (*self
+            .current_step
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))?;
+        Some(current.step.progress_label(
+            current.attempts.map(|(attempt, _)| attempt),
+            current.attempts.map(|(_, max)| max),
+        ))
     }
 
     /// Remember the kept stream this open starts with and check, alongside
@@ -1750,6 +1828,11 @@ impl SessionUrlResolver {
             },
             Some((job.tried.len() + 1, job.max_attempts)),
         );
+        set_current_step(
+            &self.current_step,
+            step.progress.step,
+            Some((job.tried.len() + 1, job.max_attempts)),
+        );
         publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
         self.access_events.push(event);
         // A guest web view can keep minting after the current open moves on.
@@ -1900,6 +1983,19 @@ impl SessionUrlResolver {
     pub fn managed_executable(&self) -> Option<&Path> {
         self.config.managed_executable.as_deref()
     }
+}
+
+fn set_current_step(
+    slot: &Mutex<Option<CurrentOpenStep>>,
+    step: UrlOpenStep,
+    attempts: Option<(usize, usize)>,
+) {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(CurrentOpenStep { step, attempts });
+}
+
+fn clear_current_step(slot: &Mutex<Option<CurrentOpenStep>>) {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 fn publish_update(updates: &Mutex<Vec<UrlOpenUpdate>>, update: UrlOpenUpdate, notify: &Notify) {

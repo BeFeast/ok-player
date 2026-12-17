@@ -6,6 +6,7 @@ use okp_test_fixtures::unique_temp_dir;
 
 mod stream_refusal;
 mod youtube_playlist;
+mod youtube_ttff;
 mod ytdlp_error;
 
 fn local_item(path: &str) -> PlaylistItem {

@@ -36,14 +36,16 @@ use crate::url_resolver::{self, ResolveControl, ResolvedUrlStream, UrlResolveErr
 use crate::youtube_open;
 
 /// The YouTube player clients tried after the default ones hit the bot wall:
-/// yt-dlp's defaults together with `tv` (which resolved a bot-walled video on
-/// the affected Mac, #1117), then those yt-dlp documents as working without a
-/// PO token or an account (`android_vr`, `web_embedded`, `ios_producer`).
-/// `tv_simply`, `web_safari` and `mweb` are left out: there they failed with
-/// "The page needs to be reloaded" or "Requested format is not available".
-/// yt-dlp asks every client in one run and keeps the formats of those that
-/// answer, so one run covers the set.
-pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "default,tv,android_vr,web_embedded,ios_producer";
+/// `tv` (which resolved a bot-walled video on the affected Mac, #1117), then
+/// those yt-dlp documents as working without a PO token or an account
+/// (`android_vr`, `web_embedded`, `ios_producer`). `default` is left out:
+/// [`AccessStep::Default`] and [`AccessStep::JsRuntime`] already ran yt-dlp's
+/// default clients, and repeating them adds seconds to every bot-walled open
+/// (#1250). `tv_simply`, `web_safari` and `mweb` are left out: there they
+/// failed with "The page needs to be reloaded" or "Requested format is not
+/// available". yt-dlp asks every client in one run and keeps the formats of
+/// those that answer, so one run covers the set.
+pub const ALTERNATIVE_PLAYER_CLIENTS: &str = "tv,android_vr,web_embedded,ios_producer";
 
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.

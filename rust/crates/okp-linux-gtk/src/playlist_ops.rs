@@ -764,8 +764,36 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
 }
 
 pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    if let Some(url) = state.borrow_mut().url_resolver.take_refused() {
+        let mut player = state.borrow_mut();
+        reopen_url_for_retry(&mut player, url);
+    }
     let completion = state.borrow_mut().url_resolver.poll();
     let playlist = state.borrow_mut().url_resolver.take_playlist();
+    if let Some(metadata) = state.borrow_mut().url_resolver.take_guest_metadata() {
+        let mut player = state.borrow_mut();
+        if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            if !metadata.chapters.is_empty()
+                && let Some(mpv) = player.mpv.as_ref()
+            {
+                let chapters: Vec<_> = metadata
+                    .chapters
+                    .iter()
+                    .map(|chapter| (chapter.start, chapter.title.as_deref()))
+                    .collect();
+                let _ = mpv.set_chapters(&chapters);
+            }
+            if let Some(title) = metadata.title {
+                player.resolved_url_title = Some(title);
+            }
+            let private = player.private_session;
+            let posters = player.url_posters.get_or_insert_with(|| {
+                okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
+            });
+            posters.set_private(private);
+            posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+        }
+    }
     if let Some(outcome) = playlist {
         let page = state.borrow().current_url.clone()?;
         let request_id = state.borrow().source_generation;
@@ -853,13 +881,29 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     };
     if let Some(Err(error)) = load {
-        fail_url_resolution(
-            state,
-            url,
-            okp_core::playback_failure::PlaybackFailureDiagnostic::application(format!(
-                "libmpv error {error}"
-            )),
-        );
+        let recovered = {
+            let mut player = state.borrow_mut();
+            if player.url_resolver.fall_back_from_guest(&url) {
+                player.resolved_engine_url = None;
+                player.media_load_state = network_media::MediaLoadState::Loading;
+                player.last_load_diagnostic = None;
+                true
+            } else if player.url_resolver.retry_after_engine_failure(&url) {
+                reopen_url_for_retry(&mut player, url.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !recovered {
+            fail_url_resolution(
+                state,
+                url,
+                okp_core::playback_failure::PlaybackFailureDiagnostic::application(format!(
+                    "libmpv error {error}"
+                )),
+            );
+        }
     }
     None
 }
@@ -1909,6 +1953,60 @@ pub(crate) fn current_engine_path_matches(
     )
 }
 
+fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
+    let resume_from = player
+        .mpv
+        .as_ref()
+        .and_then(|mpv| mpv.observed_playback_state().time_pos)
+        .filter(|position| *position > 1.0);
+    if let Some(mpv) = &player.mpv {
+        let _ = mpv.stop_sync();
+    }
+    player.resolved_engine_url = None;
+    player.media_load_state = network_media::MediaLoadState::Loading;
+    player.last_load_diagnostic = None;
+    let options = configured_raw_mpv_options(&player.settings);
+    player.url_resolver.set_mpv_options(options);
+    let request_id = player.source_generation;
+    player
+        .url_resolver
+        .start_when_ready(url, resume_from, request_id);
+}
+
+/// If the engine rejected a direct guest stream or a reused cached stream,
+/// switch to the racing extractor (guest) or resolve afresh (cached) in place
+/// without surfacing a premature error card (#1250).
+pub(crate) fn fallback_guest_or_kept_stream(
+    state: &Rc<RefCell<PlayerState>>,
+    engine_path: Option<&str>,
+) -> bool {
+    if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
+        return false;
+    }
+    let url = {
+        let state = state.borrow();
+        if state.resolved_engine_url.is_none() || state.replay_engine_path.is_some() {
+            return false;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return false;
+        };
+        url
+    };
+    let mut player = state.borrow_mut();
+    if player.url_resolver.fall_back_from_guest(&url) {
+        player.resolved_engine_url = None;
+        player.media_load_state = network_media::MediaLoadState::Loading;
+        player.last_load_diagnostic = None;
+        return true;
+    }
+    if player.url_resolver.retry_after_engine_failure(&url) {
+        reopen_url_for_retry(&mut player, url);
+        return true;
+    }
+    false
+}
+
 /// The stream host refused the resolved stream of the current page when libmpv
 /// opened it: HTTP 403, 410 or 429 on the media URL (an `EndFile` error) or on
 /// the separate audio URL (an external file libmpv could not open, which would
@@ -1943,23 +2041,7 @@ pub(crate) fn retry_refused_stream(
         return false;
     }
     eprintln!("The stream host refused the resolved stream (HTTP {status}); resolving it again");
-    let resume_from = player
-        .mpv
-        .as_ref()
-        .and_then(|mpv| mpv.observed_playback_state().time_pos)
-        .filter(|position| *position > 1.0);
-    if let Some(mpv) = &player.mpv {
-        let _ = mpv.stop_sync();
-    }
-    player.resolved_engine_url = None;
-    player.media_load_state = network_media::MediaLoadState::Loading;
-    player.last_load_diagnostic = None;
-    let options = configured_raw_mpv_options(&player.settings);
-    player.url_resolver.set_mpv_options(options);
-    let request_id = player.source_generation;
-    player
-        .url_resolver
-        .start_when_ready(url, resume_from, request_id);
+    reopen_url_for_retry(&mut player, url);
     true
 }
 

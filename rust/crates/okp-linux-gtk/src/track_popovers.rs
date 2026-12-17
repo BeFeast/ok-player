@@ -2472,7 +2472,9 @@ pub(crate) fn drain_mpv_events(
                 // `apply_endfile_error` so it is unit-testable without an engine.
                 if fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else if !retry_refused_stream(state, path.as_deref(), &diagnostic_messages) {
+                } else if !fallback_guest_or_kept_stream(state, path.as_deref())
+                    && !retry_refused_stream(state, path.as_deref(), &diagnostic_messages)
+                {
                     apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
                 }
             }

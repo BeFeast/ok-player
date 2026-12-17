@@ -161,6 +161,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         let mut state = state.borrow_mut();
         state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
         state.url_resolver.enable_managed_tools();
+        state.url_resolver.enable_guest_start();
         let external_cookies = state.settings.youtube_external_cookies();
         state.url_resolver.set_external_cookies(external_cookies);
     }
