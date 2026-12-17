@@ -1505,12 +1505,23 @@ impl SessionUrlResolver {
     }
 
     pub(crate) fn take_open_updates(&mut self) -> Vec<UrlOpenUpdate> {
-        std::mem::take(
+        let mut updates = std::mem::take(
             &mut *self
                 .updates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        );
+        // A carried worker still reports progress under the first Open's
+        // ID. Cancel must follow the new Open, even when its completion was
+        // polled before this drain. cancel_active resets both mailboxes.
+        if let Some((_, request_id, _)) = self.carried_request {
+            for update in &mut updates {
+                if let UrlOpenUpdate::Step(step) | UrlOpenUpdate::DirectUnavailable(step) = update {
+                    step.progress.request_id = request_id;
+                }
+            }
+        }
+        updates
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
@@ -1900,7 +1911,7 @@ impl SessionUrlResolver {
             mut outcome,
             from_cache,
         } = result;
-        if let Some((carried_gen, carried_req_id, resume_from)) = self.carried_request.take()
+        if let Some((carried_gen, carried_req_id, resume_from)) = self.carried_request
             && carried_gen == generation
         {
             job.request_id = carried_req_id;
@@ -3900,6 +3911,81 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             1,
             "racing extractor must be adopted rather than restarted"
         );
+    }
+
+    #[test]
+    fn carried_extractor_progress_keeps_the_replacement_cancel_id() {
+        // The shell can drain a progress event before or after the session
+        // polls the worker's completion. Both must name the replacement open.
+        for poll_first in [false, true] {
+            let directory = okp_test_fixtures::unique_temp_dir("okp-carried-progress");
+            let executable = directory.path().join("yt-dlp");
+            fs::write(
+                &executable,
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *"player_client="*)
+    printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}' ;;
+  *)
+    while [ ! -f proceed ]; do sleep 0.02; done
+    echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot. Use --cookies' >&2
+    exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            let url = "https://www.youtube.com/watch?v=fixture0001";
+            let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+            let stream = guest_fixture(url, 503);
+            resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
+            resolver.start(executable.clone(), url.to_owned(), None, 41);
+            let guest = wait_for(|| resolver.poll());
+            assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+            assert_eq!(wait_for(|| resolver.take_refused_for_queue(false)), url);
+            assert!(matches!(
+                resolver.take_open_updates().as_slice(),
+                [UrlOpenUpdate::Step(step)] if step.progress.request_id == 41
+            ));
+
+            resolver.start(executable, url.to_owned(), Some(13.0), 42);
+            // Only now can the original worker report AlternativeClients.
+            fs::write(directory.path().join("proceed"), "").unwrap();
+            wait_for(|| resolver.inbox.lock().unwrap().is_some().then_some(()));
+            let early = poll_first.then(|| resolver.poll().unwrap());
+            let updates = resolver.take_open_updates();
+            let completion = early.unwrap_or_else(|| resolver.poll().unwrap());
+            assert_eq!(completion.request_id, 42);
+            assert_eq!(completion.resume_from, Some(13.0));
+            assert_eq!(completion.outcome.unwrap().title.as_deref(), Some("Full"));
+            let steps: Vec<_> = updates
+                .into_iter()
+                .filter_map(|update| match update {
+                    UrlOpenUpdate::Step(step) => {
+                        Some((step.progress.request_id, step.progress.step))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                steps,
+                [
+                    (
+                        42,
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::Default
+                        }
+                    ),
+                    (
+                        42,
+                        UrlOpenStep::Resolve {
+                            access: AccessStep::AlternativeClients
+                        }
+                    ),
+                ]
+            );
+        }
     }
 
     #[test]
