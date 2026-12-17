@@ -222,7 +222,8 @@ impl HistoryStore {
             mode,
         );
         if result == HistoryWriteResult::Changed {
-            self.mark_device(&key);
+            // Device attribution belongs to a confirmed open. A progress
+            // sample alone must preserve an older entry's optional metadata.
             self.listable_paths.insert(key);
             self.cleared = false;
             self.dirty = true;

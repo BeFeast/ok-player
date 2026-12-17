@@ -187,6 +187,9 @@ struct State {
     url_resolver: SessionUrlResolver,
     url_posters: crate::url_poster::SessionUrlPosters,
     chapter_frames: crate::chapter_frames::ChapterFrames,
+    /// A replay that was already public before the user entered Private.
+    /// Never retained across a source change or used to open a guest item.
+    public_chapter_replay: Option<PathBuf>,
     /// Resolved URL or EDL handed to libmpv while `machine.source` keeps
     /// the canonical original page URL.
     resolved_engine_url: Option<String>,
@@ -598,6 +601,7 @@ impl Session {
                 ),
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
+                public_chapter_replay: None,
                 chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
                     frames_signal.notify()
                 })),
@@ -858,6 +862,7 @@ impl Session {
                         let mut state = lock(&self.shared.state);
                         match state.replay_cache.clear() {
                             Ok(notice) => {
+                                state.public_chapter_replay = None;
                                 state.queue.push(Event::Notice { text: notice });
                                 state.queue.push_once(Event::ReplayCacheChanged {});
                                 state.queue.push_once(Event::ChapterFramesChanged {});
@@ -1013,6 +1018,13 @@ impl Session {
                 state.dispatch_player(engine, &open)
             }
             Route::History(action) => {
+                let was_private = state.history.is_private();
+                if matches!(action, HistoryAction::SetPrivate { enabled: true })
+                    && !was_private
+                    && !state.playlist.is_guest()
+                {
+                    state.public_chapter_replay = state.current_public_replay();
+                }
                 state.history_relaunch_boundary(action);
                 let result = match action {
                     HistoryAction::CommitTrashed { source } => {
@@ -1029,6 +1041,9 @@ impl Session {
                 }
                 if private {
                     state.chapter_frames.discard_images();
+                }
+                if was_private != private {
+                    state.queue.push_once(Event::ChapterFramesChanged {});
                 }
                 state.sync_url_privacy();
                 DispatchResult::History { result }
@@ -1386,22 +1401,24 @@ impl Session {
                 let mut replay_path = None;
                 let mut frames = Vec::new();
                 if !state.history.is_private()
-                    && !state.playlist.is_guest()
                     && !state.resolved_is_live
                     && matches!(snapshot.status, Status::Playing | Status::Paused)
-                    && let Some(source) = snapshot
+                    && snapshot
                         .source
                         .as_ref()
-                        .filter(|s| s.kind == SourceKind::Url)
+                        .is_some_and(|s| s.kind == SourceKind::Url)
                 {
                     if state.replay_cache.is_enabled() {
-                        let selector = state.url_resolver.replay_format_for(&source.location);
-                        replay_path = state
-                            .replay_cache
-                            .preview_path(&source.location, selector.as_deref())
-                            .and_then(|path| path.into_os_string().into_string().ok());
+                        replay_path = if state.playlist.is_guest() {
+                            // The queue stays isolated. Only a pre-existing public
+                            // preview of this same load can be shown again.
+                            state.public_chapter_replay.clone().filter(|p| p.is_file())
+                        } else {
+                            state.current_public_replay()
+                        }
+                        .and_then(|path| path.into_os_string().into_string().ok());
                     }
-                    if !snapshot.chapters.is_empty() {
+                    if !state.playlist.is_guest() && !snapshot.chapters.is_empty() {
                         frames = state.chapter_frames.images(replay_path.is_some());
                     }
                 }
@@ -1481,7 +1498,7 @@ impl Session {
                 let state = lock(&self.shared.state);
                 let position = at.or(state.queue.published().time_pos);
                 QueryResult::LyricsLookup {
-                    lyrics: state.lyrics.lookup_view(position),
+                    lyrics: state.lyrics.line_view(position),
                 }
             }
             Query::LyricsStage { at } => {
@@ -3585,8 +3602,20 @@ impl State {
         self.url_resolver.set_private(private);
     }
 
+    fn current_public_replay(&self) -> Option<PathBuf> {
+        let PlaylistItem::Url(url) = self.machine.machine().snapshot().source.as_ref()? else {
+            return None;
+        };
+        if self.url_resolver.account_open(url) || self.resolved_is_live {
+            return None;
+        }
+        let selector = self.url_resolver.replay_format_for(url);
+        self.replay_cache.preview_path(url, selector.as_deref())
+    }
+
     fn clear_resolved_url(&mut self) {
         self.chapter_frames.reset(None);
+        self.public_chapter_replay = None;
         self.resolved_engine_url = None;
         self.resolved_title = None;
         self.resolved_youtube = None;
@@ -6459,6 +6488,9 @@ mod tests {
             session.query(&Query::LyricsLookup { at }),
             QueryResult::LyricsLookup { lyrics } if !lyrics.lines.is_empty()
         )));
+        let native = lock(&session.shared.state).lyrics.lookup_view(at);
+        assert_eq!(native.lines[0].words.len(), 2);
+        assert_eq!(native.lines[0].words[1].time_seconds, 1.5);
         let stage = serde_json::to_value(session.query(&Query::LyricsStage { at })).unwrap();
         let payload = &stage["lyrics_stage"]["lyrics"];
         assert_eq!(payload["lines"][0]["time_seconds"], 1.0);

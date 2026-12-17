@@ -283,6 +283,13 @@ struct FinishedLoad {
     lyrics: ResolvedLyrics,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LyricsProjection {
+    Native,
+    Lines,
+    Stage,
+}
+
 enum LoadedData {
     Unavailable,
     LoadingLocal,
@@ -744,13 +751,18 @@ impl SessionLyrics {
     /// Project the rich M26 `LyricsLookupView` at `position_seconds`.
     #[must_use]
     pub fn lookup_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
-        self.project_view(position_seconds, false)
+        self.project_view(position_seconds, LyricsProjection::Native)
+    }
+
+    /// Keep the v1 wire format line-only, including its original seek points.
+    pub(crate) fn line_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
+        self.project_view(position_seconds, LyricsProjection::Lines)
     }
 
     /// Opt into word-accurate seek points and a short window of Stage transitions.
     #[must_use]
     pub fn stage_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
-        let mut view = self.project_view(position_seconds, true);
+        let mut view = self.project_view(position_seconds, LyricsProjection::Stage);
         if view.state == LyricsLookupState::Synced {
             view.practice = self.practice.project(
                 view.lines
@@ -761,7 +773,11 @@ impl SessionLyrics {
         view
     }
 
-    fn project_view(&self, position_seconds: Option<f64>, stage: bool) -> LyricsLookupView {
+    fn project_view(
+        &self,
+        position_seconds: Option<f64>,
+        projection: LyricsProjection,
+    ) -> LyricsLookupView {
         let can_offer_online = !self.private_session && self.metadata.has_lookup_metadata();
         if let Some(karaoke) = self.karaoke_override() {
             return project_lookup(
@@ -769,7 +785,7 @@ impl SessionLyrics {
                 self.requested_source.clone(),
                 karaoke,
                 position_seconds,
-                stage,
+                projection,
                 false,
             );
         }
@@ -827,7 +843,7 @@ impl SessionLyrics {
                 self.loaded_source.clone(),
                 resolved,
                 position_seconds,
-                stage,
+                projection,
                 can_offer_online,
             ),
         }
@@ -1001,9 +1017,10 @@ fn project_lookup(
     source: Option<MediaSource>,
     resolved: &ResolvedLyrics,
     position_seconds: Option<f64>,
-    stage: bool,
+    projection: LyricsProjection,
     can_offer_online: bool,
 ) -> LyricsLookupView {
+    let stage = projection == LyricsProjection::Stage;
     let private_session = session.private_session;
     let has_metadata = session.metadata.has_lookup_metadata();
     let state = match resolved.status {
@@ -1032,14 +1049,17 @@ fn project_lookup(
                     },
                     text: text.to_owned(),
                     is_gap,
-                    words: line
-                        .words
-                        .iter()
-                        .map(|word| LyricsWordView {
-                            time_seconds: word.time_seconds,
-                            text: word.text.clone(),
-                        })
-                        .collect(),
+                    words: if projection == LyricsProjection::Native {
+                        line.words
+                            .iter()
+                            .map(|word| LyricsWordView {
+                                time_seconds: word.time_seconds,
+                                text: word.text.clone(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect(),
