@@ -169,3 +169,52 @@ esac"#
     assert!(runs[1].contains("player_client=tv,android_vr,"));
     assert!(!runs[1].contains("player_client=default,"));
 }
+
+#[test]
+fn guest_start_metadata_arrival_in_poll_url_resolution_does_not_double_borrow_state() {
+    let root = tempfile::tempdir().unwrap();
+    let json = valid_stream_json();
+    // Make the racing extractor finish slightly after the instant guest stream starts.
+    let state =
+        player_with_fake_yt_dlp(root.path(), &format!("sleep 0.1\nprintf '%s\\n' '{json}'"));
+
+    let guest_stream = okp_core::url_resolver::ResolvedUrlStream {
+        original_url: WATCH.to_owned(),
+        media_url: "http://127.0.0.1:9/guest-video".to_owned(),
+        audio_url: None,
+        title: Some("Guest Title".to_owned()),
+        duration: Some(120.0),
+        is_live: false,
+        user_agent: None,
+        referrer: None,
+        chapters: Vec::new(),
+        thumbnail_url: None,
+    };
+    state
+        .borrow_mut()
+        .url_resolver
+        .set_guest_resolver(std::sync::Arc::new(move |_, _| Some(guest_stream.clone())));
+
+    assert_eq!(route_open_url_text(&state, WATCH.to_owned()), None);
+
+    // Poll until both the instant guest stream and the racing extractor metadata arrive.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.borrow().resolved_url_title.as_deref() != Some("Fast Start") {
+        poll_url_resolution(&state);
+        assert!(
+            Instant::now() < deadline,
+            "racing extractor metadata never applied (title={:?})",
+            state.borrow().resolved_url_title
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        state.borrow().resolved_url_title.as_deref(),
+        Some("Fast Start")
+    );
+    assert!(
+        state.borrow().url_posters.is_some(),
+        "guest metadata must initialize url_posters without RefCell double-borrow"
+    );
+}
