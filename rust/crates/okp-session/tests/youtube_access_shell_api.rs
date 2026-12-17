@@ -59,20 +59,38 @@ struct Rig {
 impl Rig {
     fn new(web_view: bool) -> Self {
         let root = unique_temp_dir("okp-youtube-access");
-        let dir = root.path().to_path_buf();
+        let dir = if web_view {
+            root.path().join("tools/yt-dlp")
+        } else {
+            root.path().to_path_buf()
+        };
+        fs::create_dir_all(&dir).unwrap();
         let executable = dir.join("yt-dlp");
         fs::write(&executable, SCRIPT).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
-        resolver
-            .configure(
-                UrlResolverMode::Executable,
-                Some(executable.to_string_lossy().into_owned()),
-                Some(5_000),
-            )
-            .unwrap();
         resolver.set_cookie_dir(dir.join("cookies"));
-        resolver.configure_access(web_view, false);
+        if web_view {
+            struct Offline;
+            impl ReleaseSource for Offline {
+                fn fetch(&self, _: &str, _: &str, _: u64) -> io::Result<Vec<u8>> {
+                    Err(io::Error::other("offline"))
+                }
+            }
+            resolver.set_release_source(Arc::new(Offline));
+            resolver.set_data_dir(Some(root.path().to_owned()));
+            resolver.configure_access(true, true);
+            resolver.wait_for_managed_update();
+        } else {
+            resolver
+                .configure(
+                    UrlResolverMode::Executable,
+                    Some(executable.to_string_lossy().into_owned()),
+                    Some(5_000),
+                )
+                .unwrap();
+            resolver.configure_access(false, false);
+        }
         Self {
             _root: root,
             dir,
@@ -285,6 +303,10 @@ fn the_sign_in_cookies_play_it_and_rotated_cookies_go_back_to_the_shell() {
     });
     let (done, events) = rig.settle();
     assert!(done.expect("signed in plays it").outcome.is_ok());
+    assert!(
+        !rig.resolver.retry_after_engine_refusal(URL),
+        "no guest retry for legacy recovery"
+    );
     let seen = fs::read_to_string(rig.dir.join("seen-cookies.txt")).unwrap();
     assert!(
         seen.contains("SAPISID") && !seen.contains("example.com"),

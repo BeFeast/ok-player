@@ -22,6 +22,9 @@ enum YoutubeAccessAction: Codable, Equatable {
     /// This shell owns a web view (PO tokens, sign-in), and the session keeps
     /// its own `yt-dlp` copy.
     case configure(webView: Bool, managedYtDlp: Bool)
+    /// The app owns a sign-in authorized for ordinary playback.
+    case account(connected: Bool)
+    case accountCookies(generation: UInt64, cookies: [WebCookie])
     /// The token minted after `YoutubeAccessEvent.mintPoToken`.
     case poToken(videoId: String, visitorData: String?, contentToken: String, sessionToken: String?,
                  lifetimeSeconds: UInt64)
@@ -34,6 +37,7 @@ enum YoutubeAccessAction: Codable, Equatable {
 /// What the session asks of the shell.
 enum YoutubeAccessEvent: Codable, Equatable {
     case mintPoToken(videoId: String)
+    case accountCookies(generation: UInt64)
     case exportCookies
     /// YouTube rotated these sign-in cookies during a resolve: keep them.
     case cookiesRotated(cookies: [WebCookie])

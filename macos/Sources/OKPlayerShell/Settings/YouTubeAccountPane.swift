@@ -1,10 +1,10 @@
 import AppKit
 
-/// Settings → Integration → YouTube (#1117): the player's own YouTube sign-in,
-/// used only when YouTube asks to confirm the player is not a bot.
+/// The existing recovery-only sign-in can be connected without another login.
 final class YouTubeAccountPane: NSView {
     let statusLabel = NSTextField(labelWithString: "")
-    let signInButton = NSButton(title: "Sign in to YouTube…", target: nil, action: nil)
+    let signInButton = NSButton(title: "Sign In for Playback…", target: nil, action: nil)
+    let connectButton = NSButton(title: "Use for Playback", target: nil, action: nil)
     let signOutButton = NSButton(title: "Sign Out", target: nil, action: nil)
     let model: YouTubeAccountModel
 
@@ -22,17 +22,21 @@ final class YouTubeAccountPane: NSView {
     func render() {
         statusLabel.stringValue = model.statusText
         signInButton.isEnabled = model.canSignIn
+        signInButton.isHidden = model.canSignOut
+        connectButton.isHidden = !model.canConnect
         signOutButton.isEnabled = model.canSignOut
     }
 
     @objc private func signInClicked() { model.signIn() }
+
+    @objc private func connectClicked() { model.connect() }
 
     @objc private func signOutClicked() { model.signOut() }
 
     private func build() {
         let title = SettingsStyle.heading("YouTube")
         let intro = label(
-            "When YouTube asks OK Player to confirm it is not a bot, OK Player first tries without an account. If that fails, it can use a YouTube sign-in kept in its own web view. OK Player never reads Safari, Chrome or any other browser's data, and never uses the sign-in in a Private session. YouTube may limit or flag accounts used by downloaders.",
+            "Connect your account to open YouTube videos with it immediately. If you signed in for recovery only, choose Use for Playback to extend that permission. Private sessions stay signed out. OK Player uses its own sign-in and keeps history locally. YouTube may restrict accounts used with third-party tools.",
             muted: true
         )
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -42,12 +46,15 @@ final class YouTubeAccountPane: NSView {
         signInButton.bezelStyle = .rounded
         signInButton.target = self
         signInButton.action = #selector(signInClicked)
+        connectButton.bezelStyle = .rounded
+        connectButton.target = self
+        connectButton.action = #selector(connectClicked)
         signOutButton.bezelStyle = .rounded
         signOutButton.target = self
         signOutButton.action = #selector(signOutClicked)
         signOutButton.setAccessibilityLabel("Sign out of YouTube and clear OK Player's YouTube web data")
 
-        let row = NSStackView(views: [statusLabel, NSView(), signInButton, signOutButton])
+        let row = NSStackView(views: [statusLabel, NSView(), signInButton, connectButton, signOutButton])
         row.alignment = .centerY
         row.spacing = 10
 

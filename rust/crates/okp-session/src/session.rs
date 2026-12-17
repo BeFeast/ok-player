@@ -3779,7 +3779,8 @@ impl State {
                 self.resolved_youtube = resolved.youtube.clone();
                 self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
-                let private_open = self.history.is_private() || self.playlist.is_guest();
+                let private_open =
+                    self.history.is_private() || self.playlist.is_guest() || completion.signed_in;
                 let probed_tracks = (!private_open)
                     .then(|| completion.probed_tracks.take())
                     .flatten();
@@ -4631,6 +4632,8 @@ impl State {
                     // Open URL, a browser handoff or an `ok-player://` link alike.
                     if playlist.is_none()
                         && !is_private
+                        && !url_resolver.account_open(location)
+                        && !url_resolver.signed_retry(location)
                         && let Some(cached) =
                             replay_cache.open_replay(location, selector.as_deref())
                     {
@@ -4879,7 +4882,9 @@ impl State {
                 if let Some(title) = title {
                     self.status.url_title(title);
                     self.queue.push_once(Event::UrlOpenPreviewChanged {});
-                } else if let Some(video_id) = video_id {
+                } else if let Some(video_id) = video_id
+                    && !self.url_resolver.account_open(&source.location)
+                {
                     self.url_resolver.lookup_title(video_id);
                 }
             }
@@ -4896,6 +4901,7 @@ impl State {
                         },
                     ..
                 } = &*command
+                    && !self.url_resolver.account_open(location)
                 {
                     let yt_dlp = self.url_resolver.discover();
                     let js_runtime = self.url_resolver.js_runtime_args();
@@ -6028,6 +6034,7 @@ mod tests {
     struct FakeState {
         forwarded: Mutex<Vec<(Command, u64)>>,
         youtube_refusal: Mutex<Option<u16>>,
+        isolated_opens: Mutex<Vec<bool>>,
         resolved_opens: Mutex<Vec<(okp_core::url_resolver::ResolvedUrlStream, Option<f64>)>>,
         stopped_for_resolution: AtomicUsize,
         on_resolution_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -6140,8 +6147,9 @@ mod tests {
             &self,
             resolved: &okp_core::url_resolver::ResolvedUrlStream,
             resume_from: Option<f64>,
-            _private: bool,
+            private: bool,
         ) -> Result<(Option<i64>, String), String> {
+            lock(&self.0.isolated_opens).push(private);
             lock(&self.0.resolved_opens).push((resolved.clone(), resume_from));
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
@@ -7894,6 +7902,145 @@ mod tests {
             }
         }
 
+        fn configure_web_access(session: &Session, fake: &str) {
+            struct Offline;
+            impl okp_core::managed_tools::ReleaseSource for Offline {
+                fn fetch(&self, _: &str, _: &str, _: u64) -> std::io::Result<Vec<u8>> {
+                    Err(std::io::Error::other("offline"))
+                }
+            }
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::System,
+                    executable: None,
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let data = Path::new(fake).parent().unwrap();
+            let tool = data.join("tools/yt-dlp");
+            fs::create_dir_all(&tool).unwrap();
+            fs::copy(fake, tool.join("yt-dlp")).unwrap();
+            {
+                let mut state = lock(&session.shared.state);
+                state.url_resolver.set_data_dir(Some(data.to_owned()));
+                state.url_resolver.set_release_source(Arc::new(Offline));
+            }
+            assert_eq!(
+                session.dispatch(&Command::YoutubeAccess {
+                    action: crate::youtube_access::YoutubeAccessAction::Configure {
+                        web_view: true,
+                        managed_yt_dlp: true,
+                    }
+                }),
+                DispatchResult::Applied {}
+            );
+            lock(&session.shared.state)
+                .url_resolver
+                .wait_for_managed_update();
+        }
+
+        #[test]
+        fn connected_account_recovers_audio_and_media_refusals_once_at_the_current_position() {
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+            use okp_core::youtube_access::WebCookie;
+            for failure in ["audio", "media", "early_eof"] {
+                let dir = TestDir::new();
+                let fake = write_fake_yt_dlp(
+                    dir.path(),
+                    r#"case "$*" in
+  *--cookies*) printf '{"title":"Fixture","duration":120,"requested_formats":[{"url":"http://127.0.0.1:9/video.mp4","vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9/audio.m4a","vcodec":"none","acodec":"mp4a"}]}' ;;
+  *) exit 1 ;;
+esac"#,
+                );
+                let (session, engine) = fake_session();
+                engine.report_loads.store(true, Ordering::SeqCst);
+                configure_web_access(&session, &fake);
+                session.dispatch(&Command::YoutubeAccess {
+                    action: YoutubeAccessAction::Account { connected: true },
+                });
+                let page = "https://youtu.be/fixture0001";
+                session.dispatch(&open_url_cmd(page));
+                let complete_signed_open = |count| {
+                    assert!(wait_for(|| {
+                        for event in session.drain_events() {
+                            if let Event::YoutubeAccess { event } = event {
+                                let YoutubeAccessEvent::AccountCookies { generation } = event
+                                else {
+                                    panic!("unexpected guest access");
+                                };
+                                session.dispatch(&Command::YoutubeAccess {
+                                    action: YoutubeAccessAction::AccountCookies {
+                                        generation,
+                                        cookies: vec![WebCookie {
+                                            name: "SAPISID".to_owned(),
+                                            value: "fixture".to_owned(),
+                                            domain: ".youtube.com".to_owned(),
+                                            path: "/".to_owned(),
+                                            secure: true,
+                                            http_only: true,
+                                            expires: None,
+                                        }],
+                                    },
+                                });
+                            }
+                        }
+                        lock(&engine.resolved_opens).len() == count
+                    }));
+                };
+                complete_signed_open(1);
+                assert!(lock(&engine.resolved_opens)[0].0.audio_url.is_some());
+                engine.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(31.0);
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(1),
+                    )],
+                );
+                assert!(wait_for(|| session.snapshot().time_pos == Some(31.0)));
+                let refused = if failure == "audio" {
+                    MpvEvent::ExternalFileFailed {
+                        path: None,
+                        diagnostic_messages: vec!["HTTP error 403 Forbidden".to_owned()],
+                    }
+                } else if failure == "early_eof" {
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        path: None,
+                        diagnostic_messages: Vec::new(),
+                        last_duration: Some(120.0),
+                    }
+                } else {
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Error(-13),
+                        path: None,
+                        diagnostic_messages: vec!["HTTP error 410 Gone".to_owned()],
+                        last_duration: Some(120.0),
+                    }
+                };
+                engine.publish_for_loads(|_| {}, vec![(refused.clone(), Some(1))]);
+                complete_signed_open(2);
+                assert_eq!(*lock(&engine.isolated_opens), [true, true]);
+                assert_eq!(lock(&engine.resolved_opens)[1].1, Some(31.0));
+                engine.publish_for_loads(|_| {}, vec![(refused, Some(2))]);
+                publish_and_settle(&engine, |_| {});
+                assert!(
+                    !session
+                        .drain_events()
+                        .iter()
+                        .any(|e| matches!(e, Event::YoutubeAccess { .. }))
+                );
+                let calls = fake_invocations(dir.path());
+                assert_eq!(calls.lines().count(), 2);
+                assert!(calls.lines().all(|line| line.contains("--cookies")));
+            }
+        }
+
         #[test]
         fn url_open_reports_every_bot_wall_phase_before_opening_the_stream() {
             use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
@@ -7909,13 +8056,7 @@ echo "ERROR: [youtube] test: Sign in to confirm you're not a bot." >&2
 exit 1"#,
             );
             let (session, engine) = fake_session();
-            configure_fake(&session, fake);
-            session.dispatch(&Command::YoutubeAccess {
-                action: YoutubeAccessAction::Configure {
-                    web_view: true,
-                    managed_yt_dlp: false,
-                },
-            });
+            configure_web_access(&session, &fake);
             let id = "fixture0001";
             let DispatchResult::Accepted { request_id } =
                 session.dispatch(&open_url_cmd(&format!("https://youtu.be/{id}")))
@@ -8583,20 +8724,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 r#"printf 'ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you are not a bot. Use --cookies\n' >&2; exit 1"#,
             );
             let (session, _engine) = fake_session();
-            session.dispatch(&Command::ConfigureUrlResolver {
-                mode: UrlResolverMode::Executable,
-                executable: Some(fake),
-                timeout_ms: Some(5000),
-            });
-            assert_eq!(
-                session.dispatch(&Command::YoutubeAccess {
-                    action: YoutubeAccessAction::Configure {
-                        web_view: true,
-                        managed_yt_dlp: false,
-                    },
-                }),
-                DispatchResult::Applied {}
-            );
+            configure_web_access(&session, &fake);
             let original = "https://youtu.be/yAOEZbQL2H0";
             assert!(matches!(
                 session.dispatch(&open_url_cmd(original)),

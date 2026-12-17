@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "youtube_access": {
+      "action": {
+        "account": {
+          "connected": true
+        }
+      }
+    }
+  }
+}

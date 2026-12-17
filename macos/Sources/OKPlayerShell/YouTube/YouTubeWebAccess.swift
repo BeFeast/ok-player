@@ -11,6 +11,8 @@ struct MintedPoToken: Equatable {
 /// What the YouTube access controller needs from a web view (#1117). The real
 /// one is `YouTubeWebAccess`; tests pass a fake.
 protocol YouTubeWebAccessing: AnyObject {
+    /// Consent belongs to this app-owned store and ends with sign-out.
+    var playbackAuthorized: Bool { get set }
     /// Mint a PO token for `videoId` in a guest web view (no account, nothing kept).
     func mintPoToken(videoId: String, completion: @escaping (MintedPoToken?) -> Void)
     /// The sign-in store's account cookies.
@@ -37,6 +39,22 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
     static let signInURL = URL(string:
         "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!
+
+    private static let playbackStoreKey = "YouTubePlaybackAuthorizedStore"
+
+    var playbackAuthorized: Bool {
+        get {
+            guard let approved = defaults.string(forKey: Self.playbackStoreKey) else { return false }
+            return approved == defaults.string(forKey: Self.storeIdentifierKey)
+        }
+        set {
+            if newValue {
+                defaults.set(storeIdentifier.uuidString, forKey: Self.playbackStoreKey)
+            } else {
+                defaults.removeObject(forKey: Self.playbackStoreKey)
+            }
+        }
+    }
 
     private let defaults: UserDefaults
     private var minters: [PoTokenMinter] = []
@@ -211,7 +229,8 @@ final class YouTubeSignInWindow: NSObject, WKNavigationDelegate, NSWindowDelegat
         window.contentView = root
         let separator = NSBox()
         separator.boxType = .separator
-        let notice = NSTextField(wrappingLabelWithString: "OK Player keeps this sign-in separate from your browser.")
+        let notice = NSTextField(wrappingLabelWithString:
+            "Sign In for Playback in Settings connects your account for videos. Signing in from a playback error allows recovery only. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools. YouTube Watch History will not sync.")
         notice.font = .systemFont(ofSize: 12)
         notice.textColor = .secondaryLabelColor
         notice.alignment = .center
@@ -232,6 +251,7 @@ final class YouTubeSignInWindow: NSObject, WKNavigationDelegate, NSWindowDelegat
             notice.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
         ])
         super.init()
+        window.contentMinSize = NSSize(width: 390, height: 480)
         webView.navigationDelegate = self
         window.delegate = self
     }
@@ -244,7 +264,8 @@ final class YouTubeSignInWindow: NSObject, WKNavigationDelegate, NSWindowDelegat
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard let url = webView.url, let host = url.host?.lowercased(), host.hasSuffix("youtube.com") else { return }
+        guard let url = webView.url, url.scheme == "https", let host = url.host?.lowercased(),
+              host == "youtube.com" || host.hasSuffix(".youtube.com") else { return }
         if parking {
             if url.path == Self.parkingURL.path { finish(true) }
             return

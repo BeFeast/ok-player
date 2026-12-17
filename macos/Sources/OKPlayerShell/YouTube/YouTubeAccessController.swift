@@ -12,6 +12,9 @@ final class YouTubeAccessController {
     /// The sign-in state changed (Settings shows it).
     var onSignedInChanged: ((Bool) -> Void)?
     let web: YouTubeWebAccessing
+    private var identity: UInt64 = 0
+    private var signedOut = false
+    private var lastExport: UInt64?
 
     init(web: YouTubeWebAccessing) {
         self.web = web
@@ -20,6 +23,18 @@ final class YouTubeAccessController {
     /// Tell the session this shell owns a web view and wants the managed `yt-dlp`.
     func start(managedYtDlp: Bool = true) {
         _ = dispatch?(.youtubeAccess(action: .configure(webView: true, managedYtDlp: managedYtDlp)))
+        // Restore the permission synchronously, including for launch-time opens.
+        // Only the resolver can ask for the current credentials, outside Private.
+        if web.playbackAuthorized {
+            _ = dispatch?(.youtubeAccess(action: .account(connected: true)))
+        }
+    }
+
+    func connectForPlayback() {
+        identity &+= 1
+        signedOut = false
+        web.playbackAuthorized = true
+        _ = dispatch?(.youtubeAccess(action: .account(connected: true)))
     }
 
     func handle(_ event: YoutubeAccessEvent) {
@@ -39,24 +54,77 @@ final class YouTubeAccessController {
                     _ = self.dispatch?(.youtubeAccess(action: .poTokenUnavailable(videoId: videoId)))
                 }
             }
+        case .accountCookies(let generation):
+            guard web.playbackAuthorized, !signedOut else {
+                _ = dispatch?(.youtubeAccess(action: .account(connected: false)))
+                return
+            }
+            lastExport = generation
+            readAccount(generation: generation, request: identity, retryEmpty: true)
         case .exportCookies:
+            guard !signedOut else {
+                _ = dispatch?(.youtubeAccess(action: .cookies(cookies: [])))
+                return
+            }
+            let request = identity
             web.exportCookies { [weak self] cookies in
-                _ = self?.dispatch?(.youtubeAccess(action: .cookies(cookies: cookies)))
+                guard let self, request == self.identity else { return }
+                _ = self.dispatch?(.youtubeAccess(action: .cookies(
+                    cookies: YouTubeCookies.isSignedIn(cookies) ? cookies : []
+                )))
             }
         case .cookiesRotated(let cookies):
+            guard !signedOut else { return }
             web.store(cookies: cookies) {}
         }
     }
 
-    /// Show the sign-in window; `completion(true)` once signed in.
-    func signIn(completion: @escaping (Bool) -> Void) {
-        web.presentSignIn { [weak self] signedIn in
-            self?.onSignedInChanged?(signedIn)
-            completion(signedIn)
+    private func readAccount(generation: UInt64, request: UInt64, retryEmpty: Bool) {
+        web.exportCookies { [weak self] cookies in
+            guard let self, request == self.identity, generation == self.lastExport,
+                  self.web.playbackAuthorized else { return }
+            let connected = YouTubeCookies.isSignedIn(cookies)
+            // A cold WebKit store may return an empty snapshot. Never revoke
+            // consent as a side effect of trying to open a video.
+            if !connected && retryEmpty {
+                self.readAccount(generation: generation, request: request, retryEmpty: false)
+                return
+            }
+            self.lastExport = nil
+            _ = self.dispatch?(.youtubeAccess(action: .accountCookies(
+                generation: generation, cookies: connected ? cookies : []
+            )))
+        }
+    }
+
+    /// A failure-card login grants recovery only. The explicit Settings
+    /// action connects a new sign-in. A pre-existing one keeps its grant.
+    func signIn(forPlayback: Bool = false, completion: @escaping (Bool) -> Void) {
+        let request = identity
+        checkSignedIn { [weak self] alreadySignedIn in
+            guard let self, request == self.identity else { return }
+            if alreadySignedIn {
+                self.onSignedInChanged?(true)
+                completion(true)
+                return
+            }
+            self.web.presentSignIn { [weak self] signedIn in
+                guard let self, request == self.identity else { return }
+                if signedIn {
+                    self.signedOut = false
+                    if forPlayback { self.connectForPlayback() }
+                }
+                self.onSignedInChanged?(signedIn)
+                completion(signedIn)
+            }
         }
     }
 
     func signOut(completion: @escaping () -> Void) {
+        identity &+= 1
+        signedOut = true
+        web.playbackAuthorized = false
+        _ = dispatch?(.youtubeAccess(action: .account(connected: false)))
         web.signOut { [weak self] in
             self?.onSignedInChanged?(false)
             completion()
@@ -88,12 +156,19 @@ final class YouTubeAccountModel {
         case .checking: return "Checking…"
         case .signedOut: return "Not signed in"
         case .signingIn: return "Signing in…"
-        case .signedIn: return "Signed in"
+        case .signedIn: return canConnect ? "Recovery only" : "Signed in"
         }
     }
 
     var canSignIn: Bool { state == .signedOut }
     var canSignOut: Bool { state == .signedIn }
+    var canConnect: Bool { state == .signedIn && !access.web.playbackAuthorized }
+
+    func connect() {
+        guard canConnect else { return }
+        access.connectForPlayback()
+        onChange?(state)
+    }
 
     func refresh() {
         set(.checking)
@@ -103,7 +178,9 @@ final class YouTubeAccountModel {
     func signIn() {
         guard canSignIn else { return }
         set(.signingIn)
-        access.signIn { [weak self] signedIn in self?.set(signedIn ? .signedIn : .signedOut) }
+        access.signIn(forPlayback: true) { [weak self] signedIn in
+            self?.set(signedIn ? .signedIn : .signedOut)
+        }
     }
 
     func signOut() {

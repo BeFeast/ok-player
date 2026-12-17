@@ -19,6 +19,13 @@ pub enum YoutubeAccessAction {
         web_view: bool,
         managed_yt_dlp: bool,
     },
+    /// Explicit consent to use this sign-in for every eligible playback.
+    Account { connected: bool },
+    /// A reply only applies to the open which requested it.
+    AccountCookies {
+        generation: u64,
+        cookies: Vec<WebCookie>,
+    },
     /// The token the shell minted after [`YoutubeAccessEvent::MintPoToken`].
     PoToken {
         video_id: String,
@@ -42,6 +49,8 @@ pub enum YoutubeAccessAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum YoutubeAccessEvent {
+    /// Read the existing sign-in without presenting a login window.
+    AccountCookies { generation: u64 },
     /// Mint a PO token for `video_id` in a guest web view, then answer with
     /// [`YoutubeAccessAction::PoToken`] or `po_token_unavailable`.
     MintPoToken { video_id: String },

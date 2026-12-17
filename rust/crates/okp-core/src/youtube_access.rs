@@ -1,7 +1,8 @@
 //! How a YouTube page that answers "Sign in to confirm you're not a bot" still
 //! plays (#1117).
 //!
-//! The resolver walks one chain, in this order, and stops at the first step that
+//! A user who opted into account playback starts at [`AccessStep::SignedIn`]
+//! with the player's own sign-in. All other opens walk this chain until a step
 //! yields a stream:
 //!
 //! 1. [`AccessStep::Default`]: the current `yt-dlp` with its own client choice,
@@ -351,6 +352,28 @@ pub fn can_prefetch_video(url: &str) -> bool {
         && youtube_video_id(url).is_some()
 }
 
+/// Only ordinary HTTPS video links on the playback hosts can request account
+/// access. A privacy embed, URL credentials or an alternate port cannot.
+#[must_use]
+pub fn is_account_video(url: &str) -> bool {
+    youtube_video_id(url).is_some()
+        && !url.contains(['\\', '\0'])
+        && url.parse::<ureq::http::Uri>().is_ok_and(|uri| {
+            uri.scheme_str() == Some("https")
+                && uri.authority().is_some_and(|authority| {
+                    [
+                        "youtube.com",
+                        "www.youtube.com",
+                        "m.youtube.com",
+                        "music.youtube.com",
+                        "youtu.be",
+                    ]
+                    .iter()
+                    .any(|allowed| authority.as_str().eq_ignore_ascii_case(allowed))
+                })
+        })
+}
+
 /// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
 /// `/shorts/`, `/embed/`, `/live/`, `/v/`).
 #[must_use]
@@ -657,6 +680,28 @@ fn writable_cookie(cookie: &WebCookie) -> bool {
         && [&cookie.name, &cookie.value, &cookie.domain, &cookie.path]
             .iter()
             .all(|field| cookie_field_ok(field))
+}
+
+/// The app checks the sign-in marker again at the extraction boundary. A
+/// consent or preferences cookie on its own is not a YouTube sign-in.
+#[must_use]
+pub fn has_youtube_sign_in(cookies: &[WebCookie], now: u64) -> bool {
+    cookies.iter().any(|cookie| {
+        writable_cookie(cookie)
+            && cookie.secure
+            && matches!(
+                cookie.name.as_str(),
+                "SAPISID" | "__Secure-3PAPISID" | "LOGIN_INFO"
+            )
+            && !cookie.value.is_empty()
+            && cookie
+                .expires
+                .is_none_or(|expiry| expiry > 0 && expiry as u64 > now)
+            && youtube_open::host_matches_domain(
+                &cookie.domain.trim_start_matches('.').to_ascii_lowercase(),
+                "youtube.com",
+            )
+    })
 }
 
 /// The Netscape cookies file `yt-dlp --cookies` reads, holding only the
@@ -1270,10 +1315,11 @@ pub fn resolve_with_recovery(
         };
     }
     let mut base_args = Vec::new();
-    if material.no_cache || material.cache_dir.is_some() || material.prefer_direct_vod {
+    let no_cache = material.no_cache || material.cookies.is_some();
+    if no_cache || material.cache_dir.is_some() || material.prefer_direct_vod {
         base_args.push("--ignore-config".to_owned());
     }
-    if material.no_cache {
+    if no_cache {
         base_args.push("--no-cache-dir".to_owned());
     } else if let Some(dir) = &material.cache_dir
         && !dir.as_os_str().is_empty()
