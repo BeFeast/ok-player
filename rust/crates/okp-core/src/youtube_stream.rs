@@ -2774,10 +2774,9 @@ impl YoutubeStream {
                 frontier: fg_start,
                 flight: Flight::Foreground(fg_gen),
             });
-            if state.bounded_supported == Some(true) {
-                state.readahead_cursor = Some(requested_end.saturating_add(1));
-                self.ensure_readahead_locked(&mut state);
-            }
+            // Let the missing range use the idle connection first. The cache
+            // hit path resumes readahead as soon as we consume the first bytes.
+            state.readahead_cursor = None;
             drop(state);
 
             let fg_core = Arc::clone(&self.core);
@@ -2796,13 +2795,8 @@ impl YoutubeStream {
                     .retain(|f| f.start != fg_start || f.flight != Flight::Foreground(fg_gen));
                 return Err(io::Error::other("failed to spawn foreground fetch"));
             }
-
-            let state = self
-                .core
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.core.condvar.wait_timeout(state, WAIT_SLICE);
+            // Recheck the predicate before sleeping. A hot connection can
+            // deliver and notify before this thread reacquires the lock.
         }
     }
 
@@ -3095,6 +3089,64 @@ mod tests {
             seen_ranges,
             stop,
         )
+    }
+
+    #[test]
+    fn seek_prioritizes_the_missing_range_and_then_resumes_readahead() {
+        use std::sync::mpsc;
+
+        let target = 1024 * 1024;
+        let next = target + VIDEO_SEEK_CHUNK;
+        let payload = Arc::new(make_payload(next as usize + 16384));
+        let (started, waiting) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let held = Mutex::new(held);
+        let (ahead, requested) = mpsc::channel();
+        let (url, _, _, _, stop) = spawn_range_server_with_hook(
+            Arc::clone(&payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            move |start| {
+                if start == target {
+                    let _ = started.send(());
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                } else if start == next {
+                    let _ = ahead.send(());
+                }
+                None
+            },
+        );
+        let mut spec = test_spec(url, false, true);
+        spec.content_length = Some(payload.len() as u64);
+        let mut stream = YoutubeStream::open(&register_handoff(spec)).unwrap();
+        // Start with a validated, idle HTTP connection and no speculative
+        // reads at the old position.
+        {
+            let core = &stream.core;
+            let (state, _) = core
+                .condvar
+                .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(3), |s| {
+                    !s.in_flight.is_empty()
+                })
+                .unwrap();
+            assert!(state.in_flight.is_empty() && state.header_validated);
+        }
+        assert!(stream.seek_to(target));
+        let reader = thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            read_exact_or_eof_stream(&mut stream, &mut bytes).unwrap();
+            (bytes, stream)
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let premature = requested.recv_timeout(Duration::from_millis(250)).is_ok();
+        release.send(()).unwrap();
+        let (bytes, _stream) = reader.join().unwrap();
+        let resumed = premature || requested.recv_timeout(Duration::from_secs(3)).is_ok();
+        stop.store(true, Ordering::Release);
+        assert_eq!(bytes, payload[target as usize..][..bytes.len()]);
+        assert!(!premature, "speculative range raced the missing seek bytes");
+        assert!(resumed, "readahead did not resume after the first read");
     }
 
     #[test]
