@@ -3063,6 +3063,7 @@ pub(crate) fn build_empty_surface(
         music: Rc::clone(&music),
         music_bar,
         music_owns: Rc::new(Cell::new(false)),
+        music_present: Rc::new(Cell::new(false)),
         return_swaps_lanes: Rc::new(Cell::new(false)),
         browsing_overlay: Rc::new(Cell::new(false)),
         has_active_media: Rc::new(Cell::new(false)),

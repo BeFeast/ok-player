@@ -152,8 +152,10 @@ impl EmptySurface {
             );
             *self.welcome_history_button.borrow_mut() = history_button;
             replace_box_child(&self.welcome_host, &page);
-            self.footer
-                .set_visible(!matches!(welcome_model, WelcomeShelf::Empty));
+            self.footer.set_visible(
+                !matches!(welcome_model, WelcomeShelf::Empty)
+                    && !matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying),
+            );
         }
         self.sync_footer(state.borrow().private_session);
 
@@ -275,20 +277,35 @@ impl EmptySurface {
         let narrow = parent_width < 560;
         let pill = self.nav_return_button.is_visible();
         let music_page = matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying);
+        // Narrow windows fit three pills beside the window controls: Home, History and Open…
+        // until an album is around, then Home, History and Music (Home and Music beside the
+        // return pill).
+        let music = music_page || self.music_present.get();
         self.nav_title.set_visible(!narrow);
+        self.nav_music_button.set_visible(!narrow || music);
         self.nav_open_button
-            .set_visible(!(narrow && (pill || music_page)));
+            .set_visible(!(narrow && (pill || music)));
         self.nav_history_button
             .set_visible(!(narrow && pill && music_page));
         self.nav_return_label
             .set_max_width_chars(if narrow { 12 } else { 22 });
         self.nav_return_button
             .set_margin_end(if narrow { 150 } else { 196 });
+        // The pill already clears the window controls: the pills beside it need no reserve.
+        if let Some(nav_group) = self.nav_music_button.parent() {
+            nav_group.set_margin_end(if narrow && pill { 8 } else { 148 });
+        }
     }
 
     /// The poll's view of the lanes: whether Music owns the window, and what the return pill
     /// brings back (a parked film, by title and position).
-    pub(crate) fn sync_music_lanes(&self, music_owns: bool, parked_video: Option<(String, f64)>) {
+    pub(crate) fn sync_music_lanes(
+        &self,
+        music_owns: bool,
+        music_parked: bool,
+        parked_video: Option<(String, f64)>,
+    ) {
+        self.music_present.set(music_owns || music_parked);
         let was = self.music_owns.replace(music_owns);
         if music_owns && !was {
             self.browsing_overlay.set(true);

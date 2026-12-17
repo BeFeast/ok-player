@@ -1241,6 +1241,8 @@ struct EmptySurface {
     music_bar: gtk::Box,
     /// The Music lane is loaded: the surface owns the window instead of the video.
     music_owns: Rc<Cell<bool>>,
+    /// An album is loaded or parked: narrow navigation keeps the Music pill.
+    music_present: Rc<Cell<bool>>,
     /// The return pill brings a parked film back instead of revealing the loaded one.
     return_swaps_lanes: Rc<Cell<bool>>,
     browsing_overlay: Rc<Cell<bool>>,

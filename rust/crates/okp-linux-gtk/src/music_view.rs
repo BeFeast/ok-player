@@ -158,15 +158,38 @@ fn rounded_picture(path: Option<&Path>, size: i32, class: &str) -> gtk::Box {
     frame.set_valign(gtk::Align::Start);
     let picture = gtk::Picture::new();
     picture.set_content_fit(gtk::ContentFit::Cover);
-    picture.set_can_shrink(true);
     picture.set_size_request(size, size);
-    if let Some(path) = path.filter(|path| path.is_file()) {
-        picture.set_filename(Some(path));
-    } else {
-        frame.add_css_class("is-placeholder");
+    match path.and_then(|path| cover_texture(path, size)) {
+        Some(texture) => picture.set_paintable(Some(&texture)),
+        None => frame.add_css_class("is-placeholder"),
     }
     frame.append(&picture);
     frame
+}
+
+/// The artwork scaled and centre-cropped to a `size` square, so the picture's natural size
+/// is the layout's and not the file's.
+fn cover_texture(path: &Path, size: i32) -> Option<gdk::Texture> {
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file(path).ok()?;
+    let (width, height) = (pixbuf.width(), pixbuf.height());
+    if width <= 0 || height <= 0 || size <= 0 {
+        return None;
+    }
+    let scale = f64::from(size) / f64::from(width.min(height));
+    let scaled_width = ((f64::from(width) * scale).round() as i32).max(size);
+    let scaled_height = ((f64::from(height) * scale).round() as i32).max(size);
+    let scaled = pixbuf.scale_simple(
+        scaled_width,
+        scaled_height,
+        gtk::gdk_pixbuf::InterpType::Bilinear,
+    )?;
+    let cropped = scaled.new_subpixbuf(
+        (scaled_width - size) / 2,
+        (scaled_height - size) / 2,
+        size,
+        size,
+    );
+    Some(gdk::Texture::for_pixbuf(&cropped))
 }
 
 fn clear_box(host: &gtk::Box) {
@@ -261,7 +284,6 @@ impl MusicSurface {
 
         let controls_row = gtk::CenterBox::new();
         controls_row.add_css_class("okp-music-controls-row");
-        controls_row.set_vexpand(true);
         let start_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         start_box.set_valign(gtk::Align::Center);
         let bar_info = gtk::Button::new();
@@ -276,7 +298,6 @@ impl MusicSurface {
         bar_thumb_frame.set_valign(gtk::Align::Center);
         let bar_thumb = gtk::Picture::new();
         bar_thumb.set_content_fit(gtk::ContentFit::Cover);
-        bar_thumb.set_can_shrink(true);
         bar_thumb.set_size_request(44, 44);
         bar_thumb_frame.append(&bar_thumb);
         info_box.append(&bar_thumb_frame);
@@ -657,7 +678,8 @@ impl MusicSurface {
         self.bar_artist.set_text(&artist);
         self.bar_artist.set_visible(!artist.is_empty());
         if *self.bar_thumb_path.borrow() != cover {
-            self.bar_thumb.set_filename(cover.as_deref());
+            let texture = cover.as_deref().and_then(|path| cover_texture(path, 44));
+            self.bar_thumb.set_paintable(texture.as_ref());
             *self.bar_thumb_path.borrow_mut() = cover.clone();
         }
         // In Now Playing the artwork above already names the track: the bar offers the way
@@ -1305,7 +1327,7 @@ pub(crate) const MUSIC_CSS: &str = "
         button.okp-music-play { min-width: 44px; min-height: 44px; padding: 0; border-radius: 999px; border: none; box-shadow: none; }
         button.okp-music-step { min-width: 32px; min-height: 32px; padding: 0; border-radius: 999px; background: none; box-shadow: none; }
         .okp-music-volume-readout { font-size: 13px; font-weight: 600; }
-        button.okp-music-queue-button { padding: 2px 4px; font-weight: 700; font-size: 13.5px; background: none; box-shadow: none; }
+        menubutton.okp-music-queue-button > button { padding: 2px 4px; font-weight: 700; font-size: 13.5px; background: none; box-shadow: none; }
         button.okp-music-queue-row { min-height: 36px; padding: 0 10px; border-radius: 6px; background: none; box-shadow: none; min-width: 260px; }
 
         .is-dark .okp-music-detail-pane { border-left: 1px solid alpha(@okp_dark_border_subtle, 0.9); }
@@ -1316,7 +1338,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark .okp-music-track-duration, .is-dark .okp-music-bar-artist, .is-dark .okp-music-time,
         .is-dark .okp-now-artist, .is-dark .okp-music-empty-text { color: @okp_dark_text_muted; }
         .is-dark .okp-music-albums-toggle, .is-dark button.okp-music-back, .is-dark button.okp-music-show-album,
-        .is-dark button.okp-music-queue-button, .is-dark .okp-music-volume-readout, .is-dark button.okp-music-step,
+        .is-dark menubutton.okp-music-queue-button > button, .is-dark .okp-music-volume-readout, .is-dark button.okp-music-step,
         .is-dark .okp-music-volume-icon { color: @okp_dark_text; }
         .is-dark entry.okp-music-search, .is-dark .okp-music-search { background: alpha(@okp_dark_surface_raised, 0.75); color: @okp_dark_text; border: 1px solid @okp_dark_border_subtle; }
         .is-dark .okp-music-card.is-selected .okp-music-card-cover { outline-color: @okp_dark_accent; }
@@ -1346,7 +1368,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-light .okp-music-track-duration, .is-light .okp-music-bar-artist, .is-light .okp-music-time,
         .is-light .okp-now-artist, .is-light .okp-music-empty-text { color: @okp_light_text_muted; }
         .is-light .okp-music-albums-toggle, .is-light button.okp-music-back, .is-light button.okp-music-show-album,
-        .is-light button.okp-music-queue-button, .is-light .okp-music-volume-readout, .is-light button.okp-music-step,
+        .is-light menubutton.okp-music-queue-button > button, .is-light .okp-music-volume-readout, .is-light button.okp-music-step,
         .is-light .okp-music-volume-icon { color: @okp_light_text; }
         .is-light entry.okp-music-search, .is-light .okp-music-search { background: @okp_light_surface_raised; color: @okp_light_text; border: 1px solid @okp_light_border_subtle; }
         .is-light .okp-music-card.is-selected .okp-music-card-cover { outline-color: @okp_light_accent; }
