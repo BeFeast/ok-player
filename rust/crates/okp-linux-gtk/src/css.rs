@@ -1374,8 +1374,129 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-lyrics-content {
-            margin-top: 48px;
-            margin-bottom: 96px;
+            margin: 48px 20px 96px 20px;
+        }
+
+        .okp-lyrics-topbar {
+            padding: 0 4px;
+        }
+
+        button.okp-lyrics-tool-button,
+        button.toggle.okp-lyrics-tool-button {
+            min-height: 28px;
+            padding: 4px 10px;
+            border-radius: 7px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.88);
+            box-shadow: none;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        button.okp-lyrics-tool-button:hover,
+        button.toggle.okp-lyrics-tool-button:hover {
+            background: rgba(255, 255, 255, 0.14);
+        }
+
+        button.okp-lyrics-tool-button.is-active,
+        button.toggle.okp-lyrics-tool-button:checked {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        .okp-karaoke-strip {
+            padding: 10px 14px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.06);
+        }
+
+        .okp-karaoke-title {
+            color: #ffffff;
+            font-size: 12.5px;
+            font-weight: 650;
+        }
+
+        .okp-karaoke-detail {
+            color: rgba(255, 255, 255, 0.62);
+            font-size: 11.5px;
+        }
+
+        .okp-karaoke-progress trough {
+            min-height: 5px;
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.12);
+        }
+
+        .okp-karaoke-progress progress {
+            min-height: 5px;
+            border-radius: 3px;
+            background: @okp_dark_accent;
+        }
+
+        button.okp-karaoke-action,
+        button.okp-karaoke-preset,
+        button.toggle.okp-karaoke-segment {
+            min-height: 26px;
+            padding: 3px 10px;
+            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.88);
+            box-shadow: none;
+            font-size: 11.5px;
+            font-weight: 600;
+        }
+
+        button.toggle.okp-karaoke-segment:checked {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
+        }
+
+        .okp-karaoke-vocal-label,
+        .okp-karaoke-vocal-value {
+            color: rgba(255, 255, 255, 0.72);
+            font-size: 11.5px;
+            font-weight: 600;
+        }
+
+        .okp-stage-surface {
+            padding: 12px 8px;
+        }
+
+        .okp-stage-current {
+            font-size: 28px;
+            font-weight: 780;
+            color: #ffffff;
+        }
+
+        .okp-stage-next {
+            font-size: 19px;
+            font-weight: 600;
+            color: rgba(255, 255, 255, 0.46);
+        }
+
+        button.okp-stage-control,
+        button.toggle.okp-stage-control {
+            min-height: 28px;
+            padding: 4px 10px;
+            border-radius: 7px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.88);
+            box-shadow: none;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        button.okp-stage-control.is-active,
+        button.toggle.okp-stage-control:checked {
+            background: @okp_dark_accent;
+            border-color: @okp_dark_accent;
+            color: @okp_dark_on_accent;
         }
 
         .okp-lyrics-header {
@@ -1387,7 +1508,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-lyrics-scroller {
-            min-width: 420px;
+            min-width: 0;
         }
 
         .okp-lyrics-list {

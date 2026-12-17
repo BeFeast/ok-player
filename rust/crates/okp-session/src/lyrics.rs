@@ -119,6 +119,14 @@ pub enum LyricsAction {
     },
 }
 
+/// One timed word inside an enhanced LRC lyric line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LyricsWordView {
+    pub time_seconds: f64,
+    pub text: String,
+}
+
 /// One renderable lyric line projected for a shell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +137,9 @@ pub struct LyricsLineView {
     pub text: String,
     /// True when this row represents an empty/instrumental gap line.
     pub is_gap: bool,
+    /// Enhanced per-word timings when present; omitted when empty for ABI compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricsWordView>,
 }
 
 /// What a shell renders for local lyrics of the current track (`Query::Lyrics`).
@@ -350,7 +361,7 @@ impl SessionLyrics {
 
     /// Show lyrics delivered by a karaoke job for `source` (or drop them with `None`).
     /// A local sidecar sheet still wins; returns whether the projection may have changed.
-    pub(crate) fn set_karaoke(
+    pub fn set_karaoke(
         &mut self,
         source: Option<&MediaSource>,
         lyrics: Option<ResolvedLyrics>,
@@ -860,6 +871,14 @@ pub fn project_local(
                     time_seconds: line.time_seconds,
                     text: text.to_owned(),
                     is_gap,
+                    words: line
+                        .words
+                        .iter()
+                        .map(|word| LyricsWordView {
+                            time_seconds: word.time_seconds,
+                            text: word.text.clone(),
+                        })
+                        .collect(),
                 }
             })
             .collect(),
@@ -908,6 +927,14 @@ fn project_lookup(
                     time_seconds: line.time_seconds,
                     text: text.to_owned(),
                     is_gap,
+                    words: line
+                        .words
+                        .iter()
+                        .map(|word| LyricsWordView {
+                            time_seconds: word.time_seconds,
+                            text: word.text.clone(),
+                        })
+                        .collect(),
                 }
             })
             .collect(),

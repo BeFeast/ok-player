@@ -233,7 +233,7 @@ enum Phase {
 }
 
 /// Session-owned karaoke state and worker.
-pub(crate) struct SessionKaraoke {
+pub struct SessionKaraoke {
     source: Option<MediaSource>,
     title: Option<String>,
     phase: Phase,
@@ -273,7 +273,7 @@ pub(crate) struct SessionKaraoke {
 }
 
 impl SessionKaraoke {
-    pub(crate) fn new(
+    pub fn new(
         waker: Arc<dyn Fn() + Send + Sync>,
         cache_dir: Option<PathBuf>,
         service_url: Option<String>,
@@ -329,7 +329,7 @@ impl SessionKaraoke {
 
     /// A new open or close was accepted: drop the job, the result and the engine state, even
     /// when the same file is opened again (its external tracks are gone with the reload).
-    pub(crate) fn begin_source(&mut self) -> bool {
+    pub fn begin_source(&mut self) -> bool {
         let changed = self.source.is_some() || self.phase != Phase::Unavailable;
         self.reset();
         self.source = None;
@@ -339,13 +339,13 @@ impl SessionKaraoke {
     }
 
     /// The open was accepted; the next matching audio load may use cached stems.
-    pub(crate) fn start_when_loaded(&mut self, source: MediaSource) {
+    pub fn start_when_loaded(&mut self, source: MediaSource) {
         self.start_when_loaded = Some(source);
     }
 
     /// Reconcile with the loaded media. `audio_file` is true for a loaded local file without
     /// video. A different file drops any running job and any result.
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         source: Option<&MediaSource>,
         audio_file: bool,
@@ -378,7 +378,7 @@ impl SessionKaraoke {
     }
 
     /// Private Session toggled; returns whether the view changed.
-    pub(crate) fn set_private(&mut self, private_session: bool) -> bool {
+    pub fn set_private(&mut self, private_session: bool) -> bool {
         let changed = self.private_session != private_session;
         self.private_session = private_session;
         changed
@@ -397,7 +397,7 @@ impl SessionKaraoke {
         self.original_track = None;
     }
 
-    pub(crate) fn dispatch(&mut self, action: &KaraokeAction) -> (DispatchResult, bool) {
+    pub fn dispatch(&mut self, action: &KaraokeAction) -> (DispatchResult, bool) {
         match action {
             KaraokeAction::Configure { service_url, token } => {
                 if let Some(raw) = service_url
@@ -596,7 +596,7 @@ impl SessionKaraoke {
 
     /// Settings -> Integration projection of the service endpoint and the last test.
     #[must_use]
-    pub(crate) fn service_view(&self) -> KaraokeServiceView {
+    pub fn service_view(&self) -> KaraokeServiceView {
         let has_token = self.config.token.is_some();
         let mut view = KaraokeServiceView {
             service_url: self.config.base_url.clone(),
@@ -706,7 +706,7 @@ impl SessionKaraoke {
     }
 
     /// Take worker progress and results. Returns whether the view changed.
-    pub(crate) fn poll(&mut self) -> bool {
+    pub fn poll(&mut self) -> bool {
         let checked = self.poll_check();
         self.poll_job() || checked
     }
@@ -742,7 +742,7 @@ impl SessionKaraoke {
 
     /// The lyrics a ready job brought, for the lyrics panel, once each time they change:
     /// `(source, lyrics)`, where `None` lyrics drop any earlier karaoke sheet.
-    pub(crate) fn take_lyrics(&mut self) -> Option<(Option<MediaSource>, Option<ResolvedLyrics>)> {
+    pub fn take_lyrics(&mut self) -> Option<(Option<MediaSource>, Option<ResolvedLyrics>)> {
         if !std::mem::take(&mut self.lyrics_dirty) {
             return None;
         }
@@ -757,7 +757,7 @@ impl SessionKaraoke {
     /// keeps playing (the graph never took over), so karaoke forgets the graph, turns the blend
     /// off for the session and plans the plain track switch again. Returns whether the view
     /// changed.
-    pub(crate) fn graph_failed(&mut self, message: &str) -> bool {
+    pub fn graph_failed(&mut self, message: &str) -> bool {
         if self.graph.is_none() || self.blend_failed.is_some() {
             return false;
         }
@@ -774,7 +774,7 @@ impl SessionKaraoke {
     /// Without a vocal blend the instrumental is a plain audio track switch (no graph). The
     /// first blend above 0 moves the file into an audio graph, and the file stays there until
     /// it is reloaded: the original and the bare instrumental then play as one-input graphs.
-    pub(crate) fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
+    pub fn plan(&mut self, tracks: &[Track]) -> Option<EngineStep> {
         let Phase::Ready(ready) = &self.phase else {
             return None;
         };
@@ -893,7 +893,7 @@ impl SessionKaraoke {
     }
 
     #[must_use]
-    pub(crate) fn view(&self) -> KaraokeView {
+    pub fn view(&self) -> KaraokeView {
         let configured = self.config.is_configured();
         let mut view = KaraokeView {
             source: self.source.clone(),
@@ -1005,7 +1005,7 @@ struct Target {
 
 /// One engine change [`SessionKaraoke::plan`] asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EngineStep {
+pub enum EngineStep {
     /// Add the instrumental stem as an external audio track of the current file and select it.
     AddInstrumental(PathBuf),
     /// Add the vocals stem as an external audio track without selecting it.
@@ -1013,6 +1013,38 @@ pub(crate) enum EngineStep {
     SelectAudio(Option<i64>),
     /// Route the file's audio through this `lavfi-complex` graph (for this file only).
     SetGraph(String),
+}
+
+/// Apply one planned karaoke engine step directly to an [`okp_mpv::Mpv`] instance.
+pub fn apply_mpv_step(mpv: &okp_mpv::Mpv, step: &EngineStep) -> Result<(), String> {
+    match step {
+        EngineStep::AddInstrumental(path) => mpv
+            .command_async_with_userdata(
+                &[
+                    "audio-add",
+                    &path.to_string_lossy(),
+                    "select",
+                    INSTRUMENTAL_TRACK_TITLE,
+                ],
+                0,
+            )
+            .map_err(|error| error.to_string()),
+        EngineStep::AddVocals(path) => mpv
+            .command_async_with_userdata(
+                &[
+                    "audio-add",
+                    &path.to_string_lossy(),
+                    "auto",
+                    VOCALS_TRACK_TITLE,
+                ],
+                0,
+            )
+            .map_err(|error| error.to_string()),
+        EngineStep::SelectAudio(id) => mpv.select_audio(*id).map_err(|error| error.to_string()),
+        EngineStep::SetGraph(graph) => mpv
+            .command_async_with_userdata(&["set", "file-local-options/lavfi-complex", graph], 0)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

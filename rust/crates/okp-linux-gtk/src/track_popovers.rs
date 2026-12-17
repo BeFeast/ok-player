@@ -2478,6 +2478,9 @@ pub(crate) fn drain_mpv_events(
                     apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
                 }
             }
+            MpvEvent::AudioGraphFailed { message } => {
+                state.borrow_mut().karaoke.record_graph_failure(message);
+            }
             MpvEvent::CommandReply { request_id, error } => {
                 complete_screenshot_capture(state, status_toast, request_id, error);
             }

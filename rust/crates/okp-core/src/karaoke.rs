@@ -36,6 +36,10 @@ pub const INSTRUMENTAL_TRACK_TITLE: &str = "Karaoke instrumental";
 pub const VOCALS_TRACK_TITLE: &str = "Karaoke vocals";
 /// Largest vocal blend level, in percent of the vocals stem's own loudness.
 pub const MAX_VOCAL_LEVEL: u8 = 100;
+/// Vocal blend level for the Solo preset (pure instrumental).
+pub const SOLO_VOCAL_LEVEL: u8 = 0;
+/// Vocal blend level for the Duet preset (instrumental with audible guide vocals).
+pub const DUET_VOCAL_LEVEL: u8 = 35;
 /// User agent for every request to the service.
 pub const KARAOKE_USER_AGENT: &str = "OK Player karaoke";
 /// How often a running job's status is polled.

@@ -196,6 +196,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.pending_preferences = None;
     state.video_transform.reset();
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     // Reset the transport-surface model: nothing is loading or failed anymore.
     state.media_load_state = network_media::MediaLoadState::Idle;
     state.retry_load_source = None;
@@ -612,6 +613,7 @@ fn remember_opened_media_source(
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(Some(path.clone()));
     }
@@ -997,6 +999,7 @@ fn remember_opened_url_source(
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
+    state.karaoke.begin_source();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
     }

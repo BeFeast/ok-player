@@ -101,6 +101,7 @@ mod history;
 mod history_actions;
 mod history_view;
 mod integration;
+mod karaoke;
 mod keyboard;
 mod link_dispatch;
 mod load_steps;
@@ -395,6 +396,7 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
     screenshot_jobs: screenshots::ScreenshotJobs,
