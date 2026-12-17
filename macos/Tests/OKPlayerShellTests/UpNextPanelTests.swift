@@ -64,12 +64,207 @@ final class UpNextPanelTests: XCTestCase {
                        "Clear Queue keeps the current item, so the current row offers it too")
     }
 
+    private func unavailableRow() throws -> UpNextRow {
+        let json = """
+        {
+          "index": 1, "state": "current", "can_play_next": false,
+          "source": {"kind": "url", "location": "okpjellyfin://missing/edition"},
+          "title": "Jellyfin item", "unavailable_reason": "Jellyfin item unavailable"
+        }
+        """
+        return try SessionJSON.makeDecoder().decode(UpNextRow.self, from: Data(json.utf8))
+    }
+
+    func testUnavailableCurrentRowRetriesItsExactIndexFromButtonMenuAndEnter() throws {
+        var queue = panel.list
+        queue.rows[1] = try unavailableRow()
+        panel.show(queue)
+        window.layoutIfNeeded()
+        let reason = "Jellyfin item unavailable"
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 1, makeIfNecessary: true) as? UpNextCellView)
+        XCTAssertEqual(cell.textField?.stringValue, reason)
+        XCTAssertEqual(cell.toolTip, reason)
+        XCTAssertNotEqual(panel.nowPlayingState.stringValue, "Now playing")
+        try press(UpNextKey.enterKeyCode, "\u{3}", onRow: 1)
+        try press(UpNextKey.deleteKeyCode, "\u{7f}", onRow: 1)
+        let jump = Command.playlist(action: .jump(index: 1))
+        XCTAssertEqual(dispatched, [jump])
+        let menu = try XCTUnwrap(panel.makeMenu(forRow: 1).items.first)
+        XCTAssertEqual(menu.title, "Retry")
+        XCTAssertTrue(menu.isEnabled)
+        _ = NSApp.sendAction(try XCTUnwrap(menu.action), to: menu.target, from: menu)
+        let retry = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+        cell.layoutSubtreeIfNeeded()
+        XCTAssertFalse(retry.isHidden)
+        XCTAssertTrue(retry.isEnabled)
+        XCTAssertGreaterThan(retry.frame.width, 0)
+        XCTAssertLessThanOrEqual(retry.frame.maxX, cell.actions.frame.minX)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(cell.textField).frame.maxX, retry.frame.minX)
+        let retryAction = try XCTUnwrap(retry.action)
+        retry.performClick(nil)
+        XCTAssertEqual(dispatched, [jump, jump, jump])
+
+        // The menu and cell can outlive a successful retry at the same index.
+        let ready = upNextView(upNextPlaylist(["a.mkv", "replacement.mkv", "c.mkv"], current: 1))
+        panel.show(ready)
+        window.layoutIfNeeded()
+        _ = NSApp.sendAction(try XCTUnwrap(menu.action), to: menu.target, from: menu)
+        _ = NSApp.sendAction(retryAction, to: cell, from: retry)
+        try press(UpNextKey.returnKeyCode, "\r", onRow: 1)
+        XCTAssertEqual(dispatched, [jump, jump, jump])
+        XCTAssertEqual(panel.nowPlayingState.stringValue, "Now playing")
+        XCTAssertEqual(panel.menuItems(forRow: 1).first?.title, "Play")
+        cell.show(ready.rows[1])
+        XCTAssertEqual(cell.textField?.stringValue, "replacement.mkv")
+        XCTAssertFalse(cell.subviews.compactMap { $0 as? NSButton }.contains { $0.title == "Retry" && !$0.isHidden })
+    }
+
+    func testRetrySurvivesCompactLayoutAndRejectsCommandsFromAnEarlierQueue() throws {
+        var queue = UpNextList()
+        var item = try unavailableRow()
+        item.index = 0
+        queue.currentIndex = 0
+        queue.rows = [item]
+        queue.heading = "QUEUE · 1"
+        panel.setFrameSize(NSSize(width: 299, height: 148))
+        panel.show(queue)
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.tableView.numberOfRows, 1)
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? UpNextCellView)
+        let retry = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+        let oldMenu = try XCTUnwrap(panel.menuItems(forRow: 0).first)
+        let oldAction = try XCTUnwrap(retry.action)
+        retry.performClick(nil)
+        XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 0))])
+
+        panel.show(UpNextList())
+        panel.show(queue)
+        window.layoutIfNeeded()
+        _ = NSApp.sendAction(try XCTUnwrap(oldMenu.action), to: oldMenu.target, from: oldMenu)
+        _ = NSApp.sendAction(oldAction, to: cell, from: retry)
+        XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 0))])
+    }
+
+    func testSkippedJellyfinRowCanRetryWithoutReplacingThePlayingLocalTitle() throws {
+        var queue = upNextView(upNextPlaylist(["a.mkv", "missing", "c.mkv"], current: 2))
+        queue.rows[1] = try unavailableRow()
+        queue.rows[1].state = .behind
+        panel.show(queue)
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.nowPlayingTitle.stringValue, "c.mkv")
+        XCTAssertEqual(panel.nowPlayingState.stringValue, "Now playing")
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 1, makeIfNecessary: true) as? UpNextCellView)
+        cell.actions.performClick(nil)
+        let menu = try XCTUnwrap(panel.rowMenu)
+        let retry = try XCTUnwrap(menu.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+        retry.performClick(nil)
+        XCTAssertNil(panel.rowMenu)
+        XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 1))])
+    }
+
     func testTheRowMenuPlaysAndRemovesItsRow() {
         let items = panel.menuItems(forRow: 2)
         XCTAssertEqual(items.map(\.isEnabled), [true, false, true, false, true, true])
         for item in [items[0], items[4]] { _ = NSApp.sendAction(item.action!, to: item.target, from: item) }
         XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 2)), .playlist(action: .remove(index: 2))])
         XCTAssertEqual(panel.menuItems(forRow: 3), [], "no menu below the last row")
+    }
+
+    func testSaveToLibrarySharesTheHeaderAndCannotRunInPrivateOrChapters() throws {
+        var saves = 0
+        panel.onSaveToLibrary = { saves += 1 }
+        let button = panel.saveToLibraryButton
+        XCTAssertTrue(button.isHidden)
+        panel.librarySavingAllowed = true
+        window.layoutIfNeeded()
+        XCTAssertFalse(button.isHidden)
+        XCTAssertTrue(button.isEnabled)
+        let tabsEnd = panel.upNextButton.convert(panel.upNextButton.bounds, to: panel).maxX
+        XCTAssertGreaterThanOrEqual(button.frame.minX, tabsEnd)
+        XCTAssertLessThanOrEqual(button.frame.maxX, panel.closeButton.frame.minX)
+        let save = try XCTUnwrap(button.action)
+        XCTAssertTrue(NSApp.sendAction(save, to: button.target, from: button))
+        XCTAssertEqual(saves, 1)
+        panel.select(.chapters)
+        XCTAssertTrue(button.isHidden)
+        _ = NSApp.sendAction(save, to: button.target, from: button)
+        panel.select(.upNext)
+        panel.librarySavingAllowed = false
+        _ = NSApp.sendAction(save, to: button.target, from: button)
+        XCTAssertEqual(saves, 1)
+        XCTAssertTrue(dispatched.isEmpty)
+    }
+
+    func testPanelFollowsAppearanceAndKeepsTheTabAndRowActionsReachable() throws {
+        func titleBrightness(in appearance: NSAppearance.Name) throws -> CGFloat {
+            window.appearance = try XCTUnwrap(NSAppearance(named: appearance))
+            window.layoutIfNeeded()
+            let title = panel.nowPlayingTitle
+            let foreground = try XCTUnwrap(title.textColor)
+            var rgb: NSColor?
+            title.effectiveAppearance.performAsCurrentDrawingAppearance {
+                rgb = foreground.usingColorSpace(.sRGB)
+            }
+            return try XCTUnwrap(rgb).brightnessComponent
+        }
+
+        let light = try titleBrightness(in: .aqua)
+        let dark = try titleBrightness(in: .darkAqua)
+        XCTAssertGreaterThan(dark, light + 0.3)
+        let tabsEnd = panel.upNextButton.convert(panel.upNextButton.bounds, to: panel).maxX
+        let closeStart = panel.closeButton.convert(panel.closeButton.bounds, to: panel).minX
+        XCTAssertLessThanOrEqual(closeStart - tabsEnd, 16, "Segments share available width with the close button")
+        panel.chaptersButton.performClick(nil)
+        XCTAssertEqual(panel.selectedTab, .chapters)
+        panel.upNextButton.performClick(nil)
+        XCTAssertEqual(panel.selectedTab, .upNext)
+        window.layoutIfNeeded()
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? UpNextCellView)
+        cell.actions.performClick(nil)
+        let menu = try XCTUnwrap(panel.rowMenu)
+        XCTAssertTrue(panel.bounds.contains(menu.frame))
+        let play = try XCTUnwrap(menu.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Play" })
+        play.performClick(nil)
+        XCTAssertNil(panel.rowMenu)
+        XCTAssertEqual(dispatched, [.playlist(action: .jump(index: 0))])
+    }
+
+    func testQueueDiscardsArtworkWhenTheCurrentItemChanges() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 160, height: 90, bitsPerComponent: 8,
+                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try XCTUnwrap(context.makeImage())
+        let current = try XCTUnwrap(panel.list.nowPlaying?.source)
+        panel.showArtwork(image, for: current)
+        window.layoutIfNeeded()
+        XCTAssertEqual(panel.nowPlayingIcon.frame.width, 80)
+        XCTAssertLessThan(panel.nowPlayingIcon.frame.maxX, panel.nowPlayingTitle.frame.minX)
+        panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv", "c.mkv"], current: 2)))
+        panel.showArtwork(image, for: current)
+        window.layoutIfNeeded()
+        XCTAssertLessThan(panel.nowPlayingIcon.frame.width, 46)
+        XCTAssertNotNil(panel.nowPlayingIcon.image)
+    }
+
+    func testShortPanelKeepsTheQueueAndAddFilesAboveTheFooter() throws {
+        panel.setFrameSize(NSSize(width: 299, height: 148))
+        window.layoutIfNeeded()
+        let clip = try XCTUnwrap(panel.tableView.enclosingScrollView)
+        XCTAssertGreaterThanOrEqual(clip.contentSize.height, panel.tableView.rowHeight)
+        XCTAssertTrue(panel.nowPlayingCard.isHidden)
+        panel.show(upNextView(upNextPlaylist(["only.mkv"], current: 0)))
+        window.layoutIfNeeded()
+        let add = panel.addFilesButton.convert(panel.addFilesButton.bounds, to: panel)
+        let footerControl = panel.saveM3uButton.convert(panel.saveM3uButton.bounds, to: panel)
+        XCTAssertTrue(panel.bounds.contains(add))
+        XCTAssertGreaterThan(add.minY, footerControl.maxY)
+        var added = false
+        panel.onAddFiles = { added = true }
+        panel.addFilesButton.performClick(nil)
+        XCTAssertTrue(added)
+        panel.setFrameSize(NSSize(width: 316, height: 460))
+        window.layoutIfNeeded()
+        XCTAssertFalse(panel.nowPlayingCard.isHidden)
     }
 
     func testAQueueChangeCancelsTheDragAndClearsItsInsertionLine() {
@@ -174,12 +369,16 @@ final class UpNextPanelTests: XCTestCase {
         controller.install(in: root, below: strip, above: osc.panel)
         controller.panel.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0), title: "A"))
         controller.panel.select(.upNext)
+        floorWindow.alphaValue = 0
+        floorWindow.orderFront(nil)
 
         for target in [NSSize(width: 546, height: 307), NSSize(width: 440, height: 280)] {
             floorWindow.setFrame(NSRect(origin: .zero, size: target), display: true)
             root.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             XCTAssertEqual(floorWindow.frame.size.width, target.width, accuracy: 1)
             XCTAssertEqual(floorWindow.frame.size.height, target.height, accuracy: 1)
+            XCTAssertEqual(controller.panel.frame.width, min(352, target.width * 0.68), accuracy: 1)
         }
         floorWindow.setFrame(NSRect(origin: .zero, size: NSSize(width: 960, height: 580)), display: true)
         root.layoutSubtreeIfNeeded()

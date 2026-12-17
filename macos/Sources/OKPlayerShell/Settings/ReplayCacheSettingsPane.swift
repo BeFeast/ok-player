@@ -14,7 +14,7 @@ final class ReplayCacheSettingsPane: NSView {
     let feedbackLabel = NSTextField(wrappingLabelWithString: "")
     let problemLabel = NSTextField(wrappingLabelWithString: "")
 
-    private let statusBadgePanel = PalettePanel(radius: 10)
+    private let storage = NSProgressIndicator()
     private(set) var shownView: ReplayCacheView
 
     var onToggleEnabled: ((Bool) -> Void)?
@@ -39,6 +39,9 @@ final class ReplayCacheSettingsPane: NSView {
         applyStatusBadgeAppearance(view.status)
         coverageLabel.stringValue = view.activeSourceLabel
         usageLabel.stringValue = view.usageLabel
+        storage.maxValue = max(1, Double(view.capacityBytes))
+        storage.doubleValue = min(storage.maxValue, Double(view.usedBytes))
+        storage.isHidden = view.capacityBytes == 0
         cancelButton.isEnabled = view.canCancel
         problemLabel.stringValue = problem ?? ""
         problemLabel.isHidden = problem == nil
@@ -101,101 +104,41 @@ final class ReplayCacheSettingsPane: NSView {
 
     private func applyStatusBadgeAppearance(_ status: ReplayCacheStatusKind) {
         switch status {
-        case .ready, .playingCached, .idle:
-            statusBadgePanel.fill = PaletteRole.selected.color
-            statusBadgePanel.border = PaletteRole.accent.color.withAlphaComponent(0.35)
-            statusBadgeLabel.textColor = PaletteRole.link.color
-        case .downloading, .disabled, .private:
-            statusBadgePanel.fill = PaletteRole.surfaceRaised.color
-            statusBadgePanel.border = PaletteRole.borderSubtle.color
-            statusBadgeLabel.textColor = PaletteRole.text.color
-        case .toolUnavailable, .error:
-            statusBadgePanel.fill = PaletteRole.surfaceRaised.color
-            statusBadgePanel.border = PaletteRole.danger.color.withAlphaComponent(0.45)
-            statusBadgeLabel.textColor = PaletteRole.danger.color
+        case .ready, .playingCached: statusBadgeLabel.textColor = .systemGreen
+        case .toolUnavailable, .error: statusBadgeLabel.textColor = PaletteRole.danger.color
+        case .downloading, .idle, .disabled, .private: statusBadgeLabel.textColor = .labelColor
         }
-        statusBadgePanel.needsDisplay = true
     }
 
     private func build() {
-        let panel = PalettePanel(radius: 8)
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(panel)
-
-        let title = makeLabel("Replay Cache", size: 11, weight: .semibold, muted: true)
-        let intro = makeLabel(
-            "First playback starts streaming immediately. When Replay cache is on, a complete local copy makes later History playback instant. Private sessions, live streams, and playlists are excluded.",
-            muted: true
-        )
-
         enabledSwitch.target = self
         enabledSwitch.action = #selector(toggleEnabled)
         enabledSwitch.setAccessibilityLabel("Replay cache")
-        let toggleText = NSStackView(views: [
-            makeLabel("Replay cache", muted: false),
-            makeLabel("Store completed eligible online videos locally within the configured size budget.", muted: true),
-        ])
-        toggleText.orientation = .vertical
-        toggleText.alignment = .leading
-        toggleText.spacing = 2
-        toggleText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let toggleRow = NSStackView(views: [toggleText, NSView(), enabledSwitch])
-        toggleRow.alignment = .centerY
+        let toggleRow = SettingsStyle.row([
+            SettingsStyle.heading("Replay Cache"),
+            makeLabel("Keep a local copy for replay from History. Private sessions, live streams and playlists are excluded.",
+                      muted: true),
+        ], control: enabledSwitch)
 
         limitPopUp.target = self
         limitPopUp.action = #selector(selectLimit)
         limitPopUp.setAccessibilityLabel("Replay cache limit")
         limitPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 124).isActive = true
-        let limitText = NSStackView(views: [
-            makeLabel("Cache limit", muted: false),
-            makeLabel("Oldest inactive replays are evicted automatically when space is needed.", muted: true),
-        ])
-        limitText.orientation = .vertical
-        limitText.alignment = .leading
-        limitText.spacing = 2
-        limitText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let limitRow = NSStackView(views: [limitText, NSView(), limitPopUp])
-        limitRow.alignment = .centerY
-
-        statusBadgePanel.translatesAutoresizingMaskIntoConstraints = false
-        statusBadgeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
-        statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusBadgePanel.addSubview(statusBadgeLabel)
-        NSLayoutConstraint.activate([
-            statusBadgeLabel.leadingAnchor.constraint(equalTo: statusBadgePanel.leadingAnchor, constant: 9),
-            statusBadgeLabel.trailingAnchor.constraint(equalTo: statusBadgePanel.trailingAnchor, constant: -9),
-            statusBadgeLabel.topAnchor.constraint(equalTo: statusBadgePanel.topAnchor, constant: 3),
-            statusBadgeLabel.bottomAnchor.constraint(equalTo: statusBadgePanel.bottomAnchor, constant: -3),
-        ])
-        statusBadgePanel.setContentHuggingPriority(.required, for: .horizontal)
-        statusBadgePanel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        coverageLabel.font = .systemFont(ofSize: 11.5)
-        coverageLabel.textColor = PaletteRole.textMuted.color
-        let statusText = NSStackView(views: [
-            makeLabel("Status & coverage", size: 12, weight: .medium, muted: false),
-            coverageLabel,
-        ])
-        statusText.orientation = .vertical
-        statusText.alignment = .leading
-        statusText.spacing = 2
-        statusText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let statusRow = NSStackView(views: [statusText, NSView(), statusBadgePanel])
-        statusRow.alignment = .centerY
-        statusRow.spacing = 12
-
-        usageLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        usageLabel.textColor = PaletteRole.textMuted.color
-        let storageText = NSStackView(views: [
-            makeLabel("Storage", size: 12, weight: .medium, muted: false),
-            usageLabel,
-        ])
-        storageText.orientation = .vertical
-        storageText.alignment = .leading
-        storageText.spacing = 2
-        storageText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let storageRow = NSStackView(views: [storageText, NSView()])
-        storageRow.alignment = .centerY
+        let limitRow = SettingsStyle.row([
+            makeLabel("Storage limit"),
+            makeLabel("Remove the oldest inactive copies when space runs out.", muted: true),
+        ], control: limitPopUp)
+        storage.style = .bar
+        storage.isIndeterminate = false
+        storage.controlSize = .small
+        storage.setAccessibilityLabel("Replay cache storage used")
+        usageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        usageLabel.textColor = .secondaryLabelColor
+        statusBadgeLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        coverageLabel.font = .systemFont(ofSize: 12)
+        coverageLabel.textColor = .secondaryLabelColor
+        let statusRow = SettingsStyle.row([statusBadgeLabel, coverageLabel], control: cancelButton)
+        let storageRow = SettingsStyle.row([storage, usageLabel], control: clearButton)
 
         cancelButton.bezelStyle = .rounded
         cancelButton.target = self
@@ -208,46 +151,23 @@ final class ReplayCacheSettingsPane: NSView {
         clearButton.setAccessibilityLabel("Clear replay cache")
 
         feedbackLabel.font = .systemFont(ofSize: 12)
-        feedbackLabel.textColor = PaletteRole.textMuted.color
+        feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.isHidden = true
-
-        let actions = NSStackView(views: [cancelButton, clearButton, feedbackLabel, NSView()])
-        actions.alignment = .centerY
-        actions.spacing = 10
 
         problemLabel.font = .systemFont(ofSize: 12)
         problemLabel.textColor = PaletteRole.danger.color
         problemLabel.isHidden = true
 
-        let sections: [NSView] = [title, intro, toggleRow, limitRow, statusRow, storageRow, actions, problemLabel]
-        let stack = NSStackView(views: sections)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 17, bottom: 18, right: 17)
-        panel.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            panel.topAnchor.constraint(equalTo: topAnchor),
-            panel.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
-        ])
-        for section in sections {
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -34).isActive = true
-        }
+        let pane = SettingsStyle.form([toggleRow, limitRow, storageRow, SettingsStyle.divider(),
+                                       statusRow, feedbackLabel, problemLabel])
+        SettingsStyle.column([pane], in: self)
     }
 
     private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                            muted: Bool = false) -> NSTextField {
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: size, weight: weight)
-        label.textColor = (muted ? PaletteRole.textMuted : .text).color
+        label.font = .systemFont(ofSize: muted ? size : max(13, size), weight: weight)
+        label.textColor = muted ? .secondaryLabelColor : .labelColor
         return label
     }
 }

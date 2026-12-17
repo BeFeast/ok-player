@@ -110,71 +110,51 @@ extension CGRect {
     }
 }
 
+/// Persist only the normal player rectangle in AppKit points. Screen layout
+/// and window limits may change between runs.
+enum PlayerWindowFrame {
+    static let key = "playerWindowFrame"
+    private static let savedAfterResizeFix = "playerWindowFrameV2"
+
+    /// Old releases saved the small startup rectangle even without a drag.
+    /// Once the new version saves a frame, even an exact 960 x 580 is a choice.
+    static func launch(saved: CGRect?, defaults: UserDefaults, areas: [CGRect], fallback: CGRect) -> CGRect {
+        let old = CGSize(width: 960, height: 580)
+        if let saved, saved.size != old || defaults.bool(forKey: savedAfterResizeFix) { return saved }
+        let center = CGPoint(x: saved?.midX ?? fallback.midX, y: saved?.midY ?? fallback.midY)
+        let area = areas.first { $0.contains(center) } ?? fallback
+        let width = min(1280, max(old.width, (area.width * 0.9).rounded()))
+        let height = min(800, max(old.height, (area.height * 0.9).rounded()))
+        return CGRect(x: (center.x - width / 2).rounded(), y: (center.y - height / 2).rounded(),
+                      width: width, height: height).fitted(inside: area)
+    }
+
+    static func save(_ frame: CGRect, to defaults: UserDefaults) {
+        guard !frame.isEmpty, let data = try? JSONEncoder().encode(frame) else { return }
+        defaults.set(data, forKey: key)
+        defaults.set(true, forKey: savedAfterResizeFix)
+    }
+
+    static func restore(from defaults: UserDefaults, minimum: CGSize, maximum: CGSize,
+                        areas: [CGRect], fallback: CGRect) -> CGRect? {
+        guard let data = defaults.data(forKey: key),
+              var frame = try? JSONDecoder().decode(CGRect.self, from: data),
+              frame.size.width > 0, frame.size.height > 0, frame.maxX.isFinite, frame.maxY.isFinite else { return nil }
+        let screen = areas.first { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+        let area = screen ?? fallback
+        frame.size.width = min(max(frame.width, minimum.width), maximum.width)
+        frame.size.height = min(max(frame.height, minimum.height), maximum.height)
+        if screen == nil {
+            frame.origin = CGPoint(x: (area.midX - frame.width / 2).rounded(),
+                                   y: (area.midY - frame.height / 2).rounded())
+        }
+        return frame.fitted(inside: area)
+    }
+}
+
 /// The window chrome that follows the transport OSC: the traffic lights and the
 /// title strip. The OSC (#879) calls it whenever its own visibility changes;
 /// until something does, the chrome stays visible.
 protocol WindowChromeVisibility: AnyObject {
     func oscVisibilityChanged(_ visible: Bool, animated: Bool)
-}
-
-/// A one-shot timer that can be cancelled before it fires.
-protocol ClickTimer: AnyObject {
-    func cancel()
-}
-
-extension DispatchWorkItem: ClickTimer {}
-
-/// Clicks on the video: one toggles pause, two toggle fullscreen, and a double
-/// click never pauses first. Core's `video_click` rules (through the session's
-/// `video_click` query) classify AppKit's click count; the shell owns the timer
-/// that holds a single click back for the double-click interval.
-final class VideoClickArbiter {
-    typealias Schedule = (TimeInterval, @escaping () -> Void) -> ClickTimer
-
-    var onTogglePause: (() -> Void)?
-    var onToggleFullscreen: (() -> Void)?
-    private let interval: () -> TimeInterval
-    private let classify: (Int) -> VideoClickIntent
-    private let schedule: Schedule
-    private var pending: ClickTimer?
-
-    init(interval: @escaping () -> TimeInterval, classify: @escaping (Int) -> VideoClickIntent,
-         schedule: @escaping Schedule) {
-        self.interval = interval
-        self.classify = classify
-        self.schedule = schedule
-    }
-
-    /// The app's schedule: `body` runs on the main queue after `seconds`, unless
-    /// the returned timer is cancelled first.
-    static func onMainQueue(after seconds: TimeInterval, _ body: @escaping () -> Void) -> ClickTimer {
-        let item = DispatchWorkItem(block: body)
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
-        return item
-    }
-
-    /// A single click is waiting to toggle pause.
-    var pausePending: Bool { pending != nil }
-
-    func cancel() {
-        pending?.cancel()
-        pending = nil
-    }
-
-    /// A primary-button release on the video with AppKit's click count.
-    func released(clickCount: Int) {
-        switch classify(clickCount) {
-        case .schedulePlayPause:
-            pending?.cancel()
-            pending = schedule(interval()) { [weak self] in
-                self?.pending = nil
-                self?.onTogglePause?()
-            }
-        case .cancelPlayPauseAndToggleFullscreen:
-            cancel()
-            onToggleFullscreen?()
-        case .ignore:
-            break
-        }
-    }
 }

@@ -20,22 +20,39 @@ extension PlayerApp {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         PlayerCanvas.drawCanvas(in: root.bounds, appearance: root.effectiveAppearance)
         NSGraphicsContext.restoreGraphicsState()
-        if let frame, let video, !video.isHiddenOrHasHiddenAncestor, !video.videoLayer.isHidden {
-            context.draw(frame, in: video.convert(video.bounds, to: root))
-        }
+        // Cache AppKit surfaces in their real stacking order. The OpenGL
+        // drawable must be read separately, even in the small corner.
         // The title floats over the content. The side panel and toast sit above the OSC.
-        var planes: [NSView] = []
+        var planes: [NSView] = [history.welcomeView]
+        if let host = jellyfinHost, host.window === root.window { planes.append(host) }
+        if let video { planes.append(video) }
         if !music.isActive { planes.append(lyrics.panel) }
         planes += [osc.scrim, osc.panel, miniPlayer.controls, music.view,
                    statusLayer.overlay, prompt,
-                   history.welcomeView, controller.titleChrome.label]
+                   controller.titleChrome.label]
+        if let tabs = browser.tabs { planes += [tabs, browser.pause, browser.move, browser.close] }
+        if let prompt = browser.episodePrompt { planes.append(prompt) }
+        if let bar = browser.nowPlaying.host { planes.append(bar) }
         if !music.isActive { planes.append(upNext.panel) }
-        planes += [osc.volumeCapsule, osc.abLoopBadge, osc.seekPreview, tracks.panel, statusLayer.toastView]
+        planes += [osc.abLoopBadge, osc.seekPreview, tracks.panel, statusLayer.toastView]
             + controller.trafficLights + [controller.pinButton]
         if let dropTarget = dropTarget { planes.append(dropTarget.highlight) }
         if commandPopover.isShown { planes.append(commandPopover) }
-        for view in planes where !view.isHiddenOrHasHiddenAncestor && view.alphaValue > 0 && !view.bounds.isEmpty {
+        for view in planes where view.window === root.window && !view.isHiddenOrHasHiddenAncestor
+            && view.alphaValue > 0 && !view.bounds.isEmpty {
             let bounds = view.bounds
+            if view === video {
+                if let frame, let video, !video.videoLayer.isHidden {
+                    let destination = video.convert(bounds, to: root)
+                    let radius = video.layer?.cornerRadius ?? 0
+                    context.saveGState()
+                    context.addPath(CGPath(roundedRect: destination, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                    context.clip()
+                    context.draw(frame, in: destination)
+                    context.restoreGState()
+                }
+                continue
+            }
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(bounds.width * scale)),
                                                pixelsHigh: Int(ceil(bounds.height * scale)), bitsPerSample: 8,
                                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,

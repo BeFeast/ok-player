@@ -14,6 +14,15 @@ enum StatusDisplay: Equatable {
 
     /// Whether anything covers the video.
     var isClear: Bool { self == .clear }
+
+    /// Volume, seek feedback and command errors stay available above a wait.
+    /// A failure card owns the message and actions for the failed source.
+    var allowsToast: Bool {
+        switch self {
+        case .clear, .progress, .urlOpening: return true
+        case .failure, .shellFailure: return false
+        }
+    }
 }
 
 /// Turns what the session reports into what the status layer shows. The session

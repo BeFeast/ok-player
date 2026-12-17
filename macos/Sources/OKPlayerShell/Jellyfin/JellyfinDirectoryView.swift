@@ -1,0 +1,373 @@
+import SwiftUI
+
+extension JellyfinNode {
+    var symbol: String {
+        switch collection?.lowercased() {
+        case "music": return "music.note.list"
+        case "movies": return "film"
+        case "tvshows": return "tv"
+        case "musicvideos": return "music.note.tv"
+        case "photos", "homevideos": return "photo.on.rectangle"
+        case "books": return "books.vertical"
+        case "playlists": return "list.bullet.rectangle"
+        default: break
+        }
+        switch kind {
+        case "MusicArtist": return "music.mic"
+        case "MusicAlbum": return "opticaldisc"
+        case "Audio", "AudioBook": return "music.note"
+        case "Episode", "Series", "Season": return "tv"
+        case "Movie", "Video": return "film"
+        case "Photo", "PhotoAlbum": return "photo"
+        default: return folder ? "folder" : "doc"
+        }
+    }
+}
+
+/// Camera timestamps describe the clock printed in the filename, not an instant
+/// in the viewer's time zone. Only format complete, valid camera names.
+struct DirectoryCaption {
+    let title: String
+    let detail: String?
+
+    private static func formatter(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = pattern
+        return formatter
+    }
+    private static let timestamp = formatter("yyyyMMddHHmmss")
+    private static let displayed = formatter("d MMM yyyy  ·  HH:mm:ss")
+
+    init(_ node: JellyfinNode) {
+        let name = node.title
+        if node.kind == "Video", name.hasPrefix("DJI_") {
+            let parts = name.split(separator: "_", maxSplits: 4, omittingEmptySubsequences: false)
+            if parts.count >= 4, parts[1].count == 14, parts[2].count == 4,
+               parts[2].allSatisfy({ $0.isASCII && $0.isNumber }), parts[3] == "D",
+               let date = Self.timestamp.date(from: String(parts[1])),
+               Self.timestamp.string(from: date) == parts[1] {
+                title = Self.displayed.string(from: date)
+                let labels = parts.dropFirst(4).flatMap { $0.split(separator: "_") }.map { word in
+                    ["yt", "4k", "8k", "hd"].contains(word.lowercased()) ? word.uppercased() : String(word)
+                }
+                detail = (["DJI " + String(parts[2])] + labels).joined(separator: " · ")
+                return
+            }
+        }
+        title = name
+        if let video = node.video {
+            detail = video.kind == "Episode" ? video.caption : video.year.map { String($0) }
+        } else {
+            detail = node.artists?.joined(separator: ", ") ?? node.year.map { String($0) }
+        }
+    }
+}
+
+enum DirectoryLayout {
+    case tracks, posters, albums, landscape
+
+    init(_ entries: [JellyfinNode]) {
+        if !entries.isEmpty && entries.allSatisfy({ !$0.folder && ($0.kind == "Audio" || $0.kind == "AudioBook") }) {
+            self = .tracks
+        } else if entries.allSatisfy({ ["Movie", "Series", "Season"].contains($0.kind) }) {
+            self = .posters
+        } else if entries.allSatisfy({ ["MusicAlbum", "MusicArtist"].contains($0.kind) }) {
+            self = .albums
+        } else {
+            self = .landscape
+        }
+    }
+
+    var ratio: CGFloat {
+        switch self {
+        case .posters: return 2.0 / 3.0
+        case .albums: return 1
+        default: return 16.0 / 9.0
+        }
+    }
+
+    func columns(width: CGFloat) -> [GridItem] {
+        let compact = width < 665
+        let minimum: CGFloat
+        switch self {
+        case .landscape: minimum = compact ? 176 : (width < 980 ? 205 : 248)
+        case .posters: minimum = compact ? 130 : 162
+        default: minimum = compact ? 146 : 180
+        }
+        return [GridItem(.adaptive(minimum: minimum), spacing: compact ? 14 : 20, alignment: .topLeading)]
+    }
+}
+
+struct JellyfinDirectoryView: View {
+    let library: JellyfinLibrary
+    @Bindable var page: JellyfinDirectory
+    let width: CGFloat
+    let playingInCorner: Bool
+
+    var body: some View {
+        let layout = DirectoryLayout(page.entries)
+        let term = page.filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = term.isEmpty ? page.entries : page.entries.filter {
+            $0.title.localizedCaseInsensitiveContains(term) || DirectoryCaption($0).title.localizedCaseInsensitiveContains(term)
+        }
+        VStack(alignment: .leading, spacing: 14) {
+            heading
+            ScrollView {
+                if layout == .tracks {
+                    LazyVStack(spacing: 0) {
+                        ForEach(items) { node in
+                            track(node)
+                                .id(node.id)
+                                .onAppear { loadAfter(node, in: items) }
+                        }
+                    }
+                    .scrollTargetLayout()
+                    .background(WindowDragBackground())
+                } else {
+                    let columns = page.listMode ? [GridItem(.flexible())] : layout.columns(width: width)
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: page.listMode ? 0 : (width < 665 ? 16 : 24)) {
+                        ForEach(items) { node in
+                            DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
+                                          copies: (node.video?.movieKey).flatMap { page.files[$0]?.count } ?? 1)
+                                .id(node.id)
+                                .onAppear { loadAfter(node, in: items) }
+                        }
+                    }
+                    .scrollTargetLayout()
+                    .background(WindowDragBackground())
+                }
+                status(empty: items.isEmpty)
+                    .padding(.bottom, playingInCorner ? min(180, width * 0.36 * 9 / 16) + 56 : 20)
+            }
+            .scrollPosition(id: $page.anchor, anchor: .top)
+            .task(id: term.isEmpty ? nil : page.nextOffset) {
+                // Matching cards on later pages may have no visible predecessor.
+                if !term.isEmpty, page.error == nil { library.loadMore(page) }
+            }
+        }
+        .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
+        .disabled(page.photo != nil)
+        .accessibilityHidden(page.photo != nil)
+        .overlay {
+            if let photo = page.photo {
+                VStack(spacing: 12) {
+                    if let image = library.posters[photo.id] {
+                        Image(nsImage: image).resizable().scaledToFit().accessibilityLabel(photo.title)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Spacer()
+                        Text("Preview unavailable")
+                        Button("Try Again") { library.directoryArtworkAppeared(photo) }
+                        Spacer()
+                    }
+                    Text(photo.title).lineLimit(1).truncationMode(.middle)
+                }
+                .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(PaletteRole.canvas.swiftUI)
+                .overlay(alignment: .topTrailing) {
+                    HistoryButton("photo.close", action: { page.photo = nil }) {
+                        Image(systemName: "xmark.circle.fill").font(.title2)
+                            .padding(8).background(.regularMaterial, in: Circle())
+                    }.buttonStyle(.plain).accessibilityLabel("Close preview").padding(10)
+                }
+            }
+        }
+    }
+
+    private var heading: some View {
+        HStack(alignment: .center, spacing: width < 500 ? 6 : 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                if library.folders.count > 1 {
+                    Text(library.folders.dropLast().map(\.node.title).joined(separator: "  ›  "))
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .lineLimit(1).truncationMode(.head)
+                }
+                Text(page.node.title).font(.system(size: width < 665 ? 24 : 30, weight: .bold))
+                    .tracking(-0.6).lineLimit(1).help(page.node.title)
+            }
+            if library.folders.count == 1 {
+                JellyfinFavoriteButton(navigator: library.navigator, item: page.node, prefix: "directory.favorite:")
+            }
+            Spacer(minLength: 0)
+            if page.entries.count > 6 || !page.filter.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
+                    if !page.filter.isEmpty {
+                        Button { page.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
+                    }
+                }
+                .padding(.horizontal, 10).frame(width: min(width * 0.4, 216), height: 31)
+                .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
+                .historyBounds("directory.filter")
+            }
+            if !page.entries.isEmpty && DirectoryLayout(page.entries) != .tracks {
+                let mode = page.listMode ? "Grid view" : "List view"
+                HistoryButton("directory.layout", action: { page.listMode.toggle() }) {
+                    Image(systemName: page.listMode ? "square.grid.2x2" : "list.bullet")
+                        .font(.system(size: 15)).frame(width: 30, height: 30)
+                }.buttonStyle(.plain).accessibilityLabel(mode).help(mode)
+            }
+        }
+    }
+
+    private func loadAfter(_ node: JellyfinNode, in items: [JellyfinNode]) {
+        if items.last === node, page.error == nil { library.loadMore(page) }
+    }
+
+    private func status(empty: Bool) -> some View {
+        VStack(spacing: 8) {
+            if page.loading {
+                ProgressView().controlSize(.small).padding()
+            } else if let error = page.error {
+                Text(error).foregroundStyle(PaletteRole.danger.swiftUI).padding(.top, 14)
+                Button("Try Again") { library.loadMore(page) }.padding()
+            } else if page.nextOffset != nil {
+                Button("Load More") { library.loadMore(page) }.padding()
+            } else if empty {
+                Text(page.entries.isEmpty ? "No items to show" : "No matching items")
+                    .foregroundStyle(.secondary).padding(.top, 42)
+            }
+        }
+    }
+
+    private func track(_ node: JellyfinNode) -> some View {
+        HStack(spacing: 12) {
+            if let number = node.number {
+                Text(String(number)).monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 28)
+            } else {
+                Image(systemName: node.symbol).frame(width: 28).foregroundStyle(PaletteRole.link.swiftUI)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(node.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
+                if let artists = node.artists, !artists.isEmpty {
+                    Text(artists.joined(separator: ", ")).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if let duration = node.duration.flatMap(LocalEditionText.clock) {
+                Text(duration).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 10).padding(.horizontal, 4).frame(minHeight: 48)
+        .overlay(alignment: .bottom) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 0.5) }
+        .help(node.title).accessibilityElement(children: .combine)
+    }
+}
+
+private struct DirectoryCard: View {
+    let library: JellyfinLibrary
+    let page: JellyfinDirectory
+    let node: JellyfinNode
+    let ratio: CGFloat
+    let copies: Int
+    @State private var hovering = false
+
+    var body: some View {
+        Group {
+            if node.folder || node.video != nil || (node.kind == "Photo" && node.artwork == true) {
+                HistoryButton("entry:" + node.id, action: {
+                    if node.folder { library.openFolder(node) }
+                    else if node.video != nil { library.selectVideo(node) }
+                    else if library.directory === page {
+                        page.photo = node
+                        library.directoryArtworkAppeared(node)
+                    }
+                }) { content }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .accessibilityHint(node.folder ? "Open folder" : (node.kind == "Photo" ? "Show preview" : "Show details"))
+            } else {
+                content
+            }
+        }
+        .help(node.title)
+        .onAppear { library.directoryArtworkAppeared(node) }
+    }
+
+    private var content: some View {
+        let caption = DirectoryCaption(node)
+        let layout = page.listMode
+            ? AnyLayout(HStackLayout(spacing: 12))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+        return layout {
+            if page.listMode {
+                if node.video?.artwork ?? (node.artwork == true) {
+                    art.frame(width: ratio * 48, height: 48)
+                } else {
+                    Image(systemName: node.symbol).frame(width: 28)
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                }
+            } else {
+                art
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if node.folder { Image(systemName: "folder.fill").font(.system(size: 12)).foregroundStyle(PaletteRole.textMuted.swiftUI) }
+                    Text(caption.title).font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(hovering ? PaletteRole.link.swiftUI : PaletteRole.text.swiftUI)
+                        .multilineTextAlignment(.leading).lineLimit(2)
+                }
+                if let detail = caption.detail, !detail.isEmpty {
+                    Text(detail).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                }
+            }
+        }
+        .padding(.vertical, page.listMode ? 6 : 0)
+        .frame(maxWidth: .infinity, minHeight: page.listMode ? 48 : 0, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var art: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
+            .aspectRatio(ratio, contentMode: .fit)
+            .overlay {
+                if node.video?.artwork ?? (node.artwork == true),
+                   let image = library.posters[node.video?.id ?? node.id] {
+                    Image(nsImage: image).resizable().scaledToFill().accessibilityHidden(true)
+                } else {
+                    LinearGradient(colors: [PaletteRole.selected.swiftUI, PaletteRole.surfaceRaised.swiftUI],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Image(systemName: node.symbol).font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(PaletteRole.textMuted.swiftUI).accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !page.listMode, let duration = (node.video?.duration ?? node.duration).flatMap(LocalEditionText.clock) {
+                    badge(duration).padding(9)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if !page.listMode, copies > 1 { badge("\(copies) files").padding(9) }
+            }
+            .overlay(alignment: .bottom) {
+                if let video = node.video, video.progress > 0, video.progress < 1 {
+                    WatchedBar(fraction: video.progress)
+                }
+            }
+            .overlay {
+                if !page.listMode && hovering {
+                    Image(systemName: node.folder ? "arrow.right" : (node.kind == "Photo" ? "arrow.up.left.and.arrow.down.right" : "info.circle"))
+                        .font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
+                        .frame(width: 38, height: 38).background(.black.opacity(0.72), in: Circle())
+                        .accessibilityHidden(true)
+                }
+            }
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(hovering ? PaletteRole.link.swiftUI : PaletteRole.borderSubtle.swiftUI.opacity(0.5),
+                                        lineWidth: hovering ? 2 : 1))
+            .historyBounds("directory.art:" + node.id)
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .semibold)).monospacedDigit()
+            .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 5))
+    }
+}

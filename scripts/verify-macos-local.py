@@ -261,7 +261,7 @@ def read_scenario(path):
                "check_queue_shuffle_eof_and_m3u",
                "enter_mini", "drag_mini", "resize_mini", "restore_mini", "wheel_mini", "seek_mini",
                "idle_mini", "accessible_mini", "feedback_open", "feedback_send",
-               "history_play", "history_arrow", "history_footer", "history_search", "history_clear",
+               "history_play", "history_arrow", "history_search", "history_clear",
                "history_back", "history_resume", "history_more", "history_compact",
                "welcome_private_prepare", "welcome_private_drag_enter", "welcome_private_drop_play",
                "history_privacy_session", "history_privacy_record_and_retain", "history_privacy_arm_relaunch",
@@ -398,7 +398,8 @@ def read_scenario(path):
                 raise ValueError("Subtitle menu check needs labels and an expected selected item")
     if spec["fixture"] not in {*FIXTURE_SUBTITLES, "01-h264-1080p24-tone.mp4", "landscape-4k.mp4",
                                "04-mkv-2audio-2subs.mkv", "mini-landscape.mp4", "welcome-return.mp4",
-                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3", "karaoke-song.mp3",
+                               "music-with-art.mp3", "lyrics-synced.mp3", "lyrics-lookup-slow.mp3",
+                               "karaoke-song.mp3", "karaoke-song.flac",
                                "modes-a.mp4", "playback-eligible.mp4", "replay-cache.mp4",
                                "01-chaptered.mkv", "bookmarks-clip.mkv", "interval-markers.mp4",
                                "chapter-thumbnails.mkv", "seek-ab.mkv", "clip-export.mkv", "save-video-fixture.mp4",
@@ -778,8 +779,14 @@ def karaoke_fixtures(ffmpeg, audio, provenance):
         (assets / "karaoke-vocals.mp3", "sine=frequency=880:sample_rate=44100:duration=40", "Vocals"),
     ]
     for path, source, title in tracks:
-        command(*prefix, "-f", "lavfi", "-i", source, "-c:a", "libmp3lame", "-b:a", "64k",
-                "-fflags", "+bitexact", "-id3v2_version", "3", "-metadata", f"title={title}",
+        if path.suffix == ".flac":
+            # Quiet 24-bit audio with enough entropy to exercise upload preparation.
+            source = "anoisesrc=sample_rate=192000:duration=40:seed=13:amplitude=0.001"
+            codec = ["-ac", "2", "-c:a", "flac", "-sample_fmt", "s32"]
+        else:
+            codec = ["-c:a", "libmp3lame", "-b:a", "64k", "-id3v2_version", "3"]
+        command(*prefix, "-f", "lavfi", "-i", source, *codec,
+                "-fflags", "+bitexact", "-metadata", f"title={title}",
                 "-metadata", "artist=Fixture Band", "-metadata", "album=Karaoke Sessions", str(path))
         provenance[str(path.relative_to(audio.parent))] = digest(path)
 
@@ -886,9 +893,13 @@ def karaoke_fixture(video, folder, live=False):
                     jobs[job_id] = {"title": title, "polls": 0, "cancelled": False,
                                     "ws_connections": 0, "ws_frames": 0, "ws_dropped": False}
                     payload = job_json(job_id)
+                compact = video.suffix == ".flac" and title == "Karaoke Fixture"
+                filename = b"upload.m4a" if compact else b"upload.mp3"
                 self.note("upload", title=title, bytes=length,
                           chunked="chunked" in self.headers.get("Transfer-Encoding", ""),
-                          has_file=b'name="file"; filename="upload.mp3"' in body)
+                          has_file=b'name="file"; filename="' + filename + b'"' in body,
+                          compact_audio=compact and b"ftypM4A" in body and b"mp4a" in body
+                          and length < 2_000_000 and length < video.stat().st_size)
                 self.send_json(201, payload)
                 return
             match = re.fullmatch(r"/jobs/(\d+)/cancel", path)
@@ -2431,6 +2442,28 @@ print("OKP-OUTPUT\\t" + json.dumps(out), flush=True)
                 (folder / "save-video-loopback.json").write_text(json.dumps(requests_log, indent=2) + "\n")
 
 
+def verify_history_checkpoints(scenario, checkpoints):
+    """Validate the visible rows independently of the app's own verdict."""
+    for checkpoint in checkpoints:
+        name = checkpoint["name"]
+        rows = checkpoint.get("rows")
+        if (scenario == "welcome-private-and-drop"
+                or (scenario == HISTORY_RETENTION and name == "private-history")):
+            if checkpoint.get("private_session") is not True or rows != []:
+                raise ValueError(f"{name} exposed earlier activity or lost Private Session")
+        elif scenario == "welcome-resume-shelf" and name == "shelf":
+            if (checkpoint.get("surface") != "continue-watching"
+                    or [row["title"] for row in rows] != ["Episode 3", "Dark fallback", "Finished"]
+                    or [row.get("state") for row in rows] != ["progress", "progress", "finished"]
+                    or any(row.get("available") is not True for row in rows)):
+                raise ValueError("Home must show the three newest available fixtures in viewing order")
+        elif scenario == "history-page" and name == "history":
+            if (checkpoint.get("surface") != "history"
+                    or [row["title"] for row in rows] != ["Episode 3", "Dark fallback", "Finished", "Missing episode"]
+                    or rows[2].get("state") != "finished" or rows[3].get("available") is not False):
+                raise ValueError("History dropped or reordered a finished or unavailable item")
+
+
 def run_process(executable, scenario, video, profile, output, folder, appearance, negative_control, phase=None,
                 extra_env=None, ffmpeg=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
@@ -2443,6 +2476,13 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     if scenario.stem == "capture-clean-and-subtitled":
         env["OKP_SCREENSHOT_TIMESTAMP_MS"] = "1700000000000"
     env.update(extra_env or {})
+    if scenario.stem == "karaoke-stems" and ffmpeg:
+        # Hosted runners provide a versioned binary outside PATH. Exercise the
+        # regular executable discovery with that same pinned fixture encoder.
+        tools = profile / "encoder"
+        tools.mkdir()
+        (tools / "ffmpeg").symlink_to(Path(ffmpeg).resolve())
+        env["PATH"] = str(tools) + os.pathsep + env.get("PATH", os.defpath)
     argv = [executable, f"--verify-scenario={scenario}", f"--verify-fixture={video}",
             f"--verify-output={folder}", f"--verify-profile={profile}",
             f"--verify-appearance={appearance}"]
@@ -2519,6 +2559,11 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                     if step["action"] in {"capture", "check_update"} and step.get("phase") == phase]
         if [point["name"] for point in result["checkpoints"]] != expected:
             return {**result, "status": "error", "error": "App did not return every checkpoint"}
+        if scenario.stem in HISTORY_CONTROLS and not negative_control:
+            try:
+                verify_history_checkpoints(scenario.stem, result["checkpoints"])
+            except (ValueError, KeyError, TypeError) as error:
+                return {**result, "status": "error", "error": str(error)}
         if scenario.stem == "feedback-dialog":
             requests = json.loads((folder / "feedback-loopback.json").read_text())
             if (len(requests) != 1 or requests[0]["source_sha"] != result.get("source_sha")
@@ -2553,6 +2598,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
             titles = [req["title"] for req in uploads]
             cancels = [req["job"] for req in requests if req["kind"] == "cancel"]
             if (titles != ["Karaoke Fixture", "Karaoke Fixture", "Broken Fixture"] or cancels != [1]
+                    or not all(req["compact_audio"] for req in uploads[:2])
                     or not all(req["has_file"] and not req["chunked"] for req in uploads)
                     or not all(req["user_agent"] == "OK Player karaoke" for req in requests)
                     or not all(req["authorization"] == "Bearer verify-token" for req in requests)):

@@ -27,7 +27,7 @@ enum OpenNotice: Equatable {
     static func displayName(for source: MediaSource) -> String {
         switch source.kind {
         case .local: return (source.location as NSString).lastPathComponent
-        case .url: return source.location
+        case .url: return source.isJellyfinStream ? "Jellyfin" : source.location
         }
     }
 

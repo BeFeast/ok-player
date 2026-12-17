@@ -292,12 +292,13 @@ extension VerifyRun {
         let panel = tracks.panel
         let rect = panel.convert(panel.bounds, to: root)
         let bar = app.osc.panel.convert(app.osc.panel.bounds, to: root)
-        let light = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+        let appearance = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        let expected: NSAppearance.Name = options.appearance == "dark" ? .darkAqua : .aqua
         let anchor = kind == .audio ? tracks.audioButton : tracks.subtitleButton
         let anchorCenter = anchor.convert(NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY), to: root)
         let drawn = try await captureTrackFrame()
         if !root.bounds.contains(rect) || !rect.width.isFinite || rect.height <= 0 ||
-            abs(rect.minY - bar.maxY - 4) > 0.5 || !app.osc.isRevealed || !light ||
+            abs(rect.minY - bar.maxY - 4) > 0.5 || !app.osc.isRevealed || appearance != expected ||
             !(rect.minX...rect.maxX).contains(anchorCenter.x) {
             failures.append("track_switcher:geometry_\(name)")
         }
@@ -319,7 +320,7 @@ extension VerifyRun {
         observations.append([
             "name": name, "png": file.lastPathComponent, "capture": capture.mode, "render_scale": 2,
             "window_bounds_points": dimensions(root.bounds), "panel_bounds_points": dimensions(rect),
-            "osc_rect_points": dimensions(bar), "panel_light": light, "kind": kind.rawValue,
+            "osc_rect_points": dimensions(bar), "panel_light": appearance == .aqua, "kind": kind.rawValue,
             "time_seconds": snapshot.timePos ?? -1, "glyph_width_pixels": drawn.glyphBounds?.width ?? 0,
             "rows": panel.choiceButtons.map(\.title), "adjustments": panel.adjustmentValues,
         ])

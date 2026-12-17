@@ -1,0 +1,362 @@
+import AppKit
+import SwiftUI
+
+/// The grid stays mounted under a detail card, including during playback.
+struct LocalCatalogView: View {
+    @Bindable var catalog: LocalCatalog
+    let library: JellyfinLibrary
+    let play: (MediaSource, Double?) -> Void
+    var enqueue: ((MediaSource) -> Void)? = nil
+    let inspect: (JellyfinTitle) -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let problem = catalog.problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(PaletteRole.danger.swiftUI).padding(.horizontal)
+            }
+            ZStack(alignment: .top) {
+                grid
+                    .opacity(catalog.selection == nil ? 1 : 0)
+                    .accessibilityHidden(catalog.selection != nil)
+                    .disabled(catalog.selection != nil)
+                    .allowsHitTesting(catalog.selection == nil)
+                if let item = catalog.selection {
+                    details(item).id(item.id)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(WindowDragBackground())
+        .background(PaletteRole.canvas.swiftUI)
+        .foregroundStyle(PaletteRole.text.swiftUI)
+        .coordinateSpace(name: "history-surface")
+        .onPreferenceChange(HistoryBoundsKey.self) { catalog.gridControls?($0) }
+        .sheet(isPresented: $catalog.managingFolders) { CatalogFolders(catalog: catalog) }
+        .onAppear { if !catalog.loaded { catalog.refresh() } }
+    }
+
+    private var grid: some View {
+        let rows = catalog.visibleItems
+        let years = Set(catalog.items.compactMap(\.year)).sorted(by: >)
+        let editions = Dictionary(grouping: rows.compactMap(\.filmHint), by: { $0 }).mapValues(\.count)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                TextField("Find a title or file", text: $catalog.query)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Search videos on this Mac")
+                    .accessibilityIdentifier("catalog.search")
+                Button(action: catalog.refresh) { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.plain).accessibilityLabel("Refresh folders")
+                    .disabled(catalog.busy).help("Scan folders again")
+                if !catalog.privateSession {
+                    HistoryButton("catalog-folders", action: catalog.manageFolders) {
+                        Label("Folders", systemImage: "folder").fixedSize()
+                    }.buttonStyle(.link).accessibilityIdentifier("catalog.folders")
+                }
+            }
+            HStack {
+                Picker("Videos", selection: $catalog.shelf) {
+                    ForEach(LocalCatalog.Shelf.allCases, id: \.self) { shelf in
+                        Text(shelf.rawValue).tag(shelf)
+                    }
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                Spacer(minLength: 2)
+                if !years.isEmpty {
+                    Picker("Year", selection: $catalog.year) {
+                        Text("Any year").tag(nil as Int?)
+                        ForEach(years, id: \.self) { year in Text(String(year)).tag(Optional(year)) }
+                    }.labelsHidden().fixedSize()
+                }
+                if catalog.busy { ProgressView().controlSize(.small) }
+            }
+            if catalog.partial || !catalog.affectedFolders.isEmpty {
+                HStack(alignment: .firstTextBaseline) {
+                    let folders = catalog.affectedFolders
+                    let paths = folders.map(\.path).joined(separator: "\n")
+                    Label(folders.isEmpty ? "Some folders could not be fully listed." :
+                            "Check access to " + folders.map(\.name).joined(separator: ", "),
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
+                        .lineLimit(2).help(paths)
+                    if !catalog.privateSession {
+                        Button("Review Folders", action: catalog.manageFolders).buttonStyle(.link)
+                    }
+                    Button("Refresh", action: catalog.refresh).disabled(catalog.busy)
+                }
+            }
+            if rows.isEmpty {
+                empty
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 154, maximum: 240), spacing: 16)],
+                              alignment: .leading, spacing: 22) {
+                        ForEach(rows) { item in
+                            tile(item, showVersion: item.filmHint.map { editions[$0, default: 0] > 1 } ?? false)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .background(WindowDragBackground())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    private var empty: some View {
+        VStack(spacing: 12) {
+            if !catalog.busy {
+                Image(systemName: "folder").font(.largeTitle).foregroundStyle(.secondary)
+                if catalog.folders.isEmpty {
+                    Text("No folders connected").font(.title3.bold())
+                    if !catalog.privateSession {
+                        Text("Include videos you haven’t played yet in Library and Search.")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("Choose a Folder…", action: catalog.manageFolders)
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Text("No matching videos").font(.title3.bold())
+                    if !catalog.items.isEmpty {
+                        Button("Show All Files") {
+                            catalog.query = ""
+                            catalog.year = nil
+                            catalog.shelf = .files
+                        }
+                    }
+                }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func tile(_ item: LocalCatalogItem, showVersion: Bool) -> some View {
+        Button { catalog.select(item) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                LocalCover(item: item, catalog: catalog)
+                Text(item.title).font(.headline).lineLimit(1)
+                if showVersion {
+                    Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                }
+                Text([item.year.map { String($0) }, catalog.mark(for: item)?.label ?? "On this Mac"]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("catalog.video")
+        .historyBounds("tile:" + item.path, action: { catalog.select(item) })
+        .help(item.filename)
+        .contextMenu {
+            Button("Watch Now") { start(item) }
+            if let enqueue { Button("Play Next") { catalog.open(item, perform: enqueue) } }
+            Button("Show Details") { catalog.select(item) }
+            Button("Show in Finder") { reveal(item) }
+            if catalog.previews[item.path]?.failed == true {
+                Button("Retry Preview") { catalog.retryPreview(item) }
+            }
+        }
+    }
+
+    private func reveal(_ item: LocalCatalogItem) {
+        // Revalidate the grant on the folder worker, just as playback does.
+        catalog.open(item) { source in
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: source.location)])
+        }
+    }
+
+    private func start(_ item: LocalCatalogItem, preview: Bool = false) {
+        catalog.open(item) { source in
+            let start = preview ? catalog.mark(for: item)?.previewFrom : nil
+            catalog.select(nil)
+            play(source, start)
+        }
+    }
+
+    private func details(_ item: LocalCatalogItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 15) {
+                Button { catalog.select(nil) } label: {
+                    Label("Back to Library", systemImage: "chevron.left")
+                }.buttonStyle(.link)
+                HStack(alignment: .top, spacing: 18) {
+                    if let bytes = catalog.details?.poster, let image = NSImage(data: bytes) {
+                        Image(nsImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: 138, maxHeight: 200)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        VStack {
+                            LocalCover(item: item, catalog: catalog)
+                            if catalog.previews[item.path]?.failed == true {
+                                Button("Retry Preview") { catalog.retryPreview(item) }.buttonStyle(.link)
+                            }
+                        }.frame(maxWidth: 168)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.title).font(.title.bold()).lineLimit(3)
+                        if let year = item.year { Text(String(year)).foregroundStyle(.secondary) }
+                        Text(verbatim: item.path).font(.callout).foregroundStyle(.secondary)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled).accessibilityIdentifier("catalog.path")
+                        Button("Show in Finder") { reveal(item) }
+                            .buttonStyle(.link).disabled(catalog.busy)
+                            .accessibilityIdentifier("catalog.reveal")
+                        if let mark = catalog.mark(for: item) {
+                            Text(LocalEditionText.caption(mark)).font(.callout).monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack {
+                    HistoryButton("play:" + item.path, action: { start(item) }) { Label("Watch Now", systemImage: "play.fill") }
+                        .buttonStyle(.borderedProminent).accessibilityIdentifier("catalog.play")
+                    if let enqueue {
+                        Button { catalog.open(item, perform: enqueue) } label: {
+                            Label("Play Next", systemImage: "plus")
+                        }
+                    }
+                    if catalog.busy { ProgressView().controlSize(.small) }
+                }.controlSize(.large).disabled(catalog.busy)
+                if let mark = catalog.mark(for: item), let main = mark.resumeFrom, let preview = mark.previewFrom {
+                    ResumeChoices(main: main, preview: preview, resume: { start(item) },
+                                  show: { start(item, preview: true) })
+                }
+                LocalEditions(item: item, catalog: catalog, library: library, start: { start($0) }, inspect: inspect)
+                if let details = catalog.details {
+                    if !details.overview.isEmpty { Text(details.overview).textSelection(.enabled) }
+                    if !details.cast.isEmpty {
+                        Text("Cast").font(.headline)
+                        Text(details.cast.joined(separator: " · "))
+                    }
+                    Text("Cinemeta · MetaHub").font(.caption).foregroundStyle(.secondary)
+                } else if !catalog.privateSession, let title = item.lookupTitle {
+                    Button { catalog.loadDetails(for: item) } label: {
+                        Label("Look up “\(title)” on Cinemeta", systemImage: "cloud")
+                    }.buttonStyle(.link).disabled(catalog.busy)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+        }
+    }
+}
+
+private struct LocalCover: View {
+    let item: LocalCatalogItem
+    let catalog: LocalCatalog
+
+    var body: some View {
+        Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .overlay {
+                let preview = catalog.previews[item.path]
+                if catalog.privateSession {
+                    Image(systemName: item.kind == .episode ? "tv" : "film")
+                        .font(.title).foregroundStyle(.secondary)
+                } else if let frame = preview?.image {
+                    Image(decorative: frame, scale: 1).resizable().scaledToFill()
+                        .historyBounds("local-poster:" + item.path)
+                } else if preview?.failed == true {
+                    Label("No preview", systemImage: "photo.badge.exclamationmark")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 5) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading preview…").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let mark = catalog.mark(for: item), mark.state == .progress {
+                    WatchedBar(fraction: mark.progress)
+                        .padding(.horizontal, 7).padding(.bottom, 6)
+                        .shadow(color: .black.opacity(0.35), radius: 1)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .onAppear { catalog.showPreview(item) }
+            .onDisappear { catalog.hidePreview(item) }
+    }
+}
+
+private struct CatalogFolders: View {
+    @Bindable var catalog: LocalCatalog
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Folders on this Mac").font(.title2.bold())
+            Text("Library and Search include videos in these folders and their subfolders. Removing a folder leaves its files and History intact.")
+                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+            if let problem = catalog.problem {
+                Text(problem).foregroundStyle(PaletteRole.danger.swiftUI)
+            }
+            if let candidate = catalog.candidateFolder {
+                Text("Online descriptions for \(candidate.lastPathComponent)?").font(.headline)
+                Text("On request, Cinemeta receives the suggested title only. The year is checked on this Mac. MetaHub receives the matching catalog ID for artwork. Files and paths stay on this Mac.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Cancel") { catalog.candidateFolder = nil }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    HistoryButton("catalog-local", action: { add(candidate, online: false) }) { Text("Keep Local") }
+                        .keyboardShortcut(.defaultAction)
+                    Button("Allow") { add(candidate, online: true) }
+                }
+            } else {
+                if !catalog.folders.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 13) {
+                            ForEach(catalog.folders) { folder in
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(folder.name).font(.headline)
+                                        Text(verbatim: folder.path).font(.caption)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled).foregroundStyle(.secondary)
+                                        if !folder.available {
+                                            Text("Unavailable").foregroundStyle(PaletteRole.danger.swiftUI)
+                                        } else if folder.partial == true {
+                                            Text("Only part of this folder could be listed.")
+                                                .foregroundStyle(PaletteRole.danger.swiftUI)
+                                        }
+                                        Toggle("Online descriptions", isOn: Binding(
+                                            get: { folder.online },
+                                            set: { catalog.setOnline($0, for: folder) }
+                                        )).toggleStyle(.switch).controlSize(.small).disabled(catalog.busy)
+                                    }
+                                    Spacer()
+                                    Button("Remove") { catalog.remove(folder) }.disabled(catalog.busy)
+                                }
+                            }
+                        }.padding(.trailing, 8)
+                    }.frame(height: min(220, CGFloat(catalog.folders.count) * 100))
+                    Text("Online descriptions send the suggested title to Cinemeta only when you ask. Artwork uses the catalog ID on MetaHub.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button { chooseFolder() } label: { Label("Add Folder…", systemImage: "plus") }
+                        .accessibilityIdentifier("catalog.add").disabled(catalog.busy)
+                    if catalog.busy { ProgressView().controlSize(.small) }
+                    Spacer()
+                    HistoryButton("catalog-done", action: { catalog.managingFolders = false }) { Text("Done") }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .disabled(catalog.privateSession)
+        .padding(24).frame(width: 434)
+        .coordinateSpace(name: "history-surface")
+        .onPreferenceChange(HistoryBoundsKey.self) { catalog.folderControls?($0) }
+    }
+
+    private func add(_ url: URL, online: Bool) {
+        guard !catalog.privateSession else { return }
+        catalog.candidateFolder = nil
+        catalog.add(url, online: online)
+    }
+
+    @MainActor private func chooseFolder() {
+        guard let window = NSApp.keyWindow, !catalog.privateSession else { return }
+        var configuration = OpenPanelConfiguration.folders
+        configuration.allowsMultipleSelection = false
+        configuration.present(on: window, prompt: "Add Folder", open: catalog.selectedFolders)
+    }
+}

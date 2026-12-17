@@ -274,17 +274,17 @@ extension VerifyRun {
             let rect = self.queuePanel.convert(self.queuePanel.bounds, to: root)
             let bar = self.app.osc.panel.convert(self.app.osc.panel.bounds, to: root)
             return !self.queuePanel.isHidden && self.queuePanel.selectedTab == .upNext
-                && abs(rect.maxX - root.bounds.maxX) <= 0.5
-                && abs(rect.minY - bar.maxY - 2) <= 0.5
-                && abs(rect.width - 316) <= 0.5 && rect.height > 0
+                && abs(rect.maxX - root.bounds.maxX + 14) <= 0.5
+                && abs(rect.minY - bar.maxY - 10) <= 0.5
+                && abs(rect.width - min(352, root.bounds.width * 0.68)) <= 0.5 && rect.height > 0
         }
         root.layoutSubtreeIfNeeded()
         app.window.displayIfNeeded()
         let rect = queuePanel.convert(queuePanel.bounds, to: root)
         let bar = app.osc.panel.convert(app.osc.panel.bounds, to: root)
         if queuePanel.isHidden || queuePanel.selectedTab != .upNext ||
-            abs(rect.maxX - root.bounds.maxX) > 0.5 || abs(rect.minY - bar.maxY - 2) > 0.5 ||
-            abs(rect.width - 316) > 0.5 || rect.height <= 0 {
+            abs(rect.maxX - root.bounds.maxX + 14) > 0.5 || abs(rect.minY - bar.maxY - 10) > 0.5 ||
+            abs(rect.width - min(352, root.bounds.width * 0.68)) > 0.5 || rect.height <= 0 {
             failures.append("queue_panel:geometry")
         }
         let frameWidth = Int((video.bounds.width * 2).rounded())

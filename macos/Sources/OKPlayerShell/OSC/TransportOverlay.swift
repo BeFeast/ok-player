@@ -23,8 +23,13 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     var queryLayout: ((Int, [OscSlotMeasure]) -> OscBarLayout?)? {
         didSet { invalidateSlotLayout() }
     }
-    /// Previous and next chapter. A button is enabled while its action is set and the
-    /// active media has a chapter to step to (`chapterSteps`).
+    weak var playlist: SessionPlaylist?
+    /// The window already redacts addresses and credentials in media titles.
+    var mediaTitle: (() -> String?)?
+    var onChapters: (() -> Void)?
+    var onQueue: (() -> Void)?
+
+    /// The More menu exposes chapter actions separately from the two playlist arrows.
     var onPrevious: (() -> Void)? { didSet { updateStepButtons() } }
     var onNext: (() -> Void)? { didSet { updateStepButtons() } }
     /// Whether the active media can step to a previous or next chapter.
@@ -39,8 +44,17 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     let autoHide: AutoHide
     let scrim = TransportScrim()
-    let panel = PalettePanel(fill: NSColor.fromSRGB(0x161619).withAlphaComponent(0.50),
-                             border: NSColor.white.withAlphaComponent(0.12), radius: 14)
+    private static let panelRadius: CGFloat = 16
+    let panel = PalettePanel(fill: PaletteRole.surface.transport.withAlphaComponent(0.94),
+                             border: PaletteRole.borderSubtle.transport, radius: TransportOverlay.panelRadius)
+    let artwork = NSImageView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let detailLabel = NSTextField(labelWithString: "")
+    let queuePreviousButton = TransportOverlay.iconButton("backward.end.fill", "Previous item")
+    let queueNextButton = TransportOverlay.iconButton("forward.end.fill", "Next item")
+    let chaptersButton = TransportOverlay.iconButton("book", "Chapters")
+    let queueButton = TransportOverlay.iconButton("music.note.list", "Up Next")
+    private let divider = PaletteSurface(fill: .borderSubtle)
     let scrubber = ScrubberView()
     let elapsedLabel = NSTextField(labelWithString: "--:--")
     let trailingLabel = NSButton(title: "--:--", target: nil, action: nil)
@@ -49,11 +63,10 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     let nextButton = TransportOverlay.iconButton("forward.end.fill", "Next chapter")
     let speedButton = TransportTextButton(title: "1.00×", label: "Playback speed")
     let muteButton = TransportOverlay.iconButton("speaker.wave.2.fill", "Mute")
-    let volumeWick = VolumeWick()
     let volumeSlider = VolumeSliderView()
     let volumeReadout = VolumeReadoutField()
-    let volumeCapsule = PalettePanel(fill: NSColor.fromSRGB(0x1c1c20).withAlphaComponent(0.76),
-                                     border: PaletteRole.borderSubtle.overVideo, radius: 13)
+    let volumeCapsule = NSView()
+    private var volumePointer: NSPoint?
     let fullscreenButton = TransportOverlay.iconButton("arrow.up.left.and.arrow.down.right", "Enter Full Screen")
     let moreButton = TransportOverlay.iconButton("ellipsis", "More")
     let seekPreview = SeekPreviewTooltip()
@@ -64,14 +77,13 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private(set) var collapsed: [Slot] = []
     private var pins: Set<Pin> = []
     private var openMenus: Set<ObjectIdentifier> = []
-    private let volumeClose = MainQueueHideTimer()
-    private var volumeSuppressed = false
     private var pointerInside = false
+    private var consumedPanelPress = false
     private(set) var cursorHidden = false
     var onMenuOpen: ((NSMenu) -> Void)?
     var moreActions: (() -> [NSMenuItem])?
     var acceptsVolumeWheel = true
-    /// Option-click on the speaker or the open volume capsule sets exactly 100 %
+    /// Option-click on the speaker or the inline volume control sets exactly 100 %
     /// (Linux Ctrl-click, #282); off only for the hosted negative control.
     var acceptsUnityReset = true
     var collapsesSlots = true
@@ -80,7 +92,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private(set) var transport: TransportView?
     private var snapshot = SessionSnapshot()
     private var scrub = ScrubState()
-    private var trailing = TrailingTime.remaining
+    private var trailing = TrailingTime.total
     private var scrollSteps = VolumeScrollAccumulator()
     private var surface: OscSurface?
     private var subtitleClearance: (height: CGFloat, bottom: CGFloat)?
@@ -95,7 +107,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         buildPanel()
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
-        for view in [scrim, panel, volumeCapsule, abLoopBadge, seekPreview] { view.isHidden = true }
+        for view in [scrim, panel, abLoopBadge, seekPreview] { view.isHidden = true }
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(hideTimer:)") }
@@ -109,7 +121,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private func updateSubtitleClearance() {
         guard !suspended, let subtitleSession, bounds.height > 0 else { return }
         let coversVideo = surface?.hitTestable == true && !panel.isHidden
-        let top = volumeCapsule.isHidden ? panel.frame.maxY : capsuleRect.maxY
+        let top = panel.frame.maxY
         guard !coversVideo || panel.frame.height > 0 else { return }
         // Both the panel and the video use view points, including on Retina.
         let bottom = coversVideo ? top - bounds.minY + 8 : 0
@@ -128,11 +140,13 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             || (snapshot.status == .opening && self.snapshot.status != .opening)
         if sourceChanged {
             endScrub()
+            scrubber.resetClipMark()
             closeVolume()
             hideSeekPreview()
-            volumeSuppressed = false
+            showArtwork(nil, for: nil)
         }
         self.snapshot = snapshot
+        updateMedia()
         if !suspended {
             refresh()
             refreshSeekDetails(sourceChanged: sourceChanged)
@@ -269,6 +283,12 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             endScrub()
             if at != nil, let current = query?(nil) { view = current }
         }
+        let hideChapters = snapshot.chapters.isEmpty && view.chapterTicks.isEmpty && scrubber.bookmarkTicks.isEmpty
+        if chaptersButton.isHidden != hideChapters {
+            chaptersButton.isHidden = hideChapters
+            invalidateSlotLayout()
+        }
+        let previousSpeaker = transport.map { Self.speakerSymbol($0.volume) }
         transport = view
         elapsedLabel.stringValue = placeholder ? "--:--" : view.elapsed
         updateTrailingTitle(view)
@@ -280,11 +300,16 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeSlider.toolTip = view.volume.readout
         volumeSlider.setAccessibilityValue(view.volume.readout)
         volumeReadout.update(view.volume)
-        volumeWick.volume = view.volume
         let muteLabel = view.volume.muted ? "Unmute" : "Mute"
-        Self.setSymbol(muteButton, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", muteLabel)
+        let speaker = Self.speakerSymbol(view.volume)
+        if speaker != previousSpeaker {
+            muteButton.image = Self.symbol(speaker, muteLabel)
+            muteButton.setAccessibilityLabel(muteLabel)
+        }
+        muteButton.setAccessibilityValueDescription(view.volume.readout)
         muteButton.toolTip = Self.muteToolTip(muteLabel)
-        muteButton.contentTintColor = (view.volume.muted ? PaletteRole.warning : PaletteRole.text).overVideo
+        let warn = view.volume.muted || view.volume.boosted
+        muteButton.contentTintColor = (warn ? PaletteRole.warning : PaletteRole.text).transport
         speedButton.value = view.speed
         let playing = snapshot.status == .playing
         Self.setSymbol(playButton, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
@@ -327,7 +352,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     private func returnFocus(onlyScrubber: Bool = false) {
         guard let window, let focused = window.firstResponder as? NSView else { return }
-        let ownsFocus = focused.isDescendant(of: self) || focused.isDescendant(of: volumeCapsule)
+        let ownsFocus = focused.isDescendant(of: self)
         guard onlyScrubber ? focused === scrubber : ownsFocus else { return }
         _ = window.makeFirstResponder(focusReturn)
     }
@@ -355,9 +380,24 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     // MARK: Pointer and scrolling
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard surface?.hitTestable == true else { return nil }
-        let hit = super.hitTest(point)
-        return hit === self ? nil : hit
+        guard let surface, surface.mapped, !isHiddenOrHasHiddenAncestor else { return nil }
+        let hit = surface.hitTestable ? super.hitTest(point) : nil
+        // The A–B badge has its own action above the island.
+        if let hit, hit !== self, hit !== panel, !hit.isDescendant(of: panel) { return hit }
+        let local = panel.convert(point, from: superview)
+        guard !panel.isHidden, panel.bounds.contains(local),
+              NSBezierPath(roundedRect: panel.bounds, xRadius: Self.panelRadius,
+                           yRadius: Self.panelRadius).contains(local) else { return nil }
+        // The session withdraws the controls before AppKit finishes fading
+        // them out. Keep the painted island inert until the video is exposed.
+        guard surface.hitTestable else {
+            // An entirely disabled surface is not an auto-hiding panel.
+            guard transport?.osc.revealed.hitTestable == true else { return nil }
+            let fading = panel.alphaValue > 0 ||
+                (window?.isVisible == true && (panel.layer?.presentation()?.opacity ?? 0) > 0)
+            return fading ? panel : nil
+        }
+        return hit === self ? panel : (hit ?? panel)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -380,6 +420,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         guard surface?.hitTestable == true else { return }
         let overPanel = panel.frame.contains(local)
         setPinned(overPanel, by: .pointer)
+        volumePointer = overPanel ? point : nil
+        updateVolumeReadout()
         let inPanel = panel.convert(local, from: self)
         let overScrubber = overPanel && !scrubber.isHidden && scrubber.frame.contains(inPanel)
         if overScrubber {
@@ -393,32 +435,22 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         } else if !scrub.isDragging {
             hideSeekPreview()
         }
-        let overSpeaker = overPanel && muteButton.frame.contains(inPanel)
-        if !overSpeaker { volumeSuppressed = false }
-        if overSpeaker && !volumeSuppressed {
-            openVolume()
-        } else if !volumeCapsule.isHidden {
-            if capsuleRect.insetBy(dx: 0, dy: -10).contains(local) {
-                volumeClose.cancel()
-            } else if !volumeSlider.isPressed && volumeReadout.currentEditor() == nil {
-                scheduleVolumeClose()
-            }
-        }
     }
 
     private func pointerLeft() {
         pointerInside = false
-        volumeSuppressed = false
+        volumePointer = nil
+        updateVolumeReadout()
         showCursor()
         hideSeekPreview()
         setPinned(false, by: .pointer)
-        if !volumeSlider.isPressed && volumeReadout.currentEditor() == nil { scheduleVolumeClose() }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
         windowObservers = []
+        consumedPanelPress = false
         scrollSteps = VolumeScrollAccumulator()
         pointerLeft()
         closeVolume()
@@ -454,18 +486,37 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             return scrolled(event, at: point)
         case .mouseMoved:
             pointerMoved(to: point)
+        case .leftMouseDragged:
+            return consumedPanelPress
+        case .leftMouseUp:
+            defer { consumedPanelPress = false }
+            return consumedPanelPress
         case .leftMouseDown, .rightMouseDown:
-            if event.type == .leftMouseDown, event.modifierFlags.contains(.option), resetVolume(at: point) {
-                return true
-            }
-            if takesScroll(at: point) { noteActivity() }
-            if !volumeCapsule.isHidden {
-                let local = convert(point, from: nil)
-                if !capsuleRect.contains(local) &&
-                    !muteButton.frame.contains(panel.convert(local, from: self)) {
-                    closeVolume()
+            // Decide ownership before activity can reveal the controls. A
+            // release must never reach VideoView for a press in a gap, even
+            // when the pointer moves or the panel hides in the meantime.
+            let hit = windowHit(at: point)
+            if event.type == .leftMouseDown {
+                consumedPanelPress = hit === panel || hit === divider || hit === volumeCapsule ||
+                    hit === artwork || hit === titleLabel || hit === detailLabel || hit === elapsedLabel
+                if event.modifierFlags.contains(.option), resetVolume(at: point) {
+                    consumedPanelPress = true
+                    return true
                 }
             }
+            if takesInput(at: point, hit: hit) {
+                if event.type == .leftMouseDown, hit === focusReturn, surface?.hitTestable == false {
+                    // Give the press to the uncovered video before revealing
+                    // buttons under the same point.
+                    DispatchQueue.main.async { [weak self] in self?.noteActivity() }
+                } else {
+                    noteActivity()
+                }
+            }
+            if event.type == .leftMouseDown && !capsuleRect.contains(convert(point, from: nil)) {
+                _ = dismissVolume()
+            }
+            return event.type == .leftMouseDown && consumedPanelPress
         default:
             break
         }
@@ -491,16 +542,24 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     /// video or these controls, but not over a view laid over them, such as the Up
     /// Next panel, which scrolls its own list.
     func takesScroll(at point: NSPoint) -> Bool {
+        takesInput(at: point, hit: windowHit(at: point))
+    }
+
+    private func windowHit(at point: NSPoint) -> NSView? {
+        guard let root = window?.contentView else { return nil }
+        return root.hitTest(root.superview?.convert(point, from: nil) ?? point)
+    }
+
+    private func takesInput(at point: NSPoint, hit: NSView?) -> Bool {
         guard bounds.contains(convert(point, from: nil)) else { return false }
-        guard let root = window?.contentView else { return true }
-        guard let hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point) else { return true }
-        return hit === focusReturn || hit.isDescendant(of: self) || hit.isDescendant(of: volumeCapsule)
+        guard let hit else { return true }
+        return hit === focusReturn || hit.isDescendant(of: self)
     }
 
     /// Register an existing player action before Full Screen, in canonical order.
     func addTrailingControl(_ control: NSButton, id: String,
                             menuItem: (() -> NSMenuItem)? = nil) {
-        let slot = Slot(id: id, view: control, minWidth: 34, required: false,
+        let slot = Slot(id: id, view: control, minWidth: 32, required: false,
                         menuItem: menuItem ?? { [weak self, weak control] in
             guard let self, let control else { return NSMenuItem() }
             return self.buttonItem(control)
@@ -510,9 +569,58 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         invalidateSlotLayout()
     }
 
+    /// A media-specific control must leave both the row and the overflow menu.
+    func removeTrailingControl(_ control: NSButton) {
+        if window?.firstResponder === control { returnFocus() }
+        slots.removeAll { $0.view === control }
+        collapsed.removeAll { $0.view === control }
+        control.removeFromSuperview()
+        invalidateSlotLayout()
+    }
+
     // MARK: Controls
 
     @objc private func togglePause() { dispatch?(.togglePause) }
+    @objc private func previousInQueue() { _ = playlist?.step(.previous) }
+    @objc private func nextInQueue() { _ = playlist?.step(.next) }
+    @objc private func showChapters() { onChapters?() }
+    @objc private func showQueue() { onQueue?() }
+
+    func showPanel(_ tab: UpNextPanel.Tab?) {
+        for (button, selected) in [(chaptersButton, tab == .chapters), (queueButton, tab == .upNext)] {
+            button.state = selected ? .on : .off
+            button.contentTintColor = (selected ? PaletteRole.link : PaletteRole.text).transport
+            button.setAccessibilityValue(selected)
+        }
+    }
+
+    private func updateMedia() {
+        let source = snapshot.source
+        let local = source?.kind == .local
+        let fallback = local ? source.map { OpenNotice.displayName(for: $0) } : nil
+        let title = mediaTitle?() ?? fallback ?? "OK Player"
+        let origin = local ? "On My Mac" : source?.isJellyfinStream == true ? "Jellyfin" : "Stream"
+        let detail = snapshot.video.map { "\(origin) · \($0.width) × \($0.height)" } ?? origin
+        if titleLabel.stringValue != title {
+            titleLabel.stringValue = title
+            titleLabel.toolTip = title
+        }
+        if detailLabel.stringValue != detail { detailLabel.stringValue = detail }
+        queuePreviousButton.isHidden = playlist?.canStep(.previous) != true
+        queueNextButton.isHidden = playlist?.canStep(.next) != true
+    }
+
+    func showArtwork(_ image: CGImage?, for source: MediaSource?) {
+        guard source == nil || source == snapshot.source else { return }
+        if let image, source != nil {
+            artwork.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            artwork.contentTintColor = nil
+        } else {
+            artwork.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
+            artwork.contentTintColor = PaletteRole.textMuted.transport
+        }
+    }
+
     @objc private func previousItem() { onPrevious?() }
     @objc private func nextItem() { onNext?() }
 
@@ -520,7 +628,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         previousButton.isEnabled = onPrevious != nil && chapterSteps.previous
         nextButton.isEnabled = onNext != nil && chapterSteps.next
     }
-    /// An Option-click on the speaker or the open volume capsule sets audible unity
+    /// An Option-click on the speaker or the inline volume control sets audible unity
     /// instead of the control's own click, as Ctrl-click does on Linux (#282). It is
     /// taken before the button or slider sees the press, so the mute toggle and the
     /// slider position do not also apply.
@@ -534,7 +642,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         guard overSpeaker || overCapsule else { return false }
         noteActivity()
         dispatch?(.setVolume(volume: VolumeView.unityLevel))
-        openVolume()
         return true
     }
 
@@ -542,7 +649,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     @objc private func toggleMute() {
         dispatch?(.toggleMute)
-        if surface?.hitTestable == true { openVolume() }
     }
 
     @objc private func toggleFullscreen() { window?.toggleFullScreen(nil) }
@@ -600,6 +706,11 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             item.representedObject = slot.id
             menu.addItem(item)
         }
+        if previousButton.isEnabled || nextButton.isEnabled {
+            if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+            menu.addItem(buttonItem(previousButton))
+            menu.addItem(buttonItem(nextButton))
+        }
         let actions = moreActions?() ?? []
         if menu.numberOfItems > 0 && !actions.isEmpty { menu.addItem(.separator()) }
         actions.forEach { menu.addItem($0) }
@@ -655,6 +766,19 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         dispatch?(.setVolume(volume: VolumeTrack.level(atFraction: fraction, maximum: volume.max)))
     }
 
+    private func updateVolumeReadout() {
+        // A single target covers the speaker, the gap, the slider and the
+        // reserved number area. Crossing between them never hides the field.
+        let group = muteButton.frame.union(volumeCapsule.frame)
+        let hovering = volumePointer.map { group.contains(panel.convert($0, from: nil)) } ?? false
+        volumeReadout.showsValue = hovering || pins.contains(.volume)
+    }
+
+    private func volumeInteraction(_ active: Bool) {
+        setPinned(active || volumeSlider.isPressed, by: .volume)
+        updateVolumeReadout()
+    }
+
     private func updateFullscreenButton() {
         let fullscreen = window?.styleMask.contains(.fullScreen) == true
         Self.setSymbol(fullscreenButton,
@@ -662,46 +786,26 @@ final class TransportOverlay: NSView, NSMenuDelegate {
                        fullscreen ? "Exit Full Screen" : "Enter Full Screen")
     }
 
-    func openVolume() {
-        guard surface?.hitTestable == true else { return }
-        volumeClose.cancel()
-        guard volumeCapsule.isHidden else { return }
-        volumeCapsule.isHidden = false
-        positionVolume()
-        setPinned(true, by: .volume)
-        updateSubtitleClearance()
-    }
-
-    private func scheduleVolumeClose() {
-        guard !volumeCapsule.isHidden else { return }
-        volumeClose.schedule(after: 0.22) { [weak self] in self?.closeVolume() }
-    }
-
     @discardableResult
     func dismissVolume() -> Bool {
-        guard !volumeCapsule.isHidden else { return false }
-        volumeSuppressed = true
+        guard volumeReadout.currentEditor() != nil || volumeSlider.isPressed ||
+            window?.firstResponder === volumeSlider else { return false }
         closeVolume()
         return true
     }
 
     private func closeVolume() {
-        volumeClose.cancel()
-        if volumeReadout.currentEditor() != nil {
+        if volumeReadout.currentEditor() != nil || window?.firstResponder === volumeSlider {
             window?.makeFirstResponder(focusReturn)
-        } else if let focused = window?.firstResponder as? NSView, focused.isDescendant(of: volumeCapsule) {
-            returnFocus()
         }
-        volumeCapsule.isHidden = true
         volumeSlider.cancelPress()
-        setPinned(false, by: .volume)
-        updateSubtitleClearance()
+        volumeInteraction(false)
     }
 
     // MARK: Layout
 
     private func buildPanel() {
-        for view in [scrim, panel, volumeCapsule] {
+        for view in [scrim, panel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -710,7 +814,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             addSubview(view)
         }
         abLoopBadge.onClear = { [weak self] in self?.onClearAbLoop?() }
-        for view in [panel, volumeCapsule] { view.appearance = NSAppearance(named: .darkAqua) }
+        if !Riviera.enabled { panel.appearance = NSAppearance(named: .darkAqua) }
+        panel.installBackdrop(.hudWindow)
         let fill = panel.widthAnchor.constraint(equalTo: widthAnchor, constant: -32)
         fill.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 10)
         NSLayoutConstraint.activate([
@@ -722,30 +827,64 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             panel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
             panel.widthAnchor.constraint(lessThanOrEqualToConstant: 1280),
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
-            panel.heightAnchor.constraint(equalToConstant: 52),
+            panel.heightAnchor.constraint(equalToConstant: 104),
             fill,
         ])
         elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        elapsedLabel.textColor = PaletteRole.text.overVideo
-        elapsedLabel.alignment = .center
+        elapsedLabel.textColor = PaletteRole.textMuted.transport
+        elapsedLabel.alignment = .right
         trailingLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         trailingLabel.isBordered = false
+        trailingLabel.alignment = .left
+        trailingLabel.contentTintColor = PaletteRole.textMuted.transport
         trailingLabel.refusesFirstResponder = true
         trailingLabel.toolTip = trailing.toolTip
-        for (button, action) in [(previousButton, #selector(previousItem)), (playButton, #selector(togglePause)),
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = PaletteRole.text.transport
+        detailLabel.font = .systemFont(ofSize: 12)
+        detailLabel.textColor = PaletteRole.textMuted.transport
+        for label in [titleLabel, detailLabel] {
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+        }
+        artwork.imageScaling = .scaleProportionallyUpOrDown
+        artwork.wantsLayer = true
+        artwork.layer?.cornerRadius = 5
+        artwork.layer?.masksToBounds = true
+        artwork.setAccessibilityElement(false)
+        for view in [volumeCapsule, artwork, titleLabel, detailLabel, chaptersButton, queueButton, divider] as [NSView] {
+            panel.addSubview(view)
+        }
+        (playButton as? TransportIconButton)?.primary = true
+        playButton.contentTintColor = PaletteRole.onAccent.transport
+        for (button, action) in [(queuePreviousButton, #selector(previousInQueue)), (queueNextButton, #selector(nextInQueue)),
+                                 (chaptersButton, #selector(showChapters)), (queueButton, #selector(showQueue)),
+                                 (previousButton, #selector(previousItem)), (playButton, #selector(togglePause)),
                                  (nextButton, #selector(nextItem)), (muteButton, #selector(toggleMute)),
                                  (fullscreenButton, #selector(toggleFullscreen)), (moreButton, #selector(showMore)),
                                  (speedButton, #selector(showSpeedMenu)), (trailingLabel, #selector(toggleTrailing))] {
             button.target = self
             button.action = action
         }
+        queuePreviousButton.isHidden = true
+        queueNextButton.isHidden = true
+        chaptersButton.isHidden = true
         previousButton.isEnabled = false
         nextButton.isEnabled = false
         muteButton.toolTip = Self.muteToolTip("Mute")
         scrubber.onScrub = { [weak self] phase, fraction in self?.scrubbed(phase, fraction) }
         scrubber.onAccessibilityStep = { [weak self] command in self?.dispatch?(command) }
         volumeSlider.onFraction = { [weak self] fraction in self?.volumeDragged(to: fraction) }
-        volumeSlider.onRelease = { [weak self] event in self?.pointerMoved(to: event.locationInWindow) }
+        volumeSlider.onFocusChange = { [weak self] focused in self?.volumeInteraction(focused) }
+        volumeSlider.onPress = { [weak self] in self?.volumeInteraction(true) }
+        volumeSlider.onRelease = { [weak self] event in
+            guard let self else { return }
+            pointerMoved(to: event.locationInWindow)
+            // A mouse drag borrows keyboard focus only until release.
+            if window?.firstResponder === volumeSlider { window?.makeFirstResponder(focusReturn) }
+            volumeInteraction(false)
+        }
+        volumeReadout.onEditing = { [weak self] editing in self?.volumeInteraction(editing) }
         volumeSlider.onNudge = { [weak self] delta in self?.dispatch?(.nudgeVolume(delta: delta)) }
         volumeReadout.onCommit = { [weak self] value in self?.dispatch?(.setVolume(volume: value)) }
         volumeReadout.onFinish = { [weak self] in
@@ -757,17 +896,17 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         volumeCapsule.addSubview(volumeReadout)
         volumeCapsule.addSubview(volumeReadout.unit)
 
-        func slot(_ id: String, _ view: NSView, width: Int = 34, required: Bool = false,
+        func slot(_ id: String, _ view: NSView, width: Int = 32, required: Bool = false,
                   menuItem: (() -> NSMenuItem)? = nil) -> Slot {
             Slot(id: id, view: view, minWidth: width, required: required, menuItem: menuItem)
         }
         slots = [
-            slot("play", playButton), slot("previous", previousButton), slot("next", nextButton),
-            slot("elapsed", elapsedLabel, width: 54, required: true),
+            slot("play", playButton, width: 44), slot("previous", queuePreviousButton), slot("next", queueNextButton),
+            slot("elapsed", elapsedLabel, width: 68, required: true),
             slot("timeline", scrubber, width: 56),
-            slot("duration", trailingLabel, width: 62, required: true),
+            slot("duration", trailingLabel, width: 68, required: true),
             slot("volume", muteButton),
-            slot("speed", speedButton, width: 68) { [unowned self] in
+            slot("speed", speedButton, width: 60) { [unowned self] in
                 let item = NSMenuItem(title: "Playback Speed  " + speedButton.value, action: nil, keyEquivalent: "")
                 item.submenu = speedMenu()
                 item.isEnabled = speedButton.isEnabled
@@ -777,7 +916,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
             slot("overflow", moreButton),
         ]
         for slot in slots { panel.addSubview(slot.view) }
-        muteButton.addSubview(volumeWick)
     }
 
     private func invalidateSlotLayout() {
@@ -788,29 +926,106 @@ final class TransportOverlay: NSView, NSMenuDelegate {
     private func layoutSlots() {
         let width = Int(panel.bounds.width.rounded(.down))
         if width > 0 && width != layoutWidth {
-            let measures = slots.map { OscSlotMeasure(id: $0.id, minWidth: $0.minWidth, required: $0.required) }
-            let plannedWidth = collapsesSlots ? width : max(width, 1280)
-            guard let plan = queryLayout?(plannedWidth, measures),
-                  plan.placements.map(\.id) == slots.map(\.id) else { return }
             layoutWidth = width
-            collapsed = []
-            for (slot, placement) in zip(slots, plan.placements) {
-                if !placement.visible && window?.firstResponder === slot.view { returnFocus() }
-                slot.view.isHidden = !placement.visible
-                if !placement.visible {
-                    collapsed.append(slot)
-                    continue
-                }
-                let height: CGFloat = slot.view === elapsedLabel ? 16 : 34
-                slot.view.frame = NSRect(x: CGFloat(plan.padStart + placement.x),
-                                         y: (panel.bounds.height - height) / 2,
-                                         width: CGFloat(placement.width), height: height)
-            }
-            volumeWick.frame = NSRect(x: 8, y: 3, width: 18, height: 3)
+            layoutTransport()
         }
-        if !volumeCapsule.isHidden { positionVolume() }
         if !abLoopBadge.isHidden { positionAbLoopBadge() }
         if !seekPreview.isHidden { positionSeekPreview() }
+    }
+
+    /// The session decides which secondary actions fit in each free band.
+    /// Neither artwork nor a delayed title is ever used to place Play/Pause.
+    private func placeActions(_ actions: [Slot], from start: CGFloat, to end: CGFloat, y: CGFloat) -> CGFloat {
+        guard !actions.isEmpty else { return end }
+        let measures = actions.map { OscSlotMeasure(id: $0.id, minWidth: $0.minWidth, required: $0.required) }
+        let width = collapsesSlots ? max(0, Int(end - start)) : 1280
+        let plan = queryLayout?(width, measures)
+        let placements = plan?.placements ?? []
+        var x = end - CGFloat(plan?.padEnd ?? 10)
+        for slot in actions.reversed() {
+            let placement = placements.first { $0.id == slot.id }
+            let visible = placement?.visible ?? (slot.id == "overflow")
+            if !visible && window?.firstResponder === slot.view { returnFocus() }
+            slot.view.isHidden = !visible
+            if visible {
+                let width = CGFloat(placement?.width ?? slot.minWidth)
+                x -= width
+                slot.view.frame = NSRect(x: x, y: y - 17, width: width, height: 34)
+                x -= CGFloat(plan?.spacing ?? 6)
+            }
+        }
+        return x
+    }
+
+    private func layoutTransport() {
+        let width = panel.bounds.width
+        let mid = panel.bounds.midX
+        let compact = width < 800
+        let y: CGFloat = compact ? 24 : 39
+        let size: CGFloat = compact ? 38 : 44
+        let skipDistance: CGFloat = compact ? 45 : 52
+        playButton.frame = NSRect(x: mid - size / 2, y: y - size / 2, width: size, height: size)
+        queuePreviousButton.frame = NSRect(x: mid - skipDistance - 17, y: y - 17, width: 34, height: 34)
+        queueNextButton.frame = queuePreviousButton.frame.offsetBy(dx: 2 * skipDistance, dy: 0)
+
+        // Keep the scrub scale stable across a boundary like 59:59 → 1:00:00.
+        let timeY: CGFloat = compact ? 57 : 84
+        elapsedLabel.frame = NSRect(x: 12, y: timeY - 8, width: 70, height: 16)
+        trailingLabel.frame = NSRect(x: width - 82, y: timeY - 12, width: 70, height: 24)
+        let start = elapsedLabel.frame.maxX + 2
+        scrubber.frame = NSRect(x: start, y: timeY - 12, width: max(0, width - 2 * start), height: 24)
+
+        let actions = slots.filter { $0.menuItem != nil || $0.id == "overflow" }
+        let leading: Set<String> = ["speed", "audio", "subtitles", "in_focus"]
+        let left = compact ? actions.filter { leading.contains($0.id) } : actions
+        let right = compact ? actions.filter { !leading.contains($0.id) } : []
+        // At the window floor, leave a distinct gap around each panel
+        // button so a row of plain icons does not read as a single group.
+        let panelInset: CGFloat = width < 576 ? 60 : 42
+        let titleEnd = placeActions(left, from: compact ? panelInset : 94, to: mid - 66, y: y)
+        _ = placeActions(right, from: mid + 66, to: width - panelInset, y: y)
+        collapsed = actions.filter { $0.view.isHidden }
+
+        let labeled = width >= 1060
+        let panelWidth: CGFloat = labeled ? 100 : 34
+        for button in [chaptersButton, queueButton] {
+            button.font = .systemFont(ofSize: 13, weight: .medium)
+            button.title = labeled ? (button === chaptersButton ? "Chapters" : "Up Next") : ""
+            button.imagePosition = labeled ? .imageLeading : .imageOnly
+        }
+        queueButton.frame = NSRect(x: width - panelWidth - (compact ? 8 : 16), y: y - 17,
+                                   width: panelWidth, height: 34)
+        chaptersButton.frame = NSRect(x: compact ? 8 : queueButton.frame.minX - panelWidth - 4,
+                                      y: y - 17, width: panelWidth, height: 34)
+        let panelsStart = chaptersButton.isHidden ? queueButton.frame.minX : chaptersButton.frame.minX
+        divider.isHidden = compact
+        divider.frame = NSRect(x: panelsStart - 10, y: y - 13, width: 1, height: 26)
+
+        let soundY: CGFloat = compact ? 86 : y
+        let soundEnd = compact ? width - 14 : divider.frame.minX - 12
+        let soundStart = compact ? max(130, width * 0.48) : mid + 80
+        let slider = max(65, min(178, soundEnd - soundStart - 92))
+        let soundX = soundEnd - slider - 58
+        muteButton.frame = NSRect(x: soundX - 34, y: soundY - 16, width: 32, height: 32)
+        volumeCapsule.frame = NSRect(x: soundX, y: soundY - 16, width: slider + 58, height: 32)
+        volumeSlider.frame = NSRect(x: 0, y: 1, width: slider, height: 30)
+        // A borderless NSTextField draws at its top edge. Center the natural
+        // line height on the knob rather than centering a taller box.
+        let line = ceil(volumeReadout.intrinsicContentSize.height)
+        let textY = volumeCapsule.bounds.midY - line / 2
+        volumeReadout.frame = NSRect(x: slider, y: textY, width: 42, height: line)
+        volumeReadout.unit.frame = NSRect(x: slider + 42, y: textY, width: 16, height: line)
+        updateVolumeReadout()
+
+        let textEnd = compact ? muteButton.frame.minX - 6 : titleEnd
+        artwork.isHidden = textEnd < 210
+        let leftInset: CGFloat = compact ? 14 : 22
+        let artHeight: CGFloat = compact ? 30 : 41
+        artwork.frame = NSRect(x: leftInset, y: soundY - artHeight / 2, width: artHeight * 16 / 9, height: artHeight)
+        let x = artwork.isHidden ? leftInset : artwork.frame.maxX + 10
+        let textWidth = max(0, textEnd - x)
+        titleLabel.frame = NSRect(x: x, y: soundY, width: textWidth, height: 17)
+        detailLabel.frame = NSRect(x: x, y: soundY - (compact ? 16 : 19), width: textWidth, height: 15)
     }
 
     private func positionSeekPreview() {
@@ -836,38 +1051,29 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
     private var capsuleRect: NSRect { volumeCapsule.convert(volumeCapsule.bounds, to: self) }
 
-    /// The floating capsule may cover part of Up Next at the window floor.
-    func installVolume(in root: NSView, above panel: NSView) {
-        volumeCapsule.removeFromSuperview()
-        root.addSubview(volumeCapsule, positioned: .above, relativeTo: panel)
-    }
-
-    private func positionVolume() {
-        let width: CGFloat = 206
-        let speaker = muteButton.convert(muteButton.bounds, to: self)
-        let x = Swift.min(Swift.max(8, speaker.midX - width / 2), bounds.width - width - 8)
-        let frame = NSRect(x: x, y: panel.frame.maxY + 10, width: width, height: 36)
-        volumeCapsule.frame = convert(frame, to: volumeCapsule.superview)
-        volumeSlider.frame = NSRect(x: 8, y: 3, width: 136, height: 30)
-        // The number ends where the `%` starts, so the unit sits right beside it;
-        // the two cells' text insets keep the gap. 42 points still fit `130.0`.
-        volumeReadout.frame = NSRect(x: 144, y: 8, width: 42, height: 20)
-        volumeReadout.unit.frame = NSRect(x: 186, y: 8, width: 16, height: 20)
+    private static func speakerSymbol(_ volume: VolumeView) -> String {
+        if volume.muted { return "speaker.slash.fill" }
+        if volume.level <= 0 { return "speaker.fill" }
+        if volume.level < VolumeView.unityLevel / 3 { return "speaker.wave.1.fill" }
+        if volume.level < VolumeView.unityLevel * 2 / 3 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
     }
 
     private static func symbol(_ name: String, _ label: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: label)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .medium))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(
+                pointSize: name == "play.fill" || name == "pause.fill" ? 17 : 15, weight: .medium
+            ))
     }
 
-    /// A borderless 26-point button showing the SF Symbol `name` in the text colour.
+    /// A borderless button showing the SF Symbol `name` in the text colour.
     static func iconButton(_ name: String, _ label: String) -> NSButton {
         let button = TransportIconButton()
         button.title = ""
         button.isBordered = false
         button.refusesFirstResponder = true
         button.imagePosition = .imageOnly
-        button.contentTintColor = PaletteRole.text.overVideo
+        button.contentTintColor = PaletteRole.text.transport
         setSymbol(button, name, label)
         button.frame.size = NSSize(width: 34, height: 34)
         return button
@@ -884,6 +1090,8 @@ final class TransportOverlay: NSView, NSMenuDelegate {
 
 /// Draws the transport button's highlighted state and keyboard focus.
 private final class TransportIconButton: NSButton {
+    var primary = false
+
     init() {
         super.init(frame: .zero)
         focusRingType = .none
@@ -893,10 +1101,37 @@ private final class TransportIconButton: NSButton {
 
     override var intrinsicContentSize: NSSize { NSSize(width: 26, height: 26) }
 
+    private var hoverArea: NSTrackingArea?
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        hovered = false
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
-        if isHighlighted {
-            PaletteRole.selected.color.setFill()
+        let radius = min(bounds.width, bounds.height) / 2
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius)
+        if primary {
+            PaletteRole.accent.transport.withAlphaComponent(isEnabled ? 1 : 0.5).setFill()
+            shape.fill()
+        } else if state == .on {
+            PaletteRole.selected.transport.setFill()
+            shape.fill()
+        }
+        if isEnabled && (isHighlighted || hovered) {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.23 : 0.13).setFill()
             shape.fill()
         }
         super.draw(dirtyRect)

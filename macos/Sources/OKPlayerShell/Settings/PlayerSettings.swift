@@ -7,7 +7,9 @@ final class PlayerSettings {
     private weak var client: SessionClient?
     /// Settings → Integration → YouTube: the player's own YouTube sign-in (#1117).
     var youTubeAccount: YouTubeAccountModel?
+    var jellyfinLibrary: JellyfinLibrary?
     private var theme: AppearanceTheme = .auto
+    private let appearanceDefaults: UserDefaults
     private(set) var privateSession = false
     private(set) var retention: HistoryRetention = .forever
     private(set) var retentionOptions: [HistoryRetentionOption] = HistoryRetention.defaultOptions
@@ -38,6 +40,7 @@ final class PlayerSettings {
     var probeIntegration: () -> IntegrationProbe = { IntegrationProbe() }
     var onClearHistory: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
+    var onOpenSubtitleServices: (() -> Void)?
     /// The visible frame of the screen the player window is on: Settings and
     /// About open there (#1011).
     var playerScreenFrame: () -> CGRect? = { nil }
@@ -49,7 +52,8 @@ final class PlayerSettings {
     var verificationSavedFrame: CGRect?
     let updates: PlayerUpdates
 
-    init(updateDefaults: UserDefaults? = .standard) {
+    init(updateDefaults: UserDefaults? = .standard, appearanceDefaults: UserDefaults = .standard) {
+        self.appearanceDefaults = appearanceDefaults
         updates = PlayerUpdates(defaults: updateDefaults)
     }
 
@@ -203,12 +207,17 @@ final class PlayerSettings {
     }
 
     func show(page: SettingsPage? = nil, rememberFrame: Bool) {
-        guard let client, case .settings(let state)? = client.query(.settings) else { return }
+        prepareWindow(page: page, rememberFrame: rememberFrame)?.makeKeyAndOrderFront(nil)
+    }
+
+    func prepareWindow(page: SettingsPage?, rememberFrame: Bool) -> SettingsWindow? {
+        guard let client, case .settings(let state)? = client.query(.settings) else { return nil }
         if case .playbackSettings(let current)? = client.query(.playbackSettings) { playback = current }
         if window == nil {
-            let made = SettingsWindow(state: state, playback: playback)
+            let made = SettingsWindow(state: state, playback: playback, appearanceDefaults: appearanceDefaults)
             made.updates = updates
             made.youTubeAccount = youTubeAccount
+            made.jellyfinLibrary = jellyfinLibrary
             updates.changed = { [weak made] in made?.refreshUpdates() }
             made.search = { [weak self] text in
                 guard case .settingsSearch(let hits)? = self?.client?.query(.settingsSearch(text: text)) else { return [] }
@@ -225,8 +234,7 @@ final class PlayerSettings {
             made.onStepSubtitleDelay = { [weak self] later in self?.stepSubtitleDelay(later: later) }
             made.onResetSubtitleDelay = { [weak self] in self?.resetSubtitleDelay() }
             made.onAddSubtitleFile = { [weak self] in self?.onAddSubtitleFile?() }
-            made.onAttemptScribe = { [weak self] in self?.attemptScribe() }
-            made.onAttemptOnlineSearch = { [weak self] in self?.attemptOnlineSearch() }
+            made.onOpenSubtitleServices = { [weak self] in self?.onOpenSubtitleServices?() }
             made.onShowAudio = { [weak self] in self?.refreshAudio() }
             made.onAudioCommand = { [weak self] command in self?.applyAudioCommand(command) }
             made.onEditShortcuts = { [weak self] edit in self?.editShortcuts(edit) }
@@ -286,12 +294,12 @@ final class PlayerSettings {
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         if let page { window?.navigate(to: page) }
         refreshAudio()
-        guard let window else { return }
+        guard let window else { return nil }
         if anchorsToPlayerScreen, let anchor = playerScreenFrame(),
            let placed = SettingsPlacement.frame(for: window.frame, on: anchor) {
             window.setFrame(placed, display: false)
         }
-        window.makeKeyAndOrderFront(nil)
+        return window
     }
 
     func refreshAudio() {
@@ -322,9 +330,19 @@ final class PlayerSettings {
         let result = writeTheme?(selection) ?? saveTheme(selection)
         switch result {
         case .success(let confirmed):
+            // Both variants persist as Light. A failed profile write must leave the last choice intact.
+            var lightChanged = false
+            if selection == .light, confirmed == .light, let control = window?.themeControl, control.namedThemes,
+               control.azure != appearanceDefaults.bool(forKey: Riviera.azureKey) {
+                appearanceDefaults.set(control.azure, forKey: Riviera.azureKey)
+                lightChanged = true
+            }
             theme = confirmed
             applyAppearance()
             window?.showTheme(confirmed, problem: nil)
+            if lightChanged {
+                NotificationCenter.default.post(name: .okPlayerLightVariantChanged, object: self)
+            }
         case .failure(let error):
             window?.showTheme(theme, problem: error.description)
         }
@@ -482,18 +500,6 @@ final class PlayerSettings {
             refreshSubtitles(problem: message)
         default:
             refreshSubtitles(problem: "Could not reset subtitle delay.")
-        }
-    }
-
-    private func attemptScribe() {
-        if case .subtitles(result: .unavailable(let message))? = client?.dispatch(.subtitles(action: .attemptScribe)) {
-            window?.showSubtitlesFeedback(message)
-        }
-    }
-
-    private func attemptOnlineSearch() {
-        if case .subtitles(result: .unavailable(let message))? = client?.dispatch(.subtitles(action: .attemptOnlineSearch)) {
-            window?.showSubtitlesFeedback(message)
         }
     }
 

@@ -34,8 +34,33 @@ enum LyricsSourceKind: String, Codable, CaseIterable {
     case karaoke
 }
 
-/// Session commands for on-demand Level 1 LRCLIB lookup.
+/// Duets alternate sung lines. A and B let one singer practise with
+/// reduced hints while the other keeps the words.
+enum LyricsRole: String, Codable, CaseIterable {
+    case solo, duet, a, b
+}
+
+enum LyricsHints: String, Codable, CaseIterable {
+    case words, initials, rhythm, fade
+}
+
+enum LyricsPart: String, Codable {
+    case a, b
+}
+
+struct LyricsPractice: Codable, Equatable {
+    var role: LyricsRole = .solo
+    var hints: LyricsHints = .words
+    var parts: [LyricsPart?] = []
+    var pass: Int?
+    var guidePercent: Int?
+}
+
+/// Session commands for on-demand Level 1 LRCLIB lookup and rehearsal.
 enum LyricsAction: Codable, Equatable {
+    case practice(generation: UInt64, role: LyricsRole, hints: LyricsHints)
+    case loopPhrase(generation: UInt64, firstLine: Int, lineCount: Int, guide: Bool)
+    case endPhrase(generation: UInt64)
     case lookup
     case cancel
     case configure(baseUrl: String? = nil, timeoutMs: UInt64? = nil)
@@ -46,6 +71,18 @@ struct LyricsLineView: Codable, Equatable {
     var timeSeconds: Double
     var text: String
     var isGap: Bool
+}
+
+/// Rust projects logical UTF-16 ranges in the normalized line, even for RTL text.
+struct LyricsWordRange: Codable, Equatable {
+    var location: Int
+    var length: Int
+}
+
+struct LyricsStageCue: Codable, Equatable {
+    var atSeconds: Double
+    var lineIndex: Int?
+    var word: LyricsWordRange?
 }
 
 /// The local sidecar lyrics view returned by `Query.lyrics`.
@@ -63,7 +100,7 @@ struct LyricsSnapshot: Codable, Equatable {
         message: nil, lines: [], activeIndex: nil)
 }
 
-/// Rich local + on-demand LRCLIB lyrics view returned by `Query.lyricsLookup`.
+/// Shared reply payload. Only `Query.lyricsStage` can carry `stage` cues.
 struct LyricsLookupSnapshot: Codable, Equatable {
     var source: MediaSource?
     var generation: UInt64
@@ -77,6 +114,8 @@ struct LyricsLookupSnapshot: Codable, Equatable {
     var lookupInFlight: Bool
     var canLookupOnline: Bool
     var privateSession: Bool
+    var stage: [LyricsStageCue]? = nil
+    var practice: LyricsPractice? = nil
 
     static let empty = LyricsLookupSnapshot(
         source: nil, generation: 0, header: "LYRICS", state: .unavailable,

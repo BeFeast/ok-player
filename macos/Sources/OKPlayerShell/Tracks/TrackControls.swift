@@ -30,6 +30,8 @@ final class TrackControls: NSObject {
     var searchSubtitles: ((String) -> SubtitleSearchView?)?
     /// Opens Settings → Subtitles.
     var openSubtitleSettings: (() -> Void)?
+    var openScenes: (() -> Void)?
+    var openSubtitleServices: (() -> Void)?
     /// Verification negative control that disables secondary primary-exclusion presentation.
     var verifySecondaryGuardDisabled = false
     /// Holds the transport controls up (true) or lets them hide again (false)
@@ -56,6 +58,9 @@ final class TrackControls: NSObject {
     }
     private var subtitleKeys: Any? {
         willSet { if let subtitleKeys { NSEvent.removeMonitor(subtitleKeys) } }
+    }
+    private var replayKeys: Any? {
+        willSet { if let replayKeys { NSEvent.removeMonitor(replayKeys) } }
     }
     private weak var previousResponder: NSResponder?
     private weak var osc: TransportOverlay?
@@ -90,12 +95,18 @@ final class TrackControls: NSObject {
 
     deinit {
         if let subtitleKeys { NSEvent.removeMonitor(subtitleKeys) }
+        if let replayKeys { NSEvent.removeMonitor(replayKeys) }
     }
 
     /// Put the two track buttons next to the other trailing transport controls,
     /// and the readout over the top of `root`.
     func install(in osc: TransportOverlay, over root: NSView) {
         self.osc = osc
+        // Dynamic menus are initially empty. Make the key work even before
+        // the first visit to the track picker.
+        replayKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleReplayShortcut(event) == true ? nil : event
+        }
         osc.addTrailingControl(subtitleButton, id: "subtitles") { [weak self] in
             Self.trackMenuItem("Subtitles", items: self?.menuItems(.subtitle) ?? [])
         }
@@ -215,16 +226,33 @@ final class TrackControls: NSObject {
             let result = dispatch?(.subtitles(action: .cycleStyle))
             if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
             refresh()
-        case .attemptScribe:
-            let result = dispatch?(.subtitles(action: .attemptScribe))
+        case .replayDialogue, .secondaryOnPause:
+            guard let command = TrackMenus.command(for: action) else { return }
+            if action == .replayDialogue { dismissPopover() }
+            let result = dispatch?(command)
             if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
-        case .attemptOnlineSearch:
-            let result = dispatch?(.subtitles(action: .attemptOnlineSearch))
-            if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
+            refresh()
+        case .openScenes:
+            dismissPopover()
+            openScenes?()
+        case .openSubtitleServices:
+            dismissPopover()
+            openSubtitleServices?()
         case .openSubtitleSettings:
             dismissPopover()
             openSubtitleSettings?()
         }
+    }
+
+    func handleReplayShortcut(_ event: NSEvent) -> Bool {
+        guard let press = KeyPress(event: event), press.key == "r",
+              press.modifiers == ShortcutModifiers(alt: true, cmd: true),
+              let window, event.windowNumber == window.windowNumber, window.attachedSheet == nil,
+              (window as? PlayerWindow)?.isBrowsingLibrary != true,
+              !PlayerInputRouter.isTextInput(window.firstResponder), subtitleButton.isEnabled
+        else { return false }
+        if !press.isRepeat { choose(.replayDialogue) }
+        return true
     }
 
     func stepSubtitleCue(_ direction: SubtitleCueStep) {
@@ -241,8 +269,17 @@ final class TrackControls: NSObject {
             return
         }
         MainActor.assumeIsolated {
-            let panel = searchPanel ?? SubtitleSearchPanel()
+            if let searchPanel {
+                searchPanel.makeKeyAndOrderFront(nil)
+                return
+            }
+            let panel = SubtitleSearchPanel()
             panel.performSearch = { [weak self] query in self?.searchSubtitles?(query) }
+            panel.performSync = { [weak self] action in
+                let response = self?.dispatch?(.subtitles(action: action))
+                if case .subtitles(let result)? = response { return result }
+                return .failed(message: Self.subtitleResultMessage(response) ?? Self.changeFailed)
+            }
             panel.onSelectMatch = { [weak self, weak panel] match in
                 guard let self else { return }
                 let result = self.dispatch?(.subtitles(action: .seekToCue(
@@ -258,12 +295,18 @@ final class TrackControls: NSObject {
             }
             searchPanel = panel
             panel.showInitial()
-            if let window, window.attachedSheet == nil {
-                window.beginSheet(panel)
+            // Keep the transport usable while choosing the two drift anchors.
+            if let window {
+                panel.appearance = window.effectiveAppearance
+                var frame = panel.frame
+                frame.origin.x = window.frame.midX - frame.width / 2
+                frame.origin.y = window.frame.maxY - frame.height - 24
+                panel.setFrame(panel.constrainFrameRect(frame, to: window.screen), display: false)
+                window.addChildWindow(panel, ordered: .above)
             } else {
                 panel.center()
-                panel.makeKeyAndOrderFront(nil)
             }
+            panel.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -482,8 +525,8 @@ final class TrackControls: NSObject {
     }
 
     private func updateButtonTint() {
-        subtitleButton.contentTintColor = panelKind == .subtitle ? PaletteRole.link.overVideo : PaletteRole.text.overVideo
-        audioButton.contentTintColor = panelKind == .audio ? PaletteRole.link.overVideo : PaletteRole.text.overVideo
+        subtitleButton.contentTintColor = panelKind == .subtitle ? PaletteRole.link.transport : PaletteRole.text.transport
+        audioButton.contentTintColor = panelKind == .audio ? PaletteRole.link.transport : PaletteRole.text.transport
     }
 
     /// The Audio or Subtitles items for the menu bar, for the session's state now.
@@ -508,16 +551,21 @@ final class TrackControls: NSObject {
                 : item.title
             let entry = NSMenuItem(title: title, action: item.action == nil ? nil : #selector(chooseMenuItem(_:)),
                                    keyEquivalent: "")
+            if item.action == .replayDialogue {
+                entry.keyEquivalent = "r"
+                entry.keyEquivalentModifierMask = [.option, .command]
+            }
             entry.target = self
             entry.state = item.checked ? .on : .off
-            entry.isEnabled = item.enabled
+            entry.isEnabled = item.enabled && (window as? PlayerWindow)?.isBrowsingLibrary != true
             entry.representedObject = item.action.map { TrackActionBox($0) }
             return entry
         }
     }
 
     @objc private func chooseMenuItem(_ item: NSMenuItem) {
-        guard let box = item.representedObject as? TrackActionBox else { return }
+        guard (window as? PlayerWindow)?.isBrowsingLibrary != true,
+              let box = item.representedObject as? TrackActionBox else { return }
         choose(box.action)
     }
 }
@@ -557,8 +605,10 @@ final class TrackReadoutView: PalettePanel {
     private var hideWork: DispatchWorkItem?
 
     init() {
-        super.init(fill: PaletteRole.surfaceRaised.color, radius: 8)
-        label.textColor = PaletteRole.text.color
+        super.init(fill: NSColor.panelTint(opacity: 0.72),
+                   border: NSColor.separatorColor, radius: 16)
+        installBackdrop()
+        label.textColor = .labelColor
         label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)

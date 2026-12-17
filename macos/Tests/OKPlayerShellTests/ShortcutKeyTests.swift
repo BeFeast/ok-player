@@ -31,7 +31,7 @@ final class ShortcutKeyTests: XCTestCase {
         let reply = try GoldenFixtures.decode(QueryReply.self, "query-reply-repeating-shortcuts.json")
         XCTAssertEqual(reply.schemaVersion, SessionJSON.schemaVersion)
         let actions = try MenuFixtures.repeating()
-        XCTAssertEqual(actions.count, 12)
+        XCTAssertEqual(actions.count, 14)
         XCTAssertTrue(actions.contains("seek-forward"))
         XCTAssertTrue(actions.contains("volume-up"))
         XCTAssertFalse(actions.contains("play-pause"))
@@ -125,6 +125,43 @@ final class ShortcutKeyTests: XCTestCase {
                        .run("chapters-up-next"))
         XCTAssertEqual(keys.match(press("p", ShortcutModifiers(shift: true, cmd: true)), includeCommand: true),
                        .run("show-commands"))
+    }
+
+    func testShiftedPunctuationChangesSpeedAndBarePunctuationStepsFrames() throws {
+        let keys = try MenuFixtures.keys()
+        let cases: [(UInt16, String, String, String, String, String)] = [
+            (47, ".", ">", "Ю", "speed-up", "frame-forward"),
+            (43, ",", "<", "Б", "speed-down", "frame-back"),
+        ]
+        for (code, base, shifted, cyrillic, speed, frame) in cases {
+            for characters in [shifted, base, cyrillic] {
+                let keyDown = try event(characters, keyCode: code, modifiers: .shift)
+                let held = try event(characters, keyCode: code, modifiers: .shift, repeat: true)
+                XCTAssertEqual(keys.match(try XCTUnwrap(KeyPress(event: keyDown))), .run(speed), characters)
+                XCTAssertEqual(keys.match(try XCTUnwrap(KeyPress(event: held))), .run(speed), characters)
+            }
+            let plain = try event(base, keyCode: code)
+            XCTAssertEqual(keys.match(try XCTUnwrap(KeyPress(event: plain))), .run(frame))
+        }
+    }
+
+    func testAngleBracketsKeepTheirOwnNamesOutsideTheShiftOnlyChord() throws {
+        let plain = try event("<", keyCode: 10)
+        XCTAssertEqual(KeyPress(event: plain), press("less"))
+        let modified = try event(">", keyCode: 47, modifiers: [.shift, .option])
+        XCTAssertEqual(KeyPress(event: modified), press("greater", ShortcutModifiers(alt: true, shift: true)))
+    }
+
+    func testAnExactCustomBindingWinsOverTheShiftedPunctuationFallback() throws {
+        let shift = ShortcutModifiers(shift: true)
+        let custom = ShortcutRow(action: "mute", label: "Mute", command: "mute",
+                                 primary: ShortcutChord(key: "greater", modifiers: shift, label: "Shift+greater"),
+                                 secondary: nil)
+        var rows = try MenuFixtures.shortcutTable().filter { $0.action != "mute" }
+        rows.append(custom)
+        let keys = ShortcutKeyMap(table: rows)
+        XCTAssertEqual(keys.match(press("greater", shift)), .run("mute"))
+        XCTAssertEqual(keys.match(press("period", shift)), .run("speed-up"))
     }
 
     func testCommandChordsAndUnboundKeysAreNotWindowKeys() throws {

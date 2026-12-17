@@ -3,24 +3,87 @@ import AppKit
 // The menu bar and the window keys in the app (#880): the registry commands this
 // shell carries out, the connection to the session, and the smoke's checks.
 
+extension JellyfinLibrary {
+    func albumRoute(_ id: String) -> RemoteRoute? {
+        guard musicTrack != nil else { return nil }
+        switch id {
+        case "play-pause": return .session(.togglePause)
+        case "next-item": return .playlist(.next)
+        case "previous-item": return .playlist(.previous)
+        case "seek-back", "seek-forward":
+            // Match the registry's five-second keyboard step.
+            return .session(.seek(seconds: id == "seek-back" ? -5 : 5, mode: .relative, precision: .exact))
+        default: return nil
+        }
+    }
+
+    func projectAlbum(_ command: RegistryCommand) -> RegistryCommand {
+        guard musicTrack != nil else { return command }
+        var row = command
+        if command.id == UpNextController.commandID {
+            row.label = "Up Next"
+        } else if let route = albumRoute(command.id) {
+            if route == .session(.togglePause) { row.label = musicPaused ? "Play" : "Pause" }
+        } else { return command }
+        row.available = true
+        row.enabled = row.id != "next-item" || canStepMusic(.next)
+        row.checked = false
+        return row
+    }
+}
+
 extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
+    private func allowsPlayerCommand(_ item: NSMenuItem) -> Bool {
+        guard window?.attachedSheet == nil else { return false }
+        guard isBrowsingLibrary, let id = item.playerCommandID else { return true }
+        if jellyfinLibrary.musicTrack != nil,
+           jellyfinLibrary.albumRoute(id) != nil || id == UpNextController.commandID { return true }
+        return ["open-file", "open-folder", "open-url", "open-settings", "send-feedback"].contains(id)
+    }
+
     /// A registry item of the menu bar, reached through the responder chain.
     @objc func performPlayerCommand(_ sender: Any?) {
         // AppKit can still offer application key equivalents while the player
         // owns a modal sheet. That sheet owns its interaction until it closes.
-        guard window?.attachedSheet == nil else { return }
-        if let id = (sender as? NSMenuItem)?.playerCommandID, let event = NSApp.currentEvent,
+        guard let item = sender as? NSMenuItem, allowsPlayerCommand(item) else { return }
+        if let id = item.playerCommandID, let event = NSApp.currentEvent,
            let press = KeyPress(event: event),
            commands.keys.match(press, includeCommand: true) == .heldRepeat(id) { return }
         commands.perform(sender)
     }
 
+    @objc func openSubtitleTool(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? TrackMenuAction,
+              validateMenuItem(sender) else { return }
+        tracks.choose(action)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(markClipFromMenu(_:)) {
+            return MainActor.assumeIsolated { canMarkClip && (menuItem.tag == 0 || hasClipStart) }
+        }
+        if menuItem.action == #selector(toggleFocus) {
+            menuItem.state = MainActor.assumeIsolated { focus.isVisible ? .on : .off }
+            return MainActor.assumeIsolated { canShowFocus }
+        }
+        if menuItem.action == #selector(openSubtitleTool(_:)) {
+            guard !isBrowsingLibrary, window?.attachedSheet == nil, let view = tracks.querySubtitles?(),
+                  let action = menuItem.representedObject as? TrackMenuAction else { return false }
+            return action == .openSearch ? view.search.available : view.hasMedia
+        }
+        if menuItem.action == #selector(findInPicture), isBrowsingLibrary { return false }
+        if menuItem.action == #selector(toggleJellyfinLibrary) {
+            menuItem.title = navigation.section == .library ? "Back to Player" : "Jellyfin Library…"
+            return window?.attachedSheet == nil && client != nil
+        }
+        if menuItem.action == #selector(findInPicture) {
+            return window?.attachedSheet == nil && client != nil
+        }
         if menuItem.action == #selector(closeKeyWindow(_:)) {
             return NSApp.keyWindow.map { $0 !== window || $0.attachedSheet == nil } ?? false
         }
         if menuItem === pinItem { return windowBehaviour?.canTogglePin == true }
-        if menuItem.playerCommandID != nil, window?.attachedSheet != nil { return false }
+        if menuItem.playerCommandID != nil, !allowsPlayerCommand(menuItem) { return false }
         if let id = menuItem.playerCommandID, let row = commands.row(id),
            let chord = commands.keys.menuChord(for: row), PlayerInputRouter.reservesForEditing(chord.key),
            PlayerInputRouter.isTextInput(NSApp.keyWindow?.firstResponder) { return false }
@@ -34,11 +97,31 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         companionSpace.enabled = verification?.control != "companion_space_disabled"
         companionSpace.isCompanion = { [weak self] window in
             guard let self else { return false }
-            return window is SettingsWindow || window is MediaInformationPanel || window === self.history.window
+            return window is SettingsWindow || window is MediaInformationPanel || (window === self.window && self.navigation.inCorner)
         }
         guard companionSpaceMonitor == nil else { return }
         companionSpaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            // Album playback has its own decoder. Do not send Space to
+            // the paused video behind the browser, or take it from a field.
+            if jellyfinLibrary.musicTrack != nil, let responder = event.window?.firstResponder,
+               PlayerInputRouter.isTextInput(responder) || responder is NSButton { return event }
+            if let window, event.window === window, window.attachedSheet == nil,
+               jellyfinLibrary.musicTrack != nil,
+               let press = KeyPress(event: event), press.modifiers == ShortcutModifiers() {
+                if press.key == "Escape", browser.nowPlaying.showingQueue {
+                    if !press.isRepeat { browser.nowPlaying.setQueue(false) }
+                    return nil
+                }
+                if press.key == "Escape", browser.nowPlaying.showingDetail {
+                    if !press.isRepeat { browser.nowPlaying.setDetail(false) }
+                    return nil
+                }
+                if press.key == "space" {
+                    if !press.isRepeat { jellyfinLibrary.toggleMusic() }
+                    return nil
+                }
+            }
             return self.companionSpace.handle(event, in: event.window) ? nil : event
         }
     }
@@ -126,8 +209,24 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
         if case .shortcutTable(let rows)? = client.query(.shortcutTable) { table = rows }
         var repeating: [String] = []
         if case .repeatingShortcuts(let actions)? = client.query(.repeatingShortcuts) { repeating = actions }
+        system.library = jellyfinLibrary
+        jellyfinLibrary.musicSession.onTransportChange = { [weak self] in
+            guard let self else { return }
+            self.commands.invalidate()
+            if self.system.isStarted { self.system.refreshTransport() }
+        }
         commands.connect(
             session: { [weak self, weak client] command in
+                if let self, case .invokeCommand(let id) = command, self.jellyfinLibrary.musicTrack != nil {
+                    if id == UpNextController.commandID {
+                        let panel = self.browser.nowPlaying
+                        panel.setQueue(!panel.showingQueue)
+                        return .applied
+                    }
+                    if let route = self.jellyfinLibrary.albumRoute(id) {
+                        return self.jellyfinLibrary.runMusicTransport(route) ?? .noOp
+                    }
+                }
                 if self?.verification?.control == "video_rotation_disabled",
                    command == .invokeCommand(id: "rotate-clockwise") { return .applied }
                 return client?.dispatch(command) ?? .rejected(reason: .noActiveMedia, message: "No playback session")
@@ -137,7 +236,7 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
                     fullscreen: fullscreen, miniPlayer: self?.miniPlayer.isActive == true)) else {
                     return []
                 }
-                return self.map { app in rows.map { app.lyrics.project(app.music.project($0)) } } ?? rows
+                return self.map { app in rows.map { app.jellyfinLibrary.projectAlbum(app.lyrics.project(app.music.project($0))) } } ?? rows
             },
             keys: ShortcutKeyMap(table: table, repeating: repeating))
         menuBar?.install()

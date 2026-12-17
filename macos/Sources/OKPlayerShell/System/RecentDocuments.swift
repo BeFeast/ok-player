@@ -66,6 +66,12 @@ final class OpenRecentMenu: NSObject, NSMenuDelegate {
     let item: NSMenuItem
     private let list: RecentDocumentList
     private let open: (URL) -> Void
+    var privateSession = false {
+        didSet {
+            guard privateSession != oldValue, let menu = item.submenu else { return }
+            rebuild(menu)
+        }
+    }
 
     init(list: RecentDocumentList, open: @escaping (URL) -> Void) {
         self.list = list
@@ -84,6 +90,7 @@ final class OpenRecentMenu: NSObject, NSMenuDelegate {
 
     func rebuild(_ menu: NSMenu) {
         menu.removeAllItems()
+        guard !privateSession else { return }
         let entries = OpenRecentMenuModel.entries(list.urls)
         for entry in entries {
             let entryItem = NSMenuItem(title: entry.title, action: #selector(openEntry(_:)), keyEquivalent: "")
@@ -101,11 +108,11 @@ final class OpenRecentMenu: NSObject, NSMenuDelegate {
     }
 
     @objc func openEntry(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
+        guard !privateSession, let url = sender.representedObject as? URL else { return }
         open(url)
     }
 
     @objc func clearEntries(_ sender: NSMenuItem) {
-        list.clear()
+        if !privateSession { list.clear() }
     }
 }

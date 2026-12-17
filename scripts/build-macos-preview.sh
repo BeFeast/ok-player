@@ -107,6 +107,7 @@ signing="$root/scripts/macos-signing-identity.sh"
 for binary in "$app/Contents/Frameworks/"*.dylib "$app/Contents/MacOS/"*; do
   bash "$signing" sign "$binary"
 done
+bash "$root/scripts/build-macos-jellyfin-keychain.sh" "$app"
 bash "$signing" sign "$app"
 {
   if test "$signing_mode" = ad-hoc; then

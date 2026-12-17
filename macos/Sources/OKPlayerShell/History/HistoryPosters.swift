@@ -1,69 +1,124 @@
 import AppKit
 import COKPCore
+import Darwin
+import Dispatch
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// One decoder and cache for both history surfaces. Disk and media access runs
-/// serially off the main thread, with stale and private writes gated at commit.
+/// History (including Now Playing) and Library share work within a profile.
+/// Each owns its references, so clearing one leaves the other intact.
 final class HistoryPosters: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
+    weak var library: JellyfinLibrary?
+    private let queue: DispatchQueue
+    private let lookupQueue: DispatchQueue
+    private weak var peer: HistoryPosters?
     private let images = NSCache<NSString, CGImage>()
     private let retryAfter = NSCache<NSString, NSDate>()
     private let lock = NSLock()
     private var isPrivate = false
     private var generation: UInt64 = 0
     private let directory: URL?
+    private let peerDirectory: URL?
     /// The session's cache directory, under which the URL posters live.
     private let urlPosterRoot: URL?
     private let canDecode: Bool
+    private let diskLimit: Int?
+    private var writesUntilTrim = 0 // Lookup queue only.
+    // lookupQueue only. Visible URL cards share one descriptor per profile.
+    private var urlChanges: DispatchSourceFileSystemObject?
+    private var waiting: [UUID: AsyncStream<Void>.Continuation] = [:]
 
-    init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true) {
+    init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true,
+         diskLimit: Int? = nil, queue: DispatchQueue = DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility),
+         sharing history: HistoryPosters? = nil) {
+        let sibling: URL? = directory.flatMap { folder in
+            let other: String
+            switch folder.lastPathComponent {
+            case "local-posters-v1": other = "history-posters-v1"
+            case "history-posters-v1": other = "local-posters-v1"
+            default: return nil
+            }
+            return folder.deletingLastPathComponent().appendingPathComponent(other, isDirectory: true)
+        }
+        let shared = sibling != nil && history?.directory?.path == sibling?.path ? history : nil
+        self.queue = shared?.queue ?? queue
+        self.lookupQueue = shared?.lookupQueue ?? DispatchQueue(label: "uk.oklabs.ok-player.poster-lookup", qos: .userInitiated)
         self.directory = directory
+        self.peerDirectory = sibling
         self.urlPosterRoot = urlPosterRoot
         self.canDecode = canDecode
+        self.diskLimit = diskLimit.map { max(1, $0) } ?? (sibling == nil ? nil : 256)
         images.totalCostLimit = 24 * 1024 * 1024
         retryAfter.countLimit = 128
+        self.peer = shared
+        shared?.peer = self
     }
 
     func setPrivate(_ value: Bool) {
-        lock.withLock {
-            guard value != isPrivate else { return }
+        let changed = lock.withLock {
+            guard value != isPrivate else { return false }
             isPrivate = value
             generation &+= 1
+            images.removeAllObjects()
+            retryAfter.removeAllObjects()
+            return true
         }
+        if changed && value {
+            lookupQueue.async { [self] in
+                for id in Array(waiting.keys) { stopWaiting(id) }
+            }
+        }
+    }
+
+    private func current(_ revision: UInt64) -> Bool {
+        lock.withLock { !isPrivate && revision == generation }
     }
 
     func evict(path: String) {
-        guard let key = fingerprint(path) else { return }
-        let identity = key as NSString
-        lock.withLock {
-            generation &+= 1
-            images.removeObject(forKey: identity)
-            retryAfter.removeObject(forKey: identity)
-        }
-        queue.async { [directory] in
-            guard let url = directory?.appendingPathComponent(key).appendingPathExtension("png") else { return }
-            try? FileManager.default.removeItem(at: url)
+        evict(paths: [path])
+    }
+
+    func evict(paths: [String]) {
+        lock.withLock { generation &+= 1 }
+        lookupQueue.async { [self] in
+            for path in paths {
+                guard let key = fingerprint(path) else { continue }
+                images.removeObject(forKey: key as NSString)
+                retryAfter.removeObject(forKey: key as NSString)
+                guard let directory, Self.fileType(directory) == .typeDirectory else { continue }
+                unlink(directory.appendingPathComponent(key + ".png").path)
+            }
         }
     }
 
-    func clear() {
+    func clear(removeFiles: Bool = true) {
         lock.withLock {
             generation &+= 1
             images.removeAllObjects()
             retryAfter.removeAllObjects()
         }
-        queue.async { [directory] in
-            guard let directory,
+        guard removeFiles else { return }
+        lookupQueue.async { [directory] in
+            guard let directory, Self.fileType(directory) == .typeDirectory,
                   let items = try? FileManager.default.contentsOfDirectory(at: directory,
                                                                            includingPropertiesForKeys: nil) else {
                 return
             }
-            for item in items where item.pathExtension == "png" {
-                try? FileManager.default.removeItem(at: item)
+            for item in items where Self.isPoster(item) {
+                unlink(item.path)
             }
         }
+    }
+
+    private static func fileType(_ url: URL) -> FileAttributeType? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType
+    }
+
+    private static func isPoster(_ url: URL) -> Bool {
+        let key = url.deletingPathExtension().lastPathComponent
+        return url.pathExtension == "png" && key.count == 16 && key.allSatisfy(\.isHexDigit)
     }
 
     private func fingerprint(_ path: String) -> String? {
@@ -73,8 +128,76 @@ final class HistoryPosters: @unchecked Sendable {
         return String(cString: key)
     }
 
+    /// The mounted grid and detail card share a still. Revalidate it off the
+    /// main thread, without waiting for unrelated video decodes to finish.
+    func cachedPreview(path: String, mounted: (key: String, image: CGImage)?)
+        async -> (key: String, image: CGImage?)? {
+        guard !Task.isCancelled, canDecode,
+              let revision = lock.withLock({ isPrivate ? nil : generation }) else { return nil }
+        return await withCheckedContinuation { reply in
+            lookupQueue.async { [self] in
+                guard current(revision), let key = fingerprint(path) else {
+                    reply.resume(returning: nil)
+                    return
+                }
+                // A tile can outlive both the memory and disk cache entries.
+                // Trust its copy only while the file revision still matches.
+                let image = mounted?.key == key ? mounted?.image :
+                    cachedImage(path: path, key: key, generation: revision)
+                reply.resume(returning: current(revision) ? (key, image) : nil)
+            }
+        }
+    }
+
+    private static func readPoster(_ file: URL, maxDimension: Int = 384) -> CGImage? {
+        guard fileType(file.deletingLastPathComponent()) == .typeDirectory,
+              fileType(file) == .typeRegular else { return nil }
+        let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd != -1 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let maximum = 2 * 1024 * 1024
+        guard let data = try? handle.read(upToCount: maximum), data.count < maximum,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...maxDimension).contains(width), (1...maxDimension).contains(height),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    /// Called on lookupQueue, including the last cache check before a slow
+    /// decode. A second surface that arrived mid-decode gets the first result.
+    private func cachedImage(path: String, key: String, generation: UInt64) -> CGImage? {
+        guard current(generation) else { return nil }
+        let identity = key as NSString
+        if let cached = images.object(forKey: identity) { return cached }
+        guard let directory else { return nil }
+        let file = directory.appendingPathComponent(key + ".png")
+        let other = peerDirectory?.appendingPathComponent(key + ".png")
+        let warm = peer?.images.object(forKey: identity)
+        let own = warm == nil ? Self.readPoster(file) : nil
+        guard let cached = warm ?? own ?? other.flatMap({ Self.readPoster($0) }),
+              fingerprint(path) == key else { return nil }
+        var linked = false
+        let result: CGImage? = lock.withLock {
+            guard !isPrivate, generation == self.generation else { return nil }
+            // Keep one immutable PNG with independent owners. A clear or an
+            // eviction unlinks only the name belonging to that surface.
+            if own == nil, let other, let peerDirectory, Self.fileType(peerDirectory) == .typeDirectory,
+               Self.fileType(other) == .typeRegular {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                linked = Self.fileType(directory) == .typeDirectory && link(other.path, file.path) == 0
+            }
+            images.setObject(cached, forKey: identity, cost: cached.bytesPerRow * cached.height)
+            return cached
+        }
+        if linked, let diskLimit { trimPosters(in: directory, limit: diskLimit) }
+        return result
+    }
+
     func image(for entry: HistoryEntry, privateSession: Bool) async -> CGImage? {
-        guard entry.isAvailable else { return nil }
+        guard entry.isAvailable, !privateSession, entry.remoteId == nil, !lock.withLock({ isPrivate }) else { return nil }
         switch entry.source.kind {
         case .local:
             return await image(path: entry.source.location, duration: entry.duration, privateSession: privateSession)
@@ -84,50 +207,151 @@ final class HistoryPosters: @unchecked Sendable {
     }
 
     /// The poster the session cached for an online source (the page thumbnail, or a frame
-    /// captured while it played). Lookup only: the shell never fetches it, and a miss is
-    /// looked up again on the next render.
+    /// captured while it played). Lookup only: the shell never fetches it.
     func urlImage(_ url: String) async -> CGImage? {
-        guard !Task.isCancelled, let root = urlPosterRoot,
+        guard !Task.isCancelled, let root = urlPosterRoot, root.isFileURL,
+              let revision = lock.withLock({ isPrivate ? nil : generation }),
               let relative = urlPosterPath(url) else { return nil }
+        // A profile can have a long queue of local decodes. Reading an
+        // existing remote thumbnail must not wait behind those requests.
+        let reader = directory == nil ? queue : lookupQueue
         return await withCheckedContinuation { reply in
-            queue.async {
+            reader.async {
+                guard self.current(revision) else {
+                    reply.resume(returning: nil)
+                    return
+                }
                 let identity = relative as NSString
                 if let cached = self.images.object(forKey: identity) {
                     reply.resume(returning: cached)
                     return
                 }
-                let file = root.appendingPathComponent(relative)
-                guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                // Older releases keyed the JPEG by the exact URL. Only the core
+                // decides which other paths describe this same video.
+                var candidate = Self.readPoster(root.appendingPathComponent(relative), maxDimension: 640)
+                var index: UInt32 = 1
+                while candidate == nil, self.current(revision),
+                      let old = self.urlPosterPath(url, index: index) {
+                    candidate = Self.readPoster(root.appendingPathComponent(old), maxDimension: 640)
+                    index += 1
+                }
+                guard let image = candidate else {
                     reply.resume(returning: nil)
                     return
                 }
-                self.images.setObject(image, forKey: identity, cost: image.bytesPerRow * image.height)
-                reply.resume(returning: image)
+                let result: CGImage? = self.lock.withLock {
+                    guard !self.isPrivate, revision == self.generation else { return nil }
+                    self.images.setObject(image, forKey: identity, cost: image.bytesPerRow * image.height)
+                    return image
+                }
+                reply.resume(returning: result)
             }
         }
     }
 
     /// Where the poster of `url` is cached, relative to the session's cache directory.
-    func urlPosterPath(_ url: String) -> String? {
+    func urlPosterPath(_ url: String, index: UInt32 = 0) -> String? {
         var path = [CChar](repeating: 0, count: 99)
         let length = UInt(path.count)
-        guard url.withCString({ okp_history_url_poster_path($0, &path, length) }) else { return nil }
+        guard url.withCString({ okp_history_url_poster_path_at($0, index, &path, length) }) else { return nil }
         return String(cString: path)
+    }
+
+    fileprivate func displayedImage(for entry: HistoryEntry, privateSession: Bool) async -> CGImage? {
+        guard !privateSession, entry.isAvailable, entry.remoteId == nil else { return nil }
+        if entry.source.kind == .url {
+            return await displayedURLImage(entry.source.location, privateSession: privateSession)
+        }
+        guard let revision = lock.withLock({ isPrivate ? nil : generation }) else { return nil }
+        let result = await image(for: entry, privateSession: privateSession)
+        return current(revision) ? result : nil
+    }
+
+    /// A visible History card or Now Playing can precede the session's
+    /// thumbnail write. Both share the profile's cache and directory watch.
+    func displayedURLImage(_ url: String, privateSession: Bool) async -> CGImage? {
+        guard !privateSession, !Task.isCancelled,
+              let revision = lock.withLock({ isPrivate ? nil : generation }) else { return nil }
+        if let ready = await urlImage(url) {
+            return current(revision) ? ready : nil
+        }
+        guard !Task.isCancelled, current(revision), let root = urlPosterRoot, root.isFileURL,
+              let path = urlPosterPath(url) else { return nil }
+        let folder = root.appendingPathComponent(path).deletingLastPathComponent()
+        let id = UUID()
+        let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lookupQueue.async { [self] in
+            guard current(revision) else { signal.finish(); return }
+            waiting[id] = signal
+            if urlChanges != nil {
+                signal.yield() // Close the gap between the miss and subscribing.
+            } else if !watchPosters(in: folder) {
+                // On first use the session may not have created its folder
+                // yet. Stop these local retries as soon as a watch is active.
+                for delay in [250, 1000, 3000, 6000] {
+                    lookupQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                        guard let self, let listener = self.waiting[id], self.urlChanges == nil,
+                              self.current(revision) else { return }
+                        if !self.watchPosters(in: folder) { listener.yield() }
+                    }
+                }
+            }
+            // The session's thumbnail request times out after ten seconds.
+            lookupQueue.asyncAfter(deadline: .now() + .seconds(11)) { [weak self] in
+                self?.waiting[id]?.yield()
+                self?.stopWaiting(id)
+            }
+        }
+        defer { lookupQueue.async { [self] in stopWaiting(id) } }
+        for await _ in events {
+            guard !Task.isCancelled, current(revision) else { break }
+            if let image = await urlImage(url) {
+                return current(revision) ? image : nil
+            }
+        }
+        return nil
+    }
+
+    private func watchPosters(in folder: URL) -> Bool {
+        let fd = open(folder.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd != -1 else { return false }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: lookupQueue)
+        let notify: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            for listener in self.waiting.values { listener.yield() }
+        }
+        source.setRegistrationHandler(handler: notify)
+        source.setEventHandler(handler: notify)
+        source.setCancelHandler { _ = close(fd) }
+        urlChanges = source
+        source.activate()
+        return true
+    }
+
+    private func stopWaiting(_ id: UUID) {
+        waiting.removeValue(forKey: id)?.finish()
+        if waiting.isEmpty {
+            urlChanges?.cancel()
+            urlChanges = nil
+        }
     }
 
     /// The poster of a local video: the history shelf's entries and the Now Playing artwork
     /// of the open file share the decoder and the cache.
-    func image(path: String, duration: Double, privateSession: Bool) async -> CGImage? {
-        guard !Task.isCancelled else { return nil }
+    func image(path: String, duration: Double, privateSession: Bool, retry: Bool = false) async -> CGImage? {
+        guard !Task.isCancelled, !privateSession, canDecode,
+              let allowed = lock.withLock({ isPrivate ? nil : generation }),
+              let cached = await cachedPreview(path: path, mounted: nil),
+              !Task.isCancelled, current(allowed) else { return nil }
+        if let image = cached.image { return image }
         let cancelled = PosterCancellation()
-        let allowed = lock.withLock { isPrivate || privateSession || !canDecode ? nil : generation }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
                 queue.async {
                     let image = cancelled.isCancelled ? nil : self.resolve(
-                        path: path, duration: duration, generation: allowed, cancelled: cancelled)
-                    reply.resume(returning: image)
+                        path: path, key: cached.key, duration: duration, generation: allowed,
+                        cancelled: cancelled, retry: retry)
+                    reply.resume(returning: !cancelled.isCancelled && self.current(allowed) ? image : nil)
                 }
             }
         } onCancel: {
@@ -135,36 +359,63 @@ final class HistoryPosters: @unchecked Sendable {
         }
     }
 
-    private func resolve(path: String, duration: Double, generation: UInt64?,
-                         cancelled: PosterCancellation) -> CGImage? {
-        guard let key = fingerprint(path) else { return nil }
+    private func resolve(path: String, key: String, duration: Double, generation: UInt64,
+                         cancelled: PosterCancellation, retry: Bool) -> CGImage? {
+        guard current(generation), fingerprint(path) == key else { return nil }
         let identity = key as NSString
-        if let cached = images.object(forKey: identity) { return cached }
-        let url = directory?.appendingPathComponent(key).appendingPathExtension("png")
-        if let url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let cached = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            images.setObject(cached, forKey: identity, cost: cached.bytesPerRow * cached.height)
-            return cached
+        if let cached = lookupQueue.sync(execute: { cachedImage(path: path, key: key, generation: generation) }) {
+            return cancelled.isCancelled ? nil : cached
         }
+        let url = directory?.appendingPathComponent(key).appendingPathExtension("png")
         let retryDate = retryAfter.object(forKey: identity).map { $0 as Date } ?? .distantPast
-        guard let generation, lock.withLock({ !isPrivate && generation == self.generation }),
-              !cancelled.isCancelled, retryDate < Date() else {
+        guard current(generation), !cancelled.isCancelled, retry || retryDate < Date() else {
             return nil
         }
         guard let decoded = decode(path: path, duration: duration) else {
-            retryAfter.setObject(Date().addingTimeInterval(15) as NSDate, forKey: identity)
+            lock.withLock {
+                if !isPrivate, generation == self.generation, !cancelled.isCancelled {
+                    retryAfter.setObject(Date().addingTimeInterval(15) as NSDate, forKey: identity)
+                }
+            }
             return nil
         }
         guard fingerprint(path) == key, !cancelled.isCancelled else { return nil }
         let png = url == nil ? nil : pngData(decoded)
-        return lock.withLock {
-            guard !isPrivate, generation == self.generation, !cancelled.isCancelled else { return nil }
-            if let directory, let url, let png {
-                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try? png.write(to: url, options: .atomic)
+        return lookupQueue.sync {
+            let result: CGImage? = lock.withLock {
+                guard !isPrivate, generation == self.generation, !cancelled.isCancelled else { return nil }
+                if let directory, let url, let png {
+                    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    if Self.fileType(directory) == .typeDirectory { try? png.write(to: url, options: .atomic) }
+                }
+                images.setObject(decoded, forKey: identity, cost: decoded.bytesPerRow * decoded.height)
+                return decoded
             }
-            images.setObject(decoded, forKey: identity, cost: decoded.bytesPerRow * decoded.height)
-            return decoded
+            if result != nil, let directory, let diskLimit {
+                trimPosters(in: directory, limit: diskLimit)
+            }
+            return result
+        }
+    }
+
+    // Called serially after the first write and every 16 writes thereafter.
+    // Keep directory enumeration and file removal outside the privacy lock.
+    private func trimPosters(in directory: URL, limit: Int) {
+        guard Self.fileType(directory) == .typeDirectory else { return }
+        guard writesUntilTrim == 0 else { writesUntilTrim -= 1; return }
+        writesUntilTrim = min(15, limit - 1)
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        let entries: [(URL, Date)] = files.compactMap { url in
+            guard Self.isPoster(url),
+                  let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true
+            else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }
+        guard entries.count > limit else { return }
+        for (url, _) in entries.sorted(by: { $0.1 > $1.1 }).dropFirst(limit) {
+            unlink(url.path)
         }
     }
 
@@ -209,43 +460,111 @@ struct HistoryPoster: View {
     let privateSession: Bool
     let width: CGFloat
     let height: CGFloat
-    @State private var picture: CGImage?
+    var spotlight = false
+    var showsProgress = true
+    @State private var loaded: (key: Artwork, image: CGImage)?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(Riviera.key) private var themed = false
+
+    private struct Artwork: Equatable {
+        let id: String
+        let revision: Int64
+        let available: Bool
+    }
 
     private struct Request: Equatable {
-        let id: String
-        let available: Bool
-        let revision: Int64
+        let artwork: Artwork
         let privateSession: Bool
     }
 
+    @ViewBuilder
+    private func display(_ image: Image, size: CGSize) -> some View {
+        if spotlight, size.width > 0, size.height > 0 {
+            // Preserve the top third on a wide, shallow canvas. Give a
+            // vertical cover its own space rather than magnifying a strip.
+            let portrait = size.height > size.width
+            // Keep the centre of the image clear of the light title wash.
+            let fraction: CGFloat = themed ? (scheme == .light ? 0.74 : 0.91) : (width > height * 2.3 ? 0.84 : 1)
+            let span = portrait ? min(width * 0.46, height * size.width / size.height) : width * fraction
+            let excess = max(0, span * size.height / size.width - height)
+            image.resizable().scaledToFill()
+                .frame(width: span, height: height, alignment: .top)
+                .offset(y: -excess / 3)
+                .clipped()
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                             .init(color: .white, location: 0.25)],
+                                     startPoint: .leading, endPoint: .trailing))
+                .frame(width: width, height: height, alignment: .trailing)
+                .background(PaletteRole.canvas.swiftUI)
+        } else {
+            image.resizable().scaledToFill()
+        }
+    }
+
     var body: some View {
+        // Remote artwork stays in the active profile's in-memory cache.
+        let library = posters.library
+        let remote = privateSession ? nil : entry.remoteId.flatMap { library?.remoteViewing($0) }
+        let illustration = remote.flatMap { library?.backdrops[$0.id] ?? library?.posters[$0.id] }
+        let artwork = Artwork(id: entry.id, revision: entry.updatedAtUnix, available: entry.isAvailable)
+        let picture = !privateSession && loaded?.key == artwork ? loaded?.image : nil
+        let edgeToEdge = spotlight && themed
+        let mask = RoundedRectangle(cornerRadius: spotlight ? (themed ? 0 : 16) : width > 85 ? 10 : 6, style: .continuous)
         Color.clear
             .frame(width: width, height: height)
             .overlay {
-                if let picture {
-                    Image(decorative: picture, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                        .opacity(entry.state == .finished ? 0.68 : 1)
+                if let illustration {
+                    display(Image(nsImage: illustration), size: illustration.size)
+                        .historyBounds("poster:\(entry.id)")
+                } else if let picture {
+                    display(Image(decorative: picture, scale: 1),
+                            size: CGSize(width: picture.width, height: picture.height))
+                        .opacity(!themed && entry.state == .finished ? 0.68 : 1)
                         .historyBounds("poster:\(entry.id)")
                 } else {
-                    LinearGradient(colors: [PaletteRole.surfaceRaised.swiftUI, PaletteRole.borderSubtle.swiftUI],
+                    LinearGradient(colors: [(themed ? Riviera.accent : Color.accentColor).opacity(0.17), Color.primary.opacity(0.06)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: entry.isAvailable ? "play.fill" : "exclamationmark.triangle")
-                        .font(.system(size: width >= 100 ? 22 : 12))
-                        .foregroundStyle(PaletteRole.textMuted.swiftUI)
+                    Image(systemName: entry.isAvailable ? (entry.hasKaraoke ? "music.mic" : "film") : "exclamationmark.triangle")
+                        .font(.system(size: spotlight ? 40 : width >= 100 ? 22 : 12, weight: .light))
+                        .foregroundStyle(.secondary)
+                        .offset(x: spotlight ? width * 0.29 : 0)
                 }
             }
             .overlay(alignment: .bottom) {
-                if entry.state == .progress { WatchedBar(fraction: entry.progress) }
+                if showsProgress && entry.state == .progress {
+                    WatchedBar(fraction: entry.progress)
+                        .historyBounds("progress:\(entry.id)")
+                        .padding(.horizontal, spotlight ? 14 : 6)
+                        .padding(.bottom, spotlight ? 7 : WatchedBar.inset)
+                        .shadow(color: .black.opacity(0.3), radius: 1)
+                }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .clipShape(mask)
+            .overlay(mask.strokeBorder(.primary.opacity(edgeToEdge ? 0 : 0.09), lineWidth: 0.5))
+            .background {
+                // Diffuse light from the same decoded still. No extra media read,
+                // no stored image and no crossfade from a previous session.
+                if spotlight, !themed, !privateSession, !reduceTransparency, let picture {
+                    Image(decorative: picture, scale: 1)
+                        .resizable()
+                        .saturation(1.6)
+                        .blur(radius: 32)
+                        .opacity(scheme == .dark ? 0.6 : 0.42)
+                        .offset(y: 7)
+                        .allowsHitTesting(false)
+                }
+            }
             .accessibilityHidden(true)
-            .task(id: Request(id: entry.id, available: entry.isAvailable, revision: entry.updatedAtUnix,
-                              privateSession: privateSession)) {
-                if !entry.isAvailable { picture = nil }
-                let resolved = await posters.image(for: entry, privateSession: privateSession)
-                if !Task.isCancelled { picture = resolved }
+            .task(id: Request(artwork: artwork, privateSession: privateSession)) {
+                if let remote {
+                    library?.posterAppeared(remote)
+                    if spotlight { library?.loadBackdrop(remote) }
+                    return
+                }
+                let resolved = await posters.displayedImage(for: entry, privateSession: privateSession)
+                guard !Task.isCancelled else { return }
+                loaded = resolved.map { (key: artwork, image: $0) }
             }
     }
 }

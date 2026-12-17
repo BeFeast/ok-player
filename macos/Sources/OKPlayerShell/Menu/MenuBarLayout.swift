@@ -187,7 +187,8 @@ enum MenuBarLayout {
                     .command("seek-back"), .command("seek-forward"), .command("frame-back"), .command("frame-forward"),
                     .command("go-to-time"), .separator,
                     .command("previous-item"), .command("next-item"), .command("chapters-up-next"), .separator,
-                    .command("playback-speed"), .command("repeat-mode"), .command("shuffle"),
+                    .command("playback-speed"), .command("speed-up"), .command("speed-down"), .separator,
+                    .command("repeat-mode"), .command("shuffle"),
                     .command("auto-advance"), .command("ab-loop"), .command("add-bookmark"), .separator,
                     .others]
         case .audio:

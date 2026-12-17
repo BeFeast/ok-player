@@ -118,6 +118,9 @@ struct VerificationOptions {
         config.dataDir = profile.appendingPathComponent("data").path
         config.configDir = profile.appendingPathComponent("config").path
         config.cacheDir = profile.appendingPathComponent("cache").path
+        if ["local-media-tools", "jellyfin-history", "unified-copies", "unified-series", "unified-libraries", "unified-folders", "unified-queue", "unified-finder", "unified-jellyfin-tools", "unified-shelf"].contains(scenarioID) {
+            config.mpvOptions.append(MpvOption(name: "ao", value: "null"))
+        }
         if scenarioID == "osc-status" {
             config.mpvOptions += [
                 MpvOption(name: "network-timeout", value: "12"),
@@ -160,6 +163,7 @@ struct VerificationScenario: Decodable {
     }
     enum Action: String, Decodable {
         case open, pause, seek, capture
+        case reviewLocalMedia = "review_local_media"
         case playTo = "play_to", playUntilHidden = "play_until_hidden", pointerReveal = "pointer_reveal"
         case enterFullscreen = "enter_fullscreen", leaveFullscreen = "leave_fullscreen"
         case checkSubtitleMenu = "check_subtitle_menu"
@@ -196,7 +200,7 @@ struct VerificationScenario: Decodable {
         case waitForChromeHide = "wait_for_chrome_hide", advancePlaylist = "advance_playlist"
         case waitForEOF = "wait_for_eof", closeMediaShortcut = "close_media_shortcut"
         case openAnother = "open_another"
-        case historyPlay = "history_play", historyArrow = "history_arrow", historyFooter = "history_footer"
+        case historyPlay = "history_play", historyArrow = "history_arrow"
         case historySearch = "history_search", historyClear = "history_clear", historyBack = "history_back"
         case historyResume = "history_resume", historyMore = "history_more", historyCompact = "history_compact"
         case welcomePrivatePrepare = "welcome_private_prepare"
@@ -485,6 +489,16 @@ final class VerifyRun {
                 else if scenario.id.hasPrefix("queue-") { try await performQueueStep(step) }
                 else if scenario.id.hasSuffix("-switcher") { try await performTrackStep(step) }
                 else if scenario.id == "welcome-return" { try await performWelcomeReturnStep(step) }
+                else if scenario.id == "unified-jellyfin-tools" { try await verifyUnifiedJellyfinTools(window) }
+                else if scenario.id == "unified-shelf" { try await verifyUnifiedShelf(window) }
+                else if scenario.id == "unified-finder" { try await verifyUnifiedFinder(window) }
+                else if scenario.id == "unified-queue" { try await verifyUnifiedQueue(window) }
+                else if scenario.id == "unified-series" { try await verifyUnifiedSeries(window) }
+                else if scenario.id == "unified-libraries" { try await verifyUnifiedLibraries(window) }
+                else if scenario.id == "unified-copies" { try await verifyUnifiedCopies(window) }
+                else if scenario.id == "unified-folders" { try await verifyUnifiedFolders(window) }
+                else if scenario.id == "jellyfin-history" { try await verifyJellyfinHistory(window) }
+                else if scenario.id == "unified-history" { try await verifyUnifiedHistory(window) }
                 else if options.isHistoryScenario { try await performHistoryStep(step) }
                 else if scenario.id == "open-direct-url" || scenario.id == "open-youtube" {
                     try await performOpenUrlStep(step)
@@ -554,6 +568,8 @@ final class VerifyRun {
 
     func perform(_ step: VerificationScenario.Step) async throws {
         switch step.action {
+        case .reviewLocalMedia:
+            try await reviewLocalMedia()
         case .open:
             let before = swaps
             app.application(NSApp, open: [options.fixture])
@@ -639,6 +655,7 @@ final class VerifyRun {
             try await Task.sleep(nanoseconds: 30_000_000)
         }
         print("OKP_VERIFY \(step)")
+        fflush(stdout)
     }
 
     /// Wait up to `timeout` seconds for `condition` without throwing if the
@@ -693,6 +710,26 @@ final class VerifyRun {
         ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
     }
 
+    static func subtitleFrame(expecting expectation: VerificationScenario.Expectation,
+                              previousBottom: CGFloat?, read: () -> VideoEvidence?) async throws -> VideoEvidence? {
+        // A seek can swap video before libmpv has updated the subtitle plane.
+        let start = ProcessInfo.processInfo.systemUptime
+        while true {
+            let frame = read()
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            if let frame, frame.videoPresent {
+                if expectation == .noCue { return frame }
+                // OSC visibility changes before mpv applies sub-pos to the same cue.
+                // Accept movement in either direction. If it never moves, report the
+                // actual frame before the OSC can auto-hide again.
+                if frame.glyphPixels > 100, let bounds = frame.glyphBounds,
+                   previousBottom != bounds.minY / 2 || elapsed >= 0.75 { return frame }
+            }
+            if elapsed >= 8 { return frame }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
     private func capture(_ name: String, expecting expectation: VerificationScenario.Expectation) async throws {
         guard let root = app.window.contentView, let video = app.video, let track = selectedExternal else {
             throw VerifyError("The selected external SRT or video view disappeared")
@@ -707,35 +744,32 @@ final class VerifyRun {
             let visible = !panel.isHidden && panel.alphaValue > (expectsVisible ? 0.99 : 0)
             return visible == expectsVisible && hit == expectsVisible && rect.height > 0
         }
-        root.layoutSubtreeIfNeeded()
-        let rect = panel.convert(panel.bounds, to: video)
-        let panelHit = app.osc.hitTest(panel.convert(CGPoint(x: panel.bounds.midX, y: panel.bounds.midY),
-                                                         to: app.osc.superview)) != nil
-        let visible = !panel.isHidden && panel.alphaValue > 0
-        guard visible == expectsVisible, panelHit == expectsVisible, rect.height > 0 else {
-            throw VerifyError("OSC visibility/hit testing disagreed with checkpoint \(name)")
-        }
-
-        let frameSwaps = swaps
         let frameWidth = Int((video.bounds.width * 2).rounded())
         let frameHeight = Int((video.bounds.height * 2).rounded())
         guard frameWidth > 0, frameHeight > 0 else {
             throw VerifyError("The 2× framebuffer has no area", blocked: true)
         }
-        var observed: VideoEvidence?
-        // A seek can swap video before libmpv has updated the subtitle plane.
-        // Wait for painted glyphs up to a bounded deadline, independent of clearance.
-        let frameDeadline = ProcessInfo.processInfo.systemUptime + 8
-        while true {
-            observed = video.videoLayer.verificationFrame(width: frameWidth, height: frameHeight)
-            if let observed, observed.videoPresent, expectation == .noCue || observed.glyphPixels > 100 { break }
-            if ProcessInfo.processInfo.systemUptime >= frameDeadline { break }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        let isReveal = name.hasSuffix("revealed-osc")
+        let previousBottom = expectation == .baseMargin ? visibleCueBottom : (isReveal ? hiddenCueBottom : nil)
+        var samples: [Int] = []
+        let observed = try await Self.subtitleFrame(expecting: expectation, previousBottom: previousBottom) {
+            let frame = video.videoLayer.verificationFrame(width: frameWidth, height: frameHeight)
+            if let y = frame?.glyphBounds?.minY { samples.append(Int(y)) }
+            return frame
         }
         guard let frame = observed, frame.videoPresent else {
             throw VerifyError("Genuine 2× libmpv capture is unavailable at \(name)", blocked: true)
         }
+        let frameSwaps = swaps
         let time = snapshot.timePos ?? -1
+        root.layoutSubtreeIfNeeded()
+        let rect = panel.convert(panel.bounds, to: video)
+        let panelHit = app.osc.hitTest(panel.convert(CGPoint(x: panel.bounds.midX, y: panel.bounds.midY),
+                                                    to: app.osc.superview)) != nil
+        let visible = !panel.isHidden && panel.alphaValue > 0
+        guard visible == expectsVisible, panelHit == expectsVisible, rect.height > 0 else {
+            throw VerifyError("OSC visibility/hit testing disagreed with checkpoint \(name)")
+        }
         let file = options.output.appendingPathComponent(name + ".png")
         let captureMode: String
         let composite: CGImage
@@ -765,6 +799,7 @@ final class VerifyRun {
             "seek_ax_label": app.osc.scrubber.accessibilityLabel() ?? "",
             "window_frame_points": dimensions(app.window.frame),
             "video_bounds_points": dimensions(video.bounds), "glyph_pixels": frame.glyphPixels,
+            "glyph_bottom_samples_pixels": samples,
             "render_scale": 2, "framebuffer_pixels": [frameWidth, frameHeight],
             "capture": captureMode, "color_space": (composite.colorSpace?.name as String?) ?? "unknown",
             "png": file.lastPathComponent,
@@ -786,7 +821,7 @@ final class VerifyRun {
             if expectation == .clearance {
                 if bottom < rect.maxY + 1 { failures.append("subtitle_clearance:\(name)") }
                 if name.hasSuffix("second-cue") { visibleCueBottom = bottom }
-                if name.hasSuffix("revealed-osc"), let hiddenCueBottom, bottom <= hiddenCueBottom + 1 {
+                if isReveal, let hiddenCueBottom, bottom <= hiddenCueBottom + 1 {
                     failures.append("subtitle_reveal_did_not_lift")
                 }
             } else {

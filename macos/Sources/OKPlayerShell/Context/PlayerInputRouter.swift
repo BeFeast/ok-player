@@ -10,6 +10,7 @@ final class PlayerInputRouter {
     var dismissQueueMenu: ((NSPoint) -> Bool)?
     var canOpenContext: ((NSEvent, NSPoint) -> Bool)?
     var protectsTextInput = true
+    var clipKey: ((Bool) -> Bool)?
     private var consumedMouseButton: NSEvent.EventType?
     private var dismissedByLeftClick = false
 
@@ -41,6 +42,10 @@ final class PlayerInputRouter {
                  UpNextKey(keyCode: event.keyCode, modifiers: event.modifierFlags) != nil) { return false }
             if focus is VolumeSliderView, ["Left", "Right", "Up", "Down"].contains(press.key) { return false }
             if focus is NSButton, press.key == "space", press.modifiers == ShortcutModifiers() { return false }
+        }
+        if !inText, (press.key == "i" || press.key == "o"), press.modifiers == ShortcutModifiers(),
+           commands.keys.match(press, includeCommand: true) == nil, let clipKey {
+            return press.isRepeat || clipKey(press.key == "i")
         }
         return commands.handle(press, includeCommand: true)
     }

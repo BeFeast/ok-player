@@ -27,6 +27,12 @@ enum ChaptersActionResult: Codable, Equatable {
     }
 }
 
+/// A timestamped, in-memory JPEG cut from a YouTube storyboard sheet.
+struct ChapterFrame: Codable, Equatable {
+    var time: Double
+    var jpeg: Data
+}
+
 struct ChapterRow: Codable, Equatable {
     var index: Int
     var time: Double

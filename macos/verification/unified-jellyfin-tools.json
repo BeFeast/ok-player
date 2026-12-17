@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "id": "unified-jellyfin-tools",
+  "fixture": "Midnight.mp4",
+  "appearances": ["light", "dark"],
+  "steps": [{"action": "open"}]
+}

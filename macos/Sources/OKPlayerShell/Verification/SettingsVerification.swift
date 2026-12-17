@@ -27,8 +27,12 @@ extension VerifyRun {
                           "single_window")
         case .settingsLegacy:
             let window = try settingsWindow()
-            checkSettings(window.shownTheme == .dark && window.themeControl.selectedSegment == -1
+            checkSettings(window.shownTheme == .dark && window.themeControl.selection == .dark
                           && settingsAppearance(window) == .darkAqua, "legacy_dark")
+            try clickTheme(.auto, in: window)
+            checkSettings(window.shownTheme == .auto, "manual_dark_setup")
+            try clickTheme(.dark, in: window)
+            checkSettings(window.shownTheme == .dark && settingsAppearance(window) == .darkAqua, "manual_dark")
         case .settingsSearch:
             try await searchSettings()
         case .settingsResize:
@@ -46,13 +50,9 @@ extension VerifyRun {
             try selectAppearancePage(window)
             if step.action == .settingsLight && options.control == "appearance_persistence_disabled" {
                 // Keep the live native effect and disconnect only the write to the shared profile.
-                app.settings.writeTheme = { selection in .success(selection == .light ? .light : .auto) }
+                app.settings.writeTheme = { selection in .success(selection) }
             }
-            window.themeControl.selectedSegment = step.action == .settingsLight ? 0 : 1
-            guard NSApp.sendAction(window.themeControl.action!, to: window.themeControl.target,
-                                   from: window.themeControl) else {
-                throw VerifyError("The Settings theme control is not connected")
-            }
+            try clickTheme(step.action == .settingsLight ? .light : .auto, in: window)
         case .settingsPlayerInput:
             try await verifySettingsPlayerInput()
         case .capture:
@@ -61,6 +61,19 @@ extension VerifyRun {
         default:
             throw VerifyError("Unsupported Settings action")
         }
+    }
+
+    private func clickTheme(_ theme: AppearanceTheme, in window: SettingsWindow) throws {
+        guard let root = window.contentView,
+              let button = window.themeControl.button(for: theme) else {
+            throw VerifyError("Missing \(theme.rawValue) theme choice")
+        }
+        root.layoutSubtreeIfNeeded()
+        let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+        guard root.hitTest(button.convert(center, to: root.superview)) === button else {
+            throw VerifyError("The \(theme.rawValue) theme choice is not clickable")
+        }
+        button.performClick(nil)
     }
 
     private func searchSettings() async throws {
@@ -159,7 +172,7 @@ extension VerifyRun {
         let isLight = expected == .settingsLight
         let wanted: NSAppearance.Name = isLight || options.appearance == "light" ? .aqua : .darkAqua
         checkSettings(window.shownTheme == (isLight ? .light : .auto)
-                      && window.themeControl.selectedSegment == (isLight ? 0 : 1) && shown == wanted, name)
+                      && window.themeControl.selection == window.shownTheme && shown == wanted, name)
         checkSettings(window.railButtons.map(\.page) == [.appearance, .playback, .subtitles, .video, .audio,
                                                         .shortcuts, .integration, .updates, .advanced]
                       && window.aboutButton.page == .about && window.selectedPage == .appearance, "rail_order")

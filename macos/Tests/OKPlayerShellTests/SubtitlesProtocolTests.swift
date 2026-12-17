@@ -14,6 +14,8 @@ final class SubtitlesProtocolTests: XCTestCase {
     }
 
     static let fixtures: Set<String> = [
+        "subtitles/command-replay-dialogue.json",
+        "subtitles/command-secondary-on-pause.json",
         "subtitles/command-select-secondary.json",
         "subtitles/command-update-settings.json",
         "subtitles/command-step-cue.json",
@@ -29,6 +31,8 @@ final class SubtitlesProtocolTests: XCTestCase {
 
     func testSubtitlesGoldenFixturesRoundTrip() throws {
         let commands: [(String, Command)] = [
+            ("subtitles/command-replay-dialogue.json", .subtitles(action: .replayDialogue)),
+            ("subtitles/command-secondary-on-pause.json", .subtitles(action: .secondaryOnPause(enabled: true))),
             ("subtitles/command-select-secondary.json", .subtitles(action: .selectSecondary(id: 2))),
             ("subtitles/command-update-settings.json", .subtitles(action: .updateSettings(
                 scale: 1.4, position: 90, style: "Classic", defaultLanguage: "ru,rus",
@@ -130,13 +134,41 @@ final class SubtitlesProtocolTests: XCTestCase {
         XCTAssertEqual(styleItem?.enabled, false)
         XCTAssertEqual(styleItem?.detail, view.presetStatus)
 
-        let scribeItem = items.first { $0.action == .attemptScribe }
-        XCTAssertEqual(scribeItem?.enabled, false)
-        XCTAssertTrue(scribeItem?.detail?.contains("SOON") == true)
+        XCTAssertEqual(items.first { $0.action == .openSubtitleServices }?.enabled, true)
+        XCTAssertEqual(items.first { $0.action == .openScenes }?.enabled, true)
+        XCTAssertEqual(items.first { $0.action == .replayDialogue }?.enabled, true)
+        XCTAssertEqual(items.first { $0.action == .secondaryOnPause(enabled: true) }?.checked, false)
+        view.secondaryOnPause = true
+        let pauseItems = TrackMenus.extendedSubtitleItems(view)
+        XCTAssertEqual(pauseItems.first { $0.action == .secondaryOnPause(enabled: false) }?.checked, true)
+    }
 
-        let onlineItem = items.first { $0.action == .attemptOnlineSearch }
-        XCTAssertEqual(onlineItem?.enabled, false)
-        XCTAssertTrue(onlineItem?.detail?.contains("SOON") == true)
+    func testDialogueControlsRouteActionsAndOfferReplayWithSubtitlesOff() {
+        _ = NSApplication.shared
+        let controls = TrackControls()
+        var view = SubtitleSettingsView.default
+        view.hasMedia = true
+        controls.querySubtitles = { view }
+        var commands: [Command] = []
+        controls.dispatch = { command in
+            commands.append(command)
+            return .subtitles(result: .done(message: "Replay", settings: view))
+        }
+        var windows: [String] = []
+        controls.openScenes = { windows.append("scenes") }
+        controls.openSubtitleServices = { windows.append("services") }
+        let item = controls.menuItems(.subtitle).first { $0.title == "What Did They Say?" }
+        XCTAssertEqual(item?.keyEquivalent, "r")
+        XCTAssertEqual(item?.keyEquivalentModifierMask, [.command, .option])
+        XCTAssertEqual(item?.isEnabled, true)
+        controls.choose(.replayDialogue)
+        controls.choose(.secondaryOnPause(enabled: true))
+        controls.choose(.openScenes)
+        controls.choose(.openSubtitleServices)
+        XCTAssertEqual(commands, [.subtitles(action: .replayDialogue), .subtitles(action: .secondaryOnPause(enabled: true))])
+        XCTAssertEqual(windows, ["scenes", "services"])
+        view.hasMedia = false
+        XCTAssertEqual(controls.menuItems(.subtitle).first { $0.title == "What Did They Say?" }?.isEnabled, false)
     }
 
     func testSubtitlesSettingsPaneEmitsScopedPatchesAndEnforcesSecondaryExclusion() {
@@ -163,8 +195,11 @@ final class SubtitlesProtocolTests: XCTestCase {
 
         XCTAssertEqual(pane.secondaryPopUp.item(at: 1)?.isEnabled, false, "primary row in secondary popup must be disabled")
         XCTAssertEqual(pane.secondaryPopUp.item(at: 2)?.isEnabled, true)
-        XCTAssertFalse(pane.scribeButton.isEnabled)
-        XCTAssertFalse(pane.onlineButton.isEnabled)
+        var serviceRequests = 0
+        pane.onOpenSubtitleServices = { serviceRequests += 1 }
+        XCTAssertTrue(pane.servicesButton.isEnabled)
+        pane.servicesButton.performClick(nil)
+        XCTAssertEqual(serviceRequests, 1)
 
         pane.sizeControl.selectedSegment = 2
         _ = NSApp.sendAction(pane.sizeControl.action!, to: pane.sizeControl.target, from: pane.sizeControl)

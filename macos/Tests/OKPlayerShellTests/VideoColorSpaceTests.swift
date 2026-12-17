@@ -6,6 +6,19 @@ import XCTest
 /// and gamma-encodes libmpv's already encoded output a second time (128 grey on
 /// screen as 188, measured against QuickTime on the same display).
 final class VideoColorSpaceTests: XCTestCase {
+    func testRestoringVisibilityCannotExposeTheLastClosedMovie() throws {
+        _ = NSApplication.shared
+        let video = VideoView(surface: try XCTUnwrap(GLSurface.make()))
+        defer { video.shutdown() }
+        video.hasVideo = true
+        video.hasVideo = false
+        video.videoLayer.isHidden = false
+        video.hasVideo = false
+        XCTAssertTrue(video.videoLayer.isHidden)
+        video.hasVideo = true
+        XCTAssertFalse(video.videoLayer.isHidden)
+    }
+
     func testTheVideoLayerTagsItsFramesAsSRGBWhateverItsPixelFormat() throws {
         _ = NSApplication.shared
         let surface = try XCTUnwrap(GLSurface.make(), "no OpenGL pixel format for the video view")

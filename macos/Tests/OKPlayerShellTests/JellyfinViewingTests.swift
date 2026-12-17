@@ -1,0 +1,759 @@
+import XCTest
+@testable import OKPlayerShell
+
+final class JellyfinViewingTests: XCTestCase {
+    private let profile = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent(UUID().uuidString)
+
+    private func movie() -> JellyfinTitle {
+        JellyfinTitle(id: "film", title: "The Sea", kind: "Movie", series: nil, overview: nil, year: 2026,
+                      season: nil, episode: nil, duration: 7200, position: 3120, progress: 0.43, artwork: false,
+                      lastPlayed: 1_780_000_000, remoteID: String(repeating: "a", count: 64), previewFrom: 180)
+    }
+
+    private func session(_ handler: @escaping JellyfinLibrary.Send) -> JellyfinLibrary {
+        let library = JellyfinLibrary { [profile] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                if request["private_session"] as? Bool == true {
+                    XCTAssertNil(request["viewing"])
+                    reply(JellyfinReply())
+                } else {
+                    let config = request["viewing"] as? [String: Any]
+                    XCTAssertEqual(config?["directory"] as? String, profile.path)
+                    reply(JellyfinReply(viewing: true, writable: true, sync: false))
+                }
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            default: handler(request, reply)
+            }
+        }
+        library.configureHistory(directory: profile)
+        library.connect(password: "fixture")
+        return library
+    }
+
+    func testHomeMovesToTheLatestSavedTitleAndUpdatesAgainWhenReturningWithSyncOff() throws {
+        let old = #"{"id":"old","title":"Earlier","kind":"Movie","duration":7200,"position":900,"progress":0.125,"artwork":false}"#
+        let new = #"{"id":"new","title":"Later","kind":"Movie","duration":3600,"position":720,"progress":0.2,"artwork":false,"backdrop":true}"#
+        let initial = try JSONDecoder().decode(JellyfinReply.self, from: Data(
+            #"{"items":[\#(old)],"home":{"continuing":[\#(old)],"recent":[\#(new)]}}"#.utf8))
+        let updated = try JSONDecoder().decode(JellyfinReply.self, from: Data(
+            #"{"items":[\#(new),\#(old)],"home":{"continuing":[\#(new),\#(old)],"recent":[]}}"#.utf8))
+        let arrival = try JSONDecoder().decode(JellyfinTitle.self, from: Data(new.utf8))
+        let source = MediaSource(kind: .url, location: "okpjellyfin://test/Jellyfin.mkv")
+        var current = initial
+        var backdrops: [String] = []
+        var logins = 0
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": logins += 1; reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, writable: true, sync: false))
+            case "resume": reply(JellyfinReply(items: initial.items))
+            case "recent": reply(JellyfinReply(items: [arrival]))
+            case "history": reply(current)
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { current = updated }
+                reply(JellyfinReply(saved: true))
+            case "backdrop": backdrops.append(request["id"] as? String ?? ""); reply(JellyfinReply())
+            case "clearviewing": reply(initial)
+            default: XCTFail("Unexpected request")
+            }
+        }
+        library.configureHistory(directory: profile)
+        library.connect(password: "fixture")
+        XCTAssertFalse(library.syncEnabled)
+        XCTAssertEqual(library.items.first?.id, "old")
+        library.selection = arrival
+        library.play(arrival) { _, _ in }
+        library.dismiss()
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 720, duration: 3600),
+                                privateSession: false)
+        library.observePlayback(SessionSnapshot(status: .idle), privateSession: false)
+        XCTAssertEqual(library.items.map(\.id), ["new", "old"])
+        XCTAssertEqual(library.continuing.first?.localStart, 720)
+        XCTAssertTrue(library.recent.isEmpty)
+        XCTAssertEqual(backdrops, ["new"])
+        // A newer viewing in another client changes the ordering on return.
+        current = initial
+        library.show(.home)
+        XCTAssertEqual(library.items.map(\.id), ["old", "new"])
+        XCTAssertEqual(library.recent, [arrival])
+        current = updated
+        // A saved checkpoint while the player is in the corner also
+        // refreshes Home, without closing the active stream or reloading it.
+        library.libraryVisible = { true }
+        library.selection = arrival
+        library.play(arrival) { _, _ in }
+        library.dismiss()
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 720, duration: 3600),
+                                privateSession: false)
+        XCTAssertEqual(library.items.first?.id, "new")
+        library.clearViewingHistory()
+        XCTAssertEqual(library.continuing.map(\.id), ["old"])
+        XCTAssertEqual(library.recent, [arrival])
+        XCTAssertEqual(logins, 1)
+        XCTAssertFalse(library.syncEnabled)
+    }
+
+    func testRevisitingHomePicksUpDismissalsWithoutChangingTheViewingOrSync() {
+        let title = movie()
+        let data = profile.appendingPathComponent("data")
+        var hidden = false
+        let library = JellyfinLibrary { [profile] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                if request["private_session"] as? Bool == true {
+                    XCTAssertNil(request["viewing"])
+                    reply(JellyfinReply())
+                } else {
+                    let config = request["viewing"] as? [String: Any]
+                    XCTAssertEqual(config?["directory"] as? String, profile.path)
+                    XCTAssertEqual(config?["data_directory"] as? String, data.path)
+                    reply(JellyfinReply(viewing: true, writable: true, sync: false))
+                }
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "history":
+                let home = JellyfinHome(continuing: hidden ? [] : [title], recent: [])
+                reply(JellyfinReply(items: [title], home: home))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        library.configureHistory(directory: profile, dataDirectory: data)
+        library.connect(password: "fixture")
+        XCTAssertEqual(library.items, [title])
+        hidden = true
+        library.revisitHome()
+        XCTAssertTrue(library.items.isEmpty)
+        XCTAssertEqual(library.viewingHistory, [title])
+        XCTAssertFalse(library.syncEnabled)
+        hidden = false
+        library.revisitHome()
+        XCTAssertEqual(library.items, [title])
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+    }
+
+    func testContinueRemovalUsesTheExactHistoryEventAndUndoReprojectsWithoutFetchingHistory() throws {
+        let series = String(repeating: "c", count: 64)
+        var episode = JellyfinTitle(id: "episode", title: "Arrival", kind: "Episode", series: "Island",
+                                    overview: nil, year: nil, season: 1, episode: 2, duration: 1200,
+                                    position: 240, progress: 0.2, artwork: false, lastPlayed: 1_790_000_000,
+                                    remoteID: String(repeating: "b", count: 64), seriesID: series)
+        var card = episode
+        card.remoteID = nil
+        card.seriesID = nil
+        let other = movie()
+        var reads = 0
+        var edits: [HistoryAction] = []
+        var changes = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history":
+                reads += 1
+                reply(JellyfinReply(items: [other, episode], home: JellyfinHome(continuing: [card, other], recent: [])))
+            case "home":
+                reply(JellyfinReply(home: JellyfinHome(continuing: edits.count == 1 ? [other] : [card, other], recent: [])))
+            default: XCTFail("Unexpected network request")
+            }
+        }
+        library.editViewingHistory = { edits.append($0); return .history(result: .done) }
+        library.viewingChanged = { changes += 1 }
+        let original = card
+        let target = try XCTUnwrap(library.removalTarget(card))
+        library.removeFromContinue(card, target: target)
+        XCTAssertEqual(library.items, [other])
+        XCTAssertEqual(library.viewingHistory, [other, episode])
+        XCTAssertNil(library.removalTarget(original))
+        let undo = try XCTUnwrap(library.continueRemoval)
+        library.undoContinueRemoval(undo)
+        XCTAssertEqual(library.items.first, card)
+        XCTAssertNil(library.continueRemoval)
+        XCTAssertEqual(changes, 2)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(edits, [.setRemoteHidden(id: series, updatedAtUnix: 1_790_000_000, fromHistory: false, hidden: true),
+                               .setRemoteHidden(id: series, updatedAtUnix: 1_790_000_000, fromHistory: false, hidden: false)])
+        episode.lastPlayed = 1_790_000_020
+        card.lastPlayed = episode.lastPlayed
+        library.refreshViewingHistory()
+        library.removeFromContinue(original, target: target)
+        library.undoContinueRemoval(undo)
+        XCTAssertEqual(edits.count, 2)
+        XCTAssertEqual(library.items.first, card)
+    }
+
+    func testResumeOnlyRemovalSurvivesFailedHistoryAndLateActionsCannotCrossPrivacyBoundary() throws {
+        let key = String(repeating: "d", count: 64)
+        let row = #"{"id":"film","title":"The Sea","kind":"Movie","duration":100,"position":20,"progress":0.2,"artwork":false,"dismissalKey":"\#(key)","dismissalDate":1}"#
+        let item = try JSONDecoder().decode(JellyfinTitle.self, from: Data(row.utf8))
+        var edits: [HistoryAction] = []
+        var delayed: ((JellyfinReply) -> Void)?
+        var unavailable = true
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, writable: true))
+            case "resume", "recent":
+                let items = request["action"] as? String == "resume" ? [item] : []
+                reply(JellyfinReply(items: items))
+            case "history": reply(unavailable ? JellyfinReply(error: "Offline") : JellyfinReply(items: []))
+            case "home": delayed = reply
+            default: XCTFail("Unexpected request")
+            }
+        }
+        library.configureHistory(directory: profile)
+        library.editViewingHistory = { edits.append($0); return .history(result: .done) }
+        library.connect(password: "fixture")
+        XCTAssertEqual(library.viewingProblem, "Offline")
+        unavailable = false
+        library.refreshViewingHistory()
+        XCTAssertNil(library.viewingProblem)
+        let target = try XCTUnwrap(library.removalTarget(item))
+        library.removeFromContinue(item, target: target)
+        let undo = try XCTUnwrap(library.continueRemoval)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        XCTAssertNil(library.continueRemoval)
+        XCTAssertNil(library.removalTarget(item))
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        delayed?(JellyfinReply(home: JellyfinHome(continuing: [], recent: [])))
+        library.undoContinueRemoval(undo)
+        library.removeFromContinue(item, target: target)
+        XCTAssertEqual(library.items, [item])
+        XCTAssertEqual(edits, [.setRemoteHidden(id: key, updatedAtUnix: 1, fromHistory: false, hidden: true)])
+    }
+
+    func testHomeDetailsUseTheCurrentViewingRouteWithoutStartingPlayback() throws {
+        let film = movie()
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [film]))
+            case "logout": reply(JellyfinReply())
+            default: XCTFail("Opening details must not start playback")
+            }
+        }
+        var entry = try HistoryFixtures.localEntry()
+        entry.remoteId = try XCTUnwrap(film.remoteID)
+        let history = RecordingHistorySession()
+        history.answer = { _ in .history(result: .welcomeShelf(privateSession: false, entries: [entry])) }
+        let model = ContinueWatchingModel(session: history.link) { _, _ in XCTFail("Unexpected media open") }
+        var visits = 0
+        model.onOpenLibrary = { visits += 1 }
+        model.refresh()
+        XCTAssertNil(library.selection)
+        model.showDetails(entry, in: library)
+        XCTAssertEqual(visits, 1)
+        XCTAssertEqual(library.selection, film)
+        library.signOut()
+        model.showDetails(entry, in: library)
+        XCTAssertEqual(visits, 1)
+        XCTAssertNil(library.selection)
+        library.connect(password: "fixture")
+        history.answer = { _ in .history(result: .welcomeShelf(privateSession: true, entries: [])) }
+        model.refresh()
+        model.showDetails(entry, in: library)
+        model.onBrowseLibrary()
+        XCTAssertEqual(visits, 1)
+        XCTAssertNil(library.selection)
+    }
+
+    func testServerHistoryKeepsStableRouteAndLateRowsDoNotCrossAccounts() throws {
+        let title = movie()
+        var deliver: ((JellyfinReply) -> Void)?
+        let library = session { request, reply in
+            if request["action"] as? String == "history" { deliver = reply }
+        }
+        deliver?(JellyfinReply(items: [title]))
+        let candidate = try XCTUnwrap(library.historyCandidates.first)
+        XCTAssertEqual(candidate.title, title.title)
+        XCTAssertEqual(candidate.position, 3120)
+        XCTAssertEqual(candidate.previewFrom, 180)
+        XCTAssertEqual(candidate.category, .movie)
+        XCTAssertNil(candidate.device)
+        XCTAssertEqual(library.remoteViewing(candidate.id), title)
+        library.refreshViewingHistory()
+        let late = deliver
+        let epoch = library.consentEpoch
+        library.signOut()
+        library.connect(password: "fixture")
+        late?(JellyfinReply(items: [title]))
+        XCTAssertTrue(library.historyCandidates.isEmpty)
+        XCTAssertNil(library.remoteViewing(candidate.id))
+        library.setSyncEnabled(true, for: epoch)
+        XCTAssertFalse(library.changingConsent)
+        XCTAssertFalse(library.syncEnabled)
+    }
+
+    func testInvalidationObserversSeeTheAccountBoundaryBeforeDismissingSearch() {
+        let title = movie()
+        var pendingLookup: ((JellyfinReply) -> Void)?
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "lookup": pendingLookup = reply
+            default: break
+            }
+        }
+        var boundaries: [String] = []
+        library.viewingChanged = { [weak library] in
+            guard let library, library.viewingHistory.isEmpty else { return }
+            XCTAssertTrue(library.items.isEmpty)
+            XCTAssertNil(library.selection)
+            if library.user == nil { boundaries.append("logout") }
+            else if library.applyingVisibility { boundaries.append("visibility") }
+            else { XCTFail("Old search results could still be visible") }
+        }
+        library.selectViewing(title)
+        library.searchCatalogue("The Sea") { _ in XCTFail("Stale search result") }
+        library.setShowAdult(true)
+        pendingLookup?(JellyfinReply(items: [title]))
+        library.selectViewing(title)
+        library.signOut()
+        XCTAssertEqual(boundaries, ["visibility", "logout"])
+    }
+
+    func testLateHistoryArtworkTasksCannotRequestImagesFromTheGuestCatalogue() {
+        let item = JellyfinTitle(id: "visible", title: "Sea", kind: "Movie", series: nil, overview: nil,
+                                 year: 2026, season: nil, episode: nil, duration: 7200, position: 55,
+                                 progress: 0.01, artwork: true, backdrop: true, lastPlayed: 1_780_000_000,
+                                 remoteID: String(repeating: "b", count: 64))
+        var actions: [String] = []
+        let library = session { request, reply in
+            let action = request["action"] as? String ?? ""
+            if action == "history" { reply(JellyfinReply(items: [item])) }
+            else { actions.append(action) }
+        }
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        library.posterAppeared(item)
+        library.loadBackdrop(item)
+        XCTAssertTrue(actions.isEmpty)
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        library.posterAppeared(item)
+        library.loadBackdrop(item)
+        XCTAssertEqual(actions, ["artworks", "backdrop"])
+    }
+
+    func testEOFRefreshesTheMountedMovieCardWithoutChangingTheYearScopeOrOrder() {
+        let film = movie()
+        let second = JellyfinTitle(id: "other", title: "Sky", kind: "Movie", series: nil, overview: nil, year: 2026,
+                                   season: nil, episode: nil, duration: 7200, position: 12, progress: 0.002, artwork: false)
+        var watched = film
+        watched.played = true
+        watched.lastPlayed = 1_790_000_000
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var finished = false
+        var pages = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [finished ? watched : film]))
+            case "movies":
+                pages += 1
+                let page = JellyfinPage(offset: 0, first: 1, last: 2, total: 2, previous: nil, next: nil)
+                reply(JellyfinReply(items: [second, film], page: page))
+            case "discover":
+                let scoped = request["filter"] as? String == "started"
+                let items = finished ? (scoped ? [second] : [watched, second]) : [second, film]
+                reply(JellyfinReply(items: items, years: [2026]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                finished = request["finished"] as? Bool == true
+                reply(JellyfinReply(saved: true))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        library.show(.movies)
+        library.selectYear(2026)
+        library.selectOrder(.shortest)
+        library.selectScope(.started)
+        library.selection = film
+        library.play(film) { _, _ in }
+        library.dismiss()
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 7199, duration: 7200),
+                                privateSession: false)
+        library.observePlayback(SessionSnapshot(status: .ended, source: source, timePos: 7200,
+                                                duration: 7200, endReason: .eof), privateSession: false)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(library.year, 2026)
+        XCTAssertEqual(library.scope, .started)
+        XCTAssertEqual(library.order, .shortest)
+        XCTAssertEqual(library.items.map(\.id), ["other", "film"])
+        XCTAssertEqual(library.items.last?.played, true)
+        library.project()
+        XCTAssertEqual(library.items.map(\.id), ["other"])
+        XCTAssertEqual(pages, 1)
+    }
+
+    func testFitIdentityTracksTheCurrentJellyfinEditionAcrossNewStreamGrants() throws {
+        let title = movie()
+        var sequence = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play":
+                sequence += 1
+                reply(JellyfinReply(stream: "okpjellyfin://route-\(sequence)/movie"))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        var routes: [MediaSource] = []
+        library.resumeViewing(title) { source, _ in routes.append(source) }
+        let first = try XCTUnwrap(routes.first)
+        let identity = try XCTUnwrap(library.playbackEdition(for: first))
+        library.resumeViewing(title) { source, _ in routes.append(source) }
+        let second = try XCTUnwrap(routes.last)
+        XCTAssertNotEqual(first, second)
+        XCTAssertNil(library.playbackEdition(for: first))
+        XCTAssertEqual(library.playbackEdition(for: second), identity)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        XCTAssertNil(library.playbackEdition(for: second))
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        library.resumeViewing(title) { source, _ in routes.append(source) }
+        let third = try XCTUnwrap(routes.last)
+        let newProfile = try XCTUnwrap(library.playbackEdition(for: third))
+        XCTAssertNotEqual(newProfile, identity)
+    }
+
+    func testPlaybackUsesVerifiedPointEmitsFinalSampleAndPrivacyDisarmsOldReader() throws {
+        let title = movie()
+        let stream = "okpjellyfin://key/Jellyfin.mkv"
+        var observations: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: stream, canResume: true, resumeAt: 3160, previewFrom: 175))
+            case "observe": observations.append(request); reply(JellyfinReply(saved: true))
+            default: XCTFail("Unexpected action")
+            }
+        }
+        var starts: [Double] = []
+        library.resumeViewing(title) { _, position in starts.append(position) }
+        library.resumeViewing(title, preview: true) { _, position in starts.append(position) }
+        XCTAssertEqual(starts, [3160, 175])
+        let running = SessionSnapshot(status: .playing, source: MediaSource(kind: .url, location: stream),
+                                      timePos: 180, duration: 7200)
+        library.observePlayback(running, privateSession: false)
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        XCTAssertEqual(observations.compactMap { $0["stopped"] as? Bool }, [false, true])
+        library.observePlayback(running, privateSession: true)
+        XCTAssertTrue(library.viewingHistory.isEmpty)
+        XCTAssertTrue(library.historyCandidates.isEmpty)
+        XCTAssertFalse(library.canChangeSync)
+        library.resumeViewing(title) { _, _ in XCTFail("A guest cannot resume from history") }
+        library.observePlayback(running, privateSession: false)
+        XCTAssertEqual(observations.count, 2)
+    }
+
+    func testQuitFlushesTheLastReadingOnceAndWaitsForTheFinalReplyOnMain() throws {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var stops: [[String: Any]] = []
+        var finish: ((JellyfinReply) -> Void)?
+        var historyReads = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": historyReads += 1; reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { stops.append(request); finish = reply }
+                else { reply(JellyfinReply()) }
+            default: XCTFail("Unexpected request")
+            }
+        }
+        XCTAssertFalse(library.flushViewingBeforeQuit { XCTFail("No playback") })
+        library.resumeViewing(title) { _, _ in }
+        for time in [3121.0, 3121.5] {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: time, duration: 7200),
+                                    privateSession: false)
+        }
+        let done = expectation(description: "Final store and reporting completed")
+        done.expectedFulfillmentCount = 2
+        var completed = 0
+        for _ in 0..<2 {
+            XCTAssertTrue(library.flushViewingBeforeQuit {
+                XCTAssertTrue(Thread.isMainThread)
+                completed += 1
+                done.fulfill()
+            })
+        }
+        XCTAssertEqual(completed, 0)
+        XCTAssertEqual(stops.count, 1)
+        XCTAssertEqual(stops.first?["position"] as? Double, 3121.5)
+        XCTAssertEqual(stops.first?["finished"] as? Bool, false)
+        let respond = try XCTUnwrap(finish)
+        respond(JellyfinReply(saved: true, reported: true))
+        wait(for: [done], timeout: 2)
+        XCTAssertFalse(library.flushViewingBeforeQuit { XCTFail("Already saved") })
+        XCTAssertEqual(historyReads, 1)
+    }
+
+    func testQuitWaitsForAnExistingStopWithoutRefreshingAnInvalidatedProfile() throws {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var finish: ((JellyfinReply) -> Void)?
+        var stops = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { stops += 1; finish = reply }
+                else { reply(JellyfinReply()) }
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 3121, duration: 7200),
+                                privateSession: false)
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        let done = expectation(description: "Stop callback delivered")
+        XCTAssertTrue(library.flushViewingBeforeQuit { done.fulfill() })
+        XCTAssertEqual(stops, 1)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        XCTAssertFalse(library.flushViewingBeforeQuit { XCTFail("Private session") })
+        let respond = try XCTUnwrap(finish)
+        respond(JellyfinReply(error: "Stale error"))
+        wait(for: [done], timeout: 2)
+        XCTAssertNil(library.viewingProblem)
+        XCTAssertTrue(library.historyCandidates.isEmpty)
+    }
+
+    func testLookupLeavesFiltersAloneAndQueueHasNoStoredStream() {
+        let title = movie()
+        var actions: [String] = []
+        let library = session { request, reply in
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "history": reply(JellyfinReply(items: []))
+            case "lookup": reply(JellyfinReply(items: [title]))
+            case "enqueue":
+                XCTAssertEqual(request["id"] as? String, title.id)
+                XCTAssertNil(request["stream"])
+                reply(JellyfinReply(queued: [title]))
+            case "playqueued": reply(JellyfinReply(stream: "okpjellyfin://fresh/Jellyfin.mkv", resumeAt: 3280, queued: []))
+            default: break
+            }
+        }
+        library.genre = "Drama"
+        library.query = "Local search"
+        library.searchCatalogue("The Sea") { items in
+            XCTAssertEqual(items, [title])
+            library.queueNext(title)
+        }
+        XCTAssertEqual(library.genre, "Drama")
+        XCTAssertEqual(library.query, "Local search")
+        XCTAssertEqual(library.queued, [title])
+        XCTAssertFalse(actions.contains("playqueued"))
+        var start: Double?
+        XCTAssertTrue(library.playQueued(ready: { _, time in start = time }, unavailable: { XCTFail() }))
+        XCTAssertEqual(start, 3280)
+        XCTAssertTrue(library.queued.isEmpty)
+        XCTAssertFalse(library.playQueued(ready: { _, _ in XCTFail() }, unavailable: { XCTFail() }))
+        library.queueNext(title)
+        library.signOut()
+        XCTAssertTrue(library.queued.isEmpty)
+    }
+}
+
+extension JellyfinViewingTests {
+    func testVerifiedCopyUsesChosenFileAndCancelsWhenPrivacyChanges() {
+        let item = movie()
+        let file = profile.appendingPathComponent("selected.mkv")
+        var finish: ((JellyfinReply) -> Void)?
+        var localSamples = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [item]))
+            case "details":
+                let page = MovieDetails(key: "id", director: nil, certificate: nil, community: nil, critic: nil,
+                                        links: [], cast: [], crew: [], chapters: [])
+                reply(JellyfinReply(details: page, multiple: false,
+                                    versions: [JellyfinVersion(id: "cut", label: "MKV", revision: "edition")]))
+            case "verify":
+                XCTAssertEqual(request["path"] as? String, file.path)
+                XCTAssertEqual(request["report"] as? Bool, false)
+                XCTAssertEqual(request["revision"] as? String, "edition")
+                reply(JellyfinReply(ticket: "ticket", checked: 0, total: 4))
+            case "compare": finish = reply
+            case "observe":
+                XCTAssertEqual(request["stream"] as? String, "okpverified://proof")
+                XCTAssertNil(request["path"])
+                localSamples += 1
+                reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.selectViewing(item)
+        library.loadDetails(item)
+        var opened: MediaSource?
+        library.verifyLocal(file, for: item, report: true) { source, start in
+            opened = source
+            XCTAssertEqual(start, 3120)
+        }
+        finish?(JellyfinReply(stream: "okpverified://proof", resumeAt: 3120, identical: true))
+        XCTAssertEqual(opened, MediaSource(kind: .local, location: file.path))
+        library.observePlayback(SessionSnapshot(status: .playing, source: opened, timePos: 3130, duration: 7200),
+                                privateSession: false)
+        XCTAssertEqual(localSamples, 1)
+        library.verifyLocal(file, for: item, report: false) { _, _ in XCTFail("Stale result") }
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        finish?(JellyfinReply(stream: "okpverified://late", resumeAt: 3120, identical: true))
+        XCTAssertNil(library.comparisonProgress)
+        XCTAssertEqual(localSamples, 1)
+        XCTAssertFalse(library.canChangeSync)
+    }
+
+    func testNextEpisodeDoesNotAutoplayAndAnUnrelatedOpenCancelsIt() {
+        let episode = { (n: Int) in
+            JellyfinTitle(id: String(n), title: "Episode \(n)", kind: "Episode", series: "Train",
+                          overview: nil, year: nil, season: 1, episode: n, duration: 1500,
+                          position: n == 4 ? 810 : 0, progress: 0, artwork: false,
+                          lastPlayed: 12345, remoteID: String(repeating: String(n), count: 64), nextEpisode: n == 5)
+        }
+        var plays = 0
+        let source = MediaSource(kind: .url, location: "okpjellyfin://episode/movie.mp4")
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [episode(4)]))
+            case "play":
+                plays += 1
+                reply(JellyfinReply(stream: source.location, canResume: true))
+            case "following": reply(JellyfinReply(items: [episode(5)]))
+            default: break
+            }
+        }
+        library.resumeViewing(episode(4)) { _, _ in }
+        library.offerNextEpisode(for: SessionSnapshot(status: .ended, source: source, endReason: .eof))
+        XCTAssertEqual(library.nextEpisode, episode(5))
+        XCTAssertEqual(plays, 1)
+        library.observePlayback(SessionSnapshot(status: .opening, source: MediaSource(kind: .local, location: "clip")),
+                                privateSession: false)
+        XCTAssertNil(library.nextEpisode)
+        XCTAssertEqual(plays, 1)
+    }
+}
+
+extension JellyfinViewingTests {
+    func testLocalRelaunchCannotLosePendingOrConfirmedServerQueueEdits() throws {
+        let title = movie()
+        var enqueue: ((JellyfinReply) -> Void)?
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "enqueue": enqueue = reply
+            case "unqueue": reply(JellyfinReply(queued: []))
+            default: break
+            }
+        }
+        XCTAssertTrue(library.viewingHistory.contains(title))
+        XCTAssertTrue(library.primaryQueueIsComplete)
+        library.queueNext(title)
+        XCTAssertFalse(library.primaryQueueIsComplete)
+        let finish = try XCTUnwrap(enqueue)
+        finish(JellyfinReply(queued: [title]))
+        XCTAssertFalse(library.primaryQueueIsComplete)
+        library.unqueue(title)
+        XCTAssertTrue(library.primaryQueueIsComplete)
+    }
+
+    func testRefreshDoesNotForgetQueuedTitlesOrCurrentPlaybackOrPendingStop() throws {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var enqueue: ((JellyfinReply) -> Void)?
+        var stop: ((JellyfinReply) -> Void)?
+        var samples: [Double] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "enqueue": enqueue = reply
+            case "unqueue": reply(JellyfinReply(queued: []))
+            case "observe":
+                samples.append(request["position"] as? Double ?? -1)
+                if request["stopped"] as? Bool == true { stop = reply }
+                else { reply(JellyfinReply()) }
+            default: break
+            }
+        }
+        library.queueNext(title)
+        let epoch = library.consentEpoch
+        library.refresh()
+        enqueue?(JellyfinReply(queued: [title]))
+        library.refresh()
+        XCTAssertEqual(library.queued, [title])
+        library.unqueue(title)
+        library.resumeViewing(title) { _, _ in }
+        library.refresh()
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 3121, duration: 7200),
+                                privateSession: false)
+        library.refresh()
+        library.observePlayback(SessionSnapshot(status: .ended, source: source, timePos: 3130, duration: 7200),
+                                privateSession: false)
+        library.refresh()
+        XCTAssertEqual(samples, [3121, 3130])
+        XCTAssertEqual(epoch, library.consentEpoch)
+        try XCTUnwrap(stop)(JellyfinReply(saved: true))
+        library.refresh()
+        XCTAssertNotEqual(epoch, library.consentEpoch)
+    }
+}
+
+extension JellyfinViewingTests {
+    func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var stops: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { stops.append(request) }
+                reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 3150, duration: 7200),
+                                privateSession: false)
+        let failure = EventBatch(schemaVersion: 1, events: [
+            .error(kind: .loadFailed, message: "Unavailable decoder", requestId: nil),
+        ])
+        let end = SessionSnapshot(status: .ended, source: source, timePos: 7200, duration: 7200, endReason: .eof)
+        library.observePlayback(end, privateSession: false, batch: failure)
+        library.observePlayback(end, privateSession: false)
+        XCTAssertEqual(stops.count, 1)
+        XCTAssertEqual(stops.first?["finished"] as? Bool, false)
+        XCTAssertEqual(stops.first?["position"] as? Double, 3150)
+    }
+
+    func testFailedRevokeRemainsVisibleAndRetriableWithoutEnablingSync() {
+        var requests: [Bool] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: []))
+            case "consent":
+                requests.append(request["enabled"] as? Bool == true)
+                switch requests.count {
+                case 1: reply(JellyfinReply(sync: true))
+                case 2: reply(JellyfinReply(error: "Could not save"))
+                default: reply(JellyfinReply(sync: false))
+                }
+            default: break
+            }
+        }
+        let epoch = library.consentEpoch
+        library.setSyncEnabled(true, for: epoch)
+        XCTAssertTrue(library.syncEnabled)
+        library.setSyncEnabled(false, for: epoch)
+        XCTAssertFalse(library.syncEnabled)
+        XCTAssertTrue(library.revokePending)
+        XCTAssertNotNil(library.problem)
+        library.setSyncEnabled(true, for: epoch)
+        library.setSyncEnabled(false, for: epoch)
+        XCTAssertEqual(requests, [true, false, false])
+        XCTAssertFalse(library.syncEnabled)
+        XCTAssertFalse(library.revokePending)
+        XCTAssertNil(library.problem)
+    }
+}

@@ -1,12 +1,11 @@
 import AppKit
 
-/// The GTK side panel uses the same translucent paper over the video in both themes.
+/// Shared by the two lists, whether the panel is above video or in the music window.
 enum UpNextMaterial {
-    static let paper = NSColor.fromSRGB(0xF4F4F4).withAlphaComponent(0.96)
-    static let ink = NSColor.black.withAlphaComponent(0.78)
-    static let muted = NSColor.black.withAlphaComponent(0.45)
-    static let accent = NSColor.fromSRGB(PaletteRole.accent.srgb.light)
-    static let link = NSColor.fromSRGB(PaletteRole.link.srgb.light)
+    static let ink = NSColor.labelColor
+    static let muted = NSColor.secondaryLabelColor
+    static let accent = Riviera.enabled ? PaletteRole.accent.color : NSColor.controlAccentColor
+    static let link = PaletteRole.link.color
 
     static func tint(_ opacity: CGFloat) -> NSColor { accent.withAlphaComponent(opacity) }
 
@@ -20,18 +19,27 @@ enum UpNextMaterial {
         return label
     }
 
-    static func symbol(_ name: String, size: CGFloat = 13) -> NSImage? {
-        NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .semibold))
+    static func title(_ text: String = "", weight: NSFont.Weight = .regular) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 13, weight: weight)
+        label.textColor = ink
+        label.maximumNumberOfLines = 2
+        label.cell?.truncatesLastVisibleLine = true
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
     }
 
-    static func dots(columns: Int) -> NSImage {
+    static func symbol(_ name: String, size: CGFloat = 13) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .medium))
+    }
+
+    static func dragHandle() -> NSImage {
         let size = NSSize(width: 12, height: 15)
         let image = NSImage(size: size, flipped: false) { bounds in
             NSColor.black.setFill()
-            for column in 0..<columns {
-                let offset = CGFloat(column) - CGFloat(columns - 1) / 2
-                let x = bounds.midX + offset * 4
+            for offset: CGFloat in [-2, 2] {
+                let x = bounds.midX + offset
                 for row in -1...1 {
                     let y = bounds.midY + CGFloat(row) * 5
                     NSBezierPath(ovalIn: NSRect(x: x - 1, y: y - 1, width: 2, height: 2)).fill()
@@ -41,21 +49,5 @@ enum UpNextMaterial {
         }
         image.isTemplate = true
         return image
-    }
-}
-
-final class UpNextCardView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        UpNextMaterial.tint(0.12).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-    }
-}
-
-final class UpNextThumbnail: NSImageView {
-    override func draw(_ dirtyRect: NSRect) {
-        let start = NSColor.fromSRGB(PaletteRole.surfaceRaised.srgb.dark)
-        NSGradient(starting: start, ending: UpNextMaterial.accent)?
-            .draw(in: NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5), angle: -35)
-        super.draw(dirtyRect)
     }
 }

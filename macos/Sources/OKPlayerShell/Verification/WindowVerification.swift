@@ -136,7 +136,7 @@ extension VerifyRun {
         case .dragBackground:
             controller.allowWindowDrag = options.control != "window_drag_disabled"
             let welcome = app.history.firstRun
-            try await wait("first-run Welcome is visible") { self.viewVisible(welcome) }
+            try await wait("first-run Home is visible") { self.viewVisible(welcome) }
             root.layoutSubtreeIfNeeded()
             let before = window.frame
             let start = welcome.convert(NSPoint(x: 50, y: welcome.bounds.midY), to: nil)
@@ -147,6 +147,7 @@ extension VerifyRun {
             interactionChecks.append(["name": "drag-background", "window_before": dimensions(before),
                                       "window_after": dimensions(window.frame)])
         case .dragVideo:
+            try await verifyVideoClicks(window, video: video)
             // #1012: a press and drag on the video moves the window and is not a click.
             controller.allowWindowDrag = options.control != "window_drag_disabled"
             let before = window.frame
@@ -368,6 +369,38 @@ extension VerifyRun {
         facts["png_pixels"] = [image.width, image.height]
         observations.append(facts)
         print("OKP_VERIFY captured \(name)")
+    }
+
+    /// Measure dispatch through AppKit and the first matching status delivered
+    /// to the shell separately. Neither time measures physical display latency.
+    private func verifyVideoClicks(_ window: NSWindow, video: VideoView) async throws {
+        let point = video.convert(NSPoint(x: video.bounds.midX, y: video.bounds.midY), to: nil)
+        let clock = ProcessInfo.processInfo
+        for target in [Status.paused, .playing] {
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                    timestamp: clock.systemUptime, windowNumber: window.windowNumber,
+                                                    context: nil, eventNumber: 0, clickCount: 1,
+                                                    pressure: type == .leftMouseUp ? 0 : 1) else {
+                    throw VerifyError("Could not construct a video click")
+                }
+                return event
+            }
+            window.sendEvent(try mouse(.leftMouseDown))
+            let release = try mouse(.leftMouseUp)
+            let start = clock.systemUptime
+            window.sendEvent(release)
+            let returned = clock.systemUptime
+            guard case .snapshot(let state)? = app.client?.query(.snapshot), state.status == target else {
+                throw VerifyError("The video click was not dispatched before mouseUp returned")
+            }
+            guard try await waitUntil(timeout: 2, intervalNs: 1_000_000, condition: {
+                self.snapshot.status == target
+            }) else { throw VerifyError("The click did not reach the player window") }
+            interactionChecks.append(["name": "video-click-\(target.rawValue)",
+                                      "mouse_up_return_ms": (returned - start) * 1000,
+                                      "status_ms": (clock.systemUptime - start) * 1000])
+        }
     }
 
     /// Press at `start` (window coordinates), drag in steps to `offset` points

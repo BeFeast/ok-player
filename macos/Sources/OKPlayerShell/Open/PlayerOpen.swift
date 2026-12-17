@@ -7,6 +7,10 @@ extension PlayerApp {
     /// drop on the Dock icon and files the app is launched with. Events from the
     /// launch arrive before the session exists; the router holds them until then.
     @objc func application(_ application: NSApplication, open urls: [URL]) {
+        if !urls.isEmpty {
+            receivedOpenEvent = true
+            cancelPendingQueueRestore()
+        }
         if verification?.scenarioID == "open-files-folders" {
             print("OKP_VERIFY received native Open Documents with \(urls.count) URL(s)")
         }
@@ -22,14 +26,26 @@ extension PlayerApp {
                 fileURLs.append(url)
             }
         }
-        if !fileURLs.isEmpty { open(fileURLs) }
+        if !fileURLs.isEmpty {
+            navigation.finderLaunchPending = client == nil && fileURLs.count == 1 && fileURLs[0].isFileURL
+            if !open(fileURLs) { navigation.finderLaunchPending = false }
+        }
     }
 
     /// Open `urls` through the router and show the outcome; returns whether
     /// anything was opened (or held for the launch).
     @discardableResult
     func open(_ urls: [URL]) -> Bool {
-        showOpenOutcome(openRouter.open(urls))
+        if !urls.isEmpty { cancelPendingQueueRestore() }
+        return showOpenOutcome(openRouter.open(urls))
+    }
+
+    /// Cancel before planning. A late event can take time to validate or
+    /// yield no playable file and send no open command at all.
+    func cancelPendingQueueRestore() {
+        guard queueRestorePending else { return }
+        queueRestorePending = false
+        _ = openRouter.session?.dispatch(.discardQueueResume)
     }
 
     /// File > Open: several media, subtitle or playlist files.
@@ -67,7 +83,6 @@ extension PlayerApp {
 
     /// Open a canonical direct or extractor URL through the shared session.
     func openURL(_ url: String) {
-        history.hideHistory()
         play(MediaSource(kind: .url, location: url))
         osc.noteActivity()
         window?.makeKeyAndOrderFront(nil)
@@ -157,11 +172,44 @@ extension PlayerApp {
     /// The window's drop target.
     var dropTarget: FileDropView? { window?.contentView as? FileDropView }
 
+    /// Snapshot launch intent before either router consumes its held events.
+    /// Even a rejected file or handoff is an explicit launch.
+    func connectLaunch(_ session: OpenSession & HandoffSession, arguments: [String], normalProfile: Bool) {
+        let lifecycle: OpenSession = session
+        let held = receivedOpenEvent || !openRouter.held.isEmpty || handoffRouter.pendingCount > 0
+        let args = HandoffRouter.extractLaunchArgs(from: arguments)
+        usesQueueResume = normalProfile
+        if normalProfile && (held || !args.isEmpty) {
+            _ = lifecycle.dispatch(.discardQueueResume)
+        }
+        handoffRouter.connect(session)
+        connectOpenRouter(session)
+        guard !held else { return }
+        if let path = args.first {
+            if args.contains(where: {
+                HandoffRouter.isOkPlayerURI($0) || HandoffRouter.isWebURL($0) || $0.hasPrefix("-")
+            }) {
+                _ = handoffRouter.handleLaunchArgs(args, origin: .commandLine)
+            } else {
+                open([URL(fileURLWithPath: path)])
+            }
+        } else if normalProfile, case .applied = lifecycle.dispatch(.restoreQueue) {
+            queueRestorePending = true
+        }
+    }
+
     /// Give the router the session and open what arrived while the app launched;
     /// returns whether anything was.
     @discardableResult
     func connectOpenRouter(_ session: OpenSession) -> Bool {
-        guard let outcome = openRouter.connect(session) else { return false }
+        let single = navigation.finderLaunchPending && openRouter.held.count == 1
+        guard let outcome = openRouter.connect(session, singleTitle: single) else { return false }
+        if case .opened(.playlist(action: .openTitle), _, _) = outcome {
+            navigation.finderLaunchPending = single
+        } else {
+            navigation.finderLaunchPending = false
+        }
+        defer { navigation.finderLaunchPending = false }
         return showOpenOutcome(outcome)
     }
 

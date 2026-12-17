@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "id": "unified-finder",
+  "fixture": "movie.mov",
+  "appearances": ["light", "dark"],
+  "steps": [{"action": "open"}]
+}
