@@ -881,15 +881,34 @@ pub(crate) fn idle_navigation_bar(
     brand.append(&mark);
     let title = gtk::Label::new(Some("OK Player"));
     title.add_css_class("okp-idle-titlebar-text");
+    let narrow_nav = parent.width().max(parent.default_width()) < 560;
+    title.set_visible(!narrow_nav);
     brand.append(&title);
     bar.append(&brand);
 
     let nav_group = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     nav_group.add_css_class("okp-top-nav-pills");
-    nav_group.set_halign(gtk::Align::Center);
+    nav_group.set_halign(if narrow_nav {
+        gtk::Align::Start
+    } else {
+        gtk::Align::Center
+    });
     nav_group.set_valign(gtk::Align::Center);
     nav_group.set_hexpand(true);
     nav_group.set_margin_end(148);
+    {
+        let nav_title = title.clone();
+        let nav_box = nav_group.clone();
+        parent.connect_default_width_notify(move |win| {
+            let narrow = win.width().max(win.default_width()) < 560;
+            nav_title.set_visible(!narrow);
+            nav_box.set_halign(if narrow {
+                gtk::Align::Start
+            } else {
+                gtk::Align::Center
+            });
+        });
+    }
 
     let home_button = gtk::Button::with_label("Home");
     home_button.add_css_class("okp-top-nav-button");
@@ -1020,8 +1039,6 @@ pub(crate) fn idle_footer_open_actions(
     open_file.connect_clicked(move |_| {
         open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
     });
-    footer.prepend(&open_file);
-
     let open_url = icon_text_button("okp-insert-link-symbolic", "Open URL…");
     open_url.add_css_class("okp-footer-pill-button");
     open_url.set_has_frame(false);
@@ -1031,7 +1048,20 @@ pub(crate) fn idle_footer_open_actions(
     open_url.connect_clicked(move |_| {
         open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
     });
+    let inline_footer = parent.width().max(parent.default_width()) >= 560;
+    open_file.set_visible(inline_footer);
+    open_url.set_visible(inline_footer);
+    footer.prepend(&open_file);
     footer.insert_child_after(&open_url, Some(&open_file));
+    {
+        let f_btn = open_file.clone();
+        let u_btn = open_url.clone();
+        parent.connect_default_width_notify(move |win| {
+            let wide = win.width().max(win.default_width()) >= 560;
+            f_btn.set_visible(wide);
+            u_btn.set_visible(wide);
+        });
+    }
 }
 
 pub(crate) fn idle_footer_settings_button(
@@ -1149,18 +1179,29 @@ fn history_page(
     search.set_hexpand(true);
     header.append(&search);
 
-    let view_mode = Rc::new(Cell::new(true)); // true = Covers grid, false = List
+    let narrow_history = parent.width().max(parent.default_width()) < 560;
+    let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("list"));
+    let initial_covers = !narrow_history && !startup_list;
+    let view_mode = Rc::new(Cell::new(initial_covers)); // true = Covers grid, false = List
     let view_toggle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     view_toggle.add_css_class("okp-settings-segmented");
     let covers_btn = gtk::Button::with_label("Covers");
     covers_btn.add_css_class("okp-settings-segment-button");
-    covers_btn.add_css_class("is-selected");
+    if initial_covers {
+        covers_btn.add_css_class("is-selected");
+    }
     covers_btn.set_has_frame(false);
     let list_btn = gtk::Button::with_label("List");
     list_btn.add_css_class("okp-settings-segment-button");
+    if !initial_covers {
+        list_btn.add_css_class("is-selected");
+    }
     list_btn.set_has_frame(false);
     view_toggle.append(&covers_btn);
     view_toggle.append(&list_btn);
+    view_toggle.set_visible(!narrow_history);
     header.append(&view_toggle);
 
     let private_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);

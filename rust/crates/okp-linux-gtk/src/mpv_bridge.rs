@@ -1991,6 +1991,7 @@ pub(crate) fn connect_state_poll(
         // bounds can be tied to one monitor instead of consuming a spanning fit. Fullscreen and
         // maximized loads still consume their deliberate no-resize skip immediately.
         if source_loaded
+            && env::var_os("OKP_WINDOW_SIZE").is_none()
             && window.is_mapped()
             && (window.is_fullscreen()
                 || window.is_maximized()

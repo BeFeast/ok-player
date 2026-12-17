@@ -662,6 +662,13 @@ impl SettingsAutoHeight {
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        if let Some(size) = settings_window_size_override() {
+            if size != self.applied.get() {
+                self.applied.set(size);
+                window.set_default_size(size.width, size.height);
+            }
+            return;
+        }
         if window.is_mapped() {
             self.observe(window_fit::WindowSize {
                 width: window.width(),
@@ -704,6 +711,18 @@ impl SettingsAutoHeight {
             return settings_window_height_cap(window);
         }
         self.opening_work_area_height
+    }
+}
+
+fn settings_window_size_override() -> Option<window_fit::WindowSize> {
+    let raw = env::var("OKP_SETTINGS_WINDOW_SIZE").ok()?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let width = w.trim().parse::<i32>().ok()?;
+    let height = h.trim().parse::<i32>().ok()?;
+    if width >= 320 && height >= 240 {
+        Some(window_fit::WindowSize { width, height })
+    } else {
+        None
     }
 }
 
