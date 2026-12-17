@@ -35,8 +35,8 @@ if [ -n "${APPIMAGE:-}" ] && [ -n "${APPDIR:-}" ] && command -v md5sum >/dev/nul
     (
         MD5=$(printf '%s' "file://$APPIMAGE" | md5sum)
         MD5=${MD5%% *}
-        cp "$APPDIR/com.befeast.okplayer.svg" "$HOME/.cache/thumbnails/normal/$MD5.png"
-        cp "$APPDIR/com.befeast.okplayer.svg" "$HOME/.cache/thumbnails/large/$MD5.png"
+        cp "$APPDIR/.DirIcon" "$HOME/.cache/thumbnails/normal/$MD5.png"
+        cp "$APPDIR/.DirIcon" "$HOME/.cache/thumbnails/large/$MD5.png"
         xdg-icon-resource forceupdate
     ) >/dev/null 2>&1
 fi
