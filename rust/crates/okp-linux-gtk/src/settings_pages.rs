@@ -2098,6 +2098,326 @@ pub(crate) fn settings_replay_cache_section(
     section
 }
 
+pub(crate) fn sync_youtube_access_settings(state: &mut PlayerState) {
+    let cookies = state.settings.youtube_external_cookies();
+    state.url_resolver.set_external_cookies(cookies);
+}
+
+fn youtube_cookies_file_display(path: Option<&Path>) -> String {
+    match path.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "No file selected".to_owned(),
+    }
+}
+
+pub(crate) fn settings_youtube_access_section(
+    window: &gtk::Window,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    use okp_core::settings::YoutubeCookiesSource;
+    use okp_core::youtube_access::{
+        MAX_PO_TOKEN_LIFETIME, SUPPORTED_COOKIE_BROWSERS, SessionPoToken,
+    };
+
+    let section = settings_section("YouTube access");
+    let detail = gtk::Label::new(Some(
+        "Used only when YouTube blocks playback with a bot check or sign-in prompt. Disabled during Private sessions.",
+    ));
+    detail.add_css_class("okp-update-status");
+    detail.set_xalign(0.0);
+    detail.set_width_chars(1);
+    detail.set_max_width_chars(58);
+    detail.set_wrap(true);
+    section.append(&detail);
+
+    let (initial_source, initial_browser, initial_file, has_po_token) = {
+        let state = state.borrow();
+        (
+            state.settings.youtube_cookies_source(),
+            state.settings.youtube_cookies_browser().map(str::to_owned),
+            state.settings.youtube_cookies_file(),
+            state.url_resolver.has_session_po_token(),
+        )
+    };
+
+    let source_values = [
+        YoutubeCookiesSource::Off,
+        YoutubeCookiesSource::Browser,
+        YoutubeCookiesSource::File,
+    ];
+    let (source_row, source_buttons) = settings_segmented_choice_row(
+        "Cookies",
+        &[
+            ("Off", initial_source == YoutubeCookiesSource::Off),
+            ("Browser", initial_source == YoutubeCookiesSource::Browser),
+            ("Cookies file", initial_source == YoutubeCookiesSource::File),
+        ],
+    );
+    section.append(&source_row);
+
+    // Browser picker row (visible when Cookies = Browser).
+    let browser_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    browser_row.add_css_class("okp-settings-row");
+    let browser_label = gtk::Label::new(Some("Browser"));
+    browser_label.add_css_class("okp-info-label");
+    browser_label.set_xalign(0.0);
+    browser_label.set_hexpand(true);
+    browser_row.append(&browser_label);
+
+    let browser_labels: Vec<&str> = SUPPORTED_COOKIE_BROWSERS
+        .iter()
+        .map(|(_, label)| *label)
+        .collect();
+    let browser_dropdown = gtk::DropDown::from_strings(&browser_labels);
+    browser_dropdown
+        .update_property(&[gtk::accessible::Property::Label("YouTube cookies browser")]);
+    let initial_browser_idx = initial_browser
+        .as_deref()
+        .and_then(|configured| {
+            SUPPORTED_COOKIE_BROWSERS
+                .iter()
+                .position(|(id, _)| id.eq_ignore_ascii_case(configured))
+        })
+        .unwrap_or(0);
+    browser_dropdown.set_selected(initial_browser_idx as u32);
+    {
+        let dropdown_state = Rc::clone(&state);
+        let dropdown_toast = Rc::clone(&status_toast);
+        browser_dropdown.connect_selected_notify(move |dropdown| {
+            let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
+                .get(dropdown.selected() as usize)
+                .copied()
+            else {
+                return;
+            };
+            let mut state = dropdown_state.borrow_mut();
+            state
+                .settings
+                .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+            sync_youtube_access_settings(&mut state);
+            save_settings_or_toast(&mut state, &dropdown_toast);
+        });
+    }
+    browser_row.append(&browser_dropdown);
+    browser_row.set_visible(initial_source == YoutubeCookiesSource::Browser);
+    section.append(&browser_row);
+
+    // Cookies file row (visible when Cookies = Cookies file).
+    let file_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    file_row.add_css_class("okp-settings-row");
+    let file_name_label = gtk::Label::new(Some("Cookies file"));
+    file_name_label.add_css_class("okp-info-label");
+    file_name_label.set_xalign(0.0);
+    file_name_label.set_width_chars(14);
+    file_row.append(&file_name_label);
+
+    let file_value = gtk::Label::new(Some(&youtube_cookies_file_display(initial_file.as_deref())));
+    file_value.add_css_class("okp-info-value");
+    file_value.set_xalign(0.0);
+    file_value.set_hexpand(true);
+    file_value.set_width_chars(1);
+    file_value.set_ellipsize(pango::EllipsizeMode::End);
+    file_row.append(&file_value);
+
+    let choose_file_button = gtk::Button::with_label("Choose file…");
+    choose_file_button.add_css_class("okp-settings-button");
+    let clear_file_button = gtk::Button::with_label("Clear");
+    clear_file_button.add_css_class("okp-settings-button");
+    clear_file_button.set_sensitive(initial_file.is_some());
+
+    {
+        let choose_window = window.clone();
+        let choose_state = Rc::clone(&state);
+        let choose_toast = Rc::clone(&status_toast);
+        let choose_label = file_value.clone();
+        let choose_clear = clear_file_button.clone();
+        choose_file_button.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Netscape cookies.txt file")
+                .accept_label("Select")
+                .modal(true)
+                .build();
+            let state = Rc::clone(&choose_state);
+            let toast = Rc::clone(&choose_toast);
+            let label = choose_label.clone();
+            let clear = choose_clear.clone();
+            dialog.open(
+                Some(&choose_window),
+                None::<&gtk::gio::Cancellable>,
+                move |result| {
+                    if let Ok(file) = result
+                        && let Some(path) = file.path()
+                    {
+                        let mut state = state.borrow_mut();
+                        if state.settings.set_youtube_cookies_file(Some(path.clone())) {
+                            sync_youtube_access_settings(&mut state);
+                            save_settings_or_toast(&mut state, &toast);
+                            label.set_text(&youtube_cookies_file_display(Some(&path)));
+                            clear.set_sensitive(true);
+                            toast.show("YouTube cookies file updated");
+                        } else {
+                            toast.show("Could not use selected cookies file");
+                        }
+                    }
+                },
+            );
+        });
+    }
+    {
+        let clear_state = Rc::clone(&state);
+        let clear_toast = Rc::clone(&status_toast);
+        let clear_label = file_value.clone();
+        clear_file_button.connect_clicked(move |button| {
+            let mut state = clear_state.borrow_mut();
+            state.settings.set_youtube_cookies_file(None);
+            sync_youtube_access_settings(&mut state);
+            save_settings_or_toast(&mut state, &clear_toast);
+            clear_label.set_text(&youtube_cookies_file_display(None));
+            button.set_sensitive(false);
+            clear_toast.show("YouTube cookies file cleared");
+        });
+    }
+    file_row.append(&choose_file_button);
+    file_row.append(&clear_file_button);
+    file_row.set_visible(initial_source == YoutubeCookiesSource::File);
+    section.append(&file_row);
+
+    let source_buttons = Rc::new(RefCell::new(source_buttons));
+    for (button, source) in source_buttons.borrow().iter().cloned().zip(source_values) {
+        let selected = button.clone();
+        let buttons = Rc::clone(&source_buttons);
+        let button_state = Rc::clone(&state);
+        let button_toast = Rc::clone(&status_toast);
+        let browser_row = browser_row.clone();
+        let file_row = file_row.clone();
+        let browser_dropdown = browser_dropdown.clone();
+        button.connect_clicked(move |_| {
+            {
+                let mut state = button_state.borrow_mut();
+                state.settings.set_youtube_cookies_source(source);
+                if source == YoutubeCookiesSource::Browser
+                    && state.settings.youtube_cookies_browser().is_none()
+                    && let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
+                        .get(browser_dropdown.selected() as usize)
+                        .copied()
+                {
+                    state
+                        .settings
+                        .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+                }
+                sync_youtube_access_settings(&mut state);
+                save_settings_or_toast(&mut state, &button_toast);
+            }
+            mark_settings_track_selected(&buttons, &selected);
+            browser_row.set_visible(source == YoutubeCookiesSource::Browser);
+            file_row.set_visible(source == YoutubeCookiesSource::File);
+        });
+    }
+
+    // Session PO token row (in-memory only, never saved to settings.json).
+    let po_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    po_row.add_css_class("okp-settings-row");
+    let po_label = gtk::Label::new(Some("PO token"));
+    po_label.add_css_class("okp-info-label");
+    po_label.set_xalign(0.0);
+    po_label.set_width_chars(14);
+    po_row.append(&po_label);
+
+    let po_entry = gtk::Entry::new();
+    po_entry.set_hexpand(true);
+    po_entry.set_visibility(false);
+    po_entry.set_placeholder_text(Some(if has_po_token {
+        "Active in memory (paste new token to replace)"
+    } else {
+        "Optional GVS PO token (session only)"
+    }));
+    po_row.append(&po_entry);
+
+    let po_apply = gtk::Button::with_label("Apply");
+    po_apply.add_css_class("okp-settings-button");
+    let po_clear = gtk::Button::with_label("Clear");
+    po_clear.add_css_class("okp-settings-button");
+    po_clear.set_sensitive(has_po_token);
+
+    let visitor_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    visitor_row.add_css_class("okp-settings-row");
+    let visitor_label = gtk::Label::new(Some("Visitor data"));
+    visitor_label.add_css_class("okp-info-label");
+    visitor_label.set_xalign(0.0);
+    visitor_label.set_width_chars(14);
+    visitor_row.append(&visitor_label);
+
+    let visitor_entry = gtk::Entry::new();
+    visitor_entry.set_hexpand(true);
+    visitor_entry.set_visibility(false);
+    visitor_entry.set_placeholder_text(Some("Optional visitor data (paired with PO token)"));
+    visitor_row.append(&visitor_entry);
+
+    {
+        let apply_state = Rc::clone(&state);
+        let apply_toast = Rc::clone(&status_toast);
+        let apply_po_entry = po_entry.clone();
+        let apply_visitor_entry = visitor_entry.clone();
+        let apply_clear = po_clear.clone();
+        po_apply.connect_clicked(move |_| {
+            let token_text = apply_po_entry.text().to_string();
+            let visitor_text = apply_visitor_entry.text().to_string();
+            let visitor_data = (!visitor_text.trim().is_empty()).then_some(visitor_text);
+            let ok = apply_state.borrow_mut().url_resolver.set_session_po_token(
+                Some(SessionPoToken {
+                    content_token: token_text,
+                    visitor_data,
+                }),
+                MAX_PO_TOKEN_LIFETIME,
+            );
+            if ok {
+                apply_po_entry.set_text("");
+                apply_visitor_entry.set_text("");
+                apply_po_entry
+                    .set_placeholder_text(Some("Active in memory (paste new token to replace)"));
+                apply_clear.set_sensitive(true);
+                apply_toast.show("Session PO token applied (memory only)");
+            } else {
+                apply_toast.show("Invalid PO token or visitor data");
+            }
+        });
+    }
+    {
+        let clear_state = Rc::clone(&state);
+        let clear_toast = Rc::clone(&status_toast);
+        let clear_po_entry = po_entry.clone();
+        let clear_visitor_entry = visitor_entry.clone();
+        po_clear.connect_clicked(move |button| {
+            clear_state
+                .borrow_mut()
+                .url_resolver
+                .set_session_po_token(None, Duration::ZERO);
+            clear_po_entry.set_text("");
+            clear_visitor_entry.set_text("");
+            clear_po_entry.set_placeholder_text(Some("Optional GVS PO token (session only)"));
+            button.set_sensitive(false);
+            clear_toast.show("Session PO token cleared");
+        });
+    }
+
+    po_row.append(&po_apply);
+    po_row.append(&po_clear);
+    section.append(&po_row);
+    section.append(&visitor_row);
+
+    let po_hint = gtk::Label::new(Some(
+        "PO tokens stay in memory for this session only (up to 6 hours) and are never written to disk.",
+    ));
+    po_hint.add_css_class("okp-settings-hint");
+    po_hint.set_xalign(0.0);
+    po_hint.set_wrap(true);
+    po_hint.set_max_width_chars(56);
+    section.append(&po_hint);
+
+    section
+}
+
 pub(crate) fn settings_history_retention_row(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,

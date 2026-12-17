@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use okp_core::managed_tools::{Packaging, ReleaseSource, ToolSpec};
 use okp_core::playback_failure::PlaybackFailureKind;
 use okp_core::url_resolver::{self, UrlResolveError, UrlResolverMode};
-use okp_core::youtube_access::{AccessStep, SignInOffer, WebCookie};
+use okp_core::youtube_access::{
+    AccessStep, ExternalCookies, MAX_PO_TOKEN_LIFETIME, SessionPoToken, SignInOffer, WebCookie,
+};
 use okp_session::url_resolve::{ResolveCompletion, SessionUrlResolver};
 use okp_session::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 use okp_test_fixtures::unique_temp_dir;
@@ -41,6 +43,7 @@ if [ -n "$cookies" ]; then
   if grep -q 'SAPISID' "$cookies"; then ok; fi
 fi
 case "$*" in
+  *"--cookies-from-browser firefox"*) ok ;;
   *"mweb.gvs+GOOD"*) ok ;;
 esac
 printf "ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you\342\200\231re not a bot. Use --cookies-from-browser or --cookies for the authentication.\n" >&2
@@ -464,4 +467,117 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
         runs[1].contains(&format!("--js-runtimes deno:{}", deno.display())),
         "{args}"
     );
+}
+
+#[test]
+fn linux_settings_recovery_offers_configure_settings_and_recovers_with_cookies_or_po_token() {
+    // 1. Without configured cookies/token, Linux GTK (web_view=false, settings_recovery=true)
+    //    reports SignInOffer::ConfigureSettings -> PlaybackFailureKind::SignInRequired.
+    let mut rig = Rig::new(false);
+    rig.resolver.set_settings_recovery(true);
+    rig.start();
+    let (done, events) = rig.settle();
+    assert!(events.is_empty());
+    let (tried, sign_in) = bot_wall(done);
+    assert_eq!(tried, [AccessStep::Default, AccessStep::AlternativeClients]);
+    assert_eq!(sign_in, SignInOffer::ConfigureSettings);
+    let card = url_resolver::diagnose_resolve_error(&UrlResolveError::BotWall {
+        detail: "Sign in to confirm you're not a bot".to_owned(),
+        tried,
+        sign_in,
+    });
+    assert_eq!(card.kind, PlaybackFailureKind::SignInRequired);
+    assert!(
+        card.message
+            .contains("Settings → Integration → Online video"),
+        "{card:?}"
+    );
+
+    // 2. With opt-in browser cookies, recovery succeeds on AccessStep::SignedIn.
+    rig.resolver
+        .set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+    rig.start();
+    let (done, _) = rig.settle();
+    let stream = done
+        .expect("completion")
+        .outcome
+        .expect("browser cookies recover");
+    assert_eq!(stream.title.as_deref(), Some("Recovered"));
+
+    // 3. With a session PO token (in memory only), recovery succeeds on AccessStep::PoToken.
+    let mut po_rig = Rig::new(false);
+    po_rig.resolver.set_settings_recovery(true);
+    assert!(po_rig.resolver.set_session_po_token(
+        Some(SessionPoToken {
+            content_token: "GOOD".to_owned(),
+            visitor_data: Some("CgtWaXNpdG9y".to_owned()),
+        }),
+        MAX_PO_TOKEN_LIFETIME,
+    ));
+    po_rig.start();
+    let (done, _) = po_rig.settle();
+    let stream = done
+        .expect("completion")
+        .outcome
+        .expect("session PO token recovers");
+    assert_eq!(stream.title.as_deref(), Some("Recovered"));
+
+    // 4. With a Netscape cookies file, recovery succeeds and never mutates the file.
+    let mut file_rig = Rig::new(false);
+    file_rig.resolver.set_settings_recovery(true);
+    let cookies_path = file_rig.dir.join("exported-cookies.txt");
+    fs::write(
+        &cookies_path,
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsecret\n",
+    )
+    .unwrap();
+    file_rig
+        .resolver
+        .set_external_cookies(Some(ExternalCookies::File(cookies_path)));
+    file_rig.start();
+    let (done, _) = file_rig.settle();
+    let stream = done
+        .expect("completion")
+        .outcome
+        .expect("cookies file recovers");
+    assert_eq!(stream.title.as_deref(), Some("Recovered"));
+
+    // 5. Configured cookies that YouTube still refuses report AlreadySignedIn.
+    let mut refused_rig = Rig::new(false);
+    refused_rig.resolver.set_settings_recovery(true);
+    refused_rig
+        .resolver
+        .set_external_cookies(Some(ExternalCookies::Browser("chrome".to_owned())));
+    refused_rig.start();
+    let (done, _) = refused_rig.settle();
+    let (tried, sign_in) = bot_wall(done);
+    assert!(tried.contains(&AccessStep::SignedIn), "{tried:?}");
+    assert_eq!(sign_in, SignInOffer::AlreadySignedIn);
+}
+
+#[test]
+fn private_session_ignores_external_cookies_and_session_po_token() {
+    let mut rig = Rig::new(false);
+    rig.resolver.set_settings_recovery(true);
+    rig.resolver
+        .set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+    assert!(rig.resolver.set_session_po_token(
+        Some(SessionPoToken {
+            content_token: "GOOD".to_owned(),
+            visitor_data: None,
+        }),
+        MAX_PO_TOKEN_LIFETIME,
+    ));
+    rig.resolver.set_private(true);
+
+    rig.start();
+    let (done, events) = rig.settle();
+    assert!(events.is_empty());
+    let (tried, sign_in) = bot_wall(done);
+    assert_eq!(tried, [AccessStep::Default, AccessStep::AlternativeClients]);
+    assert_eq!(sign_in, SignInOffer::PrivateSession);
+    for call in rig.calls() {
+        assert!(!call.contains("--cookies-from-browser"), "{call}");
+        assert!(!call.contains("mweb.gvs+GOOD"), "{call}");
+    }
 }

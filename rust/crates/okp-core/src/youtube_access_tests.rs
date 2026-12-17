@@ -233,6 +233,65 @@ fn the_bot_wall_card_says_what_was_tried_and_offers_sign_in_only_when_it_can() {
             .message
             .contains("private session")
     );
+
+    let linux_settings = bot_wall_diagnostic(&tried, SignInOffer::ConfigureSettings);
+    assert_eq!(linux_settings.kind, PlaybackFailureKind::SignInRequired);
+    assert!(
+        linux_settings
+            .message
+            .contains("Settings → Integration → Online video"),
+        "{linux_settings:?}"
+    );
+}
+
+#[test]
+fn browser_spec_validation_rejects_option_injection_and_control_chars() {
+    for valid in [
+        "firefox",
+        "firefox:default-release",
+        "chrome",
+        "chromium+gnomekeyring",
+        "brave:/home/user/.config/BraveSoftware",
+    ] {
+        assert!(is_safe_browser_spec(valid), "expected valid: {valid}");
+    }
+    for invalid in [
+        "",
+        "   ",
+        "--exec",
+        "-firefox",
+        "firefox\n--exec",
+        ":profile",
+    ] {
+        assert!(
+            !is_safe_browser_spec(invalid),
+            "expected invalid: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn session_po_token_validates_and_binds_to_video_id() {
+    let valid = SessionPoToken {
+        content_token: "Mn0Abc-_=".to_owned(),
+        visitor_data: Some("CgtWaXNpdG9y%3D%3D".to_owned()),
+    }
+    .validated()
+    .expect("valid session PO token");
+    let bound = valid.for_video("yAOEZbQL2H0").expect("binds to video id");
+    assert_eq!(bound.video_id, "yAOEZbQL2H0");
+    assert_eq!(bound.content_token, "Mn0Abc-_=");
+    assert_eq!(bound.visitor_data.as_deref(), Some("CgtWaXNpdG9y%3D%3D"));
+    assert!(valid.for_video("bad").is_none());
+
+    assert!(
+        SessionPoToken {
+            content_token: "abc;player_client=all".to_owned(),
+            visitor_data: None,
+        }
+        .validated()
+        .is_none()
+    );
 }
 
 #[cfg(unix)]
@@ -270,6 +329,8 @@ if [ -n "$cookies" ]; then
   wall
 fi
 case "$*" in
+  *"--cookies-from-browser firefox"*) ok ;;
+  *agegate*) printf "ERROR: [youtube] agegate0001: Sign in to confirm your age.\n" >&2; exit 1 ;;
   *private*) printf 'ERROR: [youtube] x: Private video\n' >&2; exit 1 ;;
   *"mweb.gvs+GOOD"*) ok ;;
   *"player_client=default,tv,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
@@ -562,6 +623,106 @@ wall
         assert!(outcome.tried.is_empty());
         assert!(fake.calls().is_empty());
         assert!(outcome.result.is_err());
+    }
+
+    #[test]
+    fn external_browser_cookies_recover_from_bot_wall() {
+        let fake = Fake::new();
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(
+            outcome.tried,
+            [
+                AccessStep::Default,
+                AccessStep::AlternativeClients,
+                AccessStep::SignedIn,
+            ]
+        );
+        let calls = fake.calls();
+        assert!(
+            calls
+                .last()
+                .unwrap()
+                .contains("--cookies-from-browser firefox"),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn external_cookies_file_filters_non_youtube_domains_and_never_leaks_path() {
+        let fake = Fake::new();
+        let secret_dir = fake.root.path().join("alice-secret-profile");
+        fs::create_dir_all(&secret_dir).unwrap();
+        let user_file = secret_dir.join("my-cookies.txt");
+        let original_text = "# Netscape HTTP Cookie File\n\
+            .youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsupersecret\n\
+            .example.com\tTRUE\t/\tTRUE\t1900000000\tSESSION\tother-site-secret\n";
+        fs::write(&user_file, original_text).unwrap();
+
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::File(user_file.clone())),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        let seen = fake.file("seen-cookies.txt");
+        assert!(seen.contains("\tSAPISID\tsupersecret"), "{seen}");
+        assert!(
+            !seen.contains("example.com"),
+            "non-YouTube cookies must never be handed to yt-dlp: {seen}"
+        );
+        assert_eq!(
+            fs::read_to_string(&user_file).unwrap(),
+            original_text,
+            "user's cookies file must never be mutated in place"
+        );
+        let left: Vec<_> = fs::read_dir(fake.cookie_dir()).unwrap().collect();
+        assert!(left.is_empty(), "temporary cookie file must be deleted");
+
+        // Missing file reports a clean error without leaking the user's path.
+        let missing = secret_dir.join("does-not-exist.txt");
+        let missing_outcome = fake.resolve(
+            URL,
+            AccessStep::SignedIn,
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::File(missing)),
+                ..AccessMaterial::default()
+            },
+        );
+        let Err(UrlResolveError::Failed { detail }) = missing_outcome.result else {
+            panic!("expected Failed error, got {:?}", missing_outcome.result);
+        };
+        assert!(!detail.contains("alice-secret-profile"), "{detail}");
+        assert!(!detail.contains("does-not-exist.txt"), "{detail}");
+    }
+
+    #[test]
+    fn sign_in_required_recovers_directly_with_configured_cookies() {
+        let fake = Fake::new();
+        let outcome = fake.resolve(
+            "https://www.youtube.com/watch?v=agegate0001",
+            AccessStep::Default,
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(
+            outcome.tried,
+            [AccessStep::Default, AccessStep::SignedIn],
+            "SignInRequired jumps straight to SignedIn without wasting anonymous steps"
+        );
     }
 }
 

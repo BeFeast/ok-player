@@ -117,6 +117,18 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchResult] = &[
         page: SettingsPage::Integration,
     },
     SettingsSearchResult {
+        label: "YouTube access",
+        page: SettingsPage::Integration,
+    },
+    SettingsSearchResult {
+        label: "YouTube cookies",
+        page: SettingsPage::Integration,
+    },
+    SettingsSearchResult {
+        label: "PO token",
+        page: SettingsPage::Integration,
+    },
+    SettingsSearchResult {
         label: "Private session",
         page: SettingsPage::Integration,
     },

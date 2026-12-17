@@ -475,6 +475,21 @@ impl PrivacySettings {
     }
 }
 
+/// Opt-in cookie source for YouTube bot-check / sign-in recovery on shells
+/// without an embedded web view (e.g. Linux GTK, #1264). Defaults to `Off`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YoutubeCookiesSource {
+    /// Pass `--cookies-from-browser <browser>` to `yt-dlp`.
+    Browser,
+    /// Read YouTube/Google cookies from a user-selected Netscape `cookies.txt` file.
+    File,
+    /// Never read browser profiles or cookie files.
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
 /// Online-video preferences shared by desktop shells.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OnlineVideoSettings {
@@ -484,6 +499,15 @@ pub struct OnlineVideoSettings {
     /// Optional byte budget override for completed cached replays; absent uses the 5 GiB default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_cache_max_bytes: Option<u64>,
+    /// Explicit opt-in cookie source for YouTube recovery; absent means `Off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_source: Option<YoutubeCookiesSource>,
+    /// Browser name (or `browser:profile`) used when `youtube_cookies_source` is `Browser`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_browser: Option<String>,
+    /// Path to a Netscape `cookies.txt` file used when `youtube_cookies_source` is `File`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube_cookies_file: Option<String>,
 }
 
 impl Default for OnlineVideoSettings {
@@ -491,6 +515,9 @@ impl Default for OnlineVideoSettings {
         Self {
             replay_cache_enabled: default_replay_cache_enabled(),
             replay_cache_max_bytes: None,
+            youtube_cookies_source: None,
+            youtube_cookies_browser: None,
+            youtube_cookies_file: None,
         }
     }
 }
@@ -1050,5 +1077,54 @@ mod tests {
         assert_eq!(settings.playback.volume, None);
         assert!(settings.updates.auto_check); // default-on when the key is absent
         assert!(settings.online_video.replay_cache_enabled);
+    }
+
+    #[test]
+    fn youtube_cookies_settings_are_absent_by_default_and_round_trip() {
+        let default = Settings::default();
+        let default_json = serde_json::to_value(&default).unwrap();
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_source")
+                .is_none()
+        );
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_browser")
+                .is_none()
+        );
+        assert!(
+            default_json["online_video"]
+                .get("youtube_cookies_file")
+                .is_none()
+        );
+
+        let mut browser = Settings::default();
+        browser.online_video.youtube_cookies_source = Some(YoutubeCookiesSource::Browser);
+        browser.online_video.youtube_cookies_browser = Some("firefox".to_owned());
+        let raw = serde_json::to_string(&browser).unwrap();
+        let loaded = Settings::load(&raw).expect("browser cookies settings should load");
+        assert_eq!(
+            loaded.online_video.youtube_cookies_source,
+            Some(YoutubeCookiesSource::Browser)
+        );
+        assert_eq!(
+            loaded.online_video.youtube_cookies_browser.as_deref(),
+            Some("firefox")
+        );
+
+        let mut file = Settings::default();
+        file.online_video.youtube_cookies_source = Some(YoutubeCookiesSource::File);
+        file.online_video.youtube_cookies_file = Some("/tmp/cookies.txt".to_owned());
+        let raw = serde_json::to_string(&file).unwrap();
+        let loaded = Settings::load(&raw).expect("file cookies settings should load");
+        assert_eq!(
+            loaded.online_video.youtube_cookies_source,
+            Some(YoutubeCookiesSource::File)
+        );
+        assert_eq!(
+            loaded.online_video.youtube_cookies_file.as_deref(),
+            Some("/tmp/cookies.txt")
+        );
     }
 }

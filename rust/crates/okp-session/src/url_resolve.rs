@@ -37,8 +37,8 @@ use okp_core::url_resolver::{
     ResolvedUrlStream, UrlResolveError, UrlResolverConfig, UrlResolverMode,
 };
 use okp_core::youtube_access::{
-    self, AccessMaterial, AccessStep, PoToken, PoTokenCache, RecoveryOutcome, SignInOffer,
-    StreamCheck, WebCookie,
+    self, AccessMaterial, AccessStep, ExternalCookies, MAX_PO_TOKEN_LIFETIME, PoToken,
+    PoTokenCache, RecoveryOutcome, SessionPoToken, SignInOffer, StreamCheck, WebCookie,
 };
 use okp_core::youtube_direct::GuestPlayer;
 use okp_mpv::{Mpv, MpvError};
@@ -161,6 +161,8 @@ struct Job {
     /// was refused or could not be played (#1273); a failure of this one is
     /// final.
     refusal_retry: bool,
+    /// The first sanitized bot-wall detail seen in this job, kept for logs.
+    bot_wall_detail: Option<String>,
 }
 
 pub(crate) enum UrlOpenUpdate {
@@ -273,8 +275,18 @@ pub struct SessionUrlResolver {
     awaiting_tools: Option<AwaitingTools>,
     access_events: Vec<YoutubeAccessEvent>,
     web_view: bool,
+    /// True on desktop shells without an embedded web view that offer opt-in
+    /// YouTube access recovery (browser cookies, cookies file, session PO token)
+    /// in Settings (#1264).
+    settings_recovery: bool,
     private: bool,
     po_tokens: PoTokenCache,
+    /// User-supplied session PO token (in memory only, capped at
+    /// [`MAX_PO_TOKEN_LIFETIME`], never used in a private session).
+    session_po_token: Option<(SessionPoToken, Instant)>,
+    /// Explicit opt-in external cookies (browser or Netscape file); never used
+    /// in a private session.
+    external_cookies: Option<ExternalCookies>,
     /// Streams resolved earlier in this run, so reopening a page skips
     /// `yt-dlp` while its addresses stay valid. Not used in a private session.
     streams: ResolvedStreamCache,
@@ -317,8 +329,11 @@ impl SessionUrlResolver {
             awaiting_tools: None,
             access_events: Vec::new(),
             web_view: false,
+            settings_recovery: false,
             private: false,
             po_tokens: PoTokenCache::default(),
+            session_po_token: None,
+            external_cookies: None,
             streams: ResolvedStreamCache::default(),
             served: None,
             check_inbox: Arc::new(Mutex::new(None)),
@@ -429,6 +444,81 @@ impl SessionUrlResolver {
             self.cancel_prefetch();
             self.cancel_queue_prefetch();
         }
+    }
+
+    /// Advertise that this shell can recover from YouTube bot walls via
+    /// Settings (opt-in browser cookies, cookies file, or session PO token)
+    /// when it has no embedded web view (#1264).
+    pub fn set_settings_recovery(&mut self, available: bool) {
+        self.settings_recovery = available;
+    }
+
+    /// Configure the explicit opt-in external cookie supply for YouTube
+    /// recovery (#1264). Never used while the session is private.
+    pub fn set_external_cookies(&mut self, cookies: Option<ExternalCookies>) {
+        if self.external_cookies != cookies {
+            self.external_cookies = cookies;
+            self.cancel_prefetch();
+            self.cancel_queue_prefetch();
+        }
+    }
+
+    /// Set or clear an in-memory, session-scoped PO token (#1264). Kept for at
+    /// most [`MAX_PO_TOKEN_LIFETIME`], never persisted, and never used in a
+    /// private session. Returns `false` if a supplied token is malformed.
+    pub fn set_session_po_token(
+        &mut self,
+        token: Option<SessionPoToken>,
+        lifetime: Duration,
+    ) -> bool {
+        match token {
+            None => {
+                if self.session_po_token.take().is_some() {
+                    self.cancel_prefetch();
+                    self.cancel_queue_prefetch();
+                }
+                true
+            }
+            Some(raw) => {
+                let Some(validated) = raw.validated() else {
+                    return false;
+                };
+                let lifetime = lifetime.min(MAX_PO_TOKEN_LIFETIME);
+                if lifetime.is_zero() {
+                    self.session_po_token = None;
+                } else {
+                    self.session_po_token = Some((validated, Instant::now() + lifetime));
+                }
+                self.cancel_prefetch();
+                self.cancel_queue_prefetch();
+                true
+            }
+        }
+    }
+
+    /// True while an unexpired session PO token is held in memory.
+    #[must_use]
+    pub fn has_session_po_token(&self) -> bool {
+        self.session_po_token
+            .as_ref()
+            .is_some_and(|(_, expires)| *expires > Instant::now())
+    }
+
+    fn po_token_for(&mut self, video_id: &str) -> Option<PoToken> {
+        let now = Instant::now();
+        if let Some(token) = self.po_tokens.get(video_id, now) {
+            return Some(token);
+        }
+        if self.private {
+            return None;
+        }
+        if let Some((token, expires)) = &self.session_po_token {
+            if *expires > now {
+                return token.for_video(video_id);
+            }
+            self.session_po_token = None;
+        }
+        None
     }
 
     /// The streams kept for reopening (tests).
@@ -676,7 +766,7 @@ impl SessionUrlResolver {
         let executable = self.discover()?;
         let po_token = youtube_access::youtube_video_id(url)
             .as_deref()
-            .and_then(|id| self.po_tokens.get(id, Instant::now()));
+            .and_then(|id| self.po_token_for(id));
         let material = self.worker_material(AccessMaterial {
             po_token,
             ..AccessMaterial::default()
@@ -917,14 +1007,13 @@ impl SessionUrlResolver {
         okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
-        let po_token = video_id
-            .as_deref()
-            .and_then(|id| self.po_tokens.get(id, Instant::now()));
+        let po_token = video_id.as_deref().and_then(|id| self.po_token_for(id));
         let can_ask = video_id.is_some() && self.web_view;
+        let has_external_cookies = !self.private && self.external_cookies.is_some();
         let max_attempts = if okp_core::youtube_open::is_youtube_url(&original_url) {
             2 + usize::from(self.managed_js_runtime().is_some())
                 + usize::from(can_ask || po_token.is_some())
-                + usize::from(can_ask && !self.private)
+                + usize::from((can_ask && !self.private) || has_external_cookies)
         } else {
             1
         };
@@ -990,6 +1079,7 @@ impl SessionUrlResolver {
             asked_po_token: false,
             asked_cookies: false,
             refusal_retry: retry.as_ref().is_some_and(|hint| hint.refusal_retry),
+            bot_wall_detail: None,
         };
         let first_step = retry
             .as_ref()
@@ -1078,10 +1168,18 @@ impl SessionUrlResolver {
     }
 
     fn worker_material(&self, material: AccessMaterial) -> AccessMaterial {
+        let external_cookies = if self.private {
+            None
+        } else {
+            material
+                .external_cookies
+                .or_else(|| self.external_cookies.clone())
+        };
         AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
             stream_check: Some(youtube_access::probe_stream),
             js_runtime: self.js_runtime_args(),
+            external_cookies,
             ..material
         }
     }
@@ -1359,7 +1457,10 @@ impl SessionUrlResolver {
             });
         }
         match outcome.result {
-            Err(UrlResolveError::BotWall { .. }) => {
+            Err(UrlResolveError::BotWall { detail, .. }) => {
+                if job.bot_wall_detail.is_none() && !detail.is_empty() {
+                    job.bot_wall_detail = Some(detail);
+                }
                 if outcome.tried.contains(&AccessStep::PoToken)
                     && let Some(video_id) = &job.video_id
                 {
@@ -1614,11 +1715,15 @@ impl SessionUrlResolver {
                 publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
             }
             let sign_in = self.sign_in_offer(&job);
+            let detail = job
+                .bot_wall_detail
+                .clone()
+                .unwrap_or_else(|| "YouTube bot check".to_owned());
             return Some(completion(
                 generation,
                 &job,
                 Err(UrlResolveError::BotWall {
-                    detail: "YouTube bot check".to_owned(),
+                    detail,
                     tried: job.tried.clone(),
                     sign_in,
                 }),
@@ -1672,14 +1777,27 @@ impl SessionUrlResolver {
     }
 
     fn sign_in_offer(&self, job: &Job) -> SignInOffer {
-        if !self.web_view || job.video_id.is_none() {
-            SignInOffer::Unavailable
-        } else if self.private {
-            SignInOffer::PrivateSession
-        } else if job.tried.contains(&AccessStep::SignedIn) {
-            SignInOffer::AlreadySignedIn
+        if job.video_id.is_none() {
+            return SignInOffer::Unavailable;
+        }
+        if self.web_view {
+            if self.private {
+                SignInOffer::PrivateSession
+            } else if job.tried.contains(&AccessStep::SignedIn) {
+                SignInOffer::AlreadySignedIn
+            } else {
+                SignInOffer::Offered
+            }
+        } else if self.settings_recovery {
+            if self.private {
+                SignInOffer::PrivateSession
+            } else if job.tried.contains(&AccessStep::SignedIn) {
+                SignInOffer::AlreadySignedIn
+            } else {
+                SignInOffer::ConfigureSettings
+            }
         } else {
-            SignInOffer::Offered
+            SignInOffer::Unavailable
         }
     }
 
@@ -2208,6 +2326,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             asked_po_token: true,
             asked_cookies: false,
             refusal_retry: false,
+            bot_wall_detail: None,
         };
         resolver.pending = Some(Pending {
             generation: resolver.generation,

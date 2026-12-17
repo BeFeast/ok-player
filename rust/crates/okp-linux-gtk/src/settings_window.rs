@@ -128,6 +128,11 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
+                page.append(&settings_youtube_access_section(
+                    &window,
+                    Rc::clone(&self.state),
+                    Rc::clone(&self.status_toast),
+                ));
 
                 let privacy = settings_section("Privacy");
                 let detail = gtk::Label::new(Some(
@@ -180,14 +185,32 @@ pub(crate) fn open_settings_window(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) {
+    open_settings_window_at_page(parent, state, status_toast, None);
+}
+
+pub(crate) fn open_settings_window_at_page(
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+    requested_page: Option<SettingsPage>,
+) {
     let started = Instant::now();
-    let initial_page = env::var("OKP_OPEN_SETTINGS_PAGE_ON_STARTUP")
-        .ok()
-        .and_then(|page| normalized_settings_page(&page))
+    let initial_page = requested_page
+        .or_else(|| {
+            env::var("OKP_OPEN_SETTINGS_PAGE_ON_STARTUP")
+                .ok()
+                .and_then(|page| normalized_settings_page(&page))
+        })
         .unwrap_or(SettingsPage::About);
     let page_id = initial_page.id();
 
     if let Some(window) = existing_companion_window(&state, CompanionWindowKind::Settings) {
+        if let Some(page) = requested_page {
+            let switcher = state.borrow().settings_page_switcher.clone();
+            if let Some(switch) = switcher {
+                switch(page);
+            }
+        }
         let already_mapped = window.is_mapped();
         if !already_mapped {
             begin_companion_map_timing(
@@ -256,6 +279,18 @@ pub(crate) fn open_settings_window(
     page_builder.ensure_page(&stack, initial_page);
 
     stack.set_visible_child_name(initial_page.id());
+    {
+        let switch_builder = Rc::clone(&page_builder);
+        let switch_stack = stack.clone();
+        state.borrow_mut().settings_page_switcher = Some(Rc::new(move |page| {
+            switch_builder.ensure_page(&switch_stack, page);
+            switch_stack.set_visible_child_name(page.id());
+        }));
+    }
+    let cleanup_state = Rc::clone(&state);
+    window.connect_destroy(move |_| {
+        cleanup_state.borrow_mut().settings_page_switcher = None;
+    });
     let (rail, search) = settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
     connect_settings_search_shortcut(&window, &search);
     let rail_frame = settings_nav_rail_frame(rail, max_body_height.get());

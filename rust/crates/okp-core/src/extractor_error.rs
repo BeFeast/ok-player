@@ -76,6 +76,7 @@ const PATH_OPTIONS: &[&str] = &["--cookies", "--load-info-json", "--netrc-locati
 /// Command-line options whose next argument is private.
 const PRIVATE_OPTIONS: &[&str] = &[
     "--cookies",
+    "--cookies-from-browser",
     "--add-header",
     "--password",
     "--video-password",
@@ -84,6 +85,21 @@ const PRIVATE_OPTIONS: &[&str] = &[
     "--ap-username",
     "--twofactor",
     "--extractor-args",
+];
+
+/// Browser names `yt-dlp --cookies-from-browser` accepts, used to distinguish
+/// an actual option argument from prose advice (`--cookies-from-browser or`).
+const COOKIE_BROWSERS: &[&str] = &[
+    "brave",
+    "chrome",
+    "chromium",
+    "edge",
+    "firefox",
+    "librewolf",
+    "opera",
+    "safari",
+    "vivaldi",
+    "whale",
 ];
 
 /// Query parameters that only identify public media and are worth keeping.
@@ -111,6 +127,7 @@ pub fn sanitize_extractor_text(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     let mut path_next = false;
+    let mut browser_next = false;
     let mut bearer_next = false;
     let mut index = 0;
     while index < words.len() {
@@ -134,6 +151,17 @@ pub fn sanitize_extractor_text(text: &str) -> String {
                 continue;
             }
         }
+        if browser_next {
+            browser_next = false;
+            // A browser spec (`firefox`, `chrome:Profile 1`, `brave+gnomekeyring:/home/...`)
+            // is private, whereas `--cookies-from-browser or --cookies` is advice.
+            let end = path_span_end(&words, index - 1);
+            if word == REDACTED || end > index - 1 || is_browser_cookie_spec(word) {
+                index = end + 1;
+                out.push(REDACTED.to_owned());
+                continue;
+            }
+        }
         if bearer_next {
             bearer_next = false;
             out.push(redact_core(word));
@@ -144,6 +172,11 @@ pub fn sanitize_extractor_text(text: &str) -> String {
             && PRIVATE_OPTIONS.contains(&option)
         {
             out.push(format!("{}={REDACTED}", &word[..option.len()]));
+            continue;
+        }
+        if lower == "--cookies-from-browser" {
+            browser_next = true;
+            out.push(word.to_owned());
             continue;
         }
         if PATH_OPTIONS.contains(&lower.as_str()) {
@@ -177,6 +210,18 @@ pub fn sanitize_extractor_text(text: &str) -> String {
         out.push(sanitize_word(word));
     }
     out.join(" ")
+}
+
+fn is_browser_cookie_spec(word: &str) -> bool {
+    let (_, core, _) = split_punctuation(word);
+    if core.is_empty() {
+        return false;
+    }
+    if core.contains([':', '+', '/', '\\']) {
+        return true;
+    }
+    let lower = core.to_ascii_lowercase();
+    COOKIE_BROWSERS.contains(&lower.as_str())
 }
 
 /// [`sanitize_extractor_text`], cut to [`MAX_REASON_CHARS`] with an ellipsis.
@@ -794,6 +839,16 @@ mod tests {
         assert_eq!(
             sanitize_extractor_text("--cookies cookies.txt --password hunter2"),
             "--cookies [redacted] --password [redacted]"
+        );
+        assert_eq!(
+            sanitize_extractor_text(
+                "failed with --cookies-from-browser firefox:default-release and --cookies-from-browser=chrome+gnomekeyring:/home/alice/Profile"
+            ),
+            "failed with --cookies-from-browser [redacted] and --cookies-from-browser=[redacted]"
+        );
+        assert_eq!(
+            sanitize_extractor_text("--cookies-from-browser firefox"),
+            "--cookies-from-browser [redacted]"
         );
     }
 

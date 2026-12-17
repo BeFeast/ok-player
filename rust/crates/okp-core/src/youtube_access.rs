@@ -108,12 +108,104 @@ impl AccessStep {
 pub enum SignInOffer {
     /// This shell has no player-owned web view to sign in with.
     Unavailable,
+    /// This shell has no embedded web view, but the user can configure opt-in
+    /// browser cookies, a cookies file, or a session PO token in Settings (#1264).
+    ConfigureSettings,
     /// A private session never uses the sign-in.
     PrivateSession,
     /// Not signed in yet: the card offers it.
     Offered,
     /// The sign-in was used and YouTube still refused.
     AlreadySignedIn,
+}
+
+/// Browsers supported by `yt-dlp --cookies-from-browser` on Linux desktop shells.
+pub const SUPPORTED_COOKIE_BROWSERS: &[(&str, &str)] = &[
+    ("firefox", "Firefox"),
+    ("chrome", "Google Chrome"),
+    ("chromium", "Chromium"),
+    ("brave", "Brave"),
+    ("edge", "Microsoft Edge"),
+    ("vivaldi", "Vivaldi"),
+    ("opera", "Opera"),
+];
+
+/// Explicit opt-in cookie supply for shells without an embedded web view (#1264).
+/// Never active by default and never used during a private session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalCookies {
+    /// Read cookies from a browser profile via `yt-dlp --cookies-from-browser <spec>`.
+    Browser(String),
+    /// Read YouTube/Google cookies from a Netscape `cookies.txt` file, filtered to
+    /// [`is_account_cookie_domain`] and copied into a private `0600` temporary
+    /// [`CookieFile`] so the user's file is never modified and unrelated domains
+    /// are never handed to `yt-dlp`.
+    File(PathBuf),
+}
+
+/// True when `spec` is a safe `yt-dlp --cookies-from-browser` argument:
+/// non-empty, bounded length, no control characters, never starting with `-`
+/// (option injection), and starting with a valid ASCII browser identifier.
+#[must_use]
+pub fn is_safe_browser_spec(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.len() > 256 || spec.starts_with('-') {
+        return false;
+    }
+    if spec.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let browser = spec
+        .split([':', '+', '/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    !browser.is_empty()
+        && browser
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// A session-scoped proof-of-origin token supplied by the user on a shell without
+/// an embedded web view (#1264). Held in memory only (at most
+/// [`MAX_PO_TOKEN_LIFETIME`]), never written to disk, and never used in a private
+/// session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPoToken {
+    /// The GVS / player PO token string.
+    pub content_token: String,
+    /// Optional visitor data paired with the token.
+    pub visitor_data: Option<String>,
+}
+
+impl SessionPoToken {
+    /// `None` unless every part is safe to place in `--extractor-args`.
+    #[must_use]
+    pub fn validated(self) -> Option<Self> {
+        let content_token = self.content_token.trim().to_owned();
+        let visitor_data = self
+            .visitor_data
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let safe = is_safe_token(&content_token)
+            && visitor_data.as_deref().is_none_or(is_safe_visitor_data);
+        safe.then_some(Self {
+            content_token,
+            visitor_data,
+        })
+    }
+
+    /// Bind this session token to a specific validated YouTube `video_id`.
+    #[must_use]
+    pub fn for_video(&self, video_id: &str) -> Option<PoToken> {
+        PoToken {
+            video_id: video_id.to_owned(),
+            visitor_data: self.visitor_data.clone(),
+            content_token: self.content_token.clone(),
+            session_token: None,
+        }
+        .validated()
+    }
 }
 
 /// A proof-of-origin token minted by YouTube's own web client in a web view the
@@ -506,6 +598,9 @@ pub struct AccessMaterial {
     pub po_token: Option<PoToken>,
     /// The signed-in web view's cookies; `None` when not to be used.
     pub cookies: Option<Vec<WebCookie>>,
+    /// Explicit opt-in external cookies (browser or Netscape file) for shells
+    /// without an embedded web view; `None` when off or in a private session.
+    pub external_cookies: Option<ExternalCookies>,
     /// Where the temporary cookies file is written.
     pub cookie_dir: PathBuf,
 }
@@ -638,6 +733,8 @@ pub fn resolve_with_recovery(
     let mut rotated = Vec::new();
     let mut bot_wall: Option<String> = None;
     let mut last_error: Option<UrlResolveError> = None;
+    let mut jump_to_signed_in = false;
+    let has_signed_in_material = material.cookies.is_some() || material.external_cookies.is_some();
     // Every step after the first runs with the JavaScript runtime, and a
     // resolved stream YouTube refuses to serve counts as the bot wall.
     let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
@@ -659,6 +756,9 @@ pub fn resolve_with_recovery(
         checked(plain(&args))
     };
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
+        if jump_to_signed_in && step != AccessStep::SignedIn {
+            continue;
+        }
         let begun = Instant::now();
         let result = match step {
             AccessStep::Default => {
@@ -689,24 +789,74 @@ pub fn resolve_with_recovery(
                 }
             }
             AccessStep::SignedIn => {
-                let Some(cookies) = material.cookies.as_ref() else {
-                    continue;
-                };
-                started(step);
-                match CookieFile::write(&material.cookie_dir, cookies) {
-                    Ok(file) => {
-                        let mut args = vec!["--cookies".to_owned()];
-                        args.push(file.path().to_string_lossy().into_owned());
-                        let result = run(&args);
-                        if let Ok(after) = file.read_back() {
-                            rotated = rotated_cookies(cookies, &after);
+                if let Some(cookies) = material.cookies.as_ref() {
+                    started(step);
+                    match CookieFile::write(&material.cookie_dir, cookies) {
+                        Ok(file) => {
+                            let mut args = vec!["--cookies".to_owned()];
+                            args.push(file.path().to_string_lossy().into_owned());
+                            let result = run(&args);
+                            if let Ok(after) = file.read_back() {
+                                rotated = rotated_cookies(cookies, &after);
+                            }
+                            drop(file);
+                            result
                         }
-                        drop(file);
-                        result
+                        Err(error) => Err(UrlResolveError::Failed {
+                            detail: format!("Could not write the YouTube cookies file: {error}"),
+                        }),
                     }
-                    Err(error) => Err(UrlResolveError::Failed {
-                        detail: format!("Could not write the YouTube cookies file: {error}"),
-                    }),
+                } else if let Some(external) = material.external_cookies.as_ref() {
+                    started(step);
+                    match external {
+                        ExternalCookies::Browser(spec) => {
+                            let spec = spec.trim();
+                            if !is_safe_browser_spec(spec) {
+                                Err(UrlResolveError::Failed {
+                                    detail: "Configured browser cookie source is invalid."
+                                        .to_owned(),
+                                })
+                            } else {
+                                run(&["--cookies-from-browser".to_owned(), spec.to_owned()])
+                            }
+                        }
+                        ExternalCookies::File(path) => match fs::read_to_string(path) {
+                            Ok(raw) => {
+                                let account: Vec<WebCookie> = parse_netscape_cookie_text(&raw)
+                                    .into_iter()
+                                    .filter(writable_cookie)
+                                    .collect();
+                                if account.is_empty() {
+                                    Err(UrlResolveError::Failed {
+                                        detail: "The configured cookies file contains no YouTube or Google cookies."
+                                            .to_owned(),
+                                    })
+                                } else {
+                                    match CookieFile::write(&material.cookie_dir, &account) {
+                                        Ok(file) => {
+                                            let args = vec![
+                                                "--cookies".to_owned(),
+                                                file.path().to_string_lossy().into_owned(),
+                                            ];
+                                            let result = run(&args);
+                                            drop(file);
+                                            result
+                                        }
+                                        Err(_) => Err(UrlResolveError::Failed {
+                                            detail: "Could not prepare the YouTube cookies file."
+                                                .to_owned(),
+                                        }),
+                                    }
+                                }
+                            }
+                            Err(_) => Err(UrlResolveError::Failed {
+                                detail: "Could not read the configured YouTube cookies file."
+                                    .to_owned(),
+                            }),
+                        },
+                    }
+                } else {
+                    continue;
                 }
             }
         };
@@ -729,6 +879,12 @@ pub fn resolve_with_recovery(
                     tried,
                     rotated_cookies: rotated,
                 };
+            }
+            Err(error @ UrlResolveError::SignInRequired { .. })
+                if step < AccessStep::SignedIn && has_signed_in_material =>
+            {
+                jump_to_signed_in = true;
+                last_error = Some(error);
             }
             Err(error) if continues_after(step, &error) => {
                 if let UrlResolveError::BotWall { detail, .. } = &error
@@ -784,6 +940,12 @@ pub fn bot_wall_diagnostic(
             PlaybackFailureKind::SignInRequired,
             format!(
                 "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Sign in to YouTube in OK Player once to play this video."
+            ),
+        ),
+        SignInOffer::ConfigureSettings => (
+            PlaybackFailureKind::SignInRequired,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Configure browser cookies, a cookies file, or a PO token in Settings → Integration → Online video, then retry."
             ),
         ),
         SignInOffer::PrivateSession => (

@@ -829,7 +829,26 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             load_new_url_source(&state.borrow(), &url)
         }
         Err(error) => {
-            fail_url_resolution(state, url, url_resolver::diagnose_resolve_error(&error));
+            let mut diagnostic = url_resolver::diagnose_resolve_error(&error);
+            if matches!(error, UrlResolveError::SignInRequired { .. })
+                && okp_core::youtube_open::is_youtube_url(&url)
+                && !state.borrow().private_session
+            {
+                diagnostic.kind = okp_core::playback_failure::PlaybackFailureKind::SignInRequired;
+                let recovery = "Configure browser cookies or a cookies file in Settings → Integration → Online video, then retry.";
+                if let Some((head, reason)) = diagnostic
+                    .message
+                    .split_once(&format!("\n{}", url_resolver::EXTRACTOR_REASON_PREFIX))
+                {
+                    diagnostic.message = format!(
+                        "{head} {recovery}\n{}{reason}",
+                        url_resolver::EXTRACTOR_REASON_PREFIX
+                    );
+                } else {
+                    diagnostic.message = format!("{} {recovery}", diagnostic.message);
+                }
+            }
+            fail_url_resolution(state, url, diagnostic);
             return None;
         }
     };

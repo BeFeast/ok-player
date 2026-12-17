@@ -8,9 +8,10 @@ use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
 use crate::hwdec_policy::{self, HwdecPlan};
 use crate::settings::{
     AppearanceTheme, HistoryRetention, ScreenshotFormat, Settings, SkippedUpdateVersions,
-    UpdateChannel,
+    UpdateChannel, YoutubeCookiesSource,
 };
 use crate::subtitle_style::{self, SubtitleStyle};
+use crate::youtube_access::{ExternalCookies, is_safe_browser_spec};
 
 const DEFAULT_VOLUME: f64 = 100.0;
 const MAX_VOLUME: f64 = 130.0;
@@ -413,6 +414,45 @@ impl SettingsStore {
             .unwrap_or(crate::replay_cache::DEFAULT_REPLAY_CACHE_CAPACITY_BYTES)
     }
 
+    pub fn youtube_cookies_source(&self) -> YoutubeCookiesSource {
+        self.data
+            .online_video
+            .youtube_cookies_source
+            .unwrap_or_default()
+    }
+
+    pub fn youtube_cookies_browser(&self) -> Option<&str> {
+        self.data
+            .online_video
+            .youtube_cookies_browser
+            .as_deref()
+            .map(str::trim)
+            .filter(|spec| is_safe_browser_spec(spec))
+    }
+
+    pub fn youtube_cookies_file(&self) -> Option<PathBuf> {
+        self.data
+            .online_video
+            .youtube_cookies_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    }
+
+    /// The resolved external cookie supply for YouTube recovery, or `None` when
+    /// disabled or incomplete.
+    pub fn youtube_external_cookies(&self) -> Option<ExternalCookies> {
+        match self.youtube_cookies_source() {
+            YoutubeCookiesSource::Off => None,
+            YoutubeCookiesSource::Browser => self
+                .youtube_cookies_browser()
+                .map(|browser| ExternalCookies::Browser(browser.to_owned())),
+            YoutubeCookiesSource::File => self.youtube_cookies_file().map(ExternalCookies::File),
+        }
+    }
+
     /// Whether turning `ok-player://` link handling back on should make OK Player the scheme's
     /// default handler again (#850).
     pub fn restore_uri_scheme_default(&self) -> bool {
@@ -661,6 +701,54 @@ impl SettingsStore {
         }
         if self.replay_cache_max_bytes() != max_bytes {
             self.data.online_video.replay_cache_max_bytes = Some(max_bytes);
+            self.dirty = true;
+        }
+        true
+    }
+
+    pub fn set_youtube_cookies_source(&mut self, source: YoutubeCookiesSource) {
+        if self.youtube_cookies_source() != source {
+            // Keep `Off` absent so default settings files stay minimal.
+            self.data.online_video.youtube_cookies_source =
+                (source != YoutubeCookiesSource::Off).then_some(source);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_youtube_cookies_browser(&mut self, browser: Option<String>) -> bool {
+        let normalized = match browser {
+            Some(value) => {
+                let trimmed = value.trim().to_owned();
+                if trimmed.is_empty() {
+                    None
+                } else if is_safe_browser_spec(&trimmed) {
+                    Some(trimmed)
+                } else {
+                    return false;
+                }
+            }
+            None => None,
+        };
+        if self.data.online_video.youtube_cookies_browser != normalized {
+            self.data.online_video.youtube_cookies_browser = normalized;
+            self.dirty = true;
+        }
+        true
+    }
+
+    pub fn set_youtube_cookies_file(&mut self, path: Option<PathBuf>) -> bool {
+        let normalized = match path {
+            Some(path) => {
+                if !path.is_absolute() {
+                    return false;
+                }
+                let text = path.to_string_lossy().trim().to_owned();
+                if text.is_empty() { None } else { Some(text) }
+            }
+            None => None,
+        };
+        if self.data.online_video.youtube_cookies_file != normalized {
+            self.data.online_video.youtube_cookies_file = normalized;
             self.dirty = true;
         }
         true

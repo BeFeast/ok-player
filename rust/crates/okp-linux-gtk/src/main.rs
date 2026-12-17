@@ -290,7 +290,9 @@ struct ShellUrlResolver(SessionUrlResolver);
 
 impl Default for ShellUrlResolver {
     fn default() -> Self {
-        Self(SessionUrlResolver::new(Arc::new(|| {}), Vec::new()))
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_settings_recovery(true);
+        Self(resolver)
     }
 }
 
@@ -447,6 +449,7 @@ struct PlayerState {
     /// The short, copyable reason for the most recent load failure — surfaced
     /// through the in-canvas card's Copy details action instead of raw logs.
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
+    settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
     /// Intended fullscreen state for the double-click contract. The window's own
     /// `is_fullscreen` lags the Wayland compositor, so every toggle path decides
     /// from this eagerly-flipped intent and reconciles it with the `fullscreened`
@@ -1299,6 +1302,7 @@ struct MediaStateOverlay {
     stack: gtk::Stack,
     spinner: gtk::Spinner,
     retry_button: gtk::Button,
+    youtube_settings_button: gtk::Button,
     error_title: gtk::Label,
     error_body: gtk::Label,
 }
@@ -1401,9 +1405,25 @@ impl MediaStateOverlay {
             }
         });
 
+        let youtube_settings_button = gtk::Button::with_label("YouTube settings…");
+        youtube_settings_button.add_css_class("okp-error-secondary");
+        youtube_settings_button.set_visible(false);
+        let yt_settings_parent = parent.clone();
+        let yt_settings_state = Rc::clone(&state);
+        let yt_settings_toast = Rc::clone(&status_toast);
+        youtube_settings_button.connect_clicked(move |_| {
+            open_settings_window_at_page(
+                &yt_settings_parent,
+                Rc::clone(&yt_settings_state),
+                Rc::clone(&yt_settings_toast),
+                Some(SettingsPage::Integration),
+            );
+        });
+
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::Center);
         actions.append(&retry_button);
+        actions.append(&youtube_settings_button);
         actions.append(&open_button);
         actions.append(&copy_button);
 
@@ -1442,6 +1462,7 @@ impl MediaStateOverlay {
             stack,
             spinner,
             retry_button,
+            youtube_settings_button,
             error_title,
             error_body,
         }
@@ -1472,6 +1493,10 @@ impl MediaStateOverlay {
             let is_error = state == "error";
             self.revealer.set_can_target(is_error);
             self.retry_button.set_sensitive(can_retry);
+            self.youtube_settings_button
+                .set_visible(failure.is_some_and(|f| {
+                    f.kind == okp_core::playback_failure::PlaybackFailureKind::SignInRequired
+                }));
             if let Some(failure) = failure {
                 self.error_title.set_text(&failure.title);
                 self.error_body.set_text(&failure.message);
