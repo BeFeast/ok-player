@@ -797,7 +797,7 @@ impl VideoHost {
             }
             return (Self::Software(software_video_area()), startup_mode);
         }
-        let (use_native, auto_fallback) = match requested.as_str() {
+        let (use_native, mut auto_fallback) = match requested.as_str() {
             "gtk" | "gtk-glarea" => (false, false),
             "native" | "native-wayland-egl" if wayland => (true, false),
             "native" | "native-wayland-egl" => {
@@ -812,6 +812,20 @@ impl VideoHost {
                 (wayland, wayland)
             }
         };
+        // An explicit native plane cannot start without a DRI render device or
+        // under forced software GL (#1174); take the automatic path instead of
+        // dropping the launch item.
+        let automatic = okp_core::linux_renderer::wayland_backend_uses_automatic_path(
+            use_native,
+            auto_fallback,
+            use_native && wayland_vaapi_interop_allowed(),
+        );
+        if automatic && !auto_fallback {
+            eprintln!(
+                "Ignoring OKP_VIDEO_BACKEND={requested}; the native Wayland/EGL plane needs an accessible DRI render device and hardware GL"
+            );
+            auto_fallback = true;
+        }
 
         // Without an accessible DRI device, automatic Wayland already falls
         // back from native EGL. GtkGLArea still uses the same software OpenGL
