@@ -55,6 +55,24 @@ fn youtube_video_id_reads_every_youtube_url_shape() {
 }
 
 #[test]
+fn video_titles_reject_share_links_and_queue_query_fragments() {
+    for label in [
+        "fixture0001?si=private",
+        "fixture0001#private",
+        "watch?list=private&v=fixture0001",
+        "See YouTu.Be/fixture0001",
+        "youtube.com/shorts/fixture0001",
+        "//example.org/stream",
+        "clip TOKEN=private",
+        "Untitled media",
+        "videoplayback",
+    ] {
+        assert!(!is_video_title(label), "{label}");
+    }
+    assert!(is_video_title("Can it work? 1 + 1 = 2"));
+}
+
+#[test]
 fn po_token_cache_keeps_a_token_until_its_lifetime_ends_and_caps_it() {
     let now = Instant::now();
     let mut cache = PoTokenCache::default();

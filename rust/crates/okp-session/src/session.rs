@@ -2345,8 +2345,31 @@ impl State {
         self.poll_clip_export();
         self.poll_save_video();
         self.status.observe(observation.buffering_percent);
-        // Remembered per-file choices go first, so the open's own tracks win.
-        let history_title = if self.replay_engine_path.is_some() {
+        // Use one page title for the player, queue and History. libmpv may
+        // lose media-title at EOF or expose the local replay filename.
+        let source = self.machine.machine().snapshot().source.as_ref();
+        let history_title = if let Some(item @ PlaylistItem::Url(url)) = source
+            && okp_core::youtube_open::is_youtube_url(url)
+        {
+            use okp_core::youtube_access::is_video_title;
+            observation.title = self
+                .resolved_title
+                .clone()
+                .or_else(|| {
+                    observation.title.take().filter(|title| {
+                        self.replay_engine_path.is_none()
+                            && is_loaded(self.machine.machine().status())
+                            && is_video_title(title)
+                    })
+                })
+                .or_else(|| self.history.saved_youtube_title(url).map(str::to_owned))
+                .or_else(|| {
+                    self.playlist
+                        .entry_title(item)
+                        .filter(|title| okp_core::youtube_access::is_saved_video_title(title))
+                });
+            observation.title.as_deref()
+        } else if self.replay_engine_path.is_some() {
             None
         } else {
             observation
@@ -2354,6 +2377,7 @@ impl State {
                 .as_deref()
                 .or(self.resolved_title.as_deref())
         };
+        // Remembered per-file choices go first, so the open's own tracks win.
         if loaded {
             let restored = self
                 .history
@@ -7103,6 +7127,46 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             })
             else {
                 panic!("expected WelcomeShelf");
+            };
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].source.location, original);
+            assert_eq!(entries[0].title, "Fixture YouTube");
+
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(77.0);
+                    obs.title = Some("videoplayback".to_owned());
+                },
+                vec![],
+            );
+            assert!(wait_for(|| session.snapshot().time_pos == Some(77.0)));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = None;
+                    obs.playback.duration = None;
+                    obs.title = Some("Untitled media".to_owned());
+                },
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        path: None,
+                        diagnostic_messages: vec![],
+                        last_duration: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Ended));
+            let QueryResult::History {
+                result: HistoryQueryResult::WelcomeShelf { entries, .. },
+            } = session.query(&Query::History {
+                query: HistoryQuery::WelcomeShelf {
+                    limit: 5,
+                    utc_offset_seconds: 0,
+                },
+            })
+            else {
+                panic!("expected WelcomeShelf after EOF");
             };
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].source.location, original);

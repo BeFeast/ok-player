@@ -308,6 +308,139 @@ impl PoTokenCache {
     }
 }
 
+/// The decoder may hand back a placeholder or a stream locator when it
+/// drops the media-title property. Neither identifies the public video.
+#[must_use]
+pub fn is_video_title(title: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty()
+        && !title.eq_ignore_ascii_case("Untitled media")
+        && !title.eq_ignore_ascii_case("videoplayback")
+        && !title.starts_with("videoplayback?")
+        && !title.starts_with("watch?v=")
+        && !title.starts_with("YouTube · ")
+        && !title.contains("://")
+        && !contains_video_link(title)
+        && !contains_private_locator(title)
+}
+
+// A queue without metadata can supply only the last segment of the
+// original link, including a share query or a private fragment.
+fn contains_video_link(title: &str) -> bool {
+    if title.starts_with("//")
+        || title.split_once(['?', '#']).is_some_and(|(id, suffix)| {
+            is_video_id(id) && !suffix.is_empty() && !suffix.contains(char::is_whitespace)
+        })
+        || title
+            .split_once('?')
+            .and_then(|(_, query)| query.split_once('='))
+            .is_some_and(|(key, _)| !key.contains(char::is_whitespace))
+    {
+        return true;
+    }
+    let lower = title.to_ascii_lowercase();
+    ["youtu.be/", "youtube.com/", "youtube-nocookie.com/"]
+        .iter()
+        .any(|host| lower.contains(host))
+}
+
+/// Queue copies without metadata use a numbered label. It describes the
+/// row's position in that particular queue, not the original video.
+#[must_use]
+pub fn is_saved_video_title(title: &str) -> bool {
+    let label = title.trim();
+    is_video_title(label)
+        && !["Video ", "YouTube video "].into_iter().any(|prefix| {
+            label
+                .strip_prefix(prefix)
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+        })
+}
+
+/// Public page details for Media Information. The engine URL, extractor's
+/// webpage URL and the user's tracking/query parameters are never forwarded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeVideo {
+    pub page_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl YoutubeVideo {
+    /// Browser destinations need stricter checks than the resolver's host hint.
+    /// Accept only unambiguous single-video pages and retain just their ID.
+    #[must_use]
+    pub fn from_page(
+        original: &str,
+        resolved_id: Option<&str>,
+        description: Option<&str>,
+    ) -> Option<Self> {
+        crate::media_download::validate_public_http_url(original).ok()?;
+        if original.chars().any(char::is_control) || original.contains('\\') {
+            return None;
+        }
+        let (_, rest) = original.split_once("://")?;
+        let page = rest.split('#').next()?;
+        let (base, query) = page.split_once('?').unwrap_or((page, ""));
+        let (host, path) = base.split_once('/')?;
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if query.split('&').any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(key, _)| key.contains('%'))
+        }) {
+            return None;
+        }
+        let mut ids = query.split('&').filter_map(|pair| pair.strip_prefix("v="));
+        let host = host.to_ascii_lowercase();
+        let id = match host.as_str() {
+            "youtu.be" | "www.youtu.be" => path,
+            "youtube-nocookie.com" | "www.youtube-nocookie.com" => path.strip_prefix("embed/")?,
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+                if path == "watch" {
+                    ids.next()?
+                } else {
+                    let ("shorts" | "embed" | "live" | "v", id) = path.split_once('/')? else {
+                        return None;
+                    };
+                    id
+                }
+            }
+            _ => return None,
+        };
+        if !is_video_id(id)
+            || ids.next().is_some()
+            || resolved_id.is_some_and(|reported| reported != id)
+        {
+            return None;
+        }
+        Some(Self {
+            page_url: format!("https://www.youtube.com/watch?v={id}"),
+            description: description
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().take(5000).collect::<String>())
+                .filter(|text| !contains_private_locator(text)),
+        })
+    }
+}
+
+fn contains_private_locator(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "googlevideo.com/",
+        "://127.",
+        "://localhost",
+        "://[::1]",
+        "file://",
+        "token=",
+        "sig=",
+        "signature=",
+        "api_key=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// The 11-character id of a YouTube video URL (`watch?v=`, `youtu.be/`,
 /// `/shorts/`, `/embed/`, `/live/`, `/v/`).
 #[must_use]
