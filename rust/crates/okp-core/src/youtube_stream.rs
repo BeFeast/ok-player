@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +45,7 @@ const VIDEO_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const AUDIO_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const TAIL_PIN_BYTES: u64 = 256 * 1024;
 const READAHEAD_CHUNKS: usize = 2;
+const TERMINAL_REFUSALS_MAX_ENTRIES: usize = 64;
 
 const WARM_HEAD_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WARM_RECENT_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -648,6 +649,12 @@ impl WarmMediaCache {
         }
     }
 
+    fn remove(&mut self, key: &WarmKey) {
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+        }
+    }
+
     #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
@@ -661,6 +668,76 @@ impl WarmMediaCache {
 }
 
 static WARM_CACHE: LazyLock<Mutex<WarmMediaCache>> = LazyLock::new(Mutex::default);
+static TERMINAL_REFUSALS: LazyLock<Mutex<HashMap<String, (u16, Instant)>>> =
+    LazyLock::new(Mutex::default);
+static HAS_TERMINAL_REFUSALS: AtomicBool = AtomicBool::new(false);
+
+fn prune_terminal_refusals(map: &mut HashMap<String, (u16, Instant)>) {
+    map.retain(|_, (_, ts)| ts.elapsed() < HANDOFF_LIFETIME);
+}
+
+fn record_terminal_refusal(core: &StreamCore, status: u16) {
+    if core.is_cancelled() {
+        return;
+    }
+    let _ =
+        core.terminal_http_status
+            .compare_exchange(0, status, Ordering::AcqRel, Ordering::Acquire);
+    let mut map = TERMINAL_REFUSALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if core.is_cancelled() {
+        return;
+    }
+    prune_terminal_refusals(&mut map);
+    if !map.contains_key(&core.uri)
+        && map.len() >= TERMINAL_REFUSALS_MAX_ENTRIES
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.entry(core.uri.clone())
+        .or_insert((status, Instant::now()));
+    HAS_TERMINAL_REFUSALS.store(!map.is_empty(), Ordering::Release);
+}
+
+fn clear_terminal_refusals(uris: &[String]) {
+    if uris.is_empty() || !HAS_TERMINAL_REFUSALS.load(Ordering::Acquire) {
+        return;
+    }
+    let mut map = TERMINAL_REFUSALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for uri in uris {
+        map.remove(uri);
+    }
+    prune_terminal_refusals(&mut map);
+    HAS_TERMINAL_REFUSALS.store(!map.is_empty(), Ordering::Release);
+}
+
+/// Non-blocking check returning a terminal HTTP status (such as `403`, `410`,
+/// `415`, or `429`) when any handoff URI in `uris` received a terminal refusal on
+/// its current seek generation.
+///
+/// Uses a lock-free fast path when no refusals exist, never locks `StreamState`,
+/// and stays recorded across `YoutubeStream` drop until [`cancel_handoffs`]
+/// clears `uris` or `HANDOFF_LIFETIME` expires.
+#[must_use]
+pub fn handoff_refusal(uris: &[String]) -> Option<u16> {
+    if uris.is_empty() || !HAS_TERMINAL_REFUSALS.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut map = TERMINAL_REFUSALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    prune_terminal_refusals(&mut map);
+    HAS_TERMINAL_REFUSALS.store(!map.is_empty(), Ordering::Release);
+    uris.iter()
+        .find_map(|uri| map.get(uri).map(|(status, _)| *status))
+}
 
 /// Handle for cancelling a `YoutubeStream` without blocking on active I/O.
 #[derive(Clone)]
@@ -742,7 +819,7 @@ struct StreamState {
     range_supported: Option<bool>,
     header_validated: bool,
     prewarm_headers_done: bool,
-    terminal_error: Option<FetchFailure>,
+    terminal_error: Option<(u64, FetchFailure)>,
     confirmed_eof_at: Option<u64>,
     fg_exhausted: Option<(u64, u64, FetchFailure)>,
     warm_snapshot_saved: bool,
@@ -760,6 +837,16 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn record_terminal_error(&mut self, offset: u64, err: FetchFailure) {
+        let replace = self
+            .terminal_error
+            .as_ref()
+            .is_none_or(|(existing, _)| offset < *existing);
+        if replace {
+            self.terminal_error = Some((offset, err));
+        }
+    }
+
     fn find_block_index(&self, offset: u64) -> Option<usize> {
         self.blocks
             .iter()
@@ -866,11 +953,13 @@ impl StreamState {
 }
 
 struct StreamCore {
+    uri: String,
     spec: StreamSpec,
     agent: ureq::Agent,
     cancelled: Arc<AtomicBool>,
     condvar: Arc<Condvar>,
     atomic_size: Arc<AtomicI64>,
+    terminal_http_status: AtomicU16,
     state: Mutex<StreamState>,
 }
 
@@ -880,6 +969,24 @@ impl StreamCore {
     fn state_for(&self, flight: Flight) -> Option<std::sync::MutexGuard<'_, StreamState>> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (!state.closed && !self.is_cancelled() && flight.current(state.seek_gen)).then_some(state)
+    }
+
+    fn evict_warm_snapshot(&self) {
+        if self.spec.private {
+            return;
+        }
+        let Some(scope) = self.spec.cache_scope.clone() else {
+            return;
+        };
+        let key = WarmKey {
+            scope,
+            url: self.spec.url.clone(),
+            user_agent: self.spec.user_agent.clone(),
+        };
+        WARM_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
     }
 
     fn set_total_size(&self, total: u64) {
@@ -1010,10 +1117,11 @@ impl StreamCore {
             url: self.spec.url.clone(),
             user_agent: self.spec.user_agent.clone(),
         };
-        WARM_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, blocks, total_size);
+        // A refusal may race the copy above. Never reinsert an evicted URL.
+        let mut cache = WARM_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.terminal_http_status.load(Ordering::Acquire) == 0 {
+            cache.insert(key, blocks, total_size);
+        }
     }
 }
 
@@ -1158,6 +1266,7 @@ pub fn cancel_handoffs_with_position(uris: &[String], playback_fraction: Option<
         }
         core.condvar.notify_all();
     }
+    clear_terminal_refusals(uris);
 }
 
 /// Register a resolved direct stream URL and immediately start pre-warming its
@@ -1234,7 +1343,7 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
         range_supported: if warm_hit.is_some() { Some(true) } else { None },
         header_validated: warm_hit.is_some(),
         prewarm_headers_done: !target_allowed || warm_hit.is_some(),
-        terminal_error: (!target_allowed).then_some(FetchFailure::TerminalHttp(403)),
+        terminal_error: (!target_allowed).then_some((0, FetchFailure::TerminalHttp(403))),
         confirmed_eof_at: None,
         fg_exhausted: None,
         warm_snapshot_saved: false,
@@ -1311,13 +1420,18 @@ pub fn register_handoff_with_probe(spec: StreamSpec, probed: Option<ProbedInitia
     }
 
     let core = Arc::new(StreamCore {
+        uri: uri.clone(),
         spec,
         agent,
         cancelled: Arc::new(AtomicBool::new(false)),
         condvar: Arc::new(Condvar::new()),
         atomic_size,
+        terminal_http_status: AtomicU16::new(if target_allowed { 0 } else { 403 }),
         state: Mutex::new(initial_state),
     });
+    if !target_allowed {
+        record_terminal_refusal(&core, 403);
+    }
 
     {
         let mut pending = PENDING_HANDOFFS
@@ -1920,9 +2034,8 @@ fn run_prewarm(
                         core.save_warm_snapshot(None, None, false);
                         break;
                     }
-                    Some(err @ FetchFailure::TerminalHttp(_)) => {
-                        let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        state.terminal_error = Some(err);
+                    Some(FetchFailure::TerminalHttp(status)) => {
+                        record_terminal_http_for_flight(&core, Flight::Prewarm, cursor, status);
                         break;
                     }
                     Some(FetchFailure::Cancelled) => break,
@@ -1963,9 +2076,13 @@ fn run_prewarm(
                     cursor == 0,
                     budget,
                 );
-                if let Some(err @ FetchFailure::TerminalHttp(_)) = drain.err {
-                    let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.terminal_error = Some(err);
+                if let Some(FetchFailure::TerminalHttp(status)) = drain.err {
+                    record_terminal_http_for_flight(
+                        &core,
+                        Flight::Prewarm,
+                        drain.end_offset,
+                        status,
+                    );
                 }
                 break;
             }
@@ -1975,9 +2092,8 @@ fn run_prewarm(
                 state.confirmed_eof_at = Some(total);
                 break;
             }
-            Err(err @ FetchFailure::TerminalHttp(_)) => {
-                let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.terminal_error = Some(err);
+            Err(FetchFailure::TerminalHttp(status)) => {
+                record_terminal_http_for_flight(&core, Flight::Prewarm, cursor, status);
                 break;
             }
             Err(FetchFailure::Cancelled) => break,
@@ -1996,6 +2112,23 @@ fn run_prewarm(
     let mut state = core.state.lock().unwrap_or_else(PoisonError::into_inner);
     state.in_flight.retain(|f| f.flight != Flight::Prewarm);
     state.prewarm_headers_done = true;
+    core.condvar.notify_all();
+}
+
+fn record_terminal_http_for_flight(
+    core: &StreamCore,
+    flight: Flight,
+    failed_offset: u64,
+    status: u16,
+) {
+    {
+        let Some(mut state) = core.state_for(flight) else {
+            return;
+        };
+        state.record_terminal_error(failed_offset, FetchFailure::TerminalHttp(status));
+        record_terminal_refusal(core, status);
+    }
+    core.evict_warm_snapshot();
     core.condvar.notify_all();
 }
 
@@ -2083,11 +2216,8 @@ fn run_foreground_fetch(core: Arc<StreamCore>, fg_start: u64, requested_end: u64
                             zero_progress_retries = 0;
                         }
                     }
-                    Some(err @ FetchFailure::TerminalHttp(_)) => {
-                        let Some(mut state) = core.state_for(flight) else {
-                            break;
-                        };
-                        state.terminal_error = Some(err);
+                    Some(FetchFailure::TerminalHttp(status)) => {
+                        record_terminal_http_for_flight(&core, flight, cursor, status);
                         break;
                     }
                     Some(FetchFailure::Cancelled) => break,
@@ -2143,11 +2273,8 @@ fn run_foreground_fetch(core: Arc<StreamCore>, fg_start: u64, requested_end: u64
                 cursor = drain.end_offset;
                 match drain.err {
                     None => break,
-                    Some(err @ FetchFailure::TerminalHttp(_)) => {
-                        let Some(mut state) = core.state_for(flight) else {
-                            break;
-                        };
-                        state.terminal_error = Some(err);
+                    Some(FetchFailure::TerminalHttp(status)) => {
+                        record_terminal_http_for_flight(&core, flight, cursor, status);
                         break;
                     }
                     Some(FetchFailure::Cancelled) => break,
@@ -2172,11 +2299,8 @@ fn run_foreground_fetch(core: Arc<StreamCore>, fg_start: u64, requested_end: u64
                     }
                 }
             }
-            Err(err @ FetchFailure::TerminalHttp(_)) => {
-                let Some(mut state) = core.state_for(flight) else {
-                    break;
-                };
-                state.terminal_error = Some(err);
+            Err(FetchFailure::TerminalHttp(status)) => {
+                record_terminal_http_for_flight(&core, flight, cursor, status);
                 break;
             }
             Err(FetchFailure::Cancelled) => break,
@@ -2370,8 +2494,16 @@ fn run_readahead(core: Arc<StreamCore>) {
                     core.condvar.notify_all();
                     None
                 }
-                Err((err @ FetchFailure::TerminalHttp(_), _)) => {
-                    state.terminal_error = Some(err);
+                Err((err @ FetchFailure::TerminalHttp(status), _)) => {
+                    let active = !state.closed && !core.is_cancelled();
+                    if active {
+                        state.record_terminal_error(target_start, err);
+                        record_terminal_refusal(&core, status);
+                    }
+                    drop(state);
+                    if active {
+                        core.evict_warm_snapshot();
+                    }
                     core.condvar.notify_all();
                     return;
                 }
@@ -2570,7 +2702,7 @@ impl YoutubeStream {
                 self.offset += n as u64;
                 state.last_read_offset = self.offset;
                 self.streak = self.streak.saturating_add(1);
-                if state.bounded_supported == Some(true) {
+                if state.bounded_supported == Some(true) && state.terminal_error.is_none() {
                     state.readahead_cursor = Some(self.offset);
                     self.ensure_readahead_locked(&mut state);
                 }
@@ -2578,7 +2710,25 @@ impl YoutubeStream {
             }
 
             // 2. Terminal error (only 403/410/415/429 or blocked redirect).
-            if let Some(err) = state.terminal_error.clone() {
+            // Drain an already-open earlier 206 prewarm/foreground chunk cleanly
+            // without mid-frame truncation, while never issuing new HTTP requests.
+            if let Some((failed_offset, err)) = state.terminal_error.clone() {
+                if self.offset < failed_offset
+                    && state.in_flight.iter().any(|flight| {
+                        !matches!(flight.flight, Flight::Readahead(_))
+                            && flight.flight.current(state.seek_gen)
+                            && self.offset >= flight.start
+                            && self.offset <= flight.requested_end
+                    })
+                {
+                    let (guard, _) = self
+                        .core
+                        .condvar
+                        .wait_timeout(state, WAIT_SLICE)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(guard);
+                    continue;
+                }
                 return Err(err.into_io_error());
             }
 
@@ -4007,5 +4157,314 @@ mod tests {
             YoutubeStream::open(&register_handoff_with_probe(edl_spec, Some(edl_probed))).is_none()
         );
         WARM_CACHE.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn handoff_refusal_reports_mid_stream_403_without_retrying_and_clears_on_cancel() {
+        let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        WARM_CACHE.lock().unwrap().clear();
+        let payload = Arc::new(make_payload(2 * 1024 * 1024));
+        let (url, _, requests, _, stop) = spawn_range_server_with_hook(
+            Arc::clone(&payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            |start| {
+                (start >= VIDEO_INITIAL_CHUNK).then_some(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            },
+        );
+
+        let mut spec = test_spec(url, false, false);
+        spec.cache_scope = Some("scope-refusal".into());
+        spec.content_length = Some(payload.len() as u64);
+        let uri = register_handoff(spec);
+        assert_eq!(handoff_refusal(std::slice::from_ref(&uri)), None);
+
+        let mut stream = YoutubeStream::open(&uri).expect("open");
+        let core = Arc::clone(&stream.core);
+        // Wait for prewarm [0..512K) to populate WARM_CACHE first.
+        let _ = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                !s.in_flight.is_empty()
+            })
+            .unwrap();
+        assert_eq!(WARM_CACHE.lock().unwrap().len(), 1);
+
+        // First read consumes from prewarm cache and spawns readahead at 512K, which hits 403.
+        let mut head = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut head).unwrap(),
+            4096
+        );
+        let (state, wait) = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                s.terminal_error.is_none()
+            })
+            .unwrap();
+        drop(state);
+        assert!(!wait.timed_out());
+
+        // Refusal is reported immediately while buffered playback continues, zero retries happen,
+        // and WARM_CACHE is evicted so no stale snapshot remains.
+        let reqs_at_refusal = requests.load(Ordering::Acquire);
+        assert_eq!(reqs_at_refusal, 2);
+        assert_eq!(handoff_refusal(std::slice::from_ref(&uri)), Some(403));
+        assert_eq!(WARM_CACHE.lock().unwrap().len(), 0);
+
+        // Buffered bytes before 512K remain readable, then offset 512K errors with 0 retries.
+        let mut rest_of_head = vec![0u8; VIDEO_INITIAL_CHUNK as usize - 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut rest_of_head).unwrap(),
+            rest_of_head.len()
+        );
+        let mut probe_err = [0u8; 64];
+        assert!(stream.read_into(&mut probe_err).is_err());
+        assert_eq!(requests.load(Ordering::Acquire), reqs_at_refusal);
+
+        // Refusal survives YoutubeStream::drop (close_fn) until explicit cancel_handoffs.
+        drop(stream);
+        assert_eq!(handoff_refusal(std::slice::from_ref(&uri)), Some(403));
+        cancel_handoffs(std::slice::from_ref(&uri));
+        assert_eq!(handoff_refusal(&[uri]), None);
+        stop.store(true, Ordering::Release);
+        WARM_CACHE.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn handoff_refusal_ignores_stale_seek_generation_refusal() {
+        use std::sync::mpsc;
+
+        let payload = Arc::new(make_payload(3 * 1024 * 1024));
+        let target = VIDEO_INITIAL_CHUNK;
+        let (started, waiting) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let held = Mutex::new(Some(held));
+        let (url, _, _, _, stop) = spawn_range_server_with_hook(
+            Arc::clone(&payload),
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            move |start| {
+                if start == target
+                    && let Some(first) = held.lock().unwrap().take()
+                {
+                    let _ = started.send(());
+                    let _ = first.recv_timeout(Duration::from_secs(5));
+                    return Some(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                None
+            },
+        );
+
+        let mut spec = test_spec(url, false, true);
+        spec.content_length = Some(payload.len() as u64);
+        let uri = register_handoff(spec);
+        let mut stream = YoutubeStream::open(&uri).expect("open");
+        let core = Arc::clone(&stream.core);
+
+        let mut buf = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut buf).unwrap(),
+            4096
+        );
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let far = payload.len() as u64 - 4096;
+        assert!(stream.seek_to(far));
+        release.send(()).unwrap();
+
+        // Wait deterministically until generation-0 readahead finishes and is discarded.
+        let (guard, wait) = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(3), |s| {
+                s.in_flight
+                    .iter()
+                    .any(|f| matches!(f.flight, Flight::Readahead(0)))
+            })
+            .unwrap();
+        drop(guard);
+        assert!(!wait.timed_out());
+        assert_eq!(core.terminal_http_status.load(Ordering::Acquire), 0);
+        assert_eq!(handoff_refusal(std::slice::from_ref(&uri)), None);
+
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut buf).unwrap(),
+            4096
+        );
+        assert_eq!(buf, payload[far as usize..]);
+        assert!(stream.seek_to(target));
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut buf).unwrap(),
+            4096
+        );
+        assert_eq!(buf, payload[target as usize..target as usize + 4096]);
+        assert_eq!(handoff_refusal(&[uri]), None);
+        stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn readahead_403_drains_earlier_in_flight_foreground_206_before_failing() {
+        use std::sync::mpsc;
+
+        let payload = Arc::new(make_payload(4 * 1024 * 1024));
+        let fg_start = VIDEO_INITIAL_CHUNK;
+        let ra_start = fg_start + VIDEO_SEEK_CHUNK;
+        let total = payload.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (fg_partial_tx, fg_partial_rx) = mpsc::channel();
+        let (fg_release_tx, fg_release_rx) = mpsc::channel();
+        let (ra_403_tx, ra_403_rx) = mpsc::channel();
+        let fg_partial_s = Arc::new(Mutex::new(Some(fg_partial_tx)));
+        let fg_release_s = Arc::new(Mutex::new(Some(fg_release_rx)));
+        let ra_403_s = Arc::new(Mutex::new(Some(ra_403_tx)));
+        let payload_s = Arc::clone(&payload);
+        let stop_s = Arc::clone(&stop);
+        let reqs_s = Arc::clone(&requests);
+
+        thread::spawn(move || {
+            while !stop_s.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                conn.set_nonblocking(false).unwrap();
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+                let payload_c = Arc::clone(&payload_s);
+                let reqs_c = Arc::clone(&reqs_s);
+                let stop_c = Arc::clone(&stop_s);
+                let partial_slot = Arc::clone(&fg_partial_s);
+                let release_slot = Arc::clone(&fg_release_s);
+                let ra403_slot = Arc::clone(&ra_403_s);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    while !stop_c.load(Ordering::Acquire) {
+                        let mut first = String::new();
+                        if matches!(reader.read_line(&mut first), Ok(0) | Err(_)) {
+                            break;
+                        }
+                        let mut range_hdr = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line.trim().is_empty()
+                            {
+                                break;
+                            }
+                            if let Some((n, v)) = line.split_once(':')
+                                && n.trim().eq_ignore_ascii_case("Range")
+                            {
+                                range_hdr = v.trim().strip_prefix("bytes=").map(str::to_owned);
+                            }
+                        }
+                        reqs_c.fetch_add(1, Ordering::AcqRel);
+                        let (start, req_end) = range_hdr
+                            .as_deref()
+                            .and_then(|v| v.split_once('-'))
+                            .map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().ok()))
+                            .unwrap_or((0, None));
+                        if start >= ra_start {
+                            let _ = conn.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            if let Some(tx) = ra403_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                        let end = req_end.unwrap_or(total - 1).min(total - 1);
+                        let body = &payload_c[start as usize..=end as usize];
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n",
+                            body.len()
+                        );
+                        if start == fg_start {
+                            let split = 64 * 1024;
+                            let _ = conn.write_all(&body[..split]);
+                            let _ = conn.flush();
+                            if let Some(tx) = partial_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_slot.lock().unwrap().take() {
+                                let _ = rx.recv_timeout(Duration::from_secs(5));
+                            }
+                            let _ = conn.write_all(&body[split..]);
+                            let _ = conn.flush();
+                        } else {
+                            let _ = conn.write_all(body);
+                            let _ = conn.flush();
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut spec = test_spec(format!("http://{addr}/video.mp4"), false, true);
+        spec.content_length = Some(total);
+        let uri = register_handoff(spec);
+        let mut stream = YoutubeStream::open(&uri).expect("open");
+        let core = Arc::clone(&stream.core);
+        let _ = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                !s.in_flight.is_empty()
+            })
+            .unwrap();
+
+        assert!(stream.seek_to(fg_start));
+        let mut first_4k = [0u8; 4096];
+        assert_eq!(
+            read_exact_or_eof_stream(&mut stream, &mut first_4k).unwrap(),
+            4096
+        );
+        fg_partial_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        ra_403_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (guard, wait_403) = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                s.terminal_error.is_none()
+            })
+            .unwrap();
+        drop(guard);
+        assert!(!wait_403.timed_out());
+        assert_eq!(handoff_refusal(std::slice::from_ref(&uri)), Some(403));
+
+        // Release remaining foreground 206 bytes AFTER readahead hit 403 at ra_start:
+        // reader must drain every byte in [fg_start .. ra_start) cleanly before failing at ra_start.
+        fg_release_tx.send(()).unwrap();
+        let mut collected = first_4k.to_vec();
+        let mut scratch = [0u8; 32 * 1024];
+        let tail_err = loop {
+            match stream.read_into(&mut scratch) {
+                Ok(0) => panic!("unexpected Ok(0) before hitting 403 boundary"),
+                Ok(n) => collected.extend_from_slice(&scratch[..n]),
+                Err(err) => break err,
+            }
+        };
+        assert!(tail_err.to_string().contains("403"), "{tail_err}");
+        assert_eq!(collected.len() as u64, ra_start - fg_start);
+        assert_eq!(
+            collected,
+            payload[fg_start as usize..ra_start as usize],
+            "earlier in-flight 206 range must drain cleanly before failing at refused boundary"
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+
+        drop(stream);
+        cancel_handoffs(std::slice::from_ref(&uri));
+        assert_eq!(handoff_refusal(&[uri]), None);
+        stop.store(true, Ordering::Release);
     }
 }
