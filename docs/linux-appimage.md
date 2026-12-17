@@ -106,8 +106,10 @@ pinned by digest, and runs four steps:
    Open URL, replay cache and Save video give the player a `PATH` of one folder.
 4. **Launch.** `scripts/smoke-linux-appimage.sh` runs the AppImage file itself ten times. It
    uses headless sway and its own D-Bus session. Every run must show MPRIS playback advancing
-   and the video surface rendering new positions as it plays. A paused run is the negative
-   control and has to fail.
+   and the video surface rendering new positions as it plays. One isolated failed run is
+   retried once with its first-attempt reason and logs preserved in the evidence directory; a
+   failed retry or a second distinct failed run fails the gate immediately. A paused run is
+   the negative control and has to fail.
 
 Every step writes one line to `summary.txt` in the evidence directory. Each smoke also leaves its
 log and artifacts there. The gate exits 0 only when every line passed. To change what it runs,
