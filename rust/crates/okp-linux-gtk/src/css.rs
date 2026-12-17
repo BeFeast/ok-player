@@ -4930,7 +4930,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
         button.okp-top-nav-button,
         menubutton.okp-top-nav-button > button {
             min-height: 28px;
-            padding: 2px 13px;
+            padding: 2px 10px;
             border: none;
             border-radius: 999px;
             background: transparent;
@@ -5439,13 +5439,18 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-dark .okp-panel-heading,
         .okp-root.is-dark .okp-up-next-title,
-        .okp-root.is-dark .okp-chapter-title {
+        .okp-root.is-dark .okp-chapter-title,
+        .okp-root.is-dark .okp-up-next-panel label {
             color: @okp_dark_text;
         }
 
         .okp-root.is-dark .okp-up-next-meta,
         .okp-root.is-dark .okp-chapter-time,
-        .okp-root.is-dark .okp-panel-empty-label {
+        .okp-root.is-dark .okp-panel-empty-label,
+        .okp-root.is-dark .okp-up-next-panel .dim-label,
+        .okp-root.is-dark .okp-up-next-panel .okp-panel-action-subtitle,
+        .okp-root.is-dark .okp-up-next-panel .okp-chapter-detect-subtitle,
+        .okp-root.is-dark .okp-up-next-panel image {
             color: @okp_dark_text_muted;
         }
 

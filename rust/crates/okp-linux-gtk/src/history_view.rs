@@ -1180,6 +1180,11 @@ fn history_page(
     header.append(&search);
 
     let narrow_history = parent.width().max(parent.default_width()) < 560;
+    if narrow_history {
+        header.set_spacing(6);
+        search.set_width_chars(6);
+        search.set_size_request(110, -1);
+    }
     let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("list"));

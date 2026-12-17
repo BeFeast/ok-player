@@ -1434,7 +1434,22 @@ pub(crate) fn build_controls(
     up_next_revealer.set_valign(gtk::Align::Fill);
     up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
     up_next_revealer.set_margin_end(16);
-    up_next_revealer.set_margin_bottom(SIDE_PANEL_BOTTOM_INSET);
+    fn side_panel_bottom(w: i32) -> i32 {
+        if w > 0 && w < 680 {
+            144
+        } else {
+            SIDE_PANEL_BOTTOM_INSET
+        }
+    }
+    up_next_revealer.set_margin_bottom(side_panel_bottom(
+        window.width().max(window.default_width()),
+    ));
+    {
+        let panel_rev = up_next_revealer.clone();
+        window.connect_default_width_notify(move |win| {
+            panel_rev.set_margin_bottom(side_panel_bottom(win.width().max(win.default_width())));
+        });
+    }
     up_next_revealer.set_transition_duration(if playback_animations_enabled() {
         SIDE_PANEL_TRANSITION_MS
     } else {
