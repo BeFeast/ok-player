@@ -159,8 +159,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let state = Rc::new(RefCell::new(PlayerState::default()));
     {
         let mut state = state.borrow_mut();
+        state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);
         state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
         state.url_resolver.enable_managed_tools();
+        state.url_resolver.enable_guest_start();
         let external_cookies = state.settings.youtube_external_cookies();
         state.url_resolver.set_external_cookies(external_cookies);
     }
@@ -259,7 +261,15 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
-    let lyrics_surface = build_lyrics_surface(state.borrow().settings.lrclib_base_url());
+    let lyrics_surface = build_lyrics_surface(
+        Rc::clone(&state),
+        LyricsQueueTarget {
+            panel_toggle: controls.chapters_button.clone(),
+            up_next_tab: controls.up_next_tab.clone(),
+            panel_visible: Rc::clone(&controls.side_panel_user_visible),
+            panel_mode: Rc::clone(&controls.side_panel_mode),
+        },
+    );
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
     chrome.set_child(&control_bar);

@@ -126,10 +126,19 @@ struct UrlOpenStatus {
     thumbnail_url: Option<String>,
 }
 
-impl UrlOpenStatus {
-    fn view(&self) -> UrlOpenView {
-        let progress = &self.step.progress;
-        let (label, recovery) = match progress.step {
+impl UrlOpenStep {
+    /// Human-readable label for this open stage, shared across shells (#1250).
+    #[must_use]
+    pub fn progress_label(self, attempt: Option<usize>, max_attempts: Option<usize>) -> String {
+        let (label, recovery) = self.label_and_recovery();
+        match (recovery, attempt, max_attempts) {
+            (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
+            _ => format!("{label}…"),
+        }
+    }
+
+    fn label_and_recovery(self) -> (&'static str, bool) {
+        match self {
             UrlOpenStep::Resolve {
                 access: AccessStep::Default,
             } => ("Getting stream addresses", false),
@@ -153,11 +162,17 @@ impl UrlOpenStatus {
                 access: AccessStep::SignedIn,
             } => ("Trying with your YouTube sign-in", true),
             UrlOpenStep::OpeningStream {} => ("Opening the stream", false),
-        };
-        let label = match (recovery, progress.attempt, progress.max_attempts) {
-            (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
-            _ => format!("{label}…"),
-        };
+        }
+    }
+}
+
+impl UrlOpenStatus {
+    fn view(&self) -> UrlOpenView {
+        let progress = &self.step.progress;
+        let (_, recovery) = progress.step.label_and_recovery();
+        let label = progress
+            .step
+            .progress_label(progress.attempt, progress.max_attempts);
         let elapsed_seconds = self.step.started.elapsed().as_secs();
         UrlOpenView {
             progress: progress.clone(),

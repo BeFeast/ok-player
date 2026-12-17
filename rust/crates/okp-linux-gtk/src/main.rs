@@ -101,6 +101,7 @@ mod history;
 mod history_actions;
 mod history_view;
 mod integration;
+mod karaoke;
 mod keyboard;
 mod link_dispatch;
 mod load_steps;
@@ -395,6 +396,7 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
     screenshot_jobs: screenshots::ScreenshotJobs,
@@ -1301,6 +1303,7 @@ struct MediaStateOverlay {
     revealer: gtk::Revealer,
     stack: gtk::Stack,
     spinner: gtk::Spinner,
+    loading_label: gtk::Label,
     retry_button: gtk::Button,
     youtube_settings_button: gtk::Button,
     error_title: gtk::Label,
@@ -1322,6 +1325,9 @@ impl MediaStateOverlay {
         spinner.add_css_class("okp-loading-ring");
         let loading_label = gtk::Label::new(Some("Loading"));
         loading_label.add_css_class("okp-loading-label");
+        loading_label.set_wrap(true);
+        loading_label.set_max_width_chars(46);
+        loading_label.set_justify(gtk::Justification::Center);
         let loading = gtk::Box::new(gtk::Orientation::Vertical, 10);
         loading.add_css_class("okp-loading-state");
         loading.set_halign(gtk::Align::Center);
@@ -1461,6 +1467,7 @@ impl MediaStateOverlay {
             revealer,
             stack,
             spinner,
+            loading_label,
             retry_button,
             youtube_settings_button,
             error_title,
@@ -1478,6 +1485,7 @@ impl MediaStateOverlay {
         has_media: bool,
         paused: bool,
         can_retry: bool,
+        loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
     ) {
         let state = match load_state {
@@ -1502,6 +1510,8 @@ impl MediaStateOverlay {
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
+                self.loading_label
+                    .set_text(loading_text.unwrap_or("Loading"));
                 self.spinner.start();
             } else {
                 self.spinner.stop();

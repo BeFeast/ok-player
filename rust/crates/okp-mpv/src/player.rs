@@ -2208,6 +2208,11 @@ impl Mpv {
         self.command(&["ab-loop"])
     }
 
+    pub fn set_ab_loop_points(&self, a: f64, b: f64) -> Result<(), MpvError> {
+        self.set_string_property("ab-loop-a", &format!("{a:.3}"))?;
+        self.set_string_property("ab-loop-b", &format!("{b:.3}"))
+    }
+
     pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
         self.set_string_property("ab-loop-a", "no")?;
         self.set_string_property("ab-loop-b", "no")

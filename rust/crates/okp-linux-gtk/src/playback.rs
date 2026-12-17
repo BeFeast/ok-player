@@ -961,6 +961,7 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
     state.history.set_private(enabled);
+    state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
         posters.set_private(enabled);

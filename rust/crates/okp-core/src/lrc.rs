@@ -11,13 +11,22 @@
 const TIMESPAN_MAX_SECONDS: f64 = i64::MAX as f64 * (1.0 / 10_000_000.0);
 const TIMESPAN_MAX_MILLISECONDS: f64 = (i64::MAX / 10_000) as f64;
 
+/// One timed word segment inside an enhanced LRC line (`<mm:ss.xx>word`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LrcWord {
+    pub time_seconds: f64,
+    pub text: String,
+}
+
 /// One lyric line. `time_seconds` is when it becomes the active line; `text` is the line with any
-/// enhanced word-timestamp tags stripped. An empty `text` is a deliberate gap (an instrumental
-/// break carried in the sheet), kept so the highlight dwells on nothing during it.
+/// enhanced word-timestamp tags stripped; `words` carries parsed enhanced `<mm:ss.xx>` word
+/// timings when present (empty for plain line-timed LRC). An empty `text` is a deliberate gap (an
+/// instrumental break carried in the sheet), kept so the highlight dwells on nothing during it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LrcLine {
     pub time_seconds: f64,
     pub text: String,
+    pub words: Vec<LrcWord>,
 }
 
 /// A parsed LRC lyric sheet. `has_timings` distinguishes a real synced sheet (lines carry
@@ -86,7 +95,8 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             i = close + 1;
         }
 
-        let content = normalize_spaces(&strip_word_tags(&raw[i..]));
+        let raw_content = &raw[i..];
+        let content = normalize_spaces(&strip_word_tags(raw_content));
 
         if stamps.is_empty() {
             if !content.is_empty() {
@@ -94,9 +104,11 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             }
         } else {
             for seconds in stamps {
+                let words = parse_word_tags(raw_content, seconds);
                 timed.push(LrcLine {
                     time_seconds: seconds,
                     text: content.clone(),
+                    words,
                 }); // offset + sort applied once, below
             }
         }
@@ -113,6 +125,9 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             };
         for line in &mut timed {
             line.time_seconds = (line.time_seconds - offset_seconds).max(0.0);
+            for word in &mut line.words {
+                word.time_seconds = (word.time_seconds - offset_seconds).max(0.0);
+            }
         }
         timed.sort_by(|a, b| a.time_seconds.total_cmp(&b.time_seconds));
         return LrcDocument {
@@ -132,6 +147,7 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             .map(|text| LrcLine {
                 time_seconds: 0.0,
                 text,
+                words: Vec::new(),
             })
             .collect(),
         has_timings: false,
@@ -150,6 +166,42 @@ pub fn active_index(lines: &[LrcLine], position_seconds: f64) -> Option<usize> {
     lines
         .partition_point(|line| line.time_seconds <= position_seconds)
         .checked_sub(1)
+}
+
+/// Index of the active word at `position_seconds` within a line's enhanced word timings: the last
+/// word whose timestamp is ≤ the position. Returns `None` when `words` is empty, `position_seconds`
+/// is not finite, or playback has not reached the first word yet.
+pub fn active_word_index(words: &[LrcWord], position_seconds: f64) -> Option<usize> {
+    if words.is_empty() || !position_seconds.is_finite() {
+        return None;
+    }
+    words
+        .partition_point(|word| word.time_seconds <= position_seconds)
+        .checked_sub(1)
+}
+
+/// Compute `(start_seconds, end_seconds)` for a two-line practice loop starting at `start_index`
+/// in a synced lyric sheet. Uses the timestamp of `start_index + 2` when present, otherwise falls
+/// back to `duration_seconds` or a 4-second tail past the last included line.
+pub fn two_line_loop_bounds(
+    lines: &[LrcLine],
+    start_index: usize,
+    duration_seconds: Option<f64>,
+) -> Option<(f64, f64)> {
+    let start = lines.get(start_index)?.time_seconds;
+    if !start.is_finite() {
+        return None;
+    }
+    let end = if let Some(after) = lines.get(start_index + 2) {
+        after.time_seconds
+    } else if let Some(duration) = duration_seconds.filter(|d| d.is_finite() && *d > start + 0.25) {
+        duration
+    } else if let Some(next) = lines.get(start_index + 1) {
+        next.time_seconds + 4.0
+    } else {
+        start + 4.0
+    };
+    (end.is_finite() && end > start + 0.1).then_some((start, end))
 }
 
 /// Parse a bracket time tag body: minutes:seconds(.fraction). Minutes may exceed 59; the fraction
@@ -254,6 +306,48 @@ fn parse_offset_millis(value: &str) -> Option<f64> {
         return None;
     }
     value.parse().ok()
+}
+
+/// Extract enhanced per-word stamps (`<mm:ss.xx>text`) from a raw line body. Returns an empty
+/// vector when the line carries no valid word tags so line-timed sheets keep zero overhead.
+fn parse_word_tags(text: &str, line_time: f64) -> Vec<LrcWord> {
+    let bytes = text.as_bytes();
+    let mut tags: Vec<(usize, usize, f64)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(end) = match_word_tag(bytes, i)
+            && let Some(seconds) = parse_time_tag(&text[i + 1..end - 1])
+        {
+            tags.push((i, end, seconds));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::with_capacity(tags.len() + 1);
+    let leading = normalize_spaces(&text[..tags[0].0]);
+    if !leading.is_empty() {
+        words.push(LrcWord {
+            time_seconds: line_time,
+            text: leading,
+        });
+    }
+    for (idx, &(_, end, seconds)) in tags.iter().enumerate() {
+        let next_start = tags.get(idx + 1).map_or(text.len(), |&(start, _, _)| start);
+        let segment = normalize_spaces(&text[end..next_start]);
+        if !segment.is_empty() {
+            words.push(LrcWord {
+                time_seconds: seconds,
+                text: segment,
+            });
+        }
+    }
+    words.sort_by(|a, b| a.time_seconds.total_cmp(&b.time_seconds));
+    words
 }
 
 /// Strip enhanced per-word stamps inside a line, e.g. `<00:12.50>word` — removed for the v1
@@ -508,14 +602,17 @@ mod tests {
             LrcLine {
                 time_seconds: 1.0,
                 text: "one".to_owned(),
+                words: Vec::new(),
             },
             LrcLine {
                 time_seconds: 2.0,
                 text: "two".to_owned(),
+                words: Vec::new(),
             },
             LrcLine {
                 time_seconds: 3.5,
                 text: "three".to_owned(),
+                words: Vec::new(),
             },
         ]
     }
@@ -541,5 +638,46 @@ mod tests {
     fn active_index_on_empty_or_negative_is_none() {
         assert_eq!(active_index(&[], 10.0), None);
         assert_eq!(active_index(&sheet(), -5.0), None);
+    }
+
+    #[test]
+    fn enhanced_lrc_parses_word_timings_and_tracks_active_word() {
+        let doc = parse(Some(
+            "[offset:500]\n[00:10.00]<00:10.00>City <00:10.60>lights <00:11.20>fade\n[00:15.00]Plain synced line\n",
+        ));
+        assert!(doc.has_timings);
+        assert_eq!(doc.lines.len(), 2);
+        assert_eq!(doc.lines[0].text, "City lights fade");
+        assert_eq!(doc.lines[0].words.len(), 3);
+        assert_seconds(doc.lines[0].words[0].time_seconds, 9.5);
+        assert_eq!(doc.lines[0].words[0].text, "City");
+        assert_seconds(doc.lines[0].words[1].time_seconds, 10.1);
+        assert_eq!(doc.lines[0].words[1].text, "lights");
+        assert_seconds(doc.lines[0].words[2].time_seconds, 10.7);
+        assert_eq!(doc.lines[0].words[2].text, "fade");
+        assert!(doc.lines[1].words.is_empty());
+
+        assert_eq!(active_word_index(&doc.lines[0].words, 9.4), None);
+        assert_eq!(active_word_index(&doc.lines[0].words, 9.5), Some(0));
+        assert_eq!(active_word_index(&doc.lines[0].words, 10.2), Some(1));
+        assert_eq!(active_word_index(&doc.lines[0].words, 11.0), Some(2));
+        assert_eq!(active_word_index(&doc.lines[1].words, 15.5), None);
+    }
+
+    #[test]
+    fn two_line_loop_bounds_span_two_lines_or_fallback_to_duration() {
+        let lines = sheet();
+        let (a, b) = two_line_loop_bounds(&lines, 0, Some(10.0)).expect("two-line span");
+        assert_seconds(a, 1.0);
+        assert_seconds(b, 3.5);
+
+        let (a, b) = two_line_loop_bounds(&lines, 1, Some(10.0)).expect("tail to duration");
+        assert_seconds(a, 2.0);
+        assert_seconds(b, 10.0);
+
+        let (a, b) = two_line_loop_bounds(&lines, 2, None).expect("tail fallback");
+        assert_seconds(a, 3.5);
+        assert_seconds(b, 7.5);
+        assert_eq!(two_line_loop_bounds(&lines, 5, Some(10.0)), None);
     }
 }

@@ -333,7 +333,7 @@ case "$*" in
   *agegate*) printf "ERROR: [youtube] agegate0001: Sign in to confirm your age.\n" >&2; exit 1 ;;
   *private*) printf 'ERROR: [youtube] x: Private video\n' >&2; exit 1 ;;
   *"mweb.gvs+GOOD"*) ok ;;
-  *"player_client=default,tv,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
+  *"player_client=tv,android_vr,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
   *"--js-runtimes"*) if [ -f "$dir/js-works" ]; then ok; fi; wall ;;
 esac
 if [ -f "$dir/default-refused-stream" ]; then
@@ -570,7 +570,11 @@ wall
         );
         let calls = fake.calls();
         assert!(calls[2].contains("--js-runtimes deno:/opt/okp/deno"));
-        assert!(calls[2].contains("player_client=default,tv,"));
+        assert!(calls[2].contains("player_client=tv,android_vr,"));
+        assert!(
+            !calls[2].contains("player_client=default,"),
+            "AlternativeClients must not re-run default after Default and JsRuntime already tried it"
+        );
     }
 
     fn refuse_marked(stream: &ResolvedUrlStream) -> StreamCheck {
