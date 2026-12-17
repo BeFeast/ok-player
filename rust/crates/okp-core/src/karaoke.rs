@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 use crate::lrc::{self, LrcDocument};
 
+mod upload;
+
 /// Instrumental ("karaoke") stem name in the service's artifact allowlist.
 pub const INSTRUMENTAL_ARTIFACT: &str = "karaoke.mp3";
 /// Isolated vocals stem name.
@@ -855,6 +857,7 @@ pub fn parse_job(body: &[u8]) -> Result<KaraokeJob, KaraokeFailure> {
 /// Progress of a running job, reported to the session as it happens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KaraokeProgress {
+    PreparingAudio,
     Uploading {
         sent: u64,
         total: u64,
@@ -882,6 +885,7 @@ pub enum KaraokeFailure {
     Unreachable(String),
     Unauthorized,
     TooLarge,
+    Preparation(&'static str),
     JobFailed(String),
     Protocol(String),
     Io(String),
@@ -901,6 +905,7 @@ impl KaraokeFailure {
             Self::Unreachable(_) => "Karaoke service is unreachable",
             Self::Unauthorized => "Karaoke service refused access",
             Self::TooLarge => "This file is too large for the karaoke service",
+            Self::Preparation(message) => message,
             Self::JobFailed(_) => "Karaoke job failed",
             Self::Protocol(_) => "Karaoke service sent an unexpected reply",
             Self::Io(_) => "Could not save the karaoke tracks",
@@ -923,7 +928,11 @@ impl KaraokeFailure {
             | Self::JobFailed(detail)
             | Self::Protocol(detail)
             | Self::Io(detail) => (!detail.is_empty()).then(|| detail.clone()),
-            Self::CacheMiss | Self::TooLarge | Self::TimedOut | Self::Cancelled => None,
+            Self::CacheMiss
+            | Self::TooLarge
+            | Self::Preparation(_)
+            | Self::TimedOut
+            | Self::Cancelled => None,
         }
     }
 }
@@ -1184,16 +1193,18 @@ pub fn run_job(
     }
     let token = request.config.token.as_deref();
 
-    let uploaded = transport
-        .upload(
-            &format!("{base}/jobs/upload"),
-            token,
-            request.media,
-            request.title,
-            &|sent, total| progress(KaraokeProgress::Uploading { sent, total }),
-            cancel,
-        )
-        .map_err(transport_failure)?;
+    let uploaded = upload::send(request.media, cancel, progress, |file| {
+        transport
+            .upload(
+                &format!("{base}/jobs/upload"),
+                token,
+                file,
+                request.title,
+                &|sent, total| progress(KaraokeProgress::Uploading { sent, total }),
+                cancel,
+            )
+            .map_err(transport_failure)
+    })?;
     if !(200..300).contains(&uploaded.status) {
         return Err(http_failure(uploaded.status, &uploaded.body));
     }
@@ -1509,6 +1520,9 @@ mod tests {
     #[derive(Default)]
     struct Stub {
         upload: Mutex<Option<Result<KaraokeResponse, TransportError>>>,
+        upload_limit: Option<u64>,
+        uploads: Mutex<Vec<PathBuf>>,
+        capture: Option<PathBuf>,
         requests: Mutex<VecDeque<Result<KaraokeResponse, TransportError>>>,
         downloads: Mutex<Vec<(String, u16, Vec<u8>)>>,
         log: Mutex<Vec<String>>,
@@ -1570,7 +1584,7 @@ mod tests {
             &self,
             url: &str,
             token: Option<&str>,
-            _file: &Path,
+            file: &Path,
             title: Option<&str>,
             progress: &dyn Fn(u64, u64),
             _cancel: &AtomicBool,
@@ -1582,6 +1596,15 @@ mod tests {
             ));
             progress(50, 100);
             progress(100, 100);
+            self.uploads.lock().unwrap().push(file.to_owned());
+            if let Some(limit) = self.upload_limit
+                && file.metadata().unwrap().len() > limit
+            {
+                return reply(413, "");
+            }
+            if let Some(capture) = &self.capture {
+                fs::copy(file, capture).unwrap();
+            }
             if let Some(flag) = self.cancel_after_upload {
                 flag.store(true, Ordering::Release);
             }
@@ -1650,6 +1673,8 @@ mod tests {
     fn config() -> KaraokeServiceConfig {
         KaraokeServiceConfig::new(Some(" http://127.0.0.1:9/ "), Some(" secret "))
     }
+
+    mod compact_upload;
 
     #[test]
     fn service_url_normalization() {

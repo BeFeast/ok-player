@@ -12,13 +12,35 @@ mod c_text;
 
 #[cfg(feature = "live-mpv")]
 mod history_poster;
+mod jellyfin;
+#[cfg(feature = "live-mpv")]
+mod local_catalog;
+#[cfg(feature = "live-mpv")]
+mod music;
+#[cfg(feature = "live-mpv")]
+mod scene_context;
 #[cfg(feature = "live-mpv")]
 mod session;
+#[cfg(feature = "live-mpv")]
+mod subtitle_services;
+#[cfg(feature = "live-mpv")]
+mod visual_search;
 
 #[cfg(feature = "live-mpv")]
 pub use history_poster::*;
+pub use jellyfin::*;
+#[cfg(feature = "live-mpv")]
+pub use local_catalog::*;
+#[cfg(feature = "live-mpv")]
+pub use music::*;
+#[cfg(feature = "live-mpv")]
+pub use scene_context::*;
 #[cfg(feature = "live-mpv")]
 pub use session::*;
+#[cfg(feature = "live-mpv")]
+pub use subtitle_services::*;
+#[cfg(feature = "live-mpv")]
+pub use visual_search::*;
 
 #[cfg(feature = "live-mpv")]
 mod volume_entry;
@@ -32,8 +54,12 @@ pub use signed_updates::*;
 
 mod feedback;
 pub use feedback::*;
+mod library_navigation;
+pub use library_navigation::*;
+mod playlist_library;
+pub use playlist_library::*;
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 
 use okp_core::player::{
@@ -47,6 +73,30 @@ use okp_core::playlist::PlaylistItem;
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_core_abi_version() -> u32 {
     1
+}
+
+/// Release an owned string returned by this library. Null is ignored.
+///
+/// # Safety
+/// `text` must be null or an unmodified pointer returned for use with
+/// `okp_string_free` that has not already been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_string_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
+/// Periodic checks in Velopack follow the AppImage interval.
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_update_interval_seconds() -> u32 {
+    okp_core::signed_update_state::CHECK_INTERVAL.as_secs() as u32
+}
+
+/// Minimum time between any two automatic triggers, including activation.
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_update_throttle_seconds() -> u32 {
+    okp_core::signed_update_state::FOCUS_THROTTLE.as_secs() as u32
 }
 
 /// Lifecycle state of the player. Mirrors [`PlaybackStatus`].

@@ -19,18 +19,24 @@ const CHECKED: &[&str] = &[
     "command-cancel.json",
     "command-configure.json",
     "command-lookup.json",
+    "command-practice.json",
+    "command-loop-phrase.json",
+    "command-end-phrase.json",
     "enums.json",
     "events.json",
     "lookup-enums.json",
     "query-lyrics-at.json",
     "query-lyrics-lookup-at.json",
     "query-lyrics-lookup.json",
+    "query-lyrics-stage-at.json",
+    "query-lyrics-stage.json",
     "query-lyrics.json",
     "query-reply-invalid.json",
     "query-reply-lookup-error.json",
     "query-reply-lookup-instrumental.json",
     "query-reply-lookup-loading.json",
     "query-reply-lookup-not-found.json",
+    "query-reply-stage.json",
     "query-reply-lookup-synced.json",
     "query-reply-missing.json",
     "query-reply-plain.json",
@@ -91,6 +97,42 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
         },
     );
     golden(
+        "command-practice.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::Practice {
+                    generation: 7,
+                    role: okp_core::lrc::practice::Role::A,
+                    hints: okp_core::lrc::practice::Hints::Fade,
+                },
+            },
+        },
+    );
+    golden(
+        "command-loop-phrase.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::LoopPhrase {
+                    generation: 7,
+                    first_line: 1,
+                    line_count: 2,
+                    guide: true,
+                },
+            },
+        },
+    );
+    golden(
+        "command-end-phrase.json",
+        CommandEnvelope {
+            schema_version: SCHEMA_VERSION,
+            command: Command::Lyrics {
+                action: LyricsAction::EndPhrase { generation: 7 },
+            },
+        },
+    );
+    golden(
         "command-configure.json",
         CommandEnvelope {
             schema_version: SCHEMA_VERSION,
@@ -128,6 +170,20 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
         QueryEnvelope {
             schema_version: SCHEMA_VERSION,
             query: Query::LyricsLookup { at: Some(13.5) },
+        },
+    );
+    golden(
+        "query-lyrics-stage.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::LyricsStage { at: None },
+        },
+    );
+    golden(
+        "query-lyrics-stage-at.json",
+        QueryEnvelope {
+            schema_version: SCHEMA_VERSION,
+            query: Query::LyricsStage { at: Some(13.5) },
         },
     );
     golden(
@@ -245,6 +301,8 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
                     detail: Some("Matching track metadata against LRCLIB.".to_owned()),
                     lines: vec![],
                     active_index: None,
+                    stage: Vec::new(),
+                    practice: None,
                     lookup_in_flight: true,
                     can_lookup_online: false,
                     private_session: false,
@@ -280,6 +338,50 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
                         },
                     ],
                     active_index: Some(0),
+                    stage: Vec::new(),
+                    practice: None,
+                    lookup_in_flight: false,
+                    can_lookup_online: false,
+                    private_session: false,
+                },
+            },
+        },
+    );
+    golden(
+        "query-reply-stage.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::LyricsStage {
+                lyrics: LyricsLookupView {
+                    source: Some(local("/media/Midnight Echo.mp3")),
+                    generation: 7,
+                    header: "LYRICS".to_owned(),
+                    state: LyricsLookupState::Synced,
+                    origin: LyricsSourceKind::Sidecar,
+                    message: None,
+                    detail: None,
+                    lines: vec![
+                        LyricsLineView {
+                            time_seconds: 1.0,
+                            text: "🎤שלום go go".to_owned(),
+                            is_gap: false,
+                            words: Vec::new(),
+                        },
+                        LyricsLineView {
+                            time_seconds: 3.0,
+                            text: "Again".to_owned(),
+                            is_gap: false,
+                            words: Vec::new(),
+                        },
+                    ],
+                    active_index: Some(0),
+                    stage: okp_core::lrc::stage_cues(
+                        &okp_core::lrc::parse(Some(
+                            "[00:01]<00:01>🎤שלום <00:01.04>go <00:01.08>go <00:01.12>\n[00:03]Again",
+                        )),
+                        1.0,
+                    ),
+                    practice: None,
                     lookup_in_flight: false,
                     can_lookup_online: false,
                     private_session: false,
@@ -302,6 +404,8 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
                     detail: Some("LRCLIB marks this track as instrumental.".to_owned()),
                     lines: vec![],
                     active_index: None,
+                    stage: Vec::new(),
+                    practice: None,
                     lookup_in_flight: false,
                     can_lookup_online: false,
                     private_session: false,
@@ -326,6 +430,8 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
                     ),
                     lines: vec![],
                     active_index: None,
+                    stage: Vec::new(),
+                    practice: None,
                     lookup_in_flight: false,
                     can_lookup_online: true,
                     private_session: false,
@@ -348,6 +454,8 @@ fn lyrics_queries_replies_and_events_match_fixtures() {
                     detail: Some("LRCLIB did not respond in time. Try again.".to_owned()),
                     lines: vec![],
                     active_index: None,
+                    stage: Vec::new(),
+                    practice: None,
                     lookup_in_flight: false,
                     can_lookup_online: true,
                     private_session: false,

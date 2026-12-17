@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "command": {
+    "lyrics": {
+      "action": {
+        "end_phrase": {
+          "generation": 7
+        }
+      }
+    }
+  }
+}

@@ -63,6 +63,20 @@ pub fn audio_track_parts(
     (primary, detail.join(" · "))
 }
 
+pub(crate) fn language_name(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "eng" | "en" => "English",
+        "rus" | "ru" => "Русский",
+        "heb" | "he" => "עברית",
+        "de" | "ger" | "deu" => "Deutsch",
+        "fr" | "fre" | "fra" => "Français",
+        "es" | "spa" => "Español",
+        "it" | "ita" => "Italiano",
+        "ja" | "jpn" => "日本語",
+        _ => return None,
+    })
+}
+
 /// The subtitle quick-switcher descriptor: the primary name followed by a
 /// normalized format tag and the source marker. WebVTT and SubRip are named
 /// explicitly so an external `.vtt` never reads like an SRT or an untyped
@@ -80,6 +94,22 @@ pub fn subtitle_track_label(
     external: bool,
     default: bool,
 ) -> String {
+    if title == Some("Jellyfin")
+        && external
+        && matches!(
+            subtitle_format::preset_format(codec, external_filename),
+            SubtitlePresetFormat::SubRip
+        )
+    {
+        let code = lang.unwrap_or("und");
+        if matches!(code, "und" | "") {
+            return format!("Track {id} · Jellyfin");
+        }
+        let name = language_name(code)
+            .map(str::to_owned)
+            .unwrap_or_else(|| code.to_ascii_uppercase());
+        return format!("{name} · Jellyfin");
+    }
     let mut parts = vec![primary_track_name(id, title, lang)];
     // Releases often title their tracks by variant only (`Full`, `Forced`,
     // `SDH`) and repeat those titles per language, so the language tag is what
@@ -168,6 +198,24 @@ fn clean(value: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jellyfin_sidecars_show_the_language_before_the_source() {
+        for (code, name) in [("eng", "English"), ("heb", "עברית"), ("rus", "Русский")] {
+            assert_eq!(
+                subtitle_track_label(
+                    1,
+                    Some("Jellyfin"),
+                    Some(code),
+                    Some("subrip"),
+                    None,
+                    true,
+                    false
+                ),
+                format!("{name} · Jellyfin")
+            );
+        }
+    }
 
     #[test]
     fn primary_name_prefers_title_then_lang_then_placeholder() {

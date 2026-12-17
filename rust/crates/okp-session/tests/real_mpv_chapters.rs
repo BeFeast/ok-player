@@ -210,6 +210,28 @@ fn real_mpv_chapters_navigate_and_bookmarks_persist_and_rollback_on_unwritable_s
         ));
         assert!(chapters_view(&session).bookmarks.is_empty());
 
+        // Turning Private off leaves this occurrence suppressed. Prove that
+        // first, then open it explicitly so the rollback check reaches disk.
+        assert!(matches!(
+            session.dispatch(&Command::Chapters {
+                action: ChaptersAction::AddBookmark {
+                    time: Some(0.4),
+                    title: Some("Still private".to_owned()),
+                },
+            }),
+            DispatchResult::Chapters {
+                result: ChaptersActionResult::Suppressed { .. }
+            }
+        ));
+        assert!(chapters_view(&session).bookmarks.is_empty());
+        session.dispatch(&Command::Close {});
+        assert!(wait_for(|| session.snapshot().status == Status::Idle));
+        assert!(matches!(
+            session.dispatch(&open(&clip)),
+            DispatchResult::Accepted { .. }
+        ));
+        assert!(wait_for(|| session.snapshot().status == Status::Paused));
+
         // Make data_dir unwritable (Unix non-root) and verify write failure rolls back cleanly.
         #[cfg(unix)]
         {
@@ -221,24 +243,31 @@ fn real_mpv_chapters_navigate_and_bookmarks_persist_and_rollback_on_unwritable_s
             let probe = data_dir.join(".write-probe");
             let enforced = fs::write(&probe, b"x").is_err();
             let _ = fs::remove_file(&probe);
-            if enforced {
-                assert!(matches!(
-                    session.dispatch(&Command::Chapters {
-                        action: ChaptersAction::AddBookmark {
-                            time: Some(0.4),
-                            title: Some("Unwritable".to_owned()),
-                        },
-                    }),
-                    DispatchResult::Chapters {
-                        result: ChaptersActionResult::Failed { .. }
-                    }
-                ));
+            let attempted = enforced.then(|| {
+                session.dispatch(&Command::Chapters {
+                    action: ChaptersAction::AddBookmark {
+                        time: Some(0.4),
+                        title: Some("Unwritable".to_owned()),
+                    },
+                })
+            });
+            // Restore the fixture before any assertion can unwind past cleanup.
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(original_mode)).unwrap();
+            if let Some(result) = attempted {
+                assert!(
+                    matches!(
+                        result,
+                        DispatchResult::Chapters {
+                            result: ChaptersActionResult::Failed { .. }
+                        }
+                    ),
+                    "{result:?}"
+                );
                 assert!(
                     chapters_view(&session).bookmarks.is_empty(),
                     "failed write must never leave a phantom bookmark"
                 );
             }
-            let _ = fs::set_permissions(&data_dir, fs::Permissions::from_mode(original_mode));
         }
     }
 }

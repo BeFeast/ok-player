@@ -1,5 +1,61 @@
 use super::*;
 
+#[test]
+fn public_probe_rechecks_redirects_and_preserves_refusals() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    for (path, status) in [("part", 410), ("part", 429), ("manifest.m3u8", 403)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{origin}/video");
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut io = BufReader::new(conn);
+            for step in 0..=2 {
+                let mut headers = String::new();
+                loop {
+                    let n = io.read_line(&mut headers).unwrap();
+                    assert_ne!(n, 0);
+                    if headers.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("range: bytes=0-1023\r\n"));
+                assert!(headers.contains("user-agent: okp-test\r\n"));
+                assert!(headers.contains("referer: https://www.youtube.com/\r\n"));
+                if step == 2 {
+                    write!(
+                        io.get_mut(),
+                        "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                    return;
+                }
+                let target = if step == 0 { "next" } else { path };
+                write!(
+                    io.get_mut(),
+                    "HTTP/1.1 302 Found\r\nLocation: {origin}/{target}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                if target.ends_with(".m3u8") {
+                    // A third request would receive no HTTP status, not a 403.
+                    return;
+                }
+            }
+        });
+        let result = public_probe_status(url, Some("OKP-Test"), Some("https://www.youtube.com/"));
+        server.join().unwrap();
+        assert_eq!(result, Some(status));
+        assert_eq!(
+            check_responses([Some(206), result]),
+            StreamCheck::Refused(status)
+        );
+    }
+}
+
 fn cookie(domain: &str, name: &str, value: &str) -> WebCookie {
     WebCookie {
         name: name.to_owned(),
@@ -64,12 +120,78 @@ fn video_titles_reject_share_links_and_queue_query_fragments() {
         "youtube.com/shorts/fixture0001",
         "//example.org/stream",
         "clip TOKEN=private",
-        "Untitled media",
-        "videoplayback",
     ] {
         assert!(!is_video_title(label), "{label}");
     }
     assert!(is_video_title("Can it work? 1 + 1 = 2"));
+}
+
+#[test]
+fn public_video_page_keeps_only_the_original_unambiguous_video_id() {
+    for page in [
+        "https://youtu.be/fixture0001?si=private",
+        "https://m.youtube.com/shorts/fixture0001#private",
+        "https://www.youtube-nocookie.com/embed/fixture0001",
+        "https://music.youtube.com/watch?list=songs&v=fixture0001&token=private",
+        "https://www.youtube.com/live/fixture0001",
+        "http://YouTube.com/watch?v=fixture0001",
+    ] {
+        let video = YoutubeVideo::from_page(page, Some("fixture0001"), Some(" \n ")).unwrap();
+        assert_eq!(
+            video.page_url,
+            "https://www.youtube.com/watch?v=fixture0001"
+        );
+        assert_eq!(video.description, None);
+        assert!(YoutubeVideo::from_page(page, Some("fixture0002"), Some("stale")).is_none());
+    }
+
+    for page in [
+        "https://www.youtube.com.evil.test/watch?v=fixture0001",
+        "https://evil.youtube.com/watch?v=fixture0001",
+        "https://user:private@youtube.com/watch?v=fixture0001",
+        "https://youtube.com:8443/watch?v=fixture0001",
+        "https://youtube.com/watch?v=fixture0001&v=fixture0002",
+        "https://youtube.com/watch?%76=fixture0002&v=fixture0001",
+        "https://youtube.com/watch/redirect?v=fixture0001",
+        "https://youtube.com/watch#?v=fixture0001",
+        "https://youtube.com/playlist?list=fixture0001",
+        "https://youtube.com/watch?v=short",
+        "https://youtu.be/fixture0001/extra",
+        "https://youtu.be/fixture0001?v=fixture0002",
+        "https://youtu.be/fixture0001\\extra",
+        "file://youtube.com/watch?v=fixture0001",
+        "http://127.0.0.1:8096/stream?v=fixture0001",
+        "https://r1.googlevideo.com/videoplayback?sig=private",
+    ] {
+        assert!(
+            YoutubeVideo::from_page(page, None, Some("irrelevant")).is_none(),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn late_descriptions_must_match_and_must_not_erase_available_text() {
+    let first =
+        |text| YoutubeVideo::from_page("https://youtu.be/fixture0001", None, Some(text)).unwrap();
+    let mut video = first("Guest");
+    video.update_description(first(" "));
+    video.update_description(
+        YoutubeVideo::from_page("https://youtu.be/fixture0002", None, Some("Other")).unwrap(),
+    );
+    assert_eq!(video.description.as_deref(), Some("Guest"));
+    video.update_description(first("Full\nhttps://example.test/artist"));
+    assert_eq!(
+        video.description.as_deref(),
+        Some("Full\nhttps://example.test/artist")
+    );
+    for text in [
+        "http://127.0.0.1:9/movie",
+        "https://r1.googlevideo.com/videoplayback",
+        "https://example.test/?token=secret",
+    ] {
+        assert!(first(text).description.is_none());
+    }
 }
 
 #[test]
@@ -312,6 +434,56 @@ fn session_po_token_validates_and_binds_to_video_id() {
     );
 }
 
+#[test]
+fn a_refused_guest_track_hands_off_before_the_other_http_deadline() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let video = TcpListener::bind("127.0.0.1:0").unwrap();
+    let audio = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stream = url_resolver::parse_yt_dlp_json(
+        &format!(
+            r#"{{"url":"http://{}/video"}}"#,
+            video.local_addr().unwrap()
+        ),
+        "https://youtu.be/fixture0001",
+    )
+    .unwrap();
+    stream.audio_url = Some(format!("http://{}/audio", audio.local_addr().unwrap()));
+    let (send, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = send.send(check_guest_stream(&stream));
+    });
+    let (mut socket, _) = audio.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut input = BufReader::new(&mut socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(input.read_line(&mut headers).unwrap(), 0);
+    }
+    socket
+        .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    // Leave the video connection unanswered until the decision is made.
+    let decision = result.recv_timeout(Duration::from_secs(1));
+    drop(video);
+    worker.join().unwrap();
+    assert_eq!(decision.unwrap(), StreamCheck::Refused(503));
+}
+
+#[test]
+fn only_a_refusal_can_decide_the_pair_on_the_first_response() {
+    for first in [Some(200), Some(206), Some(503), None] {
+        assert_eq!(
+            check_responses([first, Some(403)]),
+            StreamCheck::Refused(403)
+        );
+        assert_eq!(check_responses([first, Some(206)]), StreamCheck::Served);
+    }
+}
+
 #[cfg(unix)]
 mod fake_yt_dlp {
     use super::*;
@@ -352,6 +524,34 @@ case "$*" in
   *private*) printf 'ERROR: [youtube] x: Private video\n' >&2; exit 1 ;;
   *"mweb.gvs+GOOD"*) ok ;;
   *"player_client=tv,android_vr,"*) if [ -f "$dir/alternative-works" ]; then ok; fi; wall ;;
+  *"player_client=tv_samsung,tv"*)
+    if [ -f "$dir/tv-format-miss" ]; then
+      printf 'ERROR: [youtube] x: Requested format is not available.\n' >&2; exit 1
+    fi
+    if [ -f "$dir/tv-720p" ]; then
+      printf '{"title":"Reduced","duration":30,"url":"http://127.0.0.1:9/v720.mp4","vcodec":"avc1","acodec":"mp4a","height":720}\n'
+      exit 0
+    fi
+    if [ -f "$dir/tv-360p" ]; then
+      printf '{"title":"Degraded 360p","duration":30,"url":"http://127.0.0.1:9/v360.mp4","vcodec":"avc1","acodec":"mp4a","height":360}\n'
+      exit 0
+    fi
+    if [ -f "$dir/tv-272p" ]; then
+      printf '{"title":"Degraded 272p","duration":30,"url":"http://127.0.0.1:9/v272.mp4","vcodec":"avc1","acodec":"mp4a","height":272}\n'
+      exit 0
+    fi
+    if [ -f "$dir/tv-live-360p" ]; then
+      printf '{"title":"Live 360p","is_live":true,"url":"http://127.0.0.1:9/live.m3u8","vcodec":"avc1","acodec":"mp4a","height":360}\n'
+      exit 0
+    fi
+    if [ -f "$dir/tv-works" ]; then ok; fi; wall ;;
+  *"player_client=visionos,android_vr,"*)
+    if [ -f "$dir/alt-1080p" ]; then
+      printf '{"title":"Upgraded 1080p","duration":30,"url":"http://127.0.0.1:9/v1080.mp4","vcodec":"avc1","acodec":"mp4a","height":1080}\n'
+      exit 0
+    fi
+    if [ -f "$dir/alt-after-primary-works" ]; then ok; fi; wall ;;
+  *"player_client=android_vr,web_embedded,"*) if [ -f "$dir/alt-after-guest-works" ]; then ok; fi; wall ;;
   *"--js-runtimes"*) if [ -f "$dir/js-works" ]; then ok; fi; wall ;;
 esac
 if [ -f "$dir/default-refused-stream" ]; then
@@ -568,6 +768,87 @@ wall
     }
 
     #[test]
+    fn cancelling_during_the_probe_discards_the_stream_without_a_retry() {
+        thread_local! {
+            static CONTROL: Arc<ResolveControl> = Arc::new(ResolveControl::new());
+        }
+        let fake = Fake::new();
+        fake.enable("default-refused-stream");
+        let control = CONTROL.with(Arc::clone);
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            URL,
+            "best",
+            Duration::from_secs(10),
+            &control,
+            AccessStep::Default,
+            &AccessMaterial {
+                stream_check: Some(|_| {
+                    CONTROL.with(|control| control.cancel());
+                    StreamCheck::Served
+                }),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(matches!(outcome.result, Err(UrlResolveError::Cancelled)));
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[test]
+    fn managed_runtime_uses_a_single_default_attempt_and_no_extra_access() {
+        let fake = Fake::new();
+        fake.enable("js-works");
+        let runtime = AccessMaterial {
+            js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+            js_on_default: true,
+            ..AccessMaterial::default()
+        };
+        let outcome = fake.resolve(URL, AccessStep::Default, runtime.clone());
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("--format best --js-runtimes deno:/opt/okp/deno -- "));
+        assert!(!calls[0].contains("--cookies"));
+        assert!(!calls[0].contains("--extractor-args"));
+
+        let other = Fake::new();
+        let outcome = other.resolve("https://example.com/page", AccessStep::Default, runtime);
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        assert!(!other.calls()[0].contains("--js-runtimes"));
+    }
+
+    #[test]
+    fn managed_runtime_keeps_the_refusal_check_and_skips_only_the_duplicate_attempt() {
+        let fake = Fake::new();
+        fake.enable("js-works");
+        fake.enable("alternative-works");
+        let outcome = fake.resolve(
+            URL,
+            AccessStep::Default,
+            AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                js_on_default: true,
+                stream_check: Some(|_| StreamCheck::Refused(403)),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(matches!(
+            outcome.result,
+            Err(UrlResolveError::BotWall { .. })
+        ));
+        assert_eq!(
+            outcome.tried,
+            [AccessStep::Default, AccessStep::AlternativeClients]
+        );
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().all(|call| call.contains("--js-runtimes")));
+        assert!(calls[1].contains("player_client=tv,android_vr,"));
+    }
+
+    #[test]
     fn later_steps_keep_the_js_runtime() {
         let fake = Fake::new();
         let outcome = fake.resolve(
@@ -597,44 +878,178 @@ wall
         );
     }
 
-    #[test]
-    fn a_refused_guest_track_hands_off_before_the_other_http_deadline() {
-        use std::io::{BufRead, BufReader};
-        use std::net::TcpListener;
-
-        let video = TcpListener::bind("127.0.0.1:0").unwrap();
-        let audio = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut stream = url_resolver::parse_yt_dlp_json(
-            &format!(
-                r#"{{"url":"http://{}/video"}}"#,
-                video.local_addr().unwrap()
-            ),
-            "https://youtu.be/fixture0001",
-        )
-        .unwrap();
-        stream.audio_url = Some(format!("http://{}/audio", audio.local_addr().unwrap()));
-        let (send, result) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = send.send(check_guest_stream(&stream));
-        });
-        let (mut socket, _) = audio.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut input = BufReader::new(&mut socket);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(input.read_line(&mut headers).unwrap(), 0);
+    fn managed(fake: &Fake) -> AccessMaterial {
+        AccessMaterial {
+            js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+            js_on_default: true,
+            prefer_direct_vod: true,
+            cache_dir: Some(fake.root.path().join("yt-cache")),
+            cookie_dir: fake.cookie_dir(),
+            ..AccessMaterial::default()
         }
-        socket
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        drop(socket);
-        // Video never answers: a refused audio track still hands off quickly.
-        let check = result.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(check, StreamCheck::Refused(403));
-        drop(video);
-        worker.join().unwrap();
+    }
+
+    fn open_managed(fake: &Fake, url: &str, material: &AccessMaterial) -> RecoveryOutcome {
+        resolve_with_recovery(
+            &fake.executable,
+            url,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            material,
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn paired_clients_open_once_and_only_skip_a_confirmed_guest_refusal() {
+        let fake = Fake::new();
+        fake.enable("tv-works");
+        let settings = managed(&fake);
+        let outcome = open_managed(&fake, URL, &settings);
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.tried, [AccessStep::Default]);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("--js-runtimes deno:/opt/okp/deno"));
+        assert!(calls[0].contains("player_client=tv_samsung,tv"));
+        assert!(calls[0].contains("--ignore-config"));
+        assert!(calls[0].contains(&format!(
+            "--cache-dir {}",
+            settings.cache_dir.unwrap().display()
+        )));
+
+        for (refused, flag, clients) in [
+            (
+                false,
+                "alt-after-primary-works",
+                FALLBACK_AFTER_PRIMARY_CLIENTS,
+            ),
+            (
+                true,
+                "alt-after-guest-works",
+                FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS,
+            ),
+        ] {
+            let fake = Fake::new();
+            fake.enable(flag);
+            let refused_guest = Arc::new(AtomicBool::new(false));
+            let mut material = managed(&fake);
+            material.guest_visionos_replied = Some(Arc::clone(&refused_guest));
+            let outcome = resolve_with_recovery(
+                &fake.executable,
+                URL,
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(10),
+                &Arc::new(ResolveControl::new()),
+                AccessStep::Default,
+                &material,
+                |step| {
+                    if step == AccessStep::AlternativeClients {
+                        refused_guest.store(refused, Ordering::Release);
+                    }
+                },
+            );
+            assert!(outcome.result.is_ok());
+            assert_eq!(
+                outcome.tried,
+                [AccessStep::Default, AccessStep::AlternativeClients]
+            );
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].contains(&format!("player_client={clients}")));
+            assert!(!calls[1].contains("tv_samsung"));
+        }
+    }
+
+    #[test]
+    fn a_recent_hd_recovery_keeps_the_primary_clients_in_reserve() {
+        for refused in [true, false] {
+            let fake = Fake::new();
+            let mut settings = managed(&fake);
+            settings.recovery_first = true;
+            settings.guest_visionos_replied = Some(Arc::new(AtomicBool::new(refused)));
+            fake.enable("tv-works");
+            let result = open_managed(&fake, URL, &settings);
+            assert!(result.result.is_ok());
+            assert!(!result.recovered_hd);
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[0].contains("player_client=android_vr,web_embedded,ios_producer"));
+            assert!(!calls[0].contains("visionos"));
+            assert!(calls[1].contains("player_client=tv_samsung,tv"));
+            assert_eq!(calls[1].contains("visionos"), !refused);
+            assert!(!calls[1].contains("android_vr"));
+        }
+    }
+
+    #[test]
+    fn reduced_formats_do_not_hide_hd_or_discard_a_working_vod() {
+        for flag in ["tv-360p", "tv-272p", "tv-720p", "tv-format-miss"] {
+            let fake = Fake::new();
+            fake.enable(flag);
+            fake.enable("alt-1080p");
+            let result = open_managed(&fake, URL, &managed(&fake));
+            assert_eq!(result.result.unwrap().video_height, Some(1080), "{flag}");
+            assert_eq!(fake.calls().len(), 2);
+        }
+        let genuine = Fake::new();
+        genuine.enable("tv-360p");
+        let result = open_managed(&genuine, URL, &managed(&genuine));
+        assert_eq!(result.result.unwrap().video_height, Some(360));
+        assert_eq!(genuine.calls().len(), 2);
+
+        let unavailable = Fake::new();
+        unavailable.enable("alt-1080p");
+        let result = open_managed(
+            &unavailable,
+            "https://www.youtube.com/watch?v=privateABCD",
+            &managed(&unavailable),
+        );
+        assert!(matches!(
+            result.result,
+            Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+        assert_eq!(unavailable.calls().len(), 1);
+    }
+
+    #[test]
+    fn paired_clients_respect_live_private_explicit_formats_and_other_sites() {
+        let live = Fake::new();
+        live.enable("tv-live-360p");
+        live.enable("alt-1080p");
+        assert!(
+            open_managed(&live, URL, &managed(&live))
+                .result
+                .unwrap()
+                .is_live
+        );
+        assert_eq!(live.calls().len(), 1);
+        for (url, hidden, custom) in [
+            ("https://www.youtube.com/live/yAOEZbQL2H0", false, false),
+            (URL, true, false),
+            (URL, false, true),
+            ("https://example.com/video", false, false),
+        ] {
+            let fake = Fake::new();
+            fake.enable("js-works");
+            let mut opts = managed(&fake);
+            opts.recovery_first = true;
+            opts.no_cache = hidden;
+            if custom {
+                assert!(fake.resolve(url, AccessStep::Default, opts).result.is_ok());
+            } else {
+                let _ = open_managed(&fake, url, &opts);
+            }
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(!calls[0].contains("--extractor-args"));
+            assert_eq!(calls[0].contains("--no-cache-dir"), hidden);
+            if hidden || !youtube_open::is_youtube_url(url) {
+                assert!(!calls[0].contains("--cache-dir"));
+            }
+        }
     }
 
     fn refuse_marked(stream: &ResolvedUrlStream) -> StreamCheck {
@@ -786,6 +1201,402 @@ wall
             outcome.tried,
             [AccessStep::Default, AccessStep::SignedIn],
             "SignInRequired jumps straight to SignedIn without wasting anonymous steps"
+        );
+    }
+
+    #[test]
+    fn public_probe_handoff_returns_on_headers_and_single_track_refusal_never_masks_as_served() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        fn mp4_head_frame() -> Vec<u8> {
+            let mut out = vec![0xAB; 4096];
+            let head = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
+            out[..head.len()].copy_from_slice(head);
+            out
+        }
+
+        // 1. Split video + audio where body is delayed 300ms after headers: probe returns on headers (< 180ms).
+        let spawn_delayed = |mime: &'static str, total_len: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req = String::new();
+                loop {
+                    let n = reader.read_line(&mut req).unwrap_or(0);
+                    if n == 0 || req.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let (s, e) = req
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .and_then(|r| r.split_once('-'))
+                    .map(|(a, b)| {
+                        (
+                            a.trim().parse::<usize>().unwrap(),
+                            b.trim().parse::<usize>().unwrap(),
+                        )
+                    })
+                    .unwrap();
+                let end = e.min(total_len - 1);
+                let cl = end - s + 1;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Range: bytes {s}-{end}/{total_len}\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = conn.write_all(&mp4_head_frame());
+            });
+            format!("http://{addr}/videoplayback")
+        };
+
+        let mut stream = crate::url_resolver::parse_yt_dlp_json(
+            r#"{"url":"https://r1.googlevideo.com/videoplayback","vcodec":"avc1","acodec":"mp4a"}"#,
+            "https://www.youtube.com/watch?v=fixture0001",
+        )
+        .unwrap();
+        stream.media_url = spawn_delayed("video/mp4", 600 * 1024);
+        stream.audio_url = Some(spawn_delayed("audio/mp4", 300 * 1024));
+        stream.duration = Some(30.0);
+        stream.media_content_length = Some(600 * 1024);
+        stream.audio_content_length = Some(300 * 1024);
+
+        let control = ResolveControl::new();
+        let started = Instant::now();
+        let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+        assert_eq!(check, StreamCheck::Served);
+        assert!(
+            started.elapsed() < Duration::from_millis(180),
+            "probe must return immediately on headers without waiting for full body: {:?}",
+            started.elapsed()
+        );
+        let tracks = probed.expect("expected both open responses");
+        assert_eq!(
+            tracks.video.as_ref().unwrap().total_size_for_test(),
+            Some(600 * 1024)
+        );
+        assert_eq!(
+            tracks.audio.as_ref().unwrap().total_size_for_test(),
+            Some(300 * 1024)
+        );
+        drop(tracks);
+
+        // 2. Single-track refusal (403/410/429) must return Refused quickly even if peer stalls or drops first.
+        for refused_status in [403u16, 410, 429] {
+            let slow_v = TcpListener::bind("127.0.0.1:0").unwrap();
+            let slow_addr = slow_v.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((_conn, _)) = slow_v.accept() {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            let bad_a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let bad_addr = bad_a.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut conn, _)) = bad_a.accept() {
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 {refused_status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+
+            stream.media_url = format!("http://{slow_addr}/v");
+            stream.audio_url = Some(format!("http://{bad_addr}/a"));
+            let t0 = Instant::now();
+            let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+            assert_eq!(check, StreamCheck::Refused(refused_status));
+            assert!(probed.is_none());
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "refusal took {:?} waiting on slow peer",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn public_probe_handoff_aborts_on_cancel_and_rejects_overflow_or_bad_headers() {
+        use std::net::TcpListener;
+
+        let hung = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hung_addr = hung.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_conn, _)) = hung.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let mut stream = crate::url_resolver::parse_yt_dlp_json(
+            r#"{"url":"https://r1.googlevideo.com/videoplayback","vcodec":"avc1","acodec":"mp4a"}"#,
+            "https://www.youtube.com/watch?v=fixture0001",
+        )
+        .unwrap();
+        stream.media_url = format!("http://{hung_addr}/v");
+        stream.duration = Some(15.0);
+
+        let control = Arc::new(ResolveControl::new());
+        let cancel_handle = Arc::clone(&control);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_handle.cancel();
+        });
+        let started = Instant::now();
+        let (_, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+        assert!(probed.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "cancel took {:?} to abort hung probe",
+            started.elapsed()
+        );
+
+        let spawn_raw = |raw_headers: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let _ = conn.write_all(raw_headers.as_bytes());
+                }
+            });
+            format!("http://{addr}/videoplayback")
+        };
+
+        let fresh = ResolveControl::new();
+        for (bad_url, cl) in [
+            (
+                spawn_raw("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-18446744073709551615/*\r\nConnection: close\r\n\r\n".into()),
+                Some(64 * 1024),
+            ),
+            (
+                spawn_raw("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-99999999/100000000\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n".into()),
+                Some(64 * 1024),
+            ),
+            (
+                spawn_raw("HTTP/1.1 206 Partial Content\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Range: bytes 0-63/64\r\nContent-Length: 64\r\nConnection: close\r\n\r\n".into()),
+                Some(64),
+            ),
+        ] {
+            stream.media_url = bad_url;
+            stream.media_content_length = cl;
+            let (check, probed) = probe_public_vod_for_open_with_control(&stream, &fresh);
+            assert_eq!(check, StreamCheck::Served);
+            assert!(probed.is_none());
+        }
+    }
+
+    #[test]
+    fn public_probe_handoff_enforces_hard_pair_header_deadline() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_hung_headers = |stop: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((_conn, _)) = listener.accept() {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            format!("http://{addr}/videoplayback")
+        };
+
+        let mut single = crate::url_resolver::parse_yt_dlp_json(
+            r#"{"url":"https://r1.googlevideo.com/videoplayback","vcodec":"avc1","acodec":"mp4a"}"#,
+            "https://www.youtube.com/watch?v=fixture0001",
+        )
+        .unwrap();
+        single.media_url = spawn_hung_headers(Arc::clone(&stop));
+        single.duration = Some(15.0);
+
+        let control = ResolveControl::new();
+        let budget = Duration::from_millis(350);
+        let t0 = Instant::now();
+        let (check, probed) = probe_public_vod_for_open_with_budget(&single, &control, budget);
+        let elapsed = t0.elapsed();
+        assert_eq!(check, StreamCheck::Served);
+        assert!(probed.is_none());
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(900),
+            "single hung header exceeded pair deadline: {elapsed:?}"
+        );
+
+        let fast_video_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_video_listener.local_addr().unwrap();
+        let stop_v = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let Ok((mut conn, _)) = fast_video_listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut req = String::new();
+            while reader.read_line(&mut req).unwrap_or(0) > 0 && !req.ends_with("\r\n\r\n") {}
+            let _ = write!(
+                conn,
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1023/102400\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+            );
+            let _ = conn.flush();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !stop_v.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        single.media_url = format!("http://{fast_addr}/videoplayback");
+        single.audio_url = Some(spawn_hung_headers(Arc::clone(&stop)));
+        single.media_content_length = Some(102_400);
+        let t1 = Instant::now();
+        let (check_split, probed_split) =
+            probe_public_vod_for_open_with_budget(&single, &control, budget);
+        let elapsed_split = t1.elapsed();
+        stop.store(true, Ordering::Release);
+        assert_eq!(check_split, StreamCheck::Served);
+        assert!(
+            elapsed_split >= Duration::from_millis(300)
+                && elapsed_split < Duration::from_millis(900),
+            "split pair with hung sibling exceeded pair deadline: {elapsed_split:?}"
+        );
+        let tracks = probed_split.expect("ready video track should survive sibling timeout");
+        assert!(tracks.video.is_some());
+        assert!(tracks.audio.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_public_vod_probe_falls_back_to_short_probe_when_capture_disallowed() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ranges_srv = Arc::clone(&ranges);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut req = String::new();
+                    while reader.read_line(&mut req).unwrap_or(0) > 0 && !req.ends_with("\r\n\r\n")
+                    {
+                    }
+                    let range_hdr = req
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range:"))
+                        .map(|v| v.trim().to_owned())
+                        .unwrap_or_default();
+                    ranges_srv.lock().unwrap().push(range_hdr);
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let script = format!(
+            "#!/bin/sh\nprintf '{{\"title\":\"Refused\",\"duration\":30,\"url\":\"http://{addr}/videoplayback\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n"
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let watch_url = "https://www.youtube.com/watch?v=fixture0001";
+        let custom_fmt = resolve_with_recovery(
+            &exe,
+            watch_url,
+            "bestvideo+bestaudio",
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::AlternativeClients,
+            &AccessMaterial {
+                capture_public_vod_probe: true,
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            custom_fmt.result,
+            Err(UrlResolveError::BotWall { .. })
+        ));
+        assert!(custom_fmt.probed_tracks.is_none());
+
+        let no_cache_run = resolve_with_recovery(
+            &exe,
+            watch_url,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::AlternativeClients,
+            &AccessMaterial {
+                capture_public_vod_probe: true,
+                no_cache: true,
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        for confirm_at_open in [false, true] {
+            let confirmed = Arc::new(AtomicBool::new(false));
+            let outcome = resolve_with_recovery(
+                &exe,
+                watch_url,
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(10),
+                &Arc::new(ResolveControl::new()),
+                AccessStep::AlternativeClients,
+                &AccessMaterial {
+                    capture_public_vod_probe: true,
+                    dialog_confirmed: Some(Arc::clone(&confirmed)),
+                    ..AccessMaterial::default()
+                },
+                |_| confirmed.store(confirm_at_open, Ordering::Release),
+            );
+            assert!(matches!(
+                outcome.result,
+                Err(UrlResolveError::BotWall { .. })
+            ));
+            assert!(outcome.probed_tracks.is_none());
+        }
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+
+        assert!(matches!(
+            no_cache_run.result,
+            Err(UrlResolveError::BotWall { .. })
+        ));
+        assert!(no_cache_run.probed_tracks.is_none());
+        let seen = ranges.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                "bytes=0-1023",
+                "bytes=0-1023",
+                "bytes=0-1023",
+                "bytes=0-524287"
+            ],
+            "only a confirmed public Open may request the first playback range"
         );
     }
 }

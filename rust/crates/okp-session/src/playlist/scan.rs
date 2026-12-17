@@ -68,6 +68,9 @@ pub(crate) fn media_in_directory(
     dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>, ListingStopped> {
+    if media_formats::in_macos_package(dir) {
+        return Ok(Vec::new());
+    }
     let entries = fs.read_dir(dir).map_err(|_| ListingStopped::Unreadable)?;
     let mut files = Vec::new();
     for (count, path) in entries.enumerate() {
@@ -369,6 +372,23 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["Episode 1.mkv", "Episode 2.MP4", "Episode 10.mkv"]);
+    }
+
+    #[test]
+    fn package_resources_never_become_automatic_siblings() {
+        let root = unique_temp_dir("okp-session-package");
+        let resources = root.path().join("Tool.BuNdLe/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        let selected = resources.join("clip.mov");
+        fs::write(&selected, []).unwrap();
+        fs::write(resources.join("helper.ts"), []).unwrap();
+
+        let siblings = media_in_directory(&HostFilesystem, &resources, &not_cancelled()).unwrap();
+        assert!(siblings.is_empty());
+        assert_eq!(
+            folder_playlist(&selected, siblings),
+            [PlaylistItem::Local(selected)]
+        );
     }
 
     #[test]

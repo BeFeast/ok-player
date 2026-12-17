@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "command": {
+    "lyrics": {
+      "action": {
+        "loop_phrase": {
+          "generation": 7,
+          "first_line": 1,
+          "line_count": 2,
+          "guide": true
+        }
+      }
+    }
+  }
+}

@@ -34,8 +34,7 @@ pub const POSTER_MIN_USABLE_LUMA: f64 = 22.0;
 /// the plan covers 15%–82% of the duration. (C# `fractions`.)
 const SAMPLE_FRACTIONS: [f64; 7] = [0.15, 0.25, 0.38, 0.50, 0.62, 0.75, 0.82];
 
-/// Never sample before this offset: the very first seconds are the most likely to be a black
-/// intro/logo. (C# `Math.Max(3, …)`.)
+/// Avoid a black intro or logo, limiting the floor to 30% of shorter clips.
 const MIN_SAMPLE_OFFSET: f64 = 3.0;
 
 /// The single offset used when the duration is unknown — one fixed grab. (C# `30`.)
@@ -68,16 +67,17 @@ pub fn classify_source(path: &str) -> PosterSource {
 }
 
 /// The bounded set of timestamps (seconds) to sample for a representative frame. A known,
-/// finite, positive duration yields the spread of [`SAMPLE_FRACTIONS`] (each floored to
-/// [`MIN_SAMPLE_OFFSET`]); an unknown/degenerate duration yields a single fixed grab so a
+/// finite, positive duration yields the spread of [`SAMPLE_FRACTIONS`] past the intro.
+/// An unknown/degenerate duration yields a single fixed grab so a
 /// live source or a record with no duration still gets one attempt.
 pub fn poster_sample_offsets(duration: f64) -> Vec<f64> {
     if !(duration.is_finite() && duration > 0.0) {
         return vec![UNKNOWN_DURATION_OFFSET];
     }
+    let intro = MIN_SAMPLE_OFFSET.min(duration * 0.30);
     SAMPLE_FRACTIONS
         .iter()
-        .map(|fraction| (duration * fraction).max(MIN_SAMPLE_OFFSET))
+        .map(|fraction| (duration * fraction).max(intro))
         .collect()
 }
 
@@ -171,11 +171,17 @@ pub fn poster_cache_key(path: &str, len: u64, modified_secs: u64, modified_nanos
 /// Stable cache identity for a frame captured while an online source is successfully playing.
 ///
 /// Unlike a local file, a URL has no durable size or modification time to fold into the key.
-/// Hash the exact original History identity instead: query strings and fragments can distinguish
-/// media, and an extractor's temporary resolved stream address must never replace that identity.
+/// Unambiguous YouTube video pages share the v2 key of their public watch URL.
+/// Everywhere else query strings and fragments can distinguish media, so keep the exact
+/// original History URL. Never use the extractor's temporary resolved stream address.
+pub fn url_poster_cache_key(url: &str) -> String {
+    let video = crate::youtube_access::YoutubeVideo::from_page(url, None, None);
+    exact_url_poster_cache_key(video.as_ref().map_or(url, |video| &video.page_url))
+}
+
 /// SHA-256 is used rather than Rust's implementation-defined default hasher because this poster
 /// cannot be regenerated merely by rendering History after an application/toolchain upgrade.
-pub fn url_poster_cache_key(url: &str) -> String {
+pub(crate) fn exact_url_poster_cache_key(url: &str) -> String {
     use std::fmt::Write as _;
 
     let mut hasher = Sha256::new();
@@ -242,6 +248,15 @@ mod tests {
         let offsets = poster_sample_offsets(10.0);
         assert_eq!(offsets[0], MIN_SAMPLE_OFFSET);
         assert!(offsets.iter().all(|offset| *offset >= MIN_SAMPLE_OFFSET));
+    }
+
+    #[test]
+    fn short_clips_have_distinct_samples_around_the_middle() {
+        let offsets = poster_sample_offsets(2.0);
+        assert!(offsets.iter().all(|&offset| offset > 0.0 && offset < 2.0));
+        assert!(offsets[0] < 1.0);
+        assert_eq!(offsets[3], 1.0);
+        assert!(offsets[6] > 1.0);
     }
 
     #[test]

@@ -75,7 +75,7 @@ impl KaraokeBadges {
                 .iter_mut()
                 .flat_map(|section| section.entries.iter_mut())
                 .collect(),
-            HistoryQueryResult::Privacy { .. } => return,
+            HistoryQueryResult::Privacy { .. } | HistoryQueryResult::LibraryMarks { .. } => return,
         };
         let known = lock(&worker.known);
         let mut check = Vec::with_capacity(entries.len());
@@ -168,6 +168,15 @@ mod tests {
             resume_from: None,
             available: None,
             karaoke: None,
+            category: None,
+            preview_from: None,
+            group: None,
+            hidden_from_continue: None,
+            recent: None,
+            remote_id: None,
+            series_id: None,
+            next_episode: None,
+            device: None,
         }
     }
 

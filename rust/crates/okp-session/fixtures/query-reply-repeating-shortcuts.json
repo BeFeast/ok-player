@@ -14,7 +14,9 @@
         "subtitle-size-down",
         "subtitle-size-up",
         "subtitle-previous-cue",
-        "subtitle-next-cue"
+        "subtitle-next-cue",
+        "speed-up",
+        "speed-down"
       ]
     }
   }

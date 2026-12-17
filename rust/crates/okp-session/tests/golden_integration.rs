@@ -23,6 +23,9 @@ fn fixtures_dir() -> PathBuf {
 }
 
 const CHECKED: &[&str] = &[
+    "command-restore-queue.json",
+    "command-discard-queue-resume.json",
+    "command-close-for-quit.json",
     "command-handle-link.json",
     "command-handle-launch-args.json",
     "command-set-uri-scheme-handling.json",
@@ -89,6 +92,22 @@ fn sample_probe() -> IntegrationProbe {
 
 #[test]
 fn integration_commands_and_queries_match_their_fixtures() {
+    for (name, command) in [
+        ("command-restore-queue.json", Command::RestoreQueue {}),
+        (
+            "command-discard-queue-resume.json",
+            Command::DiscardQueueResume {},
+        ),
+        ("command-close-for-quit.json", Command::CloseForQuit {}),
+    ] {
+        golden(
+            name,
+            CommandEnvelope {
+                schema_version: SCHEMA_VERSION,
+                command,
+            },
+        );
+    }
     golden(
         "command-handle-link.json",
         CommandEnvelope {

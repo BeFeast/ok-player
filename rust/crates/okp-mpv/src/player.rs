@@ -17,8 +17,12 @@ use thiserror::Error;
 use crate::ffi;
 use crate::pump::EventPump;
 
+mod album;
+pub use album::{AlbumPlayer, AlbumState};
+mod jellyfin;
 mod poster;
 mod upright;
+mod youtube;
 
 pub use poster::{
     MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
@@ -239,6 +243,8 @@ pub struct PlaybackDiagnostics {
     /// mpv's `paused-for-cache`: playback is held while the demuxer cache
     /// refills. Distinct from the user-facing `pause` property.
     pub paused_for_cache: bool,
+    /// A seek can wait for a remote keyframe without pausing for cache.
+    pub seeking: bool,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
@@ -525,6 +531,7 @@ impl RawReader {
             vo_drops: self.get_i64("frame-drop-count")?.unwrap_or(0).max(0),
             core_idle: self.get_flag("core-idle")?.unwrap_or(false),
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
+            seeking: self.get_flag("seeking")?.unwrap_or(false),
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }
@@ -1414,7 +1421,8 @@ pub struct Mpv {
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
     default_video_aspect: String,
-    discover_sidecars: bool,
+    discover_subtitles: bool,
+    discover_audio: bool,
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
@@ -1501,6 +1509,11 @@ impl Mpv {
         self.reader().get_string("options/deband")
     }
 
+    /// Read the effective value, including an active file-local override.
+    pub fn load_unsafe_playlists(&self) -> Result<Option<bool>, MpvError> {
+        self.reader().get_flag("options/load-unsafe-playlists")
+    }
+
     pub fn set_deband_option(&self, value: &str) -> Result<(), MpvError> {
         self.set_string_property("options/deband", value)
     }
@@ -1550,7 +1563,8 @@ impl Mpv {
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
             default_video_aspect: "no".to_owned(),
-            discover_sidecars: true,
+            discover_subtitles: true,
+            discover_audio: true,
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             software_rotation: Arc::default(),
@@ -1578,9 +1592,16 @@ impl Mpv {
         // Auto honors an embedded track marked as default. libmpv 0.36, used
         // by the macOS bundle, defaults to disabling this fallback.
         self.set_option_if_supported("subs-fallback", "default")?;
-        self.discover_sidecars = !options
+        self.discover_subtitles = !options
             .iter()
             .any(|(name, _)| name == "sub-auto" || name.starts_with("sub-file-paths"));
+        // An explicit audio-file-auto=no is an opt-out even though it is also
+        // mpv's default. Leave custom match rules and search paths to mpv.
+        self.discover_audio = !options.iter().any(|(name, _)| {
+            name == "audio-file-auto"
+                || name.starts_with("audio-file-paths")
+                || name.starts_with("audio-exts")
+        });
         if let Some((_, value)) = options.iter().rev().find(|(name, _)| name == "sub-auto") {
             self.native_subtitle_autoload.clone_from(value);
         }
@@ -1599,6 +1620,8 @@ impl Mpv {
 
     fn initialize(mut self) -> Result<Self, MpvError> {
         check(unsafe { ffi::mpv_initialize(self.handle.as_ptr()) })?;
+        jellyfin::register(self.handle)?;
+        youtube::register(self.handle)?;
         // Read once before the UI/event pump starts; URL loads never query properties.
         let reader = RawReader::new(self.handle);
         self.loadfile_has_index =
@@ -1702,9 +1725,13 @@ impl Mpv {
     }
 
     fn enable_sidecar_discovery(&mut self) {
-        self.discover_sidecars =
-            self.discover_sidecars && crate::sidecar_subtitles::register(self.handle);
-        if self.discover_sidecars
+        let registered = crate::sidecar_subtitles::register(
+            self.handle,
+            self.discover_subtitles,
+            self.discover_audio,
+        );
+        self.discover_subtitles &= registered;
+        if self.discover_subtitles
             && let Err(error) = self.set_string_property("options/sub-auto", "no")
         {
             eprintln!("[okp-mpv] could not switch subtitle discovery: {error}");
@@ -2209,8 +2236,18 @@ impl Mpv {
     }
 
     pub fn set_ab_loop_points(&self, a: f64, b: f64) -> Result<(), MpvError> {
-        self.set_string_property("ab-loop-a", &format!("{a:.3}"))?;
-        self.set_string_property("ab-loop-b", &format!("{b:.3}"))
+        self.set_ab_loop(a, b)
+    }
+
+    /// Install explicit rehearsal boundaries in seconds. A missing B endpoint
+    /// must not leave a stray A marker behind if this engine rejects the pair.
+    pub fn set_ab_loop(&self, start: f64, end: f64) -> Result<(), MpvError> {
+        self.set_string_property("ab-loop-a", &format!("{start:.6}"))?;
+        if let Err(error) = self.set_string_property("ab-loop-b", &format!("{end:.6}")) {
+            let _ = self.clear_ab_loop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
@@ -2440,7 +2477,7 @@ impl Mpv {
     /// Enable or disable automatic loading of external same-stem and tagged sidecar subtitles
     /// on subsequent opens.
     pub fn set_external_subtitle_autoload(&self, enabled: bool) -> Result<(), MpvError> {
-        let native = if enabled && (!self.discover_sidecars || self.pump.is_none()) {
+        let native = if enabled && (!self.discover_subtitles || self.pump.is_none()) {
             self.native_subtitle_autoload.as_str()
         } else {
             "no"
@@ -2957,15 +2994,22 @@ fn command_args(args: &[&str]) -> Result<(Vec<CString>, Vec<*const c_char>), Mpv
 /// mpv 0.38 inserted the index argument before per-file options. Distribution
 /// suffixes do not change the command ABI; an unavailable version retains modern syntax.
 fn loadfile_has_index_argument(version: Option<&str>) -> bool {
-    let Some(version) = version else { return true };
+    version_pair(version).is_none_or(|v| v >= (0, 38))
+}
+
+fn version_pair(version: Option<&str>) -> Option<(u32, u32)> {
+    let version = version?;
     let version = version.trim_start_matches("mpv ").trim_start_matches('v');
     let mut parts = version.split('.');
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
-    match (major, minor) {
-        (Some(major), Some(minor)) => (major, minor) >= (0, 38),
-        _ => true,
-    }
+    major.zip(minor)
+}
+
+/// From mpv 0.40, stream_edl marks its origin as FS. Older versions
+/// inherit DIRECT from loadfile and can already open a stream callback.
+pub fn edl_restricts_callbacks(version: Option<&str>) -> bool {
+    version_pair(version).is_some_and(|v| v >= (0, 40))
 }
 
 /// Construct file-local options in the syntax supported by the initialized engine.
@@ -4468,6 +4512,131 @@ mod tests {
             "1\n00:00:00,000 --> 00:00:02,000\nSRT SIDECAR\n",
             "subrip",
         );
+    }
+
+    #[test]
+    fn language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio() {
+        if !enter_real_mpv_case(
+            "audio-sidecar",
+            "player::tests::language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-audio-sidecar");
+        let media = root.path().join("Film.mp4");
+        let unflagged = root.path().join("Film.mkv");
+        let sidecar = root.path().join("Film.ru.m4a");
+        let encode = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=64x36:r=10:d=3"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=3"])
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&media)
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac"])
+            .args(["-disposition:a:0", "0"])
+            .arg(&unflagged)
+            .args(["-map", "2:a", "-c:a", "aac", "-disposition:a:0", "default"])
+            .arg(&sidecar)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(encode.success());
+        fs::write(
+            root.path().join("Film.ru.srt"),
+            "1\n00:00:00,000 --> 00:00:02,000\nSUBTITLE\n",
+        )
+        .unwrap();
+
+        let open = |media: &Path, option: Option<(&str, &str)>| {
+            let mut options = vec![
+                ("vo".to_owned(), "null".to_owned()),
+                ("ao".to_owned(), "null".to_owned()),
+                ("pause".to_owned(), "yes".to_owned()),
+            ];
+            if let Some((name, value)) = option {
+                options.push((name.to_owned(), value.to_owned()));
+            }
+            let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+            mpv.start_event_pump_without_audio_devices();
+            mpv.load_file(media).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !mpv
+                .take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+            {
+                assert!(Instant::now() < deadline, "video failed to open");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            mpv
+        };
+        let mpv = open(&media, None);
+        let tracks = mpv.observed_tracks();
+        let audio: Vec<_> = tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .collect();
+        assert_eq!(audio.len(), 2, "{tracks:?}");
+        assert!(audio[0].selected && !audio[0].external);
+        let russian = audio[1];
+        assert!(russian.external && !russian.selected);
+        assert_eq!(russian.title.as_deref(), Some("Russian"));
+        assert_eq!(russian.lang.as_deref(), Some("ru"));
+        assert!(
+            tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Subtitle && t.external)
+        );
+        mpv.select_audio(Some(russian.id)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !mpv
+            .observed_tracks()
+            .iter()
+            .any(|t| t.kind == TrackKind::Audio && t.external && t.selected)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "external audio should be selectable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(mpv);
+
+        for (option, prefer_external) in [(None, false), (Some(("alang", "rus")), true)] {
+            let mpv = open(&unflagged, option);
+            let tracks = mpv.observed_tracks();
+            let audio: Vec<_> = tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .collect();
+            assert_eq!(audio.len(), 2, "{tracks:?}");
+            // mpv 0.36 keeps the M4A disposition. In 0.41 audio-add takes
+            // it from the command flags instead. Selection must agree on both.
+            assert!(!audio[0].default && !audio[0].external, "{tracks:?}");
+            assert!(audio[1].external, "{tracks:?}");
+            assert_eq!(audio[1].title.as_deref(), Some("Russian"));
+            assert_eq!(audio[0].selected, !prefer_external, "{tracks:?}");
+            assert_eq!(audio[1].selected, prefer_external, "{tracks:?}");
+        }
+
+        for (option, audio, subtitles) in [
+            ("audio-file-auto", false, true),
+            ("sub-auto", true, false),
+            ("autoload-files", false, false),
+        ] {
+            let mpv = open(&media, Some((option, "no")));
+            let tracks = mpv.observed_tracks();
+            let external = |kind| {
+                tracks
+                    .iter()
+                    .any(|track| track.kind == kind && track.external)
+            };
+            assert_eq!(external(TrackKind::Audio), audio, "{option}: {tracks:?}");
+            assert_eq!(
+                external(TrackKind::Subtitle),
+                subtitles,
+                "{option}: {tracks:?}"
+            );
+        }
     }
 
     #[test]

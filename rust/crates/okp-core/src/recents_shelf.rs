@@ -151,6 +151,7 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
     let mut items = history
         .files
         .iter()
+        .filter(|(_, entry)| !entry.view.hidden_from_history)
         .map(|(path, entry)| presentation_item(path, entry))
         .collect::<Vec<_>>();
     items.sort_by(|left, right| {
@@ -162,7 +163,7 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
     items
 }
 
-fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
+pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     let state = history_format::derive_state(entry.position, entry.duration, entry.finished);
     // A path that is not UTF-8 is keyed exactly; rows show its display string.
     let shown = history_key_display(path);
@@ -170,6 +171,7 @@ fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
     let title = if crate::youtube_open::is_youtube_url(path)
         && !crate::youtube_access::is_video_title(title)
     {
+        // Do not expose tracking parameters or write a stand-in to history.
         crate::youtube_access::youtube_video_id(path)
             .map_or_else(|| "YouTube".to_owned(), |id| format!("YouTube · {id}"))
     } else if title.is_empty() {

@@ -35,6 +35,32 @@ pub fn is_hidden_file(path: impl AsRef<Path>) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().first() == Some(&b'.'))
 }
 
+/// macOS software packages look like folders on disk. Their resources may
+/// include TypeScript (.ts) and videos that do not belong in a media scan.
+pub(crate) fn is_macos_package_dir(directory: &Path) -> bool {
+    const PACKAGES: &[&str] = &[
+        "app",
+        "bundle",
+        "framework",
+        "plugin",
+        "appex",
+        "xpc",
+        "kext",
+        "component",
+    ];
+    directory.extension().is_some_and(|ext| {
+        PACKAGES
+            .iter()
+            .any(|name| ext.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
+    })
+}
+
+/// Only automatic discovery excludes these paths. Explicit file opens still
+/// use `is_media`, including for MPEG transport streams.
+pub fn in_macos_package(path: &Path) -> bool {
+    path.ancestors().any(is_macos_package_dir)
+}
+
 /// True when a file met while listing a folder belongs in its playlist (Up
 /// Next, an opened folder): a media file by its extension that is not a hidden
 /// file. A file the user opens by name is judged by [`is_media`] alone.

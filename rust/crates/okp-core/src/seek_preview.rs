@@ -27,9 +27,10 @@ pub enum PreviewCapability {
     /// No media loaded or duration is unknown (live stream): hide the preview.
     #[default]
     Unavailable,
-    /// Finite stream without a local file index: show timecode (+ chapter) only.
+    /// Finite stream without a preview source: show timecode (+ chapter) only.
     TimeOnly,
-    /// Finite local file: decode and display matching real frames alongside timecode/chapter.
+    /// A locally cached frame (file decode or Jellyfin Trickplay). Keep the
+    /// original wire spelling so shells can consume either through the same API.
     LocalThumbnail,
 }
 
@@ -109,7 +110,11 @@ pub fn bucket_millis(seconds: f64) -> i64 {
 
 /// Determine what hover preview capability a source has.
 #[must_use]
-pub fn capability(has_media: bool, is_local: bool, duration: Option<f64>) -> PreviewCapability {
+pub fn capability(
+    has_media: bool,
+    has_thumbnails: bool,
+    duration: Option<f64>,
+) -> PreviewCapability {
     if !has_media {
         return PreviewCapability::Unavailable;
     }
@@ -117,7 +122,7 @@ pub fn capability(has_media: bool, is_local: bool, duration: Option<f64>) -> Pre
         return PreviewCapability::Unavailable;
     };
     let _ = duration;
-    if is_local {
+    if has_thumbnails {
         PreviewCapability::LocalThumbnail
     } else {
         PreviewCapability::TimeOnly
@@ -153,12 +158,12 @@ pub fn chapter_at_time(chapters: &[PreviewChapter<'_>], time: f64) -> Option<(us
 #[must_use]
 pub fn project_hover(
     has_media: bool,
-    is_local: bool,
+    has_thumbnails: bool,
     duration: Option<f64>,
     chapters: &[PreviewChapter<'_>],
     fraction: f64,
 ) -> HoverProjection {
-    let cap = capability(has_media, is_local, duration);
+    let cap = capability(has_media, has_thumbnails, duration);
     let clamped_fraction = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)
     } else {
@@ -209,11 +214,18 @@ pub fn project_hover(
     }
 }
 
+/// An opaque, one-shot Jellyfin handoff must never be opened as a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewSource {
+    Local(PathBuf),
+    Jellyfin(String),
+}
+
 /// One scheduled thumbnail decode job bound to a source `generation`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewJob {
     pub generation: u64,
-    pub source_path: PathBuf,
+    pub source: PreviewSource,
     pub key: String,
     pub time: f64,
 }
@@ -261,13 +273,13 @@ pub enum PreviewCompletion {
 pub struct PreviewScheduler {
     capacity: usize,
     generation: u64,
-    source_path: Option<PathBuf>,
+    source: Option<PreviewSource>,
     active_key: Option<String>,
     in_flight: Option<PreviewJob>,
     pending: Option<PreviewJob>,
     cached_order: VecDeque<String>,
     cached_set: HashSet<String>,
-    failed_set: HashSet<String>,
+    failed: VecDeque<String>,
 }
 
 impl Default for PreviewScheduler {
@@ -282,13 +294,13 @@ impl PreviewScheduler {
         Self {
             capacity: capacity.max(1),
             generation: 0,
-            source_path: None,
+            source: None,
             active_key: None,
             in_flight: None,
             pending: None,
             cached_order: VecDeque::new(),
             cached_set: HashSet::new(),
-            failed_set: HashSet::new(),
+            failed: VecDeque::new(),
         }
     }
 
@@ -297,7 +309,14 @@ impl PreviewScheduler {
     }
 
     pub fn source_path(&self) -> Option<&Path> {
-        self.source_path.as_deref()
+        match self.source.as_ref()? {
+            PreviewSource::Local(path) => Some(path),
+            PreviewSource::Jellyfin(_) => None,
+        }
+    }
+
+    pub fn source(&self) -> Option<&PreviewSource> {
+        self.source.as_ref()
     }
 
     pub fn active_key(&self) -> Option<&str> {
@@ -318,17 +337,22 @@ impl PreviewScheduler {
     /// Returns the new generation when the source changed, or the unchanged
     /// generation if the same path stayed active.
     pub fn set_source(&mut self, source_path: Option<&Path>) -> u64 {
-        if self.source_path.as_deref() == source_path {
+        self.set_preview_source(source_path.map(|path| PreviewSource::Local(path.to_owned())))
+    }
+
+    /// Every handoff and file has its own cache, including successive Jellyfin plays.
+    pub fn set_preview_source(&mut self, source: Option<PreviewSource>) -> u64 {
+        if self.source == source {
             return self.generation;
         }
         self.generation = self.generation.wrapping_add(1);
-        self.source_path = source_path.map(Path::to_path_buf);
+        self.source = source;
         self.active_key = None;
         self.in_flight = None;
         self.pending = None;
         self.cached_order.clear();
         self.cached_set.clear();
-        self.failed_set.clear();
+        self.failed.clear();
         self.generation
     }
 
@@ -351,9 +375,9 @@ impl PreviewScheduler {
         }
     }
 
-    /// Request a preview frame at quantized `time` seconds for the active local source.
+    /// Request a preview frame at quantized `time` seconds for the active source.
     pub fn request(&mut self, time: f64) -> Option<PreviewScheduleDecision> {
-        let source_path = self.source_path.as_ref()?.clone();
+        let source = self.source.as_ref()?;
         let key = self.key_for_time(time);
         self.active_key = Some(key.clone());
 
@@ -361,7 +385,7 @@ impl PreviewScheduler {
             self.pending = None;
             return Some(PreviewScheduleDecision::Cached { key });
         }
-        if self.failed_set.contains(&key) {
+        if self.failed.contains(&key) {
             self.pending = None;
             return Some(PreviewScheduleDecision::Failed { key });
         }
@@ -379,7 +403,7 @@ impl PreviewScheduler {
 
         let job = PreviewJob {
             generation: self.generation,
-            source_path,
+            source: source.clone(),
             key: key.clone(),
             time,
         };
@@ -419,8 +443,13 @@ impl PreviewScheduler {
                     evicted = Some(oldest);
                 }
             }
-        } else {
-            self.failed_set.insert(key.to_owned());
+        } else if matches!(self.source, Some(PreviewSource::Local(_))) {
+            // A network failure is transient. The Trickplay source owns
+            // its retry timer, so do not poison a tile for this entire film.
+            if self.failed.len() == self.capacity {
+                self.failed.pop_front();
+            }
+            self.failed.push_back(key.to_owned());
         }
 
         let show_now = succeeded && self.active_key.as_deref() == Some(key);
@@ -429,7 +458,7 @@ impl PreviewScheduler {
             self.pending.take().filter(|job| {
                 job.generation == self.generation
                     && !self.cached_set.contains(&job.key)
-                    && !self.failed_set.contains(&job.key)
+                    && !self.failed.contains(&job.key)
             })
         } else {
             None
@@ -579,6 +608,29 @@ mod tests {
             PreviewCompletion::Stale
         );
         assert!(!scheduler.is_cached(&next.key));
+    }
+
+    #[test]
+    fn jellyfin_handoffs_are_distinct_and_retry_a_failed_sheet() {
+        let mut scheduler = PreviewScheduler::new(2);
+        let first = scheduler.set_preview_source(Some(PreviewSource::Jellyfin("first".into())));
+        assert!(scheduler.source_path().is_none());
+        let Some(PreviewScheduleDecision::DecodeNow(job)) = scheduler.request(10.0) else {
+            panic!("expected Jellyfin preview");
+        };
+        scheduler.complete(first, &job.key, false);
+        assert!(matches!(
+            scheduler.request(10.0),
+            Some(PreviewScheduleDecision::DecodeNow(_))
+        ));
+        let second = scheduler.set_preview_source(Some(PreviewSource::Jellyfin("second".into())));
+        assert_ne!(first, second);
+        assert_eq!(
+            scheduler.complete(first, &job.key, true),
+            PreviewCompletion::Stale
+        );
+        assert!(!scheduler.is_cached(&job.key));
+        assert_ne!(scheduler.key_for_time(10.0), job.key);
     }
 
     #[test]

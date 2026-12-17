@@ -24,6 +24,8 @@ fn fixtures_dir() -> PathBuf {
 }
 
 const CHECKED: &[&str] = &[
+    "command-replay-dialogue.json",
+    "command-secondary-on-pause.json",
     "command-select-secondary.json",
     "command-update-settings.json",
     "command-step-cue.json",
@@ -65,6 +67,14 @@ fn command(action: SubtitleAction) -> CommandEnvelope {
 
 #[test]
 fn every_subtitles_document_matches_its_fixture() {
+    golden(
+        "command-replay-dialogue.json",
+        command(SubtitleAction::ReplayDialogue {}),
+    );
+    golden(
+        "command-secondary-on-pause.json",
+        command(SubtitleAction::SecondaryOnPause { enabled: true }),
+    );
     golden(
         "command-select-secondary.json",
         command(SubtitleAction::SelectSecondary { id: Some(2) }),
@@ -183,6 +193,7 @@ fn every_subtitles_document_matches_its_fixture() {
                         },
                     ],
                     can_offer_secondary: true,
+                    secondary_on_pause: false,
                     secondary_tracks: vec![
                         SecondaryTrackChoice {
                             id: None,

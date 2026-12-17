@@ -139,6 +139,23 @@ impl ResolvedStreamCache {
         Some(stream)
     }
 
+    /// Inspect just the public page metadata without copying playback URLs or
+    /// keeping a stream in the LRU because a diagnostics panel is open.
+    #[must_use]
+    pub fn youtube_page(
+        &self,
+        url: &str,
+        format: &str,
+        now: u64,
+    ) -> Option<&youtube_access::YoutubeVideo> {
+        self.entries
+            .get(&(page_key(url), format.to_owned()))
+            .filter(|entry| entry.usable_until > now)?
+            .stream
+            .youtube
+            .as_ref()
+    }
+
     /// Forget the stream kept for `url` and `format` (YouTube refused it).
     pub fn remove(&mut self, url: &str, format: &str) {
         self.entries.remove(&(page_key(url), format.to_owned()));
@@ -172,17 +189,42 @@ mod tests {
             media_url: media.to_owned(),
             audio_url: audio.map(str::to_owned),
             title: Some("Kept".to_owned()),
+            youtube: None,
             duration: Some(600.0),
             is_live: false,
             user_agent: None,
             referrer: None,
             chapters: Vec::new(),
+            storyboard: None,
             thumbnail_url: None,
+            media_content_length: None,
+            audio_content_length: None,
+            media_ext: None,
+            audio_ext: None,
+            video_height: None,
         }
     }
 
     fn googlevideo(expire: u64) -> String {
         format!("https://rr1.googlevideo.example/videoplayback?expire={expire}&itag=137&sig=x")
+    }
+
+    #[test]
+    fn replay_metadata_obeys_stream_identity_format_and_expiry() {
+        let mut cache = ResolvedStreamCache::default();
+        let mut kept = stream(&googlevideo(NOW + EXPIRY_MARGIN.as_secs() + 60), None);
+        let page = "https://youtu.be/Tai4Dh1suDY";
+        kept.youtube = youtube_access::YoutubeVideo::from_page(page, None, Some("First"));
+        cache.insert(page, "best", kept, NOW);
+        let watch = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        assert_eq!(
+            cache
+                .youtube_page(watch, "best", NOW + 59)
+                .and_then(|page| page.description.as_deref()),
+            Some("First")
+        );
+        assert!(cache.youtube_page(watch, "worst", NOW).is_none());
+        assert!(cache.youtube_page(watch, "best", NOW + 60).is_none());
     }
 
     #[test]

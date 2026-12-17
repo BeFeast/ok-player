@@ -430,6 +430,13 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         referrer: None,
         chapters: Vec::new(),
         thumbnail_url: None,
+        youtube: None,
+        storyboard: None,
+        media_content_length: None,
+        audio_content_length: None,
+        media_ext: None,
+        audio_ext: None,
+        video_height: None,
     };
     let ephemeral_hits = Arc::new(AtomicUsize::new(0));
     let ephemeral_hits_clone = Arc::clone(&ephemeral_hits);
@@ -449,8 +456,8 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
     state.url_resolver.configure_access(false, true);
     let guest_for_open = guest_stream.clone();
     state.url_resolver.set_guest_resolvers(
-        Some(Arc::new(move |_, _| Some(guest_for_open.clone()))),
-        Some(Arc::new(move |_, _| {
+        Some(Arc::new(move |_, _, _| Some(guest_for_open.clone()))),
+        Some(Arc::new(move |_, _, _| {
             ephemeral_hits_clone.fetch_add(1, Ordering::AcqRel);
             Some(guest_stream.clone())
         })),
@@ -485,11 +492,18 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         referrer: None,
         chapters: Vec::new(),
         thumbnail_url: None,
+        youtube: None,
+        storyboard: None,
+        media_content_length: None,
+        audio_content_length: None,
+        media_ext: None,
+        audio_ext: None,
+        video_height: None,
     };
     let ephemeral_hits2 = Arc::clone(&ephemeral_hits);
     state.borrow_mut().url_resolver.set_guest_resolvers(
-        Some(Arc::new(|_, _| None)),
-        Some(Arc::new(move |_, _| {
+        Some(Arc::new(|_, _, _| None)),
+        Some(Arc::new(move |_, _, _| {
             ephemeral_hits2.fetch_add(1, Ordering::AcqRel);
             Some(guest_for_retry.clone())
         })),

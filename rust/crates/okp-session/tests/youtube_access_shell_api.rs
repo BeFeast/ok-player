@@ -448,7 +448,7 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
     let deno = resolver.managed_js_runtime().expect("deno installed");
     assert!(deno.starts_with(&data_dir));
 
-    // After the plain first run, the chain points yt-dlp at the managed Deno.
+    // Only the current directory release uses Deno on the first attempt.
     resolver.start(managed, URL.to_owned(), None, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
     while resolver.poll().is_none() && Instant::now() < deadline {
@@ -461,10 +461,32 @@ fn the_managed_tools_are_installed_in_the_background_and_used() {
         .lines()
         .filter(|line| line.contains("--dump-single-json"))
         .collect();
-    assert!(runs.len() >= 2, "{args}");
-    assert!(!runs[0].contains("--js-runtimes"), "{args}");
+    let directory_release = matches!(
+        ToolSpec::yt_dlp().unwrap().packaging,
+        Packaging::ZipDir { .. }
+    );
+    assert_eq!(runs.len(), if directory_release { 2 } else { 3 }, "{args}");
+    let runtime = format!("--js-runtimes deno:{}", deno.display());
+    assert_eq!(runs[0].contains(&runtime), directory_release, "{args}");
     assert!(
-        runs[1].contains(&format!("--js-runtimes deno:{}", deno.display())),
+        runs[1..].iter().all(|line| line.contains(&runtime)),
+        "{args}"
+    );
+    assert_eq!(
+        runs[0].contains("player_client=tv_samsung,tv"),
+        directory_release,
+        "{args}"
+    );
+    if !directory_release {
+        assert!(!runs[0].contains("--extractor-args"), "{args}");
+        assert!(!runs[1].contains("--extractor-args"), "{args}");
+    }
+    assert!(
+        runs.last().unwrap().contains(if directory_release {
+            "player_client=visionos,android_vr,web_embedded,ios_producer"
+        } else {
+            "player_client=tv,android_vr,"
+        }),
         "{args}"
     );
 }

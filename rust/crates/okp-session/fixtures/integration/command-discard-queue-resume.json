@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "command": {
+    "discard_queue_resume": {}
+  }
+}

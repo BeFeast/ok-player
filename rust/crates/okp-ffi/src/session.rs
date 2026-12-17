@@ -3,7 +3,7 @@
 //! Every function exchanges UTF-8, nul-terminated JSON documents (see
 //! `docs/session-abi.md` for the envelope, `schema_version`, threading and
 //! ownership rules). Strings returned here are owned by the caller and must be
-//! released with [`okp_string_free`]. The render calls draw video frames into the
+//! released with [`crate::okp_string_free`]. The render calls draw video frames into the
 //! shell's OpenGL framebuffer; frames never travel as JSON.
 
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -81,6 +81,16 @@ pub unsafe extern "C" fn okp_session_dispatch(
         _ => dispatch_rejection_json(RejectReason::InvalidArgument),
     };
     into_c_string(reply)
+}
+
+/// Commit a video release and return whether the shell should toggle fullscreen.
+/// Count zero cancels the gesture without sending any playback command.
+///
+/// # Safety
+/// `session` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_session_video_click(session: *const OkpSession, count: i32) -> bool {
+    unsafe { session.as_ref() }.is_some_and(|session| session.inner.video_click(count))
 }
 
 /// Answer a query document; returns a reply document. Never returns null.
@@ -303,18 +313,6 @@ pub unsafe extern "C" fn okp_session_copy_preview_frame(
     session.inner.copy_preview_frame(key, slice)
 }
 
-/// Release a string returned by an `okp_session_*` function. Null is ignored.
-///
-/// # Safety
-/// `text` must be null or a pointer returned by this library that has not been
-/// freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn okp_string_free(text: *mut c_char) {
-    if !text.is_null() {
-        drop(unsafe { CString::from_raw(text) });
-    }
-}
-
 /// A C callback and its context: the wakeup or the render update callback.
 struct CCallback {
     callback: unsafe extern "C" fn(*mut c_void),
@@ -355,6 +353,7 @@ fn into_c_string(text: String) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::okp_string_free;
 
     unsafe extern "C" fn ignore_update(_ctx: *mut c_void) {}
 

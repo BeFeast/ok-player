@@ -1,37 +1,20 @@
 //! Headless frame sampling on a dedicated libmpv instance. The caller owns the
 //! background job and the image cache; playback is never touched.
-use std::path::Path;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use okp_core::image_luma::{DEFAULT_STRIDE, mean_bgra};
-use okp_core::poster_frame::{
-    PosterFrameScorer, PosterSource, PosterVerdict, classify_source, poster_cache_key,
-    poster_sample_offsets,
-};
+use okp_core::local_artwork::LocalPoster;
+pub use okp_core::local_artwork::{POSTER_HEIGHT, POSTER_WIDTH};
+use okp_core::poster_frame::{PosterFrameScorer, PosterVerdict, poster_sample_offsets};
 
 use super::{Mpv, ffi};
 
-pub const POSTER_WIDTH: usize = 384;
-pub const POSTER_HEIGHT: usize = 216;
 pub const MARKER_THUMB_WIDTH: usize = 160;
 pub const MARKER_THUMB_HEIGHT: usize = 90;
 
-/// A fingerprint for a sampleable local video, including its current file revision.
+/// A fingerprint for a local media file and its eligible artwork revisions.
 pub fn history_poster_key(path: &str) -> Option<String> {
-    if classify_source(path) != PosterSource::LocalVideo || !Path::new(path).is_absolute() {
-        return None;
-    }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(poster_cache_key(
-        path,
-        metadata.len(),
-        modified.as_secs(),
-        modified.subsec_nanos(),
-    ))
+    Some(LocalPoster::discover(path)?.key())
 }
 
 fn create_headless_decoder() -> Option<Mpv> {
@@ -51,6 +34,7 @@ fn create_headless_decoder() -> Option<Mpv> {
         ("keepaspect", "no"),
         ("osd-level", "0"),
         ("autoload-files", "no"),
+        ("audio-display", "no"),
         ("access-references", "no"),
         ("demuxer-lavf-o", "protocol_whitelist=file"),
     ]
@@ -73,19 +57,45 @@ fn create_headless_decoder() -> Option<Mpv> {
 
 /// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
 pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
-    history_poster_key(path)?;
+    let source = LocalPoster::discover(path)?;
+    if let Some(cover) = source.artwork() {
+        return Some(cover);
+    }
+    // fd:// borrows the verified file. Keep it open until the decoder is
+    // destroyed so a replacement at the original path cannot redirect mpv.
+    let file = source.open_video()?;
+    #[cfg(unix)]
+    let path = &format!("fd://{}", std::os::fd::AsRawFd::as_raw_fd(&file));
     let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
+    // A new library item has no playback history. Probe on the isolated
+    // decoder so the ordinary frame selection also works for short clips.
+    let duration = if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        decoder.load_with_file_options(path, &[]).ok()?;
+        if !wait_for_poster_frame(&decoder, deadline) {
+            return None;
+        }
+        let measured = decoder.reader().get_double("duration").ok().flatten();
+        match measured {
+            Some(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
+            _ => {
+                // A file with no duration may not seek. Keep a usable first frame.
+                let first = render_upright(&mut decoder, POSTER_WIDTH, POSTER_HEIGHT)?;
+                let mut scorer = PosterFrameScorer::new();
+                scorer.observe(0.0, mean_bgra(&first, DEFAULT_STRIDE));
+                if matches!(scorer.verdict(), PosterVerdict::Usable { .. }) {
+                    return Some(first);
+                }
+                0.0
+            }
+        }
+    };
     let mut best = Vec::new();
     let mut scorer = PosterFrameScorer::new();
     let mut previous = None;
-    for planned in poster_sample_offsets(duration) {
-        // The three-second floor can exceed the duration of short clips.
-        let offset = if duration.is_finite() && duration > 0.0 {
-            planned.min(duration * 0.90)
-        } else {
-            planned
-        };
+    for offset in poster_sample_offsets(duration) {
         if previous == Some(offset) {
             continue;
         }
@@ -120,7 +130,9 @@ pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
     if !time.is_finite() || time < 0.0 {
         return None;
     }
-    history_poster_key(path)?;
+    let file = LocalPoster::discover(path)?.open_video()?;
+    #[cfg(unix)]
+    let path = &format!("fd://{}", std::os::fd::AsRawFd::as_raw_fd(&file));
     let mut decoder = create_headless_decoder()?;
     let deadline = Instant::now() + Duration::from_secs(6);
     if decoder
@@ -308,6 +320,29 @@ mod tests {
         assert!(mean_bgra(&marker, DEFAULT_STRIDE) > 100.0);
         assert!(decode_frame_at(bright.to_str().unwrap(), -1.0).is_none());
         assert!(decode_frame_at(bright.to_str().unwrap(), f64::NAN).is_none());
+    }
+
+    #[test]
+    fn library_preview_samples_short_unplayed_clip_before_its_dark_tail() {
+        assert_unplayed_clip_has_lit_preview(80);
+        assert_unplayed_clip_has_lit_preview(20);
+    }
+
+    fn assert_unplayed_clip_has_lit_preview(frames: usize) {
+        let root = unique_temp_dir("okp-catalog-poster");
+        let path = root.path().join("clip.y4m");
+        let mut bytes = b"YUV4MPEG2 W32 H18 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..frames {
+            bytes.extend(b"FRAME\n");
+            let middle = frames / 4..3 * frames / 4;
+            let luma = if middle.contains(&frame) { 192 } else { 16 };
+            bytes.extend([luma; 32 * 18]);
+            bytes.extend([128; 32 * 18 / 2]);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let image = decode_history_poster(path.to_str().unwrap(), 0.0)
+            .expect("the catalog has no duration for a video before first playback");
+        assert!(mean_bgra(&image, DEFAULT_STRIDE) > 100.0);
     }
 
     /// A phone video stored landscape and flagged for a 90° turn, like an iPhone portrait

@@ -1,0 +1,856 @@
+use super::*;
+
+mod cancellation;
+mod posters;
+
+fn account(user: u128) -> Vec<u8> {
+    serde_json::to_vec(&json!({"User":{"Id":Uuid::from_u128(user),"Name":"Viewer"},
+        "ServerId":Uuid::from_u128(801),"AccessToken":"private-token"}))
+    .unwrap()
+}
+
+fn scope(dir: &tempfile::TempDir, private: bool) -> Value {
+    json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":private})
+}
+
+fn movie() -> Value {
+    json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie","RunTimeTicks":72_000_000_000u64,
+        "UserData": progress(3120)})
+}
+
+fn progress(position: u64) -> Value {
+    json!({"ItemId":ID,"LastPlayedDate":"2026-01-01T00:00:00.1234567Z","PlaybackPositionTicks":position*10_000_000,
+        "PlayCount":1,"Played":false,"IsFavorite":true})
+}
+
+fn original(editions: &[&str]) -> Vec<u8> {
+    let sources = editions
+        .iter()
+        .map(|id| {
+            json!({"Id":id, "Protocol":"File", "SupportsDirectPlay":true,
+        "Container":"mkv", "RunTimeTicks":72_000_000_000u64, "Size":2_097_155})
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&json!({"MediaSources":sources})).unwrap()
+}
+
+fn page() -> Vec<u8> {
+    serde_json::to_vec(&json!({"Items":[movie()]})).unwrap()
+}
+
+fn observe(stream: &Value, position: f64, stop: bool) -> Value {
+    json!({"action":"observe","stream":stream,"position":position,"duration":7200.0,
+        "playing":!stop,"stopped":stop,"finished":false})
+}
+
+#[test]
+fn server_history_requires_an_actual_date_and_respects_account_and_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut undated = movie();
+    undated["Id"] = Uuid::new_v4().to_string().into();
+    undated["UserData"]["LastPlayedDate"] = Value::Null;
+    let mut hidden = movie();
+    hidden["Id"] = Uuid::new_v4().to_string().into();
+    hidden["Tags"] = json!(["Adult"]);
+    let rows = json!({"Items":[movie(),undated,hidden]});
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        body(r#"{"Items":[]}"#),
+        body(&rows.to_string()),
+        (204, vec![]),
+        (200, account(2)),
+        (200, page()),
+    ]);
+    let mut client = Jellyfin::default();
+    let mut visible = scope(&dir, false);
+    visible["show_adult"] = false.into();
+    login(&mut client, &url);
+    assert_eq!(request(&mut client, visible)["sync"], false);
+    let first = request(&mut client, json!({"action":"history"}));
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let row = &first["items"][0];
+    assert_eq!(row["lastPlayed"], 1767225600u64);
+    assert_eq!(row["position"], 3120.0);
+    assert!(row.get("device").is_none());
+    assert_eq!(row["remoteID"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        request(&mut client, json!({"action":"consent","enabled":true}))["sync"],
+        true
+    );
+    request(&mut client, json!({"action":"logout"}));
+    assert_eq!(
+        request(&mut client, json!({"action":"history"}))["expired"],
+        true
+    );
+    login(&mut client, &url);
+    assert_eq!(request(&mut client, scope(&dir, false))["sync"], false);
+    let second = request(&mut client, json!({"action":"history"}));
+    assert_ne!(second["items"][0]["remoteID"], row["remoteID"]);
+    assert!(calls.join().unwrap()[2].line.contains("sortBy=DatePlayed"));
+}
+
+#[test]
+fn private_session_hides_user_data_starts_at_zero_and_never_creates_a_profile_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, true));
+    assert!(request(&mut client, json!({"action":"history"}))["error"].is_string());
+    assert_eq!(
+        request(&mut client, json!({"action":"resume"}))["items"],
+        json!([])
+    );
+    let reply = request(
+        &mut client,
+        json!({"action":"search","query":"sea","browse":true}),
+    );
+    let item = &reply["items"][0];
+    assert_eq!(item["position"], 0.0);
+    assert_eq!(item["progress"], 0.0);
+    for field in ["lastPlayed", "favorite", "played"] {
+        assert!(item.get(field).is_none());
+    }
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(play["canResume"], false);
+    assert!(request(&mut client, observe(&play["stream"], 28.0, false))["error"].is_string());
+    assert!(request(&mut client, json!({"action":"consent","enabled":true}))["error"].is_string());
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    assert!(
+        calls.join().unwrap()[1]
+            .line
+            .contains("enableUserData=false")
+    );
+}
+
+#[test]
+fn home_promotes_a_local_direct_play_without_reporting_and_restores_server_order_on_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = movie();
+    other["Id"] = Uuid::from_u128(78).to_string().into();
+    other["Name"] = json!("Earlier");
+    let mut unstarted = movie();
+    unstarted["UserData"] = json!({});
+    let rows = |items: Value| serde_json::to_vec(&json!({"Items":items})).unwrap();
+    let history = rows(json!([other, unstarted]));
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows(json!([other])), ""),
+        (200, rows(json!([unstarted])), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, history, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    assert_eq!(request(&mut client, scope(&dir, false))["sync"], false);
+    request(&mut client, json!({"action":"resume","browse":true}));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 400.0, false));
+    request(&mut client, observe(&play["stream"], 410.0, true));
+    let updated = request(&mut client, json!({"action":"history"}));
+    let home = &updated["home"];
+    assert_eq!(home["continuing"][0]["id"], ID);
+    assert_eq!(home["continuing"][0]["position"], 410.0);
+    assert_eq!(home["continuing"][1]["id"], other["Id"]);
+    assert_eq!(home["recent"], json!([]));
+    let cleared = request(&mut client, json!({"action":"clearviewing"}));
+    assert_eq!(cleared["home"]["continuing"][0]["id"], other["Id"]);
+    assert_eq!(cleared["home"]["recent"][0]["id"], ID);
+    assert!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .all(|c| !c.line.contains("Playing/"))
+    );
+}
+
+#[test]
+fn home_honours_native_dismissals_over_local_and_stale_server_progress_with_sync_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut config = scope(&dir, false);
+    config["viewing"]["data_directory"] = json!(data.path());
+    let mut short = movie();
+    short["Id"] = Uuid::from_u128(2).to_string().into();
+    short["UserData"]["LastPlayedDate"] = json!("2026-01-03T00:00:00Z");
+    short["UserData"]["PlaybackPositionTicks"] = json!(396_000_000);
+    let mut removed = movie();
+    removed["Id"] = Uuid::from_u128(3).to_string().into();
+    removed["UserData"]["LastPlayedDate"] = json!("2026-01-02T00:00:00Z");
+    let mut older = movie();
+    older["Id"] = Uuid::from_u128(4).to_string().into();
+    let rows = json!({"Items":[movie(), short, removed, older]})
+        .to_string()
+        .into_bytes();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows.clone(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, rows.clone(), ""),
+        (204, vec![], ""),
+        (200, account(1), ""),
+        (200, rows.clone(), ""),
+        (200, rows.clone(), ""),
+        (200, rows.clone(), ""),
+        (200, page(), ""),
+        (200, rows, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    assert_eq!(request(&mut client, config.clone())["sync"], false);
+    let resume = json!({"action":"resume","browse":true});
+    let history = json!({"action":"history"});
+    request(&mut client, resume.clone());
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 3200.0, false));
+    request(&mut client, observe(&play["stream"], 3210.0, true));
+    let first = request(&mut client, history.clone());
+    assert_eq!(first["items"][0]["device"], "Mac");
+    assert_eq!(first["items"][0]["id"], ID);
+    assert_eq!(first["items"][2]["id"], removed["Id"]);
+    let mut native = crate::history::History::default();
+    let save = |native: &crate::history::History| {
+        std::fs::write(
+            data.path().join("history.json"),
+            serde_json::to_vec(native).unwrap(),
+        )
+        .unwrap();
+    };
+    let edit = |native: &mut crate::history::History, index: usize, hidden: bool| {
+        let item = &first["items"][index];
+        assert!(native.remote_dismissals.set_hidden(
+            item["remoteID"].as_str().unwrap(),
+            item["lastPlayed"].as_i64().unwrap(),
+            index == 2,
+            hidden,
+        ));
+    };
+    edit(&mut native, 0, true);
+    edit(&mut native, 2, true);
+    save(&native);
+    request(&mut client, json!({"action":"logout"}));
+    login(&mut client, &url);
+    assert_eq!(request(&mut client, config)["sync"], false);
+    for action in [
+        resume,
+        json!({"action":"recent","browse":true}),
+        history.clone(),
+    ] {
+        let reply = request(&mut client, action);
+        let home = &reply["home"];
+        assert_eq!(home["continuing"][0]["id"], short["Id"]);
+        assert_eq!(home["continuing"][0]["position"], 39.6);
+        assert_eq!(home["continuing"][1]["id"], older["Id"]);
+        assert_eq!(home["continuing"].as_array().unwrap().len(), 2);
+        assert_eq!(home["recent"], json!([]));
+        assert!(!home.to_string().contains("remoteID"));
+    }
+    let search = request(
+        &mut client,
+        json!({"action":"search","query":"sea","browse":true}),
+    );
+    assert_eq!(search["items"][0]["id"], ID);
+    edit(&mut native, 0, false);
+    save(&native);
+    let restored = request(&mut client, history);
+    assert_eq!(restored["home"]["continuing"][0]["id"], ID);
+    assert_eq!(restored["home"]["continuing"][0]["position"], 3210.0);
+    assert!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .all(|c| !c.line.contains("Playing/"))
+    );
+}
+
+#[test]
+fn home_hides_undated_episodes_by_series_until_a_newer_viewing_and_only_for_this_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = scope(&dir, false);
+    config["viewing"]["data_directory"] = json!(dir.path());
+    let mut episode = movie();
+    episode["Type"] = json!("Episode");
+    episode["SeriesId"] = json!(Uuid::from_u128(57));
+    let rows = |item: &Value| json!({"Items":[item]}).to_string().into_bytes();
+    let original = rows(&episode);
+    episode["Id"] = json!(Uuid::from_u128(60));
+    episode["UserData"]["LastPlayedDate"] = Value::Null;
+    let undated = rows(&episode);
+    episode["UserData"]["LastPlayedDate"] = json!("2026-01-01T00:00:01Z");
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        (200, original.clone()),
+        (200, undated.clone()),
+        (200, undated),
+        (200, rows(&episode)),
+        (204, vec![]),
+        (200, account(2)),
+        (200, original),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config.clone());
+    let history = json!({"action":"history"});
+    let first = request(&mut client, history.clone());
+    let mut native = crate::history::History::default();
+    let row = &first["items"][0];
+    assert!(native.remote_dismissals.set_hidden(
+        row["seriesID"].as_str().unwrap(),
+        row["lastPlayed"].as_i64().unwrap(),
+        false,
+        true,
+    ));
+    std::fs::write(
+        dir.path().join("history.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+    for action in ["resume", "recent"] {
+        let reply = request(&mut client, json!({"action":action,"browse":true}));
+        assert_eq!(reply["home"], json!({"continuing":[],"recent":[]}));
+        assert!(reply["items"][0].get("seriesID").is_none());
+        assert!(reply["items"][0].get("remoteID").is_none());
+    }
+    let newer = request(&mut client, history.clone());
+    assert_eq!(newer["home"]["continuing"][0]["id"], episode["Id"]);
+    request(&mut client, json!({"action":"logout"}));
+    login(&mut client, &url);
+    request(&mut client, config);
+    let other = request(&mut client, history);
+    assert_eq!(other["home"]["continuing"][0]["id"], ID);
+    calls.join().unwrap();
+}
+
+#[test]
+fn local_preview_survives_login_only_for_the_same_edit_without_storing_transport_or_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+        (204, vec![], ""),
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+        (200, original(&["replaced"]), ""),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let stream = &play["stream"];
+    assert_eq!(play["resumeAt"], 3120.0);
+    assert_eq!(
+        request(&mut client, observe(stream, 170.0, false))["saved"],
+        true
+    );
+    assert_eq!(
+        request(&mut client, observe(stream, 180.0, true)),
+        json!({"saved":true})
+    );
+    request(&mut client, json!({"action":"logout"}));
+    let content = std::fs::read_to_string(
+        dir.path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    for secret in [
+        "A Night at Sea",
+        "okpjellyfin",
+        "private-token",
+        "Viewer",
+        &url,
+    ] {
+        assert!(!content.contains(secret));
+    }
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    let next = request(&mut client, json!({"action":"history"}));
+    assert_eq!(next["items"][0]["position"], 3120.0);
+    assert_eq!(next["items"][0]["previewFrom"], 180.0);
+    assert_eq!(next["items"][0]["device"], "Mac");
+    let again = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(again["resumeAt"], 3120.0);
+    let replaced = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(replaced["resumeAt"], 0.0);
+    assert!(request(&mut client, observe(stream, 500.0, true))["error"].is_string());
+    assert!(
+        !calls
+            .join()
+            .unwrap()
+            .iter()
+            .any(|c| c.line.contains("Playing/"))
+    );
+}
+
+#[test]
+fn finished_movie_updates_the_loaded_grid_without_replacing_the_page_or_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut film = movie();
+    film["ProductionYear"] = 2025.into();
+    film["Genres"] = json!(["Drama"]);
+    let grid = json!({"Items":[film],"TotalRecordCount":1});
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(7), ""),
+        (200, grid.to_string().into_bytes(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, page(), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"movies","browse":true}));
+    let filter = json!({"action":"discover","genre":"Drama","year":2025});
+    assert_eq!(
+        request(&mut client, filter.clone())["scopeCounts"]["started"],
+        1
+    );
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 7190.0, false));
+    let mut stop = observe(&play["stream"], 7200.0, true);
+    stop["finished"] = true.into();
+    assert_eq!(request(&mut client, stop)["saved"], true);
+    request(&mut client, json!({"action":"history"}));
+    let grid = request(&mut client, filter.clone());
+    let shown = &grid["items"][0];
+    assert_eq!(shown["id"], ID);
+    assert_eq!(shown["year"], 2025);
+    assert_eq!(shown["played"], true);
+    assert_eq!(shown["position"], 0.0);
+    assert!(shown.get("remoteID").is_none());
+    assert_eq!(grid["scopeCounts"]["started"], 0);
+    request(&mut client, json!({"action":"clearviewing"}));
+    let original = request(&mut client, filter);
+    assert_eq!(original["items"][0]["played"], false);
+    assert_eq!(original["items"][0]["position"], 3120.0);
+    assert_eq!(calls.join().unwrap().len(), 5);
+}
+
+#[test]
+fn a_tv_update_after_loading_mac_history_is_protected_at_play_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut earlier = movie();
+    earlier["UserData"] = progress(900);
+    let history = serde_json::to_vec(&json!({"Items":[earlier]})).unwrap();
+    let edit = (200, original(&["edit"]), "");
+    let mut tv = progress(3120);
+    // Newer than the Mac checkpoint created by the test, independent of the
+    // machine's local timezone or subsecond clock resolution.
+    tv["LastPlayedDate"] = "2099-01-01T00:00:00Z".into();
+    let stamp = (200, serde_json::to_vec(&tv).unwrap(), "");
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, history.clone(), ""),
+        edit.clone(),
+        (206, vec![0], PROBE),
+        (200, history, ""),
+        edit.clone(),
+        (206, vec![0], PROBE),
+        stamp.clone(),
+        // The second reader continues normally. Only this reader should
+        // consume the final PlaybackInfo, unchanged stamp and POST response.
+        edit.clone(),
+        (206, vec![0], PROBE),
+        stamp.clone(),
+        edit,
+        stamp,
+        (204, vec![], ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let open = json!({"action":"play","id":ID});
+    let initial = request(&mut client, open.clone());
+    request(&mut client, observe(&initial["stream"], 950.0, false));
+    request(&mut client, observe(&initial["stream"], 960.0, true));
+    let page = request(&mut client, json!({"action":"history"}));
+    assert_eq!(page["items"][0]["device"], "Mac");
+    assert_eq!(page["items"][0]["position"], 960.0);
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let preview = request(&mut client, open.clone());
+    let normal = request(&mut client, open);
+    request(&mut client, observe(&preview["stream"], 170.0, false));
+    let stop = request(&mut client, observe(&preview["stream"], 180.0, true));
+    request(&mut client, observe(&normal["stream"], 3170.0, false));
+    let continued = request(&mut client, observe(&normal["stream"], 3180.0, true));
+    let log = calls.join().unwrap();
+    let posts: Vec<_> = log.iter().filter(|r| r.line.contains("Playing/")).collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].body["PositionTicks"], 31_800_000_000u64);
+    assert_eq!(preview["resumeAt"], 3120.0);
+    assert_eq!(stop, json!({"saved":true}));
+    assert_eq!(continued["reported"], true);
+}
+
+#[test]
+fn a_replaced_single_original_cannot_report_against_an_earlier_editions_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["old"]), ""),
+        (206, vec![0], PROBE),
+        (200, page(), ""),
+        (200, original(&["replaced"]), ""),
+        (206, vec![0], PROBE),
+        (200, serde_json::to_vec(&progress(3120)).unwrap(), ""),
+        (200, page(), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let open = json!({"action":"play","id":ID});
+    let old = request(&mut client, open.clone());
+    request(&mut client, observe(&old["stream"], 3190.0, false));
+    request(&mut client, observe(&old["stream"], 3200.0, true));
+    let page = request(&mut client, json!({"action":"history"}));
+    assert_eq!(page["items"][0]["device"], "Mac");
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let changed = request(&mut client, open);
+    assert_eq!(changed["resumeAt"], 0.0);
+    request(&mut client, observe(&changed["stream"], 170.0, false));
+    let stop = request(&mut client, observe(&changed["stream"], 180.0, true));
+    let after = request(&mut client, json!({"action":"history"}));
+    assert_eq!(stop, json!({"saved":true}));
+    assert_eq!(after["items"][0]["position"], 180.0);
+    let log = calls.join().unwrap();
+    assert!(log[7].line.contains("UserData"));
+    assert!(log[8].line.contains("sortBy=DatePlayed"));
+    assert!(!log.iter().any(|r| r.line.contains("Playing/")));
+}
+
+#[test]
+fn sync_requires_consent_a_verified_original_and_unchanged_server_progress() {
+    for outcome in ["send", "preview", "revoked", "other edit", "newer progress"] {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = (200, serde_json::to_vec(&progress(3120)).unwrap(), "");
+        let info = (200, original(&["edit"]), "");
+        let mut replies = vec![
+            (200, account(1), ""),
+            (200, page(), ""),
+            info.clone(),
+            (206, vec![0], PROBE),
+            snapshot.clone(),
+        ];
+        match outcome {
+            "send" => replies.extend([info, snapshot, (204, vec![], "")]),
+            "other edit" => replies.push((200, original(&["new"]), "")),
+            "newer progress" => replies.extend([
+                info,
+                (200, serde_json::to_vec(&progress(4900)).unwrap(), ""),
+            ]),
+            _ => {}
+        }
+        let (url, calls) = serve_with_headers(replies);
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        request(&mut client, scope(&dir, false));
+        request(&mut client, json!({"action":"history"}));
+        request(&mut client, json!({"action":"consent","enabled":true}));
+        let play = request(&mut client, json!({"action":"play","id":ID}));
+        let stream = &play["stream"];
+        let position = if outcome == "preview" { 178.0 } else { 3320.0 };
+        assert_eq!(
+            request(&mut client, observe(stream, position, false))["saved"],
+            true
+        );
+        if outcome == "revoked" {
+            request(&mut client, json!({"action":"consent","enabled":false}));
+        }
+        let result = request(&mut client, observe(stream, position + 1.0, true));
+        assert_eq!(result["saved"], true, "{outcome}: {result}");
+        assert_eq!(result["reported"] == true, outcome == "send");
+        assert!(request(&mut client, observe(stream, position + 2.0, true))["error"].is_string());
+        let log = calls.join().unwrap();
+        if outcome == "send" {
+            let last = log.last().unwrap();
+            assert!(last.line.starts_with("POST /jf/Sessions/Playing/Stopped "));
+            assert_eq!(last.body["ItemId"], ID);
+            assert_eq!(last.body["MediaSourceId"], "edit");
+            assert_eq!(last.body["PositionTicks"], 33_210_000_000u64);
+        } else {
+            assert!(!log.iter().any(|req| req.line.contains("Playing/")));
+        }
+    }
+}
+
+#[test]
+fn queued_pins_outlive_search_but_a_changed_edit_cannot_autoplay() {
+    for changed in [true, false] {
+        let mut responses = vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, page(), ""),
+            (200, original(&["cut"]), ""),
+            (200, br#"{"Items":[]}"#.to_vec(), ""),
+            (200, original(&[if changed { "other" } else { "cut" }]), ""),
+        ];
+        if !changed {
+            responses.push((206, vec![0], PROBE));
+        }
+        let (url, calls) = serve_with_headers(responses);
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        request(&mut client, json!({"action":"lookup","query":"sea"}));
+        let queued = request(&mut client, json!({"action":"enqueue","id":ID}));
+        assert_eq!(queued["queued"][0]["id"], ID);
+        assert!(queued.get("stream").is_none());
+        request(&mut client, json!({"action":"lookup","query":"missing"}));
+        assert!(client.catalogue.title(ID).is_err());
+        let play = request(&mut client, json!({"action":"playqueued","id":ID}));
+        if changed {
+            assert!(play["error"].is_string());
+            assert!(client.queue.next(ID).is_ok());
+        } else {
+            assert!(play["stream"].is_string());
+            assert_eq!(play["queued"], json!([]));
+            assert!(client.queue.next(ID).is_err());
+        }
+        let log = calls.join().unwrap();
+        assert!(log[2].line.contains("PlaybackInfo"));
+        assert!(log[3].line.contains("searchTerm=missing"));
+        assert!(log[4].line.contains("PlaybackInfo"));
+    }
+}
+
+#[test]
+fn next_episode_is_an_explicit_choice_after_local_eof_without_remote_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let series = Uuid::from_u128(700);
+    let next = Uuid::from_u128(903);
+    let episode = |id: &str, number| {
+        json!({
+            "Id":id,"Name":format!("Episode {number}"),"Type":"Episode","SeriesId":series,
+            "ParentIndexNumber":1,"IndexNumber":number,"RunTimeTicks":72_000_000_000u64,
+        })
+    };
+    let current = episode(ID, 4);
+    let mut watched = current.clone();
+    watched["UserData"] = progress(3120);
+    let row = serde_json::to_vec(&json!({"Items":[watched]})).unwrap();
+    let episodes =
+        serde_json::to_vec(&json!({"Items":[current,episode(&next.to_string(),5)]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(9), ""),
+        (200, row.clone(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, row, ""),
+        (200, episodes, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let following = json!({"action":"following","id":ID});
+    assert!(request(&mut client, following.clone())["error"].is_string());
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 7190.0, false));
+    let mut stop = observe(&play["stream"], 7200.0, true);
+    stop["finished"] = true.into();
+    assert_eq!(request(&mut client, stop)["saved"], true);
+    let offer = request(&mut client, following);
+    assert_eq!(offer["items"][0]["id"], next.to_string());
+    assert_eq!(offer["items"][0]["nextEpisode"], true);
+    assert_eq!(offer["items"][0]["episode"], 5);
+    assert!(offer.get("stream").is_none());
+    let log = calls.join().unwrap();
+    assert!(log[5].line.contains(&format!("startItemId={ID}")));
+    assert!(log[5].line.contains("limit=2"));
+}
+
+#[test]
+fn home_links_only_the_confirmed_previous_address_and_keeps_newer_local_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = scope(&dir, false);
+    config["viewing"]["data_directory"] = json!(dir.path());
+    let user = Uuid::from_u128(1);
+    let server = Uuid::from_u128(801);
+    let prior = "http://127.0.0.1:8096";
+    let current = "https://movies.example.test";
+    let key =
+        |base: &str| crate::sha256sums::sha256_hex(format!("{base}\0{server}\0{user}").as_bytes());
+    let old = key(prior);
+    let new = key(current);
+    let id = Uuid::parse_str(ID).unwrap();
+    let other = Uuid::from_u128(78);
+    let third = Uuid::from_u128(79);
+    let mark = |item: Uuid, when: u64, position: f64| {
+        json!({"item":item,"when":when,"position":position,"duration":7200.0,
+               "finished":false,"preview":null,"revision":"cut"})
+    };
+    let path = |k: &str| dir.path().join(format!("jellyfin-viewing-v1-{k}.json"));
+    let before = json!({"identity":old,"sync":true,"marks":[mark(id,1800000000,1272.0),
+        mark(other,1799999998,170.0),mark(third,1799999997,190.0)]})
+    .to_string();
+    std::fs::write(path(&old), &before).unwrap();
+    std::fs::write(
+        path(&new),
+        json!({"identity":new,"sync":false,
+        "marks":[mark(other,1800000001,1955.0)]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut native = crate::history::History::default();
+    let old_dismissal = crate::sha256sums::sha256_hex(format!("{old}:{id}").as_bytes());
+    assert!(
+        native
+            .remote_dismissals
+            .set_hidden(&old_dismissal, 1800000000, false, true)
+    );
+    std::fs::write(
+        dir.path().join("history.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+    let mut second = movie();
+    second["Id"] = json!(other);
+    second["UserData"] = json!({});
+    let mut last = movie();
+    last["Id"] = json!(third);
+    last["UserData"] = json!({});
+    let rows = json!({"Items":[movie(),second,last]})
+        .to_string()
+        .into_bytes();
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        (200, page()),
+        (200, page()),
+        (200, rows.clone()),
+        (200, rows),
+        (200, page()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let activate = |client: &mut Jellyfin, origin: &str, user| {
+        client
+            .viewing
+            .authenticate(origin, &serde_json::from_slice(&account(user)).unwrap());
+        request(client, config.clone())
+    };
+    let resume = json!({"action":"resume","browse":true});
+    let history = json!({"action":"history"});
+    assert_eq!(activate(&mut client, current, 1)["sync"], false);
+    assert_eq!(
+        request(&mut client, resume.clone())["home"]["continuing"][0]["id"],
+        ID
+    );
+    let import = dir.path().join(format!("jellyfin-import-v1-{new}.json"));
+    std::fs::write(&import, json!({"previous_origin":prior}).to_string()).unwrap();
+    assert_eq!(activate(&mut client, current, 2)["sync"], false);
+    assert!(import.exists());
+    request(&mut client, scope(&dir, true));
+    assert!(import.exists());
+    assert_eq!(activate(&mut client, current, 1)["sync"], false);
+    assert_eq!(
+        request(&mut client, resume.clone())["home"]["continuing"],
+        json!([])
+    );
+    let first = request(&mut client, history.clone());
+    assert_eq!(first["home"]["continuing"][0]["position"], 1955.0);
+    assert_eq!(first["home"]["continuing"][1]["position"], 190.0);
+    assert_eq!(first["home"]["continuing"].as_array().unwrap().len(), 2);
+    assert_eq!(first["items"][1]["remoteID"], old_dismissal);
+    assert_eq!(std::fs::read_to_string(path(&old)).unwrap(), before);
+    assert!(!import.exists());
+    activate(&mut client, current, 1);
+    assert_eq!(request(&mut client, history)["home"], first["home"]);
+    request(&mut client, json!({"action":"clearviewing"}));
+    activate(&mut client, current, 1);
+    assert_eq!(
+        request(&mut client, resume)["home"]["continuing"],
+        json!([])
+    );
+    assert!(
+        serde_json::from_slice::<Value>(&std::fs::read(path(&new)).unwrap()).unwrap()["marks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(calls.join().unwrap().len(), 6);
+}
+
+#[test]
+fn home_removes_and_restores_a_resume_only_title_without_a_server_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = scope(&dir, false);
+    config["viewing"]["data_directory"] = json!(dir.path());
+    let (url, calls) = serve(vec![(200, account(1)), (200, page())]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config);
+    let initial = request(&mut client, json!({"action":"resume","browse":true}));
+    let top = &initial["home"]["continuing"][0];
+    let key = top["dismissalKey"].as_str().unwrap();
+    assert_eq!(top["dismissalDate"], 1767225600);
+    let mut native = crate::history::History::default();
+    for hide in [true, false] {
+        assert!(
+            native
+                .remote_dismissals
+                .set_hidden(key, 1767225600, false, hide)
+        );
+        std::fs::write(
+            dir.path().join("history.json"),
+            serde_json::to_vec(&native).unwrap(),
+        )
+        .unwrap();
+        let home = request(&mut client, json!({"action":"home"}));
+        assert_eq!(
+            home["home"]["continuing"].as_array().unwrap().is_empty(),
+            hide
+        );
+    }
+    assert_eq!(calls.join().unwrap().len(), 2);
+}
+
+#[test]
+fn home_saves_an_early_pause_before_the_periodic_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut unplayed = movie();
+    unplayed["UserData"] = json!({});
+    let rows = json!({"Items":[unplayed]}).to_string().into_bytes();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows.clone(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, br#"{"Items":[]}"#.to_vec(), ""),
+        (200, rows, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 0.0, false));
+    let mut pause = observe(&play["stream"], 4.0, false);
+    pause["playing"] = false.into();
+    assert_eq!(request(&mut client, pause.clone())["saved"], true);
+    assert!(request(&mut client, pause)["saved"].is_null());
+    let latest = request(&mut client, json!({"action":"history"}));
+    assert_eq!(latest["home"]["continuing"][0]["position"], 4.0);
+    assert!(calls.join().unwrap()[5].line.contains("ids="));
+}

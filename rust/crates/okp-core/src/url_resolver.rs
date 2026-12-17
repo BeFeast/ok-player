@@ -52,7 +52,7 @@ pub const OPEN_URL_PLACEHOLDER: &str = "https://example.com/video.mkv";
 /// The `-J` metadata of one long YouTube video with every format and every
 /// automatic-caption language runs past 11 MiB with current yt-dlp; 8 MiB
 /// rejected such videos as "more metadata than OK Player can safely inspect".
-const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const TERM_GRACE: Duration = Duration::from_millis(300);
@@ -145,6 +145,8 @@ pub struct ResolvedUrlStream {
     pub media_url: String,
     pub audio_url: Option<String>,
     pub title: Option<String>,
+    /// Public metadata for the original YouTube video, kept in memory only.
+    pub youtube: Option<youtube_access::YoutubeVideo>,
     pub duration: Option<f64>,
     pub is_live: bool,
     pub user_agent: Option<String>,
@@ -156,6 +158,18 @@ pub struct ResolvedUrlStream {
     /// The page's poster image (`thumbnail`, else the best of `thumbnails`):
     /// an `http(s)` address the session may download for History.
     pub thumbnail_url: Option<String>,
+    /// A bounded, in-memory plan for chapter previews. Never serialized.
+    pub storyboard: Option<crate::youtube_storyboard::Storyboard>,
+    /// Exact byte length of `media_url` when reported by the resolver.
+    pub media_content_length: Option<u64>,
+    /// Exact byte length of `audio_url` when reported by the resolver.
+    pub audio_content_length: Option<u64>,
+    /// Sanitized container extension hint for `media_url`.
+    pub media_ext: Option<String>,
+    /// Sanitized container extension hint for `audio_url`.
+    pub audio_ext: Option<String>,
+    /// Pixel height of the selected video track when reported (`None` for audio-only or unknown).
+    pub video_height: Option<u64>,
 }
 
 /// One chapter the extractor reported for a page.
@@ -166,6 +180,14 @@ pub struct ResolvedChapter {
 }
 
 impl ResolvedUrlStream {
+    /// Both the guest player and yt-dlp keep the page URL even when the
+    /// media comes from a CDN. Leave streams of unknown length alone.
+    pub fn is_youtube_vod(&self) -> bool {
+        !self.is_live
+            && self.duration.is_some_and(|s| s.is_finite() && s > 0.0)
+            && youtube_open::is_youtube_url(&self.original_url)
+    }
+
     /// The chapters as an FFmpeg metadata document, the format libmpv's
     /// `chapters-file` option reads; `None` without chapters.
     pub fn chapters_ffmetadata(&self) -> Option<String> {
@@ -612,7 +634,7 @@ pub fn resolve_with_yt_dlp_args(
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
     let args = yt_dlp_resolve_args_with(url, format, extra);
     let stdout = run_yt_dlp(executable, &args, timeout, control, MAX_STDOUT_BYTES)?;
-    parse_yt_dlp_json(&stdout, url)
+    parse_yt_dlp_json_with_format_policy(&stdout, url, format == DEFAULT_YTDL_FORMAT)
 }
 
 /// Both stream and flat playlist lookups use the configured executable, process
@@ -784,6 +806,16 @@ pub fn parse_yt_dlp_json(
     raw: &str,
     original_url: &str,
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
+    parse_yt_dlp_json_with_format_policy(raw, original_url, true)
+}
+
+/// Like [`parse_yt_dlp_json`], but skips the default equal-quality H.264 tie-break
+/// whenever the caller requested a custom `ytdl-format`.
+pub fn parse_yt_dlp_json_with_format_policy(
+    raw: &str,
+    original_url: &str,
+    allow_h264_tie_break: bool,
+) -> Result<ResolvedUrlStream, UrlResolveError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(UrlResolveError::NotPlayableMedia {
@@ -814,6 +846,10 @@ pub fn parse_yt_dlp_json(
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite() && *value > 0.0)
     };
+    let allow_vod_h264_tie_break = allow_h264_tie_break
+        && !is_live
+        && duration.is_some_and(|d| d.is_finite() && d > 0.0)
+        && youtube_open::is_youtube_url(original_url);
 
     let chapters = if is_live {
         Vec::new()
@@ -823,24 +859,35 @@ pub fn parse_yt_dlp_json(
 
     // A playlist page's entry may carry no picture of its own; the page's then stands in.
     let thumbnail_url = extract_thumbnail(entry).or_else(|| extract_thumbnail(&root));
-    let (media_url, audio_url, format_headers) = extract_streams(entry)?;
+    let streams = extract_streams(entry, allow_vod_h264_tie_break)?;
     let top_headers = entry.get("http_headers");
-    let user_agent = header_value(format_headers, "User-Agent")
+    let user_agent = header_value(streams.headers, "User-Agent")
         .or_else(|| header_value(top_headers, "User-Agent"));
     let referrer =
-        header_value(format_headers, "Referer").or_else(|| header_value(top_headers, "Referer"));
+        header_value(streams.headers, "Referer").or_else(|| header_value(top_headers, "Referer"));
 
     Ok(ResolvedUrlStream {
         original_url: original_url.to_owned(),
-        media_url,
-        audio_url,
+        media_url: streams.media_url,
+        audio_url: streams.audio_url,
         title,
+        youtube: youtube_access::YoutubeVideo::from_page(
+            original_url,
+            entry.get("id").map(|id| id.as_str().unwrap_or_default()),
+            entry.get("description").and_then(Value::as_str),
+        ),
         duration,
         is_live,
         user_agent,
         referrer,
+        storyboard: crate::youtube_storyboard::Storyboard::parse(original_url, entry, &chapters),
         chapters,
         thumbnail_url,
+        media_content_length: streams.media_content_length,
+        audio_content_length: streams.audio_content_length,
+        media_ext: streams.media_ext,
+        audio_ext: streams.audio_ext,
+        video_height: streams.video_height,
     })
 }
 
@@ -871,7 +918,7 @@ fn extract_thumbnail(entry: &Value) -> Option<String> {
 
 /// Read yt-dlp's `chapters` array: entries with a finite, non-negative
 /// `start_time`, sorted, at most one per start.
-fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
+pub(crate) fn extract_chapters(value: Option<&Value>) -> Vec<ResolvedChapter> {
     let mut chapters: Vec<ResolvedChapter> = value
         .and_then(Value::as_array)
         .into_iter()
@@ -904,12 +951,99 @@ fn select_playable_entry(root: &Value) -> Option<&Value> {
     root.is_object().then_some(root)
 }
 
+struct ExtractedStreams<'a> {
+    media_url: String,
+    audio_url: Option<String>,
+    headers: Option<&'a Value>,
+    media_content_length: Option<u64>,
+    audio_content_length: Option<u64>,
+    media_ext: Option<String>,
+    audio_ext: Option<String>,
+    video_height: Option<u64>,
+}
+
+fn exact_filesize(format: &Value) -> Option<u64> {
+    format
+        .get("filesize")
+        .and_then(Value::as_u64)
+        .filter(|len| *len > 0)
+}
+
+fn sanitized_format_ext(format: &Value) -> Option<String> {
+    let ext = format.get("ext").and_then(Value::as_str)?.trim();
+    (!ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| ext.to_ascii_lowercase())
+}
+
+fn is_h264_codec(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|codec| codec.trim().to_ascii_lowercase().starts_with("avc1"))
+}
+
+fn is_googlevideo_direct(url: &str) -> bool {
+    crate::youtube_stream::is_eligible_stream_url(url)
+}
+
+/// Prefer hardware-decoded H.264 (`avc1`) when an equal-resolution, equal-fps,
+/// equal-dynamic-range direct YouTube stream is present in `entry["formats"]`.
+/// Never lowers resolution, framerate, or HDR.
+fn equivalent_h264_video<'a>(
+    entry: &'a Value,
+    selected: &'a Value,
+    selected_url: &str,
+    selected_agent: Option<&str>,
+) -> Option<(String, &'a Value)> {
+    if is_h264_codec(selected.get("vcodec")) || !is_googlevideo_direct(selected_url) {
+        return None;
+    }
+    let target_height = selected.get("height").and_then(Value::as_u64)?;
+    let target_fps = selected.get("fps").and_then(Value::as_u64);
+    let target_dr = selected
+        .get("dynamic_range")
+        .and_then(Value::as_str)
+        .unwrap_or("SDR");
+    entry
+        .get("formats")?
+        .as_array()?
+        .iter()
+        .filter(|format| {
+            !codec_present(format.get("acodec"))
+                && is_h264_codec(format.get("vcodec"))
+                && !is_non_media_format(format)
+                && format.get("height").and_then(Value::as_u64) == Some(target_height)
+                && (target_fps.is_none() || format.get("fps").and_then(Value::as_u64) == target_fps)
+                && format
+                    .get("dynamic_range")
+                    .and_then(Value::as_str)
+                    .unwrap_or("SDR")
+                    .eq_ignore_ascii_case(target_dr)
+                && header_value(format.get("http_headers"), "User-Agent").as_deref()
+                    == selected_agent
+        })
+        .filter_map(|format| {
+            let url = playable_network_stream_url(format.get("url"))?;
+            if !is_googlevideo_direct(&url) {
+                return None;
+            }
+            let rate = format
+                .get("vbr")
+                .or_else(|| format.get("tbr"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            Some((rate, url, format))
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, url, format)| (url, format))
+}
+
 fn extract_streams(
     entry: &Value,
-) -> Result<(String, Option<String>, Option<&Value>), UrlResolveError> {
+    allow_h264_tie_break: bool,
+) -> Result<ExtractedStreams<'_>, UrlResolveError> {
     if let Some(formats) = entry.get("requested_formats").and_then(Value::as_array) {
-        let mut video: Option<(String, Option<&Value>)> = None;
-        let mut audio: Option<(String, Option<&Value>)> = None;
+        let mut video: Option<(String, &Value)> = None;
+        let mut audio: Option<(String, &Value)> = None;
         for format in formats {
             let Some(url) = playable_network_stream_url(format.get("url")) else {
                 continue;
@@ -920,34 +1054,64 @@ fn extract_streams(
             let has_video = codec_present(format.get("vcodec"));
             let has_audio = codec_present(format.get("acodec"));
             if has_video && video.is_none() {
-                video = Some((url, format.get("http_headers")));
+                video = Some((url, format));
             } else if has_audio && audio.is_none() {
-                audio = Some((url, format.get("http_headers")));
+                audio = Some((url, format));
             } else if !has_video && !has_audio {
                 continue;
             }
         }
-        if let Some((video_url, headers)) = video {
+        if let Some((mut video_url, mut video_fmt)) = video {
             // The engine sends one User-Agent for both streams. A stream bound
             // to another client's agent is refused (HTTP 403, silent playback),
             // so the audio comes from the video's client when it has any.
+            let headers = video_fmt.get("http_headers");
             let video_agent = header_value(headers, "User-Agent");
+            if allow_h264_tie_break
+                && let Some((h264_url, h264_fmt)) =
+                    equivalent_h264_video(entry, video_fmt, &video_url, video_agent.as_deref())
+            {
+                video_url = h264_url;
+                video_fmt = h264_fmt;
+            }
             let audio = match audio {
-                Some((_, audio_headers))
+                Some((_, audio_fmt))
                     if video_agent.is_some()
-                        && header_value(audio_headers, "User-Agent") != video_agent =>
+                        && header_value(audio_fmt.get("http_headers"), "User-Agent")
+                            != video_agent =>
                 {
                     same_agent_audio(entry, video_agent.as_deref()).or(audio)
                 }
                 other => other,
             };
-            let separate_audio = audio
-                .map(|(url, _)| url)
-                .filter(|audio_url| audio_url != &video_url);
-            return Ok((video_url, separate_audio, headers));
+            let separate_audio = audio.filter(|(audio_url, _)| audio_url != &video_url);
+            return Ok(ExtractedStreams {
+                media_url: video_url,
+                audio_url: separate_audio.as_ref().map(|(url, _)| url.clone()),
+                headers: video_fmt.get("http_headers"),
+                media_content_length: exact_filesize(video_fmt),
+                audio_content_length: separate_audio
+                    .as_ref()
+                    .and_then(|(_, fmt)| exact_filesize(fmt)),
+                media_ext: sanitized_format_ext(video_fmt),
+                audio_ext: separate_audio.and_then(|(_, fmt)| sanitized_format_ext(fmt)),
+                video_height: video_fmt
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .filter(|height| *height > 0),
+            });
         }
-        if let Some((audio_url, headers)) = audio {
-            return Ok((audio_url, None, headers));
+        if let Some((audio_url, audio_fmt)) = audio {
+            return Ok(ExtractedStreams {
+                media_url: audio_url,
+                audio_url: None,
+                headers: audio_fmt.get("http_headers"),
+                media_content_length: exact_filesize(audio_fmt),
+                audio_content_length: None,
+                media_ext: sanitized_format_ext(audio_fmt),
+                audio_ext: None,
+                video_height: None,
+            });
         }
         return Err(UrlResolveError::NotPlayableMedia {
             detail: "This link does not contain a playable video or audio stream.".to_owned(),
@@ -964,14 +1128,27 @@ fn extract_streams(
             detail: "This link does not contain a playable video or audio stream.".to_owned(),
         });
     };
-    Ok((url, None, entry.get("http_headers")))
+    Ok(ExtractedStreams {
+        media_url: url,
+        audio_url: None,
+        headers: entry.get("http_headers"),
+        media_content_length: exact_filesize(entry),
+        audio_content_length: None,
+        media_ext: sanitized_format_ext(entry),
+        audio_ext: None,
+        video_height: codec_present(entry.get("vcodec"))
+            .then(|| {
+                entry
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .filter(|height| *height > 0)
+            })
+            .flatten(),
+    })
 }
 
 /// The best audio-only format of `entry` whose User-Agent is `agent`.
-fn same_agent_audio<'a>(
-    entry: &'a Value,
-    agent: Option<&str>,
-) -> Option<(String, Option<&'a Value>)> {
+fn same_agent_audio<'a>(entry: &'a Value, agent: Option<&str>) -> Option<(String, &'a Value)> {
     entry
         .get("formats")?
         .as_array()?
@@ -989,10 +1166,10 @@ fn same_agent_audio<'a>(
                 .or_else(|| format.get("tbr"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            Some((rate, url, format.get("http_headers")))
+            Some((rate, url, format))
         })
         .max_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, url, headers)| (url, headers))
+        .map(|(_, url, format)| (url, format))
 }
 
 fn is_non_media_format(value: &Value) -> bool {
@@ -1582,6 +1759,27 @@ mod tests {
     }
 
     #[test]
+    fn youtube_description_comes_only_from_the_playable_entry_for_the_original_page() {
+        let json = r#"{
+            "_type": "playlist",
+            "description": "Playlist",
+            "entries": [{
+                "id": "fixture0001",
+                "description": "  First line\n\n第二行  ",
+                "url": "https://media.example/video.mp4?sig=secret",
+                "webpage_url": "http://127.0.0.1:8096/other?token=private"
+            }]
+        }"#;
+        let page = "https://www.youtube.com/watch?v=fixture0001";
+        let video = parse_yt_dlp_json(json, page).unwrap().youtube.unwrap();
+        assert_eq!(video.page_url, page);
+        assert_eq!(video.description.as_deref(), Some("First line\n\n第二行"));
+        for other in ["https://youtu.be/fixture0002", "https://example.test/page"] {
+            assert!(parse_yt_dlp_json(json, other).unwrap().youtube.is_none());
+        }
+    }
+
+    #[test]
     fn parse_yt_dlp_json_supports_muxed_dash_live_playlist_and_rejects_non_video() {
         let original = "https://www.youtube.com/watch?v=abc123";
         let muxed = parse_yt_dlp_json(
@@ -1691,6 +1889,115 @@ mod tests {
                 original
             ),
             Err(UrlResolveError::NotPlayableMedia { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_yt_dlp_json_prefers_h264_only_at_matching_resolution_fps_and_dynamic_range() {
+        let original = "https://www.youtube.com/watch?v=abc123";
+        let av1_1080 = "https://v1.googlevideo.com/videoplayback?itag=399";
+        let h264_1080 = "https://v1.googlevideo.com/videoplayback?itag=299";
+        let h264_720 = "https://v1.googlevideo.com/videoplayback?itag=298";
+        let audio = "https://v2.googlevideo.com/videoplayback?itag=251";
+
+        let upgraded = parse_yt_dlp_json(
+            &serde_json::json!({
+                "duration": 600,
+                "requested_formats": [
+                    {
+                        "url": av1_1080, "vcodec": "av01.0.09M.08", "acodec": "none",
+                        "height": 1080, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                        "filesize": 135906768, "http_headers": {"User-Agent": "UA-A"}
+                    },
+                    {
+                        "url": audio, "vcodec": "none", "acodec": "opus", "ext": "webm",
+                        "filesize": 10267329, "http_headers": {"User-Agent": "UA-A"}
+                    }
+                ],
+                "formats": [
+                    {
+                        "url": h264_720, "vcodec": "avc1.4D4020", "acodec": "none",
+                        "height": 720, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                        "filesize": 159981757, "vbr": 3489, "http_headers": {"User-Agent": "UA-A"}
+                    },
+                    {
+                        "url": h264_1080, "vcodec": "avc1.64002A", "acodec": "none",
+                        "height": 1080, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                        "filesize": 282209171, "vbr": 6731, "http_headers": {"User-Agent": "UA-A"}
+                    }
+                ]
+            })
+            .to_string(),
+            original,
+        )
+        .unwrap();
+        assert_eq!(upgraded.media_url, h264_1080);
+        assert_eq!(upgraded.media_content_length, Some(282_209_171));
+        assert_eq!(upgraded.audio_content_length, Some(10_267_329));
+        assert_eq!(upgraded.media_ext.as_deref(), Some("mp4"));
+        assert_eq!(upgraded.audio_ext.as_deref(), Some("webm"));
+
+        // Must NEVER downgrade HDR or 60fps to SDR / lower resolution.
+        let hdr_kept = parse_yt_dlp_json(
+            &serde_json::json!({
+                "duration": 600,
+                "requested_formats": [
+                    {
+                        "url": av1_1080, "vcodec": "av01.0.09M.10", "acodec": "none",
+                        "height": 1080, "fps": 60, "dynamic_range": "HDR10", "ext": "mp4",
+                        "filesize": 135906768, "http_headers": {"User-Agent": "UA-A"}
+                    },
+                    {
+                        "url": audio, "vcodec": "none", "acodec": "opus", "ext": "webm",
+                        "http_headers": {"User-Agent": "UA-A"}
+                    }
+                ],
+                "formats": [
+                    {
+                        "url": h264_1080, "vcodec": "avc1.64002A", "acodec": "none",
+                        "height": 1080, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                        "http_headers": {"User-Agent": "UA-A"}
+                    }
+                ]
+            })
+            .to_string(),
+            original,
+        )
+        .unwrap();
+        assert_eq!(hdr_kept.media_url, av1_1080);
+
+        // Custom user ytdl-format must NEVER be overridden, nor non-YouTube/spoofed host paths.
+        let sdr_payload = serde_json::json!({
+            "duration": 600,
+            "requested_formats": [
+                {
+                    "url": av1_1080, "vcodec": "av01.0.09M.08", "acodec": "none",
+                    "height": 1080, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                    "filesize": 135906768, "http_headers": {"User-Agent": "UA-A"}
+                },
+                {
+                    "url": audio, "vcodec": "none", "acodec": "opus", "ext": "webm",
+                    "http_headers": {"User-Agent": "UA-A"}
+                }
+            ],
+            "formats": [
+                {
+                    "url": h264_1080, "vcodec": "avc1.64002A", "acodec": "none",
+                    "height": 1080, "fps": 60, "dynamic_range": "SDR", "ext": "mp4",
+                    "vbr": 6731, "http_headers": {"User-Agent": "UA-A"}
+                }
+            ]
+        })
+        .to_string();
+        let custom_kept =
+            parse_yt_dlp_json_with_format_policy(&sdr_payload, original, false).unwrap();
+        assert_eq!(custom_kept.media_url, av1_1080);
+        let non_yt_kept = parse_yt_dlp_json(&sdr_payload, "https://vimeo.com/12345").unwrap();
+        assert_eq!(non_yt_kept.media_url, av1_1080);
+
+        // Substring host spoofing must not qualify as googlevideo direct.
+        assert!(!is_googlevideo_direct(
+            "https://evil.example/.googlevideo.com/videoplayback?itag=299"
         ));
     }
 

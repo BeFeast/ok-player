@@ -142,7 +142,7 @@ fn read_candidate(path: &Path) -> Option<String> {
     decode_text(bytes)
 }
 
-fn decode_text(bytes: Vec<u8>) -> Option<String> {
+pub(crate) fn decode_text(bytes: Vec<u8>) -> Option<String> {
     if let Some(payload) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8(payload.to_vec()).ok();
     }
@@ -170,8 +170,11 @@ pub fn parse(xml: Option<&str>) -> Option<NfoMetadata> {
     }
     // Not XML (e.g. a legacy .nfo that's just an IMDb URL) — nothing to read.
     let doc = Document::parse(xml).ok()?;
-    let root = doc.root_element();
+    parse_element(doc.root_element())
+}
 
+/// Allows a caller to also inspect the document type without parsing twice.
+pub(crate) fn parse_element(root: Node<'_, '_>) -> Option<NfoMetadata> {
     // Title is required to be useful; <title> first, then <originaltitle>.
     // child() only returns non-whitespace values, so the title is usable as-is.
     let title = child(root, "title").or_else(|| child(root, "originaltitle"))?;

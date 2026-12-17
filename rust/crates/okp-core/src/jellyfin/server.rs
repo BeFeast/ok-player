@@ -1,0 +1,668 @@
+//! Transport for the Jellyfin REST API. All paths are chosen by the client.
+//! No redirect or server-provided URL may move an authenticated request to
+//! another origin.
+
+use super::visibility::Visibility;
+use serde_json::Value;
+use std::{
+    io::Read,
+    net::Ipv4Addr,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use ureq::http::{HeaderValue, Response, Uri};
+use uuid::Uuid;
+
+const MAX_BODY: u64 = 2 * 1024 * 1024;
+const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    InvalidRequest,
+    InvalidServer,
+    SavedServerChanged,
+    Unavailable,
+    InvalidReply,
+    QuickConnectDisabled,
+    PairingUnavailable,
+    CodeExpired,
+    LoginFailed,
+    Expired,
+    Denied,
+    RateLimited,
+    Redirect,
+    NoDirectPlay,
+    InvalidRange,
+    HistoryStore,
+}
+
+impl Failure {
+    pub(super) fn expired(&self) -> bool {
+        matches!(self, Self::Expired | Self::CodeExpired)
+    }
+
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "Check the Jellyfin request and try again.",
+            Self::SavedServerChanged => {
+                "The server identity changed. Check the address and sign in again."
+            }
+            Self::InvalidServer => {
+                "Use HTTPS. For HTTP outside this computer, use Quick Connect with a private IPv4 address and explicitly allow unencrypted access."
+            }
+            Self::Unavailable => {
+                "Could not reach Jellyfin. Check the address, connection and TLS certificate."
+            }
+            Self::InvalidReply => {
+                "Jellyfin returned an unexpected response. Check the server address."
+            }
+            Self::PairingUnavailable => {
+                "Jellyfin did not complete Quick Connect. Check the server address and port, then request a new code."
+            }
+            Self::QuickConnectDisabled => {
+                "Quick Connect is unavailable. Use HTTPS to sign in with a username and password."
+            }
+            Self::CodeExpired => "This Quick Connect code has expired. Request a new code.",
+            Self::LoginFailed => "Jellyfin rejected this sign-in. Check your credentials.",
+            Self::Expired => "Sign in to Jellyfin again.",
+            Self::Denied => "This Jellyfin account cannot access that resource.",
+            Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
+            Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
+            Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
+            Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
+            Self::InvalidRange => {
+                "The server did not return the requested media bytes. Direct Play requires HTTP range support."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MediaRoute {
+    Video,
+    Music,
+    Sidecar(u32),
+}
+
+pub(super) enum RangeBudget {
+    Standard,
+    Sequential,
+}
+
+pub(super) struct Server {
+    base: String,
+    pub(super) lan: super::lan::LanResolver,
+    agent: ureq::Agent,
+    auth: HeaderValue,
+    device_id: Uuid,
+    stopped: AtomicBool,
+    visibility: RwLock<Arc<Visibility>>,
+}
+
+impl Server {
+    pub(super) fn new(address: &str) -> Result<Self, Failure> {
+        Self::for_pairing(address, false)
+    }
+
+    // Only Quick Connect accepts a LAN HTTP opt-in. Never resolve an arbitrary
+    // hostname to decide that an unencrypted destination is private.
+    pub(super) fn for_pairing(address: &str, allow_lan_http: bool) -> Result<Self, Failure> {
+        // A bare host may include a port or a reverse-proxy path. Only an
+        // explicit scheme can request HTTP, even if LAN access was allowed.
+        let address = address.trim().trim_end_matches('/');
+        let base = if address.contains("://") {
+            address.to_owned()
+        } else {
+            format!("https://{address}")
+        };
+        let uri = base.parse::<Uri>().map_err(|_| Failure::InvalidServer)?;
+        let authority = uri.authority().ok_or(Failure::InvalidServer)?;
+        if authority.as_str().contains('@') {
+            return Err(Failure::InvalidServer);
+        }
+        let host = authority.host();
+        let local = host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]");
+        let private_http = allow_lan_http
+            && uri.scheme_str() == Some("http")
+            && host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private());
+        if host.is_empty()
+            || (authority.as_str() != host && authority.port_u16().is_none_or(|port| port == 0))
+            || base.contains(['?', '#', '\\'])
+            || uri.path().split('/').any(|part| {
+                matches!(part, "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+            })
+            || !(uri.scheme_str() == Some("https")
+                || private_http
+                || (local && uri.scheme_str() == Some("http")))
+        {
+            return Err(Failure::InvalidServer);
+        }
+
+        let mut config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(12)))
+            .timeout_connect(Some(Duration::from_secs(5)));
+        if local || private_http {
+            config = config.proxy(None);
+        }
+        let device_id = Uuid::new_v4();
+        let lan = super::lan::LanResolver::new(&uri);
+        let agent = ureq::Agent::with_parts(
+            config.timeout_resolve(Some(Duration::from_secs(3))).build(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            lan.clone(),
+        );
+        Ok(Self {
+            base,
+            agent,
+            lan,
+            auth: Self::client_header(device_id)?,
+            device_id,
+            stopped: AtomicBool::new(false),
+            visibility: RwLock::default(),
+        })
+    }
+
+    /// Try a configured LAN socket without credentials. A failed probe must
+    /// discard the entire agent (including its connection pool) before login.
+    pub(super) fn with_route(self, route: Option<super::lan::PreferredRoute>) -> Self {
+        let Some(route) = route.filter(|r| r.matches(&self.base)) else {
+            return self;
+        };
+        if self.agent.config().proxy().is_some() {
+            return self;
+        }
+        let Ok(local) = Self::new(&self.base) else {
+            return self;
+        };
+        local.lan.prefer(route.ip);
+        const PATH: &str = "/System/Info/Public";
+        let response = local
+            .agent
+            .get(format!("{}{PATH}", local.base))
+            .config()
+            .timeout_global(Some(Duration::from_millis(1500)))
+            .timeout_connect(Some(Duration::from_millis(800)))
+            .build()
+            .call();
+        let verified = Self::read_bounded(PATH, response, 64 * 1024)
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .is_some_and(|public| route.accepts(&public));
+        if verified { local } else { self }
+    }
+
+    pub(super) fn origin(&self) -> &str {
+        &self.base
+    }
+
+    fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
+        let auth = format!(
+            r#"MediaBrowser Client="OK Player", Device="Desktop", DeviceId="{device_id}", Version="{}""#,
+            env!("CARGO_PKG_VERSION")
+        );
+        HeaderValue::from_str(&auth).map_err(|_| Failure::InvalidRequest)
+    }
+
+    pub(super) fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+
+    pub(super) fn resume_authorization(
+        &mut self,
+        device_id: Uuid,
+        token: &str,
+    ) -> Result<(), Failure> {
+        self.auth = Self::client_header(device_id)?;
+        self.device_id = device_id;
+        self.authorize(token).map_err(|_| Failure::Expired)
+    }
+
+    pub(super) fn public_info(&self) -> Result<Value, Failure> {
+        const PATH: &str = "/System/Info/Public";
+        let response = self.agent.get(format!("{}{PATH}", self.base)).call();
+        let bytes = Self::read_bounded(PATH, response, 64 * 1024).map_err(|error| match error {
+            // This probe sent no credential. A gateway's 401 cannot
+            // establish revocation of the stored session.
+            Failure::Expired => Failure::Denied,
+            other => other,
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
+    }
+
+    pub(super) fn authorize(&mut self, token: &str) -> Result<(), Failure> {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let client = self.auth.to_str().map_err(|_| Failure::InvalidReply)?;
+        self.auth = HeaderValue::from_str(&format!(r#"{client}, Token="{token}""#))
+            .map_err(|_| Failure::InvalidReply)?;
+        self.auth.set_sensitive(true);
+        Ok(())
+    }
+
+    pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
+        serde_json::from_slice(&self.get_bytes(path, params)?).map_err(|_| Failure::InvalidReply)
+    }
+
+    pub(super) fn get_bytes(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Vec<u8>, Failure> {
+        let reply = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied())
+            .call();
+        let response = Self::checked(path, reply)?;
+        if response.status() != 200 {
+            return Err(Failure::InvalidReply);
+        }
+        Self::read_body(response, MAX_BODY)
+    }
+
+    pub(super) fn post(&self, path: &str, payload: Option<Value>) -> Result<Value, Failure> {
+        let request = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = if let Some(payload) = payload {
+            request
+                .header("Content-Type", "application/json")
+                .send(payload.to_string())
+        } else {
+            request.send_empty()
+        };
+        let bytes = Self::read(path, response).map_err(|error| match (path, error) {
+            (
+                "/QuickConnect/Initiate" | "/Users/AuthenticateWithQuickConnect",
+                Failure::Unavailable,
+            ) => Failure::PairingUnavailable,
+            (_, error) => error,
+        })?;
+        if matches!(path, "/Sessions/Logout" | "/Sessions/Playing/Stopped") {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
+    }
+
+    pub(super) fn image(&self, path: &str, backdrop: bool) -> Result<Vec<u8>, Failure> {
+        let (width, height) = if backdrop {
+            ("1024", "576")
+        } else {
+            ("380", "570")
+        };
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query("format", "Jpg")
+            .query("maxWidth", width)
+            .query("maxHeight", height)
+            .call();
+        Self::read(path, response)
+    }
+
+    pub(super) fn stop_streams(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    // A worker snapshots the policy without holding its lock during I/O.
+    // Replacing it also invalidates in-flight and cached metadata replies.
+    pub(super) fn visibility(&self) -> Result<Arc<Visibility>, Failure> {
+        self.visibility
+            .read()
+            .map(|v| Arc::clone(&v))
+            .map_err(|_| Failure::Expired)
+    }
+
+    pub(super) fn set_visibility(&self, visibility: Visibility) -> Result<(), Failure> {
+        *self.visibility.write().map_err(|_| Failure::Expired)? = Arc::new(visibility);
+        Ok(())
+    }
+
+    /// Trickplay uses the signed-in origin and a short timeout. Fetch the JPEG
+    /// directly: Jellyfin's image playlist puts the credential in each URL.
+    pub(super) fn preview_bytes(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Vec<u8>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied())
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call();
+        let bytes = Self::read_bounded(path, response, MAX_PREVIEW_BODY)?;
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        Ok(bytes)
+    }
+
+    // Verify the logged-in user's download rights on this exact item.
+    // Playback permission alone must never authorize exporting a clip.
+    pub(super) fn download_probe(&self, item: Uuid) -> Result<Response<ureq::Body>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let path = format!("/Items/{}/Download", item.simple());
+        let request = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity")
+            .header("Range", "bytes=0-0");
+        let response = Self::checked(&path, request.call())?;
+        if response.status() != 206
+            || response
+                .headers()
+                .get("Content-Encoding")
+                .is_some_and(|v| v != "identity")
+        {
+            return Err(Failure::InvalidRange);
+        }
+        Ok(response)
+    }
+
+    /// Ask the signed-in origin for progressive, audio-only ADTS. The server
+    /// selects its default audio for this edition. There is no end-time query,
+    /// so the caller stops reading after the requested number of AAC frames.
+    pub(super) fn audio_stream(
+        &self,
+        item: Uuid,
+        source: &str,
+        start_ticks: u64,
+    ) -> Result<ureq::BodyReader<'static>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let path = format!("/Audio/{}/stream.aac", item.simple());
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity")
+            .query("static", "false")
+            .query("mediaSourceId", source)
+            // Jellyfin's progressive transcode cache keys include the play
+            // session but omit startTimeTicks. Isolate each extraction.
+            .query("playSessionId", Uuid::new_v4().simple().to_string())
+            .query("audioCodec", "aac")
+            .query("audioBitRate", "64000")
+            .query("audioSampleRate", "24000")
+            .query("maxAudioChannels", "1")
+            .query("enableAutoStreamCopy", "false")
+            .query("allowAudioStreamCopy", "false")
+            .query("startTimeTicks", start_ticks.to_string())
+            .config()
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_secs(900)))
+            .build()
+            .call();
+        let response = Self::checked(&path, response)?;
+        if response.status() != 200
+            || response
+                .headers()
+                .get("Content-Encoding")
+                .is_some_and(|v| v != "identity")
+            || !response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|mime| {
+                    mime.starts_with("audio/") || mime == "application/octet-stream"
+                })
+        {
+            return Err(Failure::InvalidReply);
+        }
+        Ok(response.into_body().into_reader())
+    }
+
+    /// Fetch only one closed range of the original file from the signed-in origin.
+    /// Do not forward server-supplied paths, transcoding URLs or headers to libmpv.
+    pub(super) fn video(
+        &self,
+        item: Uuid,
+        source: &str,
+        start: u64,
+        end: u64,
+        validator: Option<&HeaderValue>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        self.media_range(item, source, MediaRoute::Video, start, end, validator)
+    }
+
+    pub(super) fn media_range(
+        &self,
+        item: Uuid,
+        source: &str,
+        route: MediaRoute,
+        start: u64,
+        end: u64,
+        validator: Option<&HeaderValue>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        self.fetch_range(
+            item,
+            source,
+            route,
+            start..=end,
+            validator,
+            RangeBudget::Standard,
+        )
+    }
+
+    pub(super) fn fetch_range(
+        &self,
+        item: Uuid,
+        source: &str,
+        route: MediaRoute,
+        bytes: std::ops::RangeInclusive<u64>,
+        validator: Option<&HeaderValue>,
+        budget: RangeBudget,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let (start, end) = bytes.into_inner();
+        let path = match route {
+            MediaRoute::Sidecar(index) => {
+                format!("/OKPlayer/Audio/{}/{source}/{index}", item.simple())
+            }
+            MediaRoute::Video => format!("/Videos/{}/stream", item.simple()),
+            MediaRoute::Music => format!("/Audio/{}/stream", item.simple()),
+        };
+        let mut request = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={start}-{end}"));
+        if !matches!(route, MediaRoute::Sidecar(_)) {
+            request = request
+                .query("static", "true")
+                .query("mediaSourceId", source);
+        }
+        if let Some(validator) = validator {
+            request = request.header("If-Range", validator.clone());
+        }
+        if matches!(budget, RangeBudget::Sequential) {
+            // 16 MiB takes about 34 s at 4 Mbit/s. Limit socket inactivity
+            // separately from the lifetime of a steadily advancing response.
+            // ureq 3.3 checks the preceding stage too: SendRequest bounds
+            // time to headers, RecvResponse would also cap the whole body.
+            request = request
+                .config()
+                .timeout_send_request(Some(Duration::from_secs(8)))
+                .timeout_recv_body(Some(Duration::from_secs(8)))
+                .timeout_global(Some(Duration::from_secs(45)))
+                .build();
+        }
+        let response = Self::checked(&path, request.call())?;
+        if matches!(route, MediaRoute::Sidecar(_))
+            && (response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|m| m.split(';').next() != Some("audio/mp4"))
+                || !response.headers().contains_key("ETag"))
+        {
+            return Err(Failure::InvalidReply);
+        }
+        if response.status() != 206
+            || response
+                .headers()
+                .get("Content-Encoding")
+                .is_some_and(|v| v != "identity")
+        {
+            return Err(Failure::InvalidRange);
+        }
+        Ok(response)
+    }
+
+    fn checked(
+        path: &str,
+        response: Result<Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        let response = response.map_err(|_| Failure::Unavailable)?;
+        match response.status().as_u16() {
+            200..=299 => {}
+            300..=399 => return Err(Failure::Redirect),
+            429 => return Err(Failure::RateLimited),
+            400..=499 if path == "/QuickConnect/Initiate" => {
+                return Err(Failure::QuickConnectDisabled);
+            }
+            400..=499
+                if matches!(
+                    path,
+                    "/QuickConnect/Connect" | "/Users/AuthenticateWithQuickConnect"
+                ) =>
+            {
+                return Err(Failure::CodeExpired);
+            }
+            400..=499 if path == "/Users/AuthenticateByName" => return Err(Failure::LoginFailed),
+            401 => return Err(Failure::Expired),
+            403 => return Err(Failure::Denied),
+            500..=599 => return Err(Failure::Unavailable),
+            _ => return Err(Failure::InvalidReply),
+        }
+        Ok(response)
+    }
+
+    fn read(
+        path: &str,
+        response: Result<Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Vec<u8>, Failure> {
+        Self::read_bounded(path, response, MAX_BODY)
+    }
+
+    fn read_bounded(
+        path: &str,
+        response: Result<Response<ureq::Body>, ureq::Error>,
+        limit: u64,
+    ) -> Result<Vec<u8>, Failure> {
+        let response = Self::checked(path, response)?;
+        Self::read_body(response, limit)
+    }
+
+    fn read_body(response: Response<ureq::Body>, limit: u64) -> Result<Vec<u8>, Failure> {
+        let mut bytes = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Failure::Unavailable)?;
+        if bytes.len() as u64 > limit {
+            return Err(Failure::InvalidReply);
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Server;
+
+    #[test]
+    fn bare_addresses_use_https_for_password_and_quick_connect() {
+        for (input, expected) in [
+            ("media.example.org", "https://media.example.org"),
+            (
+                "  media.example.org:8920/jellyfin/  ",
+                "https://media.example.org:8920/jellyfin",
+            ),
+            ("192.0.2.1:8920", "https://192.0.2.1:8920"),
+            ("[2001:db8::1]:8920", "https://[2001:db8::1]:8920"),
+            ("localhost:8096", "https://localhost:8096"),
+            ("[::1]:8096", "https://[::1]:8096"),
+            ("https://media.example.org/", "https://media.example.org"),
+            ("http://localhost:8096", "http://localhost:8096"),
+        ] {
+            assert_eq!(Server::new(input).unwrap().base, expected);
+            for allow_http in [false, true] {
+                assert_eq!(
+                    Server::for_pairing(input, allow_http).unwrap().base,
+                    expected
+                );
+            }
+        }
+        let private = std::net::Ipv4Addr::new(192, 168, 0, 1);
+        assert_eq!(
+            Server::for_pairing(&private.to_string(), true)
+                .unwrap()
+                .base,
+            format!("https://{private}")
+        );
+    }
+
+    #[test]
+    fn default_scheme_cannot_bypass_origin_checks() {
+        for input in [
+            "  ",
+            "//example.org",
+            "https://",
+            "example.org:",
+            "example.org:abc",
+            "https:/example.org",
+            "ftp://example.org",
+            "user@example.org",
+            "example.org:0",
+            "example.org:70000",
+            "example.org/path?api_key=secret",
+            "example.org/#fragment",
+            "example.org/../admin",
+            "example.org/%2e%2e",
+            "http://example.org",
+        ] {
+            assert!(Server::new(input).is_err(), "accepted {input}");
+            assert!(
+                Server::for_pairing(input, true).is_err(),
+                "accepted {input}"
+            );
+        }
+    }
+}

@@ -189,11 +189,20 @@ fn guest_start_metadata_arrival_in_poll_url_resolution_does_not_double_borrow_st
         referrer: None,
         chapters: Vec::new(),
         thumbnail_url: None,
+        youtube: None,
+        storyboard: None,
+        media_content_length: None,
+        audio_content_length: None,
+        media_ext: None,
+        audio_ext: None,
+        video_height: None,
     };
     state
         .borrow_mut()
         .url_resolver
-        .set_guest_resolver(std::sync::Arc::new(move |_, _| Some(guest_stream.clone())));
+        .set_guest_resolver(std::sync::Arc::new(move |_, _, _| {
+            Some(guest_stream.clone())
+        }));
 
     assert_eq!(route_open_url_text(&state, WATCH.to_owned()), None);
 

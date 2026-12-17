@@ -47,9 +47,9 @@ use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
-/// Custom direct guest resolver callback for tests and shells.
+/// Custom direct guest callback, recording a definitive visionOS response.
 pub type ResolveGuest =
-    Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
+    Arc<dyn Fn(&str, &ResolveControl, &AtomicBool) -> Option<ResolvedUrlStream> + Send + Sync>;
 
 /// Load the resolved streams and their per-file metadata in libmpv.
 pub fn load_resolved_mpv(
@@ -93,6 +93,7 @@ const QUEUE_PREFETCH_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// How long an open waits for the player's first own `yt-dlp` and Deno
 /// before it goes on with whatever is there.
 pub const MANAGED_TOOL_WAIT: Duration = Duration::from_secs(180);
+const RECOVERY_HINT_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -101,10 +102,12 @@ pub struct ResolveCompletion {
     pub resume_from: Option<f64>,
     pub request_id: u64,
     pub outcome: Result<ResolvedUrlStream, UrlResolveError>,
+    pub(crate) probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 }
 
 struct ActiveResolution {
     generation: u64,
+    executable: PathBuf,
     control: Arc<ResolveControl>,
 }
 
@@ -115,6 +118,10 @@ struct Prefetch {
     started: Instant,
     control: Arc<ResolveControl>,
     result: Receiver<PrefetchUpdate>,
+    buffered: Vec<PrefetchUpdate>,
+    confirmed: Arc<AtomicBool>,
+    guest_replied: Arc<AtomicBool>,
+    guest: Option<GuestReply>,
     /// The outcome, once [`SessionUrlResolver::poll_queue_prefetch`] has
     /// taken it off `result`.
     finished: Option<Box<RecoveryOutcome>>,
@@ -193,11 +200,45 @@ struct GuestCandidate {
     stream: ResolvedUrlStream,
 }
 
+struct CarriedRace {
+    page_key: String,
+    format: String,
+    executable: PathBuf,
+    generation: u64,
+    active: Option<ActiveResolution>,
+    inbox: Arc<Mutex<Option<WorkerResult>>>,
+    updates: Arc<Mutex<Vec<UrlOpenUpdate>>>,
+}
+
+impl Drop for CarriedRace {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active {
+            active.control.cancel();
+        }
+    }
+}
+
+type GuestReply = Receiver<Option<(Instant, ResolvedUrlStream)>>;
+
 struct GuestRace {
-    receiver: Receiver<Option<GuestCandidate>>,
+    receiver: GuestReply,
     control: Arc<ResolveControl>,
-    request_id: u64,
-    max_attempts: usize,
+    job: Job,
+}
+
+impl GuestRace {
+    fn try_recv(&self) -> Result<Option<GuestCandidate>, mpsc::TryRecvError> {
+        Ok(self.receiver.try_recv()?.map(|(finished, mut stream)| {
+            // The dialog and Open can refer to the same video via different
+            // URL shapes. The accepted open owns the identity and resume point.
+            stream.original_url.clone_from(&self.job.original_url);
+            GuestCandidate {
+                finished,
+                job: self.job.clone(),
+                stream,
+            }
+        }))
+    }
 }
 
 /// The stream the current open started with, while that open lasts. A kept
@@ -225,9 +266,9 @@ struct RetryHint {
     fresh: bool,
     start: AccessStep,
     refusal_retry: bool,
-    /// True when the refused stream came from the direct guest player, so the
-    /// retry lets the extractor resolve without immediately re-racing guest.
-    from_guest: bool,
+    /// A host refusal may use one fresh guest. A guest refusal, a signed
+    /// retry and an interrupted VOD must stay on their selected path.
+    allow_ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +301,9 @@ struct CurrentOpenStep {
 /// Manages `yt-dlp` configuration and at most one in-flight resolution job.
 pub struct SessionUrlResolver {
     config: UrlResolverConfig,
+    // No video id, visitor or URL is kept for the public client order.
+    recovered_at: Option<Instant>,
+    awaiting_recovery_load: bool,
     mpv_options: Vec<(String, String)>,
     generation: u64,
     active: Option<ActiveResolution>,
@@ -270,13 +314,18 @@ pub struct SessionUrlResolver {
     /// because the queue, not the open being replaced, owns it.
     queue_prefetch: Option<Prefetch>,
     resolve_guest: Option<ResolveGuest>,
-    /// Ephemeral guest resolver (fresh visitor per call, never reads/writes the
-    /// session's cached visitor) for Private Sessions and refusal retries (#1331).
     resolve_guest_ephemeral: Option<ResolveGuest>,
     guest_result: Option<GuestRace>,
     extractor_failure: Option<ResolveCompletion>,
     guest_started: bool,
     guest_metadata: Option<ResolvedUrlStream>,
+    /// The direct stream is eligible for reuse only after its independent check.
+    guest_stream: Option<ResolvedUrlStream>,
+    guest_cached: bool,
+    /// In-flight racing extractor carried across a guest refusal reopen so it is not restarted.
+    carried_race: Option<CarriedRace>,
+    /// The replacement open owns the request ID and playback position.
+    carried_request: Option<(u64, u64, Option<f64>)>,
     /// The extractor's result for the page a guest stream plays, kept so a
     /// guest stream the engine cannot open falls back to it at once.
     guest_fallback: Option<ResolveCompletion>,
@@ -317,6 +366,7 @@ pub struct SessionUrlResolver {
     retry_hint: Option<RetryHint>,
     cookie_dir: PathBuf,
     data_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     /// The managed `yt-dlp`, then the managed Deno; empty when off.
     managed: Vec<ManagedTool>,
     release_source: Arc<dyn ReleaseSource + Send + Sync>,
@@ -331,6 +381,8 @@ impl SessionUrlResolver {
             mpv_options,
             generation: 0,
             active: None,
+            recovered_at: None,
+            awaiting_recovery_load: false,
             prefetch: None,
             queue_prefetch: None,
             resolve_guest: None,
@@ -339,6 +391,10 @@ impl SessionUrlResolver {
             extractor_failure: None,
             guest_started: false,
             guest_metadata: None,
+            guest_stream: None,
+            guest_cached: false,
+            carried_race: None,
+            carried_request: None,
             guest_fallback: None,
             inbox: Arc::new(Mutex::new(None)),
             updates: Arc::default(),
@@ -360,6 +416,7 @@ impl SessionUrlResolver {
             retry_hint: None,
             cookie_dir: std::env::temp_dir(),
             data_dir: None,
+            cache_dir: None,
             managed: Vec::new(),
             release_source: Arc::new(GithubRelease),
             update_running: Arc::new(AtomicBool::new(false)),
@@ -388,6 +445,7 @@ impl SessionUrlResolver {
         }
         self.cancel_prefetch();
         self.cancel_queue_prefetch();
+        self.clear_recovery_hint();
         self.config = UrlResolverConfig {
             mode,
             executable: if mode == UrlResolverMode::Executable {
@@ -411,18 +469,32 @@ impl SessionUrlResolver {
         self.data_dir = data_dir;
     }
 
+    /// Cache root used for persistent `yt-dlp` player caches in non-Private opens.
+    pub fn set_cache_dir(&mut self, cache_dir: Option<PathBuf>) {
+        self.cache_dir = cache_dir;
+    }
+
     /// Enable direct guest playback for a session whose engine can apply
     /// extractor metadata after playback has begun.
     pub fn enable_guest_start(&mut self) {
+        self.configure_guest_start(true);
+    }
+
+    /// Enable guest resolution without prewarming on a passive relaunch.
+    pub(crate) fn configure_guest_start(&mut self, prewarm: bool) {
         let guest = Arc::new(GuestPlayer::default());
-        let warm = Arc::clone(&guest);
-        let _ = thread::Builder::new()
-            .name("okp-youtube-guest-warm".to_owned())
-            .spawn(move || warm.warm());
+        if prewarm {
+            let warm = Arc::clone(&guest);
+            let _ = thread::Builder::new()
+                .name("okp-youtube-guest-warm".to_owned())
+                .spawn(move || warm.warm());
+        }
         let ephemeral = Arc::clone(&guest);
-        self.resolve_guest = Some(Arc::new(move |url, control| guest.resolve(url, control)));
-        self.resolve_guest_ephemeral = Some(Arc::new(move |url, control| {
-            ephemeral.resolve_ephemeral(url, control)
+        self.resolve_guest_ephemeral = Some(Arc::new(move |url, control, refused| {
+            ephemeral.resolve_ephemeral(url, control, refused)
+        }));
+        self.resolve_guest = Some(Arc::new(move |url, control, refused| {
+            guest.resolve_recording_reply(url, control, refused)
         }));
     }
 
@@ -458,6 +530,7 @@ impl SessionUrlResolver {
     pub fn configure_access(&mut self, web_view: bool, managed_yt_dlp: bool) {
         self.cancel_prefetch();
         self.cancel_queue_prefetch();
+        self.clear_recovery_hint();
         self.web_view = web_view;
         self.managed = match (managed_yt_dlp, self.data_dir.as_deref()) {
             (true, Some(data_dir)) => [ToolSpec::yt_dlp(), ToolSpec::deno()]
@@ -482,6 +555,19 @@ impl SessionUrlResolver {
         if private {
             self.cancel_prefetch();
             self.cancel_queue_prefetch();
+            self.clear_recovery_hint();
+        }
+    }
+
+    fn clear_recovery_hint(&mut self) {
+        self.recovered_at = None;
+        self.awaiting_recovery_load = false;
+    }
+
+    /// A probe alone cannot confirm that the selected streams are playable.
+    pub(crate) fn current_file_loaded(&mut self) {
+        if std::mem::take(&mut self.awaiting_recovery_load) && !self.private {
+            self.recovered_at = Some(Instant::now());
         }
     }
 
@@ -566,6 +652,14 @@ impl SessionUrlResolver {
         self.streams.len()
     }
 
+    pub(crate) fn replay_youtube(&self, url: &str) -> Option<&youtube_access::YoutubeVideo> {
+        if self.private {
+            return None;
+        }
+        let format = self.replay_format_for(url)?;
+        self.streams.youtube_page(url, &format, unix_now())
+    }
+
     /// Wait for a running managed-copy update to finish (tests).
     pub fn wait_for_managed_update(&mut self) {
         if let Some(handle) = self.update_thread.take() {
@@ -573,7 +667,7 @@ impl SessionUrlResolver {
         }
     }
 
-    /// The managed Deno, once installed: every `yt-dlp` run is pointed at it.
+    /// The managed Deno executable, once installed.
     #[must_use]
     pub fn managed_js_runtime(&self) -> Option<PathBuf> {
         self.managed
@@ -727,14 +821,16 @@ impl SessionUrlResolver {
     pub fn prefetch(&mut self, url: Option<&str>) {
         let candidate = self.prefetch_candidate(url);
         if self.prefetch.as_ref().is_some_and(|prefetch| {
-            candidate == Some(prefetch.url.as_str())
-                && prefetch.started.elapsed() < PREFETCH_MAX_AGE
+            candidate.is_some_and(|url| {
+                resolved_stream_cache::page_key(url)
+                    == resolved_stream_cache::page_key(&prefetch.url)
+            }) && prefetch.started.elapsed() < PREFETCH_MAX_AGE
         }) {
             return;
         }
         self.cancel_prefetch();
         if let Some(url) = candidate {
-            self.prefetch = self.spawn_prefetch(url);
+            self.prefetch = self.spawn_prefetch(url, true);
         }
     }
 
@@ -763,7 +859,7 @@ impl SessionUrlResolver {
         }) {
             return;
         }
-        self.queue_prefetch = self.spawn_prefetch(url);
+        self.queue_prefetch = self.spawn_prefetch(url, false);
     }
 
     /// True once nothing of the current open is still in flight: no `yt-dlp`
@@ -792,24 +888,41 @@ impl SessionUrlResolver {
     fn prefetch_candidate<'a>(&self, url: Option<&'a str>) -> Option<&'a str> {
         url.map(str::trim).filter(|url| {
             !self.private
-                && youtube_access::youtube_video_id(url).is_some()
+                && youtube_access::can_prefetch_video(url)
                 && !self.resolution_blocks_prefetch(url)
         })
     }
 
-    fn spawn_prefetch(&mut self, url: &str) -> Option<Prefetch> {
+    fn spawn_prefetch(&mut self, url: &str, dialog: bool) -> Option<Prefetch> {
         let format = self.select_format_for(url);
         if self.streams.get(url, &format, unix_now()).is_some() {
             return None;
         }
         let executable = self.discover()?;
-        let po_token = youtube_access::youtube_video_id(url)
-            .as_deref()
-            .and_then(|id| self.po_token_for(id));
-        let material = self.worker_material(AccessMaterial {
-            po_token,
-            ..AccessMaterial::default()
-        });
+        let video_id = youtube_access::youtube_video_id(url);
+        let po_token = video_id.as_deref().and_then(|id| self.po_token_for(id));
+        let prefetch_guest = dialog
+            && !self.private
+            && self.allow_guest()
+            && self.retry_hint.is_none()
+            && po_token.is_none()
+            && PlaylistPage::parse(url).is_none()
+            && !url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .contains("/live/");
+        let guest_replied = Arc::new(AtomicBool::new(false));
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let material = self.worker_material(
+            &executable,
+            AccessMaterial {
+                guest_visionos_replied: Some(Arc::clone(&guest_replied)),
+                dialog_confirmed: Some(Arc::clone(&confirmed)),
+                po_token,
+                ..AccessMaterial::default()
+            },
+        );
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let control = Arc::new(ResolveControl::new());
         let worker_control = Arc::clone(&control);
@@ -833,13 +946,28 @@ impl SessionUrlResolver {
                 );
                 let _ = sender.send(PrefetchUpdate::Finished(Box::new(outcome)));
             });
-        worker.ok().map(|_| Prefetch {
+        worker.ok()?;
+        let guest = if prefetch_guest {
+            self.guest_request(
+                self.resolve_guest.clone(),
+                url.to_owned(),
+                Arc::clone(&control),
+                Arc::clone(&guest_replied),
+            )
+        } else {
+            None
+        };
+        Some(Prefetch {
             url: url.to_owned(),
             format,
             executable,
             started: Instant::now(),
             control,
             result,
+            buffered: Vec::new(),
+            confirmed,
+            guest_replied,
+            guest,
             finished: None,
         })
     }
@@ -959,6 +1087,7 @@ impl SessionUrlResolver {
             resume_from: waiting.resume_from,
             request_id: waiting.request_id,
             outcome: Err(error),
+            probed_tracks: None,
         })
     }
 
@@ -977,6 +1106,7 @@ impl SessionUrlResolver {
         let control = Arc::new(ResolveControl::new());
         self.active = Some(ActiveResolution {
             generation: self.generation,
+            executable: executable.clone(),
             control: Arc::clone(&control),
         });
         let updates = Arc::clone(&self.updates);
@@ -1050,6 +1180,7 @@ impl SessionUrlResolver {
             self.start_playlist(executable, page, resume_from, request_id);
             return;
         }
+        let saved_carried = self.carried_race.take();
         self.cancel_active();
         self.poll_queue_prefetch();
         okp_core::open_trace::begin(&format!("open request {request_id}"));
@@ -1059,8 +1190,10 @@ impl SessionUrlResolver {
         let can_ask = video_id.is_some() && self.web_view;
         let has_external_cookies = !self.private && self.external_cookies.is_some();
         let max_attempts = if okp_core::youtube_open::is_youtube_url(&original_url) {
-            2 + usize::from(self.managed_js_runtime().is_some())
-                + usize::from(can_ask || po_token.is_some())
+            2 + usize::from(
+                !self.managed_directory_extractor(&executable)
+                    && self.managed_js_runtime().is_some(),
+            ) + usize::from(can_ask || po_token.is_some())
                 + usize::from((can_ask && !self.private) || has_external_cookies)
         } else {
             1
@@ -1076,7 +1209,7 @@ impl SessionUrlResolver {
             !self.private
                 && retry.is_none()
                 && kept.is_none()
-                && urls_match_for_prefetch(&prefetch.url, &original_url)
+                && resolved_stream_cache::page_key(&prefetch.url) == page
                 && prefetch.format == format
                 && prefetch.executable == executable
                 && prefetch.started.elapsed() < max_age
@@ -1094,7 +1227,7 @@ impl SessionUrlResolver {
             && self
                 .queue_prefetch
                 .as_ref()
-                .is_some_and(|prefetch| urls_match_for_prefetch(&prefetch.url, &original_url));
+                .is_some_and(|prefetch| resolved_stream_cache::page_key(&prefetch.url) == page);
         let queued = queue_target
             && self.queue_prefetch.as_ref().is_some_and(|prefetch| {
                 prefetch.resolved() && adoptable(prefetch, QUEUE_PREFETCH_MAX_AGE)
@@ -1115,6 +1248,41 @@ impl SessionUrlResolver {
                 None
             }
         };
+        if let Some(prefetch) = &prefetch {
+            prefetch.confirmed.store(true, Ordering::Release);
+        }
+        let carried = saved_carried.and_then(|carried| {
+            if !self.private
+                && kept.is_none()
+                && prefetch.is_none()
+                && carried.page_key == page
+                && carried.format == format
+                && carried.executable == executable
+            {
+                Some(carried)
+            } else {
+                drop(carried);
+                None
+            }
+        });
+        if let Some(mut carried) = carried {
+            let carried_gen = carried.generation;
+            self.generation = carried_gen;
+            self.active = carried.active.take();
+            self.inbox = Arc::clone(&carried.inbox);
+            self.updates = Arc::clone(&carried.updates);
+            self.carried_request = Some((carried_gen, request_id, resume_from));
+            let step = TimedUrlStep::new(
+                request_id,
+                UrlOpenStep::Resolve {
+                    access: AccessStep::Default,
+                },
+                Some((1, max_attempts)),
+            );
+            publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
+            (self.notify)();
+            return;
+        }
         let job = Job {
             executable,
             original_url,
@@ -1132,16 +1300,17 @@ impl SessionUrlResolver {
         let first_step = retry
             .as_ref()
             .map_or(AccessStep::Default, |hint| hint.start);
-        let guest_allowed = retry.as_ref().is_none_or(|hint| !hint.from_guest);
-        let race_guest = guest_allowed
-            && self.config.mode == UrlResolverMode::System
-            && self
-                .mpv_options
-                .iter()
-                .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
-            && job.video_id.is_some()
-            && kept.is_none();
-        let ephemeral_guest = self.private || retry.is_some();
+        let guest = if !self.allow_guest()
+            || job.video_id.is_none()
+            || kept.is_some()
+            || retry.as_ref().is_some_and(|hint| !hint.allow_ephemeral)
+        {
+            None
+        } else if self.private || retry.is_some() {
+            self.resolve_guest_ephemeral.clone()
+        } else {
+            self.resolve_guest.clone()
+        };
         self.spawn_with(
             job,
             first_step,
@@ -1151,55 +1320,40 @@ impl SessionUrlResolver {
             },
             kept,
             prefetch,
-            race_guest,
-            ephemeral_guest,
+            guest,
         );
     }
 
-    fn start_guest(&mut self, job: Job, control: Arc<ResolveControl>, ephemeral: bool) {
-        let resolve = if self.private {
-            // Private Session must never touch or fall back to the shared guest cache (#1331).
-            self.resolve_guest_ephemeral.clone()
-        } else if ephemeral {
-            self.resolve_guest_ephemeral
-                .clone()
-                .or_else(|| self.resolve_guest.clone())
-        } else {
-            self.resolve_guest.clone()
-        };
-        let Some(resolve) = resolve else {
-            return;
-        };
+    fn allow_guest(&self) -> bool {
+        self.config.mode == UrlResolverMode::System
+            && self
+                .mpv_options
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("ytdl-format"))
+    }
+
+    fn guest_request(
+        &self,
+        resolver: Option<ResolveGuest>,
+        url: String,
+        control: Arc<ResolveControl>,
+        visionos_replied: Arc<AtomicBool>,
+    ) -> Option<GuestReply> {
+        let resolve = resolver?;
         let (sender, receiver) = mpsc::channel();
         let notify = Arc::clone(&self.notify);
-        let race = GuestRace {
-            receiver,
-            control: Arc::clone(&control),
-            request_id: job.request_id,
-            max_attempts: job.max_attempts,
-        };
-        let step = TimedUrlStep::new(race.request_id, UrlOpenStep::GettingDirect {}, None);
-        let worker = thread::Builder::new()
+        thread::Builder::new()
             .name("okp-youtube-guest".to_owned())
             .spawn(move || {
-                // The stream is checked alongside its playback
-                // ([`Self::begin_guest_playback`]), not before it.
-                let candidate = resolve(&job.original_url, &control)
+                let candidate = resolve(&url, &control, &visionos_replied)
                     .filter(|_| !control.is_cancelled())
-                    .map(|stream| GuestCandidate {
-                        finished: Instant::now(),
-                        job,
-                        stream,
-                    });
+                    .map(|stream| (Instant::now(), stream));
                 if sender.send(candidate).is_ok() {
                     notify();
                 }
-            });
-        if worker.is_ok() {
-            self.guest_result = Some(race);
-            set_current_step(&self.current_step, UrlOpenStep::GettingDirect {}, None);
-            publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
-        }
+            })
+            .ok()?;
+        Some(receiver)
     }
 
     /// Start a best-effort title lookup. Its mailbox belongs to this open only.
@@ -1225,10 +1379,25 @@ impl SessionUrlResolver {
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
-        self.spawn_with(job, start, material, None, None, false, false);
+        self.spawn_with(job, start, material, None, None, None);
     }
 
-    fn worker_material(&self, material: AccessMaterial) -> AccessMaterial {
+    /// Limit first-attempt Deno to the current managed directory release.
+    /// PATH, legacy single-file installs and explicit overrides retain their
+    /// plain attempt even if the player has its own Deno.
+    fn managed_directory_extractor(&self, executable: &Path) -> bool {
+        self.config.mode == UrlResolverMode::System
+            && self.managed_executable() == Some(executable)
+            && self.managed.iter().any(|tool| {
+                tool.spec().name == "yt-dlp"
+                    && matches!(
+                        tool.spec().packaging,
+                        managed_tools::Packaging::ZipDir { .. }
+                    )
+            })
+    }
+
+    fn worker_material(&self, executable: &Path, material: AccessMaterial) -> AccessMaterial {
         let external_cookies = if self.private {
             None
         } else {
@@ -1236,11 +1405,44 @@ impl SessionUrlResolver {
                 .external_cookies
                 .or_else(|| self.external_cookies.clone())
         };
+        let managed = self.managed_directory_extractor(executable);
+        let public = !self.private
+            && external_cookies.is_none()
+            && material.cookies.is_none()
+            && material.po_token.is_none();
+        let default_format = !self
+            .mpv_options
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"));
+        let direct_vod_open = managed && public && default_format;
+        let capture_probe = direct_vod_open && material.stream_check.is_none();
         AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
-            stream_check: Some(youtube_access::probe_stream),
-            js_runtime: self.js_runtime_args(),
             external_cookies,
+            js_on_default: managed,
+            recovery_first: direct_vod_open
+                && self
+                    .recovered_at
+                    .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE),
+            prefer_direct_vod: direct_vod_open,
+            no_cache: managed && !public,
+            cache_dir: self
+                .cache_dir
+                .as_ref()
+                .filter(|dir| managed && public && !dir.as_os_str().is_empty())
+                .map(|dir| dir.join("yt-dlp")),
+            stream_check: material.stream_check.or_else(|| {
+                (!capture_probe).then_some(if public {
+                    youtube_access::probe_public_vod_for_open
+                } else {
+                    youtube_access::probe_stream_for_open
+                })
+            }),
+            capture_public_vod_probe: capture_probe,
+            js_runtime: self
+                .managed_js_runtime()
+                .map(|deno| youtube_access::js_runtime_args(&deno))
+                .unwrap_or_default(),
             ..material
         }
     }
@@ -1248,7 +1450,6 @@ impl SessionUrlResolver {
     /// Run the chain from `start` on a worker thread, or hand a `kept` stream
     /// back at once: it is checked alongside playback, not before
     /// ([`Self::take_refused`] reports the check).
-    #[allow(clippy::too_many_arguments)]
     fn spawn_with(
         &mut self,
         job: Job,
@@ -1256,14 +1457,32 @@ impl SessionUrlResolver {
         material: AccessMaterial,
         kept: Option<ResolvedUrlStream>,
         prefetch: Option<Prefetch>,
-        race_guest: bool,
-        ephemeral_guest: bool,
+        guest: Option<ResolveGuest>,
     ) {
+        if let Some(stream) = kept {
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            okp_core::open_trace::mark("extractor finished ok=true cache=true");
+            self.started_kept(generation, &job, &stream);
+            self.ready = Some(completion(generation, &job, Ok(stream)));
+            (self.notify)();
+            return;
+        }
+
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let (control, prefetched) = prefetch.map_or_else(
-            || (Arc::new(ResolveControl::new()), None),
-            |prefetch| (prefetch.control, Some(prefetch.result)),
+        let mut prefetch = prefetch;
+        let early_guest = prefetch.as_mut().and_then(|p| p.guest.take());
+        let (control, prefetched, guest_replied) = prefetch.map_or_else(
+            || (Arc::new(ResolveControl::new()), None, None),
+            |prefetch| {
+                let updates = prefetch.buffered.into_iter().chain(prefetch.result);
+                (
+                    prefetch.control,
+                    Some(updates),
+                    Some(prefetch.guest_replied),
+                )
+            },
         );
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let worker_control = Arc::clone(&control);
@@ -1271,90 +1490,93 @@ impl SessionUrlResolver {
         let updates = Arc::clone(&self.updates);
         let current_step = Arc::clone(&self.current_step);
         let notify = Arc::clone(&self.notify);
-        let material = self.worker_material(material);
+        let mut material = self.worker_material(&job.executable, material);
         let worker_job = job.clone();
 
-        if race_guest {
-            self.start_guest(job.clone(), Arc::clone(&control), ephemeral_guest);
+        if guest.is_some() {
+            let visionos_replied = guest_replied.unwrap_or_default();
+            if let Some(receiver) = early_guest.or_else(|| {
+                self.guest_request(
+                    guest,
+                    job.original_url.clone(),
+                    Arc::clone(&control),
+                    Arc::clone(&visionos_replied),
+                )
+            }) {
+                self.guest_result = Some(GuestRace {
+                    receiver,
+                    control: Arc::clone(&control),
+                    job: job.clone(),
+                });
+                material.guest_visionos_replied = Some(visionos_replied);
+                set_current_step(&self.current_step, UrlOpenStep::GettingDirect {}, None);
+                let step = TimedUrlStep::new(job.request_id, UrlOpenStep::GettingDirect {}, None);
+                publish_update(&self.updates, UrlOpenUpdate::Step(step), &self.notify);
+            }
         }
-        let guest_started = race_guest && self.guest_result.is_some();
+        let guest_started = self.guest_result.is_some();
         self.active = Some(ActiveResolution {
             generation,
+            executable: job.executable.clone(),
             control,
         });
 
         let spawned = thread::Builder::new()
             .name(format!("okp-url-resolve-{generation}"))
             .spawn(move || {
-                let from_cache = kept.is_some();
-                let outcome = match kept {
-                    Some(stream) => RecoveryOutcome {
-                        result: Ok(stream),
-                        tried: Vec::new(),
-                        rotated_cookies: Vec::new(),
-                    },
-                    None => {
-                        let mut attempt = worker_job.tried.len();
-                        let report = |access, attempt| {
-                            let step = TimedUrlStep::new(
-                                worker_job.request_id,
-                                UrlOpenStep::Resolve { access },
-                                Some((attempt, worker_job.max_attempts)),
-                            );
-                            set_current_step(
-                                &current_step,
-                                UrlOpenStep::Resolve { access },
-                                Some((attempt, worker_job.max_attempts)),
-                            );
-                            publish_update(&updates, UrlOpenUpdate::Step(step), &notify);
-                        };
-                        if let Some(receiver) = prefetched {
-                            for update in receiver {
-                                match update {
-                                    PrefetchUpdate::Step(access) => {
-                                        attempt += 1;
-                                        report(access, attempt);
-                                    }
-                                    PrefetchUpdate::Finished(outcome) => {
-                                        if matches!(
-                                            outcome.result,
-                                            Ok(_) | Err(UrlResolveError::BotWall { .. })
-                                        ) {
-                                            return finish_worker(
-                                                &inbox,
-                                                &worker_control,
-                                                &notify,
-                                                WorkerResult {
-                                                    generation,
-                                                    finished: Instant::now(),
-                                                    job: worker_job,
-                                                    outcome: *outcome,
-                                                    from_cache,
-                                                },
-                                            );
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            attempt = worker_job.tried.len();
-                        }
-                        youtube_access::resolve_with_recovery(
-                            &worker_job.executable,
-                            &worker_job.original_url,
-                            &worker_job.format,
-                            timeout,
-                            &worker_control,
-                            start,
-                            &material,
-                            |access| {
-                                attempt += 1;
-                                if !guest_started || access != AccessStep::Default {
+                let mut attempt = worker_job.tried.len();
+                let report = |access, attempt| {
+                    let step = TimedUrlStep::new(
+                        worker_job.request_id,
+                        UrlOpenStep::Resolve { access },
+                        Some((attempt, worker_job.max_attempts)),
+                    );
+                    set_current_step(
+                        &current_step,
+                        UrlOpenStep::Resolve { access },
+                        Some((attempt, worker_job.max_attempts)),
+                    );
+                    publish_update(&updates, UrlOpenUpdate::Step(step), &notify);
+                };
+                let outcome = 'resolve: {
+                    if let Some(updates) = prefetched {
+                        for update in updates {
+                            match update {
+                                PrefetchUpdate::Step(access) => {
+                                    attempt += 1;
                                     report(access, attempt);
                                 }
-                            },
-                        )
+                                PrefetchUpdate::Finished(mut outcome) => {
+                                    if let Ok(stream) = &mut outcome.result {
+                                        stream.original_url.clone_from(&worker_job.original_url);
+                                    }
+                                    if matches!(
+                                        outcome.result,
+                                        Ok(_) | Err(UrlResolveError::BotWall { .. })
+                                    ) {
+                                        break 'resolve *outcome;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        attempt = worker_job.tried.len();
                     }
+                    youtube_access::resolve_with_recovery(
+                        &worker_job.executable,
+                        &worker_job.original_url,
+                        &worker_job.format,
+                        timeout,
+                        &worker_control,
+                        start,
+                        &material,
+                        |access| {
+                            attempt += 1;
+                            if !guest_started || access != AccessStep::Default {
+                                report(access, attempt);
+                            }
+                        },
+                    )
                 };
                 finish_worker(
                     &inbox,
@@ -1365,7 +1587,7 @@ impl SessionUrlResolver {
                         finished: Instant::now(),
                         job: worker_job,
                         outcome,
-                        from_cache,
+                        from_cache: false,
                     },
                 );
             });
@@ -1405,15 +1627,19 @@ impl SessionUrlResolver {
         }
         self.extractor_failure = None;
         self.guest_started = false;
+        self.awaiting_recovery_load = false;
         self.guest_metadata = None;
+        self.guest_stream = None;
+        self.guest_cached = false;
+        self.carried_race = None;
+        self.carried_request = None;
         self.guest_fallback = None;
         self.access_events.clear();
         self.updates = Arc::default();
         self.current_step = Arc::default();
-        self.check_inbox
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        // An older probe may finish after the next one. Its response must
+        // never overwrite a refusal for the current load.
+        self.check_inbox = Arc::default();
         self.inbox = Arc::default();
     }
 
@@ -1422,10 +1648,69 @@ impl SessionUrlResolver {
         std::mem::take(&mut self.access_events)
     }
 
+    /// Collect any completed background prefetch into the in-memory stream cache.
+    pub(crate) fn poll_prefetch(&mut self) {
+        let Some(prefetch) = self.prefetch.as_mut() else {
+            return;
+        };
+        if matches!(prefetch.buffered.last(), Some(PrefetchUpdate::Finished(_))) {
+            if prefetch.started.elapsed() >= PREFETCH_MAX_AGE {
+                self.cancel_prefetch();
+            }
+            return;
+        }
+        let finished = loop {
+            match prefetch.result.try_recv() {
+                Ok(step @ PrefetchUpdate::Step(_)) => prefetch.buffered.push(step),
+                Ok(PrefetchUpdate::Finished(outcome))
+                    if !self.private
+                        && outcome.result.is_err()
+                        && (prefetch.guest.is_some()
+                            || (self.web_view
+                                && matches!(
+                                    outcome.result,
+                                    Err(UrlResolveError::BotWall { .. })
+                                ))) =>
+                {
+                    // Open adopts the pending guest response even if extraction
+                    // failed first. Only a confirmed Open may retry or prompt.
+                    prefetch.buffered.push(PrefetchUpdate::Finished(outcome));
+                    return;
+                }
+                Ok(PrefetchUpdate::Finished(outcome)) => break *outcome,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cancel_prefetch();
+                    return;
+                }
+            }
+        };
+        let prefetch = self.prefetch.take().unwrap();
+        prefetch.control.cancel();
+        if !self.private
+            && let Ok(stream) = finished.result
+        {
+            self.streams
+                .insert(&prefetch.url, &prefetch.format, stream, unix_now());
+        }
+    }
+
     /// Collect the completed resolution if it still belongs to the active generation.
     pub fn poll(&mut self) -> Option<ResolveCompletion> {
+        self.poll_for_queue(false)
+    }
+
+    /// A guest queue stays guest even if Private was switched off while a
+    /// lookup was in flight. Its results must not populate the public cache.
+    pub(crate) fn poll_for_queue(&mut self, guest_queue: bool) -> Option<ResolveCompletion> {
         if self.awaiting_tools.is_some() {
             return self.poll_awaiting_tools();
+        }
+        if guest_queue {
+            self.cancel_queue_prefetch();
+            self.cancel_prefetch();
+        } else {
+            self.poll_prefetch();
         }
         if let Some(ready) = self.ready.take() {
             return self.finish_extractor(ready);
@@ -1468,9 +1753,15 @@ impl SessionUrlResolver {
             generation,
             finished,
             mut job,
-            outcome,
+            mut outcome,
             from_cache,
         } = result;
+        if let Some((carried_gen, carried_req_id, resume_from)) = self.carried_request.take()
+            && carried_gen == generation
+        {
+            job.request_id = carried_req_id;
+            job.resume_from = resume_from;
+        }
         okp_core::open_trace::mark(&format!(
             "extractor finished ok={} cache={from_cache}",
             outcome.result.is_ok()
@@ -1480,19 +1771,24 @@ impl SessionUrlResolver {
         }
         // Both workers may have finished before the session woke up. Give
         // the first successful probe the open and keep the full metadata.
-        let earlier_guest = if outcome.result.is_ok()
-            && let Some(guest) = &self.guest_result
-            && let Ok(Some(candidate)) = guest.receiver.try_recv()
-            && candidate.finished < finished
+        let earlier_guest = if let Some(guest) = &self.guest_result
+            && let Ok(Some(candidate)) = guest.try_recv()
+            && (outcome.result.is_err() || candidate.finished < finished)
         {
             Some(self.begin_guest_playback(candidate))
         } else {
             None
         };
         if let Ok(stream) = &outcome.result {
-            if !from_cache && !self.private {
+            if !from_cache && !self.private && !guest_queue {
+                // A second set of signed URLs would miss both warm track caches.
+                // Keep the verified track pair and merge just the page details.
+                let kept = match &self.guest_stream {
+                    Some(guest) if self.guest_cached => guest_with_metadata(guest.clone(), stream),
+                    _ => stream.clone(),
+                };
                 self.streams
-                    .insert(&job.original_url, &job.format, stream.clone(), unix_now());
+                    .insert(&job.original_url, &job.format, kept, unix_now());
             }
             if from_cache {
                 self.started_kept(generation, &job, stream);
@@ -1526,6 +1822,12 @@ impl SessionUrlResolver {
                 refusal_retry: job.refusal_retry,
             });
         }
+        if !from_cache && !self.private && !guest_queue && job.video_id.is_some() {
+            // Consume the hint once. Only another successfully loaded HD
+            // recovery can renew it. A failed or superseded load cannot.
+            self.recovered_at = None;
+            self.awaiting_recovery_load = outcome.recovered_hd && outcome.result.is_ok();
+        }
         match outcome.result {
             Err(UrlResolveError::BotWall { detail, .. }) => {
                 if job.bot_wall_detail.is_none() && !detail.is_empty() {
@@ -1544,7 +1846,17 @@ impl SessionUrlResolver {
                     None => self.poll_guest(),
                 }
             }
-            other => self.finish_extractor(completion(generation, &job, other)),
+            other => {
+                let probed_tracks = (!from_cache && !self.private && !guest_queue && other.is_ok())
+                    .then(|| outcome.probed_tracks.take())
+                    .flatten();
+                self.finish_extractor(completion_with_probe(
+                    generation,
+                    &job,
+                    other,
+                    probed_tracks,
+                ))
+            }
         }
     }
 
@@ -1567,7 +1879,7 @@ impl SessionUrlResolver {
     }
 
     fn poll_guest(&mut self) -> Option<ResolveCompletion> {
-        match self.guest_result.as_ref()?.receiver.try_recv() {
+        match self.guest_result.as_ref()?.try_recv() {
             Ok(Some(candidate)) => Some(self.begin_guest_playback(candidate)),
             Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                 let guest = self.guest_result.take()?;
@@ -1576,11 +1888,11 @@ impl SessionUrlResolver {
                     return Some(failure);
                 }
                 let step = TimedUrlStep::new(
-                    guest.request_id,
+                    guest.job.request_id,
                     UrlOpenStep::Resolve {
                         access: AccessStep::Default,
                     },
-                    Some((1, guest.max_attempts)),
+                    Some((1, guest.job.max_attempts)),
                 );
                 if self.open_progress_step() == Some(UrlOpenStep::GettingDirect {}) {
                     set_current_step(
@@ -1588,7 +1900,7 @@ impl SessionUrlResolver {
                         UrlOpenStep::Resolve {
                             access: AccessStep::Default,
                         },
-                        Some((1, guest.max_attempts)),
+                        Some((1, guest.job.max_attempts)),
                     );
                 }
                 publish_update(
@@ -1618,12 +1930,40 @@ impl SessionUrlResolver {
             produced_by: None,
             refusal_retry: candidate.job.refusal_retry,
         });
+        self.guest_stream = Some(candidate.stream.clone());
         self.check_alongside(self.generation, &candidate.stream, |stream| {
             let check = youtube_access::check_guest_stream(stream);
             okp_core::open_trace::mark(&format!("guest stream check {check:?}"));
             check
         });
         completion(self.generation, &candidate.job, Ok(candidate.stream))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn stage_guest_fallback(
+        &mut self,
+        stream: ResolvedUrlStream,
+        request_id: u64,
+        resume_from: Option<f64>,
+    ) {
+        self.guest_started = true;
+        self.served = Some(Served {
+            generation: self.generation,
+            original_url: stream.original_url.clone(),
+            format: self.select_format_for(&stream.original_url),
+            guest: true,
+            fresh: false,
+            produced_by: None,
+            refusal_retry: false,
+        });
+        self.guest_fallback = Some(ResolveCompletion {
+            generation: self.generation,
+            original_url: stream.original_url.clone(),
+            resume_from,
+            request_id,
+            outcome: Ok(stream),
+            probed_tracks: None,
+        });
     }
 
     /// The engine could not open the guest stream of `url`: the open goes on
@@ -1639,6 +1979,7 @@ impl SessionUrlResolver {
         if !serves_guest {
             return false;
         }
+        self.discard_failed_guest();
         if let Some(ready) = self.guest_fallback.take() {
             self.ready = Some(ready);
         } else if self.active.is_none() {
@@ -1733,26 +2074,50 @@ impl SessionUrlResolver {
     /// started with (checked alongside playback). The next [`Self::start`] of
     /// it resolves afresh.
     pub fn take_refused(&mut self) -> Option<String> {
+        self.poll_refusal(false, true)
+    }
+
+    pub(crate) fn take_refused_for_queue(&mut self, guest_queue: bool) -> Option<String> {
+        // Session adopts the extractor on reopen so the replacement request
+        // carries the latest seek position and its own cancellation ID.
+        self.poll_refusal(guest_queue, false)
+    }
+
+    fn poll_refusal(&mut self, guest_queue: bool, hand_off: bool) -> Option<String> {
         let (generation, check) = self
             .check_inbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()?;
-        let current = self
+        let served = self
             .served
             .as_ref()
-            .is_some_and(|served| served.generation == generation);
-        if !current || check == StreamCheck::Served {
+            .filter(|s| s.generation == generation)?;
+        if check == StreamCheck::Served {
+            if served.guest
+                && !guest_queue
+                && !self.private
+                && let Some(guest) = self.guest_stream.as_ref()
+            {
+                let kept = match self
+                    .guest_fallback
+                    .as_ref()
+                    .and_then(|f| f.outcome.as_ref().ok())
+                {
+                    Some(full) => guest_with_metadata(guest.clone(), full),
+                    None => guest.clone(),
+                };
+                self.streams
+                    .insert(&served.original_url, &served.format, kept, unix_now());
+                self.guest_cached = true;
+            }
             return None;
         }
-        if let Some(url) = self
-            .served
-            .as_ref()
-            .filter(|served| served.guest)
-            .map(|served| served.original_url.clone())
-            && self.fall_back_from_guest(&url)
-        {
-            return None;
+        if hand_off && served.guest {
+            let url = served.original_url.clone();
+            if self.fall_back_from_guest(&url) {
+                return None;
+            }
         }
         self.retry_served()
     }
@@ -1794,7 +2159,7 @@ impl SessionUrlResolver {
             fresh: true,
             start: AccessStep::after_engine_refusal(served.produced_by),
             refusal_retry: true,
-            from_guest: false,
+            allow_ephemeral: true,
         });
         true
     }
@@ -1806,8 +2171,42 @@ impl SessionUrlResolver {
         })
     }
 
+    /// A successful initial range check does not guarantee a later seek.
+    /// Never hand the same failing URL pair straight back to the engine.
+    fn discard_failed_guest(&mut self) {
+        let Some(served) = &self.served else { return };
+        let (url, format) = (&served.original_url, &served.format);
+        if !std::mem::take(&mut self.guest_cached) {
+            return;
+        }
+        self.streams.remove(url, format);
+        if !self.private
+            && let Some(Ok(full)) = self.guest_fallback.as_ref().map(|f| &f.outcome)
+        {
+            self.streams.insert(url, format, full.clone(), unix_now());
+        }
+    }
+
     fn retry_served(&mut self) -> Option<String> {
+        self.discard_failed_guest();
         let served = self.served.take()?;
+        self.guest_stream = None;
+        if served.guest
+            && !self.private
+            && let Some(active) = self.active.take()
+            && active.generation == served.generation
+            && !active.executable.as_os_str().is_empty()
+        {
+            self.carried_race = Some(CarriedRace {
+                page_key: resolved_stream_cache::page_key(&served.original_url),
+                format: served.format.clone(),
+                executable: active.executable.clone(),
+                generation: active.generation,
+                active: Some(active),
+                inbox: Arc::clone(&self.inbox),
+                updates: Arc::clone(&self.updates),
+            });
+        }
         if !served.guest {
             self.streams.remove(&served.original_url, &served.format);
         }
@@ -1816,7 +2215,7 @@ impl SessionUrlResolver {
             fresh: !served.guest,
             start: AccessStep::Default,
             refusal_retry: true,
-            from_guest: served.guest,
+            allow_ephemeral: !served.guest,
         });
         Some(served.original_url)
     }
@@ -2075,10 +2474,49 @@ fn finish_worker(
     notify();
 }
 
+fn guest_with_metadata(
+    mut guest: ResolvedUrlStream,
+    full: &ResolvedUrlStream,
+) -> ResolvedUrlStream {
+    if full
+        .title
+        .as_deref()
+        .is_some_and(youtube_access::is_video_title)
+    {
+        guest.title.clone_from(&full.title);
+    }
+    if let Some(details) = full.youtube.clone() {
+        if let Some(existing) = &mut guest.youtube {
+            existing.update_description(details);
+        } else {
+            guest.youtube = Some(details);
+        }
+    }
+    if !full.chapters.is_empty() {
+        guest.chapters.clone_from(&full.chapters);
+    }
+    if full.storyboard.is_some() {
+        guest.storyboard.clone_from(&full.storyboard);
+    }
+    if full.thumbnail_url.is_some() {
+        guest.thumbnail_url.clone_from(&full.thumbnail_url);
+    }
+    guest
+}
+
 fn completion(
     generation: u64,
     job: &Job,
     outcome: Result<ResolvedUrlStream, UrlResolveError>,
+) -> ResolveCompletion {
+    completion_with_probe(generation, job, outcome, None)
+}
+
+fn completion_with_probe(
+    generation: u64,
+    job: &Job,
+    outcome: Result<ResolvedUrlStream, UrlResolveError>,
+    probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 ) -> ResolveCompletion {
     ResolveCompletion {
         generation,
@@ -2086,6 +2524,7 @@ fn completion(
         resume_from: job.resume_from,
         request_id: job.request_id,
         outcome,
+        probed_tracks,
     }
 }
 
@@ -2170,6 +2609,180 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_managed_directory_release_starts_with_deno() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-managed-processor");
+        let mac = ToolSpec::yt_dlp_for("macos", "aarch64").unwrap();
+        let tool = ManagedTool::new(root.path(), mac);
+        let executable = tool.executable_path();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        resolver.managed.push(tool);
+        assert!(resolver.managed_directory_extractor(&executable));
+        assert!(!resolver.managed_directory_extractor(&root.path().join("tools/yt-dlp/yt-dlp")));
+        assert!(!resolver.managed_directory_extractor(Path::new("/usr/bin/yt-dlp")));
+        resolver
+            .configure(
+                UrlResolverMode::Executable,
+                Some(executable.to_string_lossy().into_owned()),
+                None,
+            )
+            .unwrap();
+        assert!(!resolver.managed_directory_extractor(&executable));
+    }
+
+    #[test]
+    fn only_a_loaded_hd_recovery_changes_the_next_public_open() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-public-recovery");
+        let tool = ManagedTool::new(
+            root.path(),
+            ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(),
+        );
+        let runtime = ManagedTool::new(root.path(), ToolSpec::deno().unwrap());
+        let executable = tool.executable_path();
+        let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *"player_client=android_vr,web_embedded,ios_producer"*)
+    echo recovery >> calls
+    printf '{"title":"Loaded","duration":12,"height":1080,"url":"http://127.0.0.1:9/item.mp4"}' ;;
+  *"player_client=tv_samsung,tv"*)
+    echo primary >> calls
+    printf 'ERROR: [youtube] x: Requested format is not available.\n' >&2
+    exit 1 ;;
+  *) exit 2 ;;
+esac
+"#;
+        for (path, body) in [
+            (&executable, script),
+            (&runtime.executable_path(), "#!/bin/sh\nexit 1\n"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        resolver.managed = vec![tool, runtime];
+        resolver.resolve_guest = Some(Arc::new(|_, _, refused| {
+            refused.store(true, Ordering::Release);
+            None
+        }));
+        let open = |resolver: &mut SessionUrlResolver, id: u64| {
+            let url = format!("https://youtu.be/fixture{id:04}");
+            resolver.start(executable.clone(), url, None, id);
+            let result = wait_for(|| resolver.poll());
+            assert_eq!(result.outcome.unwrap().video_height, Some(1080));
+            let path = executable.with_file_name("calls");
+            let calls = fs::read_to_string(&path).unwrap();
+            fs::write(path, "").unwrap();
+            calls
+        };
+        let both = "primary\nrecovery\n";
+        assert_eq!(open(&mut resolver, 1), both);
+        resolver.cancel();
+        resolver.current_file_loaded();
+        assert_eq!(
+            open(&mut resolver, 2),
+            both,
+            "a superseded probe must not count"
+        );
+        resolver.current_file_loaded();
+        assert_eq!(
+            open(&mut resolver, 3),
+            "recovery\n",
+            "repeated the failed first attempt"
+        );
+        resolver.current_file_loaded();
+        resolver.set_private(true);
+        resolver.set_private(false);
+        assert_eq!(open(&mut resolver, 4), both);
+        resolver.current_file_loaded();
+        resolver.recovered_at = Some(Instant::now() - RECOVERY_HINT_AGE);
+        assert_eq!(open(&mut resolver, 5), both);
+    }
+
+    #[test]
+    fn only_public_managed_opens_can_use_paired_clients_and_a_persistent_cache() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-client-policy");
+        let tool = ManagedTool::new(
+            root.path(),
+            ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(),
+        );
+        let exe = tool.executable_path();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed.push(tool);
+        resolver.set_cache_dir(Some(root.path().to_owned()));
+        let public = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(public.prefer_direct_vod);
+        assert!(public.capture_public_vod_probe && public.stream_check.is_none());
+        assert_eq!(public.cache_dir, Some(root.path().join("yt-dlp")));
+        let prefetch_like = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                stream_check: Some(youtube_access::probe_public_vod_for_open),
+                ..Default::default()
+            },
+        );
+        assert!(!prefetch_like.capture_public_vod_probe && prefetch_like.stream_check.is_some());
+        let po_tok = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                po_token: Some(youtube_access::PoToken {
+                    video_id: "fixture0001".into(),
+                    visitor_data: None,
+                    content_token: "tok".into(),
+                    session_token: None,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !po_tok.prefer_direct_vod
+                && !po_tok.capture_public_vod_probe
+                && po_tok.stream_check.is_some()
+                && po_tok.no_cache
+        );
+        let signed = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                cookies: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !signed.prefer_direct_vod
+                && !signed.capture_public_vod_probe
+                && signed.stream_check.is_some()
+                && signed.no_cache
+                && signed.cache_dir.is_none()
+        );
+        resolver.set_private(true);
+        let private = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(
+            !private.prefer_direct_vod
+                && !private.capture_public_vod_probe
+                && private.stream_check.is_some()
+                && private.no_cache
+                && private.cache_dir.is_none()
+        );
+        resolver.set_private(false);
+        let other = resolver.worker_material(Path::new("yt-dlp"), AccessMaterial::default());
+        assert!(
+            !other.prefer_direct_vod
+                && !other.capture_public_vod_probe
+                && !other.no_cache
+                && other.cache_dir.is_none()
+        );
+        resolver.mpv_options.push((
+            "ytdl-format".into(),
+            url_resolver::DEFAULT_YTDL_FORMAT.into(),
+        ));
+        let custom_fmt = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(!custom_fmt.prefer_direct_vod && !custom_fmt.capture_public_vod_probe);
+    }
+
+    #[test]
     fn guest_can_open_first_and_full_result_supplies_metadata_and_fallback() {
         let directory = okp_test_fixtures::unique_temp_dir("okp-guest-race");
         let executable = directory.path().join("yt-dlp");
@@ -2187,7 +2800,8 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        let guest_url = stream.media_url.clone();
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
         resolver.start(executable.clone(), url.to_owned(), Some(2.0), 17);
         assert!(matches!(
             resolver.take_open_updates().as_slice(),
@@ -2200,6 +2814,9 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
         assert!(!resolver.is_resolving(), "guest playback can progress");
 
+        wait_for(|| resolver.check_inbox.lock().unwrap().is_some().then_some(()));
+        assert!(resolver.take_refused().is_none());
+        assert_eq!(resolver.cached_streams(), 1);
         fs::write(directory.path().join("proceed"), "").unwrap();
         let metadata = wait_for(|| {
             assert!(
@@ -2209,6 +2826,15 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             resolver.take_guest_metadata()
         });
         assert_eq!(metadata.chapters[0].title.as_deref(), Some("Opening"));
+
+        let format = resolver.select_format_for(url);
+        let warm = resolver.streams.get(url, &format, unix_now()).unwrap();
+        assert_eq!(
+            warm.media_url, guest_url,
+            "keep the playing track and its warm bytes"
+        );
+        assert_eq!(warm.title.as_deref(), Some("Full"));
+        assert_eq!(warm.chapters, metadata.chapters);
 
         assert!(resolver.retry_after_engine_failure(url));
         resolver.start(executable, url.to_owned(), Some(4.0), 18);
@@ -2301,7 +2927,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
         let stream = guest_fixture(current, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
         resolver.start(executable, current.to_owned(), None, 7);
 
         // The open's own extractor runs: the queue waits.
@@ -2401,22 +3027,142 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         resolver.config.managed_executable = Some(executable.clone());
         let stream = guest_fixture(url, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        let (sent, started) = mpsc::channel();
+        resolver.resolve_guest = Some(Arc::new(move |url, _, _| {
+            sent.send(url.to_owned()).unwrap();
+            Some(stream.clone())
+        }));
 
-        // The open dialog starts the extractor while the URL is typed.
+        // The open dialog starts both lookups, but cannot start playback.
         resolver.prefetch(Some(url));
         assert!(
             resolver.prefetch.is_some(),
             "the dialog's URL is prefetched"
         );
-        resolver.start(executable, url.to_owned(), None, 21);
+        assert_eq!(
+            started.recv_timeout(Duration::from_secs(2)).as_deref(),
+            Ok(url),
+            "dialog did not start the guest lookup"
+        );
+        assert!(resolver.poll().is_none());
+        assert!(resolver.take_open_updates().is_empty());
+        assert!(resolver.take_access_events().is_empty());
+        assert_eq!(resolver.cached_streams(), 0);
+        let accepted = "https://youtu.be/fixture0001";
+        resolver.start(executable, accepted.to_owned(), Some(24.0), 21);
         assert!(resolver.prefetch.is_none(), "the open adopts the prefetch");
 
         // The extractor is still blocked, so only the guest stream can open.
         let opened = wait_for(|| resolver.poll());
         assert_eq!(opened.request_id, 21);
-        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert_eq!(opened.resume_from, Some(24.0));
+        let resolved = opened.outcome.unwrap();
+        assert_eq!(resolved.original_url, accepted);
+        assert_eq!(resolved.title.as_deref(), Some("Guest"));
+        assert!(
+            started.try_recv().is_err(),
+            "Open repeated the guest lookup"
+        );
         fs::write(directory.path().join("proceed"), "").unwrap();
+        let full = wait_for(|| {
+            assert!(resolver.poll().is_none(), "metadata reopened playback");
+            resolver.take_guest_metadata()
+        });
+        assert_eq!(full.original_url, accepted);
+        assert_eq!(full.title.as_deref(), Some("Full"));
+    }
+
+    #[test]
+    fn a_failed_dialog_extractor_does_not_discard_a_ready_guest_stream() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-early-error");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            "#!/bin/sh\necho 'ERROR: network unavailable' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let stream = guest_fixture(url, 206);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| {
+            (count.fetch_add(1, Ordering::SeqCst) == 0).then(|| stream.clone())
+        }));
+        resolver.prefetch(Some(url));
+        wait_for(|| {
+            assert!(resolver.poll().is_none());
+            let pending = resolver.prefetch.as_ref().expect("lost the dialog lookup");
+            matches!(pending.buffered.last(), Some(PrefetchUpdate::Finished(outcome)) if outcome.result.is_err())
+                .then_some(())
+        });
+        assert!(resolver.take_access_events().is_empty());
+        assert_eq!(resolver.cached_streams(), 0);
+        resolver.start(executable, url.to_owned(), Some(11.0), 23);
+        let opened = wait_for(|| resolver.poll());
+        assert_eq!(opened.outcome.unwrap().title.as_deref(), Some("Guest"));
+        assert_eq!(opened.resume_from, Some(11.0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replacing_or_dismissing_a_dialog_drops_the_early_guest_lookup() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-dialog-guest");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(&executable, "#!/bin/sh\nexec sleep 8\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable);
+        let (sent, started) = mpsc::channel();
+        resolver.resolve_guest = Some(Arc::new(move |url, _, _| {
+            sent.send(url.to_owned()).unwrap();
+            None
+        }));
+        let first = "https://www.youtube.com/watch?v=fixture0001";
+        let next = "https://www.youtube.com/watch?v=fixture0002";
+        for invalid in [
+            "file://youtube.com/watch?v=fixture0001",
+            "https://user@youtube.com/watch?v=fixture0001",
+            "https://youtube.com:bad/watch?v=fixture0001",
+            "https://youtu.be/fixture0001?bad query",
+        ] {
+            resolver.prefetch(Some(invalid));
+            assert!(resolver.prefetch.is_none(), "prefetched invalid input");
+        }
+        resolver.prefetch(Some(first));
+        let one = Arc::clone(&resolver.prefetch.as_ref().unwrap().control);
+        assert_eq!(
+            started.recv_timeout(Duration::from_secs(2)).as_deref(),
+            Ok(first)
+        );
+        resolver.prefetch(Some("https://youtu.be/fixture0001?t=22"));
+        assert!(!one.is_cancelled());
+        resolver.prefetch(Some(next));
+        assert!(one.is_cancelled());
+        assert_eq!(
+            started.recv_timeout(Duration::from_secs(2)).as_deref(),
+            Ok(next)
+        );
+        let two = Arc::clone(&resolver.prefetch.as_ref().unwrap().control);
+        resolver.prefetch(None);
+        assert!(two.is_cancelled());
+        resolver.set_private(true);
+        resolver.prefetch(Some(first));
+        assert!(resolver.prefetch.is_none());
+        resolver.set_private(false);
+        resolver
+            .mpv_options
+            .push(("ytdl-format".into(), "bestaudio".into()));
+        resolver.prefetch(Some(first));
+        assert!(resolver.prefetch.as_ref().unwrap().guest.is_none());
+        resolver.cancel_prefetch();
+        assert!(started.try_recv().is_err());
+        assert!(resolver.poll().is_none());
+        assert!(resolver.take_open_updates().is_empty());
+        assert!(resolver.take_access_events().is_empty());
+        assert_eq!(resolver.cached_streams(), 0);
     }
 
     #[test]
@@ -2437,14 +3183,23 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
         resolver.start(executable.clone(), url.to_owned(), Some(3.0), 31);
         let guest = wait_for(|| resolver.poll());
         assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
 
+        wait_for(|| resolver.check_inbox.lock().unwrap().is_some().then_some(()));
+        assert!(resolver.take_refused().is_none());
+        assert_eq!(resolver.cached_streams(), 1);
+
         // The engine fails the guest stream while the extractor still runs:
         // the open waits for that extractor rather than starting another.
         assert!(resolver.fall_back_from_guest(url));
+        assert_eq!(
+            resolver.cached_streams(),
+            0,
+            "do not retry failed guest bytes"
+        );
         assert!(resolver.is_resolving());
         fs::write(directory.path().join("proceed"), "").unwrap();
         let fallback = wait_for(|| resolver.poll());
@@ -2457,6 +3212,171 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             !resolver.fall_back_from_guest(url),
             "only a guest stream falls back"
         );
+    }
+
+    #[test]
+    fn refused_guest_stream_adopts_in_flight_racing_extractor_without_restarting() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-carried-race");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+while [ ! -f proceed ]; do sleep 0.02; done
+printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        let stream = guest_fixture(url, 503);
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
+        resolver.start(executable.clone(), url.to_owned(), Some(2.0), 41);
+
+        let guest = wait_for(|| resolver.poll());
+        assert_eq!(guest.outcome.unwrap().title.as_deref(), Some("Guest"));
+
+        // Guest audio probe returns 503 while the racing extractor is still blocked.
+        let refused_url = wait_for(|| resolver.take_refused_for_queue(false));
+        assert_eq!(refused_url, url);
+        // Reopening adopts the in-flight extractor instead of spawning a second one.
+        // A seek can complete before the guest check returns a refusal.
+        resolver.start(executable, url.to_owned(), Some(163.0), 42);
+        assert!(resolver.is_resolving());
+        fs::write(directory.path().join("proceed"), "").unwrap();
+
+        let completion = wait_for(|| resolver.poll());
+        assert_eq!(completion.request_id, 42);
+        assert_eq!(completion.resume_from, Some(163.0));
+        assert_eq!(completion.outcome.unwrap().title.as_deref(), Some("Full"));
+        let calls = fs::read_to_string(directory.path().join("invocations")).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "racing extractor must be adopted rather than restarted"
+        );
+    }
+
+    #[test]
+    fn a_guest_queue_cannot_publish_an_inflight_public_prefetch() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-prefetch");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable);
+        resolver.prefetch(Some("https://www.youtube.com/watch?v=fixture0001"));
+        assert!(resolver.prefetch.is_some());
+        assert!(resolver.poll_for_queue(true).is_none());
+        assert!(resolver.prefetch.is_none());
+        assert_eq!(resolver.cached_streams(), 0);
+    }
+
+    #[test]
+    fn a_completed_prefetch_continues_at_verification_without_repeating_public_attempts() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-prefetch-verification");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot. Use --cookies' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        resolver.web_view = true;
+        resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+        resolver.prefetch(Some("https://www.youtube.com/watch?v=fixture0001"));
+
+        // Deliver the whole worker mailbox before the next session poll.
+        let prefetch = resolver.prefetch.as_mut().unwrap();
+        let (send, result) = mpsc::channel();
+        for update in &prefetch.result {
+            send.send(update).unwrap();
+        }
+        drop(send);
+        prefetch.result = result;
+        let calls = || fs::read_to_string(directory.path().join("invocations")).unwrap();
+        let public = calls();
+        assert!(!public.is_empty());
+        for _ in 0..2 {
+            assert!(resolver.poll().is_none());
+            assert!(resolver.take_access_events().is_empty());
+            assert!(!resolver.is_resolving());
+        }
+        resolver.start(
+            executable,
+            "https://youtu.be/fixture0001?t=42".to_owned(),
+            Some(42.0),
+            7,
+        );
+        let event = wait_for(|| {
+            assert!(resolver.poll().is_none());
+            resolver.take_access_events().into_iter().next()
+        });
+        assert_eq!(
+            event,
+            YoutubeAccessEvent::MintPoToken {
+                video_id: "fixture0001".to_owned()
+            }
+        );
+        assert_eq!(calls(), public, "Open ran yt-dlp again");
+        assert!(resolver.prefetch.is_none());
+    }
+
+    #[test]
+    fn completed_prefetch_warms_stream_cache() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-prefetch-warm");
+        let executable = directory.path().join("yt-dlp");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo 1 >> invocations
+printf '{"title":"Prefetched","duration":50,"url":"http://127.0.0.1:9/pre.mp4?expire=4102444800"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://www.youtube.com/watch?v=fixture0001";
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.config.managed_executable = Some(executable.clone());
+        resolver.prefetch(Some(url));
+        assert!(resolver.prefetch.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while resolver.cached_streams() == 0 {
+            resolver.poll_prefetch();
+            assert!(
+                Instant::now() < deadline,
+                "prefetch did not warm stream cache"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Opening via another URL shape hits the warmed cache immediately with 0 extra calls.
+        resolver.start(
+            executable,
+            "https://youtu.be/fixture0001".to_owned(),
+            None,
+            7,
+        );
+        let completion = resolver
+            .poll()
+            .expect("cache hit must resolve synchronously");
+        assert_eq!(
+            completion.outcome.unwrap().title.as_deref(),
+            Some("Prefetched")
+        );
+        let calls = fs::read_to_string(directory.path().join("invocations")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
     }
 
     #[test]
@@ -2513,7 +3433,7 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             let stream = guest_fixture(url, status);
             let confirmed_extractor_failure = Arc::new(AtomicBool::new(false));
             let release = Arc::clone(&confirmed_extractor_failure);
-            resolver.resolve_guest = Some(Arc::new(move |_, control| {
+            resolver.resolve_guest = Some(Arc::new(move |_, control, _| {
                 while !release.load(Ordering::Acquire) && !control.is_cancelled() {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -2537,6 +3457,15 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
                 refused.then_some(url),
                 "audio status {status}"
             );
+            if !refused {
+                assert_eq!(resolver.cached_streams(), 1);
+                assert!(resolver.retry_after_engine_failure(url));
+                assert_eq!(
+                    resolver.cached_streams(),
+                    0,
+                    "failed guest must not reopen from cache"
+                );
+            }
         }
     }
 
@@ -2566,8 +3495,8 @@ printf '{"title":"Initial","duration":50,"url":"http://127.0.0.1:9/initial.mp4?e
         let ephemeral_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ephemeral_seen = Arc::clone(&ephemeral_calls);
         // Initial open: cached guest returns None so yt-dlp Default wins.
-        resolver.resolve_guest = Some(Arc::new(|_, _| None));
-        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _| {
+        resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _, _| {
             ephemeral_seen.fetch_add(1, Ordering::AcqRel);
             Some(guest_stream.clone())
         }));
@@ -2617,11 +3546,11 @@ exit 1
         let ephemeral_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ephemeral_seen = Arc::clone(&ephemeral_calls);
         let guest_stream = guest_fixture(url, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| {
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| {
             cached_seen.fetch_add(1, Ordering::AcqRel);
             None
         }));
-        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _| {
+        resolver.resolve_guest_ephemeral = Some(Arc::new(move |_, _, _| {
             ephemeral_seen.fetch_add(1, Ordering::AcqRel);
             Some(guest_stream.clone())
         }));
@@ -2668,7 +3597,7 @@ exit 1
         let cached_guest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cached_seen = Arc::clone(&cached_guest_calls);
         let guest_stream = guest_fixture(url, 206);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| {
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| {
             cached_seen.fetch_add(1, Ordering::AcqRel);
             Some(guest_stream.clone())
         }));
@@ -2705,7 +3634,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
         let url = "https://www.youtube.com/watch?v=fixture0001";
         let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
         let stream = guest_fixture(url, 403);
-        resolver.resolve_guest = Some(Arc::new(move |_, _| Some(stream.clone())));
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(stream.clone())));
 
         resolver.start(executable, url.to_owned(), None, 1);
         let guest = wait_for(|| resolver.poll());
@@ -2758,12 +3687,19 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             media_url: format!("http://127.0.0.1:{port}/video.mp4"),
             audio_url: Some(format!("http://127.0.0.1:{port}/audio.m4a")),
             title: Some("Guest".to_owned()),
+            youtube: None,
             duration: Some(50.0),
             is_live: false,
             user_agent: None,
             referrer: None,
             chapters: Vec::new(),
+            storyboard: None,
             thumbnail_url: None,
+            media_content_length: None,
+            audio_content_length: None,
+            media_ext: None,
+            audio_ext: None,
+            video_height: None,
         }
     }
 

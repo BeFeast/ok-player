@@ -129,6 +129,14 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchResult] = &[
         page: SettingsPage::Integration,
     },
     SettingsSearchResult {
+        label: "Jellyfin · Sync playback progress",
+        page: SettingsPage::Integration,
+    },
+    SettingsSearchResult {
+        label: "Jellyfin · Show adult content",
+        page: SettingsPage::Integration,
+    },
+    SettingsSearchResult {
         label: "Private session",
         page: SettingsPage::Integration,
     },
@@ -288,6 +296,10 @@ mod tests {
     fn privacy_controls_route_to_integration() {
         for query in [
             "private session",
+            "jellyfin",
+            "jellyfin sync",
+            "sync progress",
+            "adult content",
             "history retention",
             "keep history",
             "clear watch history",

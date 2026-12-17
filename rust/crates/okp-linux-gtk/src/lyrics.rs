@@ -1006,6 +1006,8 @@ fn preview_lookup_view(view: LyricsView) -> LyricsLookupView {
         detail: None,
         lines: view.lines,
         active_index: view.active_index,
+        stage: Vec::new(),
+        practice: None,
         lookup_in_flight: false,
         can_lookup_online: false,
         private_session: false,
@@ -1162,6 +1164,9 @@ fn lyrics_status_row(
                     LyricsAction::Lookup {} => "lookup",
                     LyricsAction::Cancel {} => "cancel",
                     LyricsAction::Configure { .. } => "configure",
+                    LyricsAction::Practice { .. } => "practice",
+                    LyricsAction::LoopPhrase { .. } => "loop-phrase",
+                    LyricsAction::EndPhrase { .. } => "end-phrase",
                 };
                 let reply = serde_json::to_string(&reply).unwrap_or_default();
                 eprintln!("interaction: lyrics-action={name} reply={reply}");

@@ -1,10 +1,16 @@
-//! Same-directory subtitle discovery for local playback.
+//! Same-directory subtitle and audio discovery for local playback.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::media_formats;
+use crate::{media_formats, scribe_subtitles};
+
+#[derive(Debug, Default)]
+pub struct Sidecars {
+    pub subtitles: Vec<Sidecar>,
+    pub audio: Vec<Sidecar>,
+}
 
 #[derive(Debug)]
 pub struct Sidecar {
@@ -70,18 +76,27 @@ impl Language {
     }
 }
 
-/// Scan the media's own directory. Only a complete stem followed by known tags
+/// Discover subtitles only.
+pub fn discover(media_path: &Path) -> Vec<Sidecar> {
+    discover_tracks(media_path, true, false).subtitles
+}
+
+/// Scan the media's own directory once. Only a complete stem followed by known tags
 /// is eligible. If a more specific stem exists as a media file, it owns the
 /// sidecar (e.g. `Film.en.mp4` owns `Film.en.srt` beside `Film.mp4`).
-pub fn discover(media_path: &Path) -> Vec<Sidecar> {
+pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidecars {
     if media_path.to_string_lossy().contains("://") {
-        return Vec::new();
+        return Sidecars::default();
+    }
+    let video = media_formats::is_media(media_path) && !media_formats::is_audio(media_path);
+    if !(subtitles || (audio && video)) {
+        return Sidecars::default();
     }
     let Some(stem) = media_path.file_stem().and_then(|value| value.to_str()) else {
-        return Vec::new();
+        return Sidecars::default();
     };
     let Some(parent) = media_path.parent() else {
-        return Vec::new();
+        return Sidecars::default();
     };
     let directory = if parent.as_os_str().is_empty() {
         Path::new(".")
@@ -89,16 +104,19 @@ pub fn discover(media_path: &Path) -> Vec<Sidecar> {
         parent
     };
     let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
+        return Sidecars::default();
     };
     let mut media_stems = HashSet::new();
     let mut folded_media_stems = HashSet::new();
     let mut index_stems = HashSet::new();
     let mut candidates = Vec::new();
+    let mut audio_tracks = Vec::new();
+    let generated = scribe_subtitles::generated_srt_sidecar_path(media_path);
+    let generated_name = generated.as_deref().and_then(Path::file_name);
     for entry in entries.flatten() {
         let path = entry.path();
         let is_media = media_formats::is_media(&path);
-        if !(is_media || is_subtitle(&path))
+        if !(is_media || (subtitles && is_subtitle(&path)))
             || !entry
                 .file_type()
                 .is_ok_and(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
@@ -108,17 +126,45 @@ pub fn discover(media_path: &Path) -> Vec<Sidecar> {
         let Some(candidate_stem) = path.file_stem().and_then(|value| value.to_str()) else {
             continue;
         };
-        if is_media {
+        // A language-tagged audio file can accompany a subtitle with the
+        // same stem. Only another movie should claim both for itself.
+        if video
+            && media_formats::is_audio(&path)
+            && let Some(tags) = stem_suffix(stem, candidate_stem)
+            && let Some((title, language)) = audio_metadata(tags)
+        {
+            if audio {
+                audio_tracks.push((
+                    !tags.is_empty(),
+                    candidate_stem.to_owned(),
+                    Sidecar {
+                        path,
+                        title,
+                        language,
+                    },
+                ));
+            }
+        } else if is_media {
             media_stems.insert(candidate_stem.to_owned());
             folded_media_stems.insert(candidate_stem.to_ascii_lowercase());
-        } else if let Some(tags) = stem_suffix(stem, candidate_stem)
-            && let Some((title, language)) = metadata(tags)
-        {
+        } else if let Some(tags) = stem_suffix(stem, candidate_stem) {
+            // Only the exact generated SRT name identifies Scribe. It is
+            // neither a language nor a general-purpose suffix for other files.
+            let is_generated = generated_name
+                .zip(path.file_name())
+                .is_some_and(|(expected, name)| expected.eq_ignore_ascii_case(name));
+            let (title, language) = if is_generated {
+                ("Scribe".to_owned(), None)
+            } else if let Some(metadata) = metadata(tags) {
+                metadata
+            } else {
+                continue;
+            };
             if extension_is(&path, "idx") {
                 index_stems.insert(candidate_stem.to_owned());
             }
             candidates.push((
-                tags.is_empty(),
+                (is_generated, !tags.is_empty()),
                 candidate_stem.to_owned(),
                 Sidecar {
                     path,
@@ -128,7 +174,7 @@ pub fn discover(media_path: &Path) -> Vec<Sidecar> {
             ));
         }
     }
-    candidates.retain(|(_, candidate, sidecar)| {
+    let belongs_to_movie = |candidate: &str| {
         let folded = candidate.to_ascii_lowercase();
         let more_specific = folded
             .match_indices('.')
@@ -139,16 +185,38 @@ pub fn discover(media_path: &Path) -> Vec<Sidecar> {
             && candidate
                 .get(..stem.len())
                 .is_some_and(|prefix| media_stems.contains(prefix));
+        !(more_specific || case_matches_another_stem)
+    };
+    candidates.retain(|(_, candidate, sidecar)| {
         let has_vobsub_index =
             extension_is(&sidecar.path, "sub") && index_stems.contains(candidate);
-        !(more_specific || case_matches_another_stem || has_vobsub_index)
+        !has_vobsub_index && belongs_to_movie(candidate)
     });
-    // Keep the untagged track first for libmpv's default tie-break.
-    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.path.cmp(&b.2.path)));
-    candidates
-        .into_iter()
-        .map(|(_, _, sidecar)| sidecar)
-        .collect()
+    audio_tracks.retain(|(_, candidate, _)| belongs_to_movie(candidate));
+    // Keep the untagged track first for libmpv's default tie-break. Append
+    // generated subtitles last so existing sidecars keep their track IDs.
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
+    audio_tracks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
+    Sidecars {
+        subtitles: candidates
+            .into_iter()
+            .map(|(_, _, sidecar)| sidecar)
+            .collect(),
+        audio: audio_tracks
+            .into_iter()
+            .map(|(_, _, sidecar)| sidecar)
+            .collect(),
+    }
+}
+
+fn audio_metadata(tags: &str) -> Option<(String, Option<Language>)> {
+    if tags.is_empty() {
+        return Some(("External audio".to_owned(), None));
+    }
+    // Only a single recognized language. Reject editions, episode numbers,
+    // karaoke stems and subtitle-only flags.
+    let language = Language::from_tag(&tags.to_lowercase())?;
+    Some((language.name.to_owned(), Some(language)))
 }
 
 fn is_subtitle(path: &Path) -> bool {
@@ -229,6 +297,106 @@ mod tests {
     use super::*;
 
     const MOVIE: &str = "A Serious Man (2009) {tmdb-12573}";
+
+    #[test]
+    fn video_audio_sidecars_share_language_tags_with_subtitles_and_respect_other_movies() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("Film.mp4");
+        for name in [
+            "Film.mp4",
+            "Film.mka",
+            "Film.ru.m4a",
+            "Film.ru.srt",
+            "Film[ENG].AC3",
+            "Film.he.mkv",
+            "Film.he.mp3",
+            "Film.he.srt",
+            "Film.2.ru.m4a",
+            "Film.ru.forced.aac",
+            "Film.instrumental.wav",
+            "Film.vocals.wav",
+            "Film.scribe.srt",
+            "Film2.fr.dts",
+        ] {
+            fs::write(root.path().join(name), "").unwrap();
+        }
+        fs::create_dir(root.path().join("Film.de.ogg")).unwrap();
+
+        let tracks = discover_tracks(&media, true, true);
+        let names = |tracks: &[Sidecar]| tracks.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&tracks.audio),
+            ["External audio", "Russian", "English"]
+        );
+        assert_eq!(tracks.audio[1].path, media.with_extension("ru.m4a"));
+        assert_eq!(tracks.audio[1].language.unwrap().code(""), "ru");
+        assert_eq!(tracks.audio[1].language.unwrap().code("rus,en"), "rus");
+        assert_eq!(names(&tracks.subtitles), ["Russian", "Scribe"]);
+        assert_eq!(names(&discover(&media)), ["Russian", "Scribe"]);
+
+        let dubbed = discover_tracks(&media.with_extension("he.mkv"), false, true);
+        assert_eq!(dubbed.audio.len(), 1);
+        assert_eq!(dubbed.audio[0].path, media.with_extension("he.mp3"));
+        assert!(dubbed.subtitles.is_empty());
+    }
+
+    #[test]
+    fn audio_sidecars_are_only_for_local_videos() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Song.ru.m4a"), "").unwrap();
+        for name in ["Song.mp3", "Song.m3u", "Song.jpg"] {
+            let media = root.path().join(name);
+            fs::write(&media, "").unwrap();
+            assert!(discover_tracks(&media, true, true).audio.is_empty());
+        }
+        let url = format!("https://{}/Song.mp4", root.path().display());
+        assert!(
+            discover_tracks(Path::new(&url), true, true)
+                .audio
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rediscovers_the_generated_srt_once_alongside_the_untouched_original() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("Movie.mkv");
+        let original = media.with_extension("srt");
+        let tagged = media.with_extension("zh.srt");
+        let generated = scribe_subtitles::generated_srt_sidecar_path(&media).unwrap();
+        assert_eq!(generated, root.path().join("Movie.scribe.srt"));
+        let original_bytes = b"1\r\n00:00:01,000 --> 00:00:02,000\r\nOriginal\r\n";
+        fs::write(&media, "").unwrap();
+        fs::write(&original, original_bytes).unwrap();
+        fs::write(&tagged, "").unwrap();
+        fs::write(&generated, "1\n00:00:01,000 --> 00:00:02,000\nGenerated\n").unwrap();
+        for suffix in [
+            "unknown.srt",
+            "scribe.vtt",
+            "scribe.extra.srt",
+            "scribes.srt",
+        ] {
+            fs::write(media.with_extension(suffix), "").unwrap();
+        }
+
+        for _ in 0..2 {
+            let found = discover(&media);
+            assert_eq!(found.len(), 3, "{found:?}");
+            assert_eq!(found[0].path, original);
+            assert_eq!(found[1].path, tagged);
+            assert_eq!(found[2].path, generated);
+            assert_eq!(found[2].title, "Scribe");
+            assert!(found[2].language.is_none());
+            assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        }
+
+        // A real sibling with the more specific stem still owns its sidecar.
+        fs::write(media.with_extension("scribe.mkv"), "").unwrap();
+        let found = discover(&media);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path, original);
+        assert_eq!(found[1].path, tagged);
+    }
 
     #[test]
     fn discovers_all_three_subtitles_beside_a_serious_man() {

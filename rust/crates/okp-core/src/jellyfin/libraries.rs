@@ -1,0 +1,405 @@
+//! User views are ordered, account-scoped navigation grants. A shell can ask
+//! for one page under an issued folder, never for an arbitrary server item.
+use super::{Catalogue, Failure, PAGE_SIZE, Server, Shelf, Visibility, discover, field, viewing};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+const MAX_FOLDERS: usize = 65_536;
+
+#[derive(Clone, Copy)]
+struct Folder {
+    virtual_parent: bool,
+    music: bool,
+    next: Option<(u32, bool)>,
+}
+
+#[derive(Default)]
+pub(super) struct Libraries {
+    folders: HashMap<(Uuid, Uuid), Folder>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Page {
+    root: Uuid,
+    parent: Uuid,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    music: bool,
+}
+
+fn id(row: &Value) -> Option<Uuid> {
+    Uuid::parse_str(row["Id"].as_str()?)
+        .ok()
+        .filter(|v| !v.is_nil())
+}
+
+fn virtual_folder(row: &Value) -> bool {
+    row["LocationType"] == "Virtual"
+        || matches!(
+            row["Type"].as_str(),
+            Some("UserView" | "Playlist" | "BoxSet" | "MusicArtist" | "Genre" | "MusicGenre")
+        )
+        || matches!(
+            row["CollectionType"].as_str(),
+            Some("boxsets" | "playlists" | "folders")
+        )
+}
+
+fn folder(row: &Value) -> bool {
+    row["IsFolder"] == true
+        || matches!(
+            row["Type"].as_str(),
+            Some(
+                "Folder"
+                    | "Series"
+                    | "Season"
+                    | "MusicAlbum"
+                    | "MusicArtist"
+                    | "Playlist"
+                    | "BoxSet"
+                    | "CollectionFolder"
+                    | "UserView"
+                    | "PhotoAlbum"
+                    | "Genre"
+                    | "MusicGenre"
+            )
+        )
+}
+
+pub(super) fn track_order(track: &Value) -> (u64, u64) {
+    // Keep Jellyfin's tie order, including distinct songs numbered 0/0.
+    (
+        track["disc"].as_u64().unwrap_or(1),
+        track["number"].as_u64().unwrap_or(0),
+    )
+}
+
+fn entry(row: &Value, is_folder: bool) -> Option<Value> {
+    let mut node = json!({
+        "id":id(row)?.simple().to_string(), "title":field(row,"Name").ok()?,
+        "kind":row["Type"].as_str().unwrap_or("Folder"), "folder":is_folder,
+        "collection":row["CollectionType"].as_str(),
+    });
+    if matches!(
+        row["Type"].as_str(),
+        Some("Audio" | "MusicAlbum" | "AudioBook")
+    ) {
+        let mut artists = row["Artists"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(16)
+            .collect::<Vec<_>>();
+        if artists.is_empty() || row["Type"] == "MusicAlbum" {
+            let names = row["AlbumArtists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|artist| artist["Name"].as_str())
+                .take(16)
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                artists = names;
+            } else if let Ok(artist) = field(row, "AlbumArtist") {
+                artists = vec![artist];
+            }
+        }
+        node["artists"] = json!(artists);
+        node["year"] = row["ProductionYear"]
+            .as_u64()
+            .filter(|y| (1..=9999).contains(y))
+            .into();
+        node["disc"] = row["ParentIndexNumber"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .into();
+        node["number"] = row["IndexNumber"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .into();
+        node["duration"] = row["RunTimeTicks"]
+            .as_u64()
+            .map(|n| n as f64 / 10_000_000.0)
+            .into();
+    }
+    Some(node)
+}
+
+impl Libraries {
+    pub(super) fn load(&mut self, visibility: &Visibility) -> Value {
+        self.folders.clear();
+        let mut roots = Vec::new();
+        for row in visibility.roots() {
+            let (Some(root), Some(node)) = (id(row), entry(row, true)) else {
+                continue;
+            };
+            let key = (root, root);
+            if self.folders.contains_key(&key) {
+                continue;
+            }
+            self.folders.insert(
+                key,
+                Folder {
+                    virtual_parent: !visibility.physical_root(row),
+                    music: row["CollectionType"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("music")),
+                    next: None,
+                },
+            );
+            roots.push(node);
+        }
+        Value::Array(roots)
+    }
+
+    pub(super) fn children(
+        &mut self,
+        server: &Server,
+        visibility: &Visibility,
+        viewing: &viewing::Viewing,
+        catalogue: &mut Catalogue,
+        Page {
+            root,
+            parent,
+            offset,
+            music,
+        }: Page,
+    ) -> Result<Value, Failure> {
+        let key = (root, parent);
+        let scope = *self.folders.get(&key).ok_or(Failure::InvalidRequest)?;
+        if !visibility.not_denied(parent)
+            || (offset != 0 && Some((offset, music)) != scope.next)
+            || (music && !scope.music)
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let albums = music && root == parent;
+        let songs = music && root != parent;
+        let parent_id = parent.simple().to_string();
+        let start = offset.to_string();
+        let limit = PAGE_SIZE.to_string();
+        let mut query = vec![
+            ("parentId", parent_id.as_str()),
+            ("recursive", if music { "true" } else { "false" }),
+            ("collapseBoxSetItems", "false"),
+            ("startIndex", start.as_str()),
+            ("limit", limit.as_str()),
+            ("enableTotalRecordCount", "true"),
+            (
+                "enableUserData",
+                if viewing.private || music {
+                    "false"
+                } else {
+                    "true"
+                },
+            ),
+            (
+                "fields",
+                if music {
+                    "Genres,Tags,CustomRating,ParentId"
+                } else {
+                    "Overview,Genres,MediaSourceCount,Tags,CustomRating,ParentId,ProviderIds"
+                },
+            ),
+        ];
+        let kind = if albums { "MusicAlbum" } else { "Audio" };
+        if music {
+            query.extend([
+                ("includeItemTypes", kind),
+                (
+                    "sortBy",
+                    if albums {
+                        "SortName"
+                    } else {
+                        "ParentIndexNumber,IndexNumber,SortName"
+                    },
+                ),
+                ("sortOrder", "Ascending"),
+            ]);
+        }
+        let page = server.get("/Items", &query);
+        let page = match page {
+            Err(Failure::Denied) => {
+                // Retire the navigation grants even if a later request reaches
+                // the core before the shell has removed the now-inaccessible rows.
+                self.folders.clear();
+                catalogue.forget_children();
+                return Ok(json!({"accessDenied":true,"error":Failure::Denied.message()}));
+            }
+            other => other?,
+        };
+        let rows = page["Items"]
+            .as_array()
+            .filter(|rows| rows.len() <= PAGE_SIZE)
+            .ok_or(Failure::InvalidReply)?;
+        let end = offset
+            .checked_add(rows.len() as u32)
+            .ok_or(Failure::InvalidReply)?;
+        let total = page["TotalRecordCount"]
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64 && *n >= u64::from(end))
+            .ok_or(Failure::InvalidReply)?;
+        if page
+            .get("StartIndex")
+            .is_some_and(|v| v.as_u64() != Some(u64::from(offset)))
+            || (rows.is_empty() && u64::from(end) < total)
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let next = (u64::from(end) < total).then_some(end);
+        // A CollectionFolder exposes the children of one or more storage
+        // directories. Their display ParentId can be the physical directory,
+        // not the user view. A different known library is never such an alias.
+        let display_parent = |row: &Value| {
+            row["ParentId"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+        };
+        let in_scope = |row: &Value| {
+            // The virtual Folders view can repeat entire /UserViews roots.
+            // They have their own grants, not ancestry under this directory.
+            // Probing a root as a child would cache a denial against its ID.
+            if id(row).is_some_and(|item| self.folders.contains_key(&(item, item))) {
+                return false;
+            }
+            if music
+                && (row["Type"] != kind
+                    || display_parent(row)
+                        .is_some_and(|p| p != root && self.folders.contains_key(&(p, p))))
+            {
+                return false;
+            }
+            if songs {
+                if folder(row) {
+                    return false;
+                }
+                // A multi-disc release can have storage folders between the
+                // album and its tracks. A conflicting AlbumId is never valid.
+                if !row["AlbumId"].is_null() {
+                    return row["AlbumId"]
+                        .as_str()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        == Some(parent);
+                }
+            }
+            scope.virtual_parent
+                || row["ParentId"].is_null()
+                || display_parent(row).is_some_and(|p| {
+                    p == parent
+                        || (parent == root
+                            && !self.folders.contains_key(&(p, p))
+                            && visibility.not_denied(p))
+                })
+        };
+        let needs_proof = |row: &Value| {
+            visibility.restricted()
+                && (scope.virtual_parent
+                    || row["LocationType"] == "Virtual"
+                    || display_parent(row) != Some(parent))
+        };
+        // A virtual album inside a physical Music library can span different
+        // storage folders, but does not turn its library into an aggregate.
+        let aggregate =
+            scope.virtual_parent && (!music || self.folders[&(root, root)].virtual_parent);
+        visibility.prepare_rows(
+            server,
+            rows.iter().filter(|row| {
+                in_scope(row)
+                    && needs_proof(row)
+                    && id(row).is_some_and(|child| child != parent && child != root)
+            }),
+        )?;
+        let mut entries = Vec::new();
+        let mut catalogue_rows = Vec::new();
+        let mut grants = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let Some(child) = id(row) else { continue };
+            if child == parent
+                || child == root
+                || !visibility.permits_child(row)
+                || !in_scope(row)
+                || (needs_proof(row)
+                    && !visibility
+                        .proven_root(child)
+                        .is_some_and(|matched| matched == root || aggregate))
+                || !seen.insert(child)
+            {
+                continue;
+            }
+            let is_folder = folder(row);
+            let Some(mut node) = entry(row, is_folder) else {
+                continue;
+            };
+            if is_folder {
+                super::posters::project_artwork(row, &mut node);
+                if !music && node["artwork"] == true {
+                    catalogue_rows.push(node.clone());
+                }
+                grants.push((
+                    (root, child),
+                    Folder {
+                        virtual_parent: scope.virtual_parent || virtual_folder(row),
+                        music: albums,
+                        next: None,
+                    },
+                ));
+            } else if !music && node["kind"] == "Photo" {
+                super::posters::project_artwork(row, &mut node);
+                if node["artwork"] == true {
+                    catalogue_rows.push(node.clone());
+                }
+            } else if let Some(video) = discover::project(row, true) {
+                let mut reply = json!({"items":[video]});
+                viewing.redact(&mut reply);
+                node["video"] = reply["items"][0].take();
+                catalogue_rows.push(node["video"].clone());
+                if !scope.virtual_parent {
+                    visibility.remember_child(row, root);
+                }
+            }
+            entries.push(node);
+        }
+        if self.folders.len() + grants.len() > MAX_FOLDERS {
+            return Err(Failure::InvalidReply);
+        }
+        if songs {
+            entries.sort_by_key(track_order);
+        }
+        if music {
+            catalogue.update(
+                Shelf::Music(root, parent, offset),
+                json!({"items":entries, "nextOffset":next}),
+                viewing,
+            )?;
+        } else {
+            catalogue.update(
+                Shelf::Children(root, parent, offset),
+                json!({"items":catalogue_rows}),
+                viewing,
+            )?;
+        }
+        for (key, grant) in grants {
+            self.folders
+                .entry(key)
+                .and_modify(|old| {
+                    old.music |= grant.music;
+                    old.virtual_parent |= grant.virtual_parent;
+                })
+                .or_insert(grant);
+        }
+        self.folders.insert(
+            key,
+            Folder {
+                next: next.map(|n| (n, music)),
+                ..scope
+            },
+        );
+        Ok(json!({"entries":entries, "nextOffset":next}))
+    }
+}

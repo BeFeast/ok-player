@@ -1,0 +1,340 @@
+//! Arm reporting only for a fresh, single-original Direct Play. A sample
+//! supplies playback facts and a one-use stream reference, never a target
+//! user, item or edition. There is no replay queue for stale network writes.
+use super::{
+    Failure, ReportCancellation, Server, Viewing,
+    store::{self, Mark},
+    timestamp, uuid,
+};
+use crate::jellyfin::direct::options::revision;
+use crate::local_catalog::identity::VerifiedFile;
+use crate::watch_activity::PreviewGuard;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::jellyfin) struct Sample {
+    stream: String,
+    position: f64,
+    duration: f64,
+    playing: bool,
+    finished: bool,
+    stopped: bool,
+}
+
+pub(super) struct CopyProof {
+    file: VerifiedFile,
+    revision: String,
+}
+
+pub(super) struct Playback {
+    stream: String,
+    item: Uuid,
+    source: String,
+    revision: String,
+    ticks: Option<u64>,
+    baseline: Option<Value>,
+    local: Option<VerifiedFile>,
+    pub(super) sync: bool,
+    report_generation: u64,
+    guard: PreviewGuard,
+    main: f64,
+    last_save: Option<Instant>,
+    was_playing: bool,
+    observed_playing: bool,
+}
+
+pub(in crate::jellyfin) struct Original<'a> {
+    pub(in crate::jellyfin) item: Uuid,
+    pub(in crate::jellyfin) row: &'a Value,
+    pub(in crate::jellyfin) source: &'a Value,
+    pub(in crate::jellyfin) multiple: bool,
+    pub(in crate::jellyfin) length: u64,
+}
+
+fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
+    let data = server.get(&format!("/UserItems/{}/UserData", item.simple()), &[])?;
+    if uuid(&data, "ItemId") != Some(item)
+        || !data["PlaybackPositionTicks"].is_u64()
+        || !data["Played"].is_boolean()
+        || (!data["LastPlayedDate"].is_null() && timestamp(&data["LastPlayedDate"]).is_none())
+    {
+        return Err(Failure::InvalidReply);
+    }
+    Ok(json!({
+        "position":data["PlaybackPositionTicks"],
+        "played":data["Played"],
+        "date":data["LastPlayedDate"],
+        "count":data["PlayCount"],
+    }))
+}
+
+impl Viewing {
+    pub(in crate::jellyfin) fn open(
+        &mut self,
+        server: &Server,
+        original: Original<'_>,
+        reply: &mut Value,
+    ) -> Result<(), Failure> {
+        if self.private {
+            reply["canResume"] = false.into();
+            return Ok(());
+        }
+        let Some(profile) = self.profile.as_ref() else {
+            return Ok(());
+        };
+        let Original {
+            item,
+            row,
+            source,
+            multiple,
+            length,
+        } = original;
+        let revision = revision(source, multiple);
+        let report_generation = self.reports.generation();
+        let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
+        let baseline = if profile.sync_enabled()
+            && (reply["canReport"].is_null() || reply["canReport"] == true)
+            && !multiple
+            && ticks.is_some()
+            && source["Size"].as_u64() == Some(length)
+        {
+            match stamp(server, item) {
+                Ok(data) => Some(data),
+                Err(Failure::Expired) => return Err(Failure::Expired),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let local = profile.edition(item, &revision);
+        // UserData belongs to the item. After an edition change it cannot
+        // establish a point or authorise a report for the new timeline.
+        let same_original = !multiple
+            && row["multiple"] != true
+            && profile
+                .latest(item)
+                .is_none_or(|mark| mark.revision == revision)
+            && (!row["device"].is_string() || local.is_some());
+        let baseline = baseline.filter(|_| same_original);
+        let raw_date = baseline
+            .as_ref()
+            .and_then(|d| timestamp(&d["date"]))
+            .or_else(|| row["lastPlayed"].as_u64())
+            .unwrap_or(0);
+        // The device describes the cached row. A TV may have advanced this
+        // same original since History was opened on the Mac.
+        let mut main = if let Some(stamp) = &baseline {
+            stamp["position"].as_u64().unwrap_or(0) as f64 / 10_000_000.0
+        } else if same_original && !row["device"].is_string() {
+            row["position"].as_f64().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if let Some(mark) = local.filter(|mark| !same_original || mark.when >= raw_date) {
+            main = if mark.finished { 0.0 } else { mark.position };
+            reply["previewFrom"] = mark.preview.into();
+        }
+        if ticks.is_some_and(|n| main >= n as f64 / 10_000_000.0) {
+            main = 0.0;
+        }
+        reply["resumeAt"] = main.into();
+        self.active.push(Playback {
+            stream: super::field(reply, "stream")?.to_owned(),
+            item,
+            source: super::field(source, "Id")?.to_owned(),
+            revision,
+            ticks,
+            sync: baseline.is_some(),
+            report_generation,
+            local: None,
+            baseline,
+            guard: PreviewGuard::new((main > 0.0).then_some(main)),
+            main,
+            last_save: None,
+            was_playing: false,
+            observed_playing: false,
+        });
+        // Keep an existing reader until the new handoff is actually consumed.
+        if self.active.len() > 3 {
+            self.active.remove(0);
+        }
+        Ok(())
+    }
+
+    pub(in crate::jellyfin) fn bind_local(
+        &mut self,
+        stream: &str,
+        proof: VerifiedFile,
+        report: bool,
+    ) -> Result<(), Failure> {
+        let playback = self
+            .active
+            .iter_mut()
+            .find(|p| p.stream == stream && p.stream.starts_with("okpverified://"))
+            .ok_or(Failure::InvalidRequest)?;
+        self.copies.insert(
+            playback.item,
+            CopyProof {
+                file: proof.clone(),
+                revision: playback.revision.clone(),
+            },
+        );
+        playback.local = Some(proof);
+        playback.sync &= report;
+        Ok(())
+    }
+
+    /// A matching title or an old item-level server bookmark never licenses
+    /// fallback. Only the specific local mark bound to this comparison does.
+    pub(in crate::jellyfin) fn copy_fallback(&self, row: &Value) -> Option<Value> {
+        let id = uuid(row, "id")?;
+        let profile = self.profile.as_ref()?;
+        let mark = profile.latest(id)?;
+        let proof = self.copies.get(&id)?;
+        if self.private
+            || row["multiple"] == true
+            || mark.revision != proof.revision
+            || row["lastPlayed"].as_u64() != Some(mark.when)
+            || row["device"] != "Mac"
+            || !proof.file.unchanged()
+        {
+            return None;
+        }
+        Some(
+            json!({"verifiedPath": proof.file.path().to_str()?, "resumeAt":mark.position,"previewFrom":mark.preview}),
+        )
+    }
+
+    pub(in crate::jellyfin) fn observe(
+        &mut self,
+        server: &Server,
+        sample: Sample,
+    ) -> Result<Value, Failure> {
+        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        let index = self
+            .active
+            .iter()
+            .position(|p| p.stream == sample.stream)
+            .ok_or(Failure::InvalidRequest)?;
+        if !(sample.duration > 0.0
+            && sample.position >= 0.0
+            && sample.position <= sample.duration + 1.0)
+            || (sample.finished && !sample.stopped)
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut playback = self.active.remove(index);
+        if playback
+            .local
+            .as_ref()
+            .is_some_and(|file| !file.unchanged())
+            || (playback.stream.starts_with("okpverified://") && playback.local.is_none())
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let now = Instant::now();
+        playback.guard.observe(now, sample.position, sample.playing);
+        let paused = playback.was_playing && !sample.playing;
+        playback.was_playing = sample.playing;
+        playback.observed_playing |= sample.playing;
+        let save = playback.observed_playing
+            && (sample.stopped
+                || paused
+                || (playback.main == 0.0 && sample.position > 0.0)
+                || playback
+                    .last_save
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
+        let mut reply = json!({});
+        if save {
+            let protected = !sample.finished && playback.guard.protects(sample.position);
+            let position = if sample.finished {
+                0.0
+            } else if protected {
+                playback.main
+            } else {
+                sample.position.min(sample.duration)
+            };
+            if position > sample.duration {
+                return Err(Failure::InvalidRequest);
+            }
+            if !protected {
+                playback.guard = PreviewGuard::new(Some(position));
+            }
+            playback.main = position;
+            playback.last_save = Some(now);
+            profile.record(Mark {
+                item: playback.item,
+                revision: playback.revision.clone(),
+                when: store::now(),
+                position,
+                duration: sample.duration,
+                finished: sample.finished,
+                preview: protected.then_some(sample.position),
+            })?;
+            reply["saved"] = true.into();
+            if sample.stopped
+                && playback.sync
+                && profile.sync_enabled()
+                && !protected
+                && (position > 0.0 || sample.finished)
+                && playback.report_generation == self.reports.generation()
+                && let Some(reported) = playback.report(server, &sample, &self.reports)?
+            {
+                reply["reported"] = reported.into();
+            }
+        }
+        if !sample.stopped {
+            self.active.push(playback);
+        }
+        Ok(reply)
+    }
+}
+
+impl Playback {
+    fn report(
+        &self,
+        server: &Server,
+        sample: &Sample,
+        reports: &ReportCancellation,
+    ) -> Result<Option<bool>, Failure> {
+        let Some(duration) = self.ticks else {
+            return Ok(Some(false));
+        };
+        if (duration as f64 / 10_000_000.0 - sample.duration).abs() > 2.0 {
+            return Ok(Some(false));
+        }
+        let info = server.get(&format!("/Items/{}/PlaybackInfo", self.item.simple()), &[])?;
+        if self.report_generation != reports.generation() {
+            return Ok(None);
+        }
+        let Some([current]) = info["MediaSources"].as_array().map(Vec::as_slice) else {
+            return Ok(Some(false));
+        };
+        if revision(current, false) != self.revision
+            || self.baseline.as_ref() != Some(&stamp(server, self.item)?)
+            || self.local.as_ref().is_some_and(|file| !file.unchanged())
+        {
+            return Ok(Some(false));
+        }
+        let position = if sample.finished {
+            duration
+        } else {
+            (sample.position * 10_000_000.0) as u64
+        };
+        let payload = json!({
+            "ItemId":self.item.simple().to_string(), "MediaSourceId":self.source,
+            "PositionTicks":position.min(duration), "Failed":false,
+        });
+        // Revocation can arrive during either blocking read. A cancelled
+        // report is silent, unlike a conflicting edition or remote point.
+        if self.report_generation != reports.generation() {
+            return Ok(None);
+        }
+        server.post("/Sessions/Playing/Stopped", Some(payload))?;
+        Ok(Some(true))
+    }
+}

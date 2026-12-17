@@ -693,6 +693,8 @@ fn stage_view_highlights_active_word_falls_back_to_line_and_preserves_sidecar_pr
         detail: None,
         lines: Vec::new(),
         active_index: None,
+        stage: Vec::new(),
+        practice: None,
         lookup_in_flight: false,
         can_lookup_online: true,
         private_session: false,
