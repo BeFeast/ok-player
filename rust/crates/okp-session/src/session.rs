@@ -4052,24 +4052,35 @@ impl State {
             Some(PlaylistItem::Url(url)) => Some(url.clone()),
             _ => None,
         };
-        // Saving a YouTube replay starts a second independent download. Let
-        // playback build a small lead first. Keep polling existing transfers
-        // and preserve a candidate across startup, a stall or a seek.
-        let yielding_to_player = !self.resolved_is_live
-            && self
-                .replay_cache
-                .armed_url()
-                .is_some_and(okp_core::youtube_open::is_youtube_url)
+        // Admission consumes the candidate. Use the playing URL so an active
+        // background transfer also yields when the demuxer runs out of data.
+        let youtube_vod = !self.resolved_is_live
+            && self.replay_engine_path.is_none()
+            && current_url
+                .as_deref()
+                .is_some_and(okp_core::youtube_open::is_youtube_url);
+        let low_cache = |threshold| {
+            observation.playback.cache_duration.is_some_and(|ahead| {
+                let remaining =
+                    snapshot.duration.unwrap_or(f64::INFINITY) - snapshot.time_pos.unwrap_or(0.0);
+                ahead < threshold && ahead + 0.25 < remaining
+            })
+        };
+        let yielding_to_player = youtube_vod
             && (self
                 .last_seek_at
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
                 || observation.waiting_for_playback
                 || observation.buffering
-                || observation.playback.cache_duration.is_some_and(|ahead| {
-                    let remaining = snapshot.duration.unwrap_or(f64::INFINITY)
-                        - snapshot.time_pos.unwrap_or(0.0);
-                    ahead < 5.0 && ahead + 0.25 < remaining
-                }));
+                || low_cache(5.0));
+        // Keep healthy transfers, manual pauses and a fully buffered tail.
+        // Do not re-arm the download on refill: the next Open can offer it.
+        if youtube_vod
+            && self.machine.machine().status() == PlaybackStatus::Playing
+            && (observation.buffering || (!observation.waiting_for_playback && low_cache(1.0)))
+        {
+            self.replay_cache.yield_to_playback();
+        }
         let playing = self.machine.machine().status() == PlaybackStatus::Playing
             && !yielding_to_player
             && !self.end_failed
@@ -10455,6 +10466,87 @@ exit 2
             }));
             assert!(!cached_path.exists());
             assert_eq!(replay_query(&session).entry_count, 0);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_active_youtube_replay_yields_once_when_playback_runs_short() {
+            use std::os::unix::fs::PermissionsExt;
+
+            for buffering in [false, true] {
+                let root = TestDir::new();
+                let tool = root.path().join("mock-download");
+                let started = root.path().join("mock-download.started");
+                fs::write(
+                    &tool,
+                    r#"#!/bin/sh
+case " $* " in
+    *" --dump-single-json "*)
+        echo '{"id":"vod","title":"Test","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
+        ;;
+    *" --paths "*)
+        echo started >> "$0.started"
+        exec sleep 30
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+                let (engine, handle) = make_fake_engine();
+                let session = Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    None,
+                    Some(root.path().join("cache")),
+                );
+                use_yt_dlp(&session, Some(&tool));
+                let url = "https://www.youtube.com/watch?v=okvod12345";
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| !lock(&handle.resolved_opens).is_empty()));
+                handle.publish(|obs| obs.playback.cache_duration = Some(10.0), vec![]);
+                play_loaded(&handle, 1);
+                assert!(wait_for(|| started.exists()));
+                assert_eq!(
+                    replay_query(&session).status,
+                    ReplayCacheStatusKind::Downloading
+                );
+                // Both a real cache pause and an impending underrun must free
+                // the network without pausing or reopening the foreground video.
+                handle.publish(
+                    |obs| {
+                        obs.playback.time_pos = Some(4.0);
+                        obs.playback.cache_duration = (!buffering).then_some(0.5);
+                        obs.buffering = buffering;
+                    },
+                    vec![],
+                );
+                assert!(wait_for(|| {
+                    replay_query(&session).status == ReplayCacheStatusKind::Idle
+                }));
+                handle.publish(
+                    |obs| {
+                        obs.playback.cache_duration = Some(8.0);
+                        obs.buffering = false;
+                    },
+                    vec![],
+                );
+                assert_eq!(replay_query(&session).status, ReplayCacheStatusKind::Idle);
+                assert_eq!(replay_query(&session).entry_count, 0);
+                assert_eq!(fs::read_to_string(started).unwrap(), "started\n");
+                assert_eq!(session.snapshot().status, Status::Playing);
+                assert_eq!(lock(&handle.resolved_opens).len(), 1);
+                assert!(
+                    !handle.forwarded().iter().any(|cmd| matches!(
+                        cmd,
+                        Command::SetPaused { .. } | Command::TogglePause {}
+                    ))
+                );
+            }
         }
 
         #[test]

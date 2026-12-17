@@ -178,6 +178,7 @@ struct ActiveReplayDownload {
     staging: ReplayCacheStaging,
     control: Arc<DownloadControl>,
     worker: Option<JoinHandle<()>>,
+    yielded: bool,
 }
 
 /// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
@@ -538,6 +539,16 @@ impl SessionReplayCache {
             }
         }
         self.last_notice = Some("Cached replay unavailable — streaming instead".to_owned());
+    }
+
+    /// Relinquish bandwidth without waiting for the worker on the session
+    /// thread. A user's explicit cancel retains its normal notification.
+    pub(crate) fn yield_to_playback(&mut self) {
+        if let Some(active) = self.active.as_mut()
+            && active.control.cancel()
+        {
+            active.yielded = true;
+        }
     }
 
     /// Cancel an active background download, returning true if one was running.
@@ -965,6 +976,7 @@ impl SessionReplayCache {
                     staging,
                     control,
                     worker: Some(worker),
+                    yielded: false,
                 });
                 self.candidate = None;
                 self.status = InternalStatus::Downloading { percent: None };
@@ -1045,8 +1057,13 @@ impl SessionReplayCache {
                         MediaDownloadOutcome::Cancelled => {
                             self.abandon(active.staging);
                             self.status = InternalStatus::Idle;
-                            self.last_notice = Some("Replay download canceled".to_owned());
-                            notices.push("Replay download canceled".to_owned());
+                            if active.yielded {
+                                self.last_notice =
+                                    Some("Replay skipped to protect playback".into());
+                            } else {
+                                self.last_notice = Some("Replay download canceled".to_owned());
+                                notices.push("Replay download canceled".to_owned());
+                            }
                         }
                         MediaDownloadOutcome::Rejected(reason) => {
                             self.abandon(active.staging);
@@ -1258,6 +1275,7 @@ mod tests {
             staging: previous,
             control: Arc::new(DownloadControl::default()),
             worker: None,
+            yielded: false,
         });
         cache.source_changed();
         cache.offer_stream(url.into(), 7, None);
