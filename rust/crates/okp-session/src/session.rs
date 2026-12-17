@@ -214,8 +214,12 @@ struct State {
     replay_cache_pin: Option<ReplayCachePin>,
     /// Deferred streaming fallback when libmpv rejects a cached local replay file.
     pending_replay_fallback: Option<String>,
-    /// Deferred fresh resolve when libmpv cannot play a page's kept stream.
+    /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
+    /// An automatic replacement gets no further attempts on this open.
+    stream_recovery_used: bool,
+    /// The pump can clear time-pos and duration before delivering EndFile.
+    last_vod_position: Option<f64>,
     /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
     last_seek_at: Option<Instant>,
     /// Monotonic counter incremented on every accepted Open or Close.
@@ -598,6 +602,8 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 pending_stream_retry: None,
+                stream_recovery_used: false,
+                last_vod_position: None,
                 last_seek_at: None,
                 source_generation: 0,
                 video_click: ClickArbiter::new(),
@@ -3561,6 +3567,8 @@ impl State {
         self.resolved_resume_from = None;
         self.pending_guest_resume = None;
         self.resolved_is_live = false;
+        self.stream_recovery_used = false;
+        self.last_vod_position = None;
         self.last_seek_at = None;
     }
 
@@ -4141,6 +4149,7 @@ impl State {
         let resume_from = snapshot
             .time_pos
             .filter(|position| *position > 1.0)
+            .or(self.last_vod_position)
             .or(self.resolved_resume_from);
         let command = Command::Open {
             source: MediaSource {
@@ -4153,6 +4162,7 @@ impl State {
             subtitle_track: None,
         };
         let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic, None);
+        self.stream_recovery_used = true;
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -4834,6 +4844,7 @@ impl State {
         match (outcome, engine_result) {
             (CommandOutcome::Accepted { request_id }, Ok(())) => {
                 if matches!(*command, Command::Seek { .. }) {
+                    self.last_vod_position = None;
                     self.last_seek_at = Some(Instant::now());
                     self.seek_generation = self.seek_generation.wrapping_add(1);
                 }
@@ -5174,6 +5185,29 @@ impl State {
         }
     }
 
+    /// mpv can report a clean EOF when a network response runs out of bytes.
+    /// Compare the pump's final duration with the last position *before*
+    /// unloading. A seek to the end can leave that position stale.
+    fn interrupted_youtube_vod(&self, last_duration: Option<f64>) -> bool {
+        let snapshot = self.machine.machine().snapshot();
+        snapshot.status == PlaybackStatus::Playing
+            && !self.resolved_is_live
+            && !self.history.awaiting_play()
+            && self.resolved_engine_url.is_some()
+            && self.replay_engine_path.is_none()
+            && matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(url))
+                if okp_core::youtube_open::is_youtube_url(url))
+            && self
+                .last_seek_at
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+            && self
+                .last_vod_position
+                .zip(last_duration)
+                .is_some_and(|(at, duration)| {
+                    at > 1.0 && duration.is_finite() && at + 5.0 < duration
+                })
+    }
+
     /// Fold one engine event in. Returns whether it was the current file
     /// finishing its load.
     fn reconcile_event(&mut self, event: EntryEvent, observation: &Observation) -> bool {
@@ -5203,9 +5237,9 @@ impl State {
                 reason,
                 diagnostic_messages,
                 path,
-                ..
+                last_duration,
             } => {
-                let error = endfile_error(reason, &diagnostic_messages);
+                let mut error = endfile_error(reason, &diagnostic_messages);
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
                 okp_core::open_trace::mark(&format!(
@@ -5214,6 +5248,13 @@ impl State {
                 ));
                 if !current {
                     return false;
+                }
+                let interrupted = reason == EndFileReason::Eof
+                    && error.is_none()
+                    && self.interrupted_youtube_vod(last_duration);
+                if interrupted {
+                    okp_core::open_trace::mark("youtube premature eof");
+                    error = Some("The YouTube stream ended before the video finished.".into());
                 }
                 if error.is_some()
                     && self.replay_engine_path.is_some()
@@ -5230,10 +5271,12 @@ impl State {
                     && self.url_resolver.fall_back_from_guest(&url)
                 {
                     let core = self.machine.machine();
+                    self.stream_recovery_used = true;
                     if core.status().is_active() {
                         self.pending_guest_resume = Some(
                             core.snapshot()
                                 .time_pos
+                                .or(self.last_vod_position)
                                 .or(self.resolved_resume_from)
                                 .unwrap_or(0.0),
                         );
@@ -5247,7 +5290,10 @@ impl State {
                     && self.resolved_engine_url.is_some()
                     && let Some(PlaylistItem::Url(url)) =
                         self.machine.machine().snapshot().source.clone()
-                    && self.retry_engine_failure(&url, &diagnostic_messages)
+                    && (self.retry_engine_failure(&url, &diagnostic_messages)
+                        || (interrupted
+                            && !self.stream_recovery_used
+                            && self.url_resolver.retry_interrupted_vod(&url)))
                 {
                     self.pending_stream_retry = Some(url);
                     return false;
@@ -5279,8 +5325,11 @@ impl State {
                         request_id: None,
                     });
                 }
-                self.machine
-                    .apply_event(PlayerEvent::Ended(core_end_reason(reason)));
+                self.machine.apply_event(PlayerEvent::Ended(if interrupted {
+                    CoreEndReason::Error
+                } else {
+                    core_end_reason(reason)
+                }));
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
                 let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
@@ -5457,6 +5506,14 @@ impl State {
         // still describes the previous one.
         if !is_loaded(self.machine.machine().status()) || self.pending_guest_resume.is_some() {
             return;
+        }
+        if self.machine.machine().status().is_active()
+            && self.resolved_engine_url.is_some()
+            && !self.is_unseekable_live(&playback)
+            && playback.duration.is_some()
+            && let Some(at) = playback.time_pos.filter(|at| at.is_finite() && *at >= 0.0)
+        {
+            self.last_vod_position = Some(at);
         }
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::TimePos(
@@ -8090,6 +8147,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
 
         mod media_information;
         mod playlist;
+        mod youtube_interruptions;
 
         #[test]
         fn youtube_url_resolves_off_thread_preserves_original_identity_and_records_history() {

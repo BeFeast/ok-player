@@ -2171,6 +2171,32 @@ impl SessionUrlResolver {
         })
     }
 
+    /// A fresh stream can still be truncated during playback. The session
+    /// allows one recovery per open, bypassing the cache and the guest race.
+    pub(crate) fn retry_interrupted_vod(&mut self, url: &str) -> bool {
+        if !okp_core::youtube_open::is_youtube_url(url)
+            || !self.serves(url).is_some_and(|served| {
+                served.fresh
+                    && !served.refusal_retry
+                    && served.produced_by != Some(AccessStep::SignedIn)
+            })
+        {
+            return false;
+        }
+        if !self.private {
+            self.streams.remove(url, &self.select_format_for(url));
+        }
+        self.served = None;
+        self.retry_hint = Some(RetryHint {
+            page: resolved_stream_cache::page_key(url),
+            fresh: true,
+            start: AccessStep::Default,
+            refusal_retry: true,
+            allow_ephemeral: false,
+        });
+        true
+    }
+
     /// A successful initial range check does not guarantee a later seek.
     /// Never hand the same failing URL pair straight back to the engine.
     fn discard_failed_guest(&mut self) {
