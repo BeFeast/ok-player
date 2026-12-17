@@ -2067,8 +2067,11 @@ pub(crate) fn connect_state_poll(
         // The Music lane and the browse pages own the window: the video's transport hides as
         // it does on an idle Home, while the window controls stay.
         let surface_owns_window = has_media && (music_owns || empty_surface.is_browsing_overlay());
-        chrome
-            .set_has_media((has_media && !surface_owns_window) || seek_preview || command_preview);
+        {
+            // The transport only counts media the video owns.
+            let has_media = has_media && !surface_owns_window;
+            chrome.set_has_media(has_media || seek_preview || command_preview);
+        }
         let media_title = if has_media {
             let state = state.borrow();
             let base = current_media_title(&state);
