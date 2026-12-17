@@ -1292,19 +1292,24 @@ wall
         for refused_status in [403u16, 410, 429] {
             let slow_v = TcpListener::bind("127.0.0.1:0").unwrap();
             let slow_addr = slow_v.local_addr().unwrap();
-            std::thread::spawn(move || {
-                if let Ok((_conn, _)) = slow_v.accept() {
-                    std::thread::sleep(Duration::from_secs(5));
-                }
-            });
+            // Leave the video connection queued and unanswered until the decision.
             let bad_a = TcpListener::bind("127.0.0.1:0").unwrap();
             let bad_addr = bad_a.local_addr().unwrap();
             std::thread::spawn(move || {
                 if let Ok((mut conn, _)) = bad_a.accept() {
-                    let _ = write!(
+                    // Closing with an unread request can reset the connection and
+                    // discard the refusal before the client receives its status.
+                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(&mut conn);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                    }
+                    write!(
                         conn,
                         "HTTP/1.1 {refused_status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
+                    )
+                    .unwrap();
                 }
             });
 
@@ -1312,6 +1317,7 @@ wall
             stream.audio_url = Some(format!("http://{bad_addr}/a"));
             let t0 = Instant::now();
             let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+            drop(slow_v);
             assert_eq!(check, StreamCheck::Refused(refused_status));
             assert!(probed.is_none());
             assert!(

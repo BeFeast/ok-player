@@ -676,6 +676,10 @@ mod tests {
                 let sw_c = Arc::clone(&sw_srv);
                 let player_c = Arc::clone(&player_srv);
                 thread::spawn(move || {
+                    // Accepted sockets can inherit O_NONBLOCK on macOS. A request
+                    // may arrive after accept, so wait for it with a finite limit.
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(conn.try_clone().unwrap());
                     let mut req_line = String::new();
                     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -807,6 +811,10 @@ mod tests {
                 };
                 let player_c = Arc::clone(&player_srv);
                 thread::spawn(move || {
+                    // Accepted sockets can inherit O_NONBLOCK on macOS. A request
+                    // may arrive after accept, so wait for it with a finite limit.
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(conn.try_clone().unwrap());
                     let mut req_line = String::new();
                     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -835,9 +843,11 @@ mod tests {
                     let body = if req_line.starts_with("GET /sw.js_data") {
                         r#")]}'
 [["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","vis_term"]]]]]"#
-                    } else {
+                    } else if req_line.starts_with("POST /youtubei/v1/player") {
                         player_c.fetch_add(1, Ordering::AcqRel);
                         r#"{"playabilityStatus":{"status":"UNPLAYABLE"}}"#
+                    } else {
+                        return;
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

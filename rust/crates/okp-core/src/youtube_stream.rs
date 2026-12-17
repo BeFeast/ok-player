@@ -4176,6 +4176,19 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             thread::spawn(move || {
                 if let Ok((mut conn, _)) = listener.accept() {
+                    // Closing with an unread GET can reset the socket on Darwin
+                    // after the client has accepted the 206 but before its body.
+                    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut request = BufReader::new(&conn);
+                    loop {
+                        let mut line = String::new();
+                        if request.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
                     let _ = conn.write_all(raw_headers.as_bytes());
                     let _ = conn.write_all(&body);
                 }
@@ -4253,9 +4266,26 @@ mod tests {
         let mut edl_spec = test_spec(edl_url, false, false);
         edl_spec.cache_scope = Some("scope-edl".into());
         edl_spec.content_length = Some(edl_body.len() as u64);
-        assert!(
-            YoutubeStream::open(&register_handoff_with_probe(edl_spec, Some(edl_probed))).is_none()
-        );
+        let uri = register_handoff_with_probe(edl_spec, Some(edl_probed));
+        // open() can yield a handle after OPEN_PREWARM_WAIT while I/O is
+        // still pending. Synchronize this claim with this handoff's own
+        // header decision and distinguish EDL rejection from a failed read.
+        let core = Arc::clone(&PENDING_HANDOFFS.lock().unwrap()[&uri].core);
+        let (state, _) = core
+            .condvar
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(3), |s| {
+                !s.prewarm_headers_done
+            })
+            .unwrap();
+        assert!(state.prewarm_headers_done, "EDL prewarm did not finish");
+        assert!(matches!(
+            state.terminal_error,
+            Some((0, FetchFailure::TerminalHttp(415)))
+        ));
+        assert!(!state.header_validated && state.cached_bytes == 0);
+        drop(state);
+        assert!(YoutubeStream::open(&uri).is_none());
+        cancel_handoffs(&[uri]);
         WARM_CACHE.lock().unwrap().clear();
     }
 
