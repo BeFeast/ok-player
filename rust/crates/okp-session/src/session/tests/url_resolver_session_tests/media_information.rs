@@ -160,6 +160,16 @@ echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/
             DispatchResult::Accepted { .. }
         ));
         assert!(wait_for(|| engine.loads.load(Ordering::SeqCst) == entry));
+        if entry == 2 {
+            // The first stream is open. Make the saved second video available
+            // before FileLoaded lets the queue speculate about its successor.
+            assert_eq!(
+                session.dispatch(&Command::ReplayCache {
+                    action: ReplayCacheAction::SetEnabled { enabled: true },
+                }),
+                DispatchResult::Applied {}
+            );
+        }
         engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(entry))]);
         assert!(wait_for(|| session.snapshot().status == Status::Playing));
         inspect(&engine, entry);
@@ -179,11 +189,13 @@ echo '{"id":"fixture0001","description":"First video","url":"http://127.0.0.1:9/
         },
         1,
     );
+    // Next cancels a still-running prefetch and starts a foreground resolve.
+    // Exercise adoption of a completed result, regardless of process timing.
+    assert!(wait_for(|| session.test_queue_prefetch_ready()));
+    assert!(session.test_prefetching_url(first));
     play(PlaylistAction::Next {}, 2);
     assert_eq!(video()["description"], "First video");
-    session.dispatch(&Command::ReplayCache {
-        action: ReplayCacheAction::SetEnabled { enabled: true },
-    });
+    assert!(!session.test_prefetching_url(second));
     play(PlaylistAction::Next {}, 3);
     assert_eq!(video()["page_url"], second);
     assert!(video()["description"].is_null());
