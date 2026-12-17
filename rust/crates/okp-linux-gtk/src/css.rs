@@ -1106,6 +1106,12 @@ pub(crate) const OKP_STYLESHEET: &str = "
             box-shadow: none;
         }
 
+        /* Narrow History: the search yields width so Private session and its switch stay
+         * inside the window's right margin at 440 px. */
+        entry.okp-history-search.is-narrow {
+            min-width: 96px;
+        }
+
         .is-light entry.okp-history-search {
             background: rgba(0, 0, 0, 0.035);
             border: 1px solid rgba(0, 0, 0, 0.08);
@@ -5471,7 +5477,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
 /// The complete application stylesheet: the colour roles generated from
 /// brand/palette.json, followed by the rules that name them.
 pub(crate) fn stylesheet() -> String {
-    format!("{}{OKP_STYLESHEET}", palette::css_definitions())
+    format!(
+        "{}{OKP_STYLESHEET}{}",
+        palette::css_definitions(),
+        crate::music_view::MUSIC_CSS
+    )
 }
 
 /// The complete application stylesheet generated for a specific light/dark palette pair.
@@ -5480,8 +5490,9 @@ pub(crate) fn stylesheet_for_palettes(
     dark_palette: okp_core::settings::ResolvedPalette,
 ) -> String {
     format!(
-        "{}{OKP_STYLESHEET}",
-        palette::css_definitions_for(light_palette, dark_palette)
+        "{}{OKP_STYLESHEET}{}",
+        palette::css_definitions_for(light_palette, dark_palette),
+        crate::music_view::MUSIC_CSS
     )
 }
 

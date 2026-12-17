@@ -109,6 +109,9 @@ mod media_info;
 mod mimeapps;
 mod mpris;
 mod mpv_bridge;
+mod music_lane;
+mod music_scene;
+mod music_view;
 mod native_video;
 mod nfo_title;
 mod osc_bar;
@@ -457,6 +460,10 @@ struct PlayerState {
     /// notify. See [`fullscreen_toggle`].
     fullscreen_toggle: fullscreen_toggle::FullscreenToggle,
     companion_windows: CompanionWindows,
+    /// The Video and Music lanes: which one the engine plays and the parked other one.
+    lanes: music_lane::Lanes,
+    /// Set while a lane change loads its item, so that open is not taken for an outside one.
+    lane_opening: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1226,6 +1233,16 @@ struct EmptySurface {
     nav_history_button: gtk::Button,
     nav_return_button: gtk::Button,
     nav_return_label: gtk::Label,
+    nav_music_button: gtk::Button,
+    nav_open_button: gtk::MenuButton,
+    nav_title: gtk::Label,
+    /// Music and Now Playing, with the Music bar shown under them.
+    music: Rc<music_view::MusicSurface>,
+    music_bar: gtk::Box,
+    /// The Music lane is loaded: the surface owns the window instead of the video.
+    music_owns: Rc<Cell<bool>>,
+    /// The return pill brings a parked film back instead of revealing the loaded one.
+    return_swaps_lanes: Rc<Cell<bool>>,
     browsing_overlay: Rc<Cell<bool>>,
     has_active_media: Rc<Cell<bool>>,
     page: Rc<Cell<IdlePage>>,
@@ -1244,6 +1261,8 @@ enum IdlePage {
     #[default]
     Welcome,
     History,
+    Music,
+    NowPlaying,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1272,9 +1291,13 @@ impl EmptySurface {
             self.nav_return_button.set_visible(false);
             return;
         }
+        if has_media && self.music_owns.get() {
+            self.browsing_overlay.set(true);
+        }
         let browsing = has_media && self.browsing_overlay.get();
         let show_surface = !has_media || browsing;
-        self.nav_return_button.set_visible(browsing);
+        self.nav_return_button
+            .set_visible(browsing && !self.music_owns.get() || self.return_swaps_lanes.get());
         self.revealer.set_reveal_child(show_surface);
         self.revealer.set_can_target(show_surface);
         if show_surface {
@@ -1289,6 +1312,10 @@ impl EmptySurface {
     }
 
     fn set_active_media_title(&self, title: &str) {
+        if self.return_swaps_lanes.get() {
+            // The pill names the parked film (see `sync_music_lanes`), not the loaded song.
+            return;
+        }
         let label = if title.trim().is_empty() {
             "Back to Video"
         } else {
@@ -1310,6 +1337,8 @@ impl EmptySurface {
         match page {
             IdlePage::Welcome => self.show_welcome(),
             IdlePage::History => self.show_history(parent, state, status_toast),
+            IdlePage::Music => self.show_music(),
+            IdlePage::NowPlaying => self.show_now_playing(),
         }
         self.nav_return_button
             .set_visible(self.has_active_media.get());

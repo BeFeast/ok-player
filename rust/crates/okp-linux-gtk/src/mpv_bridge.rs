@@ -2168,6 +2168,18 @@ pub(crate) fn connect_state_poll(
         if has_media {
             empty_surface.clear_preview_substrate();
         }
+        crate::music_lane::sync_loaded(&state, has_media);
+        let (music_owns, parked_video) = {
+            let state = state.borrow();
+            let owns = has_media
+                && state.lanes.is_loaded()
+                && state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
+            let parked = crate::music_lane::parked_summary(&state)
+                .filter(|(lane, _, _)| *lane == okp_core::media_lanes::MediaLane::Video)
+                .map(|(_, title, position)| (title, position));
+            (owns, parked)
+        };
+        empty_surface.sync_music_lanes(music_owns, parked_video);
         let failed = state.borrow().media_load_state == network_media::MediaLoadState::Failed;
         let idle_surface_hidden = has_media || failed || lyrics_surface.is_preview_frozen();
         let browsing_overlay = has_media && empty_surface.is_browsing_overlay();
@@ -2192,6 +2204,12 @@ pub(crate) fn connect_state_poll(
         // in production the loaded audio already hides it (`is_preview_frozen` stays false).
         empty_surface.set_has_media(idle_surface_hidden);
         lyrics_surface.update(&state);
+        // The Music lane and the browse pages own the window: the video's chrome, lyrics and
+        // panels stay behind them instead of floating over the library.
+        let surface_owns_window = has_media && (music_owns || browsing_overlay);
+        lyrics_surface.widget().set_visible(!music_owns);
+        chrome.widget().set_visible(!surface_owns_window);
+        window_chrome.widget().set_visible(!surface_owns_window);
         drain_thumbnail_events(&controls, &state);
         update_up_next_panel(&controls, &state, &chrome);
 

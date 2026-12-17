@@ -276,6 +276,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
     empty_surface.apply_theme_classes(initial_appearance.is_dark());
+    crate::music_scene::install(&empty_surface, &state);
     {
         let browse_surface = empty_surface.clone();
         let browse_window = window.clone();
@@ -3015,8 +3016,13 @@ pub(crate) fn build_empty_surface(
     history_host.set_vexpand(true);
     stack.add_named(&welcome_host, Some("welcome"));
     stack.add_named(&history_host, Some("history"));
+    let music = crate::music_view::MusicSurface::new(window, Rc::clone(&state));
+    stack.add_named(&music.music_page, Some("music"));
+    stack.add_named(&music.now_page, Some("now"));
     stack.set_visible_child_name("welcome");
     root.append(&stack);
+    let music_bar = music.bar.clone();
+    root.append(&music_bar);
 
     let (footer, footer_left, footer_left_icon, footer_left_label, footer_status) =
         idle_footer_widgets();
@@ -3051,6 +3057,13 @@ pub(crate) fn build_empty_surface(
         nav_history_button: nav.history_button.clone(),
         nav_return_button: nav.return_button.clone(),
         nav_return_label: nav.return_label.clone(),
+        nav_music_button: nav.music_button.clone(),
+        nav_open_button: nav.open_button.clone(),
+        nav_title: nav.title.clone(),
+        music: Rc::clone(&music),
+        music_bar,
+        music_owns: Rc::new(Cell::new(false)),
+        return_swaps_lanes: Rc::new(Cell::new(false)),
         browsing_overlay: Rc::new(Cell::new(false)),
         has_active_media: Rc::new(Cell::new(false)),
         page: Rc::new(Cell::new(IdlePage::Welcome)),
@@ -3073,8 +3086,20 @@ pub(crate) fn build_empty_surface(
         nav.history_button.connect_clicked(move |_| {
             hist_surface.show_history(&hist_parent, Rc::clone(&hist_state), Rc::clone(&hist_toast));
         });
+        let music_surface = surface.clone();
+        nav.music_button.connect_clicked(move |_| {
+            music_surface.show_music();
+        });
         let ret_surface = surface.clone();
+        let ret_state = Rc::clone(&state);
         nav.return_button.connect_clicked(move |_| {
+            if ret_surface.return_swaps_lanes.get() {
+                // The film was parked by a song: bring it back where it stopped.
+                if crate::music_lane::swap_lanes(&ret_state).is_some() {
+                    ret_surface.music_owns.set(false);
+                    ret_surface.return_swaps_lanes.set(false);
+                }
+            }
             ret_surface.close_browse();
         });
     }
@@ -3124,8 +3149,15 @@ pub(crate) fn build_empty_surface(
             Rc::clone(&toggle_state),
             Rc::clone(&toggle_toast),
         ),
-        IdlePage::History => toggle_surface.show_welcome(),
+        IdlePage::History | IdlePage::Music | IdlePage::NowPlaying => toggle_surface.show_welcome(),
     });
+    {
+        let nav_surface = surface.clone();
+        music.set_nav(Rc::new(move |target| match target {
+            crate::music_view::MusicNav::Music => nav_surface.show_music(),
+            crate::music_view::MusicNav::NowPlaying => nav_surface.show_now_playing(),
+        }));
+    }
     surface.refresh(window, &state, Rc::clone(&status_toast));
     surface
 }

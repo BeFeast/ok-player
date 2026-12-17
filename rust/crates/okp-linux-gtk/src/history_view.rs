@@ -193,6 +193,7 @@ impl EmptySurface {
         self.footer_left_label.set_text("Home");
         self.nav_home_button.remove_css_class("is-selected");
         self.nav_history_button.add_css_class("is-selected");
+        self.leave_music_pages();
         self.sync_footer(state.borrow().private_session);
         replace_box_child(&self.history_host, &history_loading_page());
         self.stack.set_visible_child_name("history");
@@ -222,6 +223,7 @@ impl EmptySurface {
         self.stack.set_visible_child_name("welcome");
         self.nav_home_button.add_css_class("is-selected");
         self.nav_history_button.remove_css_class("is-selected");
+        self.leave_music_pages();
         self.footer_left_icon
             .set_icon_name(Some("okp-document-open-recent-symbolic"));
         self.footer_left_label.set_text("History");
@@ -229,6 +231,96 @@ impl EmptySurface {
             self.model.borrow().as_ref(),
             Some(WelcomeShelf::Empty)
         ));
+    }
+
+    /// Music: the album grid and the selected album, with the Music bar.
+    pub(crate) fn show_music(&self) {
+        self.page.set(IdlePage::Music);
+        self.enter_music_page("music", &self.nav_music_button);
+        self.music.set_showing_now(false);
+    }
+
+    /// Now Playing: the playing track's artwork, with the same Music bar.
+    pub(crate) fn show_now_playing(&self) {
+        self.page.set(IdlePage::NowPlaying);
+        self.enter_music_page("now", &self.nav_music_button);
+        self.music.set_showing_now(true);
+    }
+
+    fn enter_music_page(&self, child: &str, selected: &gtk::Button) {
+        self.stack.set_visible_child_name(child);
+        self.nav_home_button.remove_css_class("is-selected");
+        self.nav_history_button.remove_css_class("is-selected");
+        selected.add_css_class("is-selected");
+        self.footer.set_visible(false);
+        self.music_bar.set_visible(true);
+        self.sync_narrow_nav();
+    }
+
+    fn leave_music_pages(&self) {
+        self.nav_music_button.remove_css_class("is-selected");
+        self.music_bar.set_visible(false);
+        self.music.set_showing_now(false);
+        self.sync_narrow_nav();
+    }
+
+    /// Narrow windows keep the pills that fit beside the return pill and window buttons.
+    pub(crate) fn sync_narrow_nav(&self) {
+        let parent_width = self
+            .canvas
+            .root()
+            .and_downcast::<gtk::Window>()
+            .map(|window| window.width().max(window.default_width()))
+            .unwrap_or(1280);
+        let narrow = parent_width < 560;
+        let pill = self.nav_return_button.is_visible();
+        let music_page = matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying);
+        self.nav_title.set_visible(!narrow);
+        self.nav_open_button
+            .set_visible(!(narrow && (pill || music_page)));
+        self.nav_history_button
+            .set_visible(!(narrow && pill && music_page));
+        self.nav_return_label
+            .set_max_width_chars(if narrow { 12 } else { 22 });
+        self.nav_return_button
+            .set_margin_end(if narrow { 150 } else { 196 });
+    }
+
+    /// The poll's view of the lanes: whether Music owns the window, and what the return pill
+    /// brings back (a parked film, by title and position).
+    pub(crate) fn sync_music_lanes(&self, music_owns: bool, parked_video: Option<(String, f64)>) {
+        let was = self.music_owns.replace(music_owns);
+        if music_owns && !was {
+            self.browsing_overlay.set(true);
+            if !matches!(self.page.get(), IdlePage::Music | IdlePage::NowPlaying) {
+                self.show_music();
+            }
+        }
+        let swaps = music_owns && parked_video.is_some();
+        self.return_swaps_lanes.set(swaps);
+        if let Some((title, position)) = parked_video.filter(|_| music_owns) {
+            let narrow = self
+                .canvas
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|window| window.width().max(window.default_width()) < 560);
+            let text = if narrow {
+                title
+            } else {
+                format!(
+                    "{title}  {}",
+                    okp_core::music_library::format_clock(position)
+                )
+            };
+            self.nav_return_label.set_text(&text);
+            self.nav_return_button
+                .set_tooltip_text(Some("Return to the video where it stopped"));
+        } else {
+            self.nav_return_button
+                .set_tooltip_text(Some("Return to active video"));
+        }
+        self.music.update();
+        self.sync_narrow_nav();
     }
 
     fn sync_footer(&self, private_session: bool) {
@@ -863,6 +955,9 @@ pub(crate) struct IdleNavWidgets {
     pub(crate) history_button: gtk::Button,
     pub(crate) return_button: gtk::Button,
     pub(crate) return_label: gtk::Label,
+    pub(crate) music_button: gtk::Button,
+    pub(crate) open_button: gtk::MenuButton,
+    pub(crate) title: gtk::Label,
 }
 
 pub(crate) fn idle_navigation_bar(
@@ -920,6 +1015,11 @@ pub(crate) fn idle_navigation_bar(
     history_button.add_css_class("okp-top-nav-button");
     history_button.set_has_frame(false);
     nav_group.append(&history_button);
+
+    let music_button = gtk::Button::with_label("Music");
+    music_button.add_css_class("okp-top-nav-button");
+    music_button.set_has_frame(false);
+    nav_group.append(&music_button);
 
     let open_button = gtk::MenuButton::builder().label("Open…").build();
     open_button.add_css_class("okp-top-nav-button");
@@ -980,6 +1080,9 @@ pub(crate) fn idle_navigation_bar(
         history_button,
         return_button,
         return_label,
+        music_button,
+        open_button,
+        title,
     }
 }
 
@@ -1182,8 +1285,8 @@ fn history_page(
     let narrow_history = parent.width().max(parent.default_width()) < 560;
     if narrow_history {
         header.set_spacing(6);
-        search.set_width_chars(6);
-        search.set_size_request(110, -1);
+        search.set_width_chars(4);
+        search.add_css_class("is-narrow");
     }
     let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
         .ok()

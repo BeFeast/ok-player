@@ -404,6 +404,7 @@ fn prepare_history_open_at(
     url_start: Option<f64>,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
+    crate::music_lane::note_external_open(&mut state, source);
     let start = state
         .next_launch_directives
         .as_ref()
