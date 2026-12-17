@@ -2019,7 +2019,8 @@ mod tests {
 
     #[test]
     fn gtk_history_geometry_uses_the_desktop_canvas_and_shrinks_to_the_viewport() {
-        assert_eq!(history_page_width(1120), 792);
+        assert_eq!(history_page_width(1400), HISTORY_WRAPPER_WIDTH);
+        assert_eq!(history_page_width(1120), 1120);
         assert_eq!(history_page_width(792), 792);
         assert_eq!(history_page_width(480), 480);
         assert_eq!(HISTORY_ROW_MIN_HEIGHT, 60);
