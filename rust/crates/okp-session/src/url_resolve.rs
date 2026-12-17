@@ -47,7 +47,9 @@ use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
-type ResolveGuest = Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
+/// Custom direct guest resolver callback for tests and shells.
+pub type ResolveGuest =
+    Arc<dyn Fn(&str, &ResolveControl) -> Option<ResolvedUrlStream> + Send + Sync>;
 
 /// Load the resolved streams and their per-file metadata in libmpv.
 pub fn load_resolved_mpv(
@@ -411,6 +413,11 @@ impl SessionUrlResolver {
             .name("okp-youtube-guest-warm".to_owned())
             .spawn(move || warm.warm());
         self.resolve_guest = Some(Arc::new(move |url, control| guest.resolve(url, control)));
+    }
+
+    /// Override the direct guest resolver (tests pass a deterministic fake).
+    pub fn set_guest_resolver(&mut self, resolver: ResolveGuest) {
+        self.resolve_guest = Some(resolver);
     }
 
     /// Where the temporary sign-in cookies file is written (the system's

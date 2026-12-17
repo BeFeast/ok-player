@@ -766,15 +766,16 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
 }
 
 pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
-    if let Some(url) = state.borrow_mut().url_resolver.take_refused() {
+    let (completion, playlist) = {
         let mut player = state.borrow_mut();
-        reopen_url_for_retry(&mut player, url);
-    }
-    let completion = state.borrow_mut().url_resolver.poll();
-    let playlist = state.borrow_mut().url_resolver.take_playlist();
-    if let Some(metadata) = state.borrow_mut().url_resolver.take_guest_metadata() {
-        let mut player = state.borrow_mut();
-        if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+        if let Some(url) = player.url_resolver.take_refused() {
+            reopen_url_for_retry(&mut player, url);
+        }
+        let completion = player.url_resolver.poll();
+        let playlist = player.url_resolver.take_playlist();
+        if let Some(metadata) = player.url_resolver.take_guest_metadata()
+            && player.current_url.as_deref() == Some(metadata.original_url.as_str())
+        {
             if !metadata.chapters.is_empty()
                 && let Some(mpv) = player.mpv.as_ref()
             {
@@ -795,7 +796,8 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             posters.set_private(private);
             posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
         }
-    }
+        (completion, playlist)
+    };
     if let Some(outcome) = playlist {
         let page = state.borrow().current_url.clone()?;
         let request_id = state.borrow().source_generation;
