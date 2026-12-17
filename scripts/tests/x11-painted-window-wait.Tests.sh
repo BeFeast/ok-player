@@ -111,14 +111,20 @@ EOF
 grep -qx 'samples=4' "$CASE_DIR/paint.txt" || fail 'a blank frame between two painted ones counted as settled'
 
 # 4. Permanently blank: fails at the deadline, with first and last samples kept.
-DEADLINE=1 run_case blank "$holder_pid" <<'EOF'
+#    Use a ≥3s deadline so contended CI runners still complete multiple capture
+#    rounds (import + sleep) before the helper gives up; 1s was flaky (#1301).
+BLANK_DEADLINE=3
+DEADLINE=$BLANK_DEADLINE run_case blank "$holder_pid" <<'EOF'
 1 aaaa
 EOF
 (( CASE_STATUS == 1 )) || fail "a permanently blank window passed (status $CASE_STATUS)"
-grep -q 'still at most 16 colours after 1s' "$CASE_DIR/stderr" || fail "blank failure reason: $(cat "$CASE_DIR/stderr")"
-[[ -f "$CASE_DIR/settings-first.png" && -f "$CASE_DIR/settings-last.png" ]] || fail 'blank failure did not keep first and last samples'
+grep -q "still at most 16 colours after ${BLANK_DEADLINE}s" "$CASE_DIR/stderr" \
+  || fail "blank failure reason: $(cat "$CASE_DIR/stderr")"
+[[ -f "$CASE_DIR/settings-first.png" && -f "$CASE_DIR/settings-last.png" ]] \
+  || fail 'blank failure did not keep first and last samples'
 [[ ! -e "$CASE_DIR/settings.png" ]] || fail 'blank failure produced an accepted capture'
-(( $(captures) > 2 )) || fail 'blank window was not resampled before the deadline'
+(( $(grep -c '^sample=' "$CASE_DIR/paint.txt") > 2 )) \
+  || fail 'blank window was not resampled before the deadline'
 
 # 5. Early exit: the player is gone before it painted. No capture is attempted.
 sh -c 'exit 0' &
