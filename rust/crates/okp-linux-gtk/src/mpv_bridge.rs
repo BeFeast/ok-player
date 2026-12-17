@@ -51,8 +51,28 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
         }
     }
 
+    let wayland_available =
+        env_var_non_empty("WAYLAND_DISPLAY") || env_var_non_empty("WAYLAND_SOCKET");
+    let x11_available = env_var_non_empty("DISPLAY");
+    let gdk_backend = env::var("GDK_BACKEND").ok();
+    let gsk_renderer = env::var("GSK_RENDERER").ok();
+    let existing_gdk_disable = env::var("GDK_DISABLE").ok();
+    let gdk_disable_override = okp_core::linux_renderer::x11_gdk_disable_override(
+        gdk_backend.as_deref(),
+        wayland_available,
+        x11_available,
+        gsk_renderer.as_deref(),
+        existing_gdk_disable.as_deref(),
+    );
+    if let Some(ref value) = gdk_disable_override {
+        // SAFETY: still before GTK, Velopack, or any worker thread starts.
+        unsafe {
+            env::set_var("GDK_DISABLE", value);
+        }
+    }
+
     eprintln!(
-        "Renderer policy: mode={} flatpak={} dri-accessible={} backend={} hwdec={} render-api={} gsk-renderer={}",
+        "Renderer policy: mode={} flatpak={} dri-accessible={} backend={} hwdec={} render-api={} gsk-renderer={}{}",
         mode.label(),
         flatpak,
         dri_accessible,
@@ -71,9 +91,17 @@ pub(crate) fn configure_linux_renderer_environment() -> LinuxRendererMode {
             "cairo"
         } else {
             "default"
-        }
+        },
+        gdk_disable_override
+            .as_deref()
+            .map(|value| format!(" gdk-disable={value}"))
+            .unwrap_or_default()
     );
     mode
+}
+
+fn env_var_non_empty(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 pub(crate) fn linux_renderer_mode(automatic_wayland: bool) -> LinuxRendererMode {

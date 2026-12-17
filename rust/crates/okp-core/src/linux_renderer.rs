@@ -124,6 +124,80 @@ pub fn merge_software_gl_mpv_options(
         .collect()
 }
 
+/// Whether GTK 4 will select the X11 backend from the startup environment.
+///
+/// Mirrors GDK's `GDK_BACKEND` comma-separated preference list and its default
+/// Wayland-before-X11 order so callers can apply X11-only startup workarounds
+/// before `gtk::init` without affecting Wayland sessions.
+pub fn targets_x11_backend(
+    gdk_backend: Option<&str>,
+    wayland_available: bool,
+    x11_available: bool,
+) -> bool {
+    let default_is_x11 = !wayland_available && x11_available;
+    let Some(list) = gdk_backend.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_is_x11;
+    };
+    for token in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if token.eq_ignore_ascii_case("x11") {
+            if x11_available {
+                return true;
+            }
+        } else if token.eq_ignore_ascii_case("wayland") {
+            if wayland_available {
+                return false;
+            }
+        } else if token == "*" {
+            return default_is_x11;
+        }
+    }
+    false
+}
+
+/// Value to write to `GDK_DISABLE` on X11 when no explicit `GSK_RENDERER` is
+/// configured (#1284).
+///
+/// GTK 4.16+ already skips Vulkan as the primary renderer on X11 ("platform is
+/// not Wayland") and prefers OpenGL (`GskGLRenderer`). When OpenGL falls back
+/// to a CPU rasterizer (`llvmpipe`, e.g. under Xvfb or
+/// `LIBGL_ALWAYS_SOFTWARE=1`), GTK rejects primary GL and falls through to
+/// Vulkan as a fallback — opening whichever Vulkan ICD is installed against an
+/// X11 display that cannot present Vulkan swapchains reliably, causing
+/// `VK_ERROR_DEVICE_LOST` / black screens or `VK_ERROR_OUT_OF_DATE_KHR`
+/// streaks.
+///
+/// Disabling GDK's Vulkan fallback on X11 keeps hardware-backed X11 on its
+/// default hardware `GskGLRenderer`, leaves Wayland untouched, honors any
+/// explicit `GSK_RENDERER` override, and lets software X11 fall through
+/// cleanly to `GskGLRenderer` (or Cairo).
+pub fn x11_gdk_disable_override(
+    gdk_backend: Option<&str>,
+    wayland_available: bool,
+    x11_available: bool,
+    gsk_renderer: Option<&str>,
+    existing_gdk_disable: Option<&str>,
+) -> Option<String> {
+    if !targets_x11_backend(gdk_backend, wayland_available, x11_available) {
+        return None;
+    }
+    if gsk_renderer.is_some_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+    let existing = existing_gdk_disable.map(str::trim).unwrap_or("");
+    let already_disabled = existing
+        .split(|c: char| c == ',' || c == ':' || c.is_ascii_whitespace())
+        .filter(|token| !token.is_empty())
+        .any(|token| token.eq_ignore_ascii_case("vulkan") || token.eq_ignore_ascii_case("all"));
+    if already_disabled {
+        return None;
+    }
+    if existing.is_empty() {
+        Some("vulkan".to_owned())
+    } else {
+        Some(format!("{existing},vulkan"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +294,68 @@ mod tests {
             ]
         );
         assert_eq!(merge_software_gl_mpv_options(&user, false), user);
+    }
+
+    #[test]
+    fn targets_x11_backend_matches_gdk_preference_order() {
+        // Default order prefers Wayland when available, else X11.
+        assert!(!targets_x11_backend(None, true, true));
+        assert!(!targets_x11_backend(Some(""), true, true));
+        assert!(targets_x11_backend(None, false, true));
+        assert!(!targets_x11_backend(None, false, false));
+
+        // Explicit GDK_BACKEND overrides default order.
+        assert!(targets_x11_backend(Some("x11"), true, true));
+        assert!(targets_x11_backend(Some("x11,wayland"), true, true));
+        assert!(!targets_x11_backend(Some("wayland,x11"), true, true));
+        assert!(targets_x11_backend(Some("wayland,x11"), false, true));
+        assert!(!targets_x11_backend(Some("wayland"), false, true));
+        assert!(!targets_x11_backend(Some("x11"), true, false));
+        assert!(!targets_x11_backend(Some("broadway"), false, true));
+
+        // Wildcard falls back to default order.
+        assert!(targets_x11_backend(Some("broadway,*"), false, true));
+        assert!(!targets_x11_backend(Some("broadway,*"), true, true));
+    }
+
+    #[test]
+    fn x11_gdk_disable_override_disables_vulkan_only_on_default_x11() {
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, None, None).as_deref(),
+            Some("vulkan")
+        );
+        assert_eq!(
+            x11_gdk_disable_override(None, false, true, None, None).as_deref(),
+            Some("vulkan")
+        );
+        // Preserves existing GDK_DISABLE tokens.
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, None, Some("gles-api")).as_deref(),
+            Some("gles-api,vulkan")
+        );
+        // No-op when vulkan or all is already disabled.
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, None, Some("color-mgmt:vulkan")),
+            None
+        );
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, None, Some("all")),
+            None
+        );
+        // Honors explicit GSK_RENDERER overrides (e.g. vulkan, gl, cairo).
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, Some("vulkan"), None),
+            None
+        );
+        assert_eq!(
+            x11_gdk_disable_override(Some("x11"), false, true, Some("cairo"), None),
+            None
+        );
+        // Never touches Wayland sessions.
+        assert_eq!(x11_gdk_disable_override(None, true, true, None, None), None);
+        assert_eq!(
+            x11_gdk_disable_override(Some("wayland"), true, true, None, None),
+            None
+        );
     }
 }
