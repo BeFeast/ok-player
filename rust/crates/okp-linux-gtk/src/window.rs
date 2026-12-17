@@ -237,8 +237,15 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         window.add_css_class("okp-native-video");
     }
 
+    let initial_appearance = resolve_live_appearance(&state.borrow().settings);
+    css::apply_palette_css(initial_appearance);
     let overlay = gtk::Overlay::new();
     overlay.add_css_class("okp-root");
+    if initial_appearance.is_dark() {
+        overlay.add_css_class("is-dark");
+    } else {
+        overlay.add_css_class("is-light");
+    }
     if video_host.is_native() {
         overlay.add_css_class("okp-native-video");
     }
@@ -259,6 +266,56 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let window_chrome = build_player_window_chrome(&window, Rc::clone(&status_toast));
     sync_player_window_chrome_fullscreen(&window_chrome, &window);
     let empty_surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&status_toast));
+    empty_surface.apply_theme_classes(initial_appearance.is_dark());
+    {
+        let browse_surface = empty_surface.clone();
+        let browse_window = window.clone();
+        let browse_state = Rc::clone(&state);
+        let browse_toast = Rc::clone(&status_toast);
+        window_chrome.browse_home_button.connect_clicked(move |_| {
+            browse_surface.open_browse(
+                IdlePage::Welcome,
+                &browse_window,
+                Rc::clone(&browse_state),
+                Rc::clone(&browse_toast),
+            );
+        });
+        let hist_surface = empty_surface.clone();
+        let hist_window = window.clone();
+        let hist_state = Rc::clone(&state);
+        let hist_toast = Rc::clone(&status_toast);
+        window_chrome
+            .browse_history_button
+            .connect_clicked(move |_| {
+                hist_surface.open_browse(
+                    IdlePage::History,
+                    &hist_window,
+                    Rc::clone(&hist_state),
+                    Rc::clone(&hist_toast),
+                );
+            });
+    }
+    {
+        let refresh_overlay = overlay.clone();
+        let refresh_surface = empty_surface.clone();
+        let refresh_window = window.clone();
+        state.borrow_mut().appearance_refresh = Some(Rc::new(move |resolved| {
+            let is_dark = resolved.is_dark();
+            refresh_surface.apply_theme_classes(is_dark);
+            if is_dark {
+                refresh_overlay.add_css_class("is-dark");
+                refresh_overlay.remove_css_class("is-light");
+                refresh_window.add_css_class("is-dark");
+                refresh_window.remove_css_class("is-light");
+            } else {
+                refresh_overlay.add_css_class("is-light");
+                refresh_overlay.remove_css_class("is-dark");
+                refresh_window.add_css_class("is-light");
+                refresh_window.remove_css_class("is-dark");
+            }
+            refresh_overlay.queue_draw();
+        }));
+    }
     let lyrics_surface = build_lyrics_surface(state.borrow().settings.lrclib_base_url());
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
@@ -1524,8 +1581,11 @@ impl PlayerWindowChrome {
 
     pub(crate) fn set_title(&self, title: &str) {
         self.title_label.set_text(title);
-        self.media_icon.set_visible(!title.is_empty());
-        self.title_label.set_visible(!title.is_empty());
+        let has_title = !title.is_empty();
+        self.media_icon.set_visible(has_title);
+        self.title_label.set_visible(has_title);
+        self.browse_home_button.set_visible(has_title);
+        self.browse_history_button.set_visible(has_title);
     }
 
     pub(crate) fn auto_hide_widgets(&self) -> &[gtk::Widget] {
@@ -1569,6 +1629,18 @@ pub(crate) fn build_player_window_chrome(
     let title_content = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     title_content.add_css_class("okp-top-chrome-motion");
     title_content.add_css_class("okp-window-title-content");
+    let browse_home_button = gtk::Button::with_label("Home");
+    browse_home_button.add_css_class("okp-video-nav-pill");
+    browse_home_button.set_has_frame(false);
+    browse_home_button.set_valign(gtk::Align::Center);
+    browse_home_button.set_tooltip_text(Some("Browse Home while video stays active"));
+    browse_home_button.set_visible(false);
+    let browse_history_button = gtk::Button::with_label("History");
+    browse_history_button.add_css_class("okp-video-nav-pill");
+    browse_history_button.set_has_frame(false);
+    browse_history_button.set_valign(gtk::Align::Center);
+    browse_history_button.set_tooltip_text(Some("Browse History while video stays active"));
+    browse_history_button.set_visible(false);
     let media_icon = canonical_brand_mark(20, 11, "okp-window-media-icon");
     media_icon.set_visible(false);
     let title_label = gtk::Label::new(None);
@@ -1576,6 +1648,8 @@ pub(crate) fn build_player_window_chrome(
     title_label.set_ellipsize(pango::EllipsizeMode::End);
     title_label.set_xalign(0.0);
     title_label.set_visible(false);
+    title_content.append(&browse_home_button);
+    title_content.append(&browse_history_button);
     title_content.append(&media_icon);
     title_content.append(&title_label);
     drag_zone.append(&title_content);
@@ -1649,6 +1723,8 @@ pub(crate) fn build_player_window_chrome(
         persistent_widgets: Vec::new(),
         media_icon,
         title_label,
+        browse_home_button,
+        browse_history_button,
         always_on_top: pinned,
     }
 }
@@ -2907,7 +2983,8 @@ pub(crate) fn build_empty_surface(
     if idle_theme_is_high_contrast() {
         root.add_css_class("is-high-contrast");
     }
-    root.append(&idle_titlebar());
+    let nav = idle_navigation_bar(window, Rc::clone(&state), Rc::clone(&status_toast));
+    root.append(&nav.bar);
 
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-idle-stack");
@@ -2960,6 +3037,12 @@ pub(crate) fn build_empty_surface(
         footer_left_icon,
         footer_left_label,
         footer_status,
+        nav_home_button: nav.home_button.clone(),
+        nav_history_button: nav.history_button.clone(),
+        nav_return_button: nav.return_button.clone(),
+        nav_return_label: nav.return_label.clone(),
+        browsing_overlay: Rc::new(Cell::new(false)),
+        has_active_media: Rc::new(Cell::new(false)),
         page: Rc::new(Cell::new(IdlePage::Welcome)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
@@ -2968,6 +3051,23 @@ pub(crate) fn build_empty_surface(
         stale: Rc::new(Cell::new(true)),
         inputs: Rc::new(Cell::new(None)),
     };
+    {
+        let home_surface = surface.clone();
+        nav.home_button.connect_clicked(move |_| {
+            home_surface.show_welcome();
+        });
+        let hist_surface = surface.clone();
+        let hist_parent = window.clone();
+        let hist_state = Rc::clone(&state);
+        let hist_toast = Rc::clone(&status_toast);
+        nav.history_button.connect_clicked(move |_| {
+            hist_surface.show_history(&hist_parent, Rc::clone(&hist_state), Rc::clone(&hist_toast));
+        });
+        let ret_surface = surface.clone();
+        nav.return_button.connect_clicked(move |_| {
+            ret_surface.close_browse();
+        });
+    }
     // FlowBox can paint the margin-sized arrow column beyond its pointer allocation. Keep the
     // native button for keyboard/accessibility activation, and route pointer presses through the
     // window using the button's live bounds so wrapped narrow layouts remain correct.

@@ -2072,6 +2072,34 @@ pub(crate) fn connect_state_poll(
         };
         compact_mode.update(has_media, playback, &media_title);
         window_chrome.set_title(&media_title);
+        {
+            let state_ref = state.borrow();
+            let playlist_len = state_ref.playlist.list().items().len();
+            controls.osc_bar.set_show_prev_next(playlist_len > 1);
+            let title_display = if media_title.is_empty() {
+                "OK Player".to_owned()
+            } else {
+                media_title.clone()
+            };
+            controls.media_title_label.set_text(&title_display);
+            let meta_display = if let Some(dims) = state_ref.current_video_dimensions {
+                if state_ref.current_url.is_some() {
+                    format!("Stream · {} × {}", dims.width, dims.height)
+                } else {
+                    format!("Local · {} × {}", dims.width, dims.height)
+                }
+            } else if state_ref.current_url.is_some() {
+                "Stream".to_owned()
+            } else if state_ref.current_file.is_some() {
+                "Local file".to_owned()
+            } else {
+                String::new()
+            };
+            controls.media_meta_label.set_text(&meta_display);
+            controls
+                .media_meta_label
+                .set_visible(!meta_display.is_empty());
+        }
         if has_media {
             let lift = if chrome.is_revealed() {
                 okp_core::subtitle_lift::for_surface(
@@ -2109,10 +2137,12 @@ pub(crate) fn connect_state_poll(
         }
         let failed = state.borrow().media_load_state == network_media::MediaLoadState::Failed;
         let idle_surface_hidden = has_media || failed || lyrics_surface.is_preview_frozen();
+        let browsing_overlay = has_media && empty_surface.is_browsing_overlay();
+        empty_surface.set_active_media_title(&media_title);
         // Welcome/History owns its poster controller only while it owns the window. Continuing
         // to refresh it behind loading or playback can leave ffmpeg work (and its pipes) alive
         // through a local open and the following EOF transition.
-        if idle_surface_hidden {
+        if idle_surface_hidden && !browsing_overlay {
             thumbnails::suspend_poster_generation();
             // Rebuilt when it owns the window again: poster work restarts from there.
             empty_surface.mark_stale();

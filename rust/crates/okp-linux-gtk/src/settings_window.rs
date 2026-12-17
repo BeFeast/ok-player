@@ -241,7 +241,7 @@ pub(crate) fn open_settings_window_at_page(
     ));
     let window = build_companion_window(parent, &state, CompanionWindowKind::Settings, "Settings");
     window.add_css_class("okp-settings-window");
-    apply_settings_window_theme(&window, state.borrow().settings.appearance_theme());
+    apply_live_appearance_to_window(&window, &state.borrow().settings);
     watch_system_settings_theme(&window, Rc::clone(&state));
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -353,10 +353,139 @@ pub(crate) fn apply_settings_window_theme(window: &gtk::Window, theme: Appearanc
             .map(|settings| settings.is_gtk_application_prefer_dark_theme())
             .unwrap_or(false),
     };
+    apply_dark_and_contrast_classes(window, dark);
+}
+
+pub(crate) fn resolve_live_appearance(
+    settings: &settings::SettingsStore,
+) -> okp_core::settings::ResolvedAppearance {
+    let system_dark = match settings_theme_override() {
+        Some(AppearanceTheme::Light) => false,
+        Some(AppearanceTheme::Dark) => true,
+        _ => match env::var("OKP_IDLE_THEME").ok().as_deref() {
+            Some("light") => false,
+            Some("dark") => true,
+            _ => gtk::Settings::default()
+                .map(|settings| settings.is_gtk_application_prefer_dark_theme())
+                .unwrap_or(false),
+        },
+    };
+    if let Some(override_palette) = env_palette_override() {
+        return match override_palette {
+            okp_core::settings::AppearancePalette::BeFeast => {
+                let dark = match settings_theme_override()
+                    .or_else(|| match env::var("OKP_IDLE_THEME").ok().as_deref() {
+                        Some("light") => Some(AppearanceTheme::Light),
+                        Some("dark") => Some(AppearanceTheme::Dark),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| settings.appearance_theme())
+                {
+                    AppearanceTheme::Light => false,
+                    AppearanceTheme::Dark => true,
+                    AppearanceTheme::Auto => system_dark,
+                };
+                okp_core::settings::ResolvedAppearance {
+                    light_palette: okp_core::settings::ResolvedPalette::BeFeastLight,
+                    dark_palette: okp_core::settings::ResolvedPalette::BeFeastDark,
+                    active: if dark {
+                        okp_core::settings::ResolvedPalette::BeFeastDark
+                    } else {
+                        okp_core::settings::ResolvedPalette::BeFeastLight
+                    },
+                }
+            }
+            okp_core::settings::AppearancePalette::Riviera => {
+                okp_core::settings::ResolvedAppearance {
+                    light_palette: okp_core::settings::ResolvedPalette::Riviera,
+                    dark_palette: okp_core::settings::ResolvedPalette::Scope,
+                    active: okp_core::settings::ResolvedPalette::Riviera,
+                }
+            }
+            okp_core::settings::AppearancePalette::AzureLight => {
+                okp_core::settings::ResolvedAppearance {
+                    light_palette: okp_core::settings::ResolvedPalette::AzureLight,
+                    dark_palette: okp_core::settings::ResolvedPalette::Scope,
+                    active: okp_core::settings::ResolvedPalette::AzureLight,
+                }
+            }
+            okp_core::settings::AppearancePalette::Scope => {
+                okp_core::settings::ResolvedAppearance {
+                    light_palette: settings.appearance_light_palette(),
+                    dark_palette: okp_core::settings::ResolvedPalette::Scope,
+                    active: okp_core::settings::ResolvedPalette::Scope,
+                }
+            }
+            okp_core::settings::AppearancePalette::Auto => settings.resolve_appearance(system_dark),
+        };
+    }
+    let resolved = settings.resolve_appearance(system_dark);
+    if settings.appearance_palette() == okp_core::settings::AppearancePalette::BeFeast
+        && let Some(theme_override) = settings_theme_override()
+    {
+        let dark = matches!(theme_override, AppearanceTheme::Dark);
+        return okp_core::settings::ResolvedAppearance {
+            light_palette: resolved.light_palette,
+            dark_palette: resolved.dark_palette,
+            active: if dark {
+                resolved.dark_palette
+            } else {
+                resolved.light_palette
+            },
+        };
+    }
+    resolved
+}
+
+fn env_palette_override() -> Option<okp_core::settings::AppearancePalette> {
+    let raw = env::var("OKP_PALETTE").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(okp_core::settings::AppearancePalette::from_setting(Some(
+        trimmed,
+    )))
+}
+
+pub(crate) fn apply_live_appearance_to_window(
+    window: &gtk::Window,
+    settings: &settings::SettingsStore,
+) -> okp_core::settings::ResolvedAppearance {
+    let resolved = resolve_live_appearance(settings);
+    css::apply_palette_css(resolved);
+    apply_dark_and_contrast_classes(window, resolved.is_dark());
+    resolved
+}
+
+pub(crate) fn apply_appearance_everywhere(
+    state: &Rc<RefCell<PlayerState>>,
+    settings_window: Option<&gtk::Window>,
+) -> okp_core::settings::ResolvedAppearance {
+    let (resolved, refresh) = {
+        let state = state.borrow();
+        (
+            resolve_live_appearance(&state.settings),
+            state.appearance_refresh.clone(),
+        )
+    };
+    css::apply_palette_css(resolved);
+    if let Some(window) = settings_window {
+        apply_dark_and_contrast_classes(window, resolved.is_dark());
+    }
+    if let Some(refresh) = refresh {
+        refresh(resolved);
+    }
+    resolved
+}
+
+fn apply_dark_and_contrast_classes(window: &gtk::Window, dark: bool) {
     if dark {
         window.add_css_class("is-dark");
+        window.remove_css_class("is-light");
     } else {
         window.remove_css_class("is-dark");
+        window.add_css_class("is-light");
     }
 
     let high_contrast = env::var("GTK_THEME")
@@ -395,14 +524,14 @@ pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCel
     let color_state = Rc::clone(&state);
     settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
         if let Some(window) = weak_window.upgrade() {
-            apply_settings_window_theme(&window, color_state.borrow().settings.appearance_theme());
+            apply_appearance_everywhere(&color_state, Some(&window));
         }
     });
 
     let weak_window = window.downgrade();
     settings.connect_gtk_theme_name_notify(move |_| {
         if let Some(window) = weak_window.upgrade() {
-            apply_settings_window_theme(&window, state.borrow().settings.appearance_theme());
+            apply_appearance_everywhere(&state, Some(&window));
         }
     });
 }

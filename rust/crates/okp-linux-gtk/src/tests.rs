@@ -1037,36 +1037,59 @@ fn settings_stays_in_the_width_safe_bottom_more_menu() {
 
 #[test]
 fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
-    let osc = include_str!("osc_bar.rs");
-    let controls = include_str!("controls.rs");
-    let css = include_str!("css.rs");
+    use crate::osc_bar::{VideoIIIKind, plan_video_iii_layout};
+    use okp_core::osc_overflow::OscControlId;
 
-    // The bar reports the floor at the compact metrics as its horizontal
-    // minimum - the narrowest row it can actually honour - so a narrow window
-    // hands it the real allocation instead of forcing back a minimum it cannot
-    // lay out inside and clipping the trailing controls (#729).
-    assert!(osc.contains("osc_overflow::compact_floor_width(&slots)"));
-    assert!(osc.contains("osc_overflow::plan(&slots, width, SPACING"));
-    // Collapsed controls are unmapped: not painted, focusable, or hit-testable.
-    assert!(osc.contains("child.set_child_visible(false)"));
-    // The row mirrors for right-to-left locales, keeping the layout RTL-safe.
-    assert!(osc.contains("gtk::TextDirection::Rtl"));
-    // The overflow entry is the final in-flow action, not a floating overlay.
-    assert!(controls.contains("bar.push(&controls.more_button, OscControlId::Overflow);"));
-    assert!(controls.contains("bar.set_collapsed_sink("));
-    // The custom container owns the pill inset, so the `.okp-controls` CSS
-    // padding is zeroed to avoid double-insetting the controls.
-    let controls_block = css
-        .split_once(".okp-controls {")
-        .expect("controls pill block")
-        .1
-        .split_once('}')
-        .expect("controls pill block close")
-        .0;
-    assert!(controls_block.contains("padding: 0;"));
-    assert!(!controls_block.contains("padding: 7px 14px;"));
-    assert!(osc.contains("pub(crate) const PAD_HORIZONTAL: i32 = 14;"));
-    assert!(osc.contains("pub(crate) const PAD_VERTICAL: i32 = 7;"));
+    let slots = vec![
+        (VideoIIIKind::MediaInfo, 220, 32),
+        (VideoIIIKind::Core(OscControlId::Play), 40, 40),
+        (VideoIIIKind::Core(OscControlId::Previous), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Next), 32, 32),
+        (VideoIIIKind::Core(OscControlId::Elapsed), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Timeline), 48, 20),
+        (VideoIIIKind::Core(OscControlId::Duration), 52, 20),
+        (VideoIIIKind::Core(OscControlId::Volume), 196, 34),
+        (VideoIIIKind::Core(OscControlId::Speed), 48, 30),
+        (VideoIIIKind::Core(OscControlId::Subtitles), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Audio), 32, 30),
+        (VideoIIIKind::PanelDivider, 1, 20),
+        (VideoIIIKind::Core(OscControlId::Chapters), 92, 30),
+        (VideoIIIKind::UpNext, 86, 30),
+        (VideoIIIKind::Core(OscControlId::Screenshot), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Fullscreen), 32, 30),
+        (VideoIIIKind::Core(OscControlId::Overflow), 32, 30),
+    ];
+
+    for width in [390, 440, 620, 680, 900, 1280] {
+        let height = if width < 680 { 124 } else { 86 };
+        let layout = plan_video_iii_layout(width, height, &slots, false);
+        let visible: Vec<_> = layout.placements.iter().filter(|p| p.visible).collect();
+        for i in 0..visible.len() {
+            let a = visible[i].rect;
+            assert!(
+                a.x >= 0 && a.x + a.width <= width,
+                "slot {:?} escaped width {width}: {a:?}",
+                visible[i].kind
+            );
+            for b_item in visible.iter().skip(i + 1) {
+                let b = b_item.rect;
+                let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+                let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlap at width {width}: {:?} ({a:?}) vs {:?} ({b:?})",
+                    visible[i].kind,
+                    b_item.kind
+                );
+            }
+        }
+        if width < 680 {
+            assert!(
+                !layout.collapsed.is_empty(),
+                "narrow width {width} must fold secondary controls into overflow"
+            );
+        }
+    }
 }
 
 #[test]

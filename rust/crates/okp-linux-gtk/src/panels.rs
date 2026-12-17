@@ -125,7 +125,9 @@ pub(crate) fn update_up_next_panel(
     let media_duration = snapshot.duration.unwrap_or(0.0);
 
     controls.chapters_button.set_sensitive(snapshot.has_media);
+    controls.up_next_button.set_sensitive(snapshot.has_media);
     if !snapshot.has_media {
+        controls.up_next_button.remove_css_class("is-selected");
         set_side_panel_user_visible(
             &controls.up_next_revealer,
             &controls.side_panel_fade_revealer,
@@ -151,10 +153,16 @@ pub(crate) fn update_up_next_panel(
     }
 
     let panel_visible = controls.side_panel_user_visible.get();
-    if panel_visible {
+    let current_mode = controls.side_panel_mode.get();
+    if panel_visible && current_mode == SidePanelMode::Chapters {
         controls.chapters_button.add_css_class("is-selected");
     } else {
         controls.chapters_button.remove_css_class("is-selected");
+    }
+    if panel_visible && current_mode == SidePanelMode::UpNext {
+        controls.up_next_button.add_css_class("is-selected");
+    } else {
+        controls.up_next_button.remove_css_class("is-selected");
     }
 
     let previous_snapshot = controls.side_panel_snapshot.borrow().clone();

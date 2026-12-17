@@ -4,9 +4,9 @@ use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
 use okp_session::history::HistoryPageRow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const WELCOME_ITEM_LIMIT: usize = 3;
+const WELCOME_ITEM_LIMIT: usize = 7;
 const HISTORY_LOADING_MILLIS: u64 = 180;
-const HISTORY_SEARCH_THRESHOLD: usize = 5;
+const HOME_HERO_HEIGHT: i32 = 224;
 
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
@@ -187,7 +187,9 @@ impl EmptySurface {
         self.footer.set_visible(true);
         self.footer_left_icon
             .set_icon_name(Some("okp-go-previous-symbolic"));
-        self.footer_left_label.set_text("Continue watching");
+        self.footer_left_label.set_text("Home");
+        self.nav_home_button.remove_css_class("is-selected");
+        self.nav_history_button.add_css_class("is-selected");
         self.sync_footer(state.borrow().private_session);
         replace_box_child(&self.history_host, &history_loading_page());
         self.stack.set_visible_child_name("history");
@@ -215,6 +217,8 @@ impl EmptySurface {
             return;
         }
         self.stack.set_visible_child_name("welcome");
+        self.nav_home_button.add_css_class("is-selected");
+        self.nav_history_button.remove_css_class("is-selected");
         self.footer_left_icon
             .set_icon_name(Some("okp-document-open-recent-symbolic"));
         self.footer_left_label.set_text("History");
@@ -314,11 +318,26 @@ fn continue_watching_welcome(
     content.set_halign(gtk::Align::Center);
     content.set_valign(gtk::Align::Start);
 
+    if let Some(hero_item) = items.first() {
+        content.append(&home_hero_card(
+            hero_item,
+            surface.clone(),
+            Rc::clone(&state),
+            Rc::clone(&status_toast),
+        ));
+    }
+
+    let section_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    section_header.add_css_class("okp-home-section-header");
     let title = gtk::Label::new(Some("Continue watching"));
     title.add_css_class("okp-welcome-recents-title");
+    title.add_css_class("okp-home-section-title");
     title.set_xalign(0.0);
+    title.set_hexpand(true);
     reflowing_copy(&title);
-    content.append(&title);
+    section_header.append(&title);
+    content.append(&section_header);
+
     let subtitle = gtk::Label::new(Some("Pick up where you left off — or open something new."));
     subtitle.add_css_class("okp-welcome-recents-subtitle");
     subtitle.set_xalign(0.0);
@@ -333,18 +352,14 @@ fn continue_watching_welcome(
     shelf.set_max_children_per_line(4);
     shelf.set_column_spacing(RECENT_GAP as u32);
     shelf.set_row_spacing(RECENT_GAP as u32);
-    // The shelf fills its column so the flow box decides the column count from the width it
-    // actually has. Sizing it to its own natural width instead would put the row at the
-    // mercy of what a given GTK reports a flow box's natural width to be, which is one
-    // column on some versions and the whole line on others. Uniform cards are guaranteed by
-    // the card itself (see `recent_card`), not by starving the box of width.
     shelf.set_hexpand(true);
     shelf.set_halign(gtk::Align::Fill);
-    for item in items {
-        shelf.insert(
-            &recent_card(item, Rc::clone(&state), Rc::clone(&status_toast)),
-            -1,
-        );
+    let secondary_items = if items.len() > 1 { &items[1..] } else { items };
+    for item in secondary_items {
+        let card = recent_card(item, Rc::clone(&state), Rc::clone(&status_toast));
+        let card_surface = surface.clone();
+        card.connect_clicked(move |_| card_surface.close_browse());
+        shelf.insert(&card, -1);
     }
     let (history_child, history_button) = recent_history_column(
         surface.clone(),
@@ -375,6 +390,126 @@ fn continue_watching_welcome(
     actions.set_halign(gtk::Align::Fill);
     content.append(&actions);
     (content, history_button)
+}
+
+pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static str {
+    match state_kind {
+        HistoryStateKind::Progress => "Resume",
+        HistoryStateKind::Finished | HistoryStateKind::Barely => "Play",
+    }
+}
+
+fn home_hero_card(
+    item: &HistoryItem,
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Overlay {
+    let hero = gtk::Overlay::new();
+    hero.add_css_class("okp-home-hero");
+    hero.set_hexpand(true);
+    hero.set_halign(gtk::Align::Fill);
+    hero.set_size_request(-1, HOME_HERO_HEIGHT);
+    hero.set_overflow(gtk::Overflow::Hidden);
+
+    let backdrop = history_thumbnail(item, WELCOME_CONTENT_WIDTH, HOME_HERO_HEIGHT, false);
+    backdrop.add_css_class("okp-home-hero-backdrop");
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.set_halign(gtk::Align::Fill);
+    backdrop.set_valign(gtk::Align::Fill);
+    hero.set_child(Some(&backdrop));
+
+    let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    scrim.add_css_class("okp-home-hero-scrim");
+    scrim.set_hexpand(true);
+    scrim.set_vexpand(true);
+    scrim.set_can_target(false);
+    hero.add_overlay(&scrim);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    body.add_css_class("okp-home-hero-content");
+    body.set_halign(gtk::Align::Fill);
+    body.set_valign(gtk::Align::End);
+    body.set_hexpand(true);
+
+    let eyebrow_text = if item.state_kind == HistoryStateKind::Progress {
+        "CONTINUE WATCHING"
+    } else {
+        "RECENTLY PLAYED"
+    };
+    let eyebrow = gtk::Label::new(Some(eyebrow_text));
+    eyebrow.add_css_class("okp-home-hero-eyebrow");
+    eyebrow.set_xalign(0.0);
+    body.append(&eyebrow);
+
+    let title = gtk::Label::new(Some(&item.title));
+    title.add_css_class("okp-home-hero-title");
+    title.set_xalign(0.0);
+    title.set_width_chars(1);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    body.append(&title);
+
+    let meta_text = if item.duration.is_finite() && item.duration > 0.0 {
+        format!(
+            "{} · {}",
+            item.location,
+            okp_core::recents_shelf::runtime_label(item.duration)
+        )
+    } else {
+        item.location.clone()
+    };
+    let meta = gtk::Label::new(Some(&meta_text));
+    meta.add_css_class("okp-home-hero-meta");
+    meta.set_xalign(0.0);
+    meta.set_width_chars(1);
+    meta.set_ellipsize(pango::EllipsizeMode::Middle);
+    body.append(&meta);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    actions.add_css_class("okp-home-hero-actions");
+    actions.set_valign(gtk::Align::Center);
+
+    let action_label = home_hero_action_label(item.state_kind);
+    let primary = icon_text_button("okp-media-playback-start-symbolic", action_label);
+    primary.add_css_class("okp-home-hero-button");
+    primary.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
+    let source = item.source();
+    let click_state = Rc::clone(&state);
+    let click_toast = Rc::clone(&status_toast);
+    let click_surface = surface;
+    primary.connect_clicked(move |_| {
+        if load_history_source(&click_state, source.clone()) {
+            click_surface.close_browse();
+        } else {
+            click_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        }
+    });
+    actions.append(&primary);
+
+    let progress_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    progress_box.set_valign(gtk::Align::Center);
+    if item.progress > 0.0 {
+        let progress = gtk::ProgressBar::new();
+        progress.add_css_class("okp-home-hero-progress");
+        progress.set_size_request(148, -1);
+        progress.set_fraction(item.progress);
+        progress_box.append(&progress);
+    }
+    let state_text = if item.state_kind == HistoryStateKind::Finished {
+        "✓ Finished"
+    } else {
+        item.state_label.as_str()
+    };
+    let state_label = gtk::Label::new(Some(state_text));
+    state_label.add_css_class("okp-home-hero-state");
+    state_label.set_xalign(0.0);
+    progress_box.append(&state_label);
+    actions.append(&progress_box);
+
+    body.append(&actions);
+    hero.add_overlay(&body);
+    hero
 }
 
 /// One Continue-watching card: a fixed-width tile, never a text-shaped one.
@@ -586,6 +721,113 @@ fn welcome_drop_target(
     button
 }
 
+pub(crate) struct IdleNavWidgets {
+    pub(crate) bar: gtk::Box,
+    pub(crate) home_button: gtk::Button,
+    pub(crate) history_button: gtk::Button,
+    pub(crate) return_button: gtk::Button,
+    pub(crate) return_label: gtk::Label,
+}
+
+pub(crate) fn idle_navigation_bar(
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> IdleNavWidgets {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    bar.add_css_class("okp-idle-titlebar");
+    bar.add_css_class("okp-top-nav-bar");
+    bar.set_hexpand(true);
+
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    brand.set_valign(gtk::Align::Center);
+    let mark = canonical_brand_mark(20, 11, "okp-idle-titlebar-mark");
+    brand.append(&mark);
+    let title = gtk::Label::new(Some("OK Player"));
+    title.add_css_class("okp-idle-titlebar-text");
+    brand.append(&title);
+    bar.append(&brand);
+
+    let nav_group = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    nav_group.add_css_class("okp-top-nav-pills");
+    nav_group.set_halign(gtk::Align::Center);
+    nav_group.set_valign(gtk::Align::Center);
+    nav_group.set_hexpand(true);
+
+    let home_button = gtk::Button::with_label("Home");
+    home_button.add_css_class("okp-top-nav-button");
+    home_button.add_css_class("is-selected");
+    home_button.set_has_frame(false);
+    nav_group.append(&home_button);
+
+    let history_button = gtk::Button::with_label("History");
+    history_button.add_css_class("okp-top-nav-button");
+    history_button.set_has_frame(false);
+    nav_group.append(&history_button);
+
+    let open_button = gtk::MenuButton::builder().label("Open…").build();
+    open_button.add_css_class("okp-top-nav-button");
+    open_button.set_has_frame(false);
+    let open_popover = gtk::Popover::new();
+    open_popover.set_has_arrow(false);
+    let open_menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    open_menu.add_css_class("okp-history-actions-popover");
+
+    let open_file_item = history_action_button("okp-document-open-symbolic", "Open File…");
+    let of_parent = parent.clone();
+    let of_state = Rc::clone(&state);
+    let of_toast = Rc::clone(&status_toast);
+    let of_popover = open_popover.clone();
+    open_file_item.connect_clicked(move |_| {
+        of_popover.popdown();
+        open_media_dialog(&of_parent, Rc::clone(&of_state), Rc::clone(&of_toast));
+    });
+    open_menu.append(&open_file_item);
+
+    let open_url_item = history_action_button("okp-insert-link-symbolic", "Open URL…");
+    let ou_parent = parent.clone();
+    let ou_state = Rc::clone(&state);
+    let ou_toast = Rc::clone(&status_toast);
+    let ou_popover = open_popover.clone();
+    open_url_item.connect_clicked(move |_| {
+        ou_popover.popdown();
+        open_url_dialog(&ou_parent, Rc::clone(&ou_state), Rc::clone(&ou_toast));
+    });
+    open_menu.append(&open_url_item);
+
+    open_popover.set_child(Some(&open_menu));
+    open_button.set_popover(Some(&open_popover));
+    nav_group.append(&open_button);
+    bar.append(&nav_group);
+
+    let return_button = gtk::Button::new();
+    return_button.add_css_class("okp-return-video-pill");
+    return_button.set_has_frame(false);
+    return_button.set_valign(gtk::Align::Center);
+    return_button.set_margin_end(196);
+    return_button.set_visible(false);
+    return_button.set_tooltip_text(Some("Return to active video"));
+    let return_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let return_icon = gtk::Image::from_icon_name("okp-media-playback-start-symbolic");
+    return_icon.set_pixel_size(12);
+    let return_label = gtk::Label::new(Some("Back to Video"));
+    return_label.set_max_width_chars(22);
+    return_label.set_ellipsize(pango::EllipsizeMode::End);
+    return_content.append(&return_icon);
+    return_content.append(&return_label);
+    return_button.set_child(Some(&return_content));
+    bar.append(&return_button);
+
+    IdleNavWidgets {
+        bar,
+        home_button,
+        history_button,
+        return_button,
+        return_label,
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn idle_titlebar() -> gtk::Box {
     let titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     titlebar.add_css_class("okp-idle-titlebar");
@@ -794,19 +1036,15 @@ fn history_page(
         }
     };
 
-    if all_items.len() > HISTORY_SEARCH_THRESHOLD {
-        let search = chrome_search_entry();
-        search.add_css_class("okp-history-search");
-        search.set_placeholder_text(Some("Search…"));
-        search.set_width_chars(24);
-        header.append(&search);
-        let render = Rc::new(render_rows);
-        let render_changed = Rc::clone(&render);
-        search.connect_search_changed(move |entry| render_changed(entry.text().as_str()));
-        render("");
-    } else {
-        render_rows("");
-    }
+    let search = chrome_search_entry();
+    search.add_css_class("okp-history-search");
+    search.set_placeholder_text(Some("Search history…"));
+    search.set_width_chars(24);
+    header.append(&search);
+    let render = Rc::new(render_rows);
+    let render_changed = Rc::clone(&render);
+    search.connect_search_changed(move |entry| render_changed(entry.text().as_str()));
+    render("");
     content.append(&rows_host);
     page
 }
@@ -1004,11 +1242,13 @@ fn history_row(
     let play_state = Rc::clone(&state);
     let play_parent = parent.clone();
     let play_toast = Rc::clone(&status_toast);
+    let play_surface = surface.clone();
     button.connect_clicked(move |_| {
         if !load_history_source(&play_state, source.clone()) {
             play_toast.show(MISSING_HISTORY_FILE_NOTICE);
             return;
         }
+        play_surface.close_browse();
         play_parent.present();
     });
 
