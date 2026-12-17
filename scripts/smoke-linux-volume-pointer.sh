@@ -182,20 +182,35 @@ check() {
   fi
 }
 
+# Read the speaker button's settled geometry published under OKP_DEBUG_INTERACTIONS
+# rather than hardcoding window coordinates.
+speaker_line=""
+for _ in {1..40}; do
+  speaker_line="$(grep 'interaction: geometry part=osc-volume-0 ' "$LOG" | tail -n1 || true)"
+  [[ -n "$speaker_line" ]] && break
+  sleep 0.1
+done
+if [[ -z "$speaker_line" ]]; then
+  echo "the volume button never published its geometry" >&2
+  exit 1
+fi
+SPEAKER_X="$(awk -v x="$(field "$speaker_line" local-x)" -v w="$(field "$speaker_line" w)" \
+  'BEGIN { printf "%d", x + w / 2 + 0.5 }')"
+SPEAKER_Y="$(awk -v y="$(field "$speaker_line" local-y)" -v h="$(field "$speaker_line" h)" \
+  'BEGIN { printf "%d", y + h / 2 + 0.5 }')"
+
 open_capsule() {
   xdotool mousemove --sync --window "$window_id" 100 100
-  sleep 0.5
-  xdotool mousemove --sync --window "$window_id" 660 629
-  sleep 0.6
+  sleep 0.4
+  xdotool mousemove --sync --window "$window_id" "$SPEAKER_X" "$SPEAKER_Y"
 }
 
 # The app publishes where the capsule track sits in the window once the popup is open.
+track_marker="$(( $(line_count) + 1 ))"
 open_capsule
-# Let the capsule's open transition settle; the newest report is the settled one.
-sleep 1
 track_line=""
 for _ in {1..40}; do
-  track_line="$(grep 'interaction: volume-track ' "$LOG" | tail -n1 || true)"
+  track_line="$(tail -n +"$track_marker" "$LOG" | grep 'interaction: volume-track ' | tail -n1 || true)"
   [[ -n "$track_line" ]] && break
   sleep 0.1
 done
@@ -208,12 +223,24 @@ TRACK_Y="$(awk -v y="$(field "$track_line" window-y)" -v h="$(field "$track_line
   'BEGIN { printf "%d", y + h / 2 + 0.5 }')"
 printf 'track: origin-window-x=%s centre-window-y=%s (%s)\n' "$origin" "$TRACK_Y" "$track_line" >>"$REPORT"
 
-# Steps move between track points inside the open capsule. Manual diagnostic for now:
-# entering the popup capsule from the speaker under Xvfb is not yet reliable, so this
-# is not a CI gate.
+# Walk the pointer smoothly from the speaker button up across the gap and into the
+# popup capsule (#1216). Under Xvfb + xfwm4, a single warp straight from the speaker
+# button onto the non-autohide GtkPopover delivers EnterNotify without a follow-up
+# MotionNotify inside the popup, so GTK routes the first click to the parent window
+# and the hover-grace timer closes the capsule.
+enter_capsule() {
+  local steps=5 step y
+  for step in $(seq 1 "$steps"); do
+    y="$(( SPEAKER_Y + (TRACK_Y - SPEAKER_Y) * step / steps ))"
+    xdotool mousemove --sync --window "$window_id" "$SPEAKER_X" "$y"
+    sleep 0.02
+  done
+}
+enter_capsule
+
 aim() {
   xdotool mousemove --sync --window "$window_id" "$((origin + $1))" "$TRACK_Y"
-  sleep 0.25
+  sleep 0.1
 }
 
 for track_x in 14 30 55 80 104; do

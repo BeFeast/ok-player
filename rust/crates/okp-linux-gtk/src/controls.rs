@@ -607,6 +607,8 @@ impl VolumeControl {
         let capsule_motion = gtk::EventControllerMotion::new();
         let enter = self.clone();
         capsule_motion.connect_enter(move |_, _, _| enter.open());
+        let moved = self.clone();
+        capsule_motion.connect_motion(move |_, _, _| moved.cancel_close());
         let leave = self.clone();
         capsule_motion.connect_leave(move |_| leave.schedule_close());
         self.capsule.add_controller(capsule_motion);
