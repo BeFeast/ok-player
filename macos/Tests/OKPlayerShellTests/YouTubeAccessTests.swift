@@ -10,6 +10,7 @@ private final class FakeWebAccess: YouTubeWebAccessing {
     var minted: MintedPoToken?
     var storeCookies: [WebCookie] = []
     var signInSucceeds = true
+    var beforeSignInReply: (() -> Void)?
     private(set) var mintedFor: [String] = []
     private(set) var stored: [[WebCookie]] = []
     private(set) var signInShown = 0
@@ -32,6 +33,7 @@ private final class FakeWebAccess: YouTubeWebAccessing {
     func presentSignIn(completion: @escaping (Bool) -> Void) {
         signInShown += 1
         if signInSucceeds { storeCookies = [YouTubeAccessTests.cookie("SAPISID")] }
+        beforeSignInReply?()
         completion(signInSucceeds)
     }
 
@@ -225,6 +227,24 @@ final class YouTubeAccessTests: XCTestCase {
         XCTAssertEqual(web.signInShown, 1)
         XCTAssertFalse(web.playbackAuthorized)
         XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testChangingIdentityDuringSignInAlwaysCompletesWithoutConnecting() {
+        for duringRead in [false, true] {
+            let web = FakeWebAccess()
+            let controller = YouTubeAccessController(web: web)
+            web.postponeExport = duringRead
+            web.beforeSignInReply = { [weak controller] in controller?.signOut {} }
+            var replies: [Bool] = []
+            controller.signIn(forPlayback: true) { replies.append($0) }
+            if duringRead {
+                controller.signOut {}
+                web.reply?([])
+            }
+            XCTAssertEqual(replies, [false])
+            XCTAssertEqual(web.signInShown, duringRead ? 0 : 1)
+            XCTAssertFalse(web.playbackAuthorized)
+        }
     }
 
     func testTransientEmptyCookieSnapshotKeepsConnectedPlayback() {

@@ -102,14 +102,14 @@ final class YouTubeAccessController {
     func signIn(forPlayback: Bool = false, completion: @escaping (Bool) -> Void) {
         let request = identity
         checkSignedIn { [weak self] alreadySignedIn in
-            guard let self, request == self.identity else { return }
+            guard let self, request == self.identity else { return completion(false) }
             if alreadySignedIn {
                 self.onSignedInChanged?(true)
                 completion(true)
                 return
             }
             self.web.presentSignIn { [weak self] signedIn in
-                guard let self, request == self.identity else { return }
+                guard let self, request == self.identity else { return completion(false) }
                 if signedIn {
                     self.signedOut = false
                     if forPlayback { self.connectForPlayback() }

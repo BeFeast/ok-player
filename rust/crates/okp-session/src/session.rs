@@ -3626,6 +3626,9 @@ impl State {
             }
             if self.machine.machine().status() == PlaybackStatus::Opening {
                 match update {
+                    UrlOpenUpdate::AccountUnavailable => self.queue.push(Event::Notice {
+                        text: "YouTube sign-in unavailable. Opening without your account. Sign in again in Settings → Integration → YouTube.".to_owned(),
+                    }),
                     UrlOpenUpdate::Step(step)
                         if self.status.url_open_step() != Some(UrlOpenStep::OpeningStream {}) =>
                     {
@@ -7938,6 +7941,55 @@ mod tests {
             lock(&session.shared.state)
                 .url_resolver
                 .wait_for_managed_update();
+        }
+
+        #[test]
+        fn connected_account_expiry_notifies_once_and_points_to_settings_on_a_bot_check() {
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot. Use --cookies" >&2
+exit 1"#,
+            );
+            let (session, _engine) = fake_session();
+            configure_web_access(&session, &fake);
+            let send = |action| session.dispatch(&Command::YoutubeAccess { action });
+            send(YoutubeAccessAction::Account { connected: true });
+            session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
+            let mut notices = Vec::new();
+            let mut failure = None;
+            assert!(wait_for(|| {
+                for event in session.drain_events() {
+                    match event {
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::AccountCookies { generation },
+                        } => {
+                            send(YoutubeAccessAction::AccountCookies {
+                                generation,
+                                cookies: Vec::new(),
+                            });
+                        }
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::MintPoToken { video_id },
+                        } => {
+                            send(YoutubeAccessAction::PoTokenUnavailable { video_id });
+                        }
+                        Event::Notice { text } if text.contains("without your account") => {
+                            notices.push(text)
+                        }
+                        Event::Error { message, .. } => failure = Some(message),
+                        _ => {}
+                    }
+                }
+                failure.is_some()
+            }));
+            assert_eq!(notices.len(), 1);
+            assert!(
+                failure
+                    .unwrap()
+                    .contains("Settings → Integration → YouTube")
+            );
         }
 
         #[test]

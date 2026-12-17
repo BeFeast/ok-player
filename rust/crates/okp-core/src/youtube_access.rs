@@ -148,6 +148,8 @@ pub enum SignInOffer {
     PrivateSession,
     /// Not signed in yet: the card offers it.
     Offered,
+    /// Playback was authorized but the app's store has no live session.
+    AccountUnavailable,
     /// The sign-in was used and YouTube still refused.
     AlreadySignedIn,
 }
@@ -1683,6 +1685,10 @@ pub fn bot_wall_diagnostic(
             format!(
                 "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
             ),
+        ),
+        SignInOffer::AccountUnavailable => (
+            PlaybackFailureKind::Application,
+            "Your YouTube sign-in is unavailable. Sign in again in Settings → Integration → YouTube and retry.".to_owned(),
         ),
         SignInOffer::AlreadySignedIn => (
             PlaybackFailureKind::Application,

@@ -180,6 +180,7 @@ struct Job {
 }
 
 pub(crate) enum UrlOpenUpdate {
+    AccountUnavailable,
     Step(TimedUrlStep),
     DirectUnavailable(TimedUrlStep),
     Title(String),
@@ -2538,6 +2539,11 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
+            } else if job.asked_cookies
+                && self.account_open(&job.original_url)
+                && self.trusted_extractor(&job.executable)
+            {
+                SignInOffer::AccountUnavailable
             } else if self.account_connected
                 || !youtube_access::is_account_video(&job.original_url)
                 || !self.trusted_extractor(&job.executable)
@@ -2607,6 +2613,11 @@ impl SessionUrlResolver {
                         job.resume_from,
                         job.request_id,
                         false,
+                    );
+                    publish_update(
+                        &self.updates,
+                        UrlOpenUpdate::AccountUnavailable,
+                        &self.notify,
                     );
                 } else if youtube_access::has_youtube_sign_in(cookies, unix_now()) {
                     self.start_signed_in(job, cookies);
