@@ -13,6 +13,7 @@ const HOME_CARD_HEIGHT: i32 = 128;
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
 pub(crate) const RECENT_CARD_WIDTH: i32 = 194;
+#[allow(dead_code)]
 const RECENT_CARD_HEIGHT: i32 = 110;
 const RECENT_SHELF_ROW_HEIGHT: i32 = 148;
 const RECENT_GAP: i32 = 14;
@@ -649,6 +650,7 @@ fn home_continuation_card(
 /// out on a grid. The thumbnail is a sized frame with its poster as a non-measured overlay
 /// child, and both labels carry a Pango bound - see the comment on the title. Layout dictates
 /// the text here; the text never dictates layout (#702).
+#[allow(dead_code)]
 pub(crate) fn recent_card(
     item: &HistoryItem,
     state: Rc<RefCell<PlayerState>>,
@@ -887,6 +889,7 @@ pub(crate) fn idle_navigation_bar(
     nav_group.set_halign(gtk::Align::Center);
     nav_group.set_valign(gtk::Align::Center);
     nav_group.set_hexpand(true);
+    nav_group.set_margin_end(148);
 
     let home_button = gtk::Button::with_label("Home");
     home_button.add_css_class("okp-top-nav-button");
