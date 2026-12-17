@@ -22,6 +22,54 @@ use uuid::Uuid;
 
 use crate::youtube_open::host_matches_domain;
 
+/// Ignore the normal tail and the stale position a seek to the end
+/// can expose. The caller also checks the current, playing VOD identity.
+#[must_use]
+pub fn premature_vod_end(
+    position: Option<f64>,
+    duration: Option<f64>,
+    last_seek: Option<Instant>,
+) -> bool {
+    last_seek.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        && position
+            .zip(duration)
+            .is_some_and(|(at, duration)| at > 1.0 && duration.is_finite() && at + 5.0 < duration)
+}
+
+/// A speculative public guest is held before audio can start. Check for
+/// refusal before each transition and release only the file-local pause.
+#[derive(Clone, Copy)]
+pub enum GuestStart {
+    Loading,
+    Checking(Instant),
+    Releasing(Instant),
+}
+
+impl GuestStart {
+    pub fn loaded(&mut self, now: Instant) {
+        if matches!(self, Self::Loading) {
+            crate::open_trace::mark("youtube guest checking");
+            *self = Self::Checking(now + Duration::from_millis(100));
+        }
+    }
+
+    /// True once playback can be published to the queue and History.
+    pub fn ready(&mut self, now: Instant, paused: bool, release: impl FnOnce() -> bool) -> bool {
+        match *self {
+            Self::Checking(at) if now >= at => {
+                if !release() {
+                    return true;
+                }
+                crate::open_trace::mark("youtube guest released");
+                *self = Self::Releasing(now + Duration::from_secs(1));
+                false
+            }
+            Self::Releasing(at) => !paused || now >= at,
+            _ => false,
+        }
+    }
+}
+
 const PREFIX: &str = "okpyt://";
 const HANDOFF_LIFETIME: Duration = Duration::from_secs(60);
 const OPEN_PREWARM_WAIT: Duration = Duration::from_millis(250);

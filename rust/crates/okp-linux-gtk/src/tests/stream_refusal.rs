@@ -87,6 +87,18 @@ fn messages(lines: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn ordinary_url_eof_is_left_to_the_playlist_even_if_still_loading() {
+    let source = "https://example.org/video.mp4";
+    let state = Rc::new(RefCell::new(PlayerState {
+        resolved_engine_url: Some(source.into()),
+        media_load_state: network_media::MediaLoadState::Loading,
+        ..PlayerState::default()
+    }));
+    assert!(!handle_interrupted_eof(&state, Some(source), Some(90.0)));
+    assert!(!state.borrow().url_resolver.is_resolving());
+}
+
+#[test]
 fn a_refused_main_stream_resolves_the_track_again_once_and_keeps_up_next() {
     let root = tempfile::tempdir().unwrap();
     let state = player(root.path());

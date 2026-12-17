@@ -42,7 +42,9 @@ use okp_core::youtube_access::{
     PoTokenCache, RecoveryOutcome, SessionPoToken, SignInOffer, StreamCheck, WebCookie,
 };
 use okp_core::youtube_direct::GuestPlayer;
-use okp_mpv::{Mpv, MpvError};
+mod playback;
+pub(crate) use playback::StreamRecovery;
+pub use playback::{ResolvedPlayback, VodEnd};
 
 use crate::status::{TimedUrlStep, UrlOpenStep};
 use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
@@ -51,37 +53,6 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// Custom direct guest callback, recording a definitive visionOS response.
 pub type ResolveGuest =
     Arc<dyn Fn(&str, &ResolveControl, &AtomicBool) -> Option<ResolvedUrlStream> + Send + Sync>;
-
-/// Load the resolved streams and their per-file metadata in libmpv.
-pub fn load_resolved_mpv(
-    mpv: &Mpv,
-    resolved: &ResolvedUrlStream,
-    resume_from: Option<f64>,
-) -> Result<Option<i64>, MpvError> {
-    let mut options = vec![("ytdl", "no".to_owned())];
-    if let Some(seconds) = resume_from {
-        options.push((
-            "start",
-            crate::protocol::media_position(seconds).to_string(),
-        ));
-    }
-    for (name, value) in [
-        ("force-media-title", &resolved.title),
-        ("audio-file", &resolved.audio_url),
-        ("user-agent", &resolved.user_agent),
-        ("referrer", &resolved.referrer),
-    ] {
-        if let Some(value) = value {
-            options.push((name, value.clone()));
-        }
-    }
-    if let Some(chapters) = resolved.chapters_ffmetadata() {
-        options.push(("chapters-file", format!("memory://{chapters}")));
-    }
-    mpv.set_media_source(None);
-    okp_core::open_trace::mark("mpv loadfile");
-    mpv.load_with_file_options(&resolved.media_url, &options)
-}
 
 /// How long the resolver waits for the shell to answer a request before it
 /// goes on without that step.

@@ -537,7 +537,7 @@ fn jellyfin_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, St
 /// Let mpv buffer before the clock begins and when it restarts after a
 /// seek. The threshold is media time, so a warm seek incurs no fixed wait.
 /// Keep the demuxer's read-ahead and back buffer, including user limits.
-fn youtube_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
+pub(crate) fn youtube_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
     let configured = |name: &str| {
         startup
             .iter()
@@ -563,7 +563,7 @@ fn youtube_cache_options(startup: &[(String, String)]) -> Vec<(&'static str, Str
     options
 }
 
-fn youtube_stream_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
+pub(crate) fn youtube_stream_options(startup: &[(String, String)]) -> Vec<(&'static str, String)> {
     [
         ("demuxer-max-bytes", "134217728"),     // 128 MiB ahead
         ("demuxer-max-back-bytes", "67108864"), // 64 MiB behind
@@ -701,6 +701,71 @@ fn resolved_target(
         options.push(("audio-file", audio.clone()));
     }
     resolved.media_url.clone()
+}
+
+pub(crate) struct ResolvedLoad {
+    pub(crate) target: String,
+    pub(crate) uris: Vec<String>,
+    pub(crate) held: bool,
+    pub(crate) options: Vec<(&'static str, String)>,
+}
+
+/// One transport and file-local option set for Session and shells which
+/// own their libmpv instance. No synchronous property reads on the UI thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_resolved_load(
+    mpv: &Mpv,
+    resolved: &ResolvedUrlStream,
+    resume_from: Option<f64>,
+    cache_scope: Option<&str>,
+    mpv_version: Option<&str>,
+    probed: Option<okp_core::youtube_stream::ProbedVodTracks>,
+    check_guest: bool,
+    youtube_options: &[(&'static str, String)],
+    youtube_stream_options: &[(&'static str, String)],
+) -> ResolvedLoad {
+    let mut options: Vec<(&str, String)> = Vec::new();
+    let (target, registered_uris) = resolved_engine_target(
+        resolved,
+        youtube_options,
+        youtube_stream_options,
+        &mut options,
+        resume_from,
+        cache_scope,
+        mpv_version,
+        probed,
+    );
+    // Pause is an entry option. Queueing it after loadfile can already
+    // have sent samples from a refused guest stream to the audio output.
+    let held = check_guest
+        && cache_scope.is_some()
+        && !registered_uris.is_empty()
+        && !mpv.observed_playback_state().paused;
+    if held {
+        options.push(("pause", "yes".to_owned()));
+    }
+    if let Some(seconds) = resume_from {
+        options.push(("start", media_position(seconds).to_string()));
+    }
+    if let Some(title) = resolved.title.as_ref() {
+        options.push(("force-media-title", title.clone()));
+    }
+    if let Some(user_agent) = resolved.user_agent.as_ref() {
+        options.push(("user-agent", user_agent.clone()));
+    }
+    if let Some(referrer) = resolved.referrer.as_ref() {
+        options.push(("referrer", referrer.clone()));
+    }
+    // The stream URL has no chapters of its own: hand libmpv the page's.
+    if let Some(chapters) = resolved.chapters_ffmetadata() {
+        options.push(("chapters-file", format!("memory://{chapters}")));
+    }
+    ResolvedLoad {
+        target,
+        uris: registered_uris,
+        held,
+        options,
+    }
 }
 
 /// Session defaults followed by the shell's options, which win on conflict.
@@ -890,42 +955,22 @@ impl Engine for MpvEngine {
         check_guest: bool,
     ) -> Result<(Option<i64>, String, bool), String> {
         self.cancel_active_youtube_streams(true);
-        let mut options: Vec<(&str, String)> = Vec::new();
-        let (target, registered_uris) = resolved_engine_target(
+        let ResolvedLoad {
+            target,
+            uris: registered_uris,
+            held,
+            options,
+        } = prepare_resolved_load(
+            &self.mpv,
             resolved,
-            &self.youtube_options,
-            &self.youtube_stream_options,
-            &mut options,
             resume_from,
             (!private).then_some(self.cache_scope.as_str()),
             self.mpv_version.as_deref(),
             probed,
+            check_guest,
+            &self.youtube_options,
+            &self.youtube_stream_options,
         );
-        // Pause is an entry option. Queueing it after loadfile can already
-        // have sent samples from a refused guest stream to the audio output.
-        let held = check_guest
-            && !private
-            && !registered_uris.is_empty()
-            && !self.mpv.observed_playback_state().paused;
-        if held {
-            options.push(("pause", "yes".to_owned()));
-        }
-        if let Some(seconds) = resume_from {
-            options.push(("start", media_position(seconds).to_string()));
-        }
-        if let Some(title) = resolved.title.as_ref() {
-            options.push(("force-media-title", title.clone()));
-        }
-        if let Some(user_agent) = resolved.user_agent.as_ref() {
-            options.push(("user-agent", user_agent.clone()));
-        }
-        if let Some(referrer) = resolved.referrer.as_ref() {
-            options.push(("referrer", referrer.clone()));
-        }
-        // The stream URL has no chapters of its own: hand libmpv the page's.
-        if let Some(chapters) = resolved.chapters_ffmetadata() {
-            options.push(("chapters-file", format!("memory://{chapters}")));
-        }
         self.mpv.set_media_source(None);
         if !registered_uris.is_empty() {
             self.replace_active_youtube_streams(registered_uris);
