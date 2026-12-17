@@ -312,6 +312,9 @@ pub(crate) struct InstallContext {
     /// A desktop entry for OK Player outside the user's data directory: a system package owns
     /// the integration, and a user entry would shadow it.
     pub(crate) system_entry: bool,
+    /// `$OKP_SKIP_OPEN_INSTALLER` or `$OKP_SKIP_APPIMAGE_INSTALL_OFFER`: an automated run that
+    /// must not get the startup install dialog. `--install-appimage` still installs.
+    pub(crate) skip_startup_offer: bool,
 }
 
 impl InstallContext {
@@ -335,7 +338,18 @@ impl InstallContext {
             ),
             data_home,
             system_entry,
+            skip_startup_offer: env::var_os("OKP_SKIP_OPEN_INSTALLER").is_some()
+                || env::var_os("OKP_SKIP_APPIMAGE_INSTALL_OFFER").is_some(),
         }
+    }
+
+    /// The install to offer in the startup dialog: [`Self::plan`], unless the run asked for no
+    /// install dialog.
+    pub(crate) fn startup_plan(&self) -> Option<InstallPlan> {
+        if self.skip_startup_offer {
+            return None;
+        }
+        self.plan()
     }
 
     /// The install to offer, if any: an AppImage build of the managed channel, started from
@@ -672,10 +686,7 @@ pub(crate) fn install_summary(plan: &InstallPlan, outcome: &InstallOutcome) -> S
 
 /// After the first window is shown: offer to install a downloaded AppImage.
 pub(crate) fn offer_install_on_startup(window: &gtk::ApplicationWindow) {
-    if env::var_os("OKP_SKIP_APPIMAGE_INSTALL_OFFER").is_some() {
-        return;
-    }
-    let Some(plan) = InstallContext::current().plan() else {
+    let Some(plan) = InstallContext::current().startup_plan() else {
         return;
     };
     let window = window.downgrade();
@@ -795,6 +806,7 @@ mod tests {
             flatpak: false,
             data_home: Some(home.join(".local/share")),
             system_entry: false,
+            skip_startup_offer: false,
         }
     }
 
@@ -1055,6 +1067,23 @@ mod tests {
         fs::write(root.join(MANAGED_IMAGE), b"mine").unwrap();
         assert_eq!(managed_image(&root), ManagedImage::Foreign);
         assert_eq!(base.plan(), None);
+    }
+
+    #[test]
+    fn automated_runs_skip_the_startup_offer_but_not_the_explicit_install() {
+        let home = tempfile::tempdir().unwrap();
+        let download = home.path().join("Downloads/ok.AppImage");
+        fake_appimage(&download, b"x");
+        let base = context(home.path(), &download, 1400);
+        assert!(base.startup_plan().is_some());
+        assert_eq!(base.startup_plan(), base.plan());
+
+        let skipped = InstallContext {
+            skip_startup_offer: true,
+            ..base.clone()
+        };
+        assert_eq!(skipped.startup_plan(), None);
+        assert!(skipped.plan().is_some());
     }
 
     #[test]
