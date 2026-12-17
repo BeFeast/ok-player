@@ -389,9 +389,10 @@ fn wayland_display_resource(_display: &gdk::Display) -> Option<NativeWaylandDisp
 fn start_event_pump_for_session(mpv: &mut Mpv) {
     let headless_fit_session = std::env::var_os("OKP_MAIN_WINDOW_FIT_ONLY")
         .is_some_and(|value| value == std::ffi::OsStr::new("1"));
-    // Headless smokes with no desktop audio service: libmpv's PipeWire device
-    // enumeration can then stall the engine core inside `pw_thread_loop_stop`, and the
-    // next synchronous property write on the UI thread waits with it (#1276).
+    // Headless or non-PipeWire sessions: libmpv's PipeWire device enumeration
+    // can stall the engine core inside `pw_thread_loop_stop` when no PipeWire
+    // daemon is reachable, and the UI thread's next property write waits with
+    // it (#1276, #1285).
     let audio_devices_disabled = std::env::var_os("OKP_DISABLE_AUDIO_DEVICES")
         .is_some_and(|value| value == std::ffi::OsStr::new("1"));
     if headless_fit_session {
@@ -399,6 +400,9 @@ fn start_event_pump_for_session(mpv: &mut Mpv) {
         mpv.start_event_pump_without_audio_devices();
     } else if audio_devices_disabled {
         eprintln!("audio-device observation disabled (OKP_DISABLE_AUDIO_DEVICES)");
+        mpv.start_event_pump_without_audio_devices();
+    } else if !okp_mpv::audio_device_observation_available() {
+        eprintln!("audio-device observation disabled (no reachable PipeWire daemon)");
         mpv.start_event_pump_without_audio_devices();
     } else {
         mpv.start_event_pump();

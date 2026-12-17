@@ -11,8 +11,9 @@ pub use player::{
     InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvError, MpvEvent, NativeWaylandDisplay,
     OpenGlRenderer, PlaybackDiagnostics, PlaybackState, RawScreenshot, RenderTargetSize,
     RenderUpdate, RenderUpdateHandle, Track, TrackKind, VideoDimensions, WaylandDmabufTarget,
-    WaylandPresentationFeedback, current_gl_renderer, current_render_target_size,
-    error_description, resolve_render_target_size, software_render_format,
+    WaylandPresentationFeedback, audio_device_observation_available, current_gl_renderer,
+    current_render_target_size, error_description, resolve_render_target_size,
+    software_render_format,
 };
 pub use player::{
     MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,

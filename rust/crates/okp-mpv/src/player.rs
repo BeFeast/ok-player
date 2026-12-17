@@ -1661,14 +1661,26 @@ impl Mpv {
     /// about, register the wakeup callback, and spawn the thread that reads
     /// state off the UI thread. Idempotent; call once after the handle is
     /// created (and, in the shell, after `mark_ui_thread`).
+    ///
+    /// On Linux, `audio-device-list` / `audio-device` observation is skipped
+    /// when no PipeWire daemon socket is reachable so libmpv's PipeWire hotplug
+    /// teardown cannot stall the core thread in `pw_thread_loop_stop` (#1285).
     pub fn start_event_pump(&mut self) {
         if self.pump.is_none() {
             self.enable_sidecar_discovery();
-            self.pump = Some(EventPump::start(
-                self.handle,
-                Arc::clone(&self.auto_load_external_subtitles),
-                Arc::clone(&self.software_rotation),
-            ));
+            self.pump = Some(if audio_device_observation_available() {
+                EventPump::start(
+                    self.handle,
+                    Arc::clone(&self.auto_load_external_subtitles),
+                    Arc::clone(&self.software_rotation),
+                )
+            } else {
+                EventPump::start_without_audio_devices(
+                    self.handle,
+                    Arc::clone(&self.auto_load_external_subtitles),
+                    Arc::clone(&self.software_rotation),
+                )
+            });
         }
     }
 
@@ -2480,6 +2492,13 @@ impl Mpv {
         self.set_double("sub-scale", scale.clamp(0.25, 4.0))
     }
 
+    /// Queue a subtitle-scale update without waiting for libmpv's core thread.
+    /// Used on the UI thread during source loads so a busy core cannot stall
+    /// the window (#1285).
+    pub fn set_subtitle_scale_async(&self, scale: f64) -> Result<(), MpvError> {
+        self.set_double_async("sub-scale", scale.clamp(0.25, 4.0))
+    }
+
     pub fn set_subtitle_position(&self, position: f64) -> Result<(), MpvError> {
         self.set_double("sub-pos", position.clamp(0.0, 100.0))
     }
@@ -2696,6 +2715,86 @@ impl Mpv {
             )
         })
     }
+
+    fn set_double_async(&self, name: &str, mut value: f64) -> Result<(), MpvError> {
+        let name = CString::new(name)?;
+
+        // SAFETY: libmpv copies the double payload before `mpv_set_property_async`
+        // returns, so the stack local remains valid for the full FFI call.
+        check(unsafe {
+            ffi::mpv_set_property_async(
+                self.handle.as_ptr(),
+                0,
+                name.as_ptr(),
+                ffi::MPV_FORMAT_DOUBLE,
+                &mut value as *mut _ as *mut c_void,
+            )
+        })
+    }
+}
+
+/// Whether observing `audio-device-list` is safe in the current session.
+///
+/// On Linux, libmpv's PipeWire hotplug init spawns a `pw_thread_loop` and tears
+/// it down via `pw_thread_loop_stop()` when no daemon accepts the connection;
+/// libpipewire can lose the stop wakeup and hang libmpv's core thread (#1285).
+/// Probing for a listening PipeWire Unix socket avoids entering that teardown
+/// path in headless or non-PipeWire sessions while preserving full audio-device
+/// enumeration whenever PipeWire is running.
+pub fn audio_device_observation_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let paths = pipewire_socket_paths(
+            std::env::var_os("PIPEWIRE_REMOTE").as_deref(),
+            std::env::var_os("PIPEWIRE_RUNTIME_DIR").as_deref(),
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        );
+        any_unix_socket_reachable(&paths)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+const DEFAULT_PIPEWIRE_SOCKET: &str = "pipewire-0";
+#[cfg(target_os = "linux")]
+const SYSTEM_PIPEWIRE_RUNTIME_DIR: &str = "/run/pipewire";
+
+#[cfg(target_os = "linux")]
+fn pipewire_socket_paths(
+    pipewire_remote: Option<&std::ffi::OsStr>,
+    pipewire_runtime_dir: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    let remote = pipewire_remote
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_PIPEWIRE_SOCKET));
+    let remote_path = std::path::Path::new(remote);
+    if remote_path.is_absolute() {
+        return vec![remote_path.to_path_buf()];
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(runtime_dir) = pipewire_runtime_dir
+        .filter(|value| !value.is_empty())
+        .or_else(|| xdg_runtime_dir.filter(|value| !value.is_empty()))
+    {
+        candidates.push(std::path::Path::new(runtime_dir).join(remote_path));
+    }
+    let system_candidate = std::path::Path::new(SYSTEM_PIPEWIRE_RUNTIME_DIR).join(remote_path);
+    if !candidates.contains(&system_candidate) {
+        candidates.push(system_candidate);
+    }
+    candidates
+}
+
+#[cfg(target_os = "linux")]
+fn any_unix_socket_reachable(paths: &[std::path::PathBuf]) -> bool {
+    paths
+        .iter()
+        .any(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
 }
 
 fn subtitle_style_options_for_engine<'a>(
@@ -5405,6 +5504,106 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("2"),
             "scale must be forwarded unchanged"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_socket_paths_follow_env_precedence_and_system_fallback() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            pipewire_socket_paths(None, None, Some(OsStr::new("/run/user/1000"))),
+            vec![
+                PathBuf::from("/run/user/1000/pipewire-0"),
+                PathBuf::from("/run/pipewire/pipewire-0"),
+            ]
+        );
+        assert_eq!(
+            pipewire_socket_paths(
+                Some(OsStr::new("pipewire-custom")),
+                Some(OsStr::new("/run/pw-runtime")),
+                Some(OsStr::new("/run/user/1000")),
+            ),
+            vec![
+                PathBuf::from("/run/pw-runtime/pipewire-custom"),
+                PathBuf::from("/run/pipewire/pipewire-custom"),
+            ]
+        );
+        assert_eq!(
+            pipewire_socket_paths(
+                Some(OsStr::new("/custom/abs/pipewire-0")),
+                Some(OsStr::new("/run/pw-runtime")),
+                Some(OsStr::new("/run/user/1000")),
+            ),
+            vec![PathBuf::from("/custom/abs/pipewire-0")]
+        );
+        assert_eq!(
+            pipewire_socket_paths(Some(OsStr::new("")), Some(OsStr::new("")), None),
+            vec![PathBuf::from("/run/pipewire/pipewire-0")]
+        );
+        assert_eq!(
+            pipewire_socket_paths(None, Some(OsStr::new("/run/pipewire")), None),
+            vec![PathBuf::from("/run/pipewire/pipewire-0")]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_reachability_distinguishes_live_listener_from_missing_and_stale_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("okp-pw-socket-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir for socket reachability test");
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let missing = dir.join("pipewire-0");
+        assert!(!any_unix_socket_reachable(std::slice::from_ref(&missing)));
+
+        let live_path = dir.join("live-pipewire-0");
+        let listener = UnixListener::bind(&live_path).expect("bind test unix socket");
+        assert!(any_unix_socket_reachable(&[
+            missing.clone(),
+            live_path.clone()
+        ]));
+
+        // Dropping the listener leaves the socket file on disk with no daemon listening.
+        drop(listener);
+        assert!(live_path.exists());
+        assert!(!any_unix_socket_reachable(&[missing, live_path]));
+    }
+
+    #[test]
+    fn set_subtitle_scale_async_updates_observed_scale() {
+        let mut mpv = Mpv::new().expect("libmpv must be loadable");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.set_subtitle_scale_async(1.35)
+            .expect("async subtitle scale update should queue");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (mpv.observed_subtitle_scale() - 1.35).abs() >= 0.005
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            (mpv.observed_subtitle_scale() - 1.35).abs() < 0.005,
+            "expected observed subtitle scale near 1.35, got {}",
+            mpv.observed_subtitle_scale()
         );
     }
 }

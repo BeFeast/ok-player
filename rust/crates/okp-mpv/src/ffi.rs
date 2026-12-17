@@ -178,6 +178,13 @@ unsafe extern "C" {
         format: c_int,
         data: *mut c_void,
     ) -> c_int;
+    pub fn mpv_set_property_async(
+        ctx: *mut mpv_handle,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: c_int,
+        data: *mut c_void,
+    ) -> c_int;
     pub fn mpv_get_property(
         ctx: *mut mpv_handle,
         name: *const c_char,
