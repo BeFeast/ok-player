@@ -5327,11 +5327,15 @@ impl State {
         now: Instant,
     ) -> bool {
         let status = self.machine.machine().status();
+        // Transport runs before reconciliation. The first resume observation
+        // may be the only wake we get. An unconfirmed user pause still wins.
+        let resuming = status == PlaybackStatus::Paused && self.observed_paused == Some(true);
         if !self.stream_recovery_used
             && self.youtube_handoff.is_some()
             && !self.url_resolver.is_resolving()
             && (self.guest_start.is_some()
-                || (status == PlaybackStatus::Playing && !observation.playback.paused))
+                || ((status == PlaybackStatus::Playing || resuming)
+                    && !observation.playback.paused))
             && let Some(code) = engine.youtube_handoff_refusal()
         {
             // Keep playing a useful prefix while a replacement is prepared.
