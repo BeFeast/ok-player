@@ -1356,8 +1356,12 @@ wall
         let started = Instant::now();
         let (_, probed) = probe_public_vod_for_open_with_control(&stream, &control);
         assert!(probed.is_none());
+        // The hung peer holds the socket for 5 s and the probe budget is
+        // PROBE_TOTAL_TIMEOUT (3 s); cancel fires at 40 ms. Any bound well under
+        // the budget proves cancel aborted the probe, so leave headroom for
+        // scheduler stalls on shared CI runners (#1341).
         assert!(
-            started.elapsed() < Duration::from_millis(300),
+            started.elapsed() < Duration::from_millis(1500),
             "cancel took {:?} to abort hung probe",
             started.elapsed()
         );
