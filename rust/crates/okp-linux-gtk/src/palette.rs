@@ -230,12 +230,9 @@ pub(crate) fn active_palette() -> ResolvedPalette {
     decode_palette(ACTIVE_PALETTE.load(Ordering::Relaxed))
 }
 
-/// Colour from the active dark palette for over-video cinema glass chrome.
-pub(crate) fn active_dark_surface_color(role: &str) -> Rgb {
-    palette_color(
-        decode_palette(ACTIVE_DARK_PALETTE.load(Ordering::Relaxed)),
-        role,
-    )
+/// Colour for Cairo drawings matching the current active resolved palette (Light or Dark).
+pub(crate) fn active_surface_color(role: &str) -> Rgb {
+    palette_color(active_palette(), role)
 }
 
 /// The GTK colour name the stylesheet uses for a role, e.g. `surfaceRaised`
@@ -300,6 +297,10 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("osc_pill_bg", "rgba(0, 106, 201, 0.11)"),
             ("drawer_glass_bg", "rgba(244, 249, 255, 0.95)"),
             ("footer_pill_bg", "#E4EEF9"),
+            ("cinema_glass_bg", "rgba(13, 19, 31, 0.90)"),
+            ("cinema_drawer_bg", "rgba(15, 22, 36, 0.93)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.14)"),
+            ("cinema_capsule_bg", "rgba(13, 19, 31, 0.78)"),
         ],
         ResolvedPalette::Riviera => [
             ("sidebar_top", "#F0F8F9"),
@@ -318,6 +319,10 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("osc_pill_bg", "rgba(0, 111, 115, 0.11)"),
             ("drawer_glass_bg", "rgba(248, 252, 251, 0.95)"),
             ("footer_pill_bg", "#E5EEED"),
+            ("cinema_glass_bg", "rgba(13, 19, 31, 0.90)"),
+            ("cinema_drawer_bg", "rgba(15, 22, 36, 0.93)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.14)"),
+            ("cinema_capsule_bg", "rgba(13, 19, 31, 0.78)"),
         ],
         _ => [
             ("sidebar_top", "#F6F8FB"),
@@ -336,6 +341,10 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("osc_pill_bg", "rgba(37, 99, 235, 0.10)"),
             ("drawer_glass_bg", "rgba(250, 252, 255, 0.95)"),
             ("footer_pill_bg", "#E9EEF5"),
+            ("cinema_glass_bg", "rgba(13, 19, 31, 0.90)"),
+            ("cinema_drawer_bg", "rgba(15, 22, 36, 0.93)"),
+            ("cinema_glass_border", "rgba(255, 255, 255, 0.14)"),
+            ("cinema_capsule_bg", "rgba(13, 19, 31, 0.78)"),
         ],
     };
     let dark = match dark_palette {
@@ -356,6 +365,10 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("osc_pill_bg", "rgba(255, 210, 178, 0.16)"),
             ("drawer_glass_bg", "rgba(38, 25, 52, 0.94)"),
             ("footer_pill_bg", "#352746"),
+            ("cinema_glass_bg", "rgba(35, 21, 47, 0.91)"),
+            ("cinema_drawer_bg", "rgba(38, 25, 52, 0.94)"),
+            ("cinema_glass_border", "rgba(255, 210, 178, 0.18)"),
+            ("cinema_capsule_bg", "rgba(46, 35, 59, 0.82)"),
         ],
         _ => [
             ("sidebar_top", "#0C182E"),
@@ -374,6 +387,10 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("osc_pill_bg", "rgba(59, 130, 246, 0.18)"),
             ("drawer_glass_bg", "rgba(14, 24, 44, 0.94)"),
             ("footer_pill_bg", "#172744"),
+            ("cinema_glass_bg", "rgba(11, 20, 38, 0.91)"),
+            ("cinema_drawer_bg", "rgba(14, 24, 44, 0.94)"),
+            ("cinema_glass_border", "rgba(148, 163, 184, 0.20)"),
+            ("cinema_capsule_bg", "rgba(15, 27, 48, 0.84)"),
         ],
     };
 

@@ -368,9 +368,9 @@ pub(crate) fn plan_video_iii_layout(
 
         // Row 2 Right (right-to-left): Up Next, Chapters, Divider, Volume
         let mut right_cursor = content_right;
-        let right_min = center_right + 12;
+        let right_min = center_right + 8;
         let vol_w = nat_w(VideoIIIKind::Core(OscControlId::Volume));
-        let vol_reserve = if vol_w > 0 { vol_w + 10 } else { 0 };
+        let vol_reserve = if vol_w > 0 { vol_w + 6 } else { 0 };
 
         let up_next_w = nat_w(VideoIIIKind::UpNext);
         if up_next_w > 0 && right_cursor - up_next_w >= right_min + vol_reserve {
@@ -385,7 +385,7 @@ pub(crate) fn plan_video_iii_layout(
                     height: row2_h,
                 },
             );
-            right_cursor -= 6;
+            right_cursor -= 5;
         }
 
         let chap_w = nat_w(VideoIIIKind::Core(OscControlId::Chapters));
@@ -401,7 +401,7 @@ pub(crate) fn plan_video_iii_layout(
                     height: row2_h,
                 },
             );
-            right_cursor -= 10;
+            right_cursor -= 6;
         }
 
         let div_w = nat_w(VideoIIIKind::PanelDivider).max(1);
@@ -417,7 +417,7 @@ pub(crate) fn plan_video_iii_layout(
                     height: (row2_h - 16).max(16),
                 },
             );
-            right_cursor -= 10;
+            right_cursor -= 6;
         }
 
         let vol_avail = (right_cursor - right_min).max(0);
@@ -436,7 +436,7 @@ pub(crate) fn plan_video_iii_layout(
         }
 
         // Row 2 Left (left-to-right): MediaInfo + secondary controls (folding lowest priority first)
-        let left_limit = (center_left - 12).max(pad_h);
+        let left_limit = (center_left - 8).max(pad_h);
         let left_avail = (left_limit - pad_h).max(0);
 
         // Keep More (`...`) always available when space allows, and fit secondary controls in priority order.
@@ -461,7 +461,9 @@ pub(crate) fn plan_video_iii_layout(
 
         let mut chosen_secondary: Vec<OscControlId> = Vec::new();
         let mut secondary_total = 0;
-        let reserved_for_info = if left_avail >= MEDIA_INFO_MIN_WIDTH + 48 {
+        let reserved_for_info = if left_avail >= 240 {
+            160
+        } else if left_avail >= MEDIA_INFO_MIN_WIDTH + 48 {
             MEDIA_INFO_MIN_WIDTH
         } else {
             0
@@ -835,5 +837,21 @@ mod tests {
         assert!(chapters.visible && up_next.visible);
         assert_eq!(chapters.rect.y, play.rect.y);
         assert_eq!(up_next.rect.y, play.rect.y);
+    }
+
+    #[test]
+    fn half_hd_tile_keeps_chapters_up_next_volume_and_readable_title_visible() {
+        let width = 928;
+        let height = 86;
+        let layout = plan_video_iii_layout(width, height, &sample_slots(260, 48), false);
+        assert!(!layout.narrow);
+        let info = placement(&layout, VideoIIIKind::MediaInfo);
+        let chapters = placement(&layout, VideoIIIKind::Core(OscControlId::Chapters));
+        let up_next = placement(&layout, VideoIIIKind::UpNext);
+        let vol = placement(&layout, VideoIIIKind::Core(OscControlId::Volume));
+        assert!(info.visible && info.rect.width >= 150, "{info:?}");
+        assert!(chapters.visible, "Chapters toggle should fit at {width}px");
+        assert!(up_next.visible, "Up Next toggle should fit at {width}px");
+        assert!(vol.visible, "Volume should fit at {width}px");
     }
 }

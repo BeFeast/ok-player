@@ -185,7 +185,7 @@ fn draw_timeline_rail(
     let geometry = timeline_geometry(width, height, played_fraction, snapshot.buffered_fraction);
     let rail_center_y = geometry.trough.center_y();
 
-    let (trough_r, trough_g, trough_b) = palette::active_dark_surface_color("text").unit();
+    let (trough_r, trough_g, trough_b) = (1.0, 1.0, 1.0);
     fill_timeline_layer(cr, geometry.trough, (trough_r, trough_g, trough_b, 0.22));
     if snapshot.loading {
         let segment_fraction = 0.22;
@@ -204,7 +204,7 @@ fn draw_timeline_rail(
     } else {
         fill_timeline_layer(cr, geometry.buffered, (trough_r, trough_g, trough_b, 0.42));
     }
-    let (red, green, blue) = palette::active_dark_surface_color("accent").unit();
+    let (red, green, blue) = palette::active_surface_color("accent").unit();
     fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
 
     for mark in snapshot.marks {
@@ -997,7 +997,7 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = palette::active_dark_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = (1.0, 1.0, 1.0);
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
@@ -1008,9 +1008,9 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
     if !state.is_muted() {
         let fill = (f64::from(width) - 3.0) * state.level_fraction();
         let color = if state.is_boosted() {
-            palette::active_dark_surface_color("warning").unit()
+            palette::active_surface_color("warning").unit()
         } else {
-            palette::active_dark_surface_color("accent").unit()
+            palette::active_surface_color("accent").unit()
         };
         cr.set_source_rgb(color.0, color.1, color.2);
         cr.move_to(1.5, y);
@@ -1022,7 +1022,7 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
 fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let width = f64::from(width);
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = palette::active_dark_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = (1.0, 1.0, 1.0);
     cr.set_line_width(f64::from(VOLUME_TRACK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
@@ -1047,7 +1047,7 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
         let _ = cr.stroke();
     }
     if state.is_boosted() && !state.is_muted() {
-        let (red, green, blue) = palette::active_dark_surface_color("warning").unit();
+        let (red, green, blue) = palette::active_surface_color("warning").unit();
         cr.set_source_rgb(red, green, blue);
         cr.move_to(unity_x, y);
         cr.line_to(volume_fill_end(width, state), y);
@@ -1245,13 +1245,13 @@ pub(crate) fn build_controls(
 
     let media_thumb_overlay = gtk::Overlay::new();
     media_thumb_overlay.add_css_class("okp-osc-thumb");
-    media_thumb_overlay.set_size_request(64, 36);
+    media_thumb_overlay.set_size_request(56, 32);
     media_thumb_overlay.set_valign(gtk::Align::Center);
     media_thumb_overlay.set_halign(gtk::Align::Center);
     media_thumb_overlay.set_overflow(gtk::Overflow::Hidden);
 
     let media_thumb_placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    media_thumb_placeholder.set_size_request(64, 36);
+    media_thumb_placeholder.set_size_request(56, 32);
     let media_thumb_icon = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
     media_thumb_icon.set_pixel_size(14);
     media_thumb_icon.set_halign(gtk::Align::Center);
@@ -1261,7 +1261,7 @@ pub(crate) fn build_controls(
     media_thumb_overlay.set_child(Some(&media_thumb_placeholder));
 
     let media_thumb_picture = gtk::Picture::new();
-    media_thumb_picture.set_size_request(64, 36);
+    media_thumb_picture.set_size_request(56, 32);
     media_thumb_picture.set_can_shrink(true);
     media_thumb_picture.set_content_fit(gtk::ContentFit::Cover);
     media_thumb_picture.set_visible(false);
@@ -1816,7 +1816,7 @@ pub(crate) fn osc_panel_toggle_button(icon_name: &str, label: &str) -> gtk::Butt
     button.set_has_frame(false);
     button.add_css_class("okp-control-button");
     button.add_css_class("okp-osc-panel-button");
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     content.set_valign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name(icon_name);
     icon.set_pixel_size(14);
@@ -1835,8 +1835,8 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     bar.add_css_class("okp-controls");
     bar.set_halign(gtk::Align::Fill);
     bar.set_valign(gtk::Align::End);
-    bar.set_margin_start(18);
-    bar.set_margin_end(18);
+    bar.set_margin_start(14);
+    bar.set_margin_end(14);
     bar.set_margin_bottom(16);
 
     bar.push_media_info(&controls.media_info_box);

@@ -2123,11 +2123,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-volume-control.is-boosted .okp-volume-icon {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-volume-control.is-muted .okp-volume-icon {
-            color: alpha(@okp_dark_text, 0.48);
+            color: rgba(255, 255, 255, 0.50);
         }
 
         popover.okp-volume-popover,
@@ -5707,8 +5707,16 @@ pub(crate) const OKP_STYLESHEET: &str = "
             font-weight: 600;
         }
 
-        /* Video mode: unified cinema dark translucent chrome over playing media in both schemes. */
-        .okp-root.is-light.has-video-scrim .okp-window-title-scrim,
+        /* Video mode: cinema dark translucent chrome harmonized per active Light/Dark palette. */
+        .okp-root.is-light.has-video-scrim .okp-window-title-scrim {
+            background: linear-gradient(
+                to bottom,
+                rgba(10, 15, 24, 0.74),
+                rgba(10, 15, 24, 0.28) 62%,
+                transparent
+            );
+        }
+
         .okp-root.is-dark.has-video-scrim .okp-window-title-scrim {
             background: linear-gradient(
                 to bottom,
@@ -5723,10 +5731,15 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-radius: 999px;
         }
 
-        .okp-root.is-light .okp-video-nav-group,
+        .okp-root.is-light .okp-video-nav-group {
+            border: 1px solid @okp_light_cinema_glass_border;
+            background: @okp_light_cinema_capsule_bg;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
+        }
+
         .okp-root.is-dark .okp-video-nav-group {
-            border: 1px solid @okp_dark_capsule_border;
-            background: @okp_dark_capsule_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
+            background: @okp_dark_cinema_capsule_bg;
             box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
         }
 
@@ -5741,7 +5754,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-root.is-light .okp-video-nav-group button.okp-video-nav-pill,
         .okp-root.is-dark .okp-video-nav-group button.okp-video-nav-pill {
-            color: @okp_dark_text;
+            color: #ffffff;
             text-shadow: 0 1px 2px rgba(0, 0, 0, 0.40);
         }
 
@@ -5753,20 +5766,20 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-light.has-video-scrim .okp-window-media-title,
         .okp-root.is-dark.has-video-scrim .okp-window-media-title,
         .okp-root.is-dark .okp-window-media-title {
-            color: @okp_dark_text;
+            color: #ffffff;
             text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
         }
 
         .okp-root.is-light.has-video-scrim .okp-player-window-controls button,
         .okp-root.is-light.has-video-scrim button.okp-player-window-control,
         .okp-root.is-light.has-video-scrim label.okp-player-window-control-glyph {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-root.is-light.has-video-scrim .okp-player-window-controls button:hover,
         .okp-root.is-light.has-video-scrim button.okp-player-window-control:hover {
             background: rgba(255, 255, 255, 0.14);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-root.is-light.has-video-scrim button.okp-player-window-close:hover,
@@ -5823,25 +5836,38 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_light_text;
         }
 
-        /* Floating 4-corner rounded cinema dark glass right panel in both Light and Dark schemes. */
+        /* Floating 4-corner rounded cinema dark glass right panel. */
         .okp-up-next-panel {
             border-radius: 16px;
             border-width: 1px;
         }
 
-        .okp-root.is-light .okp-up-next-panel,
+        .okp-root.is-light .okp-up-next-panel {
+            background: @okp_light_cinema_drawer_bg;
+            border-color: @okp_light_cinema_glass_border;
+            box-shadow: 0 22px 54px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: #ffffff;
+        }
+
         .okp-root.is-dark .okp-up-next-panel {
-            background: @okp_dark_drawer_glass_bg;
-            border-color: @okp_dark_osc_glass_border;
+            background: @okp_dark_cinema_drawer_bg;
+            border-color: @okp_dark_cinema_glass_border;
             box-shadow: 0 22px 54px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
             color: @okp_dark_text;
         }
 
         /* Video III cinema dark glass floating OSC panel */
-        .okp-root.is-light .okp-controls,
+        .okp-root.is-light .okp-controls {
+            background: @okp_light_cinema_glass_bg;
+            border: 1px solid @okp_light_cinema_glass_border;
+            border-radius: 16px;
+            box-shadow: 0 16px 42px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            color: #ffffff;
+        }
+
         .okp-root.is-dark .okp-controls {
-            background: @okp_dark_osc_glass_bg;
-            border: 1px solid @okp_dark_osc_glass_border;
+            background: @okp_dark_cinema_glass_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
             border-radius: 16px;
             box-shadow: 0 16px 42px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.08);
             color: @okp_dark_text;
@@ -5851,7 +5877,10 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-light .okp-controls .okp-control-button,
         .okp-root.is-light .okp-controls menubutton.okp-control-button > button,
         .okp-root.is-light .okp-controls button.okp-volume-button,
-        .okp-root.is-light .okp-controls button.okp-volume-readout,
+        .okp-root.is-light .okp-controls button.okp-volume-readout {
+            color: rgba(255, 255, 255, 0.94);
+        }
+
         .okp-root.is-dark .okp-controls .okp-time-label,
         .okp-root.is-dark .okp-controls .okp-control-button,
         .okp-root.is-dark .okp-controls menubutton.okp-control-button > button,
@@ -5869,16 +5898,21 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-dark .okp-controls button.okp-volume-button:hover,
         .okp-root.is-dark .okp-controls button.okp-volume-readout:hover {
             background: rgba(255, 255, 255, 0.11);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-root.is-light .okp-controls menubutton.okp-speed-chip > button,
         .okp-root.is-dark .okp-controls menubutton.okp-speed-chip > button {
             min-height: 28px;
-            padding: 0 10px;
+            padding: 0 9px;
             border-radius: 999px;
             background: rgba(255, 255, 255, 0.10);
-            color: @okp_dark_text;
+            color: #ffffff;
+        }
+
+        .okp-root.is-light .okp-controls button.okp-volume-readout,
+        .okp-root.is-dark .okp-controls button.okp-volume-readout {
+            min-width: 44px;
         }
 
         .okp-root.is-light .okp-controls scale.okp-volume-slider slider,
@@ -5920,20 +5954,23 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-root.is-dark .okp-osc-thumb {
             background: rgba(255, 255, 255, 0.08);
             border: 1px solid rgba(255, 255, 255, 0.14);
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.72);
         }
 
         .okp-osc-media-title {
             font-size: 12.5px;
             font-weight: 650;
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-osc-media-meta {
             font-size: 11px;
         }
 
-        .okp-root.is-light .okp-osc-media-meta,
+        .okp-root.is-light .okp-osc-media-meta {
+            color: rgba(255, 255, 255, 0.68);
+        }
+
         .okp-root.is-dark .okp-osc-media-meta {
             color: @okp_dark_text_muted;
         }
@@ -5946,24 +5983,37 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         button.okp-osc-panel-button {
             min-height: 30px;
-            padding: 3px 10px;
+            padding: 3px 8px;
             border-radius: 8px;
             font-size: 12px;
             font-weight: 600;
         }
 
-        .okp-root.is-light button.okp-osc-panel-button.is-selected,
+        .okp-root.is-light button.okp-osc-panel-button.is-selected {
+            background: alpha(@okp_light_accent, 0.24);
+            border-color: alpha(@okp_light_accent, 0.42);
+            color: #ffffff;
+        }
+
         .okp-root.is-dark button.okp-osc-panel-button.is-selected {
             background: alpha(@okp_dark_accent, 0.22);
             border-color: alpha(@okp_dark_accent, 0.36);
             color: @okp_dark_text;
         }
 
-        /* Video OSC popovers (Speed, Subtitles, Audio): cinema dark glass in both schemes. */
-        .okp-bottom-chrome popover.okp-track-popover > contents,
-        .okp-bottom-chrome popover.okp-track-popover contents {
-            background: @okp_dark_drawer_glass_bg;
-            border: 1px solid @okp_dark_osc_glass_border;
+        /* Video OSC popovers (Speed, Subtitles, Audio): cinema dark glass harmonized per mode. */
+        .okp-root.is-light .okp-bottom-chrome popover.okp-track-popover > contents,
+        .okp-root.is-light .okp-bottom-chrome popover.okp-track-popover contents {
+            background: @okp_light_cinema_drawer_bg;
+            border: 1px solid @okp_light_cinema_glass_border;
+            border-radius: 12px;
+            box-shadow: 0 18px 46px rgba(0, 0, 0, 0.54);
+        }
+
+        .okp-root.is-dark .okp-bottom-chrome popover.okp-track-popover > contents,
+        .okp-root.is-dark .okp-bottom-chrome popover.okp-track-popover contents {
+            background: @okp_dark_cinema_drawer_bg;
+            border: 1px solid @okp_dark_cinema_glass_border;
             border-radius: 12px;
             box-shadow: 0 18px 46px rgba(0, 0, 0, 0.54);
         }
@@ -5971,11 +6021,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-bottom-chrome popover.okp-track-popover .okp-track-popover-content,
         .okp-bottom-chrome popover.okp-track-popover .okp-track-popover-scroll {
             background: transparent;
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-bottom-chrome popover.okp-track-popover .okp-track-popover-title {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-bottom-chrome popover.okp-track-popover .okp-track-group-title,
@@ -5984,35 +6034,46 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-bottom-chrome popover.okp-track-popover .okp-track-empty,
         .okp-bottom-chrome popover.okp-track-popover .okp-subtitle-preset-status,
         .okp-bottom-chrome popover.okp-track-popover .okp-quick-preference-footer {
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.66);
         }
 
         .okp-bottom-chrome popover.okp-track-popover button.okp-track-row,
         .okp-bottom-chrome popover.okp-track-popover .okp-quick-delay-label {
-            color: @okp_dark_text;
+            color: rgba(255, 255, 255, 0.94);
         }
 
         .okp-bottom-chrome popover.okp-track-popover button.okp-track-row:hover {
             background: rgba(255, 255, 255, 0.08);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-bottom-chrome popover.okp-track-popover button.okp-track-row:active {
             background: rgba(255, 255, 255, 0.14);
         }
 
-        .okp-bottom-chrome popover.okp-track-popover button.okp-track-row.is-selected {
+        .okp-root.is-light .okp-bottom-chrome popover.okp-track-popover button.okp-track-row.is-selected {
+            background: alpha(@okp_light_accent, 0.24);
+            border-color: alpha(@okp_light_accent, 0.40);
+            color: #ffffff;
+        }
+
+        .okp-root.is-dark .okp-bottom-chrome popover.okp-track-popover button.okp-track-row.is-selected {
             background: alpha(@okp_dark_accent, 0.20);
             border-color: alpha(@okp_dark_accent, 0.34);
             color: @okp_dark_text;
         }
 
         .okp-bottom-chrome popover.okp-track-popover button.okp-track-row:disabled {
-            color: alpha(@okp_dark_text_muted, 0.45);
+            color: rgba(255, 255, 255, 0.38);
         }
 
-        .okp-bottom-chrome popover.okp-track-popover .okp-track-check,
-        .okp-bottom-chrome popover.okp-track-popover .okp-quick-delay-value {
+        .okp-root.is-light .okp-bottom-chrome popover.okp-track-popover .okp-track-check,
+        .okp-root.is-light .okp-bottom-chrome popover.okp-track-popover .okp-quick-delay-value {
+            color: @okp_light_accent;
+        }
+
+        .okp-root.is-dark .okp-bottom-chrome popover.okp-track-popover .okp-track-check,
+        .okp-root.is-dark .okp-bottom-chrome popover.okp-track-popover .okp-quick-delay-value {
             color: @okp_dark_accent;
         }
 
@@ -6023,12 +6084,29 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-bottom-chrome popover.okp-track-popover button.okp-quick-style-button,
         .okp-bottom-chrome popover.okp-track-popover button.okp-quick-delay-button {
             background: rgba(255, 255, 255, 0.08);
-            color: @okp_dark_text;
+            color: rgba(255, 255, 255, 0.94);
         }
 
         .okp-bottom-chrome popover.okp-track-popover button.okp-quick-style-button:hover,
         .okp-bottom-chrome popover.okp-track-popover button.okp-quick-delay-button:hover {
             background: rgba(255, 255, 255, 0.15);
+        }
+
+        .okp-root.is-light .okp-bottom-chrome popover.okp-command-popover.is-dark > contents,
+        .okp-root.is-light .okp-bottom-chrome popover.okp-command-popover.is-dark contents,
+        .okp-root.is-light .okp-bottom-chrome popover.okp-command-popover.is-dark .okp-command-surface {
+            background: @okp_light_cinema_drawer_bg;
+            border-color: @okp_light_cinema_glass_border;
+        }
+
+        .okp-root.is-light .okp-bottom-chrome popover.okp-command-popover.is-dark button.okp-command-row.is-selected {
+            background: alpha(@okp_light_accent, 0.24);
+            border-color: alpha(@okp_light_accent, 0.40);
+            color: #ffffff;
+        }
+
+        .okp-root.is-light .okp-bottom-chrome popover.okp-command-popover.is-dark .okp-track-check {
+            color: @okp_light_accent;
         }
 
         .okp-volume-capsule.is-inline {
@@ -6179,31 +6257,31 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-up-next-panel button.okp-side-panel-tab {
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.68);
             font-size: 12.5px;
             font-weight: 600;
         }
 
         .okp-up-next-panel button.okp-side-panel-tab:hover {
             background: rgba(255, 255, 255, 0.10);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-up-next-panel button.okp-side-panel-tab.is-selected,
         .okp-root.is-light .okp-up-next-panel button.okp-side-panel-tab.is-selected,
         .okp-root.is-dark .okp-up-next-panel button.okp-side-panel-tab.is-selected {
             background: rgba(255, 255, 255, 0.17);
-            color: @okp_dark_text;
+            color: #ffffff;
             box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
         }
 
         .okp-up-next-panel button.okp-side-panel-close {
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.68);
         }
 
         .okp-up-next-panel button.okp-side-panel-close:hover {
             background: rgba(255, 255, 255, 0.12);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-up-next-panel .okp-panel-heading-row {
@@ -6213,11 +6291,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-up-next-panel .okp-up-next-file,
         .okp-up-next-panel .okp-now-playing-title,
         .okp-up-next-panel label {
-            color: @okp_dark_text;
+            color: rgba(255, 255, 255, 0.94);
         }
 
         .okp-up-next-panel .okp-panel-heading {
-            color: alpha(@okp_dark_text_muted, 0.78);
+            color: rgba(255, 255, 255, 0.56);
             font-size: 10.5px;
             font-weight: 700;
             letter-spacing: 0.06em;
@@ -6225,6 +6303,7 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-up-next-panel .okp-up-next-marker,
         .okp-up-next-panel .okp-up-next-index,
+        .okp-up-next-panel .okp-chapter-index,
         .okp-up-next-panel .okp-up-next-source-icon,
         .okp-up-next-panel .okp-panel-empty,
         .okp-up-next-panel .okp-panel-caption,
@@ -6233,11 +6312,11 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-up-next-panel .okp-detect-status-icon,
         .okp-up-next-panel .okp-interval-row .okp-interval-icon,
         .okp-up-next-panel .okp-up-next-drag-handle {
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.62);
         }
 
         .okp-up-next-panel .okp-up-next-row {
-            color: @okp_dark_text;
+            color: rgba(255, 255, 255, 0.94);
             outline: none;
         }
 
@@ -6246,11 +6325,15 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-up-next-panel .okp-up-next-row:hover .okp-up-next-drag-handle {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
-        .okp-up-next-panel .okp-up-next-row.is-current,
-        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current {
+            background: alpha(@okp_light_accent, 0.22);
+            border-color: alpha(@okp_light_accent, 0.42);
+            color: #ffffff;
+        }
+
         .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current {
             background: alpha(@okp_dark_accent, 0.18);
             border-color: alpha(@okp_dark_accent, 0.34);
@@ -6258,35 +6341,55 @@ pub(crate) const OKP_STYLESHEET: &str = "
         }
 
         .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-file {
-            color: @okp_dark_text;
+            color: #ffffff;
             font-weight: 650;
         }
 
-        .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-marker,
-        .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-source-icon,
-        .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-index {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-marker,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-source-icon,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-index {
+            color: #ffffff;
+            font-weight: 650;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-marker,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current .okp-up-next-source-icon,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-index {
             color: @okp_dark_accent;
             font-weight: 650;
         }
 
-        .okp-up-next-panel .okp-chapter-current-rail {
+        .okp-root.is-light .okp-up-next-panel .okp-chapter-current-rail {
+            background: @okp_light_accent;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-chapter-current-rail {
             background: @okp_dark_accent;
         }
 
-        .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
+            border-color: alpha(@okp_light_accent, 0.72);
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-current .okp-chapter-thumb {
             border-color: alpha(@okp_dark_accent, 0.60);
         }
 
         .okp-up-next-panel .okp-up-next-row.is-behind {
-            color: alpha(@okp_dark_text_muted, 0.72);
+            color: rgba(255, 255, 255, 0.48);
         }
 
         .okp-up-next-panel .okp-up-next-row.is-behind:hover {
             background: rgba(255, 255, 255, 0.06);
-            color: @okp_dark_text;
+            color: rgba(255, 255, 255, 0.90);
         }
 
-        .okp-up-next-panel .okp-up-next-row.is-drop-target {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-row.is-drop-target {
+            background: alpha(@okp_light_accent, 0.24);
+            border-color: alpha(@okp_light_accent, 0.62);
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-row.is-drop-target {
             background: alpha(@okp_dark_accent, 0.24);
             border-color: alpha(@okp_dark_accent, 0.62);
         }
@@ -6300,31 +6403,58 @@ pub(crate) const OKP_STYLESHEET: &str = "
         .okp-up-next-panel .okp-detect-status-row {
             background: rgba(255, 255, 255, 0.06);
             border-color: rgba(255, 255, 255, 0.12);
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.68);
         }
 
-        .okp-up-next-panel .okp-up-next-list row.okp-detect-row,
-        .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-detect-row,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
+            background: alpha(@okp_light_accent, 0.16);
+            border-color: alpha(@okp_light_accent, 0.40);
+            color: #ffffff;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row {
             background: alpha(@okp_dark_accent, 0.14);
             border-color: alpha(@okp_dark_accent, 0.36);
             color: @okp_dark_accent;
         }
 
-        .okp-up-next-panel .okp-up-next-list row.okp-detect-row:hover,
-        .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-detect-row:hover,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
+            background: alpha(@okp_light_accent, 0.24);
+            border-color: alpha(@okp_light_accent, 0.58);
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-detect-row:hover,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-files-row:hover {
             background: alpha(@okp_dark_accent, 0.22);
             border-color: alpha(@okp_dark_accent, 0.56);
         }
 
-        .okp-up-next-panel .okp-detect-row .okp-detect-icon,
-        .okp-up-next-panel .okp-add-files-row .okp-add-files-icon,
-        .okp-up-next-panel .okp-now-playing-state,
-        .okp-up-next-panel .okp-up-next-watched-icon,
-        .okp-up-next-panel .okp-bookmark-row .okp-bookmark-icon {
+        .okp-root.is-light .okp-up-next-panel .okp-detect-row .okp-detect-icon,
+        .okp-root.is-light .okp-up-next-panel .okp-add-files-row .okp-add-files-icon,
+        .okp-root.is-light .okp-up-next-panel .okp-now-playing-state,
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-watched-icon,
+        .okp-root.is-light .okp-up-next-panel .okp-bookmark-row .okp-bookmark-icon {
+            color: @okp_light_accent;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-detect-row .okp-detect-icon,
+        .okp-root.is-dark .okp-up-next-panel .okp-add-files-row .okp-add-files-icon,
+        .okp-root.is-dark .okp-up-next-panel .okp-now-playing-state,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-watched-icon,
+        .okp-root.is-dark .okp-up-next-panel .okp-bookmark-row .okp-bookmark-icon {
             color: @okp_dark_accent;
         }
 
-        .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row {
+            background: @okp_light_accent;
+            border-color: @okp_light_accent;
+            color: @okp_light_on_accent;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row {
             background: @okp_dark_accent;
             border-color: @okp_dark_accent;
             color: @okp_dark_on_accent;
@@ -6332,16 +6462,26 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row .okp-add-bookmark-icon,
         .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row label {
+            color: @okp_light_on_accent;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row .okp-add-bookmark-icon,
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-add-bookmark-row label {
             color: @okp_dark_on_accent;
         }
 
-        .okp-up-next-panel .okp-up-next-list row.okp-now-playing-pinned-row {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-list row.okp-now-playing-pinned-row {
+            background: alpha(@okp_light_accent, 0.20);
+            color: #ffffff;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-list row.okp-now-playing-pinned-row {
             background: alpha(@okp_dark_accent, 0.18);
             color: @okp_dark_text;
         }
 
         .okp-up-next-panel .okp-up-next-list row.okp-now-playing-pinned-row .okp-now-playing-title {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-up-next-panel .okp-chapter-thumb {
@@ -6349,34 +6489,49 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-color: rgba(255, 255, 255, 0.14);
         }
 
-        .okp-up-next-panel .okp-now-badge {
+        .okp-root.is-light .okp-up-next-panel .okp-now-badge {
+            background: @okp_light_accent;
+            color: @okp_light_on_accent;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-now-badge {
             background: @okp_dark_accent;
             color: @okp_dark_on_accent;
         }
 
-        .okp-up-next-panel .okp-next-badge {
+        .okp-root.is-light .okp-up-next-panel .okp-next-badge {
+            background: alpha(@okp_light_accent, 0.24);
+            color: #ffffff;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-next-badge {
             background: alpha(@okp_dark_accent, 0.20);
             color: @okp_dark_accent;
         }
 
         .okp-up-next-panel menubutton.okp-up-next-actions-menu > button,
         .okp-up-next-panel button.okp-up-next-action-button {
-            color: @okp_dark_text_muted;
+            color: rgba(255, 255, 255, 0.66);
         }
 
         .okp-up-next-panel menubutton.okp-up-next-actions-menu > button:hover,
         .okp-up-next-panel button.okp-up-next-action-button:hover {
             background: rgba(255, 255, 255, 0.11);
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
-        .okp-up-next-panel .okp-up-next-actions-popover {
+        .okp-root.is-light .okp-up-next-panel .okp-up-next-actions-popover {
+            background: @okp_light_cinema_drawer_bg;
+            border: 1px solid @okp_light_cinema_glass_border;
+        }
+
+        .okp-root.is-dark .okp-up-next-panel .okp-up-next-actions-popover {
             background: @okp_dark_surface;
             border: 1px solid @okp_dark_border_subtle;
         }
 
         .okp-up-next-panel button.okp-up-next-menu-action {
-            color: @okp_dark_text;
+            color: #ffffff;
         }
 
         .okp-up-next-panel button.okp-up-next-menu-action:hover {
