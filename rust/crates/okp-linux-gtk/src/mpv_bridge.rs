@@ -2048,6 +2048,7 @@ pub(crate) fn connect_state_poll(
         sync_native_video_background(&window, &root_surface, has_media);
         let seek_preview = env::var_os("OKP_OPEN_SEEK_PREVIEW_ON_STARTUP").is_some();
         let command_preview = env::var_os("OKP_OPEN_MORE_POPOVER_ON_STARTUP").is_some();
+        let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").is_some();
         let has_chapters = state
             .borrow()
             .mpv
@@ -2075,7 +2076,7 @@ pub(crate) fn connect_state_poll(
         {
             // The transport only counts media the video owns.
             let has_media = has_media && !surface_owns_window;
-            chrome.set_has_media(has_media || seek_preview || command_preview);
+            chrome.set_has_media(has_media || seek_preview || command_preview || volume_preview);
         }
         let (media_title, active_chapter) = if has_media {
             let state = state.borrow();

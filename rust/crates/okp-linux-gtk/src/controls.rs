@@ -1712,7 +1712,7 @@ pub(crate) fn build_controls(
     let up_next_revealer = gtk::Revealer::new();
     up_next_revealer.set_halign(gtk::Align::End);
     up_next_revealer.set_valign(gtk::Align::Fill);
-    up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET);
+    up_next_revealer.set_margin_top(SIDE_PANEL_TOP_INSET + 10);
     up_next_revealer.set_margin_end(14);
     up_next_revealer.set_margin_bottom(side_panel_bottom(initial_win_w));
     {

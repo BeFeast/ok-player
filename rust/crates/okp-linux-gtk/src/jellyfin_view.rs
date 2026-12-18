@@ -428,6 +428,13 @@ impl LibrarySurface {
         heading.set_hexpand(true);
         heading.set_ellipsize(pango::EllipsizeMode::End);
         header.append(&heading);
+        let filter = chrome_search_entry();
+        filter.set_placeholder_text(Some("Search this library"));
+        filter.add_css_class("okp-library-search");
+        filter.set_hexpand(false);
+        filter.set_size_request(248, -1);
+        filter.set_valign(gtk::Align::Center);
+        header.append(&filter);
         let sort_labels: Vec<&str> = LibrarySort::ALL.iter().map(|s| s.label()).collect();
         let sort = gtk::DropDown::from_strings(&sort_labels);
         sort.add_css_class("okp-library-sort");
@@ -435,10 +442,6 @@ impl LibrarySurface {
         sort.set_valign(gtk::Align::Center);
         header.append(&sort);
         main.append(&header);
-        let filter = chrome_search_entry();
-        filter.set_placeholder_text(Some("Search this library"));
-        filter.add_css_class("okp-library-search");
-        main.append(&filter);
         let status = gtk::Label::new(None);
         status.add_css_class("okp-music-empty-text");
         status.add_css_class("okp-library-status");
@@ -452,7 +455,7 @@ impl LibrarySurface {
         grid.set_hexpand(true);
         grid.set_valign(gtk::Align::Start);
         grid.set_min_children_per_line(1);
-        grid.set_max_children_per_line(8);
+        grid.set_max_children_per_line(12);
         grid.set_column_spacing(12);
         grid.set_row_spacing(16);
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -1004,7 +1007,18 @@ impl LibrarySurface {
 
     fn render_sidebar(&self) {
         clear_box_children(&self.sidebar);
+        let active_root = self
+            .model
+            .borrow()
+            .path
+            .first()
+            .map(|f| f.root.clone())
+            .unwrap_or_default();
+        let mut selected_row: Option<gtk::ListBoxRow> = None;
         let overview = sidebar_row("Overview", "okp-document-open-recent-symbolic", "");
+        if active_root.is_empty() {
+            selected_row = Some(overview.clone());
+        }
         self.sidebar.append(&overview);
         let filter = self.sidebar_filter.text().to_string();
         let roots = filter_libraries(&self.model.borrow().roots, &filter);
@@ -1016,12 +1030,15 @@ impl LibrarySurface {
                 "playlists" => "okp-view-list-symbolic",
                 _ => "okp-document-open-symbolic",
             };
-            let row = sidebar_row(
-                root["title"].as_str().unwrap_or("Library"),
-                icon,
-                root["id"].as_str().unwrap_or(""),
-            );
+            let root_id = root["id"].as_str().unwrap_or("");
+            let row = sidebar_row(root["title"].as_str().unwrap_or("Library"), icon, root_id);
+            if !active_root.is_empty() && root_id == active_root {
+                selected_row = Some(row.clone());
+            }
             self.sidebar.append(&row);
+        }
+        if let Some(row) = selected_row {
+            self.sidebar.select_row(Some(&row));
         }
     }
 
@@ -1354,7 +1371,7 @@ impl LibrarySurface {
             self.grid.set_row_spacing(4);
         } else {
             self.grid.set_min_children_per_line(1);
-            self.grid.set_max_children_per_line(8);
+            self.grid.set_max_children_per_line(12);
             self.grid.set_column_spacing(12);
             self.grid.set_row_spacing(16);
         }
@@ -1794,40 +1811,40 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-signin { padding: 28px; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
         .okp-library-sidebar { padding: 14px 10px 12px 10px; }
-        .okp-idle-canvas.is-light .okp-library-sidebar { background: alpha(@okp_light_surface, 0.94); border-right: 1px solid @okp_light_border_subtle; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar { background: alpha(@okp_dark_surface, 0.94); border-right: 1px solid @okp_dark_border_subtle; }
+        .okp-idle-canvas.is-light .okp-library-sidebar { background: linear-gradient(150deg, @okp_light_sidebar_top 0%, @okp_light_sidebar_mid 64%, @okp_light_sidebar_bottom 100%); border-right: 1px solid @okp_light_sidebar_border; color: @okp_light_sidebar_ink; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar { background: linear-gradient(150deg, @okp_dark_sidebar_top 0%, @okp_dark_sidebar_mid 64%, @okp_dark_sidebar_bottom 100%); border-right: 1px solid @okp_dark_sidebar_border; color: @okp_dark_sidebar_ink; }
         .okp-library-account-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; padding: 0 8px 4px 8px; }
-        .okp-idle-canvas.is-light .okp-library-account-label { color: @okp_light_text_muted; }
-        .okp-idle-canvas.is-dark .okp-library-account-label { color: @okp_dark_text_muted; }
-        .okp-library-sidebar-search { min-height: 30px; border-radius: 8px; margin: 0 2px 4px 2px; padding: 0 8px; font-size: 12.5px; }
-        .okp-idle-canvas.is-light .okp-library-sidebar-search { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-sidebar-search { background: @okp_dark_canvas; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
+        .okp-idle-canvas.is-light .okp-library-account-label { color: @okp_light_sidebar_ink; }
+        .okp-idle-canvas.is-dark .okp-library-account-label { color: @okp_dark_sidebar_ink; }
+        .okp-library-sidebar-search { min-height: 32px; border-radius: 8px; margin: 0 2px 4px 2px; padding: 0 8px; font-size: 12.5px; }
+        .okp-idle-canvas.is-light .okp-library-sidebar-search { background: alpha(#ffffff, 0.72); border: 1px solid @okp_light_sidebar_border; color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-sidebar-search { background: @okp_dark_canvas; border: 1px solid @okp_dark_sidebar_border; color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-sidebar-search:focus-within { border-color: @okp_light_focus; }
         .okp-idle-canvas.is-dark .okp-library-sidebar-search:focus-within { border-color: @okp_dark_focus; }
         .okp-library-roots, .okp-library-roots > row { background: transparent; border: none; outline: none; box-shadow: none; }
-        .okp-library-roots > row { border-radius: 8px; padding: 7px 10px; margin: 1px 0; font-size: 13px; font-weight: 500; transition: background-color 140ms ease, color 140ms ease; }
-        .okp-idle-canvas.is-light .okp-library-roots > row { color: @okp_light_text; }
-        .okp-idle-canvas.is-dark .okp-library-roots > row { color: @okp_dark_text; }
-        .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.05); }
-        .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.07); }
+        .okp-library-roots > row { min-height: 36px; border-radius: 10px; padding: 6px 10px; margin: 1px 0; font-size: 13.5px; font-weight: 500; transition: background-color 140ms ease, color 140ms ease; }
+        .okp-idle-canvas.is-light .okp-library-roots > row { color: @okp_light_sidebar_ink; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row { color: @okp_dark_sidebar_ink; }
+        .okp-idle-canvas.is-light .okp-library-roots > row:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_selected; color: @okp_light_link; font-weight: 600; }
+        .okp-idle-canvas.is-light .okp-library-roots > row:selected:hover { background: @okp_light_sidebar_active_bg; color: @okp_light_text; font-weight: 600; box-shadow: 0 2px 8px alpha(@okp_light_text, 0.09); }
         .okp-idle-canvas.is-dark .okp-library-roots > row:selected,
-        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_selected; color: @okp_dark_accent; font-weight: 600; }
-        .okp-library-header { padding: 14px 24px 10px 24px; }
+        .okp-idle-canvas.is-dark .okp-library-roots > row:selected:hover { background: @okp_dark_sidebar_active_bg; color: @okp_dark_text; font-weight: 600; }
+        .okp-library-header { padding: 14px 24px 12px 24px; }
         .okp-library-heading { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
         .okp-idle-canvas.is-light .okp-library-heading { color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-heading { color: @okp_dark_text; }
-        .okp-library-search { min-height: 32px; margin: 0 24px 14px 24px; padding: 0 10px; border-radius: 9px; font-size: 13px; }
-        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_border_subtle, 0.85); color: @okp_light_text; }
+        .okp-library-search { min-height: 32px; margin: 0; padding: 0 10px; border-radius: 8px; font-size: 13px; }
+        .okp-idle-canvas.is-light .okp-library-search { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_border_subtle, 0.90); color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-search { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-search:focus-within { border-color: @okp_light_focus; }
         .okp-idle-canvas.is-dark .okp-library-search:focus-within { border-color: @okp_dark_focus; }
         .okp-library-status { padding: 20px 24px; }
         .okp-library-grid { padding: 2px 18px 20px 18px; }
         .okp-library-cover { border-radius: 10px; }
-        .okp-idle-canvas.is-light .okp-library-cover { background: @okp_light_surface_raised; box-shadow: 0 2px 8px alpha(@okp_light_text, 0.10); }
-        .okp-idle-canvas.is-dark .okp-library-cover { background: @okp_dark_surface_raised; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34); }
+        .okp-idle-canvas.is-light .okp-library-cover { background: @okp_light_surface_raised; border: 1px solid alpha(@okp_light_text, 0.10); box-shadow: 0 3px 10px alpha(@okp_light_text, 0.10); }
+        .okp-idle-canvas.is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid alpha(@okp_dark_text, 0.10); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36); }
         .okp-library-cover-placeholder { border-radius: 0; border: none; }
         .okp-idle-canvas.is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
         .okp-idle-canvas.is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
@@ -1860,9 +1877,13 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
         .okp-idle-canvas.is-light button.okp-library-secondary-btn:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
         .okp-idle-canvas.is-dark button.okp-library-secondary-btn:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
-        button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 10px; font-size: 13.5px; font-weight: 600; box-shadow: none; }
+        button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 10px; font-size: 13.5px; font-weight: 600; box-shadow: none; transition: background-color 140ms ease, opacity 140ms ease; }
         .okp-idle-canvas.is-light button.okp-library-primary-btn { background: @okp_light_accent; color: @okp_light_on_accent; }
         .okp-idle-canvas.is-dark button.okp-library-primary-btn { background: @okp_dark_accent; color: @okp_dark_on_accent; }
+        .okp-idle-canvas.is-light button.okp-library-primary-btn:hover { background: @okp_light_accent_hover; }
+        .okp-idle-canvas.is-dark button.okp-library-primary-btn:hover { background: shade(@okp_dark_accent, 0.90); }
+        button.okp-library-primary-btn:active { opacity: 0.86; }
+        button.okp-library-primary-btn:disabled { opacity: 0.48; }
         .okp-library-input { min-height: 34px; border-radius: 9px; padding: 0 10px; font-size: 13px; }
         .okp-idle-canvas.is-light .okp-library-input { background: @okp_light_canvas; border: 1px solid @okp_light_border_subtle; color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-input { background: @okp_dark_canvas; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text; }

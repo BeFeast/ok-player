@@ -620,8 +620,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         chrome.show_persistently();
         controls.more_button.clone()
     });
-    let volume_preview = env::var_os("OKP_VOLUME_PREVIEW")
-        .map(|mode| (controls.volume.clone(), mode.to_string_lossy().into_owned()));
+    let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").map(|mode| {
+        chrome.set_has_media(true);
+        chrome.show_persistently();
+        (controls.volume.clone(), mode.to_string_lossy().into_owned())
+    });
     // No Wayland client can be asked where its window is, so an input harness has to be
     // told. Under OKP_DEBUG_INTERACTIONS the shell reports the toplevel, the video plane
     // and the chrome planes it must avoid; everything else here stays untouched.
@@ -3297,7 +3300,7 @@ pub(crate) fn build_empty_surface(
         revealer,
         canvas: root,
         sidebar_revealer: sidebar.revealer.clone(),
-        sidebar_open: Rc::new(Cell::new(!initial_dark)),
+        sidebar_open: Rc::new(Cell::new(true)),
         is_dark: Rc::new(Cell::new(initial_dark)),
         top_left_nav: nav.top_left_nav.clone(),
         top_back_button: nav.back_button.clone(),

@@ -360,7 +360,7 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("sidebar_border", "#52415E"),
             ("sidebar_ink", "#E6D9ED"),
             ("sidebar_active_bg", "rgba(82, 65, 94, 0.78)"),
-            ("capsule_bg", "rgba(46, 35, 59, 0.82)"),
+            ("capsule_bg", "rgba(46, 35, 59, 0.90)"),
             ("capsule_border", "rgba(255, 210, 178, 0.18)"),
             ("hero_art_a", "#39234B"),
             ("hero_art_b", "#4D2A55"),
@@ -373,7 +373,7 @@ fn shell_surface_css_for(light_palette: ResolvedPalette, dark_palette: ResolvedP
             ("cinema_glass_bg", "rgba(35, 21, 47, 0.91)"),
             ("cinema_drawer_bg", "rgba(38, 25, 52, 0.94)"),
             ("cinema_glass_border", "rgba(255, 210, 178, 0.18)"),
-            ("cinema_capsule_bg", "rgba(46, 35, 59, 0.82)"),
+            ("cinema_capsule_bg", "rgba(46, 35, 59, 0.90)"),
         ],
         _ => [
             ("sidebar_top", "#0C182E"),

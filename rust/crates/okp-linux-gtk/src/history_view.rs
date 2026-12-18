@@ -9,8 +9,8 @@ const HISTORY_LOADING_MILLIS: u64 = 180;
 const HOME_HERO_HEIGHT: i32 = 272;
 const HOME_CARD_WIDTH: i32 = 216;
 const HOME_CARD_HEIGHT: i32 = 122;
-const HOME_MOVIE_WIDTH: i32 = 128;
-const HOME_MOVIE_HEIGHT: i32 = 192;
+const HOME_MOVIE_WIDTH: i32 = 150;
+const HOME_MOVIE_HEIGHT: i32 = 225;
 
 const WELCOME_WRAPPER_WIDTH: i32 = 744;
 const WELCOME_HORIZONTAL_PADDING: i32 = 32;
@@ -35,7 +35,7 @@ const WELCOME_DROP_TARGET_WIDTH: i32 =
     WELCOME_CONTENT_WIDTH - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP;
 const WELCOME_ACTION_ROW_HEIGHT: i32 = 84;
 const WELCOME_ACTION_BUTTON_GAP: i32 = 8;
-const HISTORY_WRAPPER_WIDTH: i32 = 1220;
+const HISTORY_WRAPPER_WIDTH: i32 = 1440;
 const HISTORY_ROW_MIN_HEIGHT: i32 = 60;
 const HISTORY_METADATA_WIDTH: i32 = 104;
 
@@ -289,7 +289,7 @@ impl EmptySurface {
         let wide = width >= 900;
         let is_empty = matches!(self.model.borrow().as_ref(), Some(WelcomeShelf::Empty));
         let show_sidebar = !self.is_preview_substrate.get()
-            && page == IdlePage::Welcome
+            && page != IdlePage::Library
             && wide
             && self.sidebar_open.get()
             && !is_empty;
@@ -322,6 +322,8 @@ impl EmptySurface {
                 matches!(page, IdlePage::Music | IdlePage::NowPlaying),
             ),
             (&self.sidebar_library_button, page == IdlePage::Library),
+            (&self.sidebar_movies_button, false),
+            (&self.nav_movies_button, false),
         ] {
             if active {
                 btn.add_css_class("is-selected");
@@ -411,6 +413,8 @@ impl EmptySurface {
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         row.add_css_class("okp-home-movies-rail");
+        row.set_margin_top(4);
+        row.set_margin_bottom(8);
         for movie in &movies {
             row.append(&home_movie_poster_card(
                 movie,
@@ -609,8 +613,20 @@ fn continue_watching_welcome(
     }
 
     if let Some(hero_item) = items.first() {
+        let win_h = if parent.height() > 0 {
+            parent.height()
+        } else {
+            parent.default_height()
+        };
+        let hero_h = if win_h > 0 {
+            ((win_h as f64 * 0.36).round() as i32).clamp(232, 368)
+        } else {
+            HOME_HERO_HEIGHT
+        };
+        show_all_button.set_visible(false);
         content.append(&home_hero_card(
             hero_item,
+            hero_h,
             &show_all_button,
             surface.clone(),
             Rc::clone(&state),
@@ -794,6 +810,7 @@ fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
 
 fn home_hero_card(
     item: &HistoryItem,
+    hero_h: i32,
     show_all_button: &gtk::Button,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
@@ -803,7 +820,7 @@ fn home_hero_card(
     hero.add_css_class("okp-home-hero");
     hero.set_hexpand(true);
     hero.set_halign(gtk::Align::Fill);
-    hero.set_size_request(-1, HOME_HERO_HEIGHT);
+    hero.set_size_request(-1, hero_h);
     hero.set_overflow(gtk::Overflow::Hidden);
 
     let is_audio = okp_core::poster_frame::classify_source(&item.path)
@@ -812,7 +829,7 @@ fn home_hero_card(
     backdrop.add_css_class("okp-home-hero-backdrop");
     backdrop.set_hexpand(true);
     backdrop.set_vexpand(true);
-    backdrop.set_size_request(-1, HOME_HERO_HEIGHT);
+    backdrop.set_size_request(-1, hero_h);
     if let Some(path) = item
         .poster_path
         .as_deref()
@@ -868,8 +885,9 @@ fn home_hero_card(
     let title = gtk::Label::new(Some(&item.title));
     title.add_css_class("okp-home-hero-title");
     title.set_xalign(0.0);
+    title.set_max_width_chars(30);
     title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_wrap_mode(pango::WrapMode::Word);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
     body.append(&title);
@@ -887,7 +905,7 @@ fn home_hero_card(
     meta.add_css_class("okp-home-hero-meta");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
-    meta.set_max_width_chars(44);
+    meta.set_max_width_chars(36);
     meta.set_ellipsize(pango::EllipsizeMode::Middle);
     body.append(&meta);
 
@@ -1209,12 +1227,7 @@ fn home_continuation_card(
     title.set_ellipsize(pango::EllipsizeMode::End);
     content.append(&title);
 
-    let state_short = if item.state_kind == HistoryStateKind::Finished {
-        "✓ Finished"
-    } else {
-        item.state_label.as_str()
-    };
-    let meta = gtk::Label::new(Some(&format!("{state_short} · {}", item.location)));
+    let meta = gtk::Label::new(Some(&item.location));
     meta.add_css_class("okp-recent-location");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
@@ -1983,6 +1996,7 @@ pub(crate) fn idle_navigation_bar(
     util_library_button.add_css_class("okp-top-capsule-button");
     util_library_button.set_has_frame(false);
     util_library_button.set_tooltip_text(Some("Jellyfin Library"));
+    util_library_button.set_visible(false);
     utility_capsule.append(&util_library_button);
 
     let util_search_button = gtk::Button::from_icon_name("okp-system-search-symbolic");
@@ -1995,6 +2009,7 @@ pub(crate) fn idle_navigation_bar(
     util_queue_button.add_css_class("okp-top-capsule-button");
     util_queue_button.set_has_frame(false);
     util_queue_button.set_tooltip_text(Some("Music & Up Next"));
+    util_queue_button.set_visible(false);
     utility_capsule.append(&util_queue_button);
 
     let util_private_button = gtk::ToggleButton::new();
@@ -2280,22 +2295,32 @@ fn history_page(
     back.connect_clicked(move |_| back_surface.show_welcome());
     header.append(&back);
 
-    let search = chrome_search_entry();
-    search.add_css_class("okp-history-search");
-    search.set_placeholder_text(Some("Search history"));
-    search.set_hexpand(true);
-    header.append(&search);
-
     let narrow_history = (if parent.width() > 0 {
         parent.width()
     } else {
         parent.default_width()
     }) < 560;
+    let heading = gtk::Label::new(Some("History"));
+    heading.add_css_class("okp-library-heading");
+    heading.set_xalign(0.0);
+    heading.set_hexpand(!narrow_history);
+    heading.set_valign(gtk::Align::Center);
+    heading.set_visible(!narrow_history);
+    header.append(&heading);
+
+    let search = chrome_search_entry();
+    search.add_css_class("okp-history-search");
+    search.set_placeholder_text(Some("Search history"));
     if narrow_history {
         header.set_spacing(6);
+        search.set_hexpand(true);
         search.set_width_chars(4);
         search.add_css_class("is-narrow");
+    } else {
+        search.set_hexpand(false);
+        search.set_size_request(260, -1);
     }
+    header.append(&search);
     let startup_list = env::var("OKP_OPEN_HISTORY_ON_STARTUP")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("list"));
@@ -2556,10 +2581,11 @@ fn render_history_rows(
         if covers_grid {
             let grid = gtk::FlowBox::new();
             grid.add_css_class("okp-recents-shelf");
+            grid.add_css_class("okp-history-cover-grid");
             grid.set_selection_mode(gtk::SelectionMode::None);
             grid.set_homogeneous(false);
             grid.set_min_children_per_line(1);
-            grid.set_max_children_per_line(5);
+            grid.set_max_children_per_line(6);
             grid.set_column_spacing(16);
             grid.set_row_spacing(16);
             grid.set_hexpand(true);
@@ -3263,7 +3289,7 @@ mod tests {
 
     #[test]
     fn gtk_history_geometry_uses_the_desktop_canvas_and_shrinks_to_the_viewport() {
-        assert_eq!(history_page_width(1400), HISTORY_WRAPPER_WIDTH);
+        assert_eq!(history_page_width(1600), HISTORY_WRAPPER_WIDTH);
         assert_eq!(history_page_width(1120), 1120);
         assert_eq!(history_page_width(792), 792);
         assert_eq!(history_page_width(480), 480);
