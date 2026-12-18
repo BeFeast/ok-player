@@ -1779,11 +1779,22 @@ pub fn resolve_with_recovery(
                         Ok(file) => {
                             let mut args = vec!["--cookies".to_owned()];
                             args.push(file.path().to_string_lossy().into_owned());
-                            if material.js_on_default && is_managed_vod_target(url, format) {
-                                args.push("--extractor-args".to_owned());
-                                args.push("youtube:player_skip=configs".to_owned());
-                            }
-                            let result = run(&args, step_timeout);
+                            let result = if material.js_on_default
+                                && is_managed_vod_target(url, format)
+                            {
+                                let mut fast_args = args.clone();
+                                fast_args.push("--extractor-args".to_owned());
+                                fast_args.push("youtube:player_skip=configs".to_owned());
+                                match run(&fast_args, step_timeout) {
+                                    Ok(stream) => Ok(stream),
+                                    Err(UrlResolveError::Cancelled) => {
+                                        Err(UrlResolveError::Cancelled)
+                                    }
+                                    Err(_) => run(&args, step_timeout),
+                                }
+                            } else {
+                                run(&args, step_timeout)
+                            };
                             if let Ok(after) = file.read_back() {
                                 rotated = rotated_cookies(cookies, &after);
                             }

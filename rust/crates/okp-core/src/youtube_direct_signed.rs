@@ -272,7 +272,15 @@ impl DirectSignedPlayer {
             if used_cached_meta {
                 cache.clear(cache_dir);
             }
-            return DirectSignedOutcome::FallbackToYtDlp("playability_not_ok");
+            let reason = match status {
+                "UNPLAYABLE" => "playability_unplayable",
+                "ERROR" => "playability_error",
+                "CONTENT_CHECK_REQUIRED" => "playability_content_check",
+                "AGE_CHECK_REQUIRED" => "playability_age_check",
+                "LIVE_STREAM_OFFLINE" => "playability_live_offline",
+                _ => "playability_not_ok",
+            };
+            return DirectSignedOutcome::FallbackToYtDlp(reason);
         }
 
         let parsed = match parse_signed_player_reply(&reply, &video_id, self.allow_loopback_urls) {

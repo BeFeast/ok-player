@@ -2546,6 +2546,50 @@ esac
         );
         assert!(!fmt_fake.calls()[0].contains("player_skip=configs"));
     }
+
+    #[test]
+    fn signed_in_retries_without_player_skip_configs_when_fast_signed_open_fails() {
+        let fake = Fake::new();
+        fake.write_script(
+            r#"#!/bin/sh
+echo "$*" >> "$OKP_CALLS"
+case "$*" in
+  *player_skip=configs*)
+    echo "ERROR: [youtube] ysz5S6PUM-U: Requested format is not available." >&2
+    exit 1
+    ;;
+esac
+printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example.invalid/signed.mp4","ext":"mp4"}'
+"#,
+        );
+        let mut opts = managed(&fake);
+        opts.cookies = Some(vec![WebCookie {
+            name: "SID".to_owned(),
+            value: "v".to_owned(),
+            domain: ".youtube.com".to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            "https://www.youtube.com/watch?v=ysz5S6PUM-U",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &opts,
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("--cookies"), "{calls:?}");
+        assert!(calls[0].contains("youtube:player_skip=configs"), "{calls:?}");
+        assert!(calls[1].contains("--cookies"), "{calls:?}");
+        assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
+    }
 }
 
 #[test]
