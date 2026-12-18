@@ -188,11 +188,11 @@ fn rounded_picture(path: Option<&Path>, size: i32, class: &str) -> gtk::Box {
             let _ = cr.set_source(&grad);
             cr.paint().ok();
 
-            cr.set_source_rgba(c_accent.0, c_accent.1, c_accent.2, 0.72);
+            cr.set_source_rgba(c_accent.0, c_accent.1, c_accent.2, 0.42);
             let cx = wf / 2.0;
             let cy = hf / 2.0;
-            let s = (wf.min(hf) * 0.28).max(10.0);
-            // Musical beamed eighth-note vector emblem
+            let s = (wf.min(hf) * 0.20).max(9.0);
+            // Delicate beamed eighth-note vector emblem
             cr.arc(
                 cx - s * 0.35,
                 cy + s * 0.45,
@@ -209,7 +209,7 @@ fn rounded_picture(path: Option<&Path>, size: i32, class: &str) -> gtk::Box {
                 std::f64::consts::TAU,
             );
             let _ = cr.fill();
-            cr.set_line_width((s * 0.12).max(1.8));
+            cr.set_line_width((s * 0.11).max(1.5));
             cr.set_line_cap(cairo::LineCap::Round);
             cr.move_to(cx - s * 0.16, cy + s * 0.42);
             cr.line_to(cx - s * 0.16, cy - s * 0.45);
@@ -938,6 +938,7 @@ impl MusicSurface {
             (_, _, total) if total > 0 => format!("{total} tracks"),
             _ => "Nothing queued".to_owned(),
         };
+        self.queue_drawer_subtitle.set_visible(!items.is_empty());
         self.queue_drawer_subtitle.set_text(&subtitle);
 
         let mut last_section: Option<&'static str> = None;
@@ -1000,8 +1001,10 @@ impl MusicSurface {
             self.queue_list.append(&row);
         }
         if items.is_empty() {
-            self.queue_list
-                .append(&label("Nothing queued", "okp-music-empty-text"));
+            let empty = label("Nothing queued", "okp-music-empty-text");
+            empty.set_margin_top(24);
+            empty.set_margin_start(8);
+            self.queue_list.append(&empty);
         }
     }
 
@@ -1511,7 +1514,7 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark button.okp-music-card-button:hover { background: alpha(@okp_dark_text, 0.06); }
         button.okp-music-card-button:disabled { opacity: 0.72; }
         .okp-music-card-cover { border-radius: 10px; }
-        .okp-music-card.is-selected .okp-music-card-cover { outline-width: 2px; outline-style: solid; outline-offset: 2px; }
+        .okp-music-card.is-selected .okp-music-card-cover { outline: none; }
         .okp-music-card-title { font-size: 13.5px; font-weight: 600; margin-top: 6px; }
         .okp-music-card-byline { font-size: 12px; margin-top: 2px; font-feature-settings: 'tnum'; }
         button.okp-music-card-badge {
@@ -1603,7 +1606,8 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-dark button.okp-music-queue-row:hover { background: alpha(@okp_dark_text, 0.06); }
         .is-dark button.okp-music-queue-row.is-played .okp-music-track-title { color: @okp_dark_text_muted; }
         .is-dark entry.okp-music-search, .is-dark .okp-music-search { background: alpha(@okp_dark_surface_raised, 0.75); color: @okp_dark_text; border: 1px solid @okp_dark_border_subtle; }
-        .is-dark .okp-music-card.is-selected .okp-music-card-cover { outline-color: @okp_dark_accent; }
+        .is-dark .okp-music-card.is-selected .okp-music-card-cover { box-shadow: 0 0 0 2px alpha(@okp_dark_accent, 0.70), 0 4px 14px rgba(0, 0, 0, 0.36); }
+        .is-dark .okp-music-card.is-selected .okp-music-card-title { color: @okp_dark_accent; }
         .is-dark .okp-music-card.is-current .okp-music-card-title { color: @okp_dark_text; }
         .is-dark .okp-music-hero-scrim { background: linear-gradient(to bottom, alpha(@okp_dark_canvas, 0.35), alpha(@okp_dark_canvas, 0.82)); }
         .is-dark button.okp-music-play-album { background: @okp_dark_accent; color: @okp_dark_on_accent; }
@@ -1642,7 +1646,8 @@ pub(crate) const MUSIC_CSS: &str = "
         .is-light button.okp-music-queue-row:hover { background: alpha(@okp_light_text, 0.05); }
         .is-light button.okp-music-queue-row.is-played .okp-music-track-title { color: @okp_light_text_muted; }
         .is-light entry.okp-music-search, .is-light .okp-music-search { background: @okp_light_surface_raised; color: @okp_light_text; border: 1px solid @okp_light_border_subtle; }
-        .is-light .okp-music-card.is-selected .okp-music-card-cover { outline-color: @okp_light_accent; }
+        .is-light .okp-music-card.is-selected .okp-music-card-cover { box-shadow: 0 0 0 2px alpha(@okp_light_accent, 0.60), 0 4px 12px alpha(@okp_light_text, 0.10); }
+        .is-light .okp-music-card.is-selected .okp-music-card-title { color: @okp_light_accent; }
         .is-light .okp-music-card.is-current .okp-music-card-title { color: @okp_light_accent; }
         .is-light button.okp-music-card-badge { background: @okp_light_accent; border-color: rgba(255, 255, 255, 0.9); }
         .is-light .okp-music-hero-scrim { background: linear-gradient(to bottom, alpha(@okp_light_canvas, 0.30), alpha(@okp_light_canvas, 0.86)); }

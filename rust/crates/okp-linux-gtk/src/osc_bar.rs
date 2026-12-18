@@ -436,7 +436,7 @@ pub(crate) fn plan_video_iii_layout(
         }
 
         // Row 2 Left (left-to-right): MediaInfo + secondary controls (folding lowest priority first)
-        let left_limit = (center_left - 8).max(pad_h);
+        let left_limit = (center_left - 14).max(pad_h);
         let left_avail = (left_limit - pad_h).max(0);
 
         // Keep More (`...`) always available when space allows, and fit secondary controls in priority order.
@@ -474,7 +474,7 @@ pub(crate) fn plan_video_iii_layout(
             if w == 0 {
                 continue;
             }
-            let gap = if chosen_secondary.is_empty() { 0 } else { 4 };
+            let gap = if chosen_secondary.is_empty() { 0 } else { 6 };
             if secondary_total + gap + w <= budget_for_secondary {
                 secondary_total += gap + w;
                 chosen_secondary.push(id);
@@ -514,7 +514,7 @@ pub(crate) fn plan_video_iii_layout(
                         height: row2_h,
                     },
                 );
-                left_cursor += w + 4;
+                left_cursor += w + 6;
             }
         }
     }

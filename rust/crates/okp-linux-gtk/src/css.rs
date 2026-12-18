@@ -7026,6 +7026,48 @@ pub(crate) const OKP_STYLESHEET: &str = "
             border-color: @okp_dark_border_subtle;
             color: @okp_dark_text;
         }
+
+        /* Polish pass: clean fallback icons, single-edge audio cards, softer search focus,
+           and matching dark glass capsule behind Video-mode window controls. */
+        .is-light .okp-history-thumbnail-icon {
+            color: alpha(@okp_light_text_muted, 0.48);
+        }
+
+        .is-dark .okp-history-thumbnail-icon {
+            color: alpha(@okp_dark_text_muted, 0.45);
+        }
+
+        .okp-home-card-thumb .okp-history-thumbnail-placeholder {
+            border-radius: 0;
+            border: none;
+        }
+
+        .is-light entry.okp-history-search:focus-within {
+            outline: none;
+            border-color: alpha(@okp_light_accent, 0.72);
+            box-shadow: 0 0 0 1px alpha(@okp_light_accent, 0.22);
+        }
+
+        .is-dark entry.okp-history-search:focus-within {
+            outline: none;
+            border-color: alpha(@okp_dark_accent, 0.65);
+            box-shadow: 0 0 0 1px alpha(@okp_dark_accent, 0.22);
+        }
+
+        .okp-root.has-video-scrim .okp-player-transient-window-controls {
+            margin: 5px 8px 5px 0;
+            padding: 0 3px;
+            min-height: 32px;
+            border-radius: 999px;
+            background: rgba(12, 16, 22, 0.58);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+
+        .okp-root.has-video-scrim .okp-player-transient-window-controls button,
+        .okp-root.has-video-scrim .okp-player-transient-window-controls button.okp-player-window-control {
+            margin: 1px 1px;
+            border-radius: 999px;
+        }
         ";
 
 /// The complete application stylesheet: the colour roles generated from

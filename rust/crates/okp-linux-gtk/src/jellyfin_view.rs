@@ -18,8 +18,8 @@ const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
 const ALBUM_COVER_SIZE: i32 = 154;
-const EPISODE_COVER_WIDTH: i32 = 216;
-const EPISODE_COVER_HEIGHT: i32 = 122;
+const EPISODE_COVER_WIDTH: i32 = 160;
+const EPISODE_COVER_HEIGHT: i32 = 90;
 const HOME_MOVIE_LIMIT: usize = 10;
 
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
@@ -399,6 +399,9 @@ impl LibrarySurface {
         side_scroll.add_css_class("okp-music-scroller");
         side_scroll.set_child(Some(&sidebar));
         side.append(&side_scroll);
+        let side_divider = gtk::Separator::new(gtk::Orientation::Horizontal);
+        side_divider.add_css_class("okp-library-sidebar-divider");
+        side.append(&side_divider);
         let sign_out = gtk::Button::with_label("Sign Out");
         sign_out.add_css_class("okp-library-signout");
         sign_out.set_has_frame(false);
@@ -1844,11 +1847,19 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark button.okp-library-icon-btn { color: @okp_dark_text_muted; }
         .okp-idle-canvas.is-light button.okp-library-icon-btn:hover { background: alpha(@okp_light_text, 0.06); color: @okp_light_text; }
         .okp-idle-canvas.is-dark button.okp-library-icon-btn:hover { background: alpha(@okp_dark_text, 0.08); color: @okp_dark_text; }
-        button.okp-library-signout, button.okp-library-secondary-btn { min-height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease; }
-        .okp-idle-canvas.is-light button.okp-library-signout, .okp-idle-canvas.is-light button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_light_border_subtle; color: @okp_light_text_muted; }
-        .okp-idle-canvas.is-dark button.okp-library-signout, .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
-        .okp-idle-canvas.is-light button.okp-library-signout:hover, .okp-idle-canvas.is-light button.okp-library-secondary-btn:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
-        .okp-idle-canvas.is-dark button.okp-library-signout:hover, .okp-idle-canvas.is-dark button.okp-library-secondary-btn:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
+        button.okp-library-signout { min-height: 30px; padding: 6px 10px; border: none; border-radius: 8px; font-size: 12.5px; font-weight: 500; background: transparent; box-shadow: none; transition: background-color 140ms ease, color 140ms ease; }
+        .okp-idle-canvas.is-light button.okp-library-signout { color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark button.okp-library-signout { color: @okp_dark_text_muted; }
+        .okp-idle-canvas.is-light button.okp-library-signout:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark button.okp-library-signout:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
+        separator.okp-library-sidebar-divider { min-height: 1px; margin: 6px 2px; }
+        .okp-idle-canvas.is-light separator.okp-library-sidebar-divider { background: @okp_light_border_subtle; }
+        .okp-idle-canvas.is-dark separator.okp-library-sidebar-divider { background: @okp_dark_border_subtle; }
+        button.okp-library-secondary-btn { min-height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; box-shadow: none; transition: background-color 140ms ease; }
+        .okp-idle-canvas.is-light button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_light_border_subtle; color: @okp_light_text_muted; }
+        .okp-idle-canvas.is-dark button.okp-library-secondary-btn { background: transparent; border: 1px solid @okp_dark_border_subtle; color: @okp_dark_text_muted; }
+        .okp-idle-canvas.is-light button.okp-library-secondary-btn:hover { background: alpha(@okp_light_text, 0.05); color: @okp_light_text; }
+        .okp-idle-canvas.is-dark button.okp-library-secondary-btn:hover { background: alpha(@okp_dark_text, 0.07); color: @okp_dark_text; }
         button.okp-library-primary-btn { min-height: 36px; padding: 0 18px; border: none; border-radius: 10px; font-size: 13.5px; font-weight: 600; box-shadow: none; }
         .okp-idle-canvas.is-light button.okp-library-primary-btn { background: @okp_light_accent; color: @okp_light_on_accent; }
         .okp-idle-canvas.is-dark button.okp-library-primary-btn { background: @okp_dark_accent; color: @okp_dark_on_accent; }

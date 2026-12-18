@@ -2838,11 +2838,18 @@ fn history_thumbnail(item: &HistoryItem, width: i32, height: i32, finished: bool
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
     frame.add_css_class("okp-history-thumbnail-placeholder");
     frame.set_size_request(width, height);
-    let placeholder = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+    let is_audio = okp_core::poster_frame::classify_source(&item.path)
+        == okp_core::poster_frame::PosterSource::Audio;
+    let placeholder = gtk::Image::from_icon_name(if is_audio {
+        "okp-audio-x-generic-symbolic"
+    } else {
+        "okp-video-x-generic-symbolic"
+    });
     placeholder.add_css_class("okp-history-thumbnail-icon");
     placeholder.set_pixel_size(if width <= 64 { 16 } else { 24 });
     placeholder.set_halign(gtk::Align::Center);
     placeholder.set_valign(gtk::Align::Center);
+    placeholder.set_vexpand(true);
     frame.append(&placeholder);
     overlay.set_child(Some(&frame));
     if let Some(path) = item
