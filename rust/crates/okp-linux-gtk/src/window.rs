@@ -622,7 +622,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     });
     let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").map(|mode| {
         chrome.set_has_media(true);
-        chrome.show_persistently();
+        chrome.pin();
         (controls.volume.clone(), mode.to_string_lossy().into_owned())
     });
     // No Wayland client can be asked where its window is, so an input harness has to be

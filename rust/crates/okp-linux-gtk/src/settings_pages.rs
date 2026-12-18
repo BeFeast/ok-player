@@ -2666,10 +2666,14 @@ pub(crate) fn settings_youtube_access_section(
         });
     }
 
-    po_row.append(&po_apply);
-    po_row.append(&po_clear);
+    let po_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    po_actions.set_halign(gtk::Align::End);
+    po_actions.set_margin_top(2);
+    po_actions.append(&po_apply);
+    po_actions.append(&po_clear);
     section.append(&po_row);
     section.append(&visitor_row);
+    section.append(&po_actions);
 
     let po_hint = gtk::Label::new(Some(
         "PO tokens stay in memory for this session only (up to 6 hours) and are never written to disk.",

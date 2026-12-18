@@ -8019,6 +8019,169 @@ pub(crate) const OKP_STYLESHEET: &str = "
             color: @okp_dark_text;
         }
 
+        /* v9 unification: architectural idle utility capsule, narrow-hero face protection,
+           and Settings StudioSidebar / rounded controls / high-contrast typography & cards. */
+        .okp-top-utility-capsule {
+            border-radius: 10px;
+            padding: 2px;
+        }
+
+        .okp-top-utility-capsule button.okp-top-capsule-button,
+        .okp-top-utility-capsule button.toggle.okp-top-capsule-button {
+            border-radius: 8px;
+        }
+
+        .okp-home-hero.is-narrow-hero .okp-home-hero-title {
+            font-size: 25px;
+        }
+
+        .is-light .okp-home-hero.is-narrow-hero .okp-home-hero-scrim {
+            background: linear-gradient(
+                90deg,
+                @okp_light_canvas 0%,
+                alpha(@okp_light_canvas, 0.95) 36%,
+                alpha(@okp_light_canvas, 0.58) 62%,
+                alpha(@okp_light_canvas, 0.0) 84%
+            );
+        }
+
+        .is-dark .okp-home-hero.is-narrow-hero .okp-home-hero-scrim {
+            background: linear-gradient(
+                90deg,
+                @okp_dark_canvas 0%,
+                alpha(@okp_dark_canvas, 0.95) 36%,
+                alpha(@okp_dark_canvas, 0.58) 62%,
+                alpha(@okp_dark_canvas, 0.0) 84%
+            );
+        }
+
+        /* Settings StudioSidebar, rounded window controls, WCAG AA headers, flat nested cards. */
+        window.okp-settings-window.is-light .okp-settings-rail-frame,
+        window.okp-settings-window.is-light .okp-settings-rail {
+            background: linear-gradient(150deg, @okp_light_sidebar_top 0%, @okp_light_sidebar_mid 64%, @okp_light_sidebar_bottom 100%);
+            border-right-color: @okp_light_sidebar_border;
+        }
+
+        window.okp-settings-window.is-dark .okp-settings-rail-frame,
+        window.okp-settings-window.is-dark .okp-settings-rail {
+            background: linear-gradient(150deg, @okp_dark_sidebar_top 0%, @okp_dark_sidebar_mid 64%, @okp_dark_sidebar_bottom 100%);
+            border-right-color: @okp_dark_sidebar_border;
+        }
+
+        window.okp-settings-window .okp-settings-nav-row,
+        window.okp-settings-window .okp-settings-nav-row.is-selected {
+            border-radius: 10px;
+            font-family: inherit;
+        }
+
+        window.okp-settings-window.is-light .okp-settings-nav-row {
+            color: @okp_light_sidebar_ink;
+        }
+
+        window.okp-settings-window.is-dark .okp-settings-nav-row {
+            color: @okp_dark_sidebar_ink;
+        }
+
+        window.okp-settings-window.is-light .okp-settings-nav-row.is-selected {
+            background: @okp_light_sidebar_active_bg;
+            color: @okp_light_text;
+            box-shadow: 0 2px 8px alpha(@okp_light_text, 0.09);
+        }
+
+        window.okp-settings-window.is-dark .okp-settings-nav-row.is-selected {
+            background: @okp_dark_sidebar_active_bg;
+            color: @okp_dark_text;
+        }
+
+        window.okp-settings-window .okp-settings-window-controls {
+            margin-right: 8px;
+        }
+
+        window.okp-settings-window button.okp-settings-window-control {
+            min-width: 28px;
+            min-height: 28px;
+            margin: 7px 2px;
+            padding: 0;
+            border-radius: 8px;
+        }
+
+        window.okp-settings-window .okp-settings-titlebar-label,
+        window.okp-settings-window .okp-info-label,
+        window.okp-settings-window .okp-info-value,
+        window.okp-settings-window .okp-info-section-title,
+        window.okp-settings-window .okp-settings-hint,
+        window.okp-settings-window .okp-integration-state-pill {
+            font-family: inherit;
+        }
+
+        window.okp-settings-window .okp-info-section {
+            border-radius: 12px;
+        }
+
+        window.okp-settings-window.is-light .okp-info-section {
+            background: @okp_light_surface;
+            border-color: @okp_light_border_subtle;
+        }
+
+        window.okp-settings-window.is-dark .okp-info-section {
+            background: @okp_dark_surface;
+            border-color: @okp_dark_border_subtle;
+        }
+
+        window.okp-settings-window .okp-info-section-title {
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+        }
+
+        window.okp-settings-window.is-light .okp-info-section-title {
+            color: @okp_light_text_muted;
+        }
+
+        window.okp-settings-window.is-dark .okp-info-section-title {
+            color: @okp_dark_text_muted;
+        }
+
+        /* Flatten nested preview card inside Appearance section (avoids card-in-card). */
+        window.okp-settings-window .okp-info-section .okp-appearance-preview-card {
+            padding: 6px 0 4px 0;
+            border: none;
+            background: transparent;
+            box-shadow: none;
+        }
+
+        window.okp-settings-window .okp-settings-switch-row:last-child {
+            border-bottom: none;
+        }
+
+        window.okp-settings-window.is-dark entry.okp-settings-search {
+            background: @okp_dark_canvas;
+            border-color: @okp_dark_border_subtle;
+            color: @okp_dark_text;
+        }
+
+        window.okp-settings-window.is-dark entry.okp-settings-search > text {
+            color: @okp_dark_text;
+        }
+
+        window.okp-settings-window.is-light dropdown.okp-settings-dropdown > button:hover {
+            background: @okp_light_selected;
+        }
+
+        window.okp-settings-window.is-dark dropdown.okp-settings-dropdown > button:hover {
+            background: @okp_dark_selected;
+        }
+
+        window.okp-settings-window.is-dark button.okp-settings-switch.is-active .okp-settings-switch-knob {
+            background: #ffffff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+        }
+
+        .is-dark switch.okp-history-private-switch:checked slider {
+            background: #ffffff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+        }
+
         .okp-root.is-light.has-video-scrim .okp-player-transient-window-controls {
             margin: 5px 14px 5px 0;
             padding: 2px;

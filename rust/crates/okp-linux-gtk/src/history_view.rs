@@ -613,6 +613,11 @@ fn continue_watching_welcome(
     }
 
     if let Some(hero_item) = items.first() {
+        let win_w = if parent.width() > 0 {
+            parent.width()
+        } else {
+            parent.default_width()
+        };
         let win_h = if parent.height() > 0 {
             parent.height()
         } else {
@@ -623,10 +628,12 @@ fn continue_watching_welcome(
         } else {
             HOME_HERO_HEIGHT
         };
+        let narrow_hero = win_w > 0 && win_w < 1150;
         show_all_button.set_visible(false);
         content.append(&home_hero_card(
             hero_item,
             hero_h,
+            narrow_hero,
             &show_all_button,
             surface.clone(),
             Rc::clone(&state),
@@ -811,6 +818,7 @@ fn home_hero_fallback_art(is_audio: bool, is_dark: bool) -> gtk::DrawingArea {
 fn home_hero_card(
     item: &HistoryItem,
     hero_h: i32,
+    narrow_hero: bool,
     show_all_button: &gtk::Button,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
@@ -818,6 +826,9 @@ fn home_hero_card(
 ) -> gtk::Overlay {
     let hero = gtk::Overlay::new();
     hero.add_css_class("okp-home-hero");
+    if narrow_hero {
+        hero.add_css_class("is-narrow-hero");
+    }
     hero.set_hexpand(true);
     hero.set_halign(gtk::Align::Fill);
     hero.set_size_request(-1, hero_h);
@@ -885,7 +896,7 @@ fn home_hero_card(
     let title = gtk::Label::new(Some(&item.title));
     title.add_css_class("okp-home-hero-title");
     title.set_xalign(0.0);
-    title.set_max_width_chars(30);
+    title.set_max_width_chars(if narrow_hero { 24 } else { 30 });
     title.set_wrap(true);
     title.set_wrap_mode(pango::WrapMode::Word);
     title.set_lines(2);
@@ -2295,11 +2306,12 @@ fn history_page(
     back.connect_clicked(move |_| back_surface.show_welcome());
     header.append(&back);
 
-    let narrow_history = (if parent.width() > 0 {
+    let win_w = if parent.width() > 0 {
         parent.width()
     } else {
         parent.default_width()
-    }) < 560;
+    };
+    let narrow_history = win_w < 560;
     let heading = gtk::Label::new(Some("History"));
     heading.add_css_class("okp-library-heading");
     heading.set_xalign(0.0);
@@ -2316,6 +2328,10 @@ fn history_page(
         search.set_hexpand(true);
         search.set_width_chars(4);
         search.add_css_class("is-narrow");
+    } else if win_w < 1160 {
+        header.set_spacing(8);
+        search.set_hexpand(false);
+        search.set_size_request(196, -1);
     } else {
         search.set_hexpand(false);
         search.set_size_request(260, -1);
