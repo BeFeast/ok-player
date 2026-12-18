@@ -49,6 +49,7 @@ final class SeekDetailsTests: XCTestCase {
 
     func testSeekPreviewTooltipShowsLocalFrameDegradesForStreamAndRejectsStaleGeneration() {
         let tooltip = SeekPreviewTooltip()
+        XCTAssertGreaterThanOrEqual(tooltip.bounds.width, 20, "The hidden preview must fit its horizontal insets")
         let localPreview = SeekPreviewView(
             visible: true,
             capability: .localThumbnail,
@@ -73,6 +74,13 @@ final class SeekDetailsTests: XCTestCase {
         tooltip.applyDecodedFrame(green, key: "g2:t15000", sourceGeneration: 2)
         XCTAssertTrue(tooltip.hasDecodedThumbnail)
         XCTAssertEqual(tooltip.displayedThumbnailKey, "g2:t15000")
+        let expanded = tooltip.preferredSize()
+        XCTAssertGreaterThanOrEqual(expanded.width, SeekPreviewTooltip.thumbSize.width + 20)
+        XCTAssertGreaterThan(expanded.height, SeekPreviewTooltip.thumbSize.height + 16)
+        tooltip.setFrameSize(expanded)
+        tooltip.layoutSubtreeIfNeeded()
+        let frame = tooltip.thumbnailView.convert(tooltip.thumbnailView.bounds, to: tooltip)
+        XCTAssertTrue(tooltip.bounds.contains(frame))
 
         // Stale frame from generation 1 or wrong key is ignored.
         let staleRed = solidImage(.systemRed)
@@ -102,6 +110,7 @@ final class SeekDetailsTests: XCTestCase {
         XCTAssertEqual(tooltip.timeLabel.stringValue, "00:09")
         XCTAssertTrue(tooltip.chapterLabel.isHidden)
         XCTAssertFalse(tooltip.hasDecodedThumbnail)
+        XCTAssertLessThan(tooltip.preferredSize().height, expanded.height)
 
         // Late frame from generation 2 cannot appear on stream generation 3.
         tooltip.applyDecodedFrame(staleRed, key: "g2:t15000", sourceGeneration: 2)

@@ -4,20 +4,77 @@
 //! emit: `[mm:ss.xx] text`, optional ID tags, optional multiple stamps per line, optional
 //! `[offset:±ms]`. Tolerant by design — a malformed tag is skipped, never a failure — because
 //! lyric sheets are crowd-sourced and ragged. Enhanced word-level tags (`<mm:ss.xx>`) are
-//! stripped to clean line text (word-level highlight isn't a v1 target).
+//! retained separately from the clean line text for Karaoke Stage.
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub mod practice;
 
 /// C# `TimeSpan` bounds. The port keeps times as `f64` seconds but honours the same range guards
 /// so pathological stamps and offsets are skipped exactly where the C# parser skips them.
 const TIMESPAN_MAX_SECONDS: f64 = i64::MAX as f64 * (1.0 / 10_000_000.0);
 const TIMESPAN_MAX_MILLISECONDS: f64 = (i64::MAX / 10_000) as f64;
 
+/// One timed word segment inside an enhanced LRC line (`<mm:ss.xx>word`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LrcWord {
+    pub time_seconds: f64,
+    pub text: String,
+}
+
 /// One lyric line. `time_seconds` is when it becomes the active line; `text` is the line with any
-/// enhanced word-timestamp tags stripped. An empty `text` is a deliberate gap (an instrumental
-/// break carried in the sheet), kept so the highlight dwells on nothing during it.
+/// enhanced word-timestamp tags stripped; `words` carries parsed enhanced `<mm:ss.xx>` word
+/// timings when present (empty for plain line-timed LRC). An empty `text` is a deliberate gap (an
+/// instrumental break carried in the sheet), kept so the highlight dwells on nothing during it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LrcLine {
     pub time_seconds: f64,
+    /// The first sung word can precede the curated line stamp. Only Stage uses this time.
+    pub stage_time_seconds: f64,
     pub text: String,
+    pub words: Vec<LrcWord>,
+    // A repeated chorus shares the markers, shifted from its first line stamp.
+    markers: Arc<[WordMarker]>,
+    marker_shift: f64,
+}
+
+impl LrcLine {
+    /// Rebuild the line-level view when a shell already has word timings.
+    pub fn from_words(time_seconds: f64, text: String, words: Vec<LrcWord>) -> Self {
+        Self {
+            time_seconds,
+            stage_time_seconds: time_seconds,
+            text,
+            words,
+            markers: Arc::default(),
+            marker_shift: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WordMarker {
+    time_seconds: f64,
+    // An optional final timestamp with no text ends the last sung word.
+    word: Option<WordRange>,
+}
+
+/// UTF-16 code units in the normalized lyric line, in logical (not visual) order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordRange {
+    pub location: usize,
+    pub length: usize,
+}
+
+/// A complete display change at an absolute media time. Null word means line-only.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageCue {
+    pub at_seconds: f64,
+    pub line_index: Option<usize>,
+    pub word: Option<WordRange>,
 }
 
 /// A parsed LRC lyric sheet. `has_timings` distinguishes a real synced sheet (lines carry
@@ -86,17 +143,23 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             i = close + 1;
         }
 
-        let content = normalize_spaces(&strip_word_tags(&raw[i..]));
+        let (content, markers) = parse_words(&raw[i..]);
 
         if stamps.is_empty() {
             if !content.is_empty() {
                 plain.push(content); // a text line with no stamp — only meaningful if the sheet has no timings at all
             }
         } else {
+            let first = stamps[0];
             for seconds in stamps {
+                let words = parse_word_tags(&raw[i..], seconds);
                 timed.push(LrcLine {
                     time_seconds: seconds,
+                    stage_time_seconds: seconds,
                     text: content.clone(),
+                    words,
+                    markers: Arc::clone(&markers),
+                    marker_shift: seconds - first,
                 }); // offset + sort applied once, below
             }
         }
@@ -112,9 +175,32 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
                 0.0
             };
         for line in &mut timed {
+            // Curated tags can trail the first sung word by up to two seconds
+            // in Sonereli. Anchor repeats to their own line stamps.
+            if line.marker_shift == 0.0
+                && let Some(first) = line.markers.first()
+            {
+                let lead = line.time_seconds - first.time_seconds;
+                if lead > 2.0 {
+                    line.markers = Arc::default();
+                } else if lead > 0.0 {
+                    line.stage_time_seconds = first.time_seconds;
+                }
+            }
             line.time_seconds = (line.time_seconds - offset_seconds).max(0.0);
+            for word in &mut line.words {
+                word.time_seconds = (word.time_seconds - offset_seconds).max(0.0);
+            }
+            line.stage_time_seconds = (line.stage_time_seconds - offset_seconds).max(0.0);
+            line.marker_shift -= offset_seconds;
         }
         timed.sort_by(|a, b| a.time_seconds.total_cmp(&b.time_seconds));
+        // Never move a sung word across the preceding line or alter legacy line ordering.
+        let mut floor = 0.0;
+        for line in &mut timed {
+            line.stage_time_seconds = line.stage_time_seconds.max(floor).min(line.time_seconds);
+            floor = line.stage_time_seconds + 0.001;
+        }
         return LrcDocument {
             lines: timed,
             has_timings: true,
@@ -131,7 +217,11 @@ pub fn parse(text: Option<&str>) -> LrcDocument {
             .into_iter()
             .map(|text| LrcLine {
                 time_seconds: 0.0,
+                stage_time_seconds: 0.0,
                 text,
+                words: Vec::new(),
+                markers: Arc::default(),
+                marker_shift: 0.0,
             })
             .collect(),
         has_timings: false,
@@ -150,6 +240,92 @@ pub fn active_index(lines: &[LrcLine], position_seconds: f64) -> Option<usize> {
     lines
         .partition_point(|line| line.time_seconds <= position_seconds)
         .checked_sub(1)
+}
+
+/// Index of the active word at `position_seconds` within a line's enhanced word timings: the last
+/// word whose timestamp is ≤ the position. Returns `None` when `words` is empty, `position_seconds`
+/// is not finite, or playback has not reached the first word yet.
+pub fn active_word_index(words: &[LrcWord], position_seconds: f64) -> Option<usize> {
+    if words.is_empty() || !position_seconds.is_finite() {
+        return None;
+    }
+    words
+        .partition_point(|word| word.time_seconds <= position_seconds)
+        .checked_sub(1)
+}
+
+/// Compute `(start_seconds, end_seconds)` for a two-line practice loop starting at `start_index`
+/// in a synced lyric sheet. Uses the timestamp of `start_index + 2` when present, otherwise falls
+/// back to `duration_seconds` or a 4-second tail past the last included line.
+pub fn two_line_loop_bounds(
+    lines: &[LrcLine],
+    start_index: usize,
+    duration_seconds: Option<f64>,
+) -> Option<(f64, f64)> {
+    let start = lines.get(start_index)?.time_seconds;
+    if !start.is_finite() {
+        return None;
+    }
+    let end = if let Some(after) = lines.get(start_index + 2) {
+        after.time_seconds
+    } else if let Some(duration) = duration_seconds.filter(|d| d.is_finite() && *d > start + 0.25) {
+        duration
+    } else if let Some(next) = lines.get(start_index + 1) {
+        next.time_seconds + 4.0
+    } else {
+        start + 4.0
+    };
+    (end.is_finite() && end > start + 0.1).then_some((start, end))
+}
+
+/// Stage alone uses the first sung word as a possible earlier seek target.
+#[must_use]
+pub fn stage_index(lines: &[LrcLine], position_seconds: f64) -> Option<usize> {
+    lines
+        .partition_point(|line| line.stage_time_seconds <= position_seconds)
+        .checked_sub(1)
+}
+
+/// Project the current highlight and imminent transitions for a synced sheet. A short,
+/// bounded lookahead lets shells schedule fast words between 100 ms playhead updates
+/// without querying or serializing the full lyric sheet at display refresh rate.
+#[must_use]
+pub fn stage_cues(document: &LrcDocument, position_seconds: f64) -> Vec<StageCue> {
+    if !document.has_timings || !position_seconds.is_finite() {
+        return Vec::new();
+    }
+    let lines = &document.lines;
+    let mut cues = Vec::new();
+    let mut at = position_seconds;
+    while cues.len() < 16 && at <= position_seconds + 0.25 {
+        let line_index = stage_index(lines, at);
+        let mut next = lines
+            .get(line_index.map_or(0, |i| i + 1))
+            .map_or(f64::INFINITY, |line| line.stage_time_seconds);
+        let word = line_index.and_then(|i| {
+            let line = &lines[i];
+            let time = |marker: &WordMarker| (marker.time_seconds + line.marker_shift).max(0.0);
+            let end = line.markers.partition_point(|marker| time(marker) <= at);
+            if let Some(marker) = line.markers.get(end) {
+                next = next.min(time(marker));
+            }
+            line.markers.get(end.checked_sub(1)?)?.word
+        });
+        cues.push(StageCue {
+            at_seconds: at,
+            line_index,
+            word,
+        });
+        if !next.is_finite() {
+            break;
+        }
+        at = next;
+    }
+    // A stationary line-only highlight is already described by active_index.
+    if cues.len() == 1 && cues[0].word.is_none() {
+        cues.clear();
+    }
+    cues
 }
 
 /// Parse a bracket time tag body: minutes:seconds(.fraction). Minutes may exceed 59; the fraction
@@ -256,27 +432,110 @@ fn parse_offset_millis(value: &str) -> Option<f64> {
     value.parse().ok()
 }
 
-/// Strip enhanced per-word stamps inside a line, e.g. `<00:12.50>word` — removed for the v1
-/// line-level renderer. Mirrors the C# `<\d+:\d{1,2}(?:[.:]\d{1,3})?>` replaced with a space.
-fn strip_word_tags(text: &str) -> String {
+/// Extract enhanced per-word stamps (`<mm:ss.xx>text`) from a raw line body. Returns an empty
+/// vector when the line carries no valid word tags so line-timed sheets keep zero overhead.
+fn parse_word_tags(text: &str, line_time: f64) -> Vec<LrcWord> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
+    let mut tags: Vec<(usize, usize, f64)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'<'
             && let Some(end) = match_word_tag(bytes, i)
+            && let Some(seconds) = parse_time_tag(&text[i + 1..end - 1])
         {
-            out.push_str(&text[copied..i]);
-            out.push(' ');
-            copied = end;
+            tags.push((i, end, seconds));
             i = end;
             continue;
         }
         i += 1;
     }
-    out.push_str(&text[copied..]);
-    out
+    if tags.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::with_capacity(tags.len() + 1);
+    let leading = normalize_spaces(&text[..tags[0].0]);
+    if !leading.is_empty() {
+        words.push(LrcWord {
+            time_seconds: line_time,
+            text: leading,
+        });
+    }
+    for (idx, &(_, end, seconds)) in tags.iter().enumerate() {
+        let next_start = tags.get(idx + 1).map_or(text.len(), |&(start, _, _)| start);
+        let segment = normalize_spaces(&text[end..next_start]);
+        if !segment.is_empty() {
+            words.push(LrcWord {
+                time_seconds: seconds,
+                text: segment,
+            });
+        }
+    }
+    words.sort_by(|a, b| a.time_seconds.total_cmp(&b.time_seconds));
+    words
+}
+
+/// Preserve the clean text of the original line-only parser, including its whitespace
+/// rules. Sonereli emits tag-led words and an optional trailing sung-end tag. Invalid
+/// or non-monotonic markers degrade just this line to a line-only highlight.
+fn parse_words(text: &str) -> (String, Arc<[WordMarker]>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut markers = Vec::<WordMarker>::new();
+    let mut valid = true;
+    let mut utf16_len = 0;
+    let mut start = 0;
+    let mut i = 0;
+    loop {
+        let end = if i == bytes.len() {
+            None
+        } else if bytes[i] == b'<'
+            && let Some(end) = match_word_tag(bytes, i)
+        {
+            Some(end)
+        } else {
+            i += 1;
+            continue;
+        };
+        let fragment = normalize_spaces(&text[start..i]);
+        valid &= !fragment.contains(['<', '>']);
+        if !fragment.is_empty() && !out.is_empty() {
+            out.push(' ');
+            utf16_len += 1;
+        }
+        let length = fragment.encode_utf16().count();
+        if let Some(marker) = markers.last_mut() {
+            if length > 0 {
+                marker.word = Some(WordRange {
+                    location: utf16_len,
+                    length,
+                });
+            } else if end.is_some() {
+                valid = false;
+            }
+        } else if length > 0 {
+            valid = false;
+        }
+        out.push_str(&fragment);
+        utf16_len += length;
+        let Some(end) = end else { break };
+        if let Some(time_seconds) = parse_time_tag(&text[i + 1..end - 1]) {
+            valid &= markers
+                .last()
+                .is_none_or(|last| last.time_seconds < time_seconds);
+            markers.push(WordMarker {
+                time_seconds,
+                word: None,
+            });
+        } else {
+            valid = false;
+        }
+        start = end;
+        i = end;
+    }
+    if !valid || out.is_empty() {
+        markers.clear();
+    }
+    (out, markers.into())
 }
 
 /// Match `<\d+:\d{1,2}(?:[.:]\d{1,3})?>` at `start` (a '<'), returning the position just past the
@@ -450,6 +709,97 @@ mod tests {
     }
 
     #[test]
+    fn stage_uses_logical_utf16_ranges_for_repeats_rtl_and_sung_end() {
+        let doc = parse(Some(
+            "[00:01]<00:01>  🎤שלום   <00:01.04>go<00:01.08>go  <00:01.12>\n[00:03]next",
+        ));
+        assert_eq!(doc.lines[0].text, "🎤שלום go go");
+        let cues = stage_cues(&doc, 0.99);
+        assert_eq!(cues.len(), 5);
+        assert_eq!(cues[0].line_index, None);
+        assert_eq!(
+            cues[1].word,
+            Some(WordRange {
+                location: 0,
+                length: 6
+            })
+        );
+        assert_eq!(
+            cues[2].word,
+            Some(WordRange {
+                location: 7,
+                length: 2
+            })
+        );
+        assert_eq!(
+            cues[3].word,
+            Some(WordRange {
+                location: 10,
+                length: 2
+            })
+        );
+        assert_eq!(cues[4].word, None);
+        assert_eq!(cues[4].line_index, Some(0));
+        assert_seconds(cues[4].at_seconds, 1.12);
+        assert!(stage_cues(&doc, 1.12).is_empty());
+        // Scrubbing back from the break recovers the exact occurrence, even mid-word.
+        assert_eq!(stage_cues(&doc, 1.09)[0].word, cues[3].word);
+        assert_eq!(stage_cues(&doc, 1.04)[0].word, cues[2].word);
+    }
+
+    #[test]
+    fn stage_shifts_repeated_choruses_with_late_offset_and_clips_at_gaps() {
+        let doc = parse(Some(
+            "[00:01][00:08]<00:01>one <00:01.5>two\n[00:09]\n[offset:+1250]",
+        ));
+        assert_eq!(stage_cues(&doc, 0.0)[0].word.unwrap().location, 0);
+        assert_eq!(stage_cues(&doc, 0.25)[0].word.unwrap().location, 4);
+        let cues = stage_cues(&doc, 7.15);
+        assert_eq!(cues[0].line_index, Some(1));
+        assert_eq!(cues[0].word.unwrap().location, 0);
+        assert_eq!(cues[1].word.unwrap().location, 4);
+        assert_seconds(cues[1].at_seconds, 7.25);
+        let gap = stage_cues(&doc, 7.7)[1];
+        assert_eq!(gap.line_index, Some(2));
+        assert_eq!(gap.word, None);
+        let delayed = parse(Some("[offset:-500]\n[00:02]<00:02.1>one <00:02.5>two"));
+        assert!(stage_cues(&delayed, 2.5)[0].word.is_none());
+        assert_eq!(stage_cues(&delayed, 3.0)[0].word.unwrap().location, 4);
+    }
+
+    #[test]
+    fn early_sung_words_keep_previous_lines_reachable_and_ignore_large_drift() {
+        let doc = parse(Some(
+            "[00:01.3]<00:01>early\n[00:03]before\n[00:03.1]<00:02.5>lead\n[00:09]<00:03>bad",
+        ));
+        assert_seconds(doc.lines[0].time_seconds, 1.3);
+        assert_seconds(doc.lines[0].stage_time_seconds, 1.0);
+        assert_eq!(stage_index(&doc.lines, 3.0), Some(1));
+        assert_eq!(stage_index(&doc.lines, 3.05), Some(2));
+        assert_eq!(active_index(&doc.lines, 3.05), Some(1));
+        assert_seconds(doc.lines[3].stage_time_seconds, 9.0);
+        assert!(stage_cues(&doc, 9.0).is_empty());
+    }
+
+    #[test]
+    fn stage_rejects_broken_word_timing_without_losing_the_line_or_other_rows() {
+        for body in [
+            "<00:01.5>one <00:01>two",
+            "<00:01>one <00:01>two",
+            "<00:01>one <00:90>two",
+            "<00:01>one <00:01.4> <00:02>two",
+            "one <00:02>two",
+        ] {
+            let doc = parse(Some(&format!("[00:01]{body}\n[00:03]<00:03>fine")));
+            assert_eq!(doc.lines[0].text, "one two");
+            assert!(stage_cues(&doc, 1.5).is_empty(), "{body}");
+            assert_eq!(stage_cues(&doc, 3.0)[0].word.unwrap().length, 4);
+        }
+        assert!(stage_cues(&parse(Some("plain lyrics")), 0.0).is_empty());
+        assert!(stage_cues(&parse(Some("[00:00]line")), f64::NAN).is_empty());
+    }
+
+    #[test]
     fn gap_line_with_no_text_is_preserved() {
         let doc = parse(Some("[00:01.00]a\n[00:02.00]\n[00:03.00]b"));
         assert_eq!(doc.lines.len(), 3);
@@ -504,20 +854,7 @@ mod tests {
     // ---- active_index ----
 
     fn sheet() -> Vec<LrcLine> {
-        vec![
-            LrcLine {
-                time_seconds: 1.0,
-                text: "one".to_owned(),
-            },
-            LrcLine {
-                time_seconds: 2.0,
-                text: "two".to_owned(),
-            },
-            LrcLine {
-                time_seconds: 3.5,
-                text: "three".to_owned(),
-            },
-        ]
+        parse(Some("[00:01]one\n[00:02]two\n[00:03.5]three")).lines
     }
 
     #[test]
@@ -541,5 +878,46 @@ mod tests {
     fn active_index_on_empty_or_negative_is_none() {
         assert_eq!(active_index(&[], 10.0), None);
         assert_eq!(active_index(&sheet(), -5.0), None);
+    }
+
+    #[test]
+    fn enhanced_lrc_parses_word_timings_and_tracks_active_word() {
+        let doc = parse(Some(
+            "[offset:500]\n[00:10.00]<00:10.00>City <00:10.60>lights <00:11.20>fade\n[00:15.00]Plain synced line\n",
+        ));
+        assert!(doc.has_timings);
+        assert_eq!(doc.lines.len(), 2);
+        assert_eq!(doc.lines[0].text, "City lights fade");
+        assert_eq!(doc.lines[0].words.len(), 3);
+        assert_seconds(doc.lines[0].words[0].time_seconds, 9.5);
+        assert_eq!(doc.lines[0].words[0].text, "City");
+        assert_seconds(doc.lines[0].words[1].time_seconds, 10.1);
+        assert_eq!(doc.lines[0].words[1].text, "lights");
+        assert_seconds(doc.lines[0].words[2].time_seconds, 10.7);
+        assert_eq!(doc.lines[0].words[2].text, "fade");
+        assert!(doc.lines[1].words.is_empty());
+
+        assert_eq!(active_word_index(&doc.lines[0].words, 9.4), None);
+        assert_eq!(active_word_index(&doc.lines[0].words, 9.5), Some(0));
+        assert_eq!(active_word_index(&doc.lines[0].words, 10.2), Some(1));
+        assert_eq!(active_word_index(&doc.lines[0].words, 11.0), Some(2));
+        assert_eq!(active_word_index(&doc.lines[1].words, 15.5), None);
+    }
+
+    #[test]
+    fn two_line_loop_bounds_span_two_lines_or_fallback_to_duration() {
+        let lines = sheet();
+        let (a, b) = two_line_loop_bounds(&lines, 0, Some(10.0)).expect("two-line span");
+        assert_seconds(a, 1.0);
+        assert_seconds(b, 3.5);
+
+        let (a, b) = two_line_loop_bounds(&lines, 1, Some(10.0)).expect("tail to duration");
+        assert_seconds(a, 2.0);
+        assert_seconds(b, 10.0);
+
+        let (a, b) = two_line_loop_bounds(&lines, 2, None).expect("tail fallback");
+        assert_seconds(a, 3.5);
+        assert_seconds(b, 7.5);
+        assert_eq!(two_line_loop_bounds(&lines, 5, Some(10.0)), None);
     }
 }

@@ -15,6 +15,7 @@ final class BookmarkThumbnails: @unchecked Sendable {
     private let lock = NSLock()
     private var directory: URL?
     private var isPrivate = false
+    private var allowPersistence = true
     private var activeSource: String?
     private var generation: UInt64 = 0
 
@@ -31,13 +32,17 @@ final class BookmarkThumbnails: @unchecked Sendable {
         lock.withLock {
             guard value != isPrivate else { return }
             isPrivate = value
+            generation &+= 1
+            images.removeAllObjects()
         }
     }
 
-    func setActiveSource(_ path: String?) {
+    func setActiveSource(_ path: String?, persist: Bool = true) {
         lock.withLock {
-            guard activeSource != path else { return }
+            guard activeSource != path || allowPersistence != persist else { return }
+            if !allowPersistence { images.removeAllObjects() }
             activeSource = path
+            allowPersistence = persist
             generation &+= 1
         }
     }
@@ -54,10 +59,6 @@ final class BookmarkThumbnails: @unchecked Sendable {
         }
         let expected = lock.withLock { (source: activeSource, generation: generation) }
         guard expected.source == path else { return }
-        if let cached = cachedImage(path: path, time: time) {
-            DispatchQueue.main.async { completion(cached) }
-            return
-        }
         queue.async { [weak self] in
             guard let self else { return }
             let image = self.resolve(path: path, time: time, expectedGeneration: expected.generation)
@@ -83,18 +84,20 @@ final class BookmarkThumbnails: @unchecked Sendable {
     }
 
     private func resolve(path: String, time: Double, expectedGeneration: UInt64) -> NSImage? {
-        guard let key = cacheKey(path: path, time: time) else { return nil }
+        let (cacheDir, privateNow, currentGen) = lock.withLock {
+            (allowPersistence ? directory : nil, isPrivate, generation)
+        }
+        guard currentGen == expectedGeneration, let key = cacheKey(path: path, time: time) else { return nil }
         let nsKey = key as NSString
         if let cached = images.object(forKey: nsKey) { return cached }
-
-        let (cacheDir, privateNow, currentGen) = lock.withLock { (directory, isPrivate, generation) }
-        guard currentGen == expectedGeneration else { return nil }
 
         let fileURL = cacheDir?.appendingPathComponent("bookmark-\(key).png")
         if let fileURL, let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
            let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
             let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
-            images.setObject(image, forKey: nsKey)
+            lock.withLock {
+                if generation == expectedGeneration { images.setObject(image, forKey: nsKey) }
+            }
             return image
         }
 
@@ -105,19 +108,43 @@ final class BookmarkThumbnails: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
             try? png.write(to: fileURL, options: .atomic)
         }
-        images.setObject(image, forKey: nsKey)
+        // A decode may have overlapped a source or privacy change. Never
+        // reinsert its image into a cache that the panel has already cleared.
+        lock.withLock {
+            if generation == expectedGeneration { images.setObject(image, forKey: nsKey) }
+        }
         return image
     }
 
     private func decode(path: String, time: Double) -> CGImage? {
-        let width = Self.pixelWidth
-        let height = Self.pixelHeight
+        Self.decodeFrame { pixels, count in
+            path.withCString { okp_media_frame_decode($0, time, pixels, count) }
+        }
+    }
+
+    /// The opaque Direct Play handle never goes through the file decoder,
+    /// fingerprinting or disk cache. Rust resolves it against the live stream.
+    static func requestJellyfinFrame(location: String, start: Double, end: Double,
+                                    completion: @escaping @MainActor (NSImage?) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let image = decodeFrame { pixels, count in
+                guard !location.utf8.contains(0) else { return false }
+                return location.withCString { okp_jellyfin_chapter_frame($0, start, end, pixels, count) }
+            }
+            DispatchQueue.main.async {
+                completion(image.map { NSImage(cgImage: $0, size: NSSize(width: 80, height: 45)) })
+            }
+        }
+    }
+
+    /// Both frame APIs return tightly packed 160 × 90 BGRx.
+    private static func decodeFrame(_ fill: (UnsafeMutablePointer<UInt8>?, UInt) -> Bool) -> CGImage? {
+        let width = pixelWidth
+        let height = pixelHeight
         var pixels = Data(count: width * height * 4)
         let count = UInt(pixels.count)
-        let ok = path.withCString { cPath in
-            pixels.withUnsafeMutableBytes { buffer in
-                okp_media_frame_decode(cPath, time, buffer.bindMemory(to: UInt8.self).baseAddress, count)
-            }
+        let ok = pixels.withUnsafeMutableBytes { buffer in
+            fill(buffer.bindMemory(to: UInt8.self).baseAddress, count)
         }
         guard ok, let provider = CGDataProvider(data: pixels as CFData),
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }

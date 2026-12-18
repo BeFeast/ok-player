@@ -1,0 +1,306 @@
+use super::*;
+use crate::jellyfin::direct::BlockCache;
+
+#[test]
+fn a_healthy_sequential_range_can_outlive_the_metadata_deadline() {
+    const MIB: usize = 1024 * 1024;
+    let (address, calls) = serve_with_writer(
+        vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            (200, playback_info("edition"), ""),
+            (
+                206,
+                vec![7],
+                "Content-Range: bytes 0-0/17825792\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![7; MIB],
+                "Content-Range: bytes 0-1048575/17825792\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![8; 16 * MIB],
+                "Content-Range: bytes 1048576-17825791/17825792\r\nETag: \"one\"\r\n",
+            ),
+        ],
+        |_| {},
+        |stream, bytes| {
+            if bytes.len() != 16 * MIB {
+                stream.write_all(bytes).unwrap();
+                return;
+            }
+            // Eight evenly paced segments span the 12 s metadata deadline.
+            // Leave a full socket read pending across it, even with the
+            // transport's one-second floor for an already elapsed deadline.
+            let start = Instant::now();
+            for (i, chunk) in bytes.chunks(2 * MIB).enumerate() {
+                let target = start + Duration::from_millis(1900 * (i as u64 + 1));
+                thread::sleep(target.saturating_duration_since(Instant::now()));
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    let mut pos = 0;
+    while pos < 17 * MIB {
+        let bytes = reader.read_chunk(MIB / 8).unwrap();
+        let value = if pos < MIB { 7 } else { 8 };
+        assert!(!bytes.is_empty() && bytes.iter().all(|byte| *byte == value));
+        pos += bytes.len();
+    }
+    let requests = calls.join().unwrap();
+    assert_eq!(requests[5].range, "bytes=1048576-17825791");
+    assert_eq!(requests[5].validator, "\"one\"");
+    assert!(reader.seek_to(1));
+    assert_eq!(reader.read_chunk(1).unwrap(), [7]);
+}
+
+#[test]
+fn seeking_back_uses_an_earlier_range_until_sign_out() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info("edition"), ""),
+        (206, vec![7], PROBE),
+        (
+            206,
+            vec![7; 1_048_576],
+            "Content-Range: bytes 10-1048585/2097155\r\nETag: \"one\"\r\n",
+        ),
+        (
+            206,
+            vec![3, 4, 5],
+            "Content-Range: bytes 2097152-2097154/2097155\r\nETag: \"one\"\r\n",
+        ),
+        (204, vec![], ""),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    assert!(reader.seek_to(10));
+    assert_eq!(reader.read_chunk(2).unwrap(), [7, 7]);
+    let mut buffered = 2;
+    while buffered < 1_048_576 {
+        let chunk = reader.read_chunk(1_048_576).unwrap();
+        assert!(!chunk.is_empty());
+        buffered += chunk.len();
+    }
+    assert!(reader.seek_to(2_097_152));
+    assert_eq!(reader.read_chunk(2).unwrap(), [3, 4]);
+    assert!(reader.seek_to(1_048_584));
+    assert_eq!(reader.read_chunk(8).unwrap(), [7, 7]);
+    assert!(reader.seek_to(2_097_153));
+    assert_eq!(reader.read_chunk(8).unwrap(), [4, 5]);
+    assert_eq!(request(&mut client, json!({"action":"logout"})), json!({}));
+    assert!(reader.seek_to(10));
+    assert_eq!(
+        reader.read_chunk(1).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let requests = calls.join().unwrap();
+    assert_eq!(requests[4].range, "bytes=10-1048585");
+    assert_eq!(requests[5].range, "bytes=2097152-2097154");
+    assert!(requests[6].line.starts_with("POST /jf/Sessions/Logout"));
+}
+
+#[test]
+fn range_cache_evicts_the_least_recently_read_block_and_never_shares_data() {
+    let mut cache = BlockCache::default();
+    // 32 MiB at 128 KiB per block.
+    for n in 0..256 {
+        cache.read(n, || Ok(vec![n as u8])).unwrap();
+    }
+    assert_eq!(
+        cache
+            .read(0, || panic!("block 0 was evicted early"))
+            .unwrap(),
+        [0]
+    );
+    cache.read(256, || Ok(vec![32])).unwrap();
+    assert_eq!(
+        cache
+            .read(0, || panic!("block 0 was recently used"))
+            .unwrap(),
+        [0]
+    );
+    assert_eq!(cache.read(1, || Ok(vec![99])).unwrap(), [99]);
+    assert_eq!(
+        BlockCache::default().read(0, || Ok(vec![42])).unwrap(),
+        [42]
+    );
+}
+
+#[test]
+fn playback_starts_before_the_first_range_finishes_and_combines_contiguous_reads() {
+    const CHUNK: usize = 128 * 1024;
+    const MIB: usize = 1024 * 1024;
+    let (proceed, first_delivered) = std::sync::mpsc::channel();
+    let (address, calls) = serve_with_writer(
+        vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            (200, playback_info("edition"), ""),
+            (
+                206,
+                vec![7],
+                "Content-Range: bytes 0-0/4194304\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![7; MIB],
+                "Content-Range: bytes 0-1048575/4194304\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![9; 3 * MIB],
+                "Content-Range: bytes 1048576-4194303/4194304\r\nETag: \"one\"\r\n",
+            ),
+        ],
+        |_| {},
+        move |stream, bytes| {
+            if bytes.len() == MIB {
+                stream.write_all(&bytes[..CHUNK]).unwrap();
+                first_delivered
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("decoder waited for the whole range");
+                stream.write_all(&bytes[CHUNK..]).unwrap();
+            } else {
+                stream.write_all(bytes).unwrap();
+            }
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    assert_eq!(reader.read_chunk(MIB).unwrap(), vec![7; CHUNK]);
+    proceed.send(()).unwrap();
+    for offset in (CHUNK..4 * MIB).step_by(CHUNK) {
+        let expected = if offset < MIB { 7 } else { 9 };
+        assert_eq!(reader.read_chunk(MIB).unwrap(), vec![expected; CHUNK]);
+        if offset == MIB {
+            assert!(reader.seek_to(100));
+            assert_eq!(reader.read_chunk(2).unwrap(), [7, 7]);
+            assert!(reader.seek_to((offset + CHUNK) as i64));
+        }
+    }
+    assert!(reader.read_chunk(1).unwrap().is_empty());
+    assert!(reader.seek_to(3_000_000));
+    assert_eq!(reader.read_chunk(2).unwrap(), [9, 9]);
+    let requests = calls.join().unwrap();
+    assert_eq!(requests[4].range, "bytes=0-1048575");
+    assert_eq!(requests[5].range, "bytes=1048576-4194303");
+    assert_eq!(requests[5].validator, "\"one\"");
+}
+
+#[test]
+fn interrupted_range_resumes_at_first_unconsumed_byte_with_the_original_validator() {
+    const CHUNK: usize = 128 * 1024;
+    let (address, calls) = serve_with_writer(
+        vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            (200, playback_info("edition"), ""),
+            (206, vec![7], PROBE),
+            (
+                206,
+                vec![7; 1_048_576],
+                "Content-Range: bytes 0-1048575/2097155\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![8; 2_097_155 - CHUNK],
+                "Content-Range: bytes 131072-2097154/2097155\r\nETag: \"one\"\r\n",
+            ),
+        ],
+        |_| {},
+        |stream, bytes| {
+            // Close the socket halfway through the second decoder chunk.
+            let body = if bytes.len() == 1_048_576 {
+                &bytes[..CHUNK + 42]
+            } else {
+                bytes
+            };
+            stream.write_all(body).unwrap();
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    assert_eq!(reader.read_chunk(CHUNK).unwrap(), vec![7; CHUNK]);
+    let mut read = CHUNK;
+    while read < 2_097_155 {
+        let bytes = reader.read_chunk(CHUNK).unwrap();
+        assert!(!bytes.is_empty() && bytes.iter().all(|v| *v == 8));
+        read += bytes.len();
+    }
+    let requests = calls.join().unwrap();
+    assert_eq!(requests[5].range, "bytes=131072-2097154");
+    assert_eq!(requests[5].validator, "\"one\"");
+}
+
+#[test]
+fn a_changed_weak_tag_is_rejected_without_sending_it_in_if_range() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info("edition"), ""),
+        (
+            206,
+            vec![7],
+            "Content-Range: bytes 0-0/1\r\nETag: W/\"one\"\r\n",
+        ),
+        (
+            206,
+            vec![8],
+            "Content-Range: bytes 0-0/1\r\nETag: W/\"two\"\r\n",
+        ),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    assert!(reader.read_chunk(1).is_err());
+    assert!(calls.join().unwrap()[4].validator.is_empty());
+}
+
+#[test]
+fn changed_original_invalidates_already_buffered_ranges() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info("edition"), ""),
+        (206, vec![7], PROBE),
+        (
+            206,
+            vec![3],
+            "Content-Range: bytes 2097154-2097154/2097155\r\nETag: \"one\"\r\n",
+        ),
+        (
+            206,
+            vec![4, 5],
+            "Content-Range: bytes 2097153-2097154/2097155\r\nETag: \"two\"\r\n",
+        ),
+        (
+            206,
+            vec![6],
+            "Content-Range: bytes 2097154-2097154/2097156\r\nETag: \"one\"\r\n",
+        ),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let mut reader = DirectStream::open(reply["stream"].as_str().unwrap()).unwrap();
+    assert!(reader.seek_to(2_097_154));
+    assert_eq!(reader.read_chunk(1).unwrap(), [3]);
+    assert!(reader.seek_to(2_097_153));
+    assert!(reader.read_chunk(1).is_err());
+    assert!(reader.seek_to(2_097_154));
+    assert!(reader.read_chunk(1).is_err());
+    let requests = calls.join().unwrap();
+    assert_eq!(requests[6].range, "bytes=2097154-2097154");
+    assert_eq!(requests[6].validator, "\"one\"");
+}

@@ -31,40 +31,46 @@ final class UpNextCellView: NSTableCellView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("UpNextCell")
 
     private let handle = NSImageView()
-    private let lane = UpNextMaterial.label(size: 10, weight: .semibold, color: UpNextMaterial.muted)
-    private let source = NSImageView()
-    private let title = UpNextMaterial.label(size: 12.5)
+    private let position = UpNextMaterial.label(size: 12, weight: .medium, color: UpNextMaterial.muted)
+    private let stateIcon = NSImageView()
+    private let title = UpNextMaterial.title()
     let actions = TransportOverlay.iconButton("ellipsis", "Queue actions")
+    private lazy var titleTrailing = title.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -4)
+    private var retry: NSButton?
     var onActions: (() -> Void)?
+    var onRetry: (() -> Void)?
 
     init() {
         super.init(frame: .zero)
         identifier = Self.reuseIdentifier
         textField = title
-        handle.image = UpNextMaterial.dots(columns: 2)
-        handle.contentTintColor = NSColor.black.withAlphaComponent(0.27)
+        handle.image = UpNextMaterial.dragHandle()
+        handle.contentTintColor = .tertiaryLabelColor
         handle.toolTip = "Drag to reorder"
-        lane.alignment = .center
-        lane.wantsLayer = true
-        lane.layer?.cornerRadius = 6
-        actions.image = UpNextMaterial.dots(columns: 1)
+        position.alignment = .center
+        position.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        stateIcon.setAccessibilityElement(false)
+        stateIcon.imageScaling = .scaleProportionallyDown
         actions.contentTintColor = UpNextMaterial.muted
         actions.target = self
         actions.action = #selector(actionsChosen)
-        for view in [handle, lane, source, title, actions] as [NSView] {
+        for view in [handle, position, stateIcon, title, actions] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
             view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
             handle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            handle.widthAnchor.constraint(equalToConstant: 16),
-            lane.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 8),
-            lane.widthAnchor.constraint(equalToConstant: 40),
-            source.leadingAnchor.constraint(equalTo: lane.trailingAnchor, constant: 10),
-            source.widthAnchor.constraint(equalToConstant: 16),
-            title.leadingAnchor.constraint(equalTo: source.trailingAnchor, constant: 8),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -4),
+            handle.widthAnchor.constraint(equalToConstant: 12),
+            position.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 4),
+            position.widthAnchor.constraint(equalToConstant: 30),
+            stateIcon.centerXAnchor.constraint(equalTo: position.centerXAnchor),
+            stateIcon.widthAnchor.constraint(equalToConstant: 24),
+            stateIcon.heightAnchor.constraint(equalToConstant: 24),
+            title.leadingAnchor.constraint(equalTo: position.trailingAnchor, constant: 6),
+            titleTrailing,
+            actions.widthAnchor.constraint(equalToConstant: 28),
+            actions.heightAnchor.constraint(equalToConstant: 28),
             actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
         ])
     }
@@ -72,33 +78,64 @@ final class UpNextCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
     func show(_ row: UpNextRow) {
-        handle.alphaValue = row.isCurrent ? 0.4 : 1
-        switch row.state {
-        case .current:
-            lane.stringValue = "NOW"
-            lane.textColor = .white
-            lane.layer?.backgroundColor = UpNextMaterial.accent.cgColor
-        case .next:
-            lane.stringValue = "NEXT"
-            lane.textColor = UpNextMaterial.link
-            lane.layer?.backgroundColor = UpNextMaterial.tint(0.16).cgColor
-        case .behind:
-            lane.stringValue = "✓"
-            lane.textColor = UpNextMaterial.muted
-            lane.layer?.backgroundColor = nil
-        case .upcoming:
-            lane.stringValue = row.number
-            lane.textColor = UpNextMaterial.muted
-            lane.layer?.backgroundColor = nil
+        onActions = nil
+        onRetry = nil
+        retry?.removeFromSuperview()
+        retry = nil
+        titleTrailing.isActive = row.unavailableReason == nil
+        handle.isHidden = row.isCurrent
+        position.stringValue = row.number
+        position.isHidden = row.state != .upcoming || row.unavailableReason != nil
+        stateIcon.isHidden = !position.isHidden
+        title.stringValue = row.displayTitle
+        title.font = .systemFont(ofSize: 13, weight: row.isCurrent ? .semibold : .medium)
+        toolTip = row.toolTip
+        if let reason = row.unavailableReason {
+            stateIcon.contentTintColor = UpNextMaterial.muted
+            stateIcon.image = UpNextMaterial.symbol("exclamationmark.triangle")
+            stateIcon.toolTip = reason
+            title.textColor = UpNextMaterial.ink
+            setAccessibilityLabel("\(row.number), \(reason)")
+            installRetry()
+            return
         }
-        source.image = UpNextMaterial.symbol(row.source.kind == .url ? "network" : "video")
-        source.contentTintColor = row.isCurrent ? UpNextMaterial.link : UpNextMaterial.muted
-        title.stringValue = row.title
-        title.textColor = row.isCurrent ? UpNextMaterial.link :
-            row.state == .behind ? UpNextMaterial.muted : UpNextMaterial.ink
-        toolTip = row.location
-        let state = row.state == .current ? "Now playing" : row.state == .next ? "Next" : ""
-        setAccessibilityLabel([state, row.title].filter { !$0.isEmpty }.joined(separator: ", "))
+        stateIcon.contentTintColor = row.state == .behind ? UpNextMaterial.muted : UpNextMaterial.link
+        stateIcon.image = switch row.state {
+        case .current: UpNextMaterial.symbol("waveform", size: 17)
+        case .next: UpNextMaterial.symbol("play.fill", size: 11)
+        case .behind: UpNextMaterial.symbol("checkmark", size: 11)
+        case .upcoming: nil
+        }
+        stateIcon.toolTip = row.isCurrent ? "Now playing" : row.state == .next ? "Next" : "Played"
+        title.textColor = row.state == .behind ? UpNextMaterial.muted : UpNextMaterial.ink
+        let state = row.state == .upcoming ? row.number : stateIcon.toolTip ?? ""
+        setAccessibilityLabel([state, title.stringValue].filter { !$0.isEmpty }.joined(separator: ", "))
+    }
+
+    func showCurrentArtwork(_ poster: NSImage?) {
+        stateIcon.contentTintColor = poster == nil ? UpNextMaterial.link : nil
+        stateIcon.image = poster ?? UpNextMaterial.symbol("waveform", size: 17)
+    }
+
+    private func installRetry() {
+        // A new control per binding lets us reject a delayed action from a
+        // previous row, even when AppKit reuses this cell for another retry.
+        let button = NSButton(title: "Retry", target: self, action: #selector(retryChosen(_:)))
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            title.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -8),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+            button.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -8),
+        ])
+        retry = button
+    }
+
+    @objc private func retryChosen(_ sender: NSButton) {
+        guard sender === retry else { return }
+        onRetry?()
     }
 
     @objc private func actionsChosen() { onActions?() }
@@ -107,17 +144,14 @@ final class UpNextCellView: NSTableCellView {
 final class UpNextRowView: NSTableRowView {
     var isCurrent = false
 
-    override func drawSelection(in dirtyRect: NSRect) { tint(fill: 0.12, border: 0.65) }
-    override func drawBackground(in dirtyRect: NSRect) {
-        if isCurrent { tint(fill: 0.10, border: 0.20) }
+    override func drawSelection(in dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.09).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
     }
 
-    private func tint(fill: CGFloat, border: CGFloat) {
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        UpNextMaterial.tint(fill).setFill()
-        path.fill()
-        UpNextMaterial.tint(border).setStroke()
-        path.stroke()
+    override func drawBackground(in dirtyRect: NSRect) {
+        guard isCurrent else { return }
+        UpNextMaterial.tint(0.12).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
     }
 }

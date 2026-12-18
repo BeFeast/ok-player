@@ -1,0 +1,387 @@
+use super::*;
+use std::sync::mpsc;
+
+const VERSION: &str = "edition-2";
+const SRT: &str = "\u{feff}1\r\n00:00:01,100 --> 00:00:03,500\r\n<i>Привет</i>\r\n \t\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\nשלום\r\n";
+
+fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
+    let info = json!({"MediaSources":[
+        {"Id":ID,"Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
+         "MediaStreams":[
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":9,"Language":"eng"}
+         ]},
+        {"Id":VERSION,"Container":"mp4","Protocol":"File","SupportsDirectPlay":true,
+         "MediaStreams":[
+            {"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
+             "Codec":"subrip","Index":0,"Language":"heb","DeliveryMethod":null,
+             "Path":"private-path","DeliveryUrl":"https://different.example.org/private-token"},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"SRT","Index":1,"Language":"RUS"},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":7,"Language":"private-token"},
+            {"Type":"Subtitle","IsExternal":false,"Codec":"srt","Index":2},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"ass","Index":3},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":4},
+            {"Type":"Subtitle","IsExternal":false,"Codec":"srt","Index":4},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":5,"IsTextSubtitleStream":false},
+            {"Type":"Audio","IsExternal":true,"Codec":"srt","Index":6},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":-1},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":2147483648_u64},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt"}
+         ]}
+    ]});
+    vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, info.to_string().into_bytes(), ""),
+        (206, vec![7], PROBE),
+    ]
+}
+
+fn open(address: &str) -> (Jellyfin, String, DirectStream) {
+    let mut client = signed_in(address);
+    let reply = request(
+        &mut client,
+        json!({"action":"play","id":ID,"version":VERSION}),
+    );
+    let uri = reply["stream"].as_str().unwrap().to_owned();
+    assert!(subtitles(&uri, None).is_none());
+    assert!(subtitles(&uri, Some(0)).is_none());
+    let reader = DirectStream::open(&uri).unwrap();
+    (client, uri, reader)
+}
+
+#[test]
+fn empty_track_lists_are_distinct_from_invalid_or_closed_sources() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info("."), ""),
+        (200, playback_info(".."), ""),
+        (200, playback_info(VERSION), ""),
+        (206, vec![7], PROBE),
+    ]);
+    let mut client = signed_in(&address);
+    let play = json!({"action":"play","id":ID});
+    for _ in 0..2 {
+        assert!(request(&mut client, play.clone())["error"].is_string());
+    }
+    let reply = request(&mut client, play);
+    let uri = reply["stream"].as_str().unwrap();
+    let reader = DirectStream::open(uri).unwrap();
+    assert_eq!(subtitles(uri, None).unwrap(), json!({"tracks":[]}));
+    assert!(subtitles(uri, Some(0)).is_none());
+    drop(reader);
+    assert!(subtitles(uri, None).is_none());
+    calls.join().unwrap();
+}
+
+#[test]
+fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
+    let mut responses = replies();
+    responses.extend([
+        (200, SRT.as_bytes().to_vec(), ""),
+        (200, SRT.as_bytes().to_vec(), ""),
+        (204, vec![], ""),
+    ]);
+    let (address, calls) = serve_with_headers(responses);
+    let (mut client, uri, _reader) = open(&address);
+    let expected = json!({"tracks":[
+        {"index":0,"language":"heb"},
+        {"index":1,"language":"rus"},
+        {"index":7,"language":"und"}
+    ]});
+    assert_eq!(subtitles(&uri, None).unwrap(), expected);
+    for i in [-1, 2, 3, 4, 5, 6, 9, i32::MAX] {
+        assert!(subtitles(&uri, Some(i)).is_none());
+    }
+    for i in [0, 7] {
+        assert_eq!(subtitles(&uri, Some(i)).unwrap(), json!({"srt": SRT}));
+    }
+    assert_eq!(request(&mut client, json!({"action":"logout"})), json!({}));
+    assert!(subtitles(&uri, None).is_none());
+    assert!(subtitles(&uri, Some(1)).is_none());
+    let calls = calls.join().unwrap();
+    for (call, index) in calls[4..6].iter().zip([0, 7]) {
+        assert_eq!(
+            call.line.split_whitespace().nth(1).unwrap(),
+            format!("/jf/Videos/{ID}/{VERSION}/Subtitles/{index}/0/Stream.srt")
+        );
+        assert!(call.line.starts_with("GET "));
+        assert_eq!(call.auth, calls[3].auth);
+        assert!(call.auth.contains("private-token"));
+        assert!(call.range.is_empty());
+    }
+    assert!(calls[6].line.starts_with("POST /jf/Sessions/Logout "));
+}
+
+#[test]
+fn rejects_invalid_and_partial_srt_and_stops_listing_after_revocation() {
+    let mut responses = replies();
+    let mut large = SRT.as_bytes().to_vec();
+    large.resize(2 * 1024 * 1024 + 1, b' ');
+    let invalid = [
+        (200, vec![0xff], ""),
+        (200, format!("{SRT}\0").into_bytes(), ""),
+        (200, format!("<html>\n\n{SRT}").into_bytes(), ""),
+        (200, b"1\n00:00:04,000 --> 00:00:03,000\nOops".to_vec(), ""),
+        (200, large, ""),
+        (206, SRT.as_bytes().to_vec(), ""),
+        (307, vec![], ""),
+        (401, b"private-token".to_vec(), ""),
+    ];
+    let count = invalid.len();
+    responses.extend(invalid);
+    let (address, calls) = serve_with_headers(responses);
+    let (_client, uri, _reader) = open(&address);
+    for _ in 0..count {
+        assert!(subtitles(&uri, Some(1)).is_none());
+    }
+    assert!(subtitles(&uri, None).is_none());
+    assert!(subtitles(&uri, Some(0)).is_none());
+    assert_eq!(calls.join().unwrap().len(), 4 + count);
+}
+
+#[test]
+fn discards_in_flight_text_after_reader_or_client_is_dropped() {
+    for close_reader in [true, false] {
+        let mut responses = replies();
+        responses.push((200, SRT.as_bytes().to_vec(), ""));
+        let (pending, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let (address, calls) = serve_with_hook(responses, move |req| {
+            if req.line.contains("/Subtitles/") {
+                pending.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let (client, uri, reader) = open(&address);
+        thread::scope(|scope| {
+            let fetch = scope.spawn(|| subtitles(&uri, Some(1)));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            if close_reader {
+                drop(reader);
+            } else {
+                drop(client);
+            }
+            assert!(subtitles(&uri, None).is_none());
+            resume.send(()).unwrap();
+            assert!(fetch.join().unwrap().is_none());
+        });
+        calls.join().unwrap();
+    }
+}
+
+#[test]
+fn a_late_subtitle_response_cannot_follow_a_reopened_playlist_row() {
+    use crate::jellyfin::subtitles::{SubtitleLease, subtitle_source};
+
+    for status in [200, 403] {
+        let mut responses = replies();
+        responses.push((status, SRT.as_bytes().to_vec(), ""));
+        let (pending, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let (address, calls) = serve_with_hook(responses, move |req| {
+            if req.line.contains("/Subtitles/") {
+                pending.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let (_client, uri, reader) = open(&address);
+        thread::scope(|scope| {
+            let fetch = scope.spawn(|| subtitles(&uri, Some(1)));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (server, item) = subtitle_source(&uri).unwrap();
+            drop(reader);
+            let next =
+                SubtitleLease::register(&uri, Arc::downgrade(&server), item, VERSION, None, vec![]);
+            resume.send(()).unwrap();
+            assert!(fetch.join().unwrap().is_none());
+            assert_eq!(subtitles(&uri, None), Some(json!({"tracks":[]})));
+            drop(next);
+            assert!(subtitles(&uri, None).is_none());
+        });
+        calls.join().unwrap();
+    }
+}
+
+const ADTS: &str = "Content-Type: audio/aac\r\n";
+
+fn audio_replies() -> Vec<(u16, Vec<u8>, &'static str)> {
+    vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, playback_info(VERSION), ""),
+        (206, vec![7], PROBE),
+    ]
+}
+
+#[test]
+fn audio_requests_are_edition_bound_authenticated_and_require_download_permission() {
+    use crate::jellyfin::subtitles::open_audio;
+    let mut entries = audio_replies();
+    entries.extend([
+        (403, vec![], ""),
+        (206, vec![7], "Content-Range: bytes 0-0/42\r\n"),
+        (206, vec![7], PROBE),
+        (200, vec![42], ADTS),
+    ]);
+    let (address, calls) = serve_with_headers(entries);
+    let (_client, uri, reader) = open(&address);
+    assert!(has_subtitle_audio(&uri));
+    assert!(matches!(open_audio(&uri, 0),Err(reason) if reason.contains("permission")));
+    assert!(matches!(open_audio(&uri, 0),Err(reason) if reason.contains("changed")));
+    let mut audio = open_audio(&uri, 12_000_000).unwrap();
+    let mut byte = [0];
+    audio.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [42]);
+    drop(reader);
+    assert!(!has_subtitle_audio(&uri));
+    assert!(open_audio(&uri, 0).is_err());
+    let calls = calls.join().unwrap();
+    for request in &calls[4..7] {
+        assert_eq!(request.range, "bytes=0-0");
+        assert!(
+            request
+                .line
+                .starts_with(&format!("GET /jf/Items/{ID}/Download "))
+        );
+    }
+    let audio = &calls[7];
+    assert_eq!(audio.auth, calls[3].auth);
+    assert!(audio.auth.contains("private-token"));
+    assert!(!audio.line.contains("private-token"));
+    assert!(audio.range.is_empty());
+    assert!(
+        audio
+            .line
+            .starts_with(&format!("GET /jf/Audio/{ID}/stream.aac?"))
+    );
+    for query in [
+        "mediaSourceId=edition-2",
+        "static=false",
+        "audioCodec=aac",
+        "audioSampleRate=24000",
+        "maxAudioChannels=1",
+        "allowAudioStreamCopy=false",
+        "startTimeTicks=12000000",
+    ] {
+        assert!(audio.line.contains(query));
+    }
+}
+
+#[test]
+fn audio_extractions_have_independent_play_sessions_even_on_retry() {
+    use crate::jellyfin::subtitles::open_audio;
+    let starts = [10_000_000_u64, 70_000_000, 70_000_000];
+    let mut entries = audio_replies();
+    for _ in starts {
+        entries.extend([(206, vec![7], PROBE), (200, vec![42], ADTS)]);
+    }
+    let (address, calls) = serve_with_headers(entries);
+    let (_client, uri, _reader) = open(&address);
+    for start in starts {
+        open_audio(&uri, start)
+            .unwrap()
+            .read_exact(&mut [0])
+            .unwrap();
+    }
+    let calls = calls.join().unwrap();
+    let mut sessions = std::collections::HashSet::new();
+    for (request, start) in calls[5..].iter().step_by(2).zip(starts) {
+        let target = request.line.split_whitespace().nth(1).unwrap();
+        let query = target.split_once('?').unwrap().1;
+        let expected_start = format!("startTimeTicks={start}");
+        assert!(query.split('&').any(|q| q == expected_start));
+        let ids: Vec<_> = query
+            .split('&')
+            .filter_map(|q| q.strip_prefix("playSessionId="))
+            .collect();
+        assert_eq!(ids.len(), 1);
+        let id = Uuid::parse_str(ids[0]).unwrap();
+        assert_eq!(id.get_version_num(), 4);
+        assert!(
+            sessions.insert(id),
+            "extractions must never reuse a server transcode"
+        );
+    }
+    assert_eq!(sessions.len(), starts.len());
+}
+
+#[test]
+fn audio_refuses_other_cuts_redirects_partial_and_non_audio_responses() {
+    use crate::jellyfin::subtitles::open_audio;
+    let (address, calls) = serve_with_headers(replies());
+    let (_client, uri, _reader) = open(&address);
+    assert!(!has_subtitle_audio(&uri));
+    assert!(open_audio(&uri, 0).is_err());
+    calls.join().unwrap();
+
+    let mut entries = audio_replies();
+    for reply in [
+        (307, vec![], ADTS),
+        (206, vec![0], ADTS),
+        (200, vec![0], "Content-Type: video/mp4\r\n"),
+    ] {
+        entries.extend([(206, vec![7], PROBE), reply]);
+    }
+    let (address, calls) = serve_with_headers(entries);
+    let (client, uri, _reader) = open(&address);
+    for _ in 0..3 {
+        assert!(open_audio(&uri, 0).is_err());
+    }
+    drop(client);
+    assert!(!has_subtitle_audio(&uri));
+    assert!(open_audio(&uri, 0).is_err());
+    calls.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg with lavfi and AAC"]
+fn real_ffmpeg_subtitle_audio_is_private_bounded_audio_only_and_ephemeral() {
+    use std::process::Command;
+    let ffmpeg = crate::clip_export::discover_ffmpeg(&Default::default()).unwrap();
+    let adts = Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=8:sample_rate=24000",
+            "-ac",
+            "1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64000",
+            "-f",
+            "adts",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(adts.status.success());
+    let mut entries = audio_replies();
+    entries.extend([(206, vec![7], PROBE), (200, adts.stdout, ADTS)]);
+    let (address, calls) = serve_with_headers(entries);
+    let (_client, uri, _reader) = open(&address);
+    let output = subtitle_audio(&uri, 15.0, 17.0).unwrap();
+    calls.join().unwrap();
+    let path = output.to_path_buf();
+    assert_eq!(path.extension().unwrap(), "m4a");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    let decoded = Command::new(ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&path)
+        .args(["-map", "0:a:0", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success());
+    let seconds = decoded.stdout.len() as f64 / (2.0 * 24_000.0);
+    assert!((1.9..=2.0).contains(&seconds), "audio duration {seconds}");
+    drop(output);
+    assert!(!path.exists());
+}

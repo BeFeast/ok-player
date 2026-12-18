@@ -1,7 +1,7 @@
 import AppKit
 
 /// Coordinates the shared Rust local + LRCLIB lyrics state
-/// (`Query.lyricsLookup`, `Command.lyrics`, `Event.lyricsChanged`)
+/// (`Query.lyricsLookup`, `Query.lyricsStage`, `Command.lyrics`, `Event.lyricsChanged`)
 /// with `LyricsPanelView` across both Compact Music and the standard player window.
 final class LyricsController: NSObject {
     static let commandID = "lyrics"
@@ -30,6 +30,7 @@ final class LyricsController: NSObject {
     override init() {
         super.init()
         panel.onSeek = { [weak self] seconds in
+            self?.endRehearsal()
             _ = self?.dispatch?(.seek(seconds: seconds, mode: .absolute, precision: .exact))
         }
         panel.onLookupOnline = { [weak self] in
@@ -40,6 +41,28 @@ final class LyricsController: NSObject {
             _ = self.cancelOnlineLookup()
         }
         panel.onClose = { [weak self] in self?.hide() }
+        panel.practiceBar.canGuide = { [weak self] in
+            guard let self, case .karaoke(let karaoke)? = self.query?(.karaoke) else { return false }
+            return karaoke.source == self.lastSource && karaoke.canBlend
+        }
+        panel.practiceBar.speeds = { [weak self] in
+            guard case .transport(let transport)? = self?.query?(.transport()) else { return [] }
+            return transport.speeds
+        }
+        panel.practiceBar.onCommand = { [weak self] command in
+            guard let self, self.isShown, self.panel.stageRequested,
+                  let result = self.dispatch?(command) else { return }
+            self.refreshFromSession(expectedSource: self.lastSource)
+            switch result {
+            case .rejected(_, let message), .failed(_, let message): self.panel.showPracticeNotice(message)
+            default: break
+            }
+        }
+        panel.onStageChanged = { [weak self] in
+            guard let self else { return }
+            if !self.panel.stageRequested { self.endRehearsal() }
+            self.refreshFromSession(expectedSource: self.lastSource)
+        }
     }
 
     func install(in root: NSView, above video: NSView, below osc: NSView) {
@@ -115,9 +138,16 @@ final class LyricsController: NSObject {
         return true
     }
 
+    private func endRehearsal() {
+        guard panel.displayed.practice?.pass != nil else { return }
+        _ = dispatch?(.lyrics(action: .endPhrase(generation: panel.displayedGeneration)))
+    }
+
     func hide() {
         guard isShown else { return }
+        endRehearsal()
         isShown = false
+        panel.dismissStage()
         panel.isHidden = true
         onVisibilityChange?(false)
     }
@@ -171,14 +201,18 @@ final class LyricsController: NSObject {
             if case .lyricsChanged = event { return true }
             return false
         }
-        let timeChanged = batch.events.contains { event in
+        panel.playbackSpeed = snapshot.speed ?? 1
+        panel.playbackRate = snapshot.status == .playing && !snapshot.buffering ? (snapshot.speed ?? 1) : 0
+        let clockChanged = batch.events.contains { event in
             guard case .snapshotChanged(let changes) = event else { return false }
             return changes.contains { change in
-                if case .timePos = change { return true }
-                return false
+                switch change {
+                case .timePos, .speed, .status, .buffering: return true
+                default: return false
+                }
             }
         }
-        if sourceChanged || lyricsEvent || (isShown && timeChanged) || panel.displayedSource != snapshot.source {
+        if sourceChanged || lyricsEvent || (isShown && clockChanged) || panel.displayedSource != snapshot.source {
             refreshFromSession(expectedSource: snapshot.source)
         }
     }
@@ -188,7 +222,14 @@ final class LyricsController: NSObject {
             panel.clear()
             return
         }
-        guard case .lyricsLookup(var view)? = query?(.lyricsLookup(at: position)) else { return }
+        let request: Query = isShown && panel.stageRequested ? .lyricsStage(at: position) : .lyricsLookup(at: position)
+        var view: LyricsLookupSnapshot
+        switch query?(request) {
+        case .lyricsStage(let result)?, .lyricsLookup(let result)?: view = result
+        default:
+            panel.stage.cancelTransitions()
+            return
+        }
         // Reject stale replies whose source does not match the active track.
         guard view.source == expectedSource || view.state == .unavailable else {
             panel.clear()
@@ -196,6 +237,7 @@ final class LyricsController: NSObject {
         }
         if !syncsActiveLine {
             view.activeIndex = nil
+            view.stage = nil
         }
         panel.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.show(view)

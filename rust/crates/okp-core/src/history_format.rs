@@ -26,7 +26,8 @@ pub enum HistoryBucket {
 /// fill, because there is no fraction to show. The kind is presentation only. Nothing
 /// filters on it (shelf and History membership is recency, #776), and such an entry never
 /// resumes: [`crate::recents_shelf::is_resumable`] needs a finite positive duration (#796).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HistoryStateKind {
     Finished,
     Progress,

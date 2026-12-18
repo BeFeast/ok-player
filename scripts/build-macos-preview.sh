@@ -7,6 +7,8 @@ set -Eeuo pipefail
 #   OKP_CODESIGN_IDENTITY, OKP_CODESIGN_KEYCHAIN
 #                           the identity scripts/macos-signing-identity.sh import chose;
 #                           without them the app is signed ad hoc
+#   OKP_MACOS_JELLYFIN_HELPER
+#                           optional override for the pinned distribution Keychain client
 #   OKP_SIGNING_MODE        optional; when set it must agree with OKP_CODESIGN_IDENTITY
 #
 # Info.plist OKPUpdateSigningMode follows the identity that actually signs the app.
@@ -107,6 +109,7 @@ signing="$root/scripts/macos-signing-identity.sh"
 for binary in "$app/Contents/Frameworks/"*.dylib "$app/Contents/MacOS/"*; do
   bash "$signing" sign "$binary"
 done
+bash "$root/scripts/build-macos-jellyfin-keychain.sh" "$app"
 bash "$signing" sign "$app"
 {
   if test "$signing_mode" = ad-hoc; then

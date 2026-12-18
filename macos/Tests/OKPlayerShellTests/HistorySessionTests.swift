@@ -44,17 +44,143 @@ final class HistorySessionTests: XCTestCase {
         let shelf = ContinueWatchingModel(session: link) { _, _ in }
         shelf.refresh()
         XCTAssertNil(shelf.problem)
-        XCTAssertEqual(shelf.entries.count, SmokeHistory.seededCount)
         XCTAssertEqual(shelf.entries.map(\.source), [MediaSource(kind: .local, location: fixture),
-                                                     MediaSource(kind: .url, location: SmokeHistory.seededStream)],
-                       "newest first")
-        let card = try XCTUnwrap(shelf.entries.first)
-        XCTAssertEqual(card.state, .finished)
-        XCTAssertNil(card.resumeFrom, "the finished fixture opens from the start, so the smoke plays all of it")
+                                                    MediaSource(kind: .url, location: SmokeHistory.seededStream)])
+        XCTAssertTrue(shelf.recent)
+        XCTAssertEqual(shelf.entries.first?.state, .finished)
+        XCTAssertNil(shelf.entries.first?.resumeFrom)
         let stream = try XCTUnwrap(shelf.entries.last)
         XCTAssertEqual(stream.title, "Seeded talk")
         XCTAssertEqual(stream.state, .progress)
         XCTAssertEqual(stream.resumeFrom, 1325.5)
+    }
+
+    func testProfileCandidatesRankButNeverBecomeStoredPlaybackRoutes() throws {
+        let id = String(repeating: "b", count: 64)
+        let series = String(repeating: "c", count: 64)
+        var candidate = HistoryCandidate(id: id, title: "Server episode", category: .series,
+                                         position: 3120, duration: 7200, finished: false,
+                                         updatedAtUnix: Int64(Date().timeIntervalSince1970),
+                                         seriesId: series, device: "TV", previewFrom: 180)
+        var connected = link
+        connected.candidates = { [candidate] in [candidate] }
+        var remoteOpens: [String] = []
+        connected.playRemote = { id, _, preview in remoteOpens.append(id + (preview ? ":preview" : ":resume")) }
+        let shelf = ContinueWatchingModel(session: connected) { _, _ in XCTFail("remote identity was opened as a URL") }
+        shelf.refresh()
+        let first = try XCTUnwrap(shelf.entries.first)
+        XCTAssertEqual(first.remoteId, id)
+        XCTAssertEqual(first.seriesId, series)
+        XCTAssertEqual(first.resumeFrom, 3120)
+        XCTAssertEqual(first.previewFrom, 180)
+        shelf.resume(first)
+        shelf.resume(first, preview: true)
+        XCTAssertEqual(remoteOpens, [id + ":resume", id + ":preview"])
+        shelf.hide(first)
+        XCTAssertFalse(shelf.entries.contains { $0.remoteId == id })
+        let page = HistoryPageModel(session: connected, open: { _, _ in }, reveal: { _ in })
+        page.setSearch("TV")
+        XCTAssertEqual(page.summary, "TV")
+        guard case .sections(let sections) = page.content else { return XCTFail("missing remote history") }
+        XCTAssertEqual(sections.flatMap(\.entries).map(\.title), ["Server episode"])
+        page.setPrivate(true)
+        shelf.refresh()
+        XCTAssertEqual(page.content, .empty)
+        XCTAssertTrue(shelf.entries.isEmpty)
+        shelf.resume(first)
+        XCTAssertEqual(remoteOpens.count, 2, "ignore stale remote buttons in a guest session")
+        page.setPrivate(false)
+        let disk = try String(contentsOf: data.appendingPathComponent("history.json"), encoding: .utf8)
+        XCTAssertFalse(disk.contains(candidate.title))
+        XCTAssertFalse(disk.contains("jellyfin:"))
+        candidate.updatedAtUnix += 1
+        guard case .history(.welcomeShelf(false, let refreshed))? = client.query(.history(
+            query: .continueWatching(limit: 1, utcOffsetSeconds: 0, remote: [candidate]))) else {
+            return XCTFail("missing Continue reply")
+        }
+        XCTAssertEqual(refreshed.first?.remoteId, id, "a later view restores a dismissed series")
+    }
+
+    func testVerifiedCopiesStayTogetherAcrossDaysAndPagesUntilTheLibraryDisconnects() throws {
+        let id = String(repeating: "a", count: 64)
+        let older = Int64(Date().timeIntervalSince1970) - 72 * 3600
+        let candidate = HistoryCandidate(id: id, title: "Short film", category: .movie,
+                                         position: 6, duration: 12, finished: false,
+                                         updatedAtUnix: older, device: "TV", equivalentPaths: [fixture])
+        var connected = link
+        connected.candidates = { [candidate] }
+        let page = HistoryPageModel(session: connected, open: { _, _ in }, reveal: { _ in }, pageSize: 1)
+        page.refresh()
+        guard case .sections(let sections) = page.content else { return XCTFail("missing verified views") }
+        XCTAssertEqual(sections.count, 1)
+        let entries = try XCTUnwrap(sections.first?.entries)
+        XCTAssertEqual(entries.count, 2, "a page boundary must not split the disclosure")
+        XCTAssertEqual(entries.first?.group, "copies:" + id)
+        XCTAssertEqual(entries.last?.group, entries.first?.group)
+        XCTAssertEqual(entries.first?.state, .finished)
+        XCTAssertEqual(entries.last?.updatedAtUnix, older)
+        XCTAssertEqual(entries.last?.device, "TV")
+        XCTAssertEqual(entries.last?.resumeFrom, 6)
+        XCTAssertTrue(page.hasMore)
+        let disconnected = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        disconnected.refresh()
+        guard case .sections(let local) = disconnected.content else { return XCTFail("missing local views") }
+        XCTAssertTrue(local.flatMap(\.entries).allSatisfy { $0.group == nil && $0.remoteId == nil })
+    }
+
+    func testHidingAndRestoringAnOlderResumePreservesChronologyAndPosition() throws {
+        let shelf = ContinueWatchingModel(session: link) { _, _ in }
+        shelf.refresh()
+        let stream = try XCTUnwrap(shelf.entries.last)
+        shelf.hide(stream)
+        XCTAssertTrue(shelf.recent)
+        XCTAssertEqual(shelf.entries.map(\.source), [MediaSource(kind: .local, location: fixture)])
+        let page = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        page.setSearch("seeded")
+        guard case .sections(let sections) = page.content else { return XCTFail("missing hidden item") }
+        let hidden = try XCTUnwrap(sections.first?.entries.first)
+        XCTAssertEqual(hidden.resumeFrom, 1325.5)
+        XCTAssertEqual(hidden.hiddenFromContinue, true)
+        page.hide(hidden, fromHistory: false)
+        shelf.refresh()
+        XCTAssertEqual(shelf.entries.first?.source, MediaSource(kind: .local, location: fixture))
+        XCTAssertEqual(shelf.entries.last?.source, stream.source)
+        XCTAssertTrue(shelf.recent)
+        XCTAssertEqual(shelf.entries.last?.resumeFrom, 1325.5)
+        page.changeCategory(hidden, to: .movie)
+        page.setCategory(.movie)
+        guard case .sections(let movies) = page.content else { return XCTFail("category was not saved") }
+        XCTAssertEqual(movies.first?.entries.first?.category, .movie)
+        page.changeCategory(hidden, to: nil)
+        XCTAssertEqual(page.content, .noMatch("seeded"))
+    }
+
+    func testMoreFiltersRespectManualTypeAndClearOnGuestEntry() throws {
+        let page = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        page.refresh()
+        guard case .sections(let sections) = page.content else { return XCTFail("missing fixture") }
+        let local = try XCTUnwrap(sections.flatMap(\.entries).first { $0.source.kind == .local })
+        page.changeCategory(local, to: .concert)
+        page.showMoreFilters = true
+        page.setCategory(.concert)
+        page.setFilter(.source, to: "Local")
+        guard case .sections(let concerts) = page.content else { return XCTFail("missing concert") }
+        XCTAssertEqual(concerts.flatMap(\.entries).map(\.category), [.concert])
+        XCTAssertEqual(page.summary, "Local")
+        page.setFilter(.device, to: "TV")
+        XCTAssertEqual(page.content, .noMatch("TV Local"))
+        page.clearFilters()
+        XCTAssertNil(page.category)
+        XCTAssertTrue(page.filters.isEmpty)
+        page.changeCategory(local, to: .clip)
+        page.setSearch("клипы")
+        guard case .sections(let clips) = page.content else { return XCTFail("missing clip") }
+        XCTAssertEqual(clips.flatMap(\.entries).map(\.category), [.clip])
+        page.setFilter(.date, to: "Yesterday")
+        page.setPrivate(true)
+        XCTAssertFalse(page.showMoreFilters)
+        XCTAssertTrue(page.filters.isEmpty)
+        XCTAssertTrue(page.search.isEmpty)
     }
 
     func testARemovalFromThePageIsWrittenToTheHistoryFile() throws {
@@ -93,8 +219,8 @@ final class HistorySessionTests: XCTestCase {
         XCTAssertTrue(page.privateSession)
         shelf.refresh()
         XCTAssertTrue(shelf.privateSession)
-        XCTAssertEqual(shelf.entries.count, SmokeHistory.seededCount, "the history stays readable")
-        XCTAssertTrue(shelf.entries.allSatisfy { $0.resumeFrom == nil }, "nothing remembered is applied")
+        XCTAssertTrue(shelf.entries.isEmpty, "a guest cannot see past titles or progress")
+        XCTAssertEqual(page.content, .empty)
 
         page.setPrivate(false)
         XCTAssertFalse(page.privateSession)

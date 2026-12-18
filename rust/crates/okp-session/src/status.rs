@@ -126,10 +126,19 @@ struct UrlOpenStatus {
     thumbnail_url: Option<String>,
 }
 
-impl UrlOpenStatus {
-    fn view(&self) -> UrlOpenView {
-        let progress = &self.step.progress;
-        let (label, recovery) = match progress.step {
+impl UrlOpenStep {
+    /// Human-readable label for this open stage, shared across shells (#1250).
+    #[must_use]
+    pub fn progress_label(self, attempt: Option<usize>, max_attempts: Option<usize>) -> String {
+        let (label, recovery) = self.label_and_recovery();
+        match (recovery, attempt, max_attempts) {
+            (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
+            _ => format!("{label}…"),
+        }
+    }
+
+    fn label_and_recovery(self) -> (&'static str, bool) {
+        match self {
             UrlOpenStep::Resolve {
                 access: AccessStep::Default,
             } => ("Getting stream addresses", false),
@@ -153,11 +162,17 @@ impl UrlOpenStatus {
                 access: AccessStep::SignedIn,
             } => ("Trying with your YouTube sign-in", true),
             UrlOpenStep::OpeningStream {} => ("Opening the stream", false),
-        };
-        let label = match (recovery, progress.attempt, progress.max_attempts) {
-            (true, Some(attempt), Some(max)) => format!("{label} (attempt {attempt} of {max})…"),
-            _ => format!("{label}…"),
-        };
+        }
+    }
+}
+
+impl UrlOpenStatus {
+    fn view(&self) -> UrlOpenView {
+        let progress = &self.step.progress;
+        let (_, recovery) = progress.step.label_and_recovery();
+        let label = progress
+            .step
+            .progress_label(progress.attempt, progress.max_attempts);
         let elapsed_seconds = self.step.started.elapsed().as_secs();
         UrlOpenView {
             progress: progress.clone(),
@@ -178,8 +193,7 @@ pub struct FailureCard {
     pub kind: FailureKind,
     pub title: String,
     pub message: String,
-    /// What "Copy details" copies: the source and a short reason, never the
-    /// engine's log (`network_media::failure_detail`).
+    /// A local path or stream category and a short reason for Copy details.
     pub detail: String,
     /// What Retry opens again.
     pub source: MediaSource,
@@ -249,15 +263,18 @@ impl FailureCard {
     /// The card for `source` failing with `diagnostic`.
     #[must_use]
     pub fn new(source: &PlaylistItem, diagnostic: &PlaybackFailureDiagnostic) -> Self {
-        let retry = match source {
-            PlaylistItem::Local(path) => LoadFailureSource::local(path.clone()),
-            PlaylistItem::Url(url) => LoadFailureSource::url(url.clone()),
+        let detail = match source {
+            PlaylistItem::Local(path) => network_media::failure_detail(
+                &LoadFailureSource::local(path.clone()),
+                &diagnostic.detail,
+            ),
+            PlaylistItem::Url(url) => network_media::stream_failure_summary(url, diagnostic),
         };
         Self {
             kind: diagnostic.kind.into(),
             title: diagnostic.title.clone(),
             message: diagnostic.message.clone(),
-            detail: network_media::failure_detail(&retry, &diagnostic.detail),
+            detail,
             source: MediaSource::from_item(source),
             actions: match diagnostic.kind {
                 PlaybackFailureKind::SignInRequired => SIGN_IN_FAILURE_ACTIONS,
@@ -296,6 +313,7 @@ pub(crate) fn diagnose_end(
 pub(crate) struct StatusState {
     failure: Option<FailureCard>,
     buffering_percent: Option<u8>,
+    wait_deadline: Option<Instant>,
     url_open: Option<UrlOpenStatus>,
 }
 
@@ -303,6 +321,8 @@ impl StatusState {
     /// An accepted open or close: an earlier failure no longer applies.
     pub(crate) fn begin_source(&mut self) {
         self.failure = None;
+        self.wait_deadline = None;
+        self.buffering_percent = None;
         self.url_open = None;
     }
 
@@ -348,6 +368,37 @@ impl StatusState {
             buffering_percent.map(|percent| u8::try_from(percent.clamp(0, 100)).unwrap_or(100));
     }
 
+    /// mpv may block on a remote seek or the first decoded packet without
+    /// setting paused-for-cache. Schedule one wake even if the demuxer goes
+    /// completely quiet. Quick seeks should not flash a progress panel.
+    pub(crate) fn network_wait(
+        &mut self,
+        current: &mut SessionSnapshot,
+        waiting: bool,
+        now: Instant,
+    ) -> Option<Instant> {
+        let playing = current.status == Status::Playing && self.failure.is_none();
+        current.buffering &= playing;
+        if !playing
+            || !waiting
+            || current.buffering
+            || !matches!(current.source.as_ref(), Some(source) if source.kind == crate::protocol::SourceKind::Url)
+        {
+            self.wait_deadline = None;
+            return None;
+        }
+        let deadline = *self
+            .wait_deadline
+            .get_or_insert_with(|| now + std::time::Duration::from_millis(300));
+        if now < deadline {
+            return Some(deadline);
+        }
+        // A completed cache fill does not measure progress to a new keyframe.
+        self.buffering_percent = None;
+        current.buffering = true;
+        None
+    }
+
     /// The surface for `snapshot`.
     #[must_use]
     pub(crate) fn surface(&self, snapshot: &SessionSnapshot) -> StatusSurface {
@@ -378,12 +429,17 @@ impl StatusSurface {
         }
         match (snapshot.status, &snapshot.source) {
             (Status::Opening, Some(source)) => Self::Loading {
-                label: format!(
-                    "Opening {}",
-                    crate::session::source_title(&source.to_item())
-                ),
+                label: match source.to_item() {
+                    PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(&url) => {
+                        "Opening Jellyfin stream".to_owned()
+                    }
+                    PlaylistItem::Url(_) => "Opening the stream".to_owned(),
+                    item @ PlaylistItem::Local(_) => {
+                        format!("Opening {}", crate::session::source_title(&item))
+                    }
+                },
             },
-            (Status::Playing | Status::Paused, Some(_)) if snapshot.buffering => Self::Buffering {
+            (Status::Playing, Some(_)) if snapshot.buffering => Self::Buffering {
                 percent: buffering_percent,
                 label: buffering_percent.map_or_else(
                     || "Buffering…".to_owned(),
@@ -553,7 +609,7 @@ mod tests {
             status: Status::Opening,
             source: Some(MediaSource {
                 kind: SourceKind::Url,
-                location: "https://example.com/live.m3u8".to_owned(),
+                location: "https://example.com/live.m3u8?signature=private".to_owned(),
                 path_bytes: None,
             }),
             ..SessionSnapshot::default()
@@ -561,7 +617,19 @@ mod tests {
         assert_eq!(
             state.surface(&url),
             StatusSurface::Loading {
-                label: "Opening https://example.com/live.m3u8".to_owned()
+                label: "Opening the stream".to_owned()
+            }
+        );
+        let grant = SessionSnapshot {
+            source: Some(MediaSource::url(
+                "okpjellyfin://temporary-grant/Jellyfin.mkv",
+            )),
+            ..url
+        };
+        assert_eq!(
+            state.surface(&grant),
+            StatusSurface::Loading {
+                label: "Opening Jellyfin stream".to_owned()
             }
         );
     }
@@ -609,6 +677,55 @@ mod tests {
             state.surface(&SessionSnapshot::default()),
             StatusSurface::Clear {}
         );
+    }
+
+    #[test]
+    fn network_failure_details_are_shareable_but_retry_keeps_the_exact_source() {
+        for (url, label) in [
+            (
+                "https://sample:password@example.org/video?signature=challenge",
+                "Network stream",
+            ),
+            ("okpjellyfin://temporary-grant/Jellyfin.mkv", "Jellyfin"),
+        ] {
+            let source = PlaylistItem::Url(url.into());
+            let diagnostic = PlaybackFailureDiagnostic::application(format!(
+                "Cannot resolve {url}\nAuthorization: private-value"
+            ));
+            let card = FailureCard::new(&source, &diagnostic);
+            assert_eq!(card.source.location, url);
+            assert!(
+                card.actions
+                    .iter()
+                    .any(|a| a.action == FailureAction::Retry)
+            );
+            assert_eq!(
+                card.detail,
+                format!(
+                    "OK Player could not open the stream.\nSource: {label}\nReason: {}",
+                    diagnostic.message
+                )
+            );
+            for (detail, safe_reason) in [
+                ("libmpv error -13", "libmpv error -13"),
+                (
+                    "libmpv error -13?signature=challenge",
+                    diagnostic.message.as_str(),
+                ),
+                (
+                    "You need to log in to access this content: private-value",
+                    "You need to log in to access this content.",
+                ),
+            ] {
+                let card =
+                    FailureCard::new(&source, &PlaybackFailureDiagnostic::application(detail));
+                assert_eq!(
+                    card.detail.lines().last().unwrap(),
+                    format!("Reason: {safe_reason}")
+                );
+                assert_eq!(card.detail.lines().count(), 3);
+            }
+        }
     }
 
     #[test]

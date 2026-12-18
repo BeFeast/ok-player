@@ -745,3 +745,220 @@ fn a_newer_open_drops_an_open_being_read_before_it_is_carried_out() {
     assert!(!playlist.is_reading());
     assert!(settle(&mut playlist).is_empty());
 }
+
+#[test]
+fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    // Produce a real scoped ticket. A made-up URI must never be enough to
+    // grant playback or mark a row unavailable.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for payload in [
+            json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
+                "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"}),
+            json!({"Items":[]}),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut size = 0;
+            for line in (&mut reader).lines().map(Result::unwrap) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            let body = payload.to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut library = okp_core::jellyfin::Jellyfin::default();
+    let mut request = |data: serde_json::Value| library.request(data.to_string().as_bytes());
+    assert_eq!(
+        request(json!({"action":"login","server":address,"username":"Viewer","password":"test"}))["user"],
+        "Viewer"
+    );
+    let profile = request(
+        json!({"action":"visibility", "show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false}),
+    )["playlistProfile"]
+        .clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":"00000000000000000000000000000003","edition":"cut"});
+    let prepared = request(json!({"action":"prepareplaylist","sources":[pin,pin]}));
+    worker.join().unwrap();
+    let ticket =
+        |i: usize| PlaylistItem::Url(prepared["playlistStreams"][i].as_str().unwrap().to_owned());
+    let first = local("/media/current.mkv");
+    let items = [first.clone(), ticket(0), ticket(1), first.clone()];
+    let mut playlist = quiet();
+    let command = PlaylistAction::OpenSaved {
+        sources: items.iter().map(source).collect(),
+        index: 0,
+        youtube_titles: Vec::new(),
+    };
+    let Step::Open(open) = playlist.dispatch(&command, None) else {
+        panic!("local start failed")
+    };
+    playlist.opened_with(open, &accepted());
+    let view = playlist.queue_view(None);
+    assert_eq!(view.rows[3].state, crate::queue::QueueRowState::Next);
+    let row = serde_json::to_value(&view.rows[1]).unwrap();
+    assert_eq!(row["unavailable_reason"], "Jellyfin item unavailable");
+    assert_eq!(row["title"], row["unavailable_reason"]);
+    assert_eq!(playlist.state().items[2].title, "Jellyfin item unavailable");
+    playlist.end_of_file();
+    let steps = playlist.poll(Some(&first));
+    let [Background::Open(next)] = steps.as_slice() else {
+        panic!("expected advance")
+    };
+    playlist.opened_with(next.clone(), &accepted());
+    assert_eq!(playlist.list.current_index(), Some(3));
+    assert_eq!(playlist.list.items(), items);
+    assert_eq!(playlist.jump(2).unwrap().item(), &ticket(1));
+    assert_eq!(playlist.jump(1).unwrap().item(), &ticket(0));
+
+    let mut unavailable = SessionPlaylist::from(Playlist::from_items(
+        items[1..3].to_vec(),
+        Some(&ticket(0)),
+        false,
+    ));
+    unavailable.list.set_repeat(CoreRepeatMode::All);
+    unavailable.end_of_file();
+    assert_eq!(
+        unavailable.poll(Some(&ticket(0))),
+        vec![Background::NothingNext]
+    );
+    assert!(unavailable.poll(Some(&ticket(0))).is_empty());
+}
+
+const NAMED_VIDEO: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+const EXTRACTOR_TITLED: &str = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+const PRIVATE_TITLED: &str = "https://youtu.be/bbbbbbbbbbb";
+const VIDEO_NAME: &str = "Mountain Sunrise Timelapse";
+
+/// A saved copy: a local track, then a named YouTube video, then two videos
+/// whose `#EXTINF` "names" are an extractor stream and a private address.
+fn write_saved_copy(path: &Path) {
+    std::fs::write(
+        path,
+        format!(
+            "#EXTM3U\n/media/intro.mkv\n#EXTINF:212,{VIDEO_NAME}\n{NAMED_VIDEO}\n\
+             #EXTINF:-1,https://rr3---sn-abc.googlevideo.com/videoplayback?sig=SECRET\n\
+             {EXTRACTOR_TITLED}\n#EXTINF:-1,http://127.0.0.1:8080/private/feed\n{PRIVATE_TITLED}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_labels_are_clean(view: &crate::queue::QueueView) {
+    for row in &view.rows {
+        for leak in ["googlevideo", "127.0.0.1", "SECRET", "private/feed", "://"] {
+            assert!(
+                !row.title.contains(leak),
+                "row {} label {:?} leaks {leak}",
+                row.index,
+                row.title
+            );
+        }
+    }
+}
+
+/// Open `path` the way an open from a file picker or drop does and carry out
+/// the read's result.
+fn open_saved_copy(playlist: &mut SessionPlaylist, path: &Path) {
+    assert_eq!(
+        playlist.open(&[PlaylistItem::Local(path.to_path_buf())], Vec::new()),
+        Opening::Reading
+    );
+    let steps = settle(playlist);
+    let [Background::Open(open)] = steps.as_slice() else {
+        panic!("expected one open, got {steps:?}")
+    };
+    playlist.opened_with(open.clone(), &accepted());
+}
+
+#[test]
+fn a_saved_copy_keeps_its_youtube_name_through_open_and_replace() {
+    let root = okp_test_fixtures::unique_temp_dir("okp-session-saved-copy-titles");
+    let path = root.path().join("saved.m3u");
+    write_saved_copy(&path);
+
+    let mut playlist = quiet();
+    open_saved_copy(&mut playlist, &path);
+    assert_eq!(
+        playlist.list.items(),
+        [
+            local("/media/intro.mkv"),
+            PlaylistItem::Url(NAMED_VIDEO.to_owned()),
+            PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
+            PlaylistItem::Url(PRIVATE_TITLED.to_owned()),
+        ]
+    );
+    // The local track plays; Up Next shows the video by its saved name.
+    let view = playlist.queue_view(Some("intro"));
+    assert_eq!(view.rows[1].title, VIDEO_NAME);
+    assert_eq!(playlist.state().items[1].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+
+    // Edit the queue (drop the last row, move the named video to the end)
+    // and save it over the copy it came from.
+    assert!(playlist.remove(3));
+    assert!(playlist.reorder(1, 2));
+    let saved = playlist.save_m3u(path.clone()).expect("replace the copy");
+    assert_eq!(saved.path, path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!("#EXTINF:-1,{VIDEO_NAME}\n{NAMED_VIDEO}\n")),
+        "{text}"
+    );
+    for leak in ["googlevideo", "127.0.0.1", "SECRET"] {
+        assert!(!text.contains(leak), "replacement keeps {leak}: {text}");
+    }
+
+    // The replacement opens again with the name still on the video.
+    let mut reopened = quiet();
+    open_saved_copy(&mut reopened, &path);
+    assert_eq!(
+        reopened.list.items(),
+        [
+            local("/media/intro.mkv"),
+            PlaylistItem::Url(EXTRACTOR_TITLED.to_owned()),
+            PlaylistItem::Url(NAMED_VIDEO.to_owned()),
+        ]
+    );
+    let view = reopened.queue_view(Some("intro"));
+    assert_eq!(view.rows[2].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+}
+
+#[test]
+fn a_saved_copy_read_by_a_shell_keeps_its_youtube_name() {
+    let root = okp_test_fixtures::unique_temp_dir("okp-session-saved-copy-shell");
+    let path = root.path().join("saved.m3u8");
+    write_saved_copy(&path);
+
+    let saved = read_titled_m3u(&path).expect("read the saved copy");
+    assert_eq!(
+        saved.titles,
+        HashMap::from([(NAMED_VIDEO.to_owned(), VIDEO_NAME.to_owned())]),
+        "extractor and private addresses are not names"
+    );
+    let mut playlist = quiet();
+    let open = playlist.open_saved(saved).expect("something to play");
+    playlist.opened_with(open, &accepted());
+    let view = playlist.queue_view(None);
+    assert_eq!(view.rows[1].title, VIDEO_NAME);
+    assert_labels_are_clean(&view);
+}

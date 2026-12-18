@@ -1,0 +1,2182 @@
+import AppKit
+import COKPCore
+import Observation
+
+extension MediaSource {
+    var isJellyfinStream: Bool { kind == .url && location.hasPrefix("okpjellyfin://") }
+}
+
+struct JellyfinTitle: Decodable, Identifiable, Equatable {
+    let id, title, kind: String
+    let series, overview: String?
+    let year, season, episode: Int?
+    let duration, position, progress: Double
+    let artwork: Bool
+    var artworkTag: String?
+    var thumbTag: String?
+    var genres: [String]? = nil
+    var played: Bool? = nil
+    var favorite: Bool? = nil
+    var backdrop: Bool? = nil
+    var multiple: Bool? = nil
+    var lastPlayed: Double? = nil
+    var remoteID, seriesID, device: String?
+    var nextEpisode: Bool? = nil
+    var previewFrom: Double? = nil
+    var verifiedPath: String? = nil
+    var filmHint: String? = nil
+    var container, movieKey: String?
+    var copies: [JellyfinTitle]?
+    var dismissalKey: String?
+    var dismissalDate: Int64?
+
+    var caption: String {
+        if let series, let season, let episode { return "\(series) · S\(season) E\(episode)" }
+        return [kind, year.map { String($0) }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var localStart: Double {
+        multiple != true && position > 0 && (duration <= 0 || position < duration) ? position : 0
+    }
+}
+
+struct JellyfinVersion: Decodable, Identifiable {
+    let id, label: String
+    var name, revision: String?
+    var audio, subtitles: [MovieStream]?
+}
+
+struct JellyfinPage: Decodable {
+    let offset, first, last, total: Int
+    let previous, next: Int?
+}
+
+struct JellyfinPairing: Equatable {
+    let code: String
+    let browserURL: URL?
+
+    init(code: String, browserURL: URL?) {
+        self.code = code
+        // Only hand web URLs to Launch Services. The core owns server and route selection.
+        self.browserURL = browserURL.flatMap { url in
+            guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+            return url
+        }
+    }
+}
+
+struct JellyfinHome: Decodable {
+    let continuing, recent: [JellyfinTitle]
+}
+
+struct JellyfinReply: Decodable {
+    var error: String?
+    var expired: Bool?
+    var serverChanged: Bool?
+    var code, user: String?
+    var server, credential: String?
+    var quickConnectURL: URL?
+    var libraries: [JellyfinNode]?
+    var entries: [JellyfinNode]?
+    var nextOffset: Int?
+    var accessDenied: Bool?
+    var items: [JellyfinTitle]?
+    var home: JellyfinHome?
+    var searchItems: [JellyfinTitle]?
+    var images: [String: Data]?
+    var details: MovieDetails?
+    var multiple: Bool?
+    var versions: [JellyfinVersion]?
+    var stream: String?
+    var canResume: Bool?
+    var page: JellyfinPage?
+    var genres: [String]?
+    var years: [Int]?
+    var scopeCounts, genreCounts: [String: Int]?
+    var hint: String?
+    var verifiedLAN: Bool?
+    var viewing, writable, sync, saved, reported, revokePending: Bool?
+    var resumeAt, previewFrom: Double?
+    var queued: [JellyfinTitle]?
+    var playlistProfile: String?
+    var playlistEntries: [SavedPlaylistEntry]?
+    var playlistStreams: [String]?
+    var playlistBatch: UUID?
+    var ticket: String?
+    var checked, total: Double?
+    var identical, canReport: Bool?
+    var verifiedPath: String?
+}
+
+/// A single opaque value from the core. Only the core interprets its origin and expiry.
+struct JellyfinHintCache {
+    let directory: URL
+    var file: URL { directory.appendingPathComponent("address-hint") }
+
+    private func valid(_ hint: String) -> Bool {
+        (1...256).contains(hint.utf8.count) && Data(base64Encoded: hint)?.base64EncodedString() == hint
+    }
+
+    private func fileType(at url: URL) -> FileAttributeType? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType
+    }
+
+    private var regularFile: Bool {
+        fileType(at: directory) == .typeDirectory && fileType(at: file) == .typeRegular
+    }
+
+    func load() -> String? {
+        guard regularFile, let input = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? input.close() }
+        guard let bytes = try? input.read(upToCount: 257),
+              let hint = String(data: bytes, encoding: .utf8), valid(hint) else { return nil }
+        return hint
+    }
+
+    func save(_ hint: String) {
+        guard valid(hint) else { return }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard fileType(at: directory) == .typeDirectory else { return }
+        try? Data(hint.utf8).write(to: file, options: .atomic)
+    }
+
+    func clear() {
+        guard regularFile else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
+}
+
+/// One serial queue owns the opaque client. A stream is a single-use local
+/// reference. Neither the server's URL nor its token is passed to the decoder.
+private final class JellyfinConnection {
+    private let queue = DispatchQueue(label: "OKPlayer.Jellyfin", qos: .userInitiated)
+    private let handle = okp_jellyfin_new()
+    private let lock = NSLock()
+    private var viewingEpoch = 0
+
+    deinit { if let handle { okp_jellyfin_free(handle) } }
+
+    func cancelPendingObservations() {
+        lock.withLock {
+            viewingEpoch &+= 1
+            // A stop can already be checking the edition and server position.
+            // Revoke its grant now, without waiting for the serial queue.
+            if let handle { okp_jellyfin_cancel_reports(handle) }
+        }
+    }
+
+    func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+        let sample = request["action"] as? String == "observe"
+        let epoch = lock.withLock { viewingEpoch }
+        queue.async { [self] in
+            // A previous request may have blocked this queue during sign-out,
+            // revocation, a history clear or a transition to Private Session.
+            if sample, lock.withLock({ epoch != viewingEpoch }) {
+                DispatchQueue.main.async { reply(JellyfinReply()) }
+                return
+            }
+            let result = execute(request)
+            DispatchQueue.main.async { reply(result) }
+        }
+    }
+
+    private func execute(_ request: [String: Any]) -> JellyfinReply {
+        let failure = JellyfinReply(error: "Could not read the library response.")
+        guard let handle, let bytes = try? JSONSerialization.data(withJSONObject: request),
+              let raw = String(decoding: bytes, as: UTF8.self).withCString({ okp_jellyfin_request(handle, $0) })
+        else { return failure }
+        defer { okp_string_free(raw) }
+        return (try? JSONDecoder().decode(JellyfinReply.self, from: Data(String(cString: raw).utf8))) ?? failure
+    }
+}
+
+@Observable
+final class JellyfinLibrary {
+    typealias Send = ([String: Any], @escaping (JellyfinReply) -> Void) -> Void
+    enum Shelf: String, CaseIterable {
+        case home = "Home"
+        case movies = "Movies"
+        case tonight = "Tonight"
+    }
+    enum Scope: String, CaseIterable {
+        case all = "All", unseen = "Unwatched", started = "In progress", favorites = "Favorites"
+        var key: String {
+            switch self {
+            case .all: "all"
+            case .unseen: "unseen"
+            case .started: "started"
+            case .favorites: "favorites"
+            }
+        }
+    }
+    enum Order: String, CaseIterable {
+        case year = "Newest first", title = "Title A–Z", shortest = "Time left"
+        var key: String {
+            switch self {
+            case .title: "title"
+            case .year: "year"
+            case .shortest: "shortest"
+            }
+        }
+    }
+
+    var keepSignedIn = true
+    private(set) var restoring = false
+    private(set) var sessionNotice: String?
+    private(set) var canRetryRestore = false
+    private(set) var needsFreshLogin = false
+    var canForgetSignIn: Bool { canRetryRestore || needsFreshLogin }
+    var supportsSavedLogin: Bool { sessionStore != nil }
+    @ObservationIgnored private var sessionStore: JellyfinSessionStore?
+    @ObservationIgnored private var sessionGeneration = 0
+    @ObservationIgnored private var usingSavedLogin = false
+    @ObservationIgnored private var inheritedPrivateLogin = false
+    @ObservationIgnored private var pendingSignInWrites = 0
+
+    var server = ""
+    private var configuredServer: String?
+    var isConfiguredServer: Bool { !server.isEmpty && server == configuredServer }
+    private(set) var verifiedLAN = false
+    var username = ""
+    var query = ""
+    var selection: JellyfinTitle? {
+        get { selectedTitle }
+        set {
+            // A context menu can outlive the shelf that presented it.
+            if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
+                && !lookupResults.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+            selectedTitle = newValue
+        }
+    }
+    private var selectedTitle: JellyfinTitle? {
+        didSet {
+            guard selectedTitle?.id != oldValue?.id else { return }
+            versions = []
+            failedPlay = nil
+            details = nil
+            movieVersions = []
+            selectedVersion = nil
+            multipleSources = false
+            detailsFailed = false
+            if oldValue != nil {
+                revision += 1
+                busy = false
+                problem = nil
+            }
+        }
+    }
+    private(set) var details: MovieDetails?
+    private(set) var detailsFailed = false
+    private(set) var failedPlay: String?
+    private(set) var movieVersions: [JellyfinVersion] = []
+    private(set) var multipleSources = false
+    var selectedVersion: String? {
+        didSet {
+            audioIndex = nil
+            subtitleIndex = nil
+            if selectedVersion != oldValue { cancelComparison() }
+        }
+    }
+    var audioIndex: Int?
+    var subtitleIndex: Int?
+    var chosen: JellyfinVersion? { movieVersions.first { $0.id == selectedVersion } }
+
+    func loadDetails(_ item: JellyfinTitle) {
+        guard !previewing, item.kind == "Movie", selection == item, user != nil, !applyingVisibility,
+              details == nil, !busy else { return }
+        detailsFailed = false
+        send(["action": "details", "id": item.id]) { [weak self, current = revision, epoch = account] reply in
+            guard let self, epoch == account, current == revision, selection == item else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard let page = reply.details else { detailsFailed = true; return }
+            details = page
+            movieVersions = reply.versions ?? []
+            multipleSources = reply.multiple == true
+            selectedVersion = multipleSources ? nil : movieVersions.first?.id
+            versions = []
+        }
+    }
+
+    private(set) var versions: [JellyfinVersion] = []
+    private(set) var user: String?
+    private(set) var showAdult = false
+    private(set) var applyingVisibility = false
+    var canChangeVisibility: Bool { user != nil && !applyingVisibility }
+    let quickConnectCopy = QuickConnectCopy()
+    @ObservationIgnored var quickConnectPollInterval: TimeInterval = 5
+    @ObservationIgnored var openQuickConnectURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    private(set) var browserFailed = false
+    private(set) var pairing: JellyfinPairing? {
+        didSet {
+            guard oldValue != pairing else { return }
+            quickConnectCopy.dismiss()
+            browserFailed = false
+        }
+    }
+    var code: String? { pairing?.code }
+    private(set) var problem: String?
+    func clearLoginProblem() { if user == nil { problem = nil } }
+    private(set) var busy = false
+    private(set) var shelf = Shelf.home
+    private(set) var searchTerm = ""
+    // Keep the entire ordered discovery result. Switching between Tonight's
+    // two views must not reshuffle or issue another request.
+    private var results: [JellyfinTitle] = []
+    private func containsResult(_ item: JellyfinTitle) -> Bool {
+        results.contains { $0 == item || $0.copies?.contains(item) == true }
+    }
+
+    func copies(for item: JellyfinTitle) -> [JellyfinTitle] {
+        if let directory {
+            guard let key = item.movieKey, let files = directory.files[key],
+                  files.count > 1, files.contains(item) else { return [] }
+            return files
+        }
+        guard let card = results.first(where: {
+            $0.id == item.id || $0.copies?.contains(where: { $0.id == item.id }) == true
+        }), let copies = card.copies, !copies.isEmpty else { return [] }
+        return [card] + copies
+    }
+    static let quickPickLimit = 3
+    var showAllTonight = false
+    private var isTonight: Bool { shelf == .tonight && searchTerm.isEmpty }
+    var tonightMatchCount: Int { isTonight ? results.count : 0 }
+    var canExpandTonight: Bool { tonightMatchCount > Self.quickPickLimit }
+    var showingTonightPicks: Bool { isTonight && !(showAllTonight && canExpandTonight) }
+    var items: [JellyfinTitle] {
+        showingTonightPicks ? Array(results.prefix(Self.quickPickLimit)) : results
+    }
+    private(set) var page: JellyfinPage?
+    private(set) var posters: [String: NSImage] = [:]
+    private(set) var failedHomePosters: Set<String> = []
+    private(set) var backdrops: [String: NSImage] = [:]
+    private(set) var continuing: [JellyfinTitle] = []
+    private(set) var recent: [JellyfinTitle] = []
+    private(set) var genres: [String] = []
+    private(set) var years: [Int] = []
+    private(set) var year: Int?
+    private(set) var scopeCounts: [String: Int] = [:]
+    private(set) var genreCounts: [String: Int] = [:]
+    private(set) var loading = false
+    var genre = ""
+    var scope = Scope.all
+    var order = Order.year
+    var minutes = 90
+    var keep: String?
+    private var previous: [String] = []
+    private var homeReady = false
+    private var seed: UInt32 = .random(in: .min ... .max)
+    private var movieList: [JellyfinTitle] = []
+    private var indexed = false
+    // Movie pages are owned by the account, independently of the current
+    // search. Keep one request in flight and resume at its next server offset.
+    private var fetchingMovies = false
+    private var hasMovieRows = false
+    private var projectedThrough = 0
+    private struct GridFilter: Equatable {
+        let order: Order
+        let scope: Scope
+        let genre: String
+        let year: Int?
+    }
+    private var cachedFilter: GridFilter?
+    private var gridFilter: GridFilter { GridFilter(order: order, scope: scope, genre: genre, year: year) }
+    private var onMovieShelf: Bool { shelf != .home && searchTerm.isEmpty }
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var browsing = 0
+    @ObservationIgnored private var projection = 0
+    @ObservationIgnored private var account = 0
+    @ObservationIgnored private var appliedPrivateLibraries = Set<String>()
+    @ObservationIgnored private var imageOrder: [String] = []
+    @ObservationIgnored private var imageVersions: [String: String] = [:]
+    @ObservationIgnored private var waiting: [String] = []
+    @ObservationIgnored private var loadingImages = false
+    @ObservationIgnored private var requested: Set<String> = []
+    @ObservationIgnored private var wideRequests: Set<String> = []
+    @ObservationIgnored private var previewing = false
+    @ObservationIgnored private let send: Send
+    @ObservationIgnored var lanRoute: () -> [String: String]? = { nil }
+    @ObservationIgnored var hintCache: () -> JellyfinHintCache? = { nil }
+    @ObservationIgnored var privateLibraries: () throws -> [String] = { [] }
+    @ObservationIgnored var stopDirectPlay: () -> Void = {}
+    @ObservationIgnored var hasPlaylistStreams: () -> Bool = { false }
+    @ObservationIgnored var visibilityChanged: (() -> Void)?
+    @ObservationIgnored var viewingChanged: (() -> Void)?
+    @ObservationIgnored var editViewingHistory: ((HistoryAction) -> DispatchResult)?
+    @ObservationIgnored var libraryVisible: () -> Bool = { false }
+    @ObservationIgnored private var viewingDirectory: URL?
+    @ObservationIgnored private var viewingDataDirectory: URL?
+    @ObservationIgnored private var posterCacheDirectory: URL?
+    @ObservationIgnored private var retentionDays = 0
+    @ObservationIgnored private var viewingRequest = 0
+    @ObservationIgnored private var lookupRequest = 0
+    @ObservationIgnored private var lookupResults: [JellyfinTitle] = []
+    /// Direct Play issues a new route on every open. Window fitting compares
+    /// editions within this account generation, never the single-use URL.
+    struct PlaybackEdition: Equatable {
+        let account: Int
+        let item: String
+        let version: String?
+    }
+    @ObservationIgnored private var openedEdition: (source: MediaSource, edition: PlaybackEdition, title: JellyfinTitle)?
+    @ObservationIgnored private var thumbnailSource: MediaSource?
+    @ObservationIgnored private var thumbnailEpoch = 0
+    @ObservationIgnored var playbackThumbnailChanged: ((MediaSource, CGImage?) -> Void)?
+
+    func playbackEdition(for source: MediaSource?) -> PlaybackEdition? {
+        guard !privateSession, let openedEdition, openedEdition.source == source,
+              openedEdition.edition.account == account else { return nil }
+        return openedEdition.edition
+    }
+
+    private func clearPlaybackThumbnail() {
+        guard let source = thumbnailSource else { return }
+        thumbnailSource = nil
+        thumbnailEpoch &+= 1
+        playbackThumbnailChanged?(source, nil)
+    }
+
+    /// Only the library that issued this stream can resolve its
+    /// picture. Never pass its opaque route to the system media center.
+    func updatePlaybackThumbnail(_ snapshot: SessionSnapshot, guestQueue: Bool) {
+        guard !guestQueue, !privateSession, snapshot.hasActiveMedia, !applyingVisibility, !previewing,
+              user != nil, let source = snapshot.source, source.isJellyfinStream,
+              playbackThumbnailChanged != nil else {
+            clearPlaybackThumbnail()
+            return
+        }
+        guard let edition = playbackEdition(for: source), let item = openedEdition?.title else {
+            updateSavedThumbnail(snapshot, source: source)
+            return
+        }
+        guard thumbnailSource != source else { return }
+        clearPlaybackThumbnail()
+        thumbnailSource = source
+
+        let id = edition.item
+        // Show an available cover immediately, including while a higher
+        // priority wide image is being fetched. Never replace it with nil.
+        let poster = imageVersions[id] == item.artworkTag ? posters[id] : nil
+        let wide = item.backdrop == true ? backdrops[id] : nil
+        if let cached = wide ?? poster, let image = Self.videoCrop(cached) {
+            playbackThumbnailChanged?(source, image)
+            if wide != nil || (item.thumbTag == nil && item.backdrop != true) { return }
+        }
+        guard item.artwork || item.backdrop == true || item.thumbTag != nil else { return }
+        requestThumbnail(["action": "videothumbnail", "id": id], key: id, source: source) {
+            $0.playbackEdition(for: source) == edition
+        }
+    }
+
+    // Saved queues can open without browsing. Wait for an actual video
+    // reader before asking the core to verify this opaque occurrence.
+    private func updateSavedThumbnail(_ snapshot: SessionSnapshot, source: MediaSource) {
+        guard let profile = playlistProfile, snapshot.status != .opening, snapshot.video != nil else {
+            clearPlaybackThumbnail()
+            return
+        }
+        guard thumbnailSource != source else { return }
+        clearPlaybackThumbnail()
+        thumbnailSource = source
+        requestThumbnail(["action": "playlistthumbnail", "stream": source.location],
+                         key: "current", source: source) { $0.playlistProfile == profile }
+    }
+
+    private func requestThumbnail(_ request: [String: Any], key: String, source: MediaSource,
+                                  isValid: @escaping (JellyfinLibrary) -> Bool) {
+        send(request) { [weak self, epoch = account, generation = thumbnailEpoch] reply in
+            guard let self, epoch == account, !privateSession else { return }
+            // Expiration applies to the login even after skipping to a local
+            // file. Only the image belongs to the original queue row.
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard generation == thumbnailEpoch, thumbnailSource == source,
+                  !applyingVisibility, isValid(self),
+                  let bytes = reply.images?[key], let image = NSImage(data: bytes),
+                  let thumbnail = Self.videoCrop(image) else { return }
+            playbackThumbnailChanged?(source, thumbnail)
+        }
+    }
+
+    private static func videoCrop(_ image: NSImage) -> CGImage? {
+        guard let frame = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let w = CGFloat(frame.width), h = CGFloat(frame.height)
+        let width = min(w, h * 16 / 9), height = min(h, w * 9 / 16)
+        return frame.cropping(to: CGRect(x: (w - width) / 2, y: (h - height) / 2,
+                                         width: width, height: height)) ?? frame
+    }
+
+    @ObservationIgnored private var armed: String?
+    @ObservationIgnored private var lastSample: ViewingSample?
+    @ObservationIgnored private var lastSent: TimeInterval = 0
+    @ObservationIgnored private var cancelPendingObservations: () -> Void = {}
+    @ObservationIgnored private var pendingStops = 0
+    @ObservationIgnored private var quitCallbacks: [() -> Void] = []
+    private(set) var viewingHistory: [JellyfinTitle] = []
+    private(set) var privateSession = false
+    private(set) var viewingAvailable = false
+    private(set) var playlistProfile: String?
+    private(set) var viewingWritable = false
+    private(set) var syncEnabled = false
+    private(set) var changingConsent = false
+    private(set) var revokePending = false
+    @ObservationIgnored private var pendingQueueChanges = 0
+    private(set) var queued: [JellyfinTitle] = []
+    private(set) var playingQueued = false
+    /// The primary session cannot see a server-side Play Next tail or an
+    /// independent album decoder. Never save a partial queue as the whole one.
+    var primaryQueueIsComplete: Bool {
+        musicTrack == nil && !musicLoading && queued.isEmpty && pendingQueueChanges == 0 && !playingQueued
+    }
+    private(set) var viewingProblem: String?
+    struct ContinueRemoval: Equatable {
+        let title: String
+        fileprivate let key: String
+        fileprivate let date: Int64
+        fileprivate let account: Int
+    }
+    private(set) var continueRemoval: ContinueRemoval?
+    @ObservationIgnored private var homeEdit = 0
+    private(set) var comparisonProblem: String?
+    private(set) var comparisonProgress: Double?
+    @ObservationIgnored private var comparisonRequest = 0
+    @ObservationIgnored private var verifiedFile: (path: String, token: String)?
+    @ObservationIgnored private var approvedPaths: Set<String> = []
+    @ObservationIgnored private var episodeSource: (stream: String, item: JellyfinTitle)?
+    @ObservationIgnored private var episodeRequest = 0
+    @ObservationIgnored var episodePromptChanged: (Bool) -> Void = { _ in }
+    private(set) var nextEpisode: JellyfinTitle? {
+        didSet { episodePromptChanged(nextEpisode != nil) }
+    }
+
+    convenience init() {
+        let connection = JellyfinConnection()
+        self.init(send: connection.send)
+        cancelPendingObservations = connection.cancelPendingObservations
+    }
+    init(send: @escaping Send) { self.send = send }
+
+    /// Prefill an explicitly configured server without initiating a connection.
+    func useConfiguredServerIfEmpty() {
+        guard server.isEmpty, user == nil, let route = lanRoute(),
+              let base = route["server"], let url = URLComponents(string: base),
+              url.scheme == "https", url.host?.isEmpty == false, url.user == nil,
+              url.password == nil, url.query == nil, url.fragment == nil else { return }
+        configuredServer = base
+        server = base
+    }
+
+    func configureSignInStore(_ store: JellyfinSessionStore) {
+        guard sessionStore == nil else { return }
+        sessionStore = store
+        restoreSignIn()
+    }
+
+    func retryRestore() {
+        guard canRetryRestore else { return }
+        restoreSignIn()
+    }
+
+    private func restoreSignIn() {
+        guard let sessionStore, !privateSession, !previewing, user == nil, !busy, pairing == nil else { return }
+        sessionGeneration += 1
+        busy = true
+        restoring = true
+        canRetryRestore = false
+        sessionNotice = nil
+        problem = nil
+        sessionStore.read { [weak self, generation = sessionGeneration] result in
+            guard let self, generation == sessionGeneration, !privateSession, restoring else { return }
+            switch result {
+            case .failure(JellyfinStoreError.denied):
+                restoreFailed("Keychain denied access to your saved sign-in. Sign in again.", retry: false)
+            case .failure(JellyfinStoreError.locked):
+                restoreFailed("Can’t access your saved Jellyfin sign-in. Unlock Keychain, then retry.")
+            case .failure:
+                restoreFailed("Couldn’t read your Jellyfin sign-in. Retry or sign in again.")
+            case .success(nil):
+                busy = false
+                restoring = false
+            case .success(let saved?):
+                guard saved.valid else { expireSignIn(); return }
+                server = saved.server
+                var request: [String: Any] = ["action": "restore", "server": saved.server, "credential": saved.credential]
+                if let route = lanRoute() { request["route"] = route }
+                if let hint = hintCache()?.load() { request["hint"] = hint }
+                send(request) { [weak self] reply in
+                    guard let self, generation == sessionGeneration, !privateSession, restoring else { return }
+                    if reply.expired == true { expireSignIn(); return }
+                    guard reply.error == nil, let name = reply.user else {
+                        // The core supplies fixed, sanitized messages, including
+                        // when this address now belongs to a different server.
+                        let reason = reply.error ?? "Couldn’t reconnect to Jellyfin."
+                        restoreFailed(reason + " Your sign-in is still saved.", retry: reply.serverChanged != true)
+                        return
+                    }
+                    verifiedLAN = reply.verifiedLAN == true
+                    applyVisibility(false, user: name, hint: reply.hint)
+                }
+            }
+        }
+    }
+
+    private func restoreFailed(_ message: String, retry: Bool = true) {
+        // Closing the local client is different from revoking the device on
+        // the server. Keep the saved sign-in through temporary failures.
+        let disconnect = applyingVisibility || user != nil
+        reset()
+        if disconnect { send(["action": "disconnect"]) { _ in } }
+        canRetryRestore = retry
+        needsFreshLogin = !retry
+        sessionNotice = message
+    }
+
+    private func expireSignIn() {
+        let discard = (restoring || usingSavedLogin) && !privateSession
+        reset()
+        if discard {
+            forgetSignIn()
+            sessionNotice = "Your saved Jellyfin sign-in has expired. Sign in again."
+        }
+    }
+
+    private func forgetSignIn() {
+        guard !privateSession, let sessionStore else { return }
+        pendingSignInWrites += 1
+        sessionStore.forget { [weak self, generation = sessionGeneration] success in
+            guard let self else { return }
+            defer { signInWriteCompleted() }
+            guard generation == sessionGeneration, !privateSession, !success else { return }
+            sessionNotice = "Couldn’t remove the old Jellyfin sign-in from Keychain."
+        }
+    }
+
+    private func finishSignIn(remember: Bool) {
+        guard let sessionStore, !privateSession else { return }
+        // A different successful sign-in supersedes the previous profile,
+        // including when saving this one is declined or Keychain is locked.
+        forgetSignIn()
+        guard remember else { return }
+        usingSavedLogin = true
+        pendingSignInWrites += 1
+        let generation = sessionGeneration
+        let complete: (Bool) -> Void = { [weak self] success in
+            guard let self else { return }
+            defer { signInWriteCompleted() }
+            guard generation == sessionGeneration, !privateSession else { return }
+            usingSavedLogin = success
+            if !success { sessionNotice = "Signed in for this session only. Couldn’t save the Jellyfin sign-in in Keychain." }
+        }
+        send(["action": "credential"]) { [weak self] reply in
+            guard let self, generation == sessionGeneration, !privateSession, user != nil else { complete(false); return }
+            if reply.expired == true { expireSignIn(); complete(false); return }
+            guard reply.error == nil, let server = reply.server, let credential = reply.credential else {
+                complete(false)
+                return
+            }
+            let session = JellyfinSavedSession(server: server, credential: credential)
+            guard session.valid else { complete(false); return }
+            self.server = server
+            sessionStore.save(session, completion: complete)
+        }
+    }
+
+    private func signInWriteCompleted() {
+        pendingSignInWrites -= 1
+        finishQuitIfReady()
+    }
+
+    func connect(password: String? = nil, allowLANHTTP: Bool = false) {
+        guard !restoring else { return }
+        pairing = nil
+        var request: [String: Any] = ["server": server.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      "action": "connect"]
+        if let password {
+            request["action"] = "login"
+            request["username"] = username
+            request["password"] = password
+        } else if allowLANHTTP {
+            request["allow_lan_http"] = true
+        }
+        if user != nil || applyingVisibility { reset() }
+        sessionGeneration += 1
+        sessionNotice = nil
+        canRetryRestore = false
+        needsFreshLogin = false
+        if let route = lanRoute() { request["route"] = route }
+        let cache = privateSession ? nil : hintCache()
+        if let hint = cache?.load() { request["hint"] = hint }
+        authenticate(request, mayCache: cache != nil, remember: keepSignedIn && !privateSession && !allowLANHTTP)
+    }
+
+    func openQuickConnect(_ displayed: JellyfinPairing) {
+        guard pairing == displayed, let url = displayed.browserURL else { return }
+        browserFailed = !openQuickConnectURL(url)
+    }
+
+    private func authenticate(_ request: [String: Any], mayCache: Bool, remember: Bool) {
+        start(request) { library, reply in
+            if let name = reply.user {
+                library.pairing = nil
+                library.verifiedLAN = reply.verifiedLAN == true
+                library.applyVisibility(false, user: name, hint: mayCache ? reply.hint : nil, remember: remember)
+            } else if let code = reply.code {
+                library.pairing = JellyfinPairing(code: code, browserURL: reply.quickConnectURL)
+                let current = library.revision
+                DispatchQueue.main.asyncAfter(deadline: .now() + library.quickConnectPollInterval) { [weak library] in
+                    guard let library, current == library.revision else { return }
+                    library.authenticate(["action": "poll"], mayCache: mayCache, remember: remember)
+                }
+            } else {
+                library.pairing = nil
+                library.problem = "Could not sign in."
+            }
+        }
+    }
+
+    func setShowAdult(_ enabled: Bool) {
+        guard let user, canChangeVisibility, enabled != showAdult else { return }
+        if previewing {
+            showAdult = enabled
+            visibilityChanged?()
+            return
+        }
+        applyVisibility(enabled, user: user)
+    }
+
+    private func applyVisibility(_ enabled: Bool, user name: String, hint: String? = nil, refreshing: Bool = false,
+                                 remember: Bool? = nil) {
+        let stop = showAdult && !enabled
+        let savedQuery = refreshing ? query : ""
+        let savedGenre = refreshing ? genre : ""
+        let savedYear = refreshing ? year : nil
+        let savedPin = refreshing ? keep : nil
+        let libraries: [String]
+        do {
+            libraries = try privateLibraries()
+        } catch {
+            if restoring || usingSavedLogin {
+                send(["action": "disconnect"]) { _ in }
+                reset()
+                canRetryRestore = true
+                sessionNotice = "Couldn’t read the Jellyfin private library list. Check its configuration, then retry."
+                return
+            }
+            signOut()
+            problem = "Could not read the Jellyfin private library list. Check its configuration and sign in again."
+            return
+        }
+        let roots = Set(libraries)
+        // Reapplying visibility revokes the entire client, including the
+        // queue and all active readers. Never do that for a routine refresh
+        // during playback. A newly hidden root must still take effect now.
+        if refreshing, enabled || roots.isSubset(of: appliedPrivateLibraries),
+           armed != nil || lastSample != nil || pendingStops > 0 || !queued.isEmpty || hasPlaylistStreams() ||
+           musicTrack != nil || parkedMusicTrack != nil || musicLoading || pendingQueueChanges > 0 || playingQueued || busy || changingConsent || comparisonProgress != nil {
+            refreshViewingHistory()
+            problem = "Library refresh is available after playback and queued actions finish."
+            return
+        }
+        clearCatalogue()
+        applyingVisibility = true
+        busy = true
+        viewingChanged?()
+        if stop {
+            showAdult = false
+            stopDirectPlay()
+        }
+        visibilityChanged?()
+        if refreshing && !enabled && !roots.isSubset(of: appliedPrivateLibraries) {
+            // An existing stream might belong to a newly hidden folder.
+            stopDirectPlay()
+        }
+        let guest = privateSession
+        var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
+        if guest {
+            request["private_session"] = true
+        } else if let directory = viewingDirectory {
+            var config: [String: Any] = ["directory": directory.path, "retention_days": retentionDays]
+            if let viewingDataDirectory { config["data_directory"] = viewingDataDirectory.path }
+            if let posterCacheDirectory { config["cache_directory"] = posterCacheDirectory.path }
+            request["viewing"] = config
+        }
+        send(request) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            guard reply.error == nil, reply.expired != true else {
+                if restoring || usingSavedLogin {
+                    if reply.expired == true { expireSignIn() }
+                    else {
+                        let reason = reply.error ?? "Couldn’t verify access to your library."
+                        restoreFailed(reason + " Your sign-in is still saved.")
+                    }
+                    return
+                }
+                signOut()
+                problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
+                return
+            }
+            // A privacy transition may race the very first visibility response,
+            // before the account name has reached the UI.
+            if guest != privateSession {
+                applyVisibility(false, user: name)
+                return
+            }
+            if let hint, !guest { hintCache()?.save(hint) }
+            user = name
+            viewingAvailable = !guest && reply.viewing == true
+            playlistProfile = viewingAvailable ? reply.playlistProfile : nil
+            viewingWritable = viewingAvailable && reply.writable == true
+            revokePending = viewingAvailable && reply.revokePending == true
+            syncEnabled = viewingWritable && !revokePending && reply.sync == true
+            self.libraries = reply.libraries ?? []
+            navigator.setLibraries(self.libraries)
+            appliedPrivateLibraries = roots
+            showAdult = enabled
+            applyingVisibility = false
+            busy = false
+            query = savedQuery
+            genre = savedGenre
+            year = savedYear
+            keep = savedPin
+            if restoring {
+                restoring = false
+                usingSavedLogin = true
+            } else if let remember, !guest {
+                finishSignIn(remember: remember)
+            }
+            visibilityChanged?()
+            if playlistProfile != nil { viewingChanged?() }
+            search()
+            refreshViewingHistory()
+        }
+    }
+
+    // The Rust client validates the root, each parent and every page offset.
+    // A path belongs to a root object from the current visibility snapshot.
+    // Different libraries can have identical names or share folder IDs.
+    let navigator = JellyfinNavigator()
+    @ObservationIgnored var directoryControls: (([String: HistoryControl]) -> Void)?
+    private(set) var libraries: [JellyfinNode] = []
+    private(set) var folders: [JellyfinDirectory] = []
+    @ObservationIgnored private var savedPaths: [ObjectIdentifier: [JellyfinDirectory]] = [:]
+    var directory: JellyfinDirectory? { folders.last }
+    var musicGrid: JellyfinDirectory? {
+        guard let grid = folders.first, grid.node.collection?.lowercased() == "music" else { return nil }
+        return grid
+    }
+    let musicSession = JellyfinMusicSession()
+    @ObservationIgnored private var albumPages: [ObjectIdentifier: JellyfinDirectory] = [:]
+
+    /// A Home card holds this profile's exact route, never a reusable server ID.
+    final class HomeItem: Identifiable {
+        let root: JellyfinNode
+        let node: JellyfinNode
+
+        init(root: JellyfinNode, node: JellyfinNode) {
+            self.root = root
+            self.node = node
+        }
+    }
+
+    var homeAvailable: Bool {
+        user != nil && !privateSession && !applyingVisibility && !previewing && !libraries.isEmpty
+    }
+
+    private var seenPhotos: [HomeItem] = []
+
+    /// Only offer a preview already drawn in a visited folder. Once its image
+    /// is evicted or its path is no longer restorable, drop it from Home.
+    var homePhotos: [HomeItem] {
+        guard homeAvailable else { return [] }
+        return seenPhotos.filter { item in
+            guard posters[item.node.id] != nil else { return false }
+            let path = folders.first?.node === item.root ? folders : savedPaths[ObjectIdentifier(item.root)]
+            return path?.last?.entries.contains(where: { $0 === item.node }) == true
+        }
+    }
+
+    func selectHomeItem(_ item: HomeItem) -> Bool {
+        guard homeAvailable, libraries.contains(where: { $0 === item.root }) else { return false }
+        let album = item.node.kind == "MusicAlbum"
+        let cards = album ? musicSession.recentAlbums : homePhotos
+        guard cards.contains(where: { $0 === item }) else { return false }
+        navigator.query = ""
+        openLibrary(item.root)
+        guard folders.first?.node === item.root else { return false }
+        if album {
+            guard let grid = musicGrid, grid.entries.contains(where: { $0 === item.node }) else { return false }
+            if !item.node.matchesMusicSearch(grid.filter) { grid.filter = "" }
+            openAlbum(item.node)
+            return directory?.node === item.node
+        }
+        guard let directory, directory.entries.contains(where: { $0 === item.node }) else { return false }
+        directory.photo = item.node
+        return true
+    }
+
+    private func currentHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
+        account == epoch && homeAvailable && movie.kind == "Movie" && recent.contains(movie)
+    }
+
+    // The first six prefetched titles can all belong to Continue Watching.
+    // Resolve each mounted Movies card against the current profile instead.
+    func requestHomePoster(_ movie: JellyfinTitle, for epoch: Int) {
+        guard currentHomeMovie(movie, for: epoch) else { return }
+        posterAppeared(movie)
+    }
+
+    func selectHomeMovie(_ movie: JellyfinTitle, for epoch: Int) -> Bool {
+        guard currentHomeMovie(movie, for: epoch) else { return false }
+        if directory != nil || shelf != .home || !searchTerm.isEmpty || !query.isEmpty {
+            show(.home)
+        }
+        guard account == epoch, homeAvailable, recent.contains(movie) else { return false }
+        selection = movie
+        return selection == movie
+    }
+
+    func albumPage(_ album: JellyfinNode) -> JellyfinDirectory? {
+        guard let grid = musicGrid, grid.entries.contains(where: { $0 === album }),
+              album.kind == "MusicAlbum", album.folder else { return nil }
+        let key = ObjectIdentifier(album)
+        if let existing = albumPages[key] { return existing }
+        let page = JellyfinDirectory(album)
+        albumPages[key] = page
+        return page
+    }
+
+    func openAlbum(_ album: JellyfinNode) {
+        if album === musicAlbum, let root = musicSession.root, root !== musicGrid {
+            openLibrary(root.node)
+            guard musicGrid === root else { return }
+        }
+        guard let grid = musicGrid, let page = albumPage(album) else { return }
+        folders = [grid, page]
+        albumAppeared(album)
+        loadMore(page)
+    }
+
+    func albumAppeared(_ album: JellyfinNode) {
+        guard album === musicAlbum || musicGrid?.entries.contains(where: { $0 === album }) == true else { return }
+        queueImage(album.id, artwork: album.artwork == true, tag: album.artworkTag)
+        drainImages()
+    }
+
+    func requestSong(root: JellyfinDirectory, album: JellyfinNode, track: JellyfinNode,
+                     completion: @escaping (JellyfinReply) -> Void) {
+        guard user != nil, !applyingVisibility, libraries.contains(where: { $0 === root.node }),
+              root.entries.contains(where: { $0 === album }),
+              let page = albumPages[ObjectIdentifier(album)], page.nextOffset == nil,
+              page.entries.contains(where: { $0 === track }) else {
+            completion(JellyfinReply(error: "This song is no longer available."))
+            return
+        }
+        send(["action": "playmusic", "root": root.node.id, "parent": album.id, "id": track.id]) {
+            [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            completion(reply)
+        }
+    }
+
+    private func savePath() {
+        guard let root = folders.first else { return }
+        savedPaths[ObjectIdentifier(root.node)] = folders
+        folders = []
+    }
+
+    func openLibrary(_ node: JellyfinNode) {
+        // A menu can remain open while a different profile or visibility policy loads.
+        guard user != nil, !applyingVisibility, node.folder,
+              libraries.contains(where: { $0 === node }) else { return }
+        selection = nil
+        if shelf != .home || !searchTerm.isEmpty {
+            show(.home)
+        } else {
+            query = ""
+            guard folders.first?.node !== node else { return }
+            savePath()
+        }
+        openFolder(node)
+    }
+
+    func openFolder(_ node: JellyfinNode) {
+        guard user != nil, !applyingVisibility, selection == nil, shelf == .home, searchTerm.isEmpty,
+              node.folder, (directory?.entries ?? libraries).contains(where: { $0 === node }),
+              !folders.contains(where: { $0.node.id == node.id }) else { return }
+        if folders.isEmpty, let path = savedPaths.removeValue(forKey: ObjectIdentifier(node)) {
+            folders = path
+            return
+        }
+        let page = JellyfinDirectory(node)
+        folders.append(page)
+        loadMore(page)
+    }
+
+    func backToParent() {
+        guard !folders.isEmpty else { return }
+        selection = nil
+        if let page = directory, page.photo != nil { page.photo = nil; return }
+        if folders.count == 1 { savePath() }
+        else { folders.removeLast() }
+    }
+
+    func loadMore(_ page: JellyfinDirectory) {
+        guard let root = folders.first, user != nil, !applyingVisibility else { return }
+        let grid = musicGrid
+        let album = albumPages[ObjectIdentifier(page.node)] === page &&
+            grid?.entries.contains(where: { $0 === page.node }) == true
+        guard directory === page || grid === page || album else { return }
+        fetchChildren(page, in: root)
+    }
+
+    private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
+        guard !page.loading, let offset = page.nextOffset else { return }
+        let album = albumPages[ObjectIdentifier(page.node)] === page
+        page.loading = true
+        page.error = nil
+        var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id, "offset": offset]
+        if root.node.collection?.lowercased() == "music" { request["music"] = true }
+        send(request) { [weak self, weak root, weak page, epoch = account] reply in
+            guard let self, account == epoch else { return }
+            if reply.expired == true { reset(); problem = reply.error; return }
+            if reply.accessDenied == true {
+                clearDirectories()
+                selection = nil
+                playlistProfile = nil
+                if let updated = reply.queued { queued = updated }
+                viewingChanged?()
+                problem = reply.error
+                return
+            }
+            // The core advances the cursor when it returns a page. Finish a
+            // hidden path's own request once, but never revive a popped folder.
+            guard let root, let page else { return }
+            let path = folders.first === root ? folders : savedPaths[ObjectIdentifier(root.node)]
+            guard path?.first === root,
+                  path?.contains(where: { $0 === page }) == true || albumPages[ObjectIdentifier(page.node)] === page
+            else { return }
+            page.loading = false
+            guard reply.error == nil, let entries = reply.entries, reply.nextOffset.map({ $0 > offset }) ?? true else {
+                page.error = reply.error ?? "Could not read this folder."
+                finishAlbumPage(page)
+                return
+            }
+            page.append(entries)
+            page.nextOffset = reply.nextOffset
+            if album, page.nextOffset != nil {
+                fetchChildren(page, in: root)
+            } else if album {
+                finishAlbumPage(page)
+            }
+        }
+    }
+
+    func selectVideo(_ node: JellyfinNode) {
+        guard let video = node.video, directory?.entries.contains(where: { $0 === node }) == true else { return }
+        selection = video
+    }
+
+    private func containsVideo(_ item: JellyfinTitle) -> Bool {
+        guard let directory else { return false }
+        if let key = item.movieKey { return directory.files[key]?.contains(item) == true }
+        return directory.entries.contains(where: { $0.video == item })
+    }
+
+    func show(_ shelf: Shelf) {
+        guard !applyingVisibility else { return }
+        if self.shelf != shelf { showAllTonight = false }
+        self.shelf = shelf
+        query = ""
+        search()
+    }
+
+    func play(_ item: JellyfinTitle, version: JellyfinVersion? = nil, fromStart: Bool = false, chapter: Double? = nil,
+              preview: Bool = false, ready: @escaping (MediaSource, Double) -> Void) {
+        guard !applyingVisibility, !busy, selection == item, user != nil else { return }
+        var request: [String: Any] = ["action": "play", "id": item.id]
+        if !privateSession, let path = item.verifiedPath, approvedPaths.contains(path), chapter == nil {
+            request["allow_copy"] = true
+        }
+        let picked = version ?? chosen
+        if let picked { request["version"] = picked.id }
+        if let revision = picked?.revision {
+            var settings: [String: Any] = ["revision": revision]
+            if let audioIndex { settings["audio"] = audioIndex }
+            if let subtitleIndex { settings["subtitle"] = subtitleIndex }
+            request["selection"] = settings
+        }
+        if chapter != nil && (multipleSources || picked?.revision == nil) { return }
+        failedPlay = nil
+        start(request) { library, reply in
+            guard library.selection == item else { return }
+            if let versions = reply.versions, !versions.isEmpty {
+                library.versions = versions
+                return
+            }
+            if !library.privateSession, let path = reply.verifiedPath, path == item.verifiedPath,
+               library.approvedPaths.contains(path) {
+                ready(MediaSource(kind: .local, location: path), library.startPosition(reply, item: item, fromStart: fromStart, preview: preview))
+                return
+            }
+            let source = MediaSource(kind: .url, location: reply.stream ?? "")
+            guard source.isJellyfinStream else {
+                library.problem = "Could not open the original file from Jellyfin."
+                return
+            }
+            let start = library.startPosition(reply, item: item, fromStart: fromStart, preview: preview, explicitVersion: version != nil)
+            library.arm(source, item: item, version: picked?.id)
+            ready(source, chapter ?? start)
+        }
+    }
+
+    private func start(_ request: [String: Any], then: @escaping (JellyfinLibrary, JellyfinReply) -> Void) {
+        revision += 1
+        busy = true
+        problem = nil
+        let isPlay = request["action"] as? String == "play"
+        let hasSelection = request["selection"] != nil
+        send(request) { [weak self, current = revision, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true && user != nil { expireSignIn(); problem = reply.error; return }
+            guard current == revision else { return }
+            busy = false
+            if let error = reply.error {
+                if reply.expired == true { expireSignIn() }
+                pairing = nil
+                problem = error
+                if isPlay { failedPlay = selection?.id }
+                if hasSelection, let item = selection, !applyingVisibility {
+                    // Refresh the page after a stale source. Never replay the
+                    // failed request against a new edition or stream layout.
+                    details = nil
+                    selectedVersion = nil
+                    movieVersions = []
+                    loadDetails(item)
+                }
+            } else { then(self, reply) }
+        }
+    }
+
+    func refresh() {
+        guard let user, !applyingVisibility, !previewing else { return }
+        // Refresh the core's root membership snapshot before asking for rows.
+        applyVisibility(showAdult, user: user, refreshing: true)
+    }
+
+    func search() {
+        guard !applyingVisibility else { return }
+        savePath()
+        selection = nil
+        browsing += 1
+        projection += 1
+        problem = nil
+        searchTerm = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        loading = false
+        if !searchTerm.isEmpty {
+            results = []
+            fetch(["action": "search", "query": searchTerm]) { library, reply in
+                library.results = reply.items ?? []
+                library.prefetch(library.items.prefix(6))
+            }
+        } else if shelf == .home {
+            results = continuing + recent
+            if homeReady { revisitHome() } else { loadHome() }
+        } else {
+            results = shelf == .movies && cachedFilter == gridFilter ? movieList : []
+            if indexed || (hasMovieRows && shelf == .movies) { project() }
+            if !indexed { loadMovies() }
+        }
+    }
+
+    // A later query supersedes the list, but a poster or next page must never
+    // invalidate an in-flight Play or interrupt a choice of editions.
+    private func fetch(_ request: [String: Any], then: @escaping (JellyfinLibrary, JellyfinReply) -> Void) {
+        loading = true
+        var payload = request
+        payload["browse"] = true
+        send(payload) { [weak self, current = browsing, epoch = account] reply in
+            // Expiry belongs to the account even if the user left that shelf.
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current == browsing else { return }
+            loading = false
+            if failed(reply) { return }
+            guard reply.items != nil else { problem = "Could not read this collection."; return }
+            then(self, reply)
+        }
+    }
+
+    private func failed(_ reply: JellyfinReply) -> Bool {
+        if let error = reply.error { problem = error; return true }
+        return false
+    }
+
+    // Refresh progress without reconfiguring the account, closing a live
+    // reader, or replacing the current selection or movie filters.
+    func revisitHome() {
+        guard homeReady, shelf == .home, searchTerm.isEmpty, directory == nil, user != nil,
+              !applyingVisibility, !previewing, !privateSession else { return }
+        if viewingAvailable {
+            refreshViewingHistory()
+        } else if !loading {
+            loadHome()
+        }
+    }
+
+    private func applyHome(_ home: JellyfinHome) {
+        continuing = home.continuing
+        recent = home.recent
+        if !failedHomePosters.isEmpty { failedHomePosters.formIntersection(recent.map(\.id)) }
+        if let edit = continueRemoval, continuing.contains(where: {
+            $0.dismissalKey == edit.key && ($0.dismissalDate ?? 0) > edit.date
+        }) {
+            continueRemoval = nil
+        }
+        guard shelf == .home, searchTerm.isEmpty else { return }
+        results = continuing + recent
+        if let hero = results.first { loadBackdrop(hero) }
+        prefetch(results.prefix(6))
+    }
+
+    // A menu can outlive its card. Never apply its action to a later viewing
+    // or to a different account just because the item ID is the same.
+    func removalTarget(_ item: JellyfinTitle) -> ContinueRemoval? {
+        guard viewingAvailable, !privateSession, !applyingVisibility, editViewingHistory != nil,
+              shelf == .home, searchTerm.isEmpty, continuing.contains(item) else { return nil }
+        let record = viewingHistory.first { $0.id == item.id && $0.nextEpisode != true }
+        if let record, let date = record.lastPlayed.flatMap({ Int64(exactly: $0) }),
+           date > 0, record.lastPlayed == item.lastPlayed, let key = record.seriesID ?? record.remoteID {
+            return ContinueRemoval(title: item.title, key: key, date: date, account: account)
+        }
+        // Resume may be newer than History or lack a dated History row.
+        guard let key = item.dismissalKey, let date = item.dismissalDate, date > 0 else { return nil }
+        return ContinueRemoval(title: item.title, key: key, date: date, account: account)
+    }
+
+    func removeFromContinue(_ item: JellyfinTitle, target: ContinueRemoval) {
+        guard continueRemoval != target, removalTarget(item) == target else { return }
+        setContinueHidden(target, hidden: true)
+    }
+
+    func undoContinueRemoval(_ edit: ContinueRemoval) {
+        guard continueRemoval == edit else { return }
+        setContinueHidden(edit, hidden: false)
+    }
+
+    private func setContinueHidden(_ edit: ContinueRemoval, hidden: Bool) {
+        guard account == edit.account, viewingAvailable, !privateSession, !applyingVisibility,
+              let editViewingHistory else { return }
+        let result = editViewingHistory(.setRemoteHidden(id: edit.key, updatedAtUnix: edit.date,
+                                                         fromHistory: false, hidden: hidden))
+        if let failure = HistoryPageModel.failure(of: result) { problem = failure; return }
+        problem = nil
+        continueRemoval = hidden && result == .history(result: .done) ? edit : nil
+        viewingChanged?()
+        homeEdit += 1
+        // Read the updated native dismissals against already authorized
+        // shelves. No progress report or remote history mutation is needed.
+        send(["action": "home"]) { [weak self, current = homeEdit] reply in
+            guard let self, current == homeEdit, account == edit.account, !privateSession else { return }
+            if let home = reply.home { applyHome(home) }
+            else { viewingProblem = reply.error ?? "Couldn’t update Continue Watching." }
+        }
+    }
+
+    private func loadHome() {
+        fetch(["action": "resume"]) { library, reply in
+            library.applyHome(reply.home ?? JellyfinHome(continuing: reply.items ?? [], recent: []))
+            library.fetch(["action": "recent"]) { model, reply in
+                model.homeReady = true
+                if let home = reply.home {
+                    model.applyHome(home)
+                } else {
+                    let seen = Set(model.continuing.map(\.id))
+                    let recent = (reply.items ?? []).filter { !seen.contains($0.id) }
+                    model.applyHome(JellyfinHome(continuing: model.continuing, recent: recent))
+                }
+            }
+        }
+    }
+
+    private func loadMovies() {
+        loading = true
+        guard !fetchingMovies else { return }
+        fetchingMovies = true
+        let offset = page?.next ?? 0
+        send(["action": "movies", "offset": offset, "browse": true]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            fetchingMovies = false
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard reply.error == nil, let rows = reply.items, let received = reply.page,
+                  received.offset == offset,
+                  received.next.map({ $0 > offset && received.last > offset }) ?? true else {
+                if onMovieShelf {
+                    loading = false
+                    problem = reply.error ?? "Unexpected movie page. Refresh the library."
+                }
+                return
+            }
+            page = received
+            hasMovieRows = hasMovieRows || !rows.isEmpty
+            indexed = received.next == nil
+            guard onMovieShelf else { return }
+            // Rust groups copies and applies the active filters even to a
+            // partial catalogue. Double the interval between projections so
+            // large libraries don't sort every preceding page on every fetch.
+            if indexed || (shelf == .movies && hasMovieRows && received.last >= projectedThrough * 2) {
+                let firstGrid = !indexed && projectedThrough == 0
+                projectedThrough = received.last
+                project(prioritizePosters: firstGrid)
+                if firstGrid { return }
+            }
+            if !indexed { loadMovies() }
+        }
+    }
+
+    // Clearing a filter should not undo an explicit choice of sort order.
+    func resetFilters() {
+        genre = ""
+        if shelf == .movies { year = nil }
+        scope = .all
+        project()
+    }
+
+    func selectScope(_ next: Scope) {
+        let selected: Scope = scope == next ? .all : next
+        guard scope != selected else { return }
+        scope = selected
+        project()
+    }
+
+    func selectOrder(_ next: Order) {
+        guard order != next else { return }
+        order = next
+        project()
+    }
+
+    func selectGenre(_ next: String) {
+        guard genre != next else { return }
+        genre = next
+        project()
+    }
+
+    func selectYear(_ next: Int?) {
+        guard shelf == .movies, !applyingVisibility, year != next else { return }
+        year = next
+        project()
+    }
+
+    func reshuffle() {
+        guard showingTonightPicks, canExpandTonight, !loading else { return }
+        previous = items.map(\.id)
+        seed &+= 1
+        project()
+    }
+
+    func project(preservingGrid: Bool = false, prioritizePosters: Bool = false) {
+        guard !applyingVisibility, shelf != .home, searchTerm.isEmpty else { return }
+        if preservingGrid && (shelf != .movies || !indexed || loading) { return }
+        if previewing {
+            results = shelf == .tonight ? continuing + recent.filter { $0.remaining <= 5400 && $0.played != true } : movieList
+            scopeCounts = CatalogueSamples.previewCounts(results)
+            return
+        }
+        guard indexed || (shelf == .movies && hasMovieRows) else {
+            results = []
+            return
+        }
+        projection += 1
+        if !preservingGrid { loading = true }
+        let tonight = shelf == .tonight
+        var request: [String: Any] = [
+            "action": "discover", "minutes": tonight ? minutes : 0,
+            "genre": genre, "filter": preservingGrid ? Scope.all.key : scope.key,
+            "sort": tonight ? "shuffle" : order.key,
+            "seed": seed
+        ]
+        if tonight {
+            if let keep { request["keep"] = keep }
+            request["previous"] = previous
+        } else if let year {
+            request["year"] = year
+        }
+        let resumeOffset = prioritizePosters ? page?.next : nil
+        send(request) { [weak self, current = projection, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            // The transport is serial. Let the first visible covers enter
+            // the queue before another page and its ancestry checks. A filter
+            // change can supersede this projection but must not stall paging.
+            defer {
+                if let resumeOffset, self.account == epoch, self.onMovieShelf,
+                   self.page?.next == resumeOffset, !self.fetchingMovies { self.loadMovies() }
+            }
+            guard current == projection else { return }
+            if preservingGrid {
+                // A just-finished title may have left the In Progress scope.
+                // Update its badge in place until the next explicit filter
+                // change, without moving the grid or dismissing movie details.
+                guard let items = reply.items else { return }
+                let currentRows = Dictionary(items.map { ($0.movieKey ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                results = results.map { currentRows[$0.movieKey ?? $0.id] ?? $0 }
+                movieList = results
+                scopeCounts = reply.scopeCounts ?? scopeCounts
+                if scope == .all { genreCounts = reply.genreCounts ?? genreCounts }
+                return
+            }
+            loading = fetchingMovies
+            if failed(reply) { return }
+            genres = reply.genres ?? []
+            years = reply.years ?? []
+            scopeCounts = reply.scopeCounts ?? [:]
+            genreCounts = reply.genreCounts ?? [:]
+            results = reply.items ?? []
+            if !tonight {
+                movieList = results
+                cachedFilter = gridFilter
+                if prioritizePosters { prefetch(results.prefix(6)) }
+            }
+            if tonight, let id = keep, !results.contains(where: { $0.id == id }) { keep = nil }
+        }
+    }
+
+    // SwiftUI may start a previous History card's task after the profile
+    // changed. Check its account-scoped route before requesting any artwork.
+    private func canLoadArtwork(_ item: JellyfinTitle) -> Bool {
+        guard let route = item.remoteID else { return true }
+        return remoteViewing(route)?.id == item.id
+    }
+
+    func loadBackdrop(_ item: JellyfinTitle) {
+        guard !previewing, !applyingVisibility, item.backdrop == true, backdrops[item.id] == nil,
+              canLoadArtwork(item),
+              wideRequests.insert(item.id).inserted else { return }
+        send(["action": "backdrop", "id": item.id]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard let bytes = reply.images?[item.id], let image = NSImage(data: bytes) else { return }
+            if backdrops.count >= 5, let oldest = backdrops.keys.first {
+                backdrops.removeValue(forKey: oldest)
+                wideRequests.remove(oldest)
+            }
+            backdrops[item.id] = image
+        }
+    }
+
+    func posterAppeared(_ item: JellyfinTitle) {
+        guard canLoadArtwork(item) else { return }
+        prefetch([item][...])
+    }
+
+    func directoryArtworkAppeared(_ node: JellyfinNode) {
+        // A delayed tile from a previous folder or account cannot request an image.
+        guard !previewing, !applyingVisibility, user != nil,
+              directory?.entries.contains(where: { $0 === node }) == true else { return }
+        if let video = node.video {
+            posterAppeared(video)
+        } else if node.folder || node.kind == "Photo" {
+            if node.kind == "Photo", !node.folder, node.artwork == true, homeAvailable, libraryVisible(),
+               let root = folders.first?.node, let type = root.collection?.lowercased(),
+               (type == "photos" || type == "homevideos"), !seenPhotos.contains(where: { $0.node === node }) {
+                seenPhotos.append(HomeItem(root: root, node: node))
+                if seenPhotos.count > 12 { seenPhotos.removeFirst() }
+            }
+            queueImage(node.id, artwork: node.artwork == true, tag: node.artworkTag)
+            drainImages()
+        }
+    }
+
+    private func prefetch(_ titles: ArraySlice<JellyfinTitle>) {
+        guard !previewing, !applyingVisibility else { return }
+        for title in titles {
+            queueImage(title.id, artwork: title.artwork, tag: title.artworkTag)
+        }
+        drainImages()
+    }
+
+    private func queueImage(_ id: String, artwork: Bool, tag: String?) {
+        if failedHomePosters.contains(id) { failedHomePosters.remove(id) }
+        guard artwork else {
+            imageVersions.removeValue(forKey: id)
+            posters.removeValue(forKey: id)
+            imageOrder.removeAll { $0 == id }
+            waiting.removeAll { $0 == id }
+            requested.remove(id)
+            return
+        }
+        if let tag, imageVersions[id] != tag {
+            imageVersions[id] = tag
+            posters.removeValue(forKey: id)
+            imageOrder.removeAll { $0 == id }
+            if !waiting.contains(id) { requested.remove(id) }
+        }
+        if posters[id] == nil && requested.insert(id).inserted { waiting.append(id) }
+    }
+
+    private func drainImages() {
+        guard !loadingImages, !waiting.isEmpty else { return }
+        loadingImages = true
+        let batch = Array(waiting.prefix(6))
+        waiting.removeFirst(batch.count)
+        let versions = batch.map { imageVersions[$0] }
+        send(["action": "artworks", "ids": batch]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            loadingImages = false
+            for (id, version) in zip(batch, versions) where requested.contains(id) && version == imageVersions[id] {
+                guard let bytes = reply.images?[id], let image = NSImage(data: bytes) else {
+                    requested.remove(id)
+                    if recent.contains(where: { $0.kind == "Movie" && $0.id == id }) {
+                        failedHomePosters.insert(id)
+                    }
+                    continue
+                }
+                if posters[id] == nil { imageOrder.append(id) }
+                posters[id] = image
+                if imageOrder.count > 96 {
+                    let old = imageOrder.removeFirst()
+                    posters.removeValue(forKey: old)
+                    requested.remove(old)
+                }
+            }
+            drainImages()
+        }
+    }
+
+    func signOut() {
+        // Cancelling Quick Connect also uses logout but does not remove a saved hint.
+        let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
+        // The saved profile belongs to the regular session. Leaving it in
+        // Private must not silently revoke that device on the server.
+        let detach = privateSession && inheritedPrivateLogin && usingSavedLogin
+        if discard { hintCache()?.clear() }
+        reset()
+        if discard { forgetSignIn() }
+        send(["action": detach ? "disconnect" : "logout"]) { _ in }
+    }
+
+    private func reset() {
+        sessionGeneration += 1
+        restoring = false
+        usingSavedLogin = false
+        inheritedPrivateLogin = false
+        canRetryRestore = false
+        needsFreshLogin = false
+        sessionNotice = nil
+        let stop = user != nil
+        clearCatalogue()
+        user = nil
+        verifiedLAN = false
+        appliedPrivateLibraries.removeAll()
+        pairing = nil
+        username = ""
+        showAdult = false
+        applyingVisibility = false
+        showAllTonight = false
+        scope = .all
+        order = .year
+        shelf = .home
+        previewing = false
+        viewingChanged?()
+        if stop { stopDirectPlay() }
+        visibilityChanged?()
+    }
+
+    // A visibility change invalidates the same work as changing accounts,
+    // including delayed artwork, playback, and page requests.
+    private func clearDirectories() {
+        clearPlaybackThumbnail()
+        openedEdition = nil
+        musicSession.stop()
+        musicSession.clearRecentAlbums()
+        seenPhotos = []
+        albumPages = [:]
+        savedPaths = [:]
+        folders = []
+        libraries = []
+        navigator.reset()
+    }
+
+    private func clearCatalogue() {
+        clearDirectories()
+        revision += 1
+        account += 1
+        invalidateViewing()
+        browsing += 1
+        projection += 1
+        busy = false
+        loading = false
+        problem = nil
+        selection = nil
+        results = []
+        homeReady = false
+        continuing = []
+        recent = []
+        page = nil
+        keep = nil
+        previous = []
+        movieList = []
+        cachedFilter = nil
+        fetchingMovies = false
+        hasMovieRows = false
+        projectedThrough = 0
+        indexed = false
+        genres = []
+        years = []
+        year = nil
+        scopeCounts = [:]
+        genreCounts = [:]
+        genre = ""
+        posters = [:]
+        failedHomePosters = []
+        backdrops = [:]
+        imageOrder = []
+        imageVersions = [:]
+        waiting = []
+        loadingImages = false
+        requested = []
+        wideRequests = []
+        query = ""
+        searchTerm = ""
+    }
+
+    func dismiss(keepingSelection: Bool = false) {
+        musicSession.cancelStart()
+        cancelComparison()
+        if user == nil {
+            // Navigation during auto-restore must never revoke the saved token.
+            if !restoring && (busy || pairing != nil) { signOut() }
+        } else if !applyingVisibility {
+            // A pending Play must not replace the movie after returning to it.
+            revision += 1
+            busy = false
+            if !keepingSelection { selection = nil }
+        }
+    }
+
+    @MainActor func simulateLoginFailureForVerification() { problem = "Previous connection attempt" }
+
+    @MainActor func loadVerificationCatalogue() {
+        reset()
+        previewing = true
+        let sample = CatalogueSamples.data
+        user = "Viewer"
+        homeReady = true
+        continuing = sample.resume
+        recent = sample.recent
+        results = continuing + recent
+        movieList = sample.movies.sorted { ($0.year ?? 0) > ($1.year ?? 0) }
+        genres = Array(Set(movieList.flatMap { $0.genres ?? [] })).sorted()
+        indexed = true
+        posters = sample.posters
+        backdrops = sample.backdrops
+        visibilityChanged?()
+    }
+}
+
+private struct ViewingSample {
+    let stream: String
+    var position: Double
+    var duration: Double
+    var playing: Bool
+}
+
+extension JellyfinLibrary {
+    /// Draw only on existing, selectable rows in the current account. Never
+    /// send a local folder title to the server to find alternate versions.
+    func possibleEditions(of hint: String?) -> [JellyfinTitle] {
+        guard let hint, !hint.isEmpty, user != nil, !applyingVisibility, !privateSession else { return [] }
+        var seen = Set<String>()
+        return (viewingHistory + results + lookupResults).filter {
+            $0.kind == "Movie" && $0.filmHint == hint && seen.insert($0.id).inserted
+        }
+    }
+
+    var historyCandidates: [HistoryCandidate] {
+        guard viewingAvailable, !privateSession else { return [] }
+        return viewingHistory.compactMap { item in
+            guard let id = item.remoteID, let date = item.lastPlayed, let timestamp = Int64(exactly: date) else { return nil }
+            let category: HistoryCategory = item.kind == "Movie" ? .movie : (item.kind == "Episode" ? .series : .other)
+            let title = item.kind == "Episode" && item.series != nil ? "\(item.caption) · \(item.title)" : item.title
+            return HistoryCandidate(id: id, title: title, category: category,
+                                    position: item.position, duration: item.duration, finished: item.played == true,
+                                    updatedAtUnix: timestamp, seriesId: item.seriesID, device: item.device,
+                                    nextEpisode: item.nextEpisode == true, previewFrom: item.previewFrom,
+                                    equivalentPaths: item.verifiedPath.map { approvedPaths.contains($0) ? [$0] : [] } ?? [])
+        }
+    }
+
+    func remoteViewing(_ remoteID: String) -> JellyfinTitle? {
+        guard !privateSession, viewingAvailable else { return nil }
+        return viewingHistory.first { $0.remoteID == remoteID }
+    }
+
+    func configureHistory(directory: URL, dataDirectory: URL? = nil, cacheDirectory: URL? = nil) {
+        guard directory.isFileURL, user == nil else { return }
+        viewingDirectory = directory
+        viewingDataDirectory = dataDirectory?.isFileURL == true ? dataDirectory : nil
+        posterCacheDirectory = cacheDirectory?.isFileURL == true ? cacheDirectory : nil
+    }
+
+    private func invalidateViewing() {
+        continueRemoval = nil
+        homeEdit += 1
+        cancelPendingObservations()
+        cancelComparison()
+        verifiedFile = nil
+        approvedPaths = []
+        episodeSource = nil
+        skipNextEpisode()
+        viewingRequest += 1
+        lookupRequest += 1
+        viewingHistory = []
+        lookupResults = []
+        queued = []
+        armed = nil
+        lastSample = nil
+        viewingAvailable = false
+        playlistProfile = nil
+        viewingWritable = false
+        syncEnabled = false
+        changingConsent = false
+        revokePending = false
+        pendingQueueChanges = 0
+        playingQueued = false
+        viewingProblem = nil
+    }
+
+    private func refreshSearchBadges(_ reply: JellyfinReply) {
+        guard !privateSession, !loading, !searchTerm.isEmpty,
+              let rows = reply.searchItems, rows.map(\.id) == results.map(\.id) else { return }
+        results = rows
+    }
+
+    func refreshViewingHistory() {
+        guard user != nil, !applyingVisibility, !privateSession, viewingAvailable else { return }
+        viewingRequest += 1
+        send(["action": "history"]) { [weak self, epoch = account, current = viewingRequest] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current == viewingRequest, !privateSession else { return }
+            viewingProblem = reply.error
+            refreshSearchBadges(reply)
+            if let home = reply.home { applyHome(home) }
+            guard let items = reply.items, items != viewingHistory else { return }
+            viewingHistory = items
+            project(preservingGrid: true)
+            viewingChanged?()
+        }
+    }
+
+    func selectViewing(_ item: JellyfinTitle) {
+        guard user != nil, !applyingVisibility else { return }
+        selection = item
+    }
+
+    func resumeViewing(_ item: JellyfinTitle, fromStart: Bool = false, preview: Bool = false,
+                       ready: @escaping (MediaSource, Double) -> Void) {
+        guard !privateSession, viewingHistory.contains(item), !busy else { return }
+        selectViewing(item)
+        play(item, fromStart: fromStart, preview: preview, ready: ready)
+    }
+
+    private func startPosition(_ reply: JellyfinReply, item: JellyfinTitle, fromStart: Bool = false,
+                               preview: Bool = false, explicitVersion: Bool = false) -> Double {
+        guard !privateSession, !fromStart else { return 0 }
+        // The core revalidated the exact edition before returning either local point.
+        if preview { return reply.previewFrom ?? 0 }
+        if let validated = reply.resumeAt { return validated }
+        return !explicitVersion && reply.canResume == true ? item.localStart : 0
+    }
+
+    func setViewingRetention(_ days: Int) {
+        guard days >= 0, days <= 365, retentionDays != days else { return }
+        retentionDays = days
+        guard !privateSession, viewingAvailable else { return }
+        send(["action": "retainviewing", "days": days]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if let error = reply.error { problem = error }
+            if let home = reply.home { applyHome(home) }
+            refreshViewingHistory()
+        }
+    }
+
+    func clearViewingHistory() {
+        musicSession.clearRecentAlbums()
+        seenPhotos = []
+        guard !privateSession, viewingAvailable else { return }
+        continueRemoval = nil
+        homeEdit += 1
+        cancelPendingObservations()
+        cancelComparison()
+        verifiedFile = nil
+        approvedPaths = []
+        episodeSource = nil
+        skipNextEpisode()
+        viewingRequest += 1
+        lastSample = nil
+        armed = nil
+        viewingHistory = []
+        viewingChanged?()
+        send(["action": "clearviewing"]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if let error = reply.error { problem = error }
+            refreshSearchBadges(reply)
+            if let home = reply.home { applyHome(home) }
+            project(preservingGrid: true)
+        }
+    }
+
+    var reportingSummary: String {
+        if privateSession { return "Private Session · No history or progress is saved." }
+        if !viewingAvailable { return "Direct Play · Progress sharing unavailable for this profile." }
+        if revokePending { return "Sharing is paused. Retry saving before quitting or sharing may resume on your next launch." }
+        if !viewingWritable { return "Could not save viewing history for this profile." }
+        if syncEnabled { return "Sync on · Only verified single editions can update Jellyfin." }
+        return "Saved to OK Player history. Jellyfin progress sharing is off."
+    }
+
+    var canChangeSync: Bool { user != nil && viewingWritable && !privateSession && !applyingVisibility && !changingConsent }
+    var consentEpoch: Int { account }
+
+    func setSyncEnabled(_ enabled: Bool, for epoch: Int) {
+        guard epoch == account, canChangeSync,
+              revokePending ? !enabled : syncEnabled != enabled else { return }
+        if !enabled { cancelPendingObservations() }
+        changingConsent = true
+        visibilityChanged?()
+        send(["action": "consent", "enabled": enabled]) { [weak self] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            changingConsent = false
+            revokePending = reply.revokePending == true || (!enabled && (reply.error != nil || reply.sync != false))
+            syncEnabled = !revokePending && reply.sync == true
+            problem = reply.error
+            visibilityChanged?()
+        }
+    }
+
+    // The session owns the playback clock. Project only an actual Direct Play
+    // reader from this login, never the selected card or an arbitrary URL.
+    func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
+        if guest != privateSession {
+            privateSession = guest
+            if let user, !previewing, guest || inheritedPrivateLogin || sessionStore == nil {
+                // An open profile can keep its in-memory connection. Rebuild
+                // visibility without history, reporting or Keychain access in
+                // Private, and restore its regular policy on the way back.
+                inheritedPrivateLogin = guest
+                genre = ""
+                scope = .all
+                shelf = .home
+                applyVisibility(false, user: user)
+            } else if sessionStore != nil {
+                // Never let an unfinished restore enter Private or a login
+                // created there leak into the regular profile.
+                reset()
+                send(["action": "disconnect"]) { _ in }
+                server = ""
+                useConfiguredServerIfEmpty()
+                if !guest { restoreSignIn() }
+            } else if previewing {
+                reset()
+            }
+        }
+        guard !guest, viewingWritable, user != nil, !applyingVisibility else { return }
+        if let source = snapshot.source, let episodeSource, episodeSource.stream != source.location,
+           snapshot.status == .opening || snapshot.status == .playing {
+            skipNextEpisode()
+            self.episodeSource = nil
+        }
+        var stream = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
+            stream = verifiedFile.token
+        }
+        // A decoder error can arrive with mpv's EOF. Preserve the last
+        // measured time instead of reporting the duration as watched.
+        let failedEnd = batch?.events.contains {
+            if case .error(.loadFailed, _, _) = $0 { return true }
+            return false
+        } == true
+        let finished = snapshot.endReason == .eof && !failedEnd
+        if let previous = lastSample, previous.stream != stream {
+            if verifiedFile?.token == previous.stream { verifiedFile = nil }
+            if armed == previous.stream { armed = nil }
+            lastSample = nil
+            sendSample(previous, stopped: true, finished: finished)
+        }
+        guard let stream, armed == stream || lastSample?.stream == stream else { return }
+        let ended = snapshot.status == .ended || snapshot.status == .idle
+        if ended && failedEnd {
+            if verifiedFile?.token == stream { verifiedFile = nil }
+            if armed == stream { armed = nil }
+            if let previous = lastSample {
+                lastSample = nil
+                sendSample(previous, stopped: true, finished: false)
+            }
+            return
+        }
+        let playing = snapshot.status == .playing && !snapshot.buffering
+        guard let position = snapshot.timePos ?? lastSample?.position,
+              let duration = snapshot.duration ?? lastSample?.duration, duration > 0,
+              position.isFinite, duration.isFinite, position >= 0 else { return }
+        let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
+        let now = ProcessInfo.processInfo.systemUptime
+        let needsUpdate = ended || lastSample?.playing != playing || now - lastSent >= 1
+        if ended {
+            if verifiedFile?.token == stream { verifiedFile = nil }
+            if armed == stream { armed = nil }
+            lastSample = nil
+        } else {
+            lastSample = sample
+        }
+        if needsUpdate {
+            lastSent = now
+            sendSample(sample, stopped: ended, finished: ended && finished)
+        }
+    }
+
+    /// The application delegate may ask twice for the same window close.
+    /// Wait for the last checkpoint and an immediately preceding sign-in
+    /// or sign-out. The same application-level timeout bounds both writes.
+    func flushViewingBeforeQuit(_ completion: @escaping () -> Void) -> Bool {
+        let tracking = !privateSession && viewingWritable && user != nil && !applyingVisibility
+        guard pendingSignInWrites > 0 || (tracking && (lastSample != nil || pendingStops > 0)) else { return false }
+        quitCallbacks.append(completion)
+        if tracking, let sample = lastSample {
+            lastSample = nil
+            armed = nil
+            verifiedFile = nil
+            sendSample(sample, stopped: true, finished: false)
+        }
+        return true
+    }
+
+    private func stopCompleted() {
+        pendingStops -= 1
+        finishQuitIfReady()
+    }
+
+    private func finishQuitIfReady() {
+        guard pendingStops == 0, pendingSignInWrites == 0, !quitCallbacks.isEmpty else { return }
+        let callbacks = quitCallbacks
+        quitCallbacks = []
+        DispatchQueue.main.async { callbacks.forEach { $0() } }
+    }
+
+    private func sendSample(_ sample: ViewingSample, stopped: Bool, finished: Bool) {
+        let request: [String: Any] = [
+            "action": "observe", "stream": sample.stream, "position": sample.position, "duration": sample.duration,
+            "playing": !stopped && sample.playing, "stopped": stopped, "finished": finished,
+        ]
+        if stopped { pendingStops += 1 }
+        send(request) { [weak self, epoch = account] reply in
+            guard let self else { return }
+            defer { if stopped { self.stopCompleted() } }
+            guard epoch == account, !privateSession else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if let error = reply.error { viewingProblem = error }
+            if reply.reported == false { problem = "The Jellyfin edition or progress changed. Your local position is saved." }
+            if stopped && quitCallbacks.isEmpty && (reply.saved == true || reply.error != nil) {
+                refreshViewingHistory()
+            } else if !stopped, reply.saved == true, lastSample?.stream == sample.stream,
+                      selection == nil, libraryVisible() {
+                // The movie can still be playing in the corner. Refresh only
+                // on a saved checkpoint, never on every playback clock tick.
+                revisitHome()
+            }
+        }
+    }
+
+    func searchCatalogue(_ query: String, completion: @escaping ([JellyfinTitle]) -> Void) {
+        lookupRequest += 1
+        lookupResults = []
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard user != nil, !applyingVisibility, !previewing, !term.isEmpty else { completion([]); return }
+        send(["action": "lookup", "query": term]) { [weak self, epoch = account, current = lookupRequest] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; completion([]); return }
+            guard current == lookupRequest else { return }
+            lookupResults = reply.items ?? []
+            completion(lookupResults)
+        }
+    }
+
+    func queueNext(_ item: JellyfinTitle) {
+        // A later page may group a second file under an already open
+        // selection. Keep the original file's ID and its edition pin.
+        let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
+        guard user != nil, !applyingVisibility, !previewing,
+              selectedCopy || containsResult(item) || viewingHistory.contains(item) ||
+              lookupResults.contains(item) || containsVideo(item) else { return }
+        var request: [String: Any] = ["action": "enqueue", "id": item.id]
+        if selection == item, let chosen, let pin = chosen.revision {
+            request["version"] = chosen.id
+            var selection: [String: Any] = ["revision": pin]
+            if let audioIndex { selection["audio"] = audioIndex }
+            if let subtitleIndex { selection["subtitle"] = subtitleIndex }
+            request["selection"] = selection
+        } else if item.multiple == true {
+            selectViewing(item)
+            problem = "Choose a version before adding this title to the queue."
+            return
+        }
+        updateQueue(request)
+    }
+
+    func unqueue(_ item: JellyfinTitle) {
+        guard queued.contains(item) else { return }
+        updateQueue(["action": "unqueue", "id": item.id])
+    }
+
+    /// A failed or superseded save must resume its caller too. Requests run
+    /// on the library worker, serialized with sign-in and visibility changes.
+    @MainActor
+    func playlistRequest(_ request: [String: Any]) async throws -> JellyfinReply {
+        guard !privateSession, !applyingVisibility, user != nil, playlistProfile != nil,
+              pendingQueueChanges == 0, !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
+        let epoch = account
+        let reply: JellyfinReply = await withCheckedContinuation { continuation in
+            send(request) { continuation.resume(returning: $0) }
+        }
+        guard epoch == account, !privateSession, !applyingVisibility else { throw CancellationError() }
+        if reply.expired == true { expireSignIn() }
+        try Task.checkCancellation()
+        guard reply.error == nil, reply.expired != true, pendingQueueChanges == 0,
+              !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
+        return reply
+    }
+
+    func activateSavedPlaylist(_ batch: UUID) {
+        send(["action": "activateplaylist", "batch": batch.uuidString]) { [weak self, epoch = account] reply in
+            guard let self, account == epoch else { return }
+            if reply.expired == true { expireSignIn() }
+        }
+    }
+
+    private func updateQueue(_ request: [String: Any]) {
+        pendingQueueChanges += 1
+        send(request) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            pendingQueueChanges -= 1
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if let entries = reply.queued { queued = entries; viewingChanged?() }
+            if let error = reply.error { problem = error }
+        }
+    }
+
+    @discardableResult
+    func playQueued(ready: @escaping (MediaSource, Double) -> Void, unavailable: @escaping () -> Void) -> Bool {
+        guard let first = queued.first, !applyingVisibility else { return false }
+        if playingQueued { return true }
+        playingQueued = true
+        send(["action": "playqueued", "id": first.id]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            playingQueued = false
+            if reply.expired == true { expireSignIn(); problem = reply.error; unavailable(); return }
+            if let entries = reply.queued { queued = entries; viewingChanged?() }
+            let source = MediaSource(kind: .url, location: reply.stream ?? "")
+            guard source.isJellyfinStream else {
+                problem = reply.error ?? "Could not open this edition. Choose another."
+                unavailable()
+                return
+            }
+            arm(source, item: first)
+            ready(source, startPosition(reply, item: first))
+        }
+        return true
+    }
+}
+
+extension JellyfinLibrary {
+    func cancelComparison() {
+        comparisonProblem = nil
+        guard comparisonProgress != nil else { return }
+        comparisonRequest += 1
+        comparisonProgress = nil
+        send(["action": "cancelcompare"]) { _ in }
+    }
+
+    func verifyLocal(_ url: URL, for item: JellyfinTitle, report: Bool,
+                     ready: @escaping (MediaSource, Double) -> Void) {
+        guard url.isFileURL, !privateSession, viewingWritable, !busy, item == selection,
+              let chosen, let revision = chosen.revision else { return }
+        cancelComparison()
+        comparisonProgress = 0
+        comparisonRequest += 1
+        let request: [String: Any] = [
+            "action": "verify", "id": item.id, "version": chosen.id, "revision": revision,
+            "path": url.path, "confirmed": true, "report": report && syncEnabled && !multipleSources,
+        ]
+        advanceComparison(request, url: url, ready: ready)
+    }
+
+    private func advanceComparison(_ request: [String: Any], url: URL,
+                                   ready: @escaping (MediaSource, Double) -> Void) {
+        send(request) { [weak self, epoch = account, job = comparisonRequest] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard job == comparisonRequest, !privateSession, comparisonProgress != nil else { return }
+            if let ticket = reply.ticket, let total = reply.total, let checked = reply.checked,
+               total > 0, checked >= 0, checked < total {
+                comparisonProgress = checked / total
+                advanceComparison(["action": "compare", "ticket": ticket], url: url, ready: ready)
+                return
+            }
+            comparisonProgress = nil
+            guard reply.identical == true, let token = reply.stream, token.hasPrefix("okpverified://") else {
+                comparisonProblem = reply.error ?? "The files differ. Each version keeps its own position."
+                return
+            }
+            // The selected URL came from the native file chooser. The server
+            // and verification reply can never choose a path to open.
+            verifiedFile = (url.path, token)
+            approvedPaths.insert(url.path)
+            armed = token
+            ready(MediaSource(kind: .local, location: url.path), reply.resumeAt ?? 0)
+        }
+    }
+}
+
+extension JellyfinLibrary {
+    private func arm(_ source: MediaSource, item: JellyfinTitle, version: String? = nil) {
+        openedEdition = privateSession ? nil : (source, PlaybackEdition(account: account, item: item.id, version: version), item)
+        skipNextEpisode()
+        episodeSource = nil
+        guard viewingWritable, !privateSession else { return }
+        armed = source.location
+        if item.kind == "Episode" { episodeSource = (source.location, item) }
+    }
+
+    func offerNextEpisode(for ended: SessionSnapshot) {
+        guard !privateSession, viewingWritable, queued.isEmpty, !playingQueued,
+              ended.status == .ended, ended.endReason == .eof,
+              let episodeSource, ended.source?.location == episodeSource.stream else { return }
+        episodeRequest += 1
+        send(["action": "following", "id": episodeSource.item.id]) {
+            [weak self, epoch = account, current = episodeRequest] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current == episodeRequest, !privateSession, queued.isEmpty, !playingQueued,
+                  let episode = reply.items?.first, episode.nextEpisode == true else { return }
+            nextEpisode = episode
+            if !viewingHistory.contains(where: { $0.id == episode.id }) {
+                viewingHistory.append(episode)
+                viewingChanged?()
+            }
+        }
+    }
+
+    func skipNextEpisode() {
+        episodeRequest += 1
+        nextEpisode = nil
+    }
+
+    func playNextEpisode(ready: @escaping (MediaSource, Double) -> Void) {
+        guard let nextEpisode, !privateSession, !busy else { return }
+        selectViewing(nextEpisode)
+        play(nextEpisode, ready: ready)
+    }
+}

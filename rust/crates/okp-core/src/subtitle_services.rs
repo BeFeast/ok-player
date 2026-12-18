@@ -1,0 +1,1560 @@
+//! Explicit subtitle imports for a local movie or Jellyfin Direct Play.
+//! A window holds a validated preview or a single-use upload plan.
+//! Credentials and audio never enter replies.
+use crate::{
+    jellyfin, nfo_metadata,
+    scribe_subtitles::{
+        self, ScribeSubtitleConfig, ScribeSubtitleContext, ScribeSubtitleRequest,
+        ScribeSubtitleState,
+    },
+    srt, subtitle_providers, time_code,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use ureq::http::{HeaderValue, Uri};
+
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const INVALID: &str = "Check the subtitle request and try again.";
+const MEDIA: &str = "Open a local media file first.";
+const PROTECTED: &str = "Online subtitle services are unavailable in a private session.";
+const TIMING: &str = "Expected Scribe segments.json with timed text in seconds.";
+const NO_CUES: &str = "No readable timed subtitles were found.";
+const SERVER: &str = "Enter the HTTPS origin of your Scribe server, without a path or credentials.";
+const BAD_REPLY: &str = "Unexpected Scribe response. Check your server address.";
+const TOO_LARGE: &str = "The subtitle file exceeds 8 MiB.";
+const SAVE_FAILED: &str =
+    "Could not save subtitles beside the media. Check folder permissions and available space.";
+const PREVIEW_FIRST: &str = "Preview the subtitles for this movie first.";
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
+struct Request {
+    #[serde(default, deserialize_with = "present")]
+    media: Option<PathBuf>,
+    #[serde(default, deserialize_with = "present")]
+    jellyfin: Option<bool>,
+    private: bool,
+    trusted_ip: Option<std::net::Ipv4Addr>,
+    #[serde(flatten)]
+    action: Action,
+}
+
+// An omitted source field is distinct from an explicitly supplied null.
+fn present<'de, D, T>(value: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Suggest,
+    Find {
+        title: String,
+        language: String,
+        #[serde(default)]
+        use_movie_id: bool,
+        key: Option<String>,
+    },
+    Download {
+        id: String,
+    },
+    Extract,
+    Discard,
+    Local {
+        path: PathBuf,
+        #[serde(default)]
+        offset: f64,
+    },
+    Fetch {
+        server: String,
+        token: String,
+        reference: String,
+        #[serde(default)]
+        offset: f64,
+    },
+    Prepare {
+        server: String,
+        token: String,
+        start: String,
+        end: String,
+        duration: f64,
+    },
+    Upload {
+        server: String,
+        token: String,
+        audio: PathBuf,
+    },
+    Job {
+        server: String,
+        token: String,
+        id: u64,
+    },
+    Save,
+}
+
+type Lookup = fn(&str, &str, Option<&str>, Option<&str>) -> Result<Value>;
+
+struct Providers {
+    search: Lookup,
+    fetch: fn(&str) -> Result<String>,
+}
+
+impl Default for Providers {
+    fn default() -> Self {
+        Self {
+            search: subtitle_providers::search,
+            fetch: subtitle_providers::fetch,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SubtitleServices {
+    providers: Providers,
+    preview: Option<Preview>,
+    upload: Option<UploadPlan>,
+    stream: Option<String>,
+    releases: Vec<Release>,
+}
+struct Release {
+    id: String,
+    target: Option<PathBuf>,
+    language: String,
+    provider: Provider,
+}
+enum Provider {
+    Jellyfin(String),
+    External(String),
+}
+
+struct UploadPlan {
+    media: Option<PathBuf>,
+    origin: String,
+    ip: Option<std::net::Ipv4Addr>,
+    start: f64,
+    end: f64,
+    audio: Option<tempfile::TempPath>,
+}
+
+struct Preview {
+    target: PreviewTarget,
+    contents: String,
+    scribe: bool,
+}
+
+enum PreviewTarget {
+    SidecarFor(PathBuf),
+    OnlineSidecarFor(PathBuf),
+    ExistingSrt(PathBuf),
+    Playback(String),
+}
+
+impl SubtitleServices {
+    pub fn for_stream(uri: &str) -> Self {
+        Self {
+            stream: Some(uri.to_owned()),
+            ..Self::default()
+        }
+    }
+    fn find(
+        &mut self,
+        media: Option<PathBuf>,
+        title: &str,
+        language: &str,
+        use_movie_id: bool,
+        key: Option<&str>,
+    ) -> Result<Value> {
+        self.releases.clear();
+        let stream = self.stream.as_deref().filter(|_| use_movie_id);
+        // Do not fall back to a title search for a closed Direct Play stream.
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|s| jellyfin::subtitles(s, None).is_none())
+        {
+            return Err("Playback changed. Reopen Get Subtitles.");
+        }
+        let mut results = Vec::new();
+        let mut notices = Vec::new();
+        let mut add = |mut v: Value, provider: Provider| {
+            let id = uuid::Uuid::new_v4().to_string();
+            let lang = v["language"].as_str().unwrap_or("und").to_owned();
+            self.releases.push(Release {
+                id: id.clone(),
+                target: media.clone(),
+                language: lang,
+                provider,
+            });
+            v["id"] = id.into();
+            results.push(v);
+        };
+        let (plugins, public) = std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                stream
+                    .filter(|_| language != "all")
+                    .map(|s| jellyfin::subtitle_lookup::search(s, language))
+            });
+            let imdb = stream.and_then(jellyfin::subtitle_lookup::imdb);
+            let public = if stream.is_some_and(|s| jellyfin::subtitles(s, None).is_none()) {
+                Err("Playback changed. Reopen Get Subtitles.")
+            } else {
+                (self.providers.search)(title, language, imdb.as_deref(), key)
+            };
+            (
+                server
+                    .join()
+                    .unwrap_or(Some(Err("Could not check Jellyfin providers."))),
+                public,
+            )
+        });
+        match plugins {
+            Some(Ok(rows)) => {
+                for (key, row) in rows {
+                    add(row, Provider::Jellyfin(key))
+                }
+            }
+            Some(Err(reason)) => notices.push(reason.to_owned()),
+            None => {}
+        }
+        match public {
+            Ok(reply) => {
+                if let Some(rows) = reply["results"].as_array() {
+                    for row in rows {
+                        if let Some(id) = row["id"].as_str() {
+                            add(row.clone(), Provider::External(id.to_owned()));
+                        }
+                    }
+                }
+                if let Some(reason) = reply["notice"].as_str() {
+                    notices.push(reason.to_owned())
+                }
+            }
+            Err(reason) => notices.push(reason.to_owned()),
+        }
+        Ok(json!({"results":results,"notice":notices.join(" ")}))
+    }
+
+    /// Serialize requests per window, off the UI thread. Do not log either side.
+    pub fn request(&mut self, request: &[u8]) -> Value {
+        let Ok(request) = serde_json::from_slice(request) else {
+            // Invalid messages must not leave an earlier confirmation armed.
+            self.upload = None;
+            self.preview = None;
+            self.releases.clear();
+            return json!({"error":INVALID});
+        };
+        self.dispatch(request)
+            .unwrap_or_else(|message| json!({"error":message}))
+    }
+
+    fn dispatch(
+        &mut self,
+        Request {
+            media,
+            jellyfin,
+            private,
+            trusted_ip,
+            action,
+        }: Request,
+    ) -> Result<Value> {
+        let pending = self.upload.take();
+        if private {
+            self.releases.clear();
+        }
+        // Cancellation must also clean up the extracted M4A if the movie was
+        // closed, moved or deleted while the confirmation was on screen.
+        if matches!(action, Action::Discard) {
+            self.preview = None;
+            return Ok(json!({}));
+        }
+        // Only the shell knows the active Direct Play handoff. It never enters a request.
+        let media = match (media, jellyfin) {
+            (Some(path), None) if path.is_absolute() && path.is_file() => Some(path),
+            (Some(_), None) => return Err(MEDIA),
+            (None, Some(true)) => None,
+            _ => return Err(INVALID),
+        };
+        if self.stream.is_some() && media.is_some() {
+            return Err(INVALID);
+        }
+        if matches!(action, Action::Save) {
+            let preview = self.preview.as_ref().ok_or(PREVIEW_FIRST)?;
+            if private
+                && matches!(
+                    preview.target,
+                    PreviewTarget::Playback(_) | PreviewTarget::OnlineSidecarFor(_)
+                )
+            {
+                self.preview = None;
+                return Err(PROTECTED);
+            }
+            if let (PreviewTarget::Playback(language), None) = (&preview.target, media.as_ref()) {
+                let response = json!({"srt":preview.contents,"language":language});
+                self.preview = None;
+                return Ok(response);
+            }
+            let path = preview.save(media.as_deref())?;
+            self.preview = None;
+            return Ok(json!({"path": path}));
+        }
+        self.preview = None;
+        let preview = match (media, action) {
+            (media, Action::Local { path, offset }) => Preview::local(media, path, offset)?,
+            (Some(media), Action::Suggest) => return Ok(json!({"title":suggestion(&media)})),
+            (
+                media,
+                Action::Find {
+                    title,
+                    language,
+                    use_movie_id,
+                    key,
+                },
+            ) => {
+                if private {
+                    return Err(PROTECTED);
+                }
+                return self.find(media, &title, &language, use_movie_id, key.as_deref());
+            }
+            (media, Action::Download { id }) => {
+                if private {
+                    return Err(PROTECTED);
+                }
+                if self
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| jellyfin::subtitles(s, None).is_none())
+                {
+                    self.releases.clear();
+                    return Err("Playback changed. Reopen Get Subtitles.");
+                }
+                let release = self
+                    .releases
+                    .iter()
+                    .find(|r| r.id == id && r.target == media)
+                    .ok_or("Search again for the current movie.")?;
+                let contents = match &release.provider {
+                    Provider::Jellyfin(id) => jellyfin::subtitle_lookup::fetch(
+                        self.stream.as_deref().ok_or(INVALID)?,
+                        id,
+                    )?,
+                    Provider::External(id) => (self.providers.fetch)(id)?,
+                };
+                Preview {
+                    target: media.map_or_else(
+                        || PreviewTarget::Playback(release.language.clone()),
+                        PreviewTarget::OnlineSidecarFor,
+                    ),
+                    contents,
+                    scribe: false,
+                }
+            }
+            (
+                media,
+                Action::Fetch {
+                    server,
+                    token,
+                    reference,
+                    offset,
+                },
+            ) => {
+                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                let id = transcript_id(&client.base, &reference)?;
+                let bytes = client.get(&format!("/transcripts/{id}/segments.json"))?;
+                Preview {
+                    target: media.map_or_else(
+                        || PreviewTarget::Playback("und".into()),
+                        PreviewTarget::OnlineSidecarFor,
+                    ),
+                    contents: convert(&bytes, Some(id), offset)?,
+                    scribe: true,
+                }
+            }
+            (
+                media,
+                Action::Prepare {
+                    server,
+                    token,
+                    start,
+                    end,
+                    duration,
+                },
+            ) => {
+                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                if media.is_none()
+                    && !self
+                        .stream
+                        .as_deref()
+                        .is_some_and(jellyfin::has_subtitle_audio)
+                {
+                    return Err(
+                        "Open the main Jellyfin edition with download access to use Scribe.",
+                    );
+                }
+                let (start, end) = interval(&start, &end, duration)?;
+                self.upload = Some(UploadPlan {
+                    media,
+                    origin: client.base.clone(),
+                    ip: trusted_ip,
+                    start,
+                    end,
+                    audio: None,
+                });
+                return Ok(json!({"origin":client.base,"start":start,"end":end}));
+            }
+            (None, Action::Extract) => {
+                if private {
+                    return Err(PROTECTED);
+                }
+                let mut plan = pending
+                    .filter(|p| p.media.is_none() && p.audio.is_none())
+                    .ok_or(INVALID)?;
+                let stream = self.stream.as_deref().ok_or(INVALID)?;
+                plan.audio = Some(jellyfin::subtitle_audio(stream, plan.start, plan.end)?);
+                self.upload = Some(plan);
+                return Ok(json!({"ready":true}));
+            }
+            (
+                media,
+                Action::Upload {
+                    server,
+                    token,
+                    audio,
+                },
+            ) => {
+                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                const REVIEW: &str = "Review the audio and Scribe destination before sending.";
+                let plan = pending
+                    .filter(|p| p.media == media && p.origin == client.base && p.ip == trusted_ip)
+                    .ok_or(REVIEW)?;
+                let file = match (&media, &plan.audio) {
+                    (Some(movie), None) if movie != &audio => audio.as_path(),
+                    (None, Some(temp))
+                        if audio.as_os_str().is_empty()
+                            && self
+                                .stream
+                                .as_deref()
+                                .is_some_and(jellyfin::has_subtitle_audio) =>
+                    {
+                        temp.as_ref()
+                    }
+                    _ => return Err(REVIEW),
+                };
+                return job_reply(&client.upload(file)?, None);
+            }
+            (media, Action::Job { server, token, id }) => {
+                let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
+                if id == 0 {
+                    return Err(INVALID);
+                }
+                return job_reply(&client.get(&format!("/jobs/{id}"))?, Some(id));
+            }
+            _ => return Err(INVALID),
+        };
+        let reply = preview.describe()?;
+        self.preview = Some(preview);
+        Ok(reply)
+    }
+}
+
+fn interval(start: &str, end: &str, duration: f64) -> Result<(f64, f64)> {
+    const MESSAGE: &str = "Choose a range within the movie, from one second to four hours.";
+    let start = time_code::parse(Some(start)).ok_or(MESSAGE)?;
+    let end = time_code::parse(Some(end)).ok_or(MESSAGE)?;
+    if !duration.is_finite() || end > duration || !(1.0..=14_400.0).contains(&(end - start)) {
+        return Err(MESSAGE);
+    }
+    Ok((start, end))
+}
+
+fn read_local(path: &Path) -> Result<Vec<u8>> {
+    const FAILED: &str = "Could not read the selected subtitle file.";
+    if !path.is_absolute() || !path.is_file() {
+        return Err(FAILED);
+    }
+    bounded(File::open(path).map_err(|_| FAILED)?, FAILED)
+}
+
+fn bounded(reader: impl Read, failed: &'static str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failed)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(TOO_LARGE);
+    }
+    Ok(bytes)
+}
+
+fn suggestion(media: &Path) -> String {
+    if let Some(meta) = nfo_metadata::read_sidecar(media) {
+        return match meta.year {
+            Some(year) => format!("{} {year}", meta.title),
+            None => meta.title,
+        };
+    }
+    let stem = media
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(['.', '_'], " ");
+    let mut words = Vec::new();
+    for word in stem.split_whitespace() {
+        if matches!(
+            word.to_ascii_lowercase().as_str(),
+            "480p"
+                | "720p"
+                | "1080p"
+                | "2160p"
+                | "4k"
+                | "web-dl"
+                | "bluray"
+                | "webrip"
+                | "x264"
+                | "x265"
+        ) {
+            break;
+        }
+        words.push(word);
+    }
+    words.join(" ")
+}
+
+#[derive(Deserialize)]
+struct Transcript {
+    transcript_id: u64,
+    segments: Vec<Segment>,
+}
+
+#[derive(Deserialize)]
+struct Segment {
+    start: f64,
+    end: f64,
+    text: String,
+    speaker: Option<String>,
+}
+
+fn stamp(seconds: f64) -> String {
+    let ms = (seconds * 1000.0).round() as u64;
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+fn convert(bytes: &[u8], expected: Option<u64>, offset: f64) -> Result<String> {
+    use std::fmt::Write;
+    let transcript: Transcript =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .map_err(|_| TIMING)?;
+    if transcript.transcript_id == 0
+        || expected.is_some_and(|id| id != transcript.transcript_id)
+        || !offset.is_finite()
+        || offset < 0.0
+    {
+        return Err(TIMING);
+    }
+    let mut output = String::new();
+    let mut count = 0;
+    let mut previous = 0.0;
+    // Keep paragraph timings. A sentence break does not tell us when the next word was spoken.
+    for segment in transcript.segments {
+        let start = segment.start + offset;
+        let end = segment.end + offset;
+        if segment.start < 0.0
+            || start < previous
+            || end >= 359_999.999_5
+            || (end * 1000.0).round() <= (start * 1000.0).round()
+        {
+            return Err("Scribe returned invalid or unordered timestamps.");
+        }
+        previous = start;
+        let text = plain(&segment.text);
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = plain(segment.speaker.as_deref().unwrap_or_default());
+        let label = if speaker.is_empty() {
+            String::new()
+        } else {
+            format!("{speaker}: ")
+        };
+        count += 1;
+        let _ = writeln!(
+            output,
+            "{count}\n{} --> {}\n{label}{text}\n",
+            stamp(start),
+            stamp(end)
+        );
+        if output.len() as u64 > MAX_BYTES {
+            return Err(TOO_LARGE);
+        }
+    }
+    if count == 0 {
+        return Err(NO_CUES);
+    }
+    Ok(output)
+}
+
+// Flatten embedded cue separators and neutralize markup in service-supplied plain text.
+fn plain(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('<', "‹")
+        .replace('>', "›")
+        .replace('{', "｛")
+        .replace('}', "｝")
+}
+
+impl Preview {
+    fn local(media: Option<PathBuf>, path: PathBuf, offset: f64) -> Result<Self> {
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        match (extension.as_deref(), media) {
+            (Some("srt"), movie) => Ok(Self {
+                contents: String::from_utf8(read_local(&path)?)
+                    .map_err(|_| "Choose an SRT file encoded as UTF-8.")?,
+                target: movie.map_or(PreviewTarget::ExistingSrt(path), PreviewTarget::SidecarFor),
+                scribe: false,
+            }),
+            (Some("json"), Some(movie)) => Ok(Self {
+                contents: convert(&read_local(&path)?, None, offset)?,
+                target: PreviewTarget::SidecarFor(movie),
+                scribe: true,
+            }),
+            (_, None) => Err("Choose a UTF-8 SRT file for Jellyfin playback."),
+            _ => Err("Choose a Scribe JSON export or an SRT file."),
+        }
+    }
+
+    fn describe(&self) -> Result<Value> {
+        if self.contents.contains('\0') || self.contents.lines().any(|line| line.len() > 32_768) {
+            return Err("Choose an uncompressed UTF-8 subtitle file with normal line lengths.");
+        }
+        let cues = srt::parse(Some(&self.contents));
+        if cues.is_empty() || cues.iter().any(|cue| cue.end_seconds <= cue.start_seconds) {
+            return Err(NO_CUES);
+        }
+        let rows: Vec<_> = cues
+            .iter()
+            .take(5)
+            .map(|cue| {
+                json!({
+                    "time": time_code::format_clock(cue.start_seconds),
+                    "text":cue.text.chars().take(300).collect::<String>(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "count":cues.len(), "rows":rows, "scribe":self.scribe,
+            "paragraphs":self.scribe && cues.iter().any(|cue| cue.end_seconds - cue.start_seconds > 10.0 || cue.text.chars().count() > 120),
+        }))
+    }
+
+    fn save(&self, media: Option<&Path>) -> Result<PathBuf> {
+        let movie = match (&self.target, media) {
+            (PreviewTarget::ExistingSrt(path), None) => {
+                if read_local(path)? != self.contents.as_bytes() {
+                    return Err(
+                        "The SRT changed after preview. Choose it again to review the new text.",
+                    );
+                }
+                return Ok(path.clone());
+            }
+            (
+                PreviewTarget::SidecarFor(movie) | PreviewTarget::OnlineSidecarFor(movie),
+                Some(current),
+            ) if movie == current => movie,
+            _ => return Err(PREVIEW_FIRST),
+        };
+        let path = if self.scribe {
+            scribe_subtitles::generated_srt_sidecar_path(movie).ok_or(MEDIA)?
+        } else {
+            movie.with_extension("srt")
+        };
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or(MEDIA)?)
+            .map_err(|_| SAVE_FAILED)?;
+        file.write_all(self.contents.as_bytes())
+            .map_err(|_| SAVE_FAILED)?;
+        file.as_file().sync_all().map_err(|_| SAVE_FAILED)?;
+        // Test and claim the name in one operation, including when it is a symlink.
+        for n in 1..=100 {
+            let candidate = if n == 1 {
+                path.clone()
+            } else {
+                path.with_extension(format!("{n}.srt"))
+            };
+            match file.persist_noclobber(&candidate) {
+                Ok(_) => return Ok(candidate),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    file = error.file
+                }
+                Err(_) => return Err(SAVE_FAILED),
+            }
+        }
+        Err("Too many subtitle copies already exist beside this movie.")
+    }
+}
+
+/// Interpret a link only as an ID on the explicitly configured origin. Never
+/// fetch a pasted URL, follow a share link, or send a bearer token to a redirect.
+fn transcript_id(base: &str, reference: &str) -> Result<u64> {
+    let reference = reference.trim().trim_end_matches('/');
+    let id = if let Some(path) = reference.strip_prefix(base) {
+        path.strip_prefix("/#/transcript/")
+            .or_else(|| path.strip_prefix("/transcripts/"))
+            .map(|value| value.strip_suffix("/segments.json").unwrap_or(value))
+            .unwrap_or_default()
+    } else {
+        reference
+    };
+    id.parse()
+        .ok()
+        .filter(|value: &u64| *value > 0 && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or("Enter a transcript ID or a transcript link from this Scribe server.")
+}
+
+struct Scribe {
+    base: String,
+    auth: Option<HeaderValue>,
+    lan: Option<crate::jellyfin::lan::LanResolver>,
+}
+
+impl Scribe {
+    fn new(
+        media: Option<&Path>,
+        private: bool,
+        server: &str,
+        token: &str,
+        trusted_ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<Self> {
+        if private {
+            return Err(PROTECTED);
+        }
+        let base = server.trim().trim_end_matches('/');
+        let uri = base.parse::<Uri>().map_err(|_| SERVER)?;
+        let authority = uri.authority().ok_or(SERVER)?;
+        let host = authority.host();
+        if uri.scheme_str() != Some("https")
+            || host.is_empty()
+            || base.contains(['\\', '@', '?', '#', '%'])
+            || uri.path() != "/"
+            || (authority.as_str() != host && authority.port_u16().is_none_or(|port| port == 0))
+        {
+            return Err(SERVER);
+        }
+        // Only local files have a sidecar destination. A Direct Play stream
+        // never enters the sidecar state machine or the Scribe request.
+        let base = if let Some(media) = media {
+            let mut state = ScribeSubtitleState::new(ScribeSubtitleConfig::supported(base));
+            state
+                .begin(ScribeSubtitleContext {
+                    private_session: private,
+                    request: ScribeSubtitleRequest::for_media_path(media),
+                })
+                .map_err(|error| error.message())?;
+            state.network_endpoint(private).ok_or(PROTECTED)?.to_owned()
+        } else {
+            base.to_owned()
+        };
+        let token = token.trim();
+        if let Some(ip) = trusted_ip {
+            if !token.is_empty() {
+                return Err("Choose either trusted network access or a Scribe token.");
+            }
+            let lan = crate::jellyfin::lan::LanResolver::pinned(&uri, ip)
+                .ok_or("Check the private network address for this Scribe server.")?;
+            return Ok(Self {
+                base,
+                auth: None,
+                lan: Some(lan),
+            });
+        }
+        const TOKEN: &str = "Enter a Scribe access token for this server.";
+        if token.is_empty() || token.len() > 16_384 || !token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(TOKEN);
+        }
+        let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| TOKEN)?;
+        auth.set_sensitive(true);
+        Ok(Self {
+            base,
+            auth: Some(auth),
+            lan: None,
+        })
+    }
+
+    // Preparation is offline. Check network trust immediately before each
+    // operation, including after audio extraction, using the very same agent.
+    fn agent(&self, timeout: u64) -> Result<ureq::Agent> {
+        let config = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(timeout)))
+            .timeout_connect(Some(Duration::from_secs(8)));
+        let Some(lan) = &self.lan else {
+            return Ok(ureq::Agent::new_with_config(config.build()));
+        };
+        // A proxy would resolve the hostname itself and could pick a public
+        // route. This agent is exclusively for the configured private socket.
+        let agent = ureq::Agent::with_parts(
+            config.proxy(None).build(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            lan.clone(),
+        );
+        let response = agent
+            .get(format!("{}/api/auth/me", self.base))
+            .header("Accept", "application/json")
+            .config()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .call()
+            .map_err(|_| "Could not reach Scribe on the trusted network.")?;
+        verify_lan_identity(response)?;
+        Ok(agent)
+    }
+
+    fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let mut request = self
+            .agent(25)?
+            .get(format!("{}{path}", self.base))
+            .header("Accept", "application/json");
+        if let Some(auth) = &self.auth {
+            request = request.header("Authorization", auth.clone());
+        }
+        Self::read(request.call())
+    }
+
+    fn upload(&self, audio: &Path) -> Result<Vec<u8>> {
+        const AUDIO: &str = "Could not read the extracted audio. Select a shorter interval.";
+        if !audio.is_absolute()
+            || !audio.is_file()
+            || audio.extension().is_none_or(|ext| ext != "m4a")
+        {
+            return Err(AUDIO);
+        }
+        let file = File::open(audio).map_err(|_| AUDIO)?;
+        let length = file.metadata().map_err(|_| AUDIO)?.len();
+        if !(1..=256 * 1024 * 1024).contains(&length) {
+            return Err(AUDIO);
+        }
+        let boundary = format!("okp-{}", uuid::Uuid::new_v4().simple());
+        let (head, tail) = multipart(&boundary);
+        let total = length + (head.len() + tail.len()) as u64;
+        let mut body = io::Cursor::new(head)
+            .chain(file.take(length))
+            .chain(io::Cursor::new(tail));
+        let mut request = self
+            .agent(300)?
+            .post(format!("{}/jobs/upload", self.base))
+            .header("Accept", "application/json")
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("Content-Length", total.to_string());
+        if let Some(auth) = &self.auth {
+            request = request.header("Authorization", auth.clone());
+        }
+        Self::read(request.send(ureq::SendBody::from_reader(&mut body)))
+    }
+
+    fn read(
+        reply: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Vec<u8>> {
+        let reply =
+            reply.map_err(|_| "Could not reach Scribe. Check the server and connection.")?;
+        match reply.status().as_u16() {
+            200 | 201 => bounded(reply.into_body().into_reader(), BAD_REPLY),
+            300..=399 => Err("Use the final Scribe server address. Redirects are disabled."),
+            401 | 403 => Err("Scribe denied access. Check the token and transcript owner."),
+            404 => Err(
+                "No matching job or timed transcript. Some Scribe transcripts have no timestamps.",
+            ),
+            413 => Err("The audio exceeded the Scribe upload limit. Choose a shorter interval."),
+            422 => Err("Scribe could not process this request."),
+            429 => Err("Scribe request limit reached. Try again later."),
+            503 => Err("Scribe is unavailable or audio storage is disabled."),
+            _ => Err(BAD_REPLY),
+        }
+    }
+}
+
+fn verify_lan_identity(response: ureq::http::Response<ureq::Body>) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Identity {
+        authenticated: bool,
+        kind: String,
+    }
+    const DENIED: &str =
+        "Scribe did not confirm trusted network access. Check your network or use a token.";
+    if response.status() != 200 {
+        return Err(DENIED);
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(16_385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DENIED)?;
+    if bytes.len() <= 16_384
+        && serde_json::from_slice::<Identity>(&bytes)
+            .is_ok_and(|me| me.authenticated && me.kind == "trusted-lan")
+    {
+        Ok(())
+    } else {
+        Err(DENIED)
+    }
+}
+
+fn multipart(boundary: &str) -> (String, String) {
+    let mut head = String::new();
+    for field in ["summarize", "notify"] {
+        head.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\nfalse\r\n"
+        ));
+    }
+    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n"));
+    (head, format!("\r\n--{boundary}--\r\n"))
+}
+
+fn job_reply(bytes: &[u8], expected: Option<u64>) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Brief {
+        id: u64,
+    }
+    #[derive(Deserialize)]
+    struct Job {
+        job_id: u64,
+        status: String,
+        transcript: Option<Brief>,
+    }
+    let job: Job = serde_json::from_slice(bytes).map_err(|_| BAD_REPLY)?;
+    if job.job_id == 0
+        || expected.is_some_and(|id| id != job.job_id)
+        || !matches!(
+            job.status.as_str(),
+            "queued"
+                | "downloading"
+                | "transcribing"
+                | "summarizing"
+                | "archiving"
+                | "done"
+                | "failed"
+        )
+    {
+        return Err(BAD_REPLY);
+    }
+    // GET /jobs may include a previous transcript for the same content
+    // while the new upload is still queued or being transcribed.
+    let transcript = job
+        .transcript
+        .filter(|_| matches!(job.status.as_str(), "archiving" | "done"))
+        .map(|t| t.id)
+        .filter(|id| *id > 0);
+    Ok(json!({"job":job.job_id, "status":job.status, "transcript":transcript}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const EXPORT: &str = r#"{
+        "transcript_id": 41, "transcribe_provider": null, "speaker_count": 1,
+        "segments": [
+            {"start":0.01,"end":1.8,"text":"Hello\n\nworld","speaker":"A"},
+            {"start":2.0,"end":24.425,"text":"שלום 123","speaker":null}
+        ]
+    }"#;
+
+    fn movie() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("Film.S02E04.1080p.mp4");
+        fs::write(&media, []).unwrap();
+        (root, media)
+    }
+
+    fn call(client: &mut SubtitleServices, media: &Path, mut action: Value) -> Value {
+        action["media"] = json!(media);
+        if action.get("private").is_none() {
+            action["private"] = json!(false);
+        }
+        client.request(action.to_string().as_bytes())
+    }
+
+    fn jellyfin(client: &mut SubtitleServices, mut action: Value) -> Value {
+        action["jellyfin"] = json!(true);
+        if action.get("private").is_none() {
+            action["private"] = json!(false);
+        }
+        client.request(action.to_string().as_bytes())
+    }
+
+    const SAMPLE: &str = "1\n00:00:01,000 --> 00:00:02,500\nHello\n";
+
+    fn stub() -> SubtitleServices {
+        SubtitleServices {
+            providers: Providers {
+                search: |title, language, imdb, key| {
+                    assert_eq!(title, "One & Two");
+                    assert_eq!(language, "rus");
+                    assert!(imdb.is_none());
+                    assert_eq!(key, Some("session-only"));
+                    Ok(json!({
+                        "results":[{"id":"internal-id","title":"Example","language":"rus","provider":"Example"}],
+                        "notice":"Second provider unavailable."
+                    }))
+                },
+                fetch: |id| {
+                    assert_eq!(id, "internal-id");
+                    Ok(SAMPLE.to_owned())
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    fn find() -> Value {
+        json!({"action":"find","title":"One & Two","language":"rus","key":"session-only"})
+    }
+
+    #[test]
+    fn edited_lookup_returns_opaque_results_and_playback_only_preview_once() {
+        let mut client = stub();
+        let result = jellyfin(&mut client, find());
+        assert_eq!(result["notice"], "Second provider unavailable.");
+        assert_eq!(result["results"][0]["provider"], "Example");
+        assert!(!result.to_string().contains("session-only"));
+        assert!(!result.to_string().contains("internal-id"));
+        let id = &result["results"][0]["id"];
+        let preview = jellyfin(&mut client, json!({"action":"download","id":id}));
+        assert_eq!(preview["rows"][0]["text"], "Hello");
+        assert!(preview.get("path").is_none() && preview.get("srt").is_none());
+        assert_eq!(
+            jellyfin(&mut client, json!({"action":"save"})),
+            json!({"srt":SAMPLE,"language":"rus"})
+        );
+        assert_eq!(
+            jellyfin(&mut client, json!({"action":"save"}))["error"],
+            PREVIEW_FIRST
+        );
+    }
+
+    #[test]
+    fn stale_results_do_not_cross_windows_searches_or_movies() {
+        let (root, movie) = movie();
+        let other = root.path().join("Other.mp4");
+        fs::write(&other, []).unwrap();
+        let mut client = stub();
+        let hits = call(&mut client, &movie, find());
+        let fetch = json!({"action":"download","id":hits["results"][0]["id"]});
+        let stale = "Search again for the current movie.";
+        assert_eq!(call(&mut stub(), &movie, fetch.clone())["error"], stale);
+        assert_eq!(call(&mut client, &other, fetch.clone())["error"], stale);
+        assert_eq!(jellyfin(&mut client, fetch.clone())["error"], stale);
+        let next = call(&mut client, &movie, find());
+        assert_eq!(call(&mut client, &movie, fetch)["error"], stale);
+        let current = json!({"action":"download","id":next["results"][0]["id"]});
+        assert_eq!(call(&mut client, &movie, current)["count"], 1);
+        let path = movie.with_extension("srt");
+        assert!(!path.exists());
+        assert_eq!(
+            call(&mut client, &movie, json!({"action":"save"}))["path"],
+            json!(path)
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), SAMPLE);
+    }
+
+    #[test]
+    fn private_sessions_block_network_and_invalidate_downloads_and_previews() {
+        let mut client = stub();
+        let result = jellyfin(&mut client, find());
+        let id = &result["results"][0]["id"];
+        let download = json!({"action":"download","id":id});
+        let mut private = download.clone();
+        private["private"] = true.into();
+        assert_eq!(jellyfin(&mut client, private)["error"], PROTECTED);
+        assert!(jellyfin(&mut client, download)["error"].is_string());
+        let mut private = find();
+        private["private"] = true.into();
+        assert_eq!(jellyfin(&mut client, private)["error"], PROTECTED);
+        assert_eq!(
+            jellyfin(&mut client, json!({"action":"extract","private":true}))["error"],
+            PROTECTED
+        );
+
+        let (_root, media) = movie();
+        let hits = call(&mut client, &media, find());
+        let download = json!({"action":"download","id":hits["results"][0]["id"]});
+        assert_eq!(call(&mut client, &media, download)["count"], 1);
+        assert_eq!(
+            call(&mut client, &media, json!({"action":"save","private":true}))["error"],
+            PROTECTED
+        );
+        assert_eq!(
+            call(&mut client, &media, json!({"action":"save"}))["error"],
+            PREVIEW_FIRST
+        );
+        assert!(!media.with_extension("srt").exists());
+    }
+
+    #[test]
+    fn expired_stream_does_not_fall_back_to_sharing_its_title() {
+        let mut client = SubtitleServices::for_stream("expired");
+        client.providers.search = |_, _, _, _| panic!("must not share a stale title");
+        let mut request = find();
+        request["use_movie_id"] = true.into();
+        assert_eq!(
+            jellyfin(&mut client, request)["error"],
+            "Playback changed. Reopen Get Subtitles."
+        );
+    }
+
+    #[test]
+    fn malformed_or_cancelled_upload_removes_audio_and_invalidates_preview() {
+        for cancel in [true, false] {
+            let mut client = stub();
+            let hits = jellyfin(&mut client, find());
+            let download = json!({"action":"download","id":hits["results"][0]["id"]});
+            assert_eq!(jellyfin(&mut client, download)["count"], 1);
+            let audio = tempfile::Builder::new()
+                .suffix(".m4a")
+                .tempfile()
+                .unwrap()
+                .into_temp_path();
+            let path = audio.to_path_buf();
+            client.upload = Some(UploadPlan {
+                media: None,
+                origin: "https://example.invalid".into(),
+                ip: None,
+                start: 1.0,
+                end: 3.0,
+                audio: Some(audio),
+            });
+            assert!(path.exists());
+            if cancel {
+                assert_eq!(
+                    jellyfin(&mut client, json!({"action":"discard"})),
+                    json!({})
+                );
+            } else {
+                assert_eq!(client.request(b"invalid")["error"], INVALID);
+            }
+            assert!(!path.exists());
+            assert_eq!(
+                jellyfin(&mut client, json!({"action":"extract"}))["error"],
+                INVALID
+            );
+            assert_eq!(
+                jellyfin(&mut client, json!({"action":"save"}))["error"],
+                PREVIEW_FIRST
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_sources_and_unexpected_actions_are_rejected_before_lookup() {
+        let mut client = stub();
+        client.providers.search = |_, _, _, _| panic!("unexpected lookup");
+        let (_root, media) = movie();
+        for action in [
+            json!({"action":"find", "title":"Film", "language":"eng", "media":media}),
+            json!({"action":"find", "title":"Film", "language":"eng", "media":null}),
+            json!({"action":"find", "title":"Film", "language":"eng", "url":"unexpected"}),
+            json!({"action":"suggest"}),
+            json!({"action":"prepare", "server":"https://example.invalid", "token":"fixture",
+                   "start":"0", "end":"1", "duration":10}),
+        ] {
+            assert!(jellyfin(&mut client, action)["error"].is_string());
+        }
+    }
+
+    #[test]
+    fn jellyfin_loads_the_original_srt_once_even_in_private_and_never_writes_a_sidecar() {
+        let (root, media) = movie();
+        let file = root.path().join("Downloaded.SRT");
+        let text = "\u{feff}1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Hello</i>\r\n";
+        fs::write(&file, text).unwrap();
+        let mut client = SubtitleServices::default();
+        let local = json!({"action":"local", "path":file, "private":true});
+        let save = json!({"action":"save", "private":true});
+        let preview = jellyfin(&mut client, local.clone());
+        assert_eq!(preview["rows"][0]["text"], "Hello");
+        assert_eq!(preview["scribe"], false);
+        assert!(call(&mut client, &media, save.clone())["error"].is_string());
+        assert_eq!(jellyfin(&mut client, save.clone()), json!({"path":file}));
+        assert!(jellyfin(&mut client, save.clone())["error"].is_string());
+        assert_eq!(call(&mut client, &media, local)["count"], 1);
+        assert!(jellyfin(&mut client, save)["error"].is_string());
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn jellyfin_refuses_changed_missing_or_invalid_subtitles_and_scribe_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Downloaded.srt");
+        let text = "1\n00:00:01,000 --> 00:00:02,500\nHello\n";
+        let mut client = SubtitleServices::default();
+        let local = json!({"action":"local", "path":file});
+        let save = json!({"action":"save"});
+        fs::write(&file, text).unwrap();
+        assert_eq!(jellyfin(&mut client, local.clone())["count"], 1);
+        fs::write(&file, text.replace("Hello", "Other")).unwrap();
+        assert!(jellyfin(&mut client, save.clone())["error"].is_string());
+        assert_eq!(jellyfin(&mut client, local.clone())["count"], 1);
+        fs::remove_file(&file).unwrap();
+        assert!(jellyfin(&mut client, save.clone())["error"].is_string());
+        for invalid in [b"\xff".as_slice(), b"no cues"] {
+            fs::write(&file, invalid).unwrap();
+            assert!(jellyfin(&mut client, local.clone())["error"].is_string());
+        }
+        fs::write(&file, text).unwrap();
+        assert_eq!(jellyfin(&mut client, local)["count"], 1);
+        let export = root.path().join("segments.json");
+        fs::write(&export, EXPORT).unwrap();
+        let import = json!({"action":"local", "path":export});
+        assert!(jellyfin(&mut client, import)["error"].is_string());
+        assert!(jellyfin(&mut client, save)["error"].is_string());
+    }
+
+    #[test]
+    fn scribe_keeps_speaker_rtl_and_paragraph_timing_after_clip_offset() {
+        let text = convert(EXPORT.as_bytes(), Some(41), 3599.99).unwrap();
+        assert_eq!(
+            text,
+            "1\n01:00:00,000 --> 01:00:01,790\nA: Hello world\n\n2\n01:00:01,990 --> 01:00:24,415\nשלום 123\n\n"
+        );
+        let cues = srt::parse(Some(&text));
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[1].text, "שלום 123");
+        assert_eq!(convert(EXPORT.as_bytes(), Some(99), 0.0), Err(TIMING));
+    }
+
+    #[test]
+    fn invalid_timing_and_untimed_text_do_not_produce_a_track() {
+        for value in [
+            json!({"transcript_id":7, "segments":[]}),
+            json!({"transcript_id":7, "text":"no timing"}),
+            json!({"transcript_id":7, "segments":[{"start":1.0, "end":1.0001, "text":"too short"}]}),
+            json!({"transcript_id":7, "segments":[{"start":-1, "end":2, "text":"negative"}]}),
+            json!({"transcript_id":7, "segments":[{"start":1, "end":2, "text":"  "}]}),
+            json!({"transcript_id":7, "segments":[{"start":3, "end":4, "text":"a"}, {"start":1, "end":2, "text":"b"}]}),
+        ] {
+            assert!(convert(value.to_string().as_bytes(), None, 0.0).is_err());
+        }
+        assert!(matches!(bounded(io::repeat(0), INVALID), Err(TOO_LARGE)));
+    }
+
+    #[test]
+    fn local_preview_is_bound_to_the_movie_and_never_replaces_an_existing_track() {
+        let (root, media) = movie();
+        let mut client = SubtitleServices::default();
+        let export = root.path().join("segments.json");
+        fs::write(&export, EXPORT).unwrap();
+        let path = media.with_extension("scribe.srt");
+        let reply = call(
+            &mut client,
+            &media,
+            json!({"action":"local", "path":export, "private":true}),
+        );
+        assert_eq!(reply["rows"][0]["text"], "A: Hello world");
+        assert_eq!(reply["count"], 2);
+        assert_eq!(reply["paragraphs"], true);
+        assert!(!path.exists());
+        // A name can be taken between preview and save, including by another player.
+        fs::write(&path, "existing").unwrap();
+        fs::write(&export, "changed after preview").unwrap();
+        let other = root.path().join("Other.mp4");
+        fs::write(&other, []).unwrap();
+        assert!(call(&mut client, &other, json!({"action":"save"}))["error"].is_string());
+        assert!(!other.with_extension("scribe.srt").exists());
+        let saved = call(
+            &mut client,
+            &media,
+            json!({"action":"save", "private":true}),
+        );
+        let expected = media.with_extension("scribe.2.srt");
+        assert_eq!(saved["path"], json!(expected));
+        assert_eq!(
+            fs::read_to_string(expected).unwrap(),
+            convert(EXPORT.as_bytes(), None, 0.0).unwrap()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+        assert!(call(&mut client, &media, json!({"action":"save"}))["error"].is_string());
+    }
+
+    #[test]
+    fn malformed_srt_clears_a_previous_preview_and_valid_srt_keeps_its_formatting() {
+        let (root, media) = movie();
+        let mut client = SubtitleServices::default();
+        let file = root.path().join("subtitle.SRT");
+        let text = "\u{feff}1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Text</i>\r\n";
+        fs::write(&file, text).unwrap();
+        let action = json!({"action":"local", "path": file});
+        let preview = call(&mut client, &media, action.clone());
+        assert_eq!(preview["rows"][0]["text"], "Text");
+        let saved = call(&mut client, &media, json!({"action":"save"}));
+        assert_eq!(
+            fs::read_to_string(saved["path"].as_str().unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(call(&mut client, &media, action.clone())["count"], 1);
+        fs::write(&file, "<html>sign in</html>").unwrap();
+        assert_eq!(call(&mut client, &media, action)["error"], NO_CUES);
+        assert!(call(&mut client, &media, json!({"action":"save"}))["error"].is_string());
+    }
+
+    #[test]
+    fn metadata_suggests_an_editable_query_without_contacting_a_provider() {
+        let (_root, media) = movie();
+        let mut client = SubtitleServices::default();
+        assert_eq!(suggestion(&media), "Film S02E04");
+        fs::write(
+            media.with_extension("nfo"),
+            "<movie><title>One &amp; Two</title><year>2026</year></movie>",
+        )
+        .unwrap();
+        let local = call(&mut client, &media, json!({"action":"suggest"}));
+        assert_eq!(local, json!({"title":"One & Two 2026"}));
+    }
+
+    #[test]
+    fn private_mode_blocks_every_online_entry_before_transport() {
+        let (_root, media) = movie();
+        let mut client = SubtitleServices::default();
+        for mut action in [
+            json!({"action":"find", "title":"Film", "language":"eng"}),
+            json!({"action":"download","id":"missing"}),
+            json!({"action":"fetch", "server":"", "token":"", "reference":"12"}),
+            json!({"action":"upload", "server":"", "token":"", "audio":media}),
+            json!({"action":"prepare", "server":"", "token":"", "start":"0","end":"1","duration":30}),
+            json!({"action":"job", "server":"", "token":"", "id":1}),
+        ] {
+            action["private"] = json!(true);
+            let reply = call(&mut client, &media, action);
+            assert!(reply["error"].as_str().unwrap().contains("private session"));
+        }
+    }
+
+    #[test]
+    fn links_only_supply_ids_from_the_selected_origin() {
+        let base = "https://example.invalid";
+        for reference in [
+            "41",
+            "/transcripts/41",
+            "/#/transcript/41",
+            "/transcripts/41/segments.json",
+        ] {
+            let value = if reference == "41" {
+                reference.to_owned()
+            } else {
+                format!("{base}{reference}")
+            };
+            assert_eq!(transcript_id(base, &value), Ok(41));
+        }
+        for suffix in [
+            "/share/41",
+            "/jobs/41",
+            ".invalid/transcripts/41",
+            "/transcripts/41?key=x",
+            "/transcripts/0",
+        ] {
+            assert!(transcript_id(base, &format!("{base}{suffix}")).is_err());
+        }
+        let (_root, media) = movie();
+        for server in [
+            "http://example.invalid",
+            "https://user@example.invalid",
+            "https://example.invalid/a",
+            "https://example.invalid?query",
+            "https://example.invalid#fragment",
+        ] {
+            assert!(Scribe::new(Some(&media), false, server, "fixture", None).is_err());
+        }
+        assert!(Scribe::new(Some(&media), false, base, "bad\r\nheader", None).is_err());
+        let client = Scribe::new(Some(&media), false, base, "fixture", None).unwrap();
+        assert!(client.auth.as_ref().unwrap().is_sensitive());
+        assert_eq!(client.base, base);
+    }
+
+    #[test]
+    fn scribe_response_errors_do_not_include_the_reply_body_or_follow_redirects() {
+        let reply = |status: u16| {
+            ureq::http::Response::builder()
+                .status(status)
+                .body(ureq::Body::builder().data(EXPORT.as_bytes()))
+                .unwrap()
+        };
+        let bytes = Scribe::read(Ok(reply(200))).unwrap();
+        assert_eq!(
+            convert(&bytes, Some(41), 0.0).unwrap(),
+            convert(EXPORT.as_bytes(), Some(41), 0.0).unwrap()
+        );
+        for status in [302, 307, 401, 403, 404, 413, 422, 429, 503] {
+            let message = Scribe::read(Ok(reply(status))).unwrap_err();
+            assert!(!message.contains("Hello"));
+            assert!(message.len() < 150);
+        }
+    }
+
+    #[test]
+    fn upload_requires_a_fresh_plan_for_the_selected_origin_and_movie() {
+        let (root, media) = movie();
+        let mut client = SubtitleServices::default();
+        let review = json!({"action":"prepare", "server":"https://example.invalid", "token":"fixture",
+                            "start":"1:02", "end":"1:20", "duration":180});
+        let upload = json!({"action":"upload", "server":"https://example.invalid", "token":"fixture",
+                            "audio":root.path().join("missing.m4a")});
+        let message = "Review the audio and Scribe destination before sending.";
+        assert_eq!(call(&mut client, &media, upload.clone())["error"], message);
+        assert_eq!(call(&mut client, &media, review.clone())["start"], 62.0);
+        let mut wrong = upload.clone();
+        wrong["server"] = json!("https://other.invalid");
+        assert_eq!(call(&mut client, &media, wrong)["error"], message);
+        assert_eq!(call(&mut client, &media, upload.clone())["error"], message);
+        call(&mut client, &media, review.clone());
+        let other = root.path().join("Other.mov");
+        fs::write(&other, []).unwrap();
+        assert_eq!(call(&mut client, &other, upload.clone())["error"], message);
+        call(&mut client, &media, review);
+        assert!(
+            call(&mut client, &media, upload.clone())["error"]
+                .as_str()
+                .unwrap()
+                .contains("extracted audio")
+        );
+        assert_eq!(call(&mut client, &media, upload)["error"], message);
+    }
+
+    #[test]
+    fn generation_uses_a_checked_interval_and_anonymous_audio_with_side_effects_disabled() {
+        assert_eq!(interval("1:02.5", "1:10", 90.0), Ok((62.5, 70.0)));
+        assert!(interval("5", "3", 60.0).is_err());
+        assert!(interval("0", "61", 60.0).is_err());
+        assert!(interval("0", "15000", 18000.0).is_err());
+        let (head, tail) = multipart("example");
+        let fields: Vec<_> = head.split("--example\r\n").skip(1).collect();
+        assert_eq!(
+            fields,
+            [
+                "Content-Disposition: form-data; name=\"summarize\"\r\n\r\nfalse\r\n",
+                "Content-Disposition: form-data; name=\"notify\"\r\n\r\nfalse\r\n",
+                "Content-Disposition: form-data; name=\"file\"; filename=\"audio.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n",
+            ]
+        );
+        assert_eq!(tail, "\r\n--example--\r\n");
+        let job = br#"{"job_id":3, "status":"done", "url":"ignored", "transcript":{"id":19}, "error":"ignored"}"#;
+        assert_eq!(
+            job_reply(job, Some(3)).unwrap(),
+            json!({"job":3, "status":"done", "transcript":19})
+        );
+        assert!(job_reply(job, Some(4)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod scribe_transport_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn scribe_lan_requires_a_private_socket_and_no_credentials() {
+        let origin = "https://scribe.example.invalid";
+        let route = Some(Ipv4Addr::new(192, 168, 3, 4));
+        let lan = Scribe::new(None, false, origin, "", route).unwrap();
+        assert_eq!(lan.base, origin);
+        assert!(lan.auth.is_none() && lan.lan.is_some());
+        let bearer = Scribe::new(None, false, origin, "fixture", None).unwrap();
+        assert!(bearer.auth.as_ref().unwrap().is_sensitive());
+        assert!(bearer.lan.is_none());
+        assert!(Scribe::new(None, false, origin, "", None).is_err());
+        assert!(Scribe::new(None, false, origin, "fixture", route).is_err());
+        assert!(Scribe::new(None, true, origin, "", route).is_err());
+        for invalid in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(203, 0, 113, 2),
+            Ipv4Addr::new(169, 254, 1, 2),
+        ] {
+            assert!(Scribe::new(None, false, origin, "", Some(invalid)).is_err());
+        }
+        for invalid in [
+            "http://scribe.example.invalid",
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://scribe.example.invalid/path",
+            "https://user@scribe.example.invalid",
+        ] {
+            assert!(Scribe::new(None, false, invalid, "", route).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_authenticated_lan_identity_unlocks_scribe() {
+        let check = |status: u16, body: &str| {
+            verify_lan_identity(
+                ureq::http::Response::builder()
+                    .status(status)
+                    .body(ureq::Body::builder().data(body.as_bytes()))
+                    .unwrap(),
+            )
+        };
+        let valid = r#"{"authenticated":true,"kind":"trusted-lan","role":"lan","owner_id":null}"#;
+        assert_eq!(check(200, valid), Ok(()));
+        for status in [201, 206, 301, 307, 401, 403, 500] {
+            assert!(check(status, valid).is_err());
+        }
+        for body in [
+            "<html>Sign in</html>",
+            r#"{"trusted_network":true}"#,
+            r#"{"authenticated":false,"kind":"trusted-lan"}"#,
+            r#"{"authenticated":true,"kind":"machine"}"#,
+            r#"{"authenticated":true,"kind":"clerk"}"#,
+            r#"{"authenticated":"true","kind":"trusted-lan"}"#,
+        ] {
+            assert!(check(200, body).is_err());
+        }
+        assert!(check(200, &format!("{valid}{}", " ".repeat(16_384))).is_err());
+    }
+
+    #[test]
+    fn polling_waits_for_this_upload_to_finish_transcription() {
+        for status in [
+            "queued",
+            "downloading",
+            "transcribing",
+            "summarizing",
+            "failed",
+            "archiving",
+            "done",
+        ] {
+            let job = json!({"job_id":4, "status":status, "transcript":{"id":8}});
+            let reply = job_reply(job.to_string().as_bytes(), Some(4)).unwrap();
+            if matches!(status, "archiving" | "done") {
+                assert_eq!(reply["transcript"], 8);
+            } else {
+                assert!(reply["transcript"].is_null());
+            }
+        }
+    }
+}

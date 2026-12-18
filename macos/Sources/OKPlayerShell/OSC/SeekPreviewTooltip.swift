@@ -2,7 +2,7 @@ import AppKit
 
 /// Floating over-video hover preview above the seek bar: optional decoded 160×90
 /// thumbnail (rendered at 144×81 pt matching Linux `.okp-seek-preview`), monospaced
-/// timecode, and chapter title when available. Streams without a local index degrade
+/// timecode, and chapter title when available. Streams without a preview source degrade
 /// cleanly to timecode (+ chapter) only; unknown-duration sources hide it entirely.
 final class SeekPreviewTooltip: NSView {
     static let thumbSize = NSSize(width: 144, height: 81)
@@ -10,7 +10,7 @@ final class SeekPreviewTooltip: NSView {
     let card = PalettePanel(
         fill: NSColor.fromSRGB(0x0E0F12).withAlphaComponent(0.94),
         border: NSColor.white.withAlphaComponent(0.12),
-        radius: 9
+        radius: 13
     )
     let thumbnailView = NSImageView()
     let timeLabel = NSTextField(labelWithString: "00:00")
@@ -26,12 +26,14 @@ final class SeekPreviewTooltip: NSView {
     var hasDecodedThumbnail: Bool { !thumbnailView.isHidden && thumbnailView.image != nil }
 
     init() {
-        super.init(frame: .zero)
+        // The overlay places this view manually. AppKit still lays out its
+        // constrained contents once while hidden, before the first hover.
+        super.init(frame: NSRect(x: 0, y: 0, width: 76, height: 32))
         isHidden = true
         appearance = NSAppearance(named: .darkAqua)
         wantsLayer = true
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.42
+        layer?.shadowOpacity = 0.25
         layer?.shadowRadius = 12
         layer?.shadowOffset = CGSize(width: 0, height: -4)
 
@@ -40,18 +42,18 @@ final class SeekPreviewTooltip: NSView {
 
         thumbnailView.imageScaling = .scaleAxesIndependently
         thumbnailView.wantsLayer = true
-        thumbnailView.layer?.cornerRadius = 5
+        thumbnailView.layer?.cornerRadius = 8
         thumbnailView.layer?.masksToBounds = true
         thumbnailView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         thumbnailView.isHidden = true
         thumbnailView.translatesAutoresizingMaskIntoConstraints = false
 
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         timeLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         timeLabel.alignment = .center
 
-        chapterLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        chapterLabel.textColor = NSColor.white.withAlphaComponent(0.65)
+        chapterLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        chapterLabel.textColor = NSColor.white.withAlphaComponent(0.78)
         chapterLabel.alignment = .center
         chapterLabel.lineBreakMode = .byTruncatingTail
         chapterLabel.maximumNumberOfLines = 1
@@ -94,11 +96,6 @@ final class SeekPreviewTooltip: NSView {
             return
         }
         let sourceChanged = preview.sourceGeneration != displayedSourceGeneration
-        if sourceChanged && !ignoreStaleGuardForVerification {
-            thumbnailView.image = nil
-            thumbnailView.isHidden = true
-            displayedThumbnailKey = nil
-        }
         currentPreview = preview
         displayedSourceGeneration = preview.sourceGeneration
         timeLabel.stringValue = preview.timeLabel
@@ -111,17 +108,11 @@ final class SeekPreviewTooltip: NSView {
             chapterLabel.isHidden = true
         }
 
-        if preview.capability == .localThumbnail, let image, let key = preview.thumbnailKey {
+        if let image, let key = preview.frameKey {
             thumbnailView.image = image
             thumbnailView.isHidden = false
             displayedThumbnailKey = key
-        } else if preview.capability != .localThumbnail {
-            if !ignoreStaleGuardForVerification {
-                thumbnailView.image = nil
-                thumbnailView.isHidden = true
-                displayedThumbnailKey = nil
-            }
-        } else if displayedThumbnailKey != preview.thumbnailKey && !ignoreStaleGuardForVerification {
+        } else if !ignoreStaleGuardForVerification && (sourceChanged || displayedThumbnailKey != preview.frameKey) {
             // Keep clean time-only card until the newly hovered bucket's frame arrives.
             thumbnailView.image = nil
             thumbnailView.isHidden = true
@@ -134,9 +125,7 @@ final class SeekPreviewTooltip: NSView {
     func applyDecodedFrame(_ image: NSImage, key: String, sourceGeneration: UInt64) {
         guard !isHidden, let preview = currentPreview else { return }
         if !ignoreStaleGuardForVerification {
-            guard preview.capability == .localThumbnail,
-                  preview.sourceGeneration == sourceGeneration,
-                  preview.thumbnailKey == key else { return }
+            guard preview.sourceGeneration == sourceGeneration, preview.frameKey == key else { return }
         }
         thumbnailView.image = image
         thumbnailView.isHidden = false
@@ -165,8 +154,10 @@ final class SeekPreviewTooltip: NSView {
     }
 
     func preferredSize() -> NSSize {
-        layoutSubtreeIfNeeded()
-        return fittingSize
+        // Measure the new content before applying the previous outer frame
+        // to it, particularly when a decoded preview replaces a timecode.
+        let content = stack.fittingSize
+        return NSSize(width: ceil(content.width) + 20, height: ceil(content.height) + 16)
     }
 }
 
@@ -180,7 +171,7 @@ final class AbLoopBadgeView: NSView {
     private(set) var text = ""
 
     init() {
-        super.init(frame: .zero)
+        super.init(frame: NSRect(x: 0, y: 0, width: 64, height: 24))
         isHidden = true
         appearance = NSAppearance(named: .darkAqua)
         button.isBordered = false

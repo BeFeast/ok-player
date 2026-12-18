@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use okp_core::lrc::practice::{Hints, Phrase, Practice, PracticeView, Role};
 use okp_core::lrclib::{
     DEFAULT_LRCLIB_BASE_URL, DEFAULT_LRCLIB_TIMEOUT_MS, LYRICS_LOADING_LOCAL_MESSAGE,
     LYRICS_LOADING_ONLINE_DETAIL, LYRICS_LOADING_ONLINE_MESSAGE,
@@ -106,6 +107,21 @@ impl From<LyricsOrigin> for LyricsSourceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LyricsAction {
+    /// In-memory choices for the current sheet. Only Stage projections use them.
+    Practice {
+        generation: u64,
+        role: Role,
+        hints: Hints,
+    },
+    /// Loop the selected phrase using the playback engine, optionally with stem guidance.
+    LoopPhrase {
+        generation: u64,
+        first_line: usize,
+        line_count: usize,
+        guide: bool,
+    },
+    /// Only clear the active Stage loop, leaving other A–B selections alone.
+    EndPhrase { generation: u64 },
     /// Explicitly request on-demand Level 1 LRCLIB lookup for the current audio track.
     Lookup {},
     /// Cancel an in-flight online lyrics lookup for the current track.
@@ -119,6 +135,14 @@ pub enum LyricsAction {
     },
 }
 
+/// One timed word inside an enhanced LRC lyric line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LyricsWordView {
+    pub time_seconds: f64,
+    pub text: String,
+}
+
 /// One renderable lyric line projected for a shell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +153,9 @@ pub struct LyricsLineView {
     pub text: String,
     /// True when this row represents an empty/instrumental gap line.
     pub is_gap: bool,
+    /// Enhanced per-word timings when present; omitted when empty for ABI compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricsWordView>,
 }
 
 /// What a shell renders for local lyrics of the current track (`Query::Lyrics`).
@@ -151,7 +178,7 @@ pub struct LyricsView {
     pub active_index: Option<usize>,
 }
 
-/// Rich local + on-demand LRCLIB lyrics view (`Query::LyricsLookup`).
+/// Local + on-demand LRCLIB lyrics shared by `LyricsLookup` and `LyricsStage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LyricsLookupView {
@@ -172,6 +199,13 @@ pub struct LyricsLookupView {
     pub lines: Vec<LyricsLineView>,
     /// Index of the active line at the projected playback position (synced only).
     pub active_index: Option<usize>,
+    /// Only `LyricsStage` can include current and imminent transitions.
+    /// Omitted for static line-only highlights and all `LyricsLookup` replies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage: Vec<okp_core::lrc::StageCue>,
+    /// Stage-only projection for duet parts, memory hints and the active loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice: Option<PracticeView>,
     /// True while an explicit online LRCLIB lookup is in flight and cancellable.
     pub lookup_in_flight: bool,
     /// True when the shell should offer an explicit online lookup / retry button.
@@ -249,6 +283,13 @@ struct FinishedLoad {
     lyrics: ResolvedLyrics,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LyricsProjection {
+    Native,
+    Lines,
+    Stage,
+}
+
 enum LoadedData {
     Unavailable,
     LoadingLocal,
@@ -259,6 +300,7 @@ enum LoadedData {
 /// Session-owned local + on-demand LRCLIB lyrics state with background workers
 /// and strict source-generation + request-id rejection of stale results.
 pub struct SessionLyrics {
+    pub(crate) practice: Practice,
     generation: u64,
     request_id: u64,
     requested_source: Option<MediaSource>,
@@ -308,6 +350,7 @@ impl SessionLyrics {
             .unwrap_or_else(|| DEFAULT_LRCLIB_BASE_URL.to_owned());
         Self {
             generation: 0,
+            practice: Practice::default(),
             request_id: 0,
             requested_source: None,
             loaded_source: None,
@@ -335,6 +378,7 @@ impl SessionLyrics {
         let changed = self.requested_source.is_some()
             || self.loaded_source.is_some()
             || !matches!(self.data, LoadedData::Unavailable);
+        self.practice = Practice::default();
         self.generation = self.generation.wrapping_add(1);
         self.request_id = self.request_id.wrapping_add(1);
         self.cancel_in_flight();
@@ -350,7 +394,7 @@ impl SessionLyrics {
 
     /// Show lyrics delivered by a karaoke job for `source` (or drop them with `None`).
     /// A local sidecar sheet still wins; returns whether the projection may have changed.
-    pub(crate) fn set_karaoke(
+    pub fn set_karaoke(
         &mut self,
         source: Option<&MediaSource>,
         lyrics: Option<ResolvedLyrics>,
@@ -448,6 +492,7 @@ impl SessionLyrics {
         }
 
         // Source changed without a prior `begin_source` (e.g., engine-driven change).
+        self.practice = Practice::default();
         self.generation = self.generation.wrapping_add(1);
         self.request_id = self.request_id.wrapping_add(1);
         self.cancel_in_flight();
@@ -466,9 +511,59 @@ impl SessionLyrics {
         true
     }
 
+    pub(crate) fn is_generation(&self, generation: u64) -> bool {
+        self.generation == generation && self.requested_source.is_some()
+    }
+
+    fn sheet(&self, generation: u64) -> Option<&okp_core::lrc::LrcDocument> {
+        if !self.is_generation(generation) {
+            return None;
+        }
+        let resolved = self.karaoke_override().or(match &self.data {
+            LoadedData::Ready(data) => Some(data),
+            _ => None,
+        })?;
+        (resolved.status == ResolvedLyricsStatus::Synced).then_some(&resolved.document)
+    }
+
+    pub(crate) fn phrase(
+        &self,
+        generation: u64,
+        first: usize,
+        count: usize,
+        guide: bool,
+    ) -> Option<Phrase> {
+        Phrase::new(
+            self.sheet(generation)?,
+            first,
+            count,
+            self.metadata.duration_seconds,
+            guide,
+        )
+    }
+
     /// Handle an explicit `Command::Lyrics` action. Returns `(reply, state_changed)`.
     pub fn dispatch(&mut self, action: &LyricsAction) -> (DispatchResult, bool) {
         match action {
+            LyricsAction::Practice {
+                generation,
+                role,
+                hints,
+            } if self.sheet(*generation).is_some() => {
+                self.practice.role = *role;
+                self.practice.hints = *hints;
+                (DispatchResult::Applied {}, true)
+            }
+            LyricsAction::Practice { .. }
+            | LyricsAction::LoopPhrase { .. }
+            | LyricsAction::EndPhrase { .. } => (
+                DispatchResult::Rejected {
+                    reason: RejectReason::Unavailable,
+                    message: "Practice needs an active synced track and playback session"
+                        .to_owned(),
+                },
+                false,
+            ),
             LyricsAction::Configure {
                 base_url,
                 timeout_ms,
@@ -656,16 +751,42 @@ impl SessionLyrics {
     /// Project the rich M26 `LyricsLookupView` at `position_seconds`.
     #[must_use]
     pub fn lookup_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
+        self.project_view(position_seconds, LyricsProjection::Native)
+    }
+
+    /// Keep the v1 wire format line-only, including its original seek points.
+    pub(crate) fn line_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
+        self.project_view(position_seconds, LyricsProjection::Lines)
+    }
+
+    /// Opt into word-accurate seek points and a short window of Stage transitions.
+    #[must_use]
+    pub fn stage_view(&self, position_seconds: Option<f64>) -> LyricsLookupView {
+        let mut view = self.project_view(position_seconds, LyricsProjection::Stage);
+        if view.state == LyricsLookupState::Synced {
+            view.practice = self.practice.project(
+                view.lines
+                    .iter_mut()
+                    .map(|line| (&mut line.text, line.is_gap)),
+            );
+        }
+        view
+    }
+
+    fn project_view(
+        &self,
+        position_seconds: Option<f64>,
+        projection: LyricsProjection,
+    ) -> LyricsLookupView {
         let can_offer_online = !self.private_session && self.metadata.has_lookup_metadata();
         if let Some(karaoke) = self.karaoke_override() {
             return project_lookup(
+                self,
                 self.requested_source.clone(),
-                self.generation,
                 karaoke,
                 position_seconds,
+                projection,
                 false,
-                self.private_session,
-                self.metadata.has_lookup_metadata(),
             );
         }
         match &self.data {
@@ -679,6 +800,8 @@ impl SessionLyrics {
                 detail: None,
                 lines: Vec::new(),
                 active_index: None,
+                stage: Vec::new(),
+                practice: None,
                 lookup_in_flight: false,
                 can_lookup_online: false,
                 private_session: self.private_session,
@@ -693,6 +816,8 @@ impl SessionLyrics {
                 detail: None,
                 lines: Vec::new(),
                 active_index: None,
+                stage: Vec::new(),
+                practice: None,
                 lookup_in_flight: false,
                 can_lookup_online: false,
                 private_session: self.private_session,
@@ -707,18 +832,19 @@ impl SessionLyrics {
                 detail: Some(LYRICS_LOADING_ONLINE_DETAIL.to_owned()),
                 lines: Vec::new(),
                 active_index: None,
+                stage: Vec::new(),
+                practice: None,
                 lookup_in_flight: true,
                 can_lookup_online: false,
                 private_session: self.private_session,
             },
             LoadedData::Ready(resolved) => project_lookup(
+                self,
                 self.loaded_source.clone(),
-                self.generation,
                 resolved,
                 position_seconds,
+                projection,
                 can_offer_online,
-                self.private_session,
-                self.metadata.has_lookup_metadata(),
             ),
         }
     }
@@ -738,6 +864,7 @@ impl SessionLyrics {
         self.last_cache_probe_key = None;
         self.data = LoadedData::Unavailable;
         self.karaoke = None;
+        self.practice = Practice::default();
         self.clear_inbox();
         true
     }
@@ -860,6 +987,14 @@ pub fn project_local(
                     time_seconds: line.time_seconds,
                     text: text.to_owned(),
                     is_gap,
+                    words: line
+                        .words
+                        .iter()
+                        .map(|word| LyricsWordView {
+                            time_seconds: word.time_seconds,
+                            text: word.text.clone(),
+                        })
+                        .collect(),
                 }
             })
             .collect(),
@@ -878,14 +1013,16 @@ pub fn project_local(
 }
 
 fn project_lookup(
+    session: &SessionLyrics,
     source: Option<MediaSource>,
-    generation: u64,
     resolved: &ResolvedLyrics,
     position_seconds: Option<f64>,
+    projection: LyricsProjection,
     can_offer_online: bool,
-    private_session: bool,
-    has_metadata: bool,
 ) -> LyricsLookupView {
+    let stage = projection == LyricsProjection::Stage;
+    let private_session = session.private_session;
+    let has_metadata = session.metadata.has_lookup_metadata();
     let state = match resolved.status {
         ResolvedLyricsStatus::Synced => LyricsLookupState::Synced,
         ResolvedLyricsStatus::Plain => LyricsLookupState::Plain,
@@ -905,15 +1042,35 @@ fn project_lookup(
             .map(|line| {
                 let (text, is_gap) = LocalLyrics::display_line_text(line);
                 LyricsLineView {
-                    time_seconds: line.time_seconds,
+                    time_seconds: if stage {
+                        line.stage_time_seconds
+                    } else {
+                        line.time_seconds
+                    },
                     text: text.to_owned(),
                     is_gap,
+                    words: if projection != LyricsProjection::Lines {
+                        line.words
+                            .iter()
+                            .map(|word| LyricsWordView {
+                                time_seconds: word.time_seconds,
+                                text: word.text.clone(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect(),
         _ => Vec::new(),
     };
-    let active_index = position_seconds.and_then(|pos| resolved.active_index(pos));
+    let stage_position =
+        position_seconds.filter(|at| stage && state == LyricsLookupState::Synced && at.is_finite());
+    let active_index = match stage_position {
+        Some(at) => okp_core::lrc::stage_index(&resolved.document.lines, at),
+        None => position_seconds.and_then(|pos| resolved.active_index(pos)),
+    };
     let can_lookup_online = can_offer_online
         && matches!(
             resolved.status,
@@ -962,7 +1119,7 @@ fn project_lookup(
 
     LyricsLookupView {
         source,
-        generation,
+        generation: session.generation,
         header: resolved.header().to_owned(),
         state,
         origin: resolved.origin.into(),
@@ -970,6 +1127,10 @@ fn project_lookup(
         detail,
         lines,
         active_index,
+        stage: stage_position
+            .map(|at| okp_core::lrc::stage_cues(&resolved.document, at))
+            .unwrap_or_default(),
+        practice: None,
         lookup_in_flight: false,
         can_lookup_online,
         private_session,

@@ -1,0 +1,456 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class SubtitleServicesModel {
+    enum Page: String, CaseIterable {
+        case search = "Find subtitles"
+        case scribe = "Scribe Library"
+        case generate = "Create with Scribe"
+    }
+
+    struct Confirmation {
+        let origin: String
+        let choice: SubtitleAudio.Choice?
+        let start, end: Double
+        var label: String { choice?.label ?? "Jellyfin default audio" }
+    }
+
+    typealias Request = (Data) async -> SubtitleServicesReply
+    typealias ServerRequest = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
+
+    private let source: MediaSource
+    let displayName: String
+    var isJellyfin: Bool { source.isJellyfinStream }
+    let duration: Double
+    var page: Page
+    var title: String { didSet { if oldValue != title { releases = nil } } }
+    var language = "eng" { didSet { if oldValue != language { releases = nil } } }
+    var wyzieKey = "" { didSet { if oldValue != wyzieKey { releases = nil } } }
+    private(set) var releases: [SubtitleServicesReply.Release]?
+    var trustedRoute: ScribeRoute?
+    var trustedIP: String? { server == trustedRoute?.server && token.isEmpty ? trustedRoute?.ip : nil }
+    var configured: Bool { !server.isEmpty && (trustedIP != nil || !token.isEmpty) }
+    private(set) var watching: UInt64?
+    var playhead = 0.0
+    var server = "" {
+        didSet {
+            if oldValue != server {
+                token = ""
+                stopWatching()
+                job = ""
+                reference = ""
+                confirmation = nil
+            }
+        }
+    }
+    var token = ""
+    var reference = ""
+    var job = ""
+    var offset = "0"
+    var start = "0"
+    var end: String
+    var selectedTrack = 0
+    var confirmation: Confirmation?
+    private(set) var tracks: [SubtitleAudio.Choice] = []
+    private(set) var serverTracks: [JellyfinSubtitleTrack] = []
+    private(set) var serverTracksLoaded = false
+    private(set) var serverTracksUnavailable = false
+    private var listing: Task<JellyfinSubtitleReply?, Never>?
+    private var serverGeneration = 0
+    private(set) var preview: SubtitleServicesReply?
+    private(set) var progress: String?
+    private(set) var problem: String?
+    private(set) var note: String?
+    private(set) var uploading = false
+    private(set) var extracting = false
+    private var closed = false
+    private let audio = SubtitleAudio()
+    private let current: () -> String?
+    private let privacy: () -> Bool
+    private let attach: (URL) -> Bool
+    private let send: Request
+    private let serverRequest: ServerRequest
+    private let playbackFiles: JellyfinSubtitleFiles
+    private let playbackStore: SessionStore?
+
+    init(source: MediaSource, mediaTitle: String? = nil, duration: Double, page: Page, current: @escaping () -> String?,
+         privacy: @escaping () -> Bool, attach: @escaping (URL) -> Bool,
+         playbackFiles: JellyfinSubtitleFiles? = nil, playbackStore: SessionStore? = nil,
+         serverRequest: @escaping ServerRequest = JellyfinSubtitleReply.read,
+         send: @escaping Request) {
+        self.source = source
+        let movieDuration = duration.isFinite ? max(duration, 0) : 0
+        self.duration = movieDuration
+        self.page = page
+        self.current = current
+        self.privacy = privacy
+        self.attach = attach
+        self.playbackFiles = playbackFiles ?? JellyfinSubtitleFiles()
+        self.playbackStore = playbackStore
+        self.serverRequest = serverRequest
+        self.send = send
+        if source.isJellyfinStream {
+            // A Direct Play locator is an opaque, one-use playback capability.
+            // Keep it out of labels and subtitle service requests.
+            let name = mediaTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let safe = !name.contains("/") && !name.contains("\\") && !name.contains("://")
+                && name.rangeOfCharacter(from: .controlCharacters) == nil
+            title = safe ? name : ""
+            displayName = safe && !name.isEmpty ? name : "Jellyfin"
+        } else {
+            let url = URL(fileURLWithPath: source.location)
+            title = url.deletingPathExtension().lastPathComponent
+            displayName = url.lastPathComponent
+        }
+        end = String(Int(min(movieDuration, 14_400)))
+    }
+
+    var privateSession: Bool { privacy() }
+    var active: Bool { !closed && current() == source.location }
+    var busy: Bool { progress != nil }
+
+    func close() {
+        closed = true
+        stopWatching()
+        wyzieKey = ""
+        clearServerTracks()
+        cancelExtraction()
+        token = ""
+        preview = nil
+    }
+
+    func enterPrivateSession() {
+        clearServerTracks()
+        stopWatching()
+        cancelExtraction()
+        confirmation = nil
+        wyzieKey = ""
+        token = ""
+        releases = nil
+        reference = ""
+        job = ""
+        back()
+    }
+
+    func clearServerTracks() {
+        serverGeneration += 1
+        listing?.cancel()
+        listing = nil
+        serverTracks = []
+        serverTracksLoaded = false
+        serverTracksUnavailable = false
+    }
+
+    /// A server listing can arrive before either the download or mpv's track update.
+    /// Count each reported track once, even for several tracks in one language.
+    var serverTrackStatus: (inMenu: [JellyfinSubtitleTrack], onServer: [JellyfinSubtitleTrack]) {
+        guard active, !privateSession else { return ([], []) }
+        var loaded: [String: Int] = [:]
+        if let snapshot = playbackStore?.snapshot, snapshot.source == source {
+            for track in snapshot.tracks where track.kind == .subtitle && track.external && track.title == "Jellyfin" {
+                loaded[track.lang?.lowercased() ?? "und", default: 0] += 1
+            }
+        }
+        var inMenu: [JellyfinSubtitleTrack] = []
+        var onServer: [JellyfinSubtitleTrack] = []
+        for track in serverTracks {
+            if playbackFiles.file(for: track.index, at: source.location) != nil,
+               loaded[track.language, default: 0] > 0 {
+                loaded[track.language, default: 0] -= 1
+                inMenu.append(track)
+            } else {
+                onServer.append(track)
+            }
+        }
+        return (inMenu, onServer)
+    }
+
+    /// List the current edition independently of background subtitle downloads.
+    func loadServerTracks() async {
+        guard isJellyfin, active, !privateSession, !serverTracksLoaded, !Task.isCancelled else { return }
+        let generation = serverGeneration
+        serverTracksUnavailable = false
+        let task = listing ?? Task { [serverRequest, source] in await serverRequest(source.location, -1) }
+        listing = task
+        let reply = await task.value
+        guard generation == serverGeneration else { return }
+        listing = nil
+        guard active, !privateSession, !Task.isCancelled else { return }
+        serverTracks = reply?.tracks ?? []
+        serverTracksLoaded = reply?.tracks != nil
+        serverTracksUnavailable = !serverTracksLoaded
+    }
+
+    func loadServerTrack(_ track: JellyfinSubtitleTrack) async {
+        guard isJellyfin, active, !privateSession, !busy, preview == nil, !Task.isCancelled,
+              serverTracks.contains(track) else { return }
+        let generation = serverGeneration
+        back()
+        progress = "Loading subtitles from Jellyfin…"
+        defer { progress = nil }
+        let file: JellyfinSubtitleFile
+        if let existing = playbackFiles.file(for: track.index, at: source.location) {
+            file = existing
+        } else {
+            let reply = await serverRequest(source.location, track.index)
+            guard active, !privateSession, generation == serverGeneration, !Task.isCancelled else { return }
+            guard let srt = reply?.srt, !srt.isEmpty else {
+                problem = "Jellyfin could not provide a readable SRT for this track."
+                return
+            }
+            let copy = await JellyfinSubtitleFile.write(srt, for: track)
+            guard active, !privateSession, generation == serverGeneration, !Task.isCancelled else { return }
+            guard let copy else {
+                problem = "Could not create a temporary subtitle file for this playback."
+                return
+            }
+            file = playbackFiles.file(for: track.index, at: source.location) ?? copy
+        }
+        guard attach(file.url) else {
+            problem = "The player could not add this Jellyfin subtitle track."
+            return
+        }
+        playbackFiles.keep(file, index: track.index, at: source.location)
+        note = "Requested subtitles for this playback · \(track.label)"
+    }
+
+    func cancelExtraction() {
+        extracting = false
+        audio.cancel()
+    }
+
+    func back() {
+        preview = nil
+        problem = nil
+        note = nil
+    }
+
+    func suggest() async {
+        if let reply = await perform("suggest", "Reading local metadata…") {
+            if let value = reply.title { title = value }
+        }
+    }
+
+    func search() async {
+        guard active, !privateSession, !busy else { return }
+        releases = nil
+        let original = title, code = language
+        var fields: [String: Any] = ["title": title, "language": language,
+                                     "use_movie_id": isJellyfin && title == displayName]
+        if !wyzieKey.isEmpty { fields["key"] = wyzieKey }
+        guard let reply = await perform("find", "Checking subtitle providers…", fields, online: true),
+              original == title, code == language else { return }
+        releases = reply.results ?? []
+        if let notice = reply.notice, !notice.isEmpty { note = notice }
+    }
+
+    func download(_ release: SubtitleServicesReply.Release) async {
+        guard releases?.contains(where: { $0.id == release.id }) == true else { return }
+        guard let reply = await perform("download", "Checking subtitle timing…", ["id": release.id],
+                                        online: true) else { return }
+        preview = reply
+    }
+
+    func generateFromHere() {
+        back()
+        page = .generate
+        start = String(Int(max(0, min(duration - 1, playhead))))
+        end = String(Int(min(duration, (Double(start) ?? 0) + 120)))
+    }
+
+    func fullMovie() {
+        start = "0"
+        end = String(Int(min(duration, 14_400)))
+    }
+
+    func local(_ url: URL) async {
+        guard let reply = await perform("local", "Reading subtitles…", ["path": url.path]) else { return }
+        preview = reply
+    }
+
+    func fetch() async {
+        guard configured, !reference.isEmpty else { return }
+        guard let seconds = Double(offset), seconds.isFinite, seconds >= 0 else {
+            problem = "Enter the clip start in seconds, or 0 for the full movie."
+            return
+        }
+        guard let reply = await perform("fetch", "Fetching timed text…",
+                                        ["server": server, "token": token, "reference": reference,
+                                         "offset": seconds], online: true) else { return }
+        preview = reply
+    }
+
+    func save() async {
+        guard preview != nil, let reply = await perform("save", isJellyfin ? "Checking subtitles…" : "Saving subtitles…"),
+              reply.path != nil || reply.srt != nil else { return }
+        preview = nil
+        if isJellyfin, let srt = reply.srt {
+            let track = playbackFiles.newTrack(language: reply.language ?? "und")
+            guard let file = await JellyfinSubtitleFile.write(srt, for: track), active, !privateSession,
+                  attach(file.url) else {
+                problem = "Could not load the subtitles. Try another release."
+                return
+            }
+            playbackFiles.keep(file, index: track.index, at: source.location)
+            note = "Added to this playback."
+            return
+        }
+        guard let path = reply.path else { return }
+        let url = URL(fileURLWithPath: path)
+        let name = url.lastPathComponent
+        let accepted = attach(url)
+        if isJellyfin {
+            note = accepted ? "Requested \(name) for this playback." : "The player could not add \(name)."
+        } else {
+            note = accepted ? "Saved \(name) and requested playback." : "Saved \(name). The player could not add the track."
+        }
+    }
+
+    func inspectTracks() async {
+        guard source.kind == .local, active, !busy, !privateSession else { return }
+        progress = "Reading local audio tracks…"
+        defer { progress = nil }
+        back()
+        tracks = []
+        do {
+            let choices = try await audio.choices(for: source.location)
+            guard active, !privateSession else { return }
+            tracks = choices
+            selectedTrack = 0
+        } catch {
+            problem = "macOS could not read an audio track in this file. Import a timed Scribe export instead."
+        }
+    }
+
+    func prepare() async {
+        let choice = tracks.first(where: { $0.id == selectedTrack })
+        guard configured, isJellyfin || choice != nil,
+              let reply = await perform("prepare", "Checking the interval…",
+                                        ["server": server, "token": token, "start": start, "end": end,
+                                         "duration": duration], online: true),
+              let origin = reply.origin, let start = reply.start, let end = reply.end else { return }
+        confirmation = Confirmation(origin: origin, choice: choice, start: start, end: end)
+    }
+
+    /// No upload until the user has reviewed the origin, audio and archive policy.
+    /// Extraction and upload are separate calls so a movie change or Cancel wins.
+    func generate(_ plan: Confirmation) async {
+        confirmation = nil
+        guard active, !privateSession, !busy, !Task.isCancelled else { return }
+        extracting = true
+        var clip: SubtitleAudio.Clip?
+        defer { clip?.remove(); extracting = false }
+        if isJellyfin {
+            let reply = await perform("extract", "Preparing audio on Jellyfin…", online: true)
+            guard reply?.ready == true, extracting, active, !privateSession, !Task.isCancelled else {
+                if let bytes = try? JSONSerialization.data(withJSONObject: [
+                    "action": "discard", "jellyfin": true, "private": true
+                ] as [String: Any]) { _ = await send(bytes) }
+                return
+            }
+        } else if let choice = plan.choice {
+            progress = "Extracting the selected audio…"
+            defer { progress = nil }
+            do {
+                clip = try await audio.export(.init(choice: choice, start: plan.start, end: plan.end))
+            } catch {
+                if extracting { problem = "Could not export this audio. Try a different track or interval." }
+                return
+            }
+        } else { return }
+        guard extracting, active, !privateSession, !Task.isCancelled else { return }
+        extracting = false
+        uploading = true
+        defer { uploading = false }
+        guard let reply = await perform("upload", "Sending audio to Scribe…",
+                                        ["server": plan.origin, "token": token, "audio": clip?.url.path ?? ""],
+                                        online: true) else {
+            if note == nil { note = "Check Scribe Library before retrying. The server may have received the audio." }
+            return
+        }
+        offset = String(plan.start)
+        reference = ""
+        updateJob(reply)
+        if reply.status != "failed" { watching = reply.job }
+    }
+
+    func stopWatching() { watching = nil }
+
+    func followJob(_ id: UInt64) async {
+        defer { if watching == id { watching = nil } }
+        for _ in 0..<720 {
+            guard !Task.isCancelled, watching == id, active, job == String(id), configured, !privateSession else { return }
+            if !reference.isEmpty {
+                await fetch()
+                return
+            }
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, watching == id, active, job == String(id), configured, !privateSession else { return }
+            if busy { continue }
+            await check()
+            if problem != nil { return }
+        }
+        note = "Still processing. Check this job again in Scribe Library."
+    }
+
+    func check() async {
+        guard let id = UInt64(job), id > 0 else {
+            problem = "Enter the number of a Scribe job."
+            return
+        }
+        guard let reply = await perform("job", "Checking job \(id)…",
+                                        ["server": server, "token": token, "id": id], online: true) else { return }
+        updateJob(reply)
+    }
+
+    private func updateJob(_ reply: SubtitleServicesReply) {
+        guard let id = reply.job, let status = reply.status else { return }
+        job = String(id)
+        let state = "Scribe job \(id) · \(status)"
+        if let transcript = reply.transcript {
+            page = .scribe
+            reference = String(transcript)
+            note = "\(state). Preview transcript \(transcript) to check the timing."
+        } else if status == "failed" {
+            problem = "\(state). Check the job in Scribe."
+        } else {
+            page = .scribe
+            note = "\(state). Closing this window does not cancel the job."
+        }
+    }
+
+    private func perform(_ action: String, _ message: String, _ fields: [String: Any] = [:],
+                         online: Bool = false) async -> SubtitleServicesReply? {
+        guard !busy, active, !(online && privateSession) else { return nil }
+        if isJellyfin && action == "suggest" { return nil }
+        progress = message
+        defer { progress = nil }
+        note = nil
+        problem = nil
+        var request = fields
+        request["action"] = action
+        if fields["server"] != nil, let trustedIP { request["trusted_ip"] = trustedIP }
+        if isJellyfin { request["jellyfin"] = true }
+        else { request["media"] = source.location }
+        request["private"] = privateSession
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else {
+            problem = "Check the subtitle request."
+            return nil
+        }
+        let reply = await send(data)
+        guard active, !(online && privateSession) else {
+            if let id = reply.job, uploading, !closed, !privateSession {
+                job = String(id)
+                note = "Scribe accepted job \(id) for the previous movie. Check it in Scribe Library."
+            }
+            if !isJellyfin, let path = reply.path {
+                note = "Saved \(URL(fileURLWithPath: path).lastPathComponent). Playback changed before it could be added."
+            }
+            return nil
+        }
+        if let error = reply.error { problem = error; return nil }
+        return reply
+    }
+}

@@ -1,0 +1,572 @@
+use super::*;
+use crate::protocol::{PlaylistState, RepeatMode};
+use okp_core::queue_resume::{self, ResumeQueue};
+use std::fs;
+
+fn session_at(root: &Path) -> (Session, Arc<FakeState>) {
+    let engine = Arc::new(FakeState::default());
+    let session = Session::start(
+        Box::new(FakeEngine(Arc::clone(&engine))),
+        SessionHistory::open(&root.join("data")),
+        Some(SettingsStore::open_at(root.join("settings.json"))),
+    );
+    (session, engine)
+}
+
+fn fixture(root: &Path) -> ResumeQueue {
+    let paths: Vec<_> = (0..6)
+        .map(|i| root.join(format!("track-{i}.wav")))
+        .collect();
+    for path in &paths {
+        fs::write(path, b"media").unwrap();
+    }
+    ResumeQueue {
+        entries: paths.into_iter().map(queue_resume::Entry::Local).collect(),
+        index: 2,
+        position: 77.0,
+        playback: None,
+    }
+}
+
+fn open_queue(session: &Session, engine: &FakeState, queue: &ResumeQueue) {
+    let result = session.dispatch(&Command::Playlist {
+        action: PlaylistAction::OpenSaved {
+            sources: queue
+                .entries
+                .iter()
+                .map(|entry| MediaSource::local(entry.local_path().unwrap()))
+                .collect(),
+            index: queue.index,
+            youtube_titles: Vec::new(),
+        },
+    });
+    assert!(
+        matches!(result, DispatchResult::Accepted { .. }),
+        "{result:?}"
+    );
+    report_loaded(session, engine);
+}
+
+fn report_loaded(session: &Session, engine: &FakeState) {
+    engine.publish(
+        |state| {
+            state.playback.time_pos = Some(77.0);
+            state.playback.duration = Some(180.0);
+        },
+        vec![file_loaded()],
+    );
+    assert!(wait_for(|| matches!(
+        session.snapshot().status,
+        Status::Paused | Status::Playing
+    )));
+}
+
+fn playlist(session: &Session) -> PlaylistState {
+    let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
+        panic!("missing playlist")
+    };
+    playlist
+}
+
+fn private(enabled: bool) -> Command {
+    Command::History {
+        action: HistoryAction::SetPrivate { enabled },
+    }
+}
+
+fn resume(enabled: bool) -> Command {
+    Command::SetPlaybackSettings {
+        resume: Some(enabled),
+        auto_advance: None,
+        repeat: None,
+        shuffle: None,
+        gapless: None,
+        default_volume: None,
+    }
+}
+
+#[test]
+fn relaunch_restores_runtime_modes_and_the_actual_shuffled_next_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    for action in [
+        PlaylistAction::SetShuffle {
+            enabled: true,
+            seed: Some(17),
+        },
+        PlaylistAction::SetRepeat {
+            mode: RepeatMode::All,
+        },
+        PlaylistAction::SetAutoAdvance { enabled: false },
+    ] {
+        assert_eq!(
+            session.dispatch(&Command::Playlist { action }),
+            DispatchResult::Applied {}
+        );
+    }
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Next {},
+    });
+    report_loaded(&session, &engine);
+    let before = playlist(&session);
+    let next = lock(&session.shared.state)
+        .playlist
+        .list()
+        .peek_wrapping_index(1);
+    assert!(matches!(
+        session.dispatch(&Command::CloseForQuit {}),
+        DispatchResult::Accepted { .. }
+    ));
+    drop(session);
+    let (session, engine) = session_at(dir.path());
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::Applied {}
+    );
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    assert_eq!(playlist(&session), before);
+    assert!(!lock(&session.shared.state).playlist.list().auto_advance());
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::NoOp {}
+    );
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Next {},
+    });
+    assert_eq!(playlist(&session).current_index, next);
+}
+
+#[test]
+fn relaunch_private_never_consumes_or_overwrites_a_public_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = fixture(dir.path());
+    queue_resume::save(dir.path(), &public).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&private(true));
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::NoOp {}
+    );
+    let guest = dir.path().join("guest.wav");
+    fs::write(&guest, b"media").unwrap();
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::OpenTitle {
+            source: MediaSource::local(&guest),
+            resume_from: None,
+        },
+    });
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {});
+    drop(session);
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(public));
+    assert!(
+        !dir.path()
+            .join("data")
+            .join(crate::history::HISTORY_FILE_NAME)
+            .exists()
+    );
+}
+
+#[test]
+fn relaunch_private_guard_outlives_next_and_releases_only_for_a_new_public_queue() {
+    for reopen in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&private(true));
+        open_queue(&session, &engine, &queue);
+        session.dispatch(&private(false));
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        report_loaded(&session, &engine);
+        let projection = serde_json::to_value(playlist(&session)).unwrap();
+        assert_eq!(
+            projection["guest"], true,
+            "the shell must keep guest navigation out of system recents"
+        );
+        if reopen {
+            session.dispatch(&Command::Playlist {
+                action: PlaylistAction::OpenTitle {
+                    source: MediaSource::local(queue.entries[0].local_path().unwrap()),
+                    resume_from: None,
+                },
+            });
+            report_loaded(&session, &engine);
+            let projection = serde_json::to_value(playlist(&session)).unwrap();
+            assert!(projection.get("guest").is_none());
+        }
+        session.dispatch(&Command::CloseForQuit {});
+        drop(session);
+        let saved = queue_resume::take(dir.path()).unwrap();
+        assert_eq!(
+            saved.map(|q| q.entries),
+            reopen.then(|| vec![queue.entries[0].clone()])
+        );
+        let history = fs::read_to_string(
+            dir.path()
+                .join("data")
+                .join(crate::history::HISTORY_FILE_NAME),
+        )
+        .unwrap_or_default();
+        assert!(
+            !history.contains("track-3.wav"),
+            "guest navigation leaked into History"
+        );
+    }
+}
+
+#[test]
+fn relaunch_a_late_guest_add_cannot_cross_into_a_public_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    let add = |index: usize| {
+        format!(
+            "ok-player://add?path={}",
+            queue.entries[index].local_path().unwrap().display()
+        )
+    };
+    session.dispatch(&private(true));
+    {
+        // Hold the state lock so neither link can be applied before the new open.
+        let mut state = lock(&session.shared.state);
+        assert_eq!(
+            state.handle_link(&*session.shared.engine, &add(0), LinkOrigin::LaunchServices),
+            DispatchResult::Applied {}
+        );
+        let leave = HistoryAction::SetPrivate { enabled: false };
+        state.history_relaunch_boundary(&leave);
+        state.history_action(&leave);
+        state.dispatch_playlist(
+            &*session.shared.engine,
+            &PlaylistAction::OpenTitle {
+                source: MediaSource::local(queue.entries[1].local_path().unwrap()),
+                resume_from: None,
+            },
+        );
+    }
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::HandleLink {
+        uri: add(2),
+        origin: LinkOrigin::LaunchServices,
+    });
+    let chosen = MediaSource::local(queue.entries[2].local_path().unwrap());
+    assert!(wait_for(|| playlist(&session)
+        .items
+        .iter()
+        .any(|row| row.source == chosen)));
+    let visible = playlist(&session);
+    assert_eq!(visible.items.len(), 2);
+    assert!(!visible.guest);
+    session.dispatch(&Command::CloseForQuit {});
+    assert_eq!(
+        queue_resume::take(dir.path()).unwrap().unwrap().entries,
+        queue.entries[1..=2]
+    );
+}
+
+#[test]
+fn relaunch_forget_close_and_resume_off_cancel_both_pending_and_future_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    for command in [
+        Command::History {
+            action: HistoryAction::Clear {},
+        },
+        Command::History {
+            action: HistoryAction::Remove {
+                source: MediaSource::local(queue.entries[4].local_path().unwrap()),
+            },
+        },
+        Command::Close {},
+        resume(false),
+    ] {
+        let (session, engine) = session_at(dir.path());
+        open_queue(&session, &engine, &queue);
+        queue_resume::save(dir.path(), &queue).unwrap();
+        session.dispatch(&command);
+        assert_eq!(queue_resume::take(dir.path()).unwrap(), None, "{command:?}");
+        session.dispatch(&Command::CloseForQuit {});
+        drop(session);
+        assert_eq!(queue_resume::take(dir.path()).unwrap(), None, "{command:?}");
+    }
+    let (session, _) = session_at(dir.path());
+    queue_resume::save(dir.path(), &queue).unwrap();
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::NoOp {}
+    );
+    assert_eq!(session.snapshot().status, Status::Idle);
+}
+
+#[test]
+fn relaunch_unsupported_urls_prevent_a_partial_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    assert_eq!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Queue {
+                sources: vec![MediaSource {
+                    kind: SourceKind::Url,
+                    location: "https://example.org/media.wav".into(),
+                    path_bytes: None,
+                }],
+                mode: QueueMode::Append,
+            },
+        }),
+        DispatchResult::Applied {}
+    );
+    session.dispatch(&Command::CloseForQuit {});
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), None);
+}
+
+#[test]
+fn relaunch_missing_or_corrupt_does_not_try_another_track() {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        queue_resume::save(dir.path(), &queue).unwrap();
+        if missing {
+            fs::remove_file(queue.current_path().unwrap()).unwrap();
+        } else {
+            fs::write(dir.path().join("queue-resume.json"), b"{").unwrap();
+        }
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+        assert_eq!(session.snapshot().status, Status::Idle);
+        assert!(playlist(&session).items.is_empty());
+        assert!(
+            !engine
+                .forwarded()
+                .iter()
+                .any(|c| matches!(c, Command::Open { .. }))
+        );
+    }
+}
+
+#[test]
+fn relaunch_late_read_cannot_win_even_when_the_explicit_request_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let chosen = MediaSource::local(queue.entries[1].local_path().unwrap());
+    for command in [
+        Command::Playlist {
+            action: PlaylistAction::OpenTitle {
+                source: chosen.clone(),
+                resume_from: None,
+            },
+        },
+        Command::HandleLaunchArgs {
+            args: vec!["--".into()],
+            origin: LinkOrigin::CommandLine,
+        },
+        Command::HandleLink {
+            uri: "bad link".into(),
+            origin: LinkOrigin::LaunchServices,
+        },
+        Command::DiscardQueueResume {},
+        Command::Close {},
+        Command::History {
+            action: HistoryAction::Clear {},
+        },
+        private(true),
+        resume(false),
+    ] {
+        let (session, _) = session_at(dir.path());
+        // Hold the worker's exact reply channel across the intervening command.
+        let worker = lock(&session.shared.state).relaunch.start_read();
+        session.dispatch(&command);
+        assert!(worker.send(queue.clone()).is_err(), "{command:?}");
+        let expected = matches!(command, Command::Playlist { .. }).then_some(&chosen);
+        assert_eq!(session.snapshot().source.as_ref(), expected);
+    }
+}
+
+#[test]
+fn relaunch_timeout_cannot_publish_a_late_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let began = Instant::now();
+    let result = session.close_preparing(move |profile, snapshot| {
+        // A simulated slow media volume. Never leave a runaway test thread.
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let staged = queue_resume::prepare(profile, snapshot);
+        finished.send(staged.is_ok()).unwrap();
+        staged
+    });
+    assert!(matches!(
+        result,
+        DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            ..
+        }
+    ));
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(session.snapshot().status, Status::Idle);
+    drop(session);
+    let mut newer = queue.clone();
+    newer.index = 1;
+    queue_resume::save(dir.path(), &newer).unwrap();
+    release.send(()).unwrap();
+    assert!(done.recv_timeout(Duration::from_secs(3)).unwrap());
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(newer));
+}
+
+#[test]
+fn relaunch_eof_before_play_cannot_advance_or_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    queue_resume::save(dir.path(), &queue).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 77.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert_eq!(playlist(&session).current_index, Some(queue.index));
+    assert_eq!(
+        engine
+            .forwarded()
+            .iter()
+            .filter(|c| matches!(c, Command::Open { .. }))
+            .count(),
+        1
+    );
+}
+
+const NEWER_VIDEO: &str = "https://www.youtube.com/watch?v=SampleVid01";
+
+fn paused_history_fixture(root: &Path, hidden: bool) -> (ResumeQueue, PathBuf, String, i64) {
+    use okp_core::history::{FileEntry, History};
+    let queue = fixture(root);
+    queue_resume::save(root, &queue).unwrap();
+    let local = queue.current_path().unwrap().to_str().unwrap().to_owned();
+    let recent = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64 - 60;
+    let mut history = History::default();
+    let mut row = FileEntry {
+        position: 77.0,
+        duration: 180.0,
+        updated_at_unix: recent - 120,
+        ..Default::default()
+    };
+    row.view.hidden_from_history = hidden;
+    row.view.hidden_from_continue = hidden;
+    history.files.insert(local.clone(), row);
+    history.files.insert(
+        NEWER_VIDEO.to_owned(),
+        FileEntry {
+            position: 45.0,
+            duration: 180.0,
+            updated_at_unix: recent,
+            title: Some("More recent video".to_owned()),
+            ..Default::default()
+        },
+    );
+    fs::create_dir_all(root.join("data")).unwrap();
+    let file = root.join("data").join(crate::history::HISTORY_FILE_NAME);
+    fs::write(&file, serde_json::to_vec(&history).unwrap()).unwrap();
+    (queue, file, local, recent)
+}
+
+fn restore_paused(root: &Path) -> (Session, Arc<FakeState>) {
+    let (session, engine) = session_at(root);
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    report_loaded(&session, &engine);
+    assert_eq!(session.snapshot().status, Status::Paused);
+    (session, engine)
+}
+
+#[test]
+fn relaunch_passive_load_keeps_newer_youtube_first_and_queue_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (queue, file, local, recent) = paused_history_fixture(dir.path(), false);
+    let (session, _engine) = restore_paused(dir.path());
+    session.dispatch(&Command::CloseForQuit {});
+    drop(session);
+    let saved = queue_resume::take(dir.path()).unwrap().unwrap();
+    assert_eq!(saved.entries, queue.entries);
+    assert_eq!(saved.position, 77.0);
+    let (next, _) = session_at(dir.path());
+    let QueryResult::History {
+        result: crate::history::HistoryQueryResult::WelcomeShelf { entries, .. },
+    } = next.query(&Query::History {
+        query: crate::history::HistoryQuery::ContinueWatching {
+            limit: 5,
+            utc_offset_seconds: 0,
+            remote: vec![],
+        },
+    })
+    else {
+        panic!("missing Continue Watching");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].source.location, NEWER_VIDEO);
+    let history = okp_core::history::History::load(&fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(history.files[NEWER_VIDEO].updated_at_unix, recent);
+    assert_eq!(history.files[&local].updated_at_unix, recent - 120);
+}
+
+#[test]
+fn relaunch_passive_load_respects_dismissal_until_play_or_explicit_reopen() {
+    for play in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (queue, file, local, recent) = paused_history_fixture(dir.path(), true);
+        let (session, engine) = restore_paused(dir.path());
+        if play {
+            session.dispatch(&Command::SetPaused { paused: false });
+            engine.publish(
+                |state| {
+                    state.playback.paused = false;
+                    state.playback.time_pos = Some(82.0);
+                },
+                vec![],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing
+                && session.snapshot().time_pos == Some(82.0)));
+        } else {
+            session.dispatch(&open(
+                queue.entries[0].local_path().unwrap().to_str().unwrap(),
+            ));
+            report_loaded(&session, &engine);
+            assert_eq!(
+                session.snapshot().source,
+                Some(MediaSource::local(queue.entries[0].local_path().unwrap()))
+            );
+            engine.publish(|state| state.playback.time_pos = Some(35.0), vec![]);
+            assert!(wait_for(|| session.snapshot().time_pos == Some(35.0)));
+        }
+        session.dispatch(&Command::Close {});
+        drop(session);
+        let history = okp_core::history::History::load(&fs::read_to_string(file).unwrap()).unwrap();
+        let row = &history.files[&local];
+        assert_eq!(row.view.hidden_from_history, !play);
+        assert_eq!(row.view.hidden_from_continue, !play);
+        if play {
+            assert!(row.updated_at_unix > recent);
+            assert_eq!(row.position, 82.0);
+        } else {
+            assert_eq!(row.updated_at_unix, recent - 120);
+            assert!(
+                history
+                    .files
+                    .contains_key(queue.entries[0].local_path().unwrap().to_str().unwrap())
+            );
+        }
+    }
+}
+
+mod mixed;

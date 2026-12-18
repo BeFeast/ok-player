@@ -345,9 +345,56 @@ fn a_macos_shell_reads_the_registry_and_runs_commands_through_the_session() {
     root.close().expect("fixture directory is removed");
 }
 
+#[test]
+fn macos_speed_shortcuts_step_between_presets_without_resuming_playback() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-speed-shortcuts");
+    let media = write_media_fixture(root.path());
+    let shell = Shell::new(&macos_config(root.path(), &[])).unwrap();
+    for (id, key) in [("speed-up", "Shift+."), ("speed-down", "Shift+,")] {
+        let row = shell.command(id);
+        assert!(row.available && !row.enabled);
+        assert_eq!(row.shortcut.unwrap().label(), key);
+        assert_eq!(
+            refusal(&shell.invoke(id)),
+            Some(RejectReason::NoActiveMedia)
+        );
+    }
+    let open = shell.dispatch(json!({"open": {"source": {"kind": "local", "location": media}}}));
+    assert!(matches!(open, DispatchResult::Accepted { .. }), "{open:?}");
+    assert!(wait_for(|| matches!(
+        shell.snapshot().status,
+        Status::Playing | Status::Paused
+    )));
+    shell.dispatch(json!({"set_paused": {"paused": true}}));
+    assert!(wait_for(|| shell.snapshot().status == Status::Paused));
+    for (id, speed) in [
+        ("speed-up", 1.25),
+        ("speed-up", 1.5),
+        ("speed-up", 2.0),
+        ("speed-down", 1.5),
+        ("speed-down", 1.25),
+        ("speed-down", 1.0),
+        ("speed-down", 0.75),
+        ("speed-down", 0.5),
+    ] {
+        assert!(shell.command(id).enabled);
+        assert!(matches!(shell.invoke(id), DispatchResult::Accepted { .. }));
+        assert!(
+            wait_for(|| shell.snapshot().speed == Some(speed)),
+            "{id} to {speed}"
+        );
+        assert_eq!(shell.snapshot().status, Status::Paused);
+    }
+    assert_eq!(shell.invoke("speed-down"), DispatchResult::NoOp {});
+    assert_eq!(shell.snapshot().speed, Some(0.5));
+}
+
 /// Registry rows that need playing or paused media, and the ones that do not.
-const NEED_ACTIVE_MEDIA: [&str; 7] = [
+const NEED_ACTIVE_MEDIA: [&str; 9] = [
     "play-pause",
+    "speed-up",
+    "speed-down",
     "seek-back",
     "seek-forward",
     "subtitle-delay-forward",

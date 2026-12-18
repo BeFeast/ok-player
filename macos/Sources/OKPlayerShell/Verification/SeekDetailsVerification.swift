@@ -191,14 +191,16 @@ extension VerifyRun {
             abs((self.snapshot.timePos ?? -1) - 1.5) <= 0.25
         }
 
-        // 1. Click time readout: remaining -> total -> remaining.
-        let initialTrailing = seekOsc.trailingLabel.title
+        // 1. Click the video time readout: total -> remaining -> total.
+        let initialTotal = seekOsc.trailingLabel.title
         seekOsc.trailingLabel.performClick(nil)
-        let toggledTotal = seekOsc.trailingLabel.title
+        let remaining = seekOsc.trailingLabel.title
         seekOsc.trailingLabel.performClick(nil)
-        let restoredRemaining = seekOsc.trailingLabel.title
-        if !initialTrailing.hasPrefix("-") || toggledTotal != seekOsc.transport?.total
-            || restoredRemaining != initialTrailing {
+        let restoredTotal = seekOsc.trailingLabel.title
+        interactionChecks.append(["name": "time-readout", "initial": initialTotal,
+                                  "remaining": remaining, "restored": restoredTotal])
+        if initialTotal != seekOsc.transport?.total || !remaining.hasPrefix("-")
+            || remaining != seekOsc.transport?.remaining || restoredTotal != initialTotal {
             failures.append("osc_seek_and_ab:time_readout_toggle")
         }
 

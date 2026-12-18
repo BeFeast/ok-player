@@ -8,23 +8,30 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         didSet { chaptersPane.dispatch = dispatch }
     }
     var onClose: (() -> Void)?
+    var onSelectChapters: (() -> Void)?
+    var onTabChange: ((Tab) -> Void)?
     var onAddFiles: (() -> Void)?
     var onSavePlaylist: (() -> Void)?
+    var onSaveToLibrary: (() -> Void)? { didSet { refreshSaveButton() } }
+    var librarySavingAllowed = false { didSet { if oldValue != librarySavingAllowed { refreshSaveButton() } } }
+    let saveToLibraryButton = TransportOverlay.iconButton("plus", "Save to Playlists…")
+    private lazy var saveWidth = saveToLibraryButton.widthAnchor.constraint(equalToConstant: 0)
     var onDragInvalidated: (() -> Void)?
     weak var focusReturn: NSView? {
         didSet { chaptersPane.focusReturn = focusReturn }
     }
 
     private(set) var list = UpNextList()
+    private var queueRevision = 0
     private(set) var selectedTab: Tab = .chapters
     var chaptersView: ChaptersView { chaptersPane.view }
     let chaptersPane = ChaptersPane()
     let chaptersButton = NSButton(title: "Chapters", target: nil, action: nil)
     let upNextButton = NSButton(title: "Up Next", target: nil, action: nil)
     let closeButton = TransportOverlay.iconButton("xmark", "Close Chapters & Up Next")
-    let nowPlayingCard = UpNextCardView()
-    let nowPlayingTitle = UpNextMaterial.label(size: 12.5, weight: .semibold, color: UpNextMaterial.link)
-    let nowPlayingState = UpNextMaterial.label("NOW PLAYING", size: 10.5, weight: .semibold, color: UpNextMaterial.accent)
+    let nowPlayingCard = PalettePanel(fill: .labelColor.withAlphaComponent(0.055), border: .clear, radius: 14)
+    let nowPlayingTitle = UpNextMaterial.title(weight: .semibold)
+    let nowPlayingState = UpNextMaterial.label("Now playing", size: 12, weight: .medium, color: UpNextMaterial.link)
     let headingLabel = UpNextMaterial.label(size: 11, weight: .semibold, color: UpNextMaterial.muted)
     let emptyLabel = UpNextMaterial.label("Just this file", size: 13, weight: .semibold)
     let addFilesButton = AccentButton(label: "Add files…", target: nil, action: nil)
@@ -35,14 +42,20 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let tableView = UpNextTableView()
     let insertionLine = NSView()
 
+    private let backdrop = PalettePanel(fill: NSColor.panelTint(opacity: 0.52),
+                                        border: .separatorColor, radius: 20)
     private let queue = NSView()
     private let footerBar = NSView()
     private let footerDivider = NSView()
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
-    private let nowPlayingIcon = UpNextThumbnail()
+    let nowPlayingIcon = NSImageView()
+    private var currentRowPoster: NSImage?
+    private lazy var artworkWidth = nowPlayingIcon.widthAnchor.constraint(equalToConstant: 32)
     private let scrollView = NSScrollView()
+    private var fullLayout: [NSLayoutConstraint] = []
+    private var compactLayout: [NSLayoutConstraint] = []
+    private var compact = false
     private(set) var rowMenu: NSView?
-    private var rowMenuItems: [NSMenuItem] = []
     var drag: (row: Int, list: UpNextList)?
 
     init() {
@@ -57,14 +70,23 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Extend the shape past the right edge so only its left corners are rounded.
-        let rect = NSRect(x: 0.5, y: 0.5, width: bounds.width + 12, height: bounds.height - 1)
-        let body = NSBezierPath(roundedRect: rect, xRadius: 12, yRadius: 12)
-        UpNextMaterial.paper.setFill()
-        body.fill()
-        NSColor.black.withAlphaComponent(0.12).setStroke()
-        body.stroke()
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+    }
+
+    // Layer colors are snapshots. Resolve them again when the player changes theme.
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for button in [chaptersButton, upNextButton] {
+                button.layer?.backgroundColor = button.state == .on ? NSColor.labelColor.withAlphaComponent(0.105).cgColor : nil
+            }
+            for button in [repeatButton, shuffleButton, autoAdvanceButton] {
+                button.layer?.backgroundColor = button.state == .on ? UpNextMaterial.tint(0.14).cgColor : nil
+            }
+            footerDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+            insertionLine.layer?.backgroundColor = UpNextMaterial.accent.cgColor
+        }
     }
 
     func show(_ list: UpNextList) {
@@ -75,7 +97,11 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             onDragInvalidated?()
         }
         let selection = self.list.row(at: tableView.selectedRow)
+        let resetArtwork = self.list.nowPlaying?.source != list.nowPlaying?.source ||
+            self.list.nowPlaying?.unavailableReason != list.nowPlaying?.unavailableReason
         self.list = list
+        queueRevision &+= 1
+        if resetArtwork { showArtwork(nil, for: nil) }
         refreshQueue()
         if let selection,
            let row = list.rows.firstIndex(where: { $0.index == selection.index && $0.source == selection.source }),
@@ -86,8 +112,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil) {
-        chaptersPane.show(view, source: source, thumbnails: thumbnails)
+    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil,
+                      previews: ChapterPreviews = ChapterPreviews()) {
+        chaptersPane.show(view, source: source, thumbnails: thumbnails, previews: previews)
     }
 
     func showBookmarkError(_ message: String?) {
@@ -102,6 +129,8 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         selectedTab = tab
         refreshTabs()
+        onTabChange?(tab)
+        if tab == .chapters { onSelectChapters?() }
     }
 
     func returnFocus() {
@@ -114,33 +143,79 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         for (tab, button) in buttons {
             let selected = tab == selectedTab
             button.state = selected ? .on : .off
-            button.layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.96).cgColor : nil
-            button.contentTintColor = selected ? UpNextMaterial.link : UpNextMaterial.muted
+            button.contentTintColor = selected ? UpNextMaterial.ink : UpNextMaterial.muted
             button.attributedTitle = NSAttributedString(string: button.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-                .foregroundColor: selected ? UpNextMaterial.link : UpNextMaterial.muted,
+                .font: NSFont.systemFont(ofSize: 14, weight: selected ? .semibold : .medium),
+                .foregroundColor: selected ? UpNextMaterial.ink : UpNextMaterial.muted,
             ])
         }
+        updateLayerColors()
         chaptersPane.isHidden = selectedTab != .chapters
         queue.isHidden = selectedTab != .upNext
+        refreshSaveButton()
+    }
+
+    private func refreshSaveButton() {
+        saveToLibraryButton.isHidden = selectedTab != .upNext || !librarySavingAllowed || onSaveToLibrary == nil
+        saveWidth.constant = saveToLibraryButton.isHidden ? 0 : 28
+        saveToLibraryButton.isEnabled = list.nowPlaying != nil && !list.scanning
+    }
+
+    override func layout() {
+        // At minimum window height the duplicate Now Playing summary would
+        // push the actual queue and the Add Files action behind the footer.
+        let needsCompact = bounds.height < 270
+        if compact != needsCompact {
+            compact = needsCompact
+            tableView.rowHeight = compact ? 40 : 48
+            NSLayoutConstraint.deactivate(compact ? fullLayout : compactLayout)
+            NSLayoutConstraint.activate(compact ? compactLayout : fullLayout)
+            updateSummaryVisibility()
+        }
+        super.layout()
+    }
+
+    private func updateSummaryVisibility() {
+        nowPlayingCard.isHidden = compact || list.nowPlaying == nil
+        headingLabel.isHidden = compact || list.heading == nil
+        emptyDetail.isHidden = compact || list.heading != nil
+    }
+
+    func showArtwork(_ image: CGImage?, for source: MediaSource?) {
+        guard source == nil || source == list.nowPlaying?.source else { return }
+        let unavailable = list.nowPlaying?.unavailableReason != nil
+        let previous = currentRowPoster
+        if let image, source != nil, !unavailable {
+            artworkWidth.constant = image.width > image.height ? 80 : 46
+            nowPlayingIcon.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            nowPlayingIcon.contentTintColor = nil
+            currentRowPoster = (source?.isYouTubeVideoPage == true || source?.isJellyfinStream == true) ? nowPlayingIcon.image : nil
+        } else {
+            artworkWidth.constant = 32
+            nowPlayingIcon.image = UpNextMaterial.symbol(unavailable ? "exclamationmark.triangle" : "waveform", size: 22)
+            nowPlayingIcon.contentTintColor = UpNextMaterial.link
+            currentRowPoster = nil
+        }
+        // A short panel hides the summary. Update an already visible row
+        // too, without rebuilding the list or disturbing selection.
+        guard previous !== currentRowPoster, let index = list.currentIndex,
+              index < tableView.numberOfRows, list.nowPlaying?.isCurrent == true, !unavailable,
+              let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? UpNextCellView else { return }
+        cell.showCurrentArtwork(currentRowPoster)
     }
 
     private func refreshQueue() {
         let now = list.nowPlaying
-        nowPlayingCard.isHidden = now == nil
-        nowPlayingTitle.stringValue = now?.title ?? ""
-        nowPlayingIcon.image = now.flatMap { UpNextMaterial.symbol($0.source.kind == .url ? "network" : "video") }
-        nowPlayingCard.toolTip = now?.location
+        updateSummaryVisibility()
+        nowPlayingState.stringValue = now?.unavailableReason == nil ? "Now playing" : "Up Next"
+        nowPlayingTitle.stringValue = now?.displayTitle ?? ""
+        nowPlayingCard.toolTip = now?.toolTip
         headingLabel.stringValue = list.heading ?? ""
-        headingLabel.isHidden = list.heading == nil
         scrollView.isHidden = list.heading == nil
         emptyLabel.isHidden = list.heading != nil
-        emptyDetail.isHidden = list.heading != nil
         addFilesButton.isHidden = list.heading != nil
         emptyLabel.stringValue = list.scanning ? "Scanning folder…" : "Just this file"
-        emptyDetail.stringValue = now?.source.kind == .url
-            ? "Single URL — no folder. Add files to build a queue."
-            : "Add files to build a queue."
+        emptyDetail.stringValue = "Add files to build a queue."
         refreshFooter()
         showInsertion(before: nil)
         tableView.reloadData()
@@ -172,18 +247,14 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
                           label: list.autoAdvance ? "Auto-advance: On" : "Auto-advance: Off",
                           value: list.autoAdvance ? "On" : "Off")
 
+        refreshSaveButton()
         saveM3uButton.isEnabled = list.canSavePlaylist
-        saveM3uButton.alphaValue = list.canSavePlaylist ? 1.0 : 0.45
-        saveM3uButton.attributedTitle = NSAttributedString(string: "Save .m3u", attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: list.canSavePlaylist ? UpNextMaterial.ink : UpNextMaterial.muted,
-        ])
+        updateLayerColors()
     }
 
     private func styleFooterToggle(_ button: NSButton, active: Bool, label: String, value: String) {
         button.state = active ? .on : .off
         button.contentTintColor = active ? UpNextMaterial.link : UpNextMaterial.muted
-        button.layer?.backgroundColor = active ? UpNextMaterial.tint(0.14).cgColor : nil
         button.toolTip = label
         button.setAccessibilityLabel(label)
         button.setAccessibilityValue(value)
@@ -197,9 +268,20 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let cell = tableView.makeView(withIdentifier: UpNextCellView.reuseIdentifier, owner: self) as? UpNextCellView
             ?? UpNextCellView()
         cell.show(list.rows[row])
+        if row == list.currentIndex, let currentRowPoster {
+            cell.showCurrentArtwork(currentRowPoster)
+        }
+        let revision = queueRevision
         cell.onActions = { [weak self, weak cell] in
-            guard let self, let cell else { return }
+            guard let self, let cell, revision == self.queueRevision else { return }
             self.showRowMenu(forRow: row, anchoredTo: cell.actions)
+        }
+        if list.rows[row].unavailableReason != nil {
+            cell.onRetry = { [weak self, weak cell] in
+                guard let self, let cell, revision == self.queueRevision,
+                      self.selectedTab == .upNext, self.tableView.row(for: cell) == row else { return }
+                self.handle(.activate, row: row)
+            }
         }
         return cell
     }
@@ -215,7 +297,6 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard let rowMenu else { return false }
         rowMenu.removeFromSuperview()
         self.rowMenu = nil
-        rowMenuItems.removeAll()
         return true
     }
 
@@ -230,35 +311,30 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         dismissRowMenu()
         let items = menuItems(forRow: row)
         guard !items.isEmpty else { return }
-        let width: CGFloat = 178
-        let height = CGFloat(items.count) * 26 + 12
+        let width: CGFloat = 204
+        let rowHeight = min(28, max(20, floor((bounds.height - 20) / CGFloat(items.count))))
+        let height = CGFloat(items.count) * rowHeight + 10
         let rect = anchor.convert(anchor.bounds, to: self)
-        let menu = PalettePanel(fill: UpNextMaterial.paper, border: NSColor.black.withAlphaComponent(0.14), radius: 8)
-        menu.frame = NSRect(x: max(4, rect.maxX - width), y: max(6, rect.minY - height),
-                            width: width, height: height)
+        let menu = PalettePanel(fill: .windowBackgroundColor, border: .separatorColor, radius: 10)
+        let fitsBelow = rect.minY - height >= 5
+        let origin = fitsBelow ? rect.minY - height : min(rect.maxY, bounds.height - height - 5)
+        menu.frame = NSRect(x: max(5, rect.maxX - width), y: max(5, origin), width: width, height: height)
         menu.setAccessibilityElement(true)
         menu.setAccessibilityRole(.group)
         menu.setAccessibilityLabel("Queue actions")
         for (index, item) in items.enumerated() {
-            let button = NSButton(title: item.title, target: self, action: #selector(rowMenuButtonChosen(_:)))
-            button.frame = NSRect(x: 8, y: height - 32 - CGFloat(index) * 26, width: width - 16, height: 26)
-            button.alignment = .left
-            button.isBordered = false
-            button.isEnabled = item.isEnabled
-            button.contentTintColor = item.isEnabled ? UpNextMaterial.ink : UpNextMaterial.muted
-            button.tag = index
+            let button = CommandPopoverRow(title: item.title, hints: [], checked: false, enabled: item.isEnabled,
+                                           hasPage: false, accessibilityLabel: nil) { [weak self] in
+                self?.dismissRowMenu()
+                self?.runMenuItem(item)
+            }
+            button.symbol = item.image
+            button.frame = NSRect(x: 4, y: height - 5 - CGFloat(index + 1) * rowHeight,
+                                  width: width - 8, height: rowHeight)
             menu.addSubview(button)
         }
-        rowMenuItems = items
         rowMenu = menu
         addSubview(menu, positioned: .above, relativeTo: queue)
-    }
-
-    @objc private func rowMenuButtonChosen(_ button: NSButton) {
-        guard rowMenuItems.indices.contains(button.tag) else { return }
-        let item = rowMenuItems[button.tag]
-        dismissRowMenu()
-        runMenuItem(item)
     }
 
     func makeMenu(forRow row: Int) -> NSMenu {
@@ -269,31 +345,33 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func menuItems(forRow row: Int) -> [NSMenuItem] {
-        guard list.row(at: row) != nil else { return [] }
+        guard let entry = list.row(at: row) else { return [] }
+        let retry = entry.unavailableReason != nil
         let actions = [
-            ("Play", list.activation(ofRow: row)),
-            ("Play Next", list.playNext(ofRow: row)),
-            ("Move Up", list.moving(from: row, before: row - 1)),
-            ("Move Down", list.moving(from: row, before: row + 2)),
-            ("Remove from Up Next", list.removal(ofRow: row)),
-            ("Clear Queue", list.clearing),
+            (retry ? "Retry" : "Play", retry ? "arrow.clockwise" : "play.fill", list.activation(ofRow: row)),
+            ("Play Next", "text.insert", list.playNext(ofRow: row)),
+            ("Move Up", "arrow.up", list.moving(from: row, before: row - 1)),
+            ("Move Down", "arrow.down", list.moving(from: row, before: row + 2)),
+            ("Remove from Up Next", "minus.circle", list.removal(ofRow: row)),
+            ("Clear Queue", "trash", list.clearing),
         ]
-        return actions.map { title, command in
+        return actions.map { title, symbol, command in
             let item = NSMenuItem(title: title, action: #selector(runMenuItem(_:)), keyEquivalent: "")
+            item.image = UpNextMaterial.symbol(symbol)
             item.isEnabled = command != nil
             item.target = self
-            if let command { item.representedObject = MenuAction(rows: list.rows, command: command) }
+            if let command { item.representedObject = MenuAction(revision: queueRevision, command: command) }
             return item
         }
     }
 
     private struct MenuAction {
-        let rows: [UpNextRow]
+        let revision: Int
         let command: Command
     }
 
     @objc private func runMenuItem(_ item: NSMenuItem) {
-        guard let action = item.representedObject as? MenuAction, list.rows == action.rows else { return }
+        guard let action = item.representedObject as? MenuAction, queueRevision == action.revision else { return }
         dispatch?(action.command)
     }
 
@@ -315,40 +393,64 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     @objc private func repeatChosen() { dispatch?(.playlist(action: .setRepeat(mode: list.nextRepeatMode))) }
     @objc private func shuffleChosen() { dispatch?(.playlist(action: .setShuffle(enabled: !list.shuffle, seed: nil))) }
     @objc private func autoAdvanceChosen() { dispatch?(.playlist(action: .setAutoAdvance(enabled: !list.autoAdvance))) }
+    @objc private func saveToLibraryChosen() {
+        if librarySavingAllowed && !saveToLibraryButton.isHidden && saveToLibraryButton.isEnabled { onSaveToLibrary?() }
+    }
     @objc private func savePlaylistChosen() { onSavePlaylist?() }
 
     // MARK: Layout
 
     private func build() {
+        clipsToBounds = true
+        backdrop.installBackdrop()
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(backdrop)
+        NSLayoutConstraint.activate([
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdrop.topAnchor.constraint(equalTo: topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+
         let tabs = NSView()
-        tabs.wantsLayer = true
-        tabs.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
-        tabs.layer?.cornerRadius = 8
         for button in [chaptersButton, upNextButton] {
             button.setButtonType(.pushOnPushOff)
             button.isBordered = false
             button.wantsLayer = true
-            button.layer?.cornerRadius = 6
+            button.layer?.cornerRadius = 15
+            button.layer?.cornerCurve = .continuous
+            button.image = UpNextMaterial.symbol(button === chaptersButton ? "film.stack" : "text.line.first.and.arrowtriangle.forward")
+            button.imagePosition = .imageLeading
+            button.imageHugsTitle = true
             button.target = self
             button.action = #selector(tabChosen(_:))
             button.translatesAutoresizingMaskIntoConstraints = false
             tabs.addSubview(button)
-            button.widthAnchor.constraint(equalToConstant: 85).isActive = true
         }
+        saveToLibraryButton.contentTintColor = UpNextMaterial.ink
+        saveToLibraryButton.target = self
+        saveToLibraryButton.action = #selector(saveToLibraryChosen)
         closeButton.contentTintColor = UpNextMaterial.muted
         closeButton.target = self
         closeButton.action = #selector(closeChosen)
 
         buildRows()
         buildFooter()
-        nowPlayingIcon.contentTintColor = NSColor.black.withAlphaComponent(0.58)
+        nowPlayingIcon.wantsLayer = true
+        nowPlayingIcon.layer?.cornerRadius = 8
+        nowPlayingIcon.layer?.cornerCurve = .continuous
+        nowPlayingIcon.layer?.masksToBounds = true
+        nowPlayingIcon.imageScaling = .scaleProportionallyUpOrDown
+        nowPlayingIcon.setAccessibilityElement(false)
+        showArtwork(nil, for: nil)
+        nowPlayingTitle.font = .systemFont(ofSize: 14, weight: .semibold)
         emptyDetail.textColor = UpNextMaterial.muted
         emptyDetail.font = .systemFont(ofSize: 12)
         addFilesButton.font = .systemFont(ofSize: 12, weight: .semibold)
         addFilesButton.target = self
         addFilesButton.action = #selector(addFilesChosen)
 
-        for view in [tabs, closeButton, queue, chaptersPane] as [NSView] {
+        for view in [tabs, saveToLibraryButton, closeButton, queue, chaptersPane] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -369,21 +471,28 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scrollView.setContentCompressionResistancePriority(.dragThatCannotResizeWindow, for: .vertical)
         queue.clipsToBounds = true
         NSLayoutConstraint.activate([
-            tabs.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            chaptersButton.leadingAnchor.constraint(equalTo: tabs.leadingAnchor, constant: 3),
-            chaptersButton.topAnchor.constraint(equalTo: tabs.topAnchor, constant: 3),
-            chaptersButton.bottomAnchor.constraint(equalTo: tabs.bottomAnchor, constant: -3),
-            chaptersButton.heightAnchor.constraint(equalToConstant: 28),
-            upNextButton.leadingAnchor.constraint(equalTo: chaptersButton.trailingAnchor),
+            tabs.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            chaptersButton.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
+            chaptersButton.topAnchor.constraint(equalTo: tabs.topAnchor),
+            chaptersButton.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
+            chaptersButton.heightAnchor.constraint(equalToConstant: 30),
+            upNextButton.leadingAnchor.constraint(equalTo: chaptersButton.trailingAnchor, constant: 4),
+            upNextButton.widthAnchor.constraint(equalTo: chaptersButton.widthAnchor),
             upNextButton.topAnchor.constraint(equalTo: chaptersButton.topAnchor),
             upNextButton.bottomAnchor.constraint(equalTo: chaptersButton.bottomAnchor),
-            upNextButton.trailingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: -3),
+            upNextButton.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
             closeButton.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            closeButton.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            saveToLibraryButton.leadingAnchor.constraint(equalTo: tabs.trailingAnchor, constant: 4),
+            saveToLibraryButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            saveWidth,
+            saveToLibraryButton.heightAnchor.constraint(equalToConstant: 28),
+            saveToLibraryButton.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 28),
+            closeButton.heightAnchor.constraint(equalToConstant: 28),
 
-            queue.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 12),
+            queue.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 8),
             queue.leadingAnchor.constraint(equalTo: leadingAnchor),
             queue.trailingAnchor.constraint(equalTo: trailingAnchor),
             queue.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -396,20 +505,19 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             nowPlayingCard.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 14),
             nowPlayingCard.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -14),
             nowPlayingHeight,
-            nowPlayingIcon.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor, constant: 8),
+            nowPlayingIcon.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor, constant: 12),
             nowPlayingIcon.centerYAnchor.constraint(equalTo: nowPlayingCard.centerYAnchor),
-            nowPlayingIcon.widthAnchor.constraint(equalTo: nowPlayingCard.widthAnchor, multiplier: 0.42),
-            nowPlayingIcon.heightAnchor.constraint(equalToConstant: 34),
+            artworkWidth,
+            nowPlayingIcon.heightAnchor.constraint(equalToConstant: 46),
             nowPlayingTitle.leadingAnchor.constraint(equalTo: nowPlayingIcon.trailingAnchor, constant: 10),
-            nowPlayingTitle.trailingAnchor.constraint(lessThanOrEqualTo: nowPlayingCard.trailingAnchor, constant: -8),
-            nowPlayingTitle.bottomAnchor.constraint(equalTo: nowPlayingCard.centerYAnchor, constant: 1),
+            nowPlayingTitle.trailingAnchor.constraint(equalTo: nowPlayingCard.trailingAnchor, constant: -10),
             nowPlayingState.leadingAnchor.constraint(equalTo: nowPlayingTitle.leadingAnchor),
-            nowPlayingState.topAnchor.constraint(equalTo: nowPlayingCard.centerYAnchor, constant: 2),
+            nowPlayingState.topAnchor.constraint(equalTo: nowPlayingCard.topAnchor, constant: 9),
+            nowPlayingTitle.topAnchor.constraint(equalTo: nowPlayingState.bottomAnchor, constant: 2),
 
             headingLabel.topAnchor.constraint(equalTo: nowPlayingCard.bottomAnchor, constant: 15),
             headingLabel.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 20),
             headingLabel.trailingAnchor.constraint(lessThanOrEqualTo: queue.trailingAnchor, constant: -14),
-            scrollView.topAnchor.constraint(equalTo: headingLabel.bottomAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: queue.leadingAnchor, constant: 8),
             scrollView.trailingAnchor.constraint(equalTo: queue.trailingAnchor, constant: -8),
             scrollBottom,
@@ -419,19 +527,28 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             footerBar.bottomAnchor.constraint(equalTo: queue.bottomAnchor),
             footerHeight,
 
-            emptyLabel.topAnchor.constraint(equalTo: nowPlayingCard.bottomAnchor, constant: 18),
             emptyLabel.leadingAnchor.constraint(equalTo: nowPlayingCard.leadingAnchor),
             emptyDetail.topAnchor.constraint(equalTo: emptyLabel.bottomAnchor, constant: 4),
             emptyDetail.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
             emptyDetail.trailingAnchor.constraint(equalTo: nowPlayingCard.trailingAnchor),
+        ])
+        fullLayout = [
+            scrollView.topAnchor.constraint(equalTo: headingLabel.bottomAnchor, constant: 4),
+            emptyLabel.topAnchor.constraint(equalTo: nowPlayingCard.bottomAnchor, constant: 18),
             addFilesButton.topAnchor.constraint(equalTo: emptyDetail.bottomAnchor, constant: 8),
             addFilesButton.leadingAnchor.constraint(equalTo: emptyLabel.leadingAnchor),
-        ])
+        ]
+        compactLayout = [
+            scrollView.topAnchor.constraint(equalTo: queue.topAnchor),
+            addFilesButton.topAnchor.constraint(equalTo: queue.topAnchor),
+            addFilesButton.trailingAnchor.constraint(equalTo: nowPlayingCard.trailingAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: addFilesButton.centerYAnchor),
+        ]
+        NSLayoutConstraint.activate(fullLayout)
     }
 
     private func buildFooter() {
         footerDivider.wantsLayer = true
-        footerDivider.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
         for (button, symbol, action) in [
             (repeatButton, "repeat", #selector(repeatChosen)),
             (shuffleButton, "shuffle", #selector(shuffleChosen)),
@@ -445,12 +562,8 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             button.target = self
             button.action = action
         }
-        saveM3uButton.isBordered = false
-        saveM3uButton.wantsLayer = true
-        saveM3uButton.layer?.cornerRadius = 7
-        saveM3uButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
-        saveM3uButton.layer?.borderWidth = 1
-        saveM3uButton.layer?.borderColor = NSColor.black.withAlphaComponent(0.14).cgColor
+        saveM3uButton.bezelStyle = .rounded
+        saveM3uButton.controlSize = .small
         saveM3uButton.toolTip = "Save playlist as .m3u"
         saveM3uButton.setAccessibilityLabel("Save .m3u")
         saveM3uButton.target = self
@@ -495,8 +608,8 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableView.headerView = nil
         tableView.style = .plain
         tableView.backgroundColor = .clear
-        tableView.rowHeight = 54
-        tableView.intercellSpacing = NSSize(width: 0, height: 4)
+        tableView.rowHeight = 48
+        tableView.intercellSpacing = NSSize(width: 0, height: 2)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.allowsMultipleSelection = false
         tableView.focusRingType = .none
@@ -517,7 +630,6 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         insertionLine.wantsLayer = true
-        insertionLine.layer?.backgroundColor = UpNextMaterial.accent.cgColor
         insertionLine.layer?.cornerRadius = 1
         insertionLine.isHidden = true
         scrollView.contentView.addSubview(insertionLine, positioned: .above, relativeTo: tableView)

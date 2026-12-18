@@ -56,9 +56,12 @@ enum YouTubeCookies {
 
     /// True when `cookies` carry a signed-in YouTube session.
     static func isSignedIn(_ cookies: [WebCookie]) -> Bool {
-        cookies.contains { cookie in
-            signedInNames.contains(cookie.name) && !cookie.value.isEmpty
-                && cookie.domain.lowercased().hasSuffix("youtube.com")
+        let now = Int64(Date().timeIntervalSince1970)
+        return cookies.contains { cookie in
+            let host = cookie.domain.lowercased()
+            return signedInNames.contains(cookie.name) && !cookie.value.isEmpty && cookie.secure
+                && (cookie.expires.map { $0 > now } ?? true)
+                && (host == "youtube.com" || host.hasSuffix(".youtube.com"))
         }
     }
 }

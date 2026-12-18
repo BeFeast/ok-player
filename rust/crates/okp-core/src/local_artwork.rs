@@ -1,0 +1,279 @@
+//! Local poster lookup for an already selected media file. No directory
+//! enumeration, tag-supplied paths, persistent state or writes. The caller
+//! owns the profile and Private gate, and rechecks the key before caching.
+use crate::media_formats;
+use crate::poster_frame::{PosterSource, classify_source, poster_cache_key};
+use crate::url_poster::MAX_THUMBNAIL_BYTES;
+use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+mod embedded;
+#[cfg(test)]
+mod tests;
+
+pub const POSTER_WIDTH: usize = 384;
+pub const POSTER_HEIGHT: usize = 216;
+const MAX_SIDE: u32 = 4096;
+const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+#[derive(Hash, PartialEq)]
+struct Revision {
+    size: u64,
+    modified: std::time::Duration,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Revision {
+    fn from(meta: fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() {
+            return None;
+        }
+        // Opening a cloud placeholder can start a download.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt as _;
+            const SF_DATALESS: u32 = 0x4000_0000;
+            if meta.st_flags() & SF_DATALESS != 0 {
+                return None;
+            }
+        }
+        Some(Self {
+            size: meta.len(),
+            modified: meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    fn open(&self, path: &Path) -> Option<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            let no_follow = libc::O_NOFOLLOW_ANY;
+            #[cfg(not(target_os = "macos"))]
+            let no_follow = libc::O_NOFOLLOW;
+            options.custom_flags(no_follow | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).ok()?;
+        (Self::from(file.metadata().ok()?)? == *self).then_some(file)
+    }
+}
+
+/// A cheap metadata snapshot. A cache hit never reads a picture or scans tags.
+pub struct LocalPoster<'a> {
+    path: &'a str,
+    file: PathBuf,
+    media: Revision,
+    audio: bool,
+    sidecars: Vec<(PathBuf, Revision)>,
+}
+
+impl<'a> LocalPoster<'a> {
+    pub fn discover(path: &'a str) -> Option<Self> {
+        let source = classify_source(path);
+        let file = PathBuf::from(path);
+        if source == PosterSource::Remote
+            || path.starts_with("//")
+            || !file.is_absolute()
+            || file.components().any(|part| part == Component::ParentDir)
+            || media_formats::is_hidden_file(&file)
+            || media_formats::in_macos_package(&file)
+            || !(media_formats::is_media(&file) || file.extension()?.eq_ignore_ascii_case("y4m"))
+        {
+            return None;
+        }
+        // Foundation's temporaryDirectory uses the system /var alias. Spell
+        // out its real location so no-follow also applies to files there.
+        #[cfg(target_os = "macos")]
+        let file = match file.strip_prefix("/var/folders") {
+            Ok(rest) => Path::new("/private/var/folders").join(rest),
+            Err(_) => file,
+        };
+        let parent = file.parent()?;
+        if !local_directory(parent) {
+            return None;
+        }
+        let media = Revision::from(file.symlink_metadata().ok()?)?;
+        let audio = source == PosterSource::Audio;
+        let stem = file.file_stem()?.to_str()?;
+        let mut sidecars = Vec::new();
+        let mut consider = |name: &str| {
+            for ext in EXTENSIONS {
+                let candidate = parent.join(format!("{name}.{ext}"));
+                if let Some(revision) = candidate.symlink_metadata().ok().and_then(Revision::from)
+                    && (1..=MAX_THUMBNAIL_BYTES).contains(&revision.size)
+                    && !sidecars.iter().any(|(path, _)| path == &candidate)
+                {
+                    sidecars.push((candidate, revision));
+                }
+            }
+        };
+        if audio {
+            // Same track and album conventions as the Windows and MPRIS resolvers.
+            for name in [
+                stem, "cover", "folder", "front", "poster", "album", "albumart",
+            ] {
+                consider(name);
+            }
+        } else {
+            // A camera movie and a personal photo often have the same stem.
+            // A loose poster in a shared folder must not label every video there.
+            consider(&format!("{stem}-poster"));
+            consider(&format!("{stem}.poster"));
+            if parent
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(stem))
+            {
+                consider("poster");
+                consider("cover");
+                consider("folder");
+            }
+        }
+        Some(Self {
+            path,
+            file,
+            media,
+            audio,
+            sidecars,
+        })
+    }
+
+    pub fn key(&self) -> String {
+        if !self.audio && self.sidecars.is_empty() {
+            // Also restores the original still when an override is removed.
+            return poster_cache_key(
+                self.path,
+                self.media.size,
+                self.media.modified.as_secs(),
+                self.media.modified.subsec_nanos(),
+            );
+        }
+        // A corrupt higher-priority cover may give way to any later candidate.
+        // Include all revisions so either a repair or a replacement invalidates it.
+        let mut hash = DefaultHasher::new();
+        ("local-art-v1", self.path, &self.media, &self.sidecars).hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+
+    /// Pin the verified file, even if its name is replaced while sampling.
+    pub fn open_video(&self) -> Option<File> {
+        if self.audio {
+            return None;
+        }
+        self.media.open(&self.file)
+    }
+
+    /// Decode a cover into the same BGRx buffer as the software video renderer.
+    /// No audio file is handed to a video decoder to hunt for a picture.
+    pub fn artwork(&self) -> Option<Vec<u8>> {
+        if self.audio
+            && let Some(file) = self.media.open(&self.file)
+            && let Some(bytes) = embedded::picture(file)
+            && let Some(pixels) = decode(&bytes)
+        {
+            return Some(pixels);
+        }
+        self.sidecars.iter().find_map(|(path, revision)| {
+            let file = revision.open(path)?;
+            let mut bytes = Vec::with_capacity(revision.size as usize);
+            file.take(revision.size + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 == revision.size).then(|| decode(&bytes))?
+        })
+    }
+}
+
+fn local_directory(parent: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if !local_mount(parent) {
+        return false;
+    }
+    // Check ancestors in order so an intermediate link cannot redirect even
+    // the candidate metadata probes outside the selected folder.
+    let mut part = PathBuf::new();
+    parent.components().all(|name| {
+        part.push(name);
+        part.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn local_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // Use the cached mount table before stat. A statfs of an offline SMB
+    // path could itself talk to the server. Reject incomplete snapshots.
+    let mut mounts = Vec::<libc::statfs>::with_capacity(128);
+    let bytes = mounts.capacity() * std::mem::size_of::<libc::statfs>();
+    // SAFETY: getfsstat writes at most 'bytes' to the allocated array. Expose
+    // only the initialized prefix after checking the returned record count.
+    unsafe {
+        let n = libc::getfsstat(mounts.as_mut_ptr(), bytes as i32, libc::MNT_NOWAIT);
+        if n <= 0 || n as usize >= mounts.capacity() {
+            return false;
+        }
+        mounts.set_len(n as usize);
+    }
+    mounts.iter().all(|mount| {
+        if mount.f_flags & libc::MNT_LOCAL as u32 != 0 {
+            return true;
+        }
+        let name = mount.f_mntonname.map(|byte| byte as u8);
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let root = Path::new(std::ffi::OsStr::from_bytes(&name[..end]));
+        !on_mount(path, root)
+    })
+}
+
+// The default macOS filesystem is case-insensitive. Match whole components
+// so e.g. two similarly named volumes do not shadow one another.
+#[cfg(any(target_os = "macos", test))]
+fn on_mount(path: &Path, root: &Path) -> bool {
+    let mut parts = path.iter();
+    root.iter()
+        .all(|name| parts.next().is_some_and(|p| p.eq_ignore_ascii_case(name)))
+}
+
+fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    if image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    // Fit rather than cropping the title off a square album or a portrait poster.
+    let art = image
+        .thumbnail(POSTER_WIDTH as u32, POSTER_HEIGHT as u32)
+        .to_rgba8();
+    let left = (POSTER_WIDTH - art.width() as usize) / 2;
+    let top = (POSTER_HEIGHT - art.height() as usize) / 2;
+    let mut output = vec![0; POSTER_WIDTH * POSTER_HEIGHT * 4];
+    for (x, y, pixel) in art.enumerate_pixels() {
+        let index = ((top + y as usize) * POSTER_WIDTH + left + x as usize) * 4;
+        let [r, g, b, a] = pixel.0;
+        let opaque = |c: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+        output[index..index + 4].copy_from_slice(&[opaque(b), opaque(g), opaque(r), 255]);
+    }
+    Some(output)
+}

@@ -134,6 +134,59 @@ final class UpNextControllerTests: XCTestCase {
         super.tearDown()
     }
 
+    func testTransportSwitchesTabsInPlaceAndRepeatingTheSameActionDismisses() {
+        controller.toggle(.upNext)
+        XCTAssertTrue(controller.isShown)
+        XCTAssertEqual(controller.panel.selectedTab, .upNext)
+        controller.toggle(.chapters)
+        XCTAssertTrue(controller.isShown)
+        XCTAssertEqual(controller.panel.selectedTab, .chapters)
+        XCTAssertEqual(session.dispatched, [.invokeCommand(id: UpNextController.commandID)])
+        controller.toggle(.chapters)
+        XCTAssertFalse(controller.isShown)
+        session.enabled = false
+        controller.toggle(.upNext)
+        XCTAssertFalse(controller.isShown)
+    }
+
+    func testChangingToAnItemWithoutChaptersShowsTheQueue() {
+        let initial = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "a"))
+        let replacement = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "b"))
+        controller.sessionChanged(playlist: PlaylistState(), snapshot: initial)
+        controller.toggle(.chapters)
+        controller.sessionChanged(playlist: PlaylistState(), snapshot: initial)
+        XCTAssertEqual(controller.panel.selectedTab, .chapters)
+        controller.sessionChanged(playlist: upNextPlaylist(["a", "b"], current: 1), snapshot: replacement)
+        XCTAssertTrue(controller.isShown)
+        XCTAssertEqual(controller.panel.selectedTab, .upNext)
+    }
+
+    func testSingleReplacementWithoutChaptersClosesThePanel() {
+        let first = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "a"))
+        controller.sessionChanged(playlist: upNextPlaylist(["a"], current: 0), snapshot: first)
+        controller.toggle(.chapters)
+        XCTAssertTrue(controller.isShown)
+        let next = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "b"))
+        controller.sessionChanged(playlist: upNextPlaylist(["b"], current: 0), snapshot: next)
+        XCTAssertFalse(controller.isShown)
+    }
+
+    func testOpeningDoesNotHideChaptersBeforeTheNewTitleLoads() {
+        var item = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "a"))
+        controller.sessionChanged(playlist: PlaylistState(), snapshot: item)
+        controller.toggle(.chapters)
+        for hasChapters in [true, false] {
+            item = SessionSnapshot(status: .opening, source: MediaSource(kind: .local, location: hasChapters ? "b" : "c"))
+            controller.sessionChanged(playlist: PlaylistState(), snapshot: item)
+            XCTAssertEqual(controller.panel.selectedTab, .chapters)
+            item.status = .paused
+            if hasChapters { item.chapters = [Chapter(index: 0, time: 0, title: "Start")] }
+            controller.sessionChanged(playlist: upNextPlaylist(["a", "b", "c"], current: hasChapters ? 1 : 2), snapshot: item)
+            XCTAssertTrue(controller.isShown)
+            XCTAssertEqual(controller.panel.selectedTab, hasChapters ? .chapters : .upNext)
+        }
+    }
+
     func testTheCommandOpensThePanelWhenTheRegistryEnablesItAndTheShellCarriesItOut() {
         XCTAssertTrue(controller.toggle())
         XCTAssertTrue(controller.isShown)
@@ -206,7 +259,7 @@ final class UpNextControllerTests: XCTestCase {
         let panel = controller.panel
         XCTAssertEqual(panel.tableView.numberOfRows, 2)
         XCTAssertEqual(panel.nowPlayingTitle.stringValue, "First film")
-        XCTAssertEqual(panel.nowPlayingState.stringValue, "NOW PLAYING")
+        XCTAssertEqual(panel.nowPlayingState.stringValue, "Now playing")
         XCTAssertEqual(panel.headingLabel.stringValue, "FROM THIS FOLDER · 2")
         XCTAssertTrue(panel.emptyLabel.isHidden)
 

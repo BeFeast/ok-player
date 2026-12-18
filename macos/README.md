@@ -35,11 +35,9 @@ The player returns to Welcome at the end of the queue or when the user closes
 the media (Command-W or **File → Close Media**). **File → History…**
 (Command-Y) opens the History window (see [Welcome and History](#welcome-and-history)).
 
-This preview is for local testing. It does not yet contain the Linux shell's URL
-resolver, saving/cache UI, subtitle styling or update service. Its chrome
-uses the shared BeFeast palette in light and dark, following the system appearance;
-the full macOS UI redesign is still ahead. The app needs macOS 14 or later on Apple
-Silicon. It is signed with a stable self-signed identity when one is configured (see
+The preview supports local files and online media. AppKit windows and controls
+follow the system appearance in Auto, with a Light override in Settings. The app
+needs macOS 14 or later on Apple Silicon. It is signed with a stable self-signed identity when one is configured (see
 [Signing](#signing)); Developer ID signing, notarization and a DMG remain separate
 distribution work. No global libmpv or package-manager installation is needed to run
 the packaged app.
@@ -176,6 +174,21 @@ throwaway certificate with the recipe below, signs two different builds through 
 same script and requires one designated requirement for both, and different ones for
 two ad-hoc builds.
 
+Distribution builds use the original arm64 Keychain client in
+`Helpers/okp-jellyfin-keychain.signed`. Its source is
+[`Helpers/JellyfinKeychain.m`](Helpers/JellyfinKeychain.m), distributed under
+the same GPL-3.0-or-later license as the app. The compiler and signing steps
+for building from source with your own identity are in
+[`build-macos-jellyfin-keychain.sh`](../scripts/build-macos-jellyfin-keychain.sh).
+A rebuild can change the client identity and prevent access to saved logins.
+
+The distribution package requires SHA-256
+`05898083c2426cf969b90c9d0aee2d165fb9bd733802d284fb29b531f7c21455`,
+CDHash `80aff669bff64444045f6bb0b7a82d029054a9be` and the exact requirement
+`identifier "uk.oklabs.ok-player.jellyfin-keychain" and certificate leaf = H"c559d043379c4cb20ab2a1432b593e89aa7706a6"`.
+Leave `OKP_MACOS_JELLYFIN_HELPER` unset to use the bundled input. Any explicit
+override must pass the same checks. Plan a login migration before replacing it.
+
 One-time setup, on any machine with OpenSSL and `gh` logged in to the mirror. The
 certificate must stay the same for the life of the app, because replacing it changes
 the designated requirement; keep `identity.p12` and its password in the team's secret
@@ -266,39 +279,35 @@ the self-hosted Mac. It accepts an exact source SHA, a numeric-IP Forgejo endpoi
 an existing toolchain location, downloads the checksum-pinned ARM64 runtime and
 H.264/AAC fixture from Forgejo generic packages, and runs the same build script.
 
-## Colours
+## Appearance and UI verification
 
-The window chrome takes every colour from `brand/palette.json` at the repository
-root, the palette all three shells share. Before compiling, the build script runs
-`scripts/generate-macos-palette.py`, which turns each semantic role into a case of a
-generated Swift `PaletteRole` with its light and dark sRGB value; `Player.swift` keeps
-no colour values of its own. Each role becomes a dynamic `NSColor`, so the window
-follows the system light/dark switch while it is open. Over video, the neutral
-translucent OSC uses dark-appearance foreground roles in either theme:
+AppKit supplies the window background, text, separators, standard buttons and
+system accent. SwiftUI uses the same colours on Welcome and History. The build
+also generates `PaletteRole` from the light and dark sRGB pairs in
+`brand/palette.json` for shared semantic colours, including links, status,
+warnings and errors. A missing role fails the build. The generator is tested by
+`scripts/tests/macos-palette.Tests.py` and each appearance by `PaletteTests`.
 
-| Element | Role |
-|---|---|
-| Window background | `canvas` |
-| Open button | `accent` fill, `onAccent` label |
-| Keyboard focus ring on the Open button and the scrubber | `focus` |
-| Status text (the hint under the Open button) | `textMuted` |
-| Loading and buffering line, toast, failure card title | `text` |
-| Failure card message, icon | `textMuted`, `danger` |
-| Failure card Retry button | `accent` fill, `onAccent` label |
-| Transport icons, elapsed time, speed, chapter ticks | Dark `text` |
-| Trailing time label | `textMuted` |
-| Scrubber track, buffered range, progress and knob | `borderSubtle`, `border`, `accent`, `onAccent` |
-| Volume track, level up to 100 %, boost above it, 100 % mark | `borderSubtle`, `accent`, `warning`, `text` |
-| Volume level while muted | `textMuted` |
-| Up Next and track popovers over video | Light `surface`, `borderSubtle`, `text`, `selected` |
-| Up Next title, item titles; item numbers, heading, NOW PLAYING | `text`; `textMuted` |
-| Now Playing card and the current item's row | `selected` |
-| Play mark of the current item; Up Next button while the panel is open | `link` |
+The transport and volume controls stay dark over video. Other floating panels
+use the window appearance, including the command menu, Chapters, Up Next,
+Lyrics and track pickers. Their material blends inside the window. A neutral
+tint keeps text legible without altering the video surface. The backdrop is
+excluded from hit testing. File and folder pickers, alerts, share destinations
+and the sign-in page retain their system or provider controls.
 
-The video surface gets no tint. A malformed palette or a role missing from one
-appearance fails the build. `scripts/tests/macos-palette.Tests.py` checks that the
-generated table carries the JSON values, and the XCTest target checks that every role
-resolves to its light value in Aqua and its dark value in Dark Aqua.
+In **Settings → Appearance**, Light and Dark set the window appearance
+immediately. Auto follows macOS. The player preview uses the same setting.
+**Subtitles** renders a sample using the confirmed position, size and style.
+Long pages have a section menu that scrolls the current page without rebuilding
+fields or losing unsaved edits. Search and keyboard navigation remain available.
+
+Use the scenarios under `macos/verification` with the packaged app to check the
+corresponding views. Run both appearances with the same fixture and a fresh
+profile for each build. For visual comparisons keep the window size, playback
+position, selected row and data identical. Inspect long titles, absent images,
+empty states and the smallest supported sizes as well as populated views.
+The tests in `OKPlayerShellTests` exercise mounted controls, keyboard focus,
+button targets and command routing independently of the PNG captures.
 
 The workflow uploads `ok-player-macos-arm64.zip`, source identity, SHA-256, version,
 signing mode, compiler and test logs, dylib/rpath/signature inspection and smoke
@@ -388,7 +397,10 @@ occluded cue.
 app's normal file-open path. It checks the engine-selected subtitle and exact
 seek, OSC hit testing, the cue rectangle relative to the OSC, and the base
 position after auto-hide in normal and fullscreen windows. Its 2× renderer reads glyphs on a controlled gray
-fixture before the window chrome is composited. The screenshot mode records
+fixture before the window chrome is composited. When the OSC hides or returns during the same cue,
+the verifier allows up to 750 ms for the glyphs to move from their previous position. It checks the
+first changed position in either direction, or the unchanged position on timeout. Each checkpoint
+records the sampled heights in `glyph_bottom_samples_pixels`, measured from the bottom. The screenshot mode records
 either a 2× WindowServer capture or a 2× render from the live libmpv context
 composited with the app's laid-out chrome. The result records the physical
 window's backing scale separately. The app-composite images use AppKit's
@@ -434,9 +446,11 @@ creates another GL context. Nothing draws on the main thread.
 ## Transport controls
 
 The transport controls (`Sources/OKPlayerShell/OSC/`) float at the bottom of the
-video on the same dark neutral scrim in both appearances: play/pause, previous and next item,
-the scrubber and time labels, the time readout, the speed menu, mute, the volume slider and the
-fullscreen button. Every string, fraction and rule they show comes from the
+video. The time labels flank a full-width seek bar above a centered transport
+group. Volume and speed sit to its left, with tracks, chapters, capture and
+window actions to the right. The overflow menu holds actions that do not fit.
+The right-click menu provides a row of common commands and a searchable list.
+Every string, fraction and rule the playback controls show comes from the
 session's `transport` query (`docs/session-abi.md`, "Transport controls"), which
 applies the core's time, buffered-range, chapter, volume and visibility rules; the
 Swift side only turns input into commands and keeps the hide timer.
@@ -539,8 +553,13 @@ from the session's command registry and shortcut table (`docs/session-abi.md`,
   table; a layout whose characters are not ASCII uses the key in the same place on the
   US layout. Every key press, and every command a menu item runs, reveals the transport
   controls.
+- **Playback speed:** press Shift+Period (`>`) to speed up or Shift+Comma (`<`) to
+  slow down. Each press moves one step through the Playback menu choices
+  (0.5×, 0.75×, 1×, 1.25×, 1.5×, 2×) and keeps a paused video paused. Period
+  and Comma alone still step through frames. Settings → Shortcuts lets you
+  change either binding. Existing custom shortcuts take precedence.
 - **Held keys:** the session's `repeating_shortcuts` query lists the steps a held key
-  repeats (seek, volume, frame, subtitle delay, size and cues). Any other command runs
+  repeats (seek, volume, frame, speed, subtitle delay, size and cues). Any other command runs
   once per physical press: AppKit's auto-repeats of a held Space, M or F are taken and
   run nothing, whether the video or the scrubber has keyboard focus.
 - **Commands this shell carries out:** Open file, Open folder, Fullscreen and Escape
@@ -590,10 +609,21 @@ delay and size rows, each with the session's readout and a step down and up.
 
 The Up Next panel (`Sources/OKPlayerShell/UpNext/`) lists the session playlist
 (`SessionStore.playlist`, from `playlist_changed`) on the right of the video, between
-the title bar and the transport controls. A pinned Now Playing card names the current
-item (libmpv's media title, else the item's label); under it every item is listed in
-playlist order with its number, the current one marked with a play mark on the
-selected fill.
+the title bar and the transport controls. The Now Playing summary gives way to
+the list in short windows. The current row stays marked in either layout. The
+Chapters tab shares the panel with Up Next. A row uses its available width for
+the title and timestamp until a real frame arrives. Long titles wrap to two
+lines and the full title remains available as a tooltip.
+
+For YouTube chapters the open panel requests `chapter_frames` from the
+session. If the resolver supplied a storyboard, the session fetches the
+required sheets and publishes individual frames by chapter timestamp.
+When Replay Cache finishes a download, the panel can decode frames from
+the local file and replace the samples without reopening playback. A seek
+always uses the chapter start, even when its preview skips an opening fade.
+Text and timestamps remain usable when neither source is available. Private
+Session suppresses online chapter previews. Changing the current chapter
+preserves the scroll position when the new selection is already visible.
 
 - **Show and hide:** the list button on the transport controls and the menu bar's
   **Playback → Chapters & Up Next** run the registry command `chapters-up-next`, which
@@ -611,7 +641,8 @@ selected fill.
   Hiding the panel gives focus back to the video. A scroll over the panel scrolls the
   list instead of changing the volume.
 
-Drag to reorder, Add to queue, Play next and saving the playlist come later.
+The queue also supports drag reordering, row actions, repeat, shuffle,
+auto-advance and saving an M3U playlist.
 
 ## Welcome and History
 
@@ -623,15 +654,21 @@ and `history.private_session` events while they are on screen.
 
 - **Welcome view.** Presented over the window's theme canvas while nothing is
   loaded, no folder is being read and no error is up. The content begins below
-  the native titlebar controls. With an empty history it is a first-run card:
-  Open… and a drop hint. Otherwise it is the Continue watching shelf from the
-  `welcome_shelf` query (three entries, as on Linux): per card the title, the watched
-  bar, the state ("30m left", "✓ Finished") and when it was last opened, as many
-  cards as the width takes, then the History button, Open… and the drop hint. No
-  posters yet. A click on a card opens it without a `resume_from`, so the session's
-  resume rule decides the position.
-- **History window.** An `NSHostingController` window from **File → History…**
-  (Command-Y) or the shelf's History button. The registry has no command for it, so
+  the native titlebar controls. With an empty history the first-run view
+  offers Open File and Open URL alongside a drop hint. Otherwise the
+  `welcome_shelf` query supplies up to three
+  entries. The newest has a large preview with its title and watch state below,
+  with the other entries on the right. At 440 × 280 the leading caption moves
+  onto its image so that all three entries still fit above both open actions.
+  The History link stays in the heading, with recording status and Settings in
+  the footer. Clicking a preview or its title
+  opens it without a `resume_from`, so the session decides the position.
+- **History.** The shelf's History link and **File → History…** (Command-Y)
+  show History in place while idle. During playback the menu opens a separate
+  window. Wide windows can switch between cover grids and a list. At narrow
+  widths or short heights History uses the list automatically. Both views
+  offer the same actions and day groups. History uses an
+  `NSHostingController`. The registry has no command for it, so
   the menu bar places the history integration's own item after Open Recent
   (`StandardMenuItem.history`). It shows the `page` query: the search
   field (every change asks the session again), the private-session switch with its

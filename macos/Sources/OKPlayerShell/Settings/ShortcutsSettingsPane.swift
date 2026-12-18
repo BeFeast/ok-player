@@ -17,13 +17,12 @@ final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
 
     init(rows: [ShortcutRow]) {
         super.init(frame: .zero)
-        let panel = PalettePanel(radius: 8)
+        let panel = SettingsStyle.group()
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
 
-        let title = NSTextField(labelWithString: "Keyboard Shortcuts")
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
         searchField.placeholderString = "Search commands or keys"
+        searchField.controlSize = .large
         searchField.setAccessibilityLabel("Search shortcuts")
         searchField.delegate = self
         resetAllButton.target = self
@@ -38,10 +37,10 @@ final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
         let controls = NSStackView(views: [searchField, resetAllButton])
         controls.spacing = 8
         resetAllButton.setContentHuggingPriority(.required, for: .horizontal)
-        let column = NSStackView(views: [title, controls, problemLabel, emptyLabel, list])
+        let column = NSStackView(views: [controls, problemLabel, emptyLabel, list])
         column.orientation = .vertical
         column.alignment = .leading
-        column.spacing = 10
+        column.spacing = 15
         column.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(column)
         NSLayoutConstraint.activate([
@@ -191,11 +190,11 @@ private final class ShortcutRecorderButton: NSButton {
         self.slot = slot
         super.init(frame: .zero)
         bezelStyle = .rounded
-        controlSize = .small
-        font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        controlSize = .regular
+        font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         widthAnchor.constraint(greaterThanOrEqualToConstant: 73).isActive = true
         setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.defaultHigh, for: .horizontal)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(action:slot:)") }
@@ -233,6 +232,14 @@ private final class ShortcutSettingsRow: NSView {
             button.controlSize = .small
             button.setContentHuggingPriority(.required, for: .horizontal)
         }
+        for (button, image) in [(clear, "xmark.circle"), (resetButton, "arrow.counterclockwise")] {
+            button.image = NSImage(systemSymbolName: image, accessibilityDescription: nil)
+            button.imagePosition = .imageOnly
+            button.isBordered = false
+            button.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        }
+        resetButton.toolTip = "Reset \(binding.label)"
         resetButton.target = self
         resetButton.action = #selector(resetRow)
         resetButton.setAccessibilityLabel("Reset \(binding.label)")
@@ -242,10 +249,11 @@ private final class ShortcutSettingsRow: NSView {
         clear.setAccessibilityLabel("Clear secondary shortcut for \(binding.label)")
         problem.textColor = PaletteRole.danger.color
 
-        let line = SettingsBackdrop(.borderSubtle)
-        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        let line = SettingsStyle.divider()
         let fields = NSStackView(views: [title, primary, secondary, clear, resetButton])
-        fields.spacing = 5
+        fields.distribution = .fill
+        fields.spacing = 7
+        resetButton.trailingAnchor.constraint(equalTo: fields.trailingAnchor).isActive = true
         fields.heightAnchor.constraint(greaterThanOrEqualToConstant: 37).isActive = true
         let stack = NSStackView(views: [fields, problem, line])
         stack.orientation = .vertical

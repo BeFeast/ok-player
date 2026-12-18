@@ -2333,12 +2333,12 @@ pub(crate) fn drain_mpv_events(
     status_toast: &StatusToast,
 ) -> Option<VideoDimensions> {
     let events = {
-        let state = state.borrow();
-        state
-            .mpv
-            .as_ref()
-            .map(Mpv::take_lifecycle_events)
-            .unwrap_or_default()
+        let mut state = state.borrow_mut();
+        let player = &mut *state;
+        let mpv = player.mpv.as_ref()?;
+        player
+            .resolved_playback
+            .take_events(mpv, &mut player.url_resolver)
     };
 
     let mut auto_fit_dimensions = None;
@@ -2445,7 +2445,8 @@ pub(crate) fn drain_mpv_events(
                     apply_endfile_eof_diagnostic(state, path.as_deref(), &diagnostic_messages);
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else if !failed {
+                } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
+                {
                     if state.borrow().playlist.list().repeat() != RepeatMode::One {
                         finish_current_progress(state, path.as_deref(), last_duration);
                     }
@@ -2472,9 +2473,14 @@ pub(crate) fn drain_mpv_events(
                 // `apply_endfile_error` so it is unit-testable without an engine.
                 if fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
-                } else if !retry_refused_stream(state, path.as_deref(), &diagnostic_messages) {
+                } else if !fallback_guest_or_kept_stream(state, path.as_deref())
+                    && !retry_refused_stream(state, path.as_deref(), &diagnostic_messages)
+                {
                     apply_endfile_error(state, error, path.as_deref(), &diagnostic_messages);
                 }
+            }
+            MpvEvent::AudioGraphFailed { message } => {
+                state.borrow_mut().karaoke.record_graph_failure(message);
             }
             MpvEvent::CommandReply { request_id, error } => {
                 complete_screenshot_capture(state, status_toast, request_id, error);

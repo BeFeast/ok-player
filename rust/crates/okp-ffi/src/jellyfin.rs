@@ -1,0 +1,299 @@
+//! The shell serializes requests for each client on a background queue.
+
+use okp_core::jellyfin::{Jellyfin, ReportCancellation};
+use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
+use std::ffi::{CStr, CString, c_char};
+use std::ptr;
+use std::sync::Mutex;
+
+const FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
+
+pub struct OkpJellyfin {
+    client: Mutex<Jellyfin>,
+    reports: ReportCancellation,
+}
+
+/// Create an independent, in-memory Jellyfin catalogue session.
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
+    let client = Jellyfin::default();
+    Box::into_raw(Box::new(OkpJellyfin {
+        reports: client.report_cancellation(),
+        client: Mutex::new(client),
+    }))
+}
+
+/// Cancel progress reports for current readers, including one waiting on
+/// server validation. This does not wait for a request or change saved consent.
+///
+/// # Safety
+/// `client` must be null or a live handle. May overlap `okp_jellyfin_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.reports.cancel();
+    }
+}
+
+/// Blocking request. Release a non-null JSON response with `okp_string_free`.
+/// No request or response should be logged.
+///
+/// # Safety
+/// `client` must be null or a live handle. Serialize requests for each client.
+/// Only `okp_jellyfin_cancel_reports` may overlap this call.
+/// `request_json` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_request(
+    client: *mut OkpJellyfin,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if request_json.is_null() {
+        return ptr::null_mut();
+    }
+    let request = unsafe { CStr::from_ptr(request_json) }.to_bytes();
+    let Ok(mut session) = client.client.lock() else {
+        return ptr::null_mut();
+    };
+    let response = session.request(request);
+    CString::new(response.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Pass -1 to list external SRT tracks for an open Direct Play location.
+/// Pass a listed stream index on a worker to download the viewer's choice.
+/// Release non-null JSON with `okp_string_free`. Never log either value.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_subtitles(
+    location: *const c_char,
+    index: i32,
+) -> *mut c_char {
+    if location.is_null() || index < -1 {
+        return ptr::null_mut();
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::subtitles(location, (index >= 0).then_some(index))
+        .and_then(|value| CString::new(value.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Blocking, read-only cast and chapter lookup for an open Jellyfin stream.
+/// Use -1 for the cast or a zero-based actor index for related movies.
+/// Release the returned JSON with `okp_string_free`. Never log either value.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_focus(location: *const c_char, actor: i32) -> *mut c_char {
+    if location.is_null() || actor < -1 {
+        return ptr::null_mut();
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::focus(location, usize::try_from(actor).ok())
+        .and_then(|value| CString::new(value.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Read the base64 JPEG for a member of the already-displayed cast on a worker.
+/// Release a non-null result with `okp_string_free`.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_focus_portrait(
+    location: *const c_char,
+    actor: i32,
+) -> *mut c_char {
+    if location.is_null() || actor < 0 {
+        return ptr::null_mut();
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::focus_portrait(location, actor as usize)
+        .and_then(|bytes| CString::new(bytes).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// On a worker, read the first Trickplay sample at or after `start` and
+/// strictly before `end` in seconds. Use zero for an unknown end. Writes
+/// one 160×90 BGRx frame on success and leaves the buffer untouched on failure.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string. `pixels` must
+/// be null or point to `capacity` writable bytes separate from `location`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_chapter_frame(
+    location: *const c_char,
+    start: f64,
+    end: f64,
+    pixels: *mut u8,
+    capacity: usize,
+) -> bool {
+    if location.is_null() || pixels.is_null() || capacity < FRAME_BYTES {
+        return false;
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return false;
+    };
+    let end = (end != 0.0).then_some(end);
+    let Some(frame) = okp_core::jellyfin::chapter_frame(location, start, end) else {
+        return false;
+    };
+    if frame.len() != FRAME_BYTES {
+        return false;
+    }
+    unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), pixels, FRAME_BYTES) };
+    true
+}
+
+/// Discard a client locally. Issue `logout` first for remote sign-out.
+///
+/// # Safety
+/// `client` must be null or a live handle from `okp_jellyfin_new` without
+/// any in-flight calls. The handle must never be used after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_free(client: *mut OkpJellyfin) {
+    if !client.is_null() {
+        drop(unsafe { Box::from_raw(client) });
+    }
+}
+
+/// Read only the reference edit fingerprint on a background worker.
+/// Release the result with okp_string_free.
+///
+/// # Safety
+/// Path must be null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_local_scene_movie(path: *const c_char) -> *mut c_char {
+    if path.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::local_scene_movie(path)
+        .and_then(|v| CString::new(v.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// In-memory projection for a verified reference edit. Free with okp_string_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn okp_reference_scene_at(seconds: f64, original_audio: bool) -> *mut c_char {
+    okp_core::jellyfin::scene_at(seconds, original_audio)
+        .and_then(|v| CString::new(v.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_require_an_open_reader_and_a_valid_index() {
+        unsafe {
+            for location in [
+                ptr::null(),
+                c"\xff".as_ptr(),
+                c"movie.mkv".as_ptr(),
+                c"okpjellyfin://missing".as_ptr(),
+            ] {
+                for index in [-2, -1, 0, i32::MAX] {
+                    assert!(okp_jellyfin_subtitles(location, index).is_null());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_requires_an_active_stream_and_a_valid_selection() {
+        unsafe {
+            assert!(okp_jellyfin_focus(ptr::null(), -1).is_null());
+            assert!(okp_jellyfin_focus(c"movie.mkv".as_ptr(), -1).is_null());
+            assert!(okp_jellyfin_focus(c"okpjellyfin://missing".as_ptr(), 0).is_null());
+            assert!(okp_jellyfin_focus(c"okpjellyfin://missing".as_ptr(), -2).is_null());
+            assert!(okp_jellyfin_focus_portrait(ptr::null(), 0).is_null());
+            assert!(okp_jellyfin_focus_portrait(c"movie.mkv".as_ptr(), 0).is_null());
+            assert!(okp_jellyfin_focus_portrait(c"movie.mkv".as_ptr(), -1).is_null());
+        }
+    }
+
+    #[test]
+    fn chapter_frame_rejects_invalid_buffers_and_locations_without_writing() {
+        let uri = c"okpjellyfin://missing".as_ptr();
+        let mut bytes = vec![7u8; FRAME_BYTES];
+        let out = bytes.as_mut_ptr();
+        unsafe {
+            assert!(!okp_jellyfin_chapter_frame(
+                uri,
+                0.0,
+                1.0,
+                ptr::null_mut(),
+                FRAME_BYTES
+            ));
+            assert!(!okp_jellyfin_chapter_frame(
+                uri,
+                0.0,
+                1.0,
+                out,
+                FRAME_BYTES - 1
+            ));
+            for location in [ptr::null(), c"\xff".as_ptr(), c"movie.mkv".as_ptr(), uri] {
+                assert!(!okp_jellyfin_chapter_frame(
+                    location,
+                    0.0,
+                    0.0,
+                    out,
+                    FRAME_BYTES
+                ));
+            }
+        }
+        assert!(bytes.iter().all(|&byte| byte == 7));
+    }
+
+    #[test]
+    fn report_cancellation_does_not_need_the_worker_lock() {
+        let handle = okp_jellyfin_new();
+        unsafe {
+            okp_jellyfin_cancel_reports(ptr::null());
+            let client = &*handle;
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = client.client.lock().unwrap();
+                scope.spawn(move || {
+                    okp_jellyfin_cancel_reports(client);
+                    tx.send(()).unwrap();
+                });
+                let cancelled = rx.recv_timeout(std::time::Duration::from_secs(3));
+                drop(worker);
+                cancelled.unwrap();
+            });
+            okp_jellyfin_free(handle);
+        }
+    }
+
+    #[test]
+    fn jellyfin_handles_null_and_releases_owned_replies() {
+        let client = okp_jellyfin_new();
+        unsafe {
+            assert!(okp_jellyfin_request(ptr::null_mut(), ptr::null()).is_null());
+            assert!(okp_jellyfin_request(client, ptr::null()).is_null());
+            let reply = okp_jellyfin_request(client, cr#"{"action":"recent"}"#.as_ptr());
+            assert!(!reply.is_null());
+            let response: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap();
+            assert_eq!(response["expired"], true);
+            crate::okp_string_free(reply);
+            okp_jellyfin_free(client);
+            okp_jellyfin_free(ptr::null_mut());
+        }
+    }
+}

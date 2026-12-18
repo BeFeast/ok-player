@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::time_code;
 
+mod editor;
+pub use editor::*;
+
 /// The shortest deliberate export selection accepted by the product model.
 pub const MIN_EXPORT_DURATION_SECONDS: f64 = 1.0;
 /// The longest selection accepted by the export workflow.
@@ -116,6 +119,17 @@ impl ClipExportFormat {
     }
 }
 
+/// Audio for an MP4 export, independent of the player's volume and track IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipExportAudio {
+    /// Include the first embedded audio stream, if present.
+    #[default]
+    Original,
+    /// Produce a video-only file with no audio stream.
+    Muted,
+}
+
 /// Pure command payload ready for an encoder implementation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipExportRequest {
@@ -200,13 +214,16 @@ pub fn clip_export_eligibility(
         end_seconds,
     };
     let duration_seconds = selection.duration_seconds();
-    if duration_seconds < limits.min_seconds {
+    // Subtracting two independently parsed frame labels can lose a few ULPs
+    // at an inclusive limit. Keep the allowance below a nanosecond.
+    let roundoff = (2.0 * end_seconds * f64::EPSILON).min(1e-9);
+    if duration_seconds + roundoff < limits.min_seconds {
         return ClipExportEligibility::SelectionTooShort {
             duration_seconds,
             min_seconds: limits.min_seconds,
         };
     }
-    if duration_seconds > limits.max_seconds {
+    if duration_seconds - roundoff > limits.max_seconds {
         return ClipExportEligibility::SelectionTooLong {
             duration_seconds,
             max_seconds: limits.max_seconds,
@@ -475,21 +492,29 @@ pub fn default_range(
 }
 
 /// Format seconds for editable start/end timecode inputs.
-/// Whole seconds format as `MM:SS` (or `HH:MM:SS`); fractional seconds keep tenths/hundredths.
+/// Preserve FFmpeg's microsecond precision across repeated edits and frame steps.
 #[must_use]
 pub fn format_editable_time(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "00:00".to_owned();
     }
-    let rounded_tenths = (seconds * 10.0).round() / 10.0;
-    let whole = rounded_tenths.floor();
-    let frac = rounded_tenths - whole;
-    if frac < 0.05 {
-        time_code::format_clock(whole)
+    let micros = (seconds * 1_000_000.0).round() as u64;
+    let base = time_code::format_clock((micros / 1_000_000) as f64);
+    let fraction = micros % 1_000_000;
+    if fraction == 0 {
+        return base;
+    }
+    format!("{base}.{fraction:06}")
+        .trim_end_matches('0')
+        .to_owned()
+}
+
+fn ffmpeg_time(seconds: f64) -> String {
+    let seconds = seconds.max(0.0);
+    if (seconds * 1_000.0).fract() == 0.0 {
+        format!("{seconds:.3}")
     } else {
-        let base = time_code::format_clock(whole);
-        let tenths = (frac * 10.0).round() as u64;
-        format!("{base}.{tenths}")
+        format!("{seconds:.6}")
     }
 }
 
@@ -703,6 +728,12 @@ fn find_ffmpeg_on_system() -> Option<PathBuf> {
             }
         }
     }
+    // Finder launches GUI apps with a minimal PATH. Honour the user's existing
+    // CLI installation without modifying the environment of the entire app.
+    #[cfg(target_os = "macos")]
+    if let Some(binary) = env::var_os("HOME").and_then(|home| user_ffmpeg(Path::new(&home))) {
+        return Some(binary);
+    }
     #[cfg(unix)]
     {
         for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
@@ -713,6 +744,28 @@ fn find_ffmpeg_on_system() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn user_ffmpeg(home: &Path) -> Option<PathBuf> {
+    let candidate = home.join(".local/bin/ffmpeg");
+    (home.is_absolute() && is_executable_file(&candidate)).then_some(candidate)
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn finder_fallback_requires_an_absolute_home_and_an_executable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let file = bin.join("ffmpeg");
+    fs::write(&file, b"").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(user_ffmpeg(home.path()), None);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(user_ffmpeg(home.path()), Some(file));
+    assert_eq!(user_ffmpeg(Path::new(".")), None);
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -741,8 +794,38 @@ pub fn build_encode_args(
     format: ClipExportFormat,
     staged_output: &Path,
 ) -> Vec<String> {
-    let start = format!("{:.3}", selection.start_seconds.max(0.0));
-    let duration = format!("{:.3}", selection.duration_seconds().max(0.0));
+    build_encode_args_with_audio(
+        source,
+        selection,
+        format,
+        ClipExportAudio::Original,
+        staged_output,
+    )
+}
+
+/// GIF is always silent. A muted MP4 requires video, while the original
+/// mapping still accepts an audio-only source.
+#[must_use]
+pub fn build_encode_args_with_audio(
+    source: &Path,
+    selection: ClipExportSelection,
+    format: ClipExportFormat,
+    audio: ClipExportAudio,
+    staged_output: &Path,
+) -> Vec<String> {
+    encode_args(source, selection, format, audio, staged_output, None)
+}
+
+fn encode_args(
+    source: &Path,
+    selection: ClipExportSelection,
+    format: ClipExportFormat,
+    audio: ClipExportAudio,
+    staged_output: &Path,
+    video_filter: Option<String>,
+) -> Vec<String> {
+    let start = ffmpeg_time(selection.start_seconds);
+    let duration = ffmpeg_time(selection.duration_seconds());
     let mut args = vec![
         "-nostdin".to_owned(),
         "-hide_banner".to_owned(),
@@ -758,15 +841,53 @@ pub fn build_encode_args(
         source.to_string_lossy().into_owned(),
         "-t".to_owned(),
         duration,
+        // A short clip can be shared independently of its source. Do not
+        // carry across location, titles, per-stream labels or chapter data.
+        "-map_metadata".to_owned(),
+        "-1".to_owned(),
+        "-map_metadata:s".to_owned(),
+        "-1".to_owned(),
+        "-map_chapters".to_owned(),
+        "-1".to_owned(),
     ];
 
     match format {
         ClipExportFormat::VideoClip => {
+            match audio {
+                ClipExportAudio::Original => args.extend([
+                    "-map".to_owned(),
+                    if video_filter.is_some() {
+                        "0:v:0"
+                    } else {
+                        "0:v:0?"
+                    }
+                    .to_owned(),
+                    "-map".to_owned(),
+                    "0:a:0?".to_owned(),
+                ]),
+                ClipExportAudio::Muted => {
+                    args.extend(["-map".to_owned(), "0:v:0".to_owned(), "-an".to_owned()])
+                }
+            }
+            if let Some(graph) = video_filter {
+                // Bound the scale/LUT filter worker pool independently of the encoder.
+                args.extend(["-filter_threads".to_owned(), "2".to_owned()]);
+                args.extend(["-vf".to_owned(), graph]);
+                args.extend(
+                    [
+                        "-colorspace",
+                        "bt709",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-color_range",
+                        "tv",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
             args.extend([
-                "-map".to_owned(),
-                "0:v:0?".to_owned(),
-                "-map".to_owned(),
-                "0:a:0?".to_owned(),
                 "-c:v".to_owned(),
                 "libx264".to_owned(),
                 "-preset".to_owned(),
@@ -775,10 +896,16 @@ pub fn build_encode_args(
                 "20".to_owned(),
                 "-pix_fmt".to_owned(),
                 "yuv420p".to_owned(),
-                "-c:a".to_owned(),
-                "aac".to_owned(),
-                "-b:a".to_owned(),
-                "128k".to_owned(),
+            ]);
+            if audio == ClipExportAudio::Original {
+                args.extend([
+                    "-c:a".to_owned(),
+                    "aac".to_owned(),
+                    "-b:a".to_owned(),
+                    "128k".to_owned(),
+                ]);
+            }
+            args.extend([
                 "-movflags".to_owned(),
                 "+faststart".to_owned(),
                 "-f".to_owned(),
@@ -1056,6 +1183,58 @@ mod tests {
         assert_eq!(request.selection.end_seconds, 22.0);
         assert_eq!(request.selection.duration_seconds(), 10.0);
         assert_eq!(request.format, ClipExportFormat::AnimatedGif);
+    }
+
+    #[test]
+    fn mp4_maps_only_first_source_audio_by_default_and_none_when_muted() {
+        let source = Path::new("input.mkv");
+        let output = Path::new("clip.mp4");
+        let selection = ClipExportSelection {
+            start_seconds: 2.25,
+            end_seconds: 5.25,
+        };
+        let format = ClipExportFormat::VideoClip;
+        let plan = |audio| build_encode_args_with_audio(source, selection, format, audio, output);
+        let original = plan(ClipExportAudio::Original);
+        assert_eq!(
+            original,
+            build_encode_args(source, selection, format, output)
+        );
+        assert!(
+            original
+                .windows(4)
+                .any(|w| w == ["-map", "0:v:0?", "-map", "0:a:0?"])
+        );
+        assert!(original.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(!original.iter().any(|arg| arg == "-an"));
+
+        let muted = plan(ClipExportAudio::Muted);
+        assert!(muted.windows(3).any(|w| w == ["-map", "0:v:0", "-an"]));
+        assert_eq!(muted.iter().filter(|arg| *arg == "-map").count(), 1);
+        assert!(
+            !muted
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-c:a" | "-b:a"))
+        );
+        assert!(muted.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(muted.windows(2).any(|w| w == ["-t", "3.000"]));
+    }
+
+    #[test]
+    fn gif_is_always_silent_regardless_of_mp4_audio_choice() {
+        let source = Path::new("input.mkv");
+        let output = Path::new("clip.gif");
+        let selection = ClipExportSelection {
+            start_seconds: 1.0,
+            end_seconds: 3.0,
+        };
+        let format = ClipExportFormat::AnimatedGif;
+        let args = build_encode_args(source, selection, format, output);
+        assert_eq!(
+            args,
+            build_encode_args_with_audio(source, selection, format, ClipExportAudio::Muted, output)
+        );
+        assert!(args.iter().any(|arg| arg == "-an"));
     }
 
     #[test]

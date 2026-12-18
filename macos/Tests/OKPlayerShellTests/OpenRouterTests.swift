@@ -4,7 +4,7 @@ import XCTest
 
 /// A session that answers `open_paths` with a scripted plan and records what the
 /// router asked and sent.
-final class FakeOpenSession: OpenSession {
+final class FakeOpenSession: OpenSession, HandoffSession {
     var plan: OpenPlan
     var reply = DispatchResult.accepted(requestId: 1)
     /// The paths of each `open_paths` query, and the folders among them.
@@ -78,6 +78,16 @@ final class OpenRouterTests: XCTestCase {
         XCTAssertEqual(atLaunch.asked, whileRunning.asked)
         XCTAssertEqual(launched, opened)
         XCTAssertEqual(launched, .opened(command: command, result: .accepted(requestId: 1), title: "S01E01.mp4"))
+    }
+
+    func testAnIndividualFinderLaunchDoesNotQueueItsDirectory() {
+        let router = OpenRouter()
+        let movie = local("/media/Film.mkv")
+        XCTAssertEqual(router.open([file(movie.location)]), .held)
+        let session = FakeOpenSession(plan: .open(sources: [movie]))
+        router.connect(session, singleTitle: true)
+        XCTAssertEqual(session.dispatched, [.playlist(action: .openTitle(source: movie))])
+        XCTAssertTrue(router.held.isEmpty)
     }
 
     func testAnOpenEventWhileRunningOpensAtOnce() {

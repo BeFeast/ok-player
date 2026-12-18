@@ -23,6 +23,8 @@ final class CompactMusic: NSObject {
     private var suppressedForSource = false
     private var awaitingPresentation = false
     private var artworkTask: Task<Void, Never>?
+    var artworkLoader: MusicArtworkLoader?
+    private var hideArtwork = false
     private let autoHide = AutoHide()
     private var pointerPin = false
     private var contextPin = false
@@ -88,6 +90,10 @@ final class CompactMusic: NSObject {
             suppressedForSource = false
             scrub.cancel()
             view.volume.cancelPress()
+        }
+        let hidden = session?.store.privateSession == true || session?.store.playlist.guest == true
+        if newLoad || hidden != hideArtwork {
+            hideArtwork = hidden
             artworkTask?.cancel()
             artworkTask = nil
             view.artwork.show(nil)
@@ -239,10 +245,11 @@ final class CompactMusic: NSObject {
     }
 
     private func loadArtwork() {
-        guard let source = snapshot.source, audioMetadata != nil else { return }
+        guard !hideArtwork, let source = snapshot.source, audioMetadata != nil, let artworkLoader else { return }
         artworkTask = Task { @MainActor [weak self] in
-            let artwork = await EmbeddedMusicArtwork.load(source)
-            guard !Task.isCancelled, let self, self.isActive, self.snapshot.source == source else { return }
+            let artwork = await artworkLoader.load(source, privateSession: false)
+            guard !Task.isCancelled, let self, self.isActive, !self.hideArtwork,
+                  self.snapshot.source == source else { return }
             self.view.artwork.show(artwork)
             self.refresh()
         }

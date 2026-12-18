@@ -1,16 +1,109 @@
 use super::*;
 use crate::protocol::{QueryResult, TrackKind};
 use crate::subtitles::{
-    SubtitleAction, SubtitleActionResult, SubtitleCueStep, SubtitleSettingsView,
+    SubtitleAction, SubtitleActionResult, SubtitleCueMatchView, SubtitleCueStep,
+    SubtitleSettingsView,
 };
 use okp_core::settings_store::SettingsStore;
 use okp_test_fixtures::unique_temp_dir;
 use std::fs;
 
+#[test]
+fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selection() {
+    let dir = unique_temp_dir("okp-session-preload");
+    let (session, fake) = session_with_profile(dir.path());
+    let file = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
+    let path = file.path().to_str().unwrap();
+    let load = |generation, language: &str| {
+        session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::PreloadJellyfin {
+                path: path.to_owned(),
+                language: language.to_owned(),
+                source_generation: generation,
+            },
+        })
+    };
+    let open_source = |source| {
+        assert!(matches!(
+            session.dispatch(&Command::Open {
+                source,
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }),
+            DispatchResult::Accepted { .. }
+        ));
+        fake.publish(
+            |observation| observation.playback.duration = Some(60.0),
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        lock(&session.shared.state).source_generation
+    };
+    let local = open_source(MediaSource::local(file.path()));
+    assert_eq!(load(local, "eng"), DispatchResult::NoOp {});
+    let generation = open_source(MediaSource::url("okpjellyfin://first/movie.mkv"));
+    assert_eq!(load(local, "eng"), DispatchResult::NoOp {});
+    assert!(matches!(
+        load(generation, "invalid"),
+        DispatchResult::Rejected { .. }
+    ));
+    let before = fake.forwarded();
+    assert_eq!(load(generation, "heb"), DispatchResult::Applied {});
+    assert_eq!(before, fake.forwarded());
+    assert!(sub_settings(&session).primary_tracks[0].selected);
+    let next = open_source(MediaSource::url("okpjellyfin://second/movie.mkv"));
+    assert_eq!(load(generation, "rus"), DispatchResult::NoOp {});
+    for enabled in [false, true] {
+        session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::UpdateSettings {
+                scale: None,
+                position: None,
+                style: None,
+                default_language: None,
+                clear_default_language: false,
+                auto_load_external: Some(enabled),
+            },
+        });
+        assert_eq!(sub_settings(&session).auto_load_external, enabled);
+        if !enabled {
+            assert_eq!(load(next, "rus"), DispatchResult::NoOp {});
+        }
+    }
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    assert_eq!(load(next, "rus"), DispatchResult::NoOp {});
+    assert_eq!(
+        *lock(&fake.preloaded_subtitles),
+        [(path.to_owned(), "heb".to_owned())]
+    );
+}
+
 fn sub_settings(session: &Session) -> SubtitleSettingsView {
     match session.query(&Query::SubtitleSettings {}) {
         QueryResult::SubtitleSettings { settings } => settings,
         other => panic!("subtitle_settings answered {other:?}"),
+    }
+}
+
+fn search_hit(session: &Session, query: &str) -> SubtitleCueMatchView {
+    let QueryResult::SubtitleSearch { search } = session.query(&Query::SubtitleSearch {
+        query: query.to_owned(),
+        limit: None,
+    }) else {
+        panic!("expected subtitle search result");
+    };
+    assert_eq!(search.matches.len(), 1, "{}", search.status);
+    search.matches.into_iter().next().unwrap()
+}
+
+fn subtitle_action(session: &Session, action: SubtitleAction) -> SubtitleActionResult {
+    match session.dispatch(&Command::Subtitles { action }) {
+        DispatchResult::Subtitles { result } => result,
+        other => panic!("unexpected subtitle action result: {other:?}"),
     }
 }
 
@@ -72,6 +165,258 @@ fn load_file(session: &Session, handle: &Arc<FakeState>, path: &str, tracks: Vec
                 .map(|s| s.location.as_str())
                 == Some(path)
     }));
+}
+
+#[test]
+fn sync_a_paused_line_replaces_the_pending_delay_without_seeking_and_can_be_undone() {
+    let dir = unique_temp_dir("okp-session-sync-paused");
+    let srt = dir.path().join("Movie.scribe.srt");
+    let text = "1\n00:00:10,000 --> 00:00:11,000\nOpening\n\n\
+                2\n00:01:00,000 --> 00:01:02,000\nTarget\n";
+    fs::write(&srt, text).unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/Movie.mkv",
+        vec![
+            mpv_sub(1, "en", "subrip", true, srt.to_str(), true),
+            mpv_sub(2, "he", "subrip", false, None, false),
+        ],
+    );
+    let hit = search_hit(&session, "target");
+    assert_eq!(hit.cue_index, 1);
+    handle.publish(
+        |obs| {
+            obs.playback.paused = true;
+            obs.playback.duration = Some(120.0);
+            obs.playback.time_pos = Some(61.5);
+            obs.secondary_subtitle_id = Some(2);
+            obs.tracks[1].selected = true;
+        },
+        vec![],
+    );
+    assert!(matches!(
+        session.dispatch(&Command::SetSubtitleDelay { seconds: -0.25 }),
+        DispatchResult::Accepted { .. }
+    ));
+    let before = handle.forwarded().len();
+    let sync = SubtitleAction::SyncCue {
+        cue_index: hit.cue_index,
+        context: hit.context,
+    };
+    let undo = SubtitleAction::UndoCueSync {
+        context: hit.context,
+    };
+    let SubtitleActionResult::Done { settings, .. } = subtitle_action(&session, sync.clone())
+    else {
+        panic!("expected the paused line to be synced");
+    };
+    assert_eq!(settings.delay.label, "+1500 ms");
+    assert_eq!(settings.delay.reported, Some(0.0));
+    assert!(
+        settings
+            .secondary_tracks
+            .iter()
+            .any(|track| track.selected && track.id == Some(2))
+    );
+    assert_eq!(session.snapshot().status, Status::Paused);
+    assert!(matches!(
+        subtitle_action(&session, sync),
+        SubtitleActionResult::Unchanged { .. }
+    ));
+    assert_eq!(
+        handle.forwarded()[before..],
+        [Command::SetSubtitleDelay { seconds: 1.5 }]
+    );
+
+    subtitle_action(
+        &session,
+        SubtitleAction::SeekToCue {
+            start_seconds: hit.start_seconds,
+            context: hit.context,
+        },
+    );
+    assert_eq!(
+        handle.forwarded().last(),
+        Some(&Command::Seek {
+            seconds: 61.5,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        })
+    );
+    assert!(matches!(
+        subtitle_action(&session, undo.clone()),
+        SubtitleActionResult::Done { .. }
+    ));
+    assert_eq!(sub_settings(&session).delay.value, -0.25);
+    assert!(matches!(
+        subtitle_action(&session, undo),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    assert_eq!(fs::read_to_string(&srt).unwrap(), text);
+}
+
+#[test]
+fn sync_uses_the_live_clock_and_rejects_stale_tracks_sources_and_results() {
+    let dir = unique_temp_dir("okp-session-sync-track");
+    let lrc = dir.path().join("Movie.lrc");
+    fs::write(&lrc, "[00:01.00] First\n[00:04.00] Second\n").unwrap();
+    let track = || mpv_sub(3, "en", "lrc", true, lrc.to_str(), true);
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(&session, &handle, "/media/Movie.mkv", vec![track()]);
+    let hit = search_hit(&session, "second");
+    let sync = SubtitleAction::SyncCue {
+        cue_index: hit.cue_index,
+        context: hit.context,
+    };
+    let undo = SubtitleAction::UndoCueSync {
+        context: hit.context,
+    };
+    let refuse = |action| {
+        let before = handle.forwarded();
+        assert!(matches!(
+            subtitle_action(&session, action),
+            SubtitleActionResult::Unavailable { .. }
+        ));
+        assert_eq!(handle.forwarded(), before);
+    };
+    // The raw pump position can change before the next coalesced UI update.
+    handle.publish(|obs| obs.playback.time_pos = Some(3.25), vec![]);
+    assert!(matches!(
+        subtitle_action(&session, sync.clone()),
+        SubtitleActionResult::Done { .. }
+    ));
+    assert_eq!(sub_settings(&session).delay.value, -0.75);
+    assert_eq!(session.snapshot().status, Status::Playing);
+    search_hit(&session, "first");
+    refuse(sync.clone());
+    search_hit(&session, "second");
+
+    handle.publish(
+        |obs| obs.tracks[0].external_filename = Some("replacement.srt".to_owned()),
+        vec![],
+    );
+    refuse(sync.clone());
+    refuse(undo.clone());
+    handle.publish(
+        |obs| {
+            obs.tracks = vec![track(), mpv_sub(4, "ru", "subrip", false, None, true)];
+            obs.secondary_subtitle_id = Some(3);
+        },
+        vec![],
+    );
+    refuse(sync.clone());
+    refuse(undo.clone());
+    load_file(&session, &handle, "/media/Other.mkv", vec![track()]);
+    let next = search_hit(&session, "second");
+    assert_ne!(
+        next.context.source_generation,
+        hit.context.source_generation
+    );
+    refuse(sync);
+    refuse(undo);
+}
+
+#[test]
+fn sync_refuses_missing_positions_and_preserves_manual_edits_and_failed_undo() {
+    let dir = unique_temp_dir("okp-session-sync-errors");
+    let srt = dir.path().join("Movie.srt");
+    fs::write(&srt, "1\n00:00:02,000 --> 00:00:03,000\nTarget\n").unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/Movie.mkv",
+        vec![mpv_sub(1, "en", "subrip", true, srt.to_str(), true)],
+    );
+    let hit = search_hit(&session, "target");
+    let sync = SubtitleAction::SyncCue {
+        cue_index: hit.cue_index,
+        context: hit.context,
+    };
+    let undo = SubtitleAction::UndoCueSync {
+        context: hit.context,
+    };
+    let before = handle.forwarded();
+    for position in [None, Some(-1.0), Some(603.0)] {
+        handle.publish(|obs| obs.playback.time_pos = position, vec![]);
+        assert!(matches!(
+            subtitle_action(&session, sync.clone()),
+            SubtitleActionResult::Unavailable { .. }
+        ));
+    }
+    assert_eq!(handle.forwarded(), before);
+    handle.publish(|obs| obs.playback.time_pos = Some(3.0), vec![]);
+    assert!(matches!(
+        subtitle_action(&session, sync.clone()),
+        SubtitleActionResult::Done { .. }
+    ));
+    *lock(&handle.refuse_with) = Some("delay refused".to_owned());
+    assert_eq!(
+        subtitle_action(&session, undo.clone()),
+        SubtitleActionResult::Failed {
+            message: "delay refused".to_owned(),
+        }
+    );
+    assert_eq!(sub_settings(&session).delay.value, 1.0);
+    assert!(matches!(
+        subtitle_action(&session, undo.clone()),
+        SubtitleActionResult::Done { .. }
+    ));
+    assert_eq!(sub_settings(&session).delay.value, 0.0);
+    assert!(matches!(
+        subtitle_action(&session, sync),
+        SubtitleActionResult::Done { .. }
+    ));
+    session.dispatch(&Command::SetSubtitleDelay { seconds: 0.125 });
+    assert!(matches!(
+        subtitle_action(&session, undo),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    assert_eq!(sub_settings(&session).delay.value, 0.125);
+}
+
+#[test]
+fn sync_via_the_wire_restores_only_the_non_private_file_delay_after_restart() {
+    let dir = unique_temp_dir("okp-session-sync-history");
+    let srt = dir.path().join("Movie.srt");
+    fs::write(&srt, "1\n00:00:02,000 --> 00:00:03,000\nTarget\n").unwrap();
+    let track = || mpv_sub(7, "en", "subrip", true, srt.to_str(), true);
+    let path = "/media/Movie.mkv";
+    for (private, position) in [(false, 3.5), (true, 1.0)] {
+        let (session, handle) = session_with_profile(dir.path());
+        if private {
+            session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+        }
+        load_file(&session, &handle, path, vec![track()]);
+        handle.publish(|obs| obs.playback.time_pos = Some(position), vec![]);
+        let hit = search_hit(&session, "target");
+        let command = serde_json::json!({
+            "schema_version": 1, "command": {"subtitles": {"action": {"sync_cue": {
+                "cue_index": hit.cue_index,
+                "context": {"source_generation": hit.context.source_generation, "track_id": 7}
+            }}}}
+        });
+        let reply: DispatchReply =
+            serde_json::from_str(&session.dispatch_json(&command.to_string())).unwrap();
+        let DispatchResult::Subtitles {
+            result: SubtitleActionResult::Done { settings, .. },
+        } = reply.result
+        else {
+            panic!("expected a successful subtitle sync");
+        };
+        assert_eq!(settings.delay.value, position - 2.0);
+    }
+    let (reopened, handle) = session_with_profile(dir.path());
+    load_file(&reopened, &handle, path, vec![track()]);
+    assert!(
+        handle
+            .forwarded()
+            .contains(&Command::SetSubtitleDelay { seconds: 1.5 })
+    );
 }
 
 #[test]
@@ -491,4 +836,407 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
             result: SubtitleActionResult::Unavailable { .. }
         }
     ));
+}
+
+fn primary_command(id: Option<i64>) -> Command {
+    Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id,
+    }
+}
+
+#[test]
+fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
+    let dir = unique_temp_dir("okp-session-replay-off");
+    let path = dir.path().join("movie.he.srt");
+    let contents = "1\n00:00:15,000 --> 00:00:17,500\nשלום\n";
+    fs::write(&path, contents).unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    let source = "/media/test.mkv";
+    load_file(
+        &session,
+        &handle,
+        source,
+        vec![
+            mpv_sub(1, "en", "subrip", false, None, false),
+            mpv_sub(9, "he", "subrip", true, path.to_str(), true),
+        ],
+    );
+    session.dispatch(&primary_command(None));
+    handle.publish(
+        |obs| {
+            obs.tracks[1].selected = false;
+            obs.playback.time_pos = Some(17.0);
+            obs.subtitle_delay = 1.0;
+        },
+        vec![],
+    );
+    let before = handle.forwarded().len();
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {}),
+        SubtitleActionResult::Done { .. }
+    ));
+    let expected_seek = Command::Seek {
+        seconds: 15.65,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    };
+    assert_eq!(
+        &handle.forwarded()[before..],
+        &[primary_command(Some(9)), expected_seek]
+    );
+    // Don't complete on the old clock or when passing the original position mid-line.
+    handle.publish(
+        |obs| {
+            obs.tracks[1].selected = true;
+            obs.playback.time_pos = Some(15.7);
+        },
+        vec![],
+    );
+    sub_settings(&session);
+    handle.publish(|obs| obs.playback.time_pos = Some(17.1), vec![]);
+    sub_settings(&session);
+    assert_eq!(handle.forwarded().len(), before + 2);
+    handle.publish(|obs| obs.playback.time_pos = Some(18.51), vec![]);
+    sub_settings(&session);
+    assert_eq!(&handle.forwarded()[before + 2..], &[primary_command(None)]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    drop(session);
+    let (again, another) = session_with_profile(dir.path());
+    load_file(
+        &again,
+        &another,
+        source,
+        vec![mpv_sub(9, "he", "subrip", true, path.to_str(), true)],
+    );
+    assert!(another.forwarded().contains(&primary_command(None)));
+    assert!(!another.forwarded().contains(&primary_command(Some(9))));
+}
+
+#[test]
+fn replay_of_a_paused_embedded_track_waits_for_the_seek_and_restores_pause() {
+    let dir = unique_temp_dir("okp-session-replay-paused");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/paused.mkv",
+        vec![mpv_sub(1, "en", "ass", false, None, true)],
+    );
+    handle.publish(
+        |obs| {
+            obs.playback.time_pos = Some(31.5);
+            obs.playback.paused = true;
+            obs.playback.speed = Some(1.25);
+        },
+        vec![],
+    );
+    let before = handle.forwarded().len();
+    subtitle_action(&session, SubtitleAction::ReplayDialogue {});
+    subtitle_action(&session, SubtitleAction::ReplayDialogue {});
+    assert_eq!(
+        &handle.forwarded()[before..],
+        &[Command::Seek {
+            seconds: 25.5,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact
+        }]
+    );
+    handle.publish(|obs| obs.playback.time_pos = Some(25.5), vec![]);
+    sub_settings(&session);
+    assert_eq!(
+        handle.forwarded().last(),
+        Some(&Command::SetPaused { paused: false })
+    );
+    handle.publish(
+        |obs| {
+            obs.playback.paused = false;
+            obs.playback.time_pos = Some(31.55);
+        },
+        vec![],
+    );
+    sub_settings(&session);
+    assert_eq!(
+        &handle.forwarded()[before + 1..],
+        &[
+            Command::SetPaused { paused: false },
+            Command::SetPaused { paused: true }
+        ]
+    );
+}
+
+#[test]
+fn manual_changes_or_a_new_source_own_the_clock_and_selection_during_replay() {
+    for command in [
+        primary_command(Some(2)),
+        Command::SetPaused { paused: true },
+        Command::Seek {
+            seconds: 15.0,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        },
+        open("/media/another.mkv"),
+    ] {
+        let dir = unique_temp_dir("okp-session-replay-manual");
+        let (session, handle) = session_with_profile(dir.path());
+        load_file(
+            &session,
+            &handle,
+            "/media/first.mkv",
+            vec![
+                mpv_sub(1, "en", "ass", false, None, false),
+                mpv_sub(2, "ru", "ass", false, None, false),
+            ],
+        );
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {});
+        handle.publish(
+            |obs| {
+                obs.tracks[0].selected = true;
+                obs.playback.time_pos = Some(0.1);
+            },
+            vec![],
+        );
+        sub_settings(&session);
+        let before = handle.forwarded().len();
+        session.dispatch(&command);
+        handle.publish(|obs| obs.playback.time_pos = Some(2.0), vec![]);
+        sub_settings(&session);
+        let after = &handle.forwarded()[before..];
+        assert_eq!(after.first(), Some(&command));
+        let should_clear = matches!(command, Command::SetPaused { .. } | Command::Seek { .. });
+        assert_eq!(
+            after.contains(&primary_command(None)),
+            should_clear,
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn failed_replay_seek_releases_the_temporary_selection_without_starting_the_movie() {
+    let dir = unique_temp_dir("okp-session-replay-failure");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/first.mkv",
+        vec![mpv_sub(1, "en", "ass", false, None, false)],
+    );
+    handle.publish(|obs| obs.playback.paused = true, vec![]);
+    let before = handle.forwarded().len();
+    subtitle_action(&session, SubtitleAction::ReplayDialogue {});
+    let request_id = lock(&handle.forwarded).last().unwrap().1;
+    handle.publish(
+        |_| {},
+        vec![MpvEvent::CommandReply {
+            request_id,
+            error: -12,
+        }],
+    );
+    sub_settings(&session);
+    let after = &handle.forwarded()[before..];
+    assert_eq!(after.first(), Some(&primary_command(Some(1))));
+    assert_eq!(after.last(), Some(&primary_command(None)));
+    assert!(!after.contains(&Command::SetPaused { paused: false }));
+}
+
+#[test]
+fn rejected_resume_restores_off_even_if_the_paused_engine_sends_no_more_events() {
+    let dir = unique_temp_dir("okp-session-replay-resume-refused");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/paused.mkv",
+        vec![mpv_sub(1, "en", "ass", false, None, false)],
+    );
+    handle.publish(|obs| obs.playback.paused = true, vec![]);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {}),
+        SubtitleActionResult::Done { .. }
+    ));
+    // Deliver just the seek observation, without allowing a second pump pass.
+    let mut state = lock(&session.shared.state);
+    let mut current = state.queue.published().clone();
+    current.time_pos = Some(0.0);
+    let before = handle.forwarded().len();
+    *lock(&handle.refuse_with) = Some("Resume failed".to_owned());
+    state.observe_dialogue(&*session.shared.engine, &current, Instant::now());
+    assert_eq!(
+        &handle.forwarded()[before..],
+        &[Command::SetPaused { paused: false }, primary_command(None)]
+    );
+}
+
+#[test]
+fn secondary_pause_mode_keeps_the_track_selected_and_shows_it_for_playback_replays() {
+    let dir = unique_temp_dir("okp-session-secondary-pause");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/test.mkv",
+        vec![
+            mpv_sub(1, "en", "ass", false, None, true),
+            mpv_sub(2, "ru", "subrip", false, None, true),
+        ],
+    );
+    handle.publish(|obs| obs.secondary_subtitle_id = Some(2), vec![]);
+    let before = lock(&handle.subtitle_styles).len();
+    let toggle = |enabled| subtitle_action(&session, SubtitleAction::SecondaryOnPause { enabled });
+    assert!(matches!(toggle(true), SubtitleActionResult::Done { .. }));
+    assert!(sub_settings(&session).secondary_on_pause);
+    handle.publish(|obs| obs.playback.paused = true, vec![]);
+    sub_settings(&session);
+    handle.publish(|obs| obs.playback.paused = false, vec![]);
+    sub_settings(&session);
+    subtitle_action(&session, SubtitleAction::ReplayDialogue {});
+    handle.publish(|obs| obs.playback.time_pos = Some(0.0), vec![]);
+    sub_settings(&session);
+    handle.publish(|obs| obs.playback.time_pos = Some(2.0), vec![]);
+    sub_settings(&session);
+    assert!(matches!(toggle(false), SubtitleActionResult::Done { .. }));
+    let view = sub_settings(&session);
+    assert!(!view.secondary_on_pause);
+    assert!(
+        view.secondary_tracks
+            .iter()
+            .any(|t| t.selected && t.id == Some(2))
+    );
+    let expected = ["no", "yes", "no", "yes", "no", "yes"]
+        .map(|value| vec![("secondary-sub-visibility".to_owned(), value.to_owned())]);
+    assert_eq!(&lock(&handle.subtitle_styles)[before..], &expected);
+    assert!(lock(&handle.secondary_subtitles).is_empty());
+}
+
+#[test]
+fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
+    let dir = unique_temp_dir("okp-scene-selection");
+    let path = dir.path().join("Film.en.srt");
+    let (session, handle) = session_with_profile(dir.path());
+    let query = || session.query(&Query::SceneSelection {});
+    assert!(matches!(
+        query(),
+        QueryResult::SceneSelection {
+            path: None,
+            track_id: None,
+            ..
+        }
+    ));
+    load_file(
+        &session,
+        &handle,
+        "/media/Film.mkv",
+        vec![mpv_sub(9, "en", "subrip", true, path.to_str(), true)],
+    );
+    let QueryResult::SceneSelection {
+        path: Some(located),
+        track_id: Some(9),
+        source_generation,
+    } = query()
+    else {
+        panic!("missing external track");
+    };
+    assert_eq!(located, path.to_str().unwrap());
+    load_file(
+        &session,
+        &handle,
+        "/media/Next.mkv",
+        vec![mpv_sub(9, "en", "subrip", false, None, true)],
+    );
+    assert!(matches!(
+        query(),
+        QueryResult::SceneSelection {
+            path: None,
+            track_id: None,
+            source_generation: generation
+        } if generation != source_generation
+    ));
+}
+
+#[test]
+fn drift_uses_two_live_anchors_across_searches_and_never_edits_the_source_or_delay() {
+    let dir = unique_temp_dir("okp-session-drift");
+    let path = dir.path().join("movie.srt");
+    let contents =
+        "1\n00:00:10,000 --> 00:00:12,000\nFirst\n\n2\n00:00:30,000 --> 00:00:32,000\nSecond\n";
+    fs::write(&path, contents).unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/movie.mkv",
+        vec![mpv_sub(1, "en", "subrip", true, path.to_str(), true)],
+    );
+    let before = handle.forwarded();
+    let anchor = |hit: &SubtitleCueMatchView, first| {
+        subtitle_action(
+            &session,
+            SubtitleAction::DriftAnchor {
+                cue_index: hit.cue_index,
+                context: hit.context,
+                first,
+            },
+        )
+    };
+    let first = search_hit(&session, "first");
+    handle.publish(
+        |obs| {
+            obs.playback.paused = true;
+            obs.playback.time_pos = Some(11.0);
+        },
+        vec![],
+    );
+    assert!(matches!(
+        anchor(&first, false),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    assert!(matches!(
+        anchor(&first, true),
+        SubtitleActionResult::Done { .. }
+    ));
+    let second = search_hit(&session, "second");
+    handle.publish(|obs| obs.playback.time_pos = Some(31.5), vec![]);
+    assert!(matches!(
+        anchor(&first, false),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    let SubtitleActionResult::RetimedSrt { text } = anchor(&second, false) else {
+        panic!("Expected corrected subtitle copy");
+    };
+    assert_eq!(
+        text,
+        "1\n00:00:11,000 --> 00:00:13,050\nFirst\n\n2\n00:00:31,500 --> 00:00:33,550\nSecond\n\n"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    assert_eq!(handle.forwarded(), before);
+    fs::write(&path, contents.replace("First", "Other")).unwrap();
+    assert!(matches!(
+        anchor(&second, false),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    let after = search_hit(&session, "second");
+    assert!(matches!(
+        anchor(&after, false),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn dialogue_replay_refuses_a_live_source_without_a_track_or_timeline_change() {
+    let dir = unique_temp_dir("okp-session-replay-live");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/live.mkv",
+        vec![mpv_sub(1, "en", "ass", false, None, false)],
+    );
+    handle.publish(|obs| obs.playback.seekable = Some(false), vec![]);
+    let before = handle.forwarded();
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::ReplayDialogue {}),
+        SubtitleActionResult::Unavailable { .. }
+    ));
+    assert_eq!(handle.forwarded(), before);
 }

@@ -3,6 +3,11 @@ import Foundation
 /// The Media Information sheet the session projects (`okp_session::media_info::MediaInfoSheet`,
 /// #993): the Linux window's Streams and Stats tabs, footer path and Copy all text.
 struct MediaInfoSheet: Codable, Equatable {
+    struct YouTube: Codable, Equatable {
+        let pageUrl: String
+        let description: String?
+    }
+
     struct Row: Codable, Equatable {
         let label: String
         let value: String
@@ -40,6 +45,16 @@ struct MediaInfoSheet: Codable, Equatable {
     let stats: [Section]
     let statsEmpty: String?
     let clipboardText: String
+    var youtube: YouTube?
+
+    /// The session resolves page identity. At the OS boundary accept only its
+    /// exact canonical form, never a generic path, stream or link in the text.
+    var youtubePage: URL? {
+        guard let page = youtube?.pageUrl, page == path,
+              page.wholeMatch(of: #/https:\/\/www\.youtube\.com\/watch\?v=[a-zA-Z0-9_-]{11}/#) != nil
+        else { return nil }
+        return URL(string: page)
+    }
 }
 
 extension MediaInfoSheet {

@@ -149,12 +149,29 @@ struct ShortcutKeyMap: Equatable {
     /// Resolve a window key or, when requested by the input router, a menu chord.
     func match(_ press: KeyPress, includeCommand: Bool = false) -> ShortcutKeyMatch? {
         guard includeCommand || !press.modifiers.cmd else { return nil }
-        let bound = rows.first { row in
-            [row.primary, row.secondary].contains { slot in slot.map { Self.binds($0, press) } ?? false }
-        }
-        guard let row = bound else { return nil }
+        guard let row = binding(for: press) else { return nil }
         if press.isRepeat && !repeating.contains(row.action) { return .heldRepeat(row.command) }
         return .run(row.command)
+    }
+
+    private func binding(for press: KeyPress) -> ShortcutRow? {
+        func lookup(_ key: String) -> ShortcutRow? {
+            rows.first { row in
+                [row.primary, row.secondary].contains { slot in
+                    guard let chord = slot, chord.modifiers == press.modifiers else { return false }
+                    return (chord.key.count == 1 ? chord.key.lowercased() : chord.key) == key
+                }
+            }
+        }
+        // AppKit retains Shift in charactersIgnoringModifiers. Prefer an exact
+        // custom binding before trying the base punctuation used by the table.
+        if let exact = lookup(press.key) { return exact }
+        guard press.modifiers == ShortcutModifiers(shift: true) else { return nil }
+        switch press.key {
+        case "greater": return lookup("period")
+        case "less": return lookup("comma")
+        default: return nil
+        }
     }
 
     func hints(for command: RegistryCommand) -> [ShortcutChord] {
@@ -166,12 +183,6 @@ struct ShortcutKeyMap: Equatable {
 
     func menuChord(for command: RegistryCommand) -> ShortcutChord? {
         hints(for: command).first { MenuKeyEquivalent(chord: $0) != nil }
-    }
-
-    private static func binds(_ chord: ShortcutChord, _ press: KeyPress) -> Bool {
-        // The table folds letters to lowercase already; fold again for a hand-written table.
-        let key = chord.key.count == 1 ? chord.key.lowercased() : chord.key
-        return key == press.key && chord.modifiers == press.modifiers
     }
 }
 

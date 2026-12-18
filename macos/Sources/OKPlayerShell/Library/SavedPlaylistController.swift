@@ -1,0 +1,204 @@
+import AppKit
+
+/// A single window owns the library. Loading a page and replacing playback
+/// are separate actions, including when the original playlist changes online.
+@MainActor
+final class SavedPlaylistController {
+    nonisolated init() {}
+
+    private weak var app: PlayerApp?
+    private var store: SavedPlaylistStore?
+    private var model: SavedPlaylistsModel? { app?.browser.chrome.saved }
+    private var presented = false
+    private var profile: String?
+    private var preview: Task<Void, Never>?
+    private var action: Task<Void, Never>?
+    private weak var saveSheet: NSWindow?
+
+    func connect(_ app: PlayerApp, directory: URL) {
+        self.app = app
+        store = SavedPlaylistStore(configDirectory: directory)
+        // A routine refresh must not revoke a saved edition while a local
+        // song is playing earlier in the same queue.
+        app.jellyfinLibrary.hasPlaylistStreams = { [weak app] in
+            app?.upNext.currentPlaylist?.items.contains { $0.source.isJellyfinStream } == true
+        }
+        let chrome = app.browser.chrome
+        chrome.saveQueue = { [weak self] in MainActor.assumeIsolated { self?.beginSave() } }
+        let model = chrome.saved
+        model.openFile = { [weak chrome] in chrome?.openPlaylist() }
+        model.reload = { [weak self] in self?.load() }
+        model.details = { [weak self] in self?.showDetails($0) }
+        model.play = { [weak self] playlist, index in
+            self?.run { [weak self] _ in try await self?.app?.playSavedPlaylist(playlist, at: index) }
+        }
+        model.replace = { [weak self] playlist in
+            self?.run { [weak self] store in
+                guard let self, let app = self.app else { return }
+                let queue = try await app.captureSavedPlaylistQueue()
+                try Task.checkCancellation()
+                guard self.model?.selection == playlist else { return }
+                try await store.replaceSnapshot(id: playlist.id, entries: queue.entries)
+                try await self.refresh(store)
+            }
+        }
+        model.remove = { [weak self] playlist in
+            self?.run { [weak self] store in
+                try await store.remove(id: playlist.id)
+                try await self?.refresh(store)
+            }
+        }
+        app.upNext.panel.onSaveToLibrary = chrome.saveQueue
+        syncScope()
+    }
+
+    func syncScope() {
+        guard let app, let model else { return }
+        let guest = app.client?.store.privateSession ?? true
+        let library = app.jellyfinLibrary
+        let active = guest || library.applyingVisibility || library.user == nil ? nil : library.playlistProfile
+        if let profile, profile != active,
+           let queue = app.upNext.revokeJellyfinStreams(onStop: app.navigation.clear) {
+            app.client?.store.replace(playlist: queue)
+            app.playlist.state = queue
+            app.browser.chrome.playlist = queue
+        }
+        let guestQueue = library.musicTrack == nil && app.client?.store.playlist.guest == true
+        let canSave = !guest && !guestQueue && (app.client?.store.playlist.items.isEmpty == false
+            || library.musicTrack != nil || !library.queued.isEmpty)
+        if canSave != (model.save != nil) {
+            if canSave { model.save = { [weak self] in self?.beginSave() } }
+            else { model.save = nil }
+        }
+        app.upNext.panel.librarySavingAllowed = !guest && !guestQueue
+        guard guest != model.isPrivate || active != profile else { return }
+        profile = active
+        action?.cancel()
+        preview?.cancel()
+        if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }
+        model.clear()
+        model.isPrivate = guest
+        if presented && !guest { load() }
+    }
+
+    func present() {
+        syncScope()
+        presented = true
+        load()
+    }
+
+    func leave() {
+        guard presented else { return }
+        presented = false
+        preview?.cancel()
+        model?.loadingPreview = false
+    }
+
+    /// Never expose a partial copy with different track indices, or even its
+    /// title, to a different signed-in profile.
+    static func visible(_ playlists: [SavedPlaylist], profile: String?) -> [SavedPlaylist] {
+        playlists.filter { playlist in
+            guard case .snapshot(let entries) = playlist.content else { return true }
+            return entries.allSatisfy { entry in
+                guard case .jellyfin(let owner, _, _) = entry.source else { return true }
+                return owner == profile
+            }
+        }
+    }
+
+    private func refresh(_ store: SavedPlaylistStore) async throws {
+        let playlists = try await store.load()
+        try Task.checkCancellation()
+        guard let model, !model.isPrivate else { return }
+        model.playlists = Self.visible(playlists, profile: profile)
+        if presented { showDetails(model.selection) }
+    }
+
+    private func load() {
+        run { [weak self] store in try await self?.refresh(store) }
+    }
+
+    private func run(_ operation: @escaping @MainActor (SavedPlaylistStore) async throws -> Void) {
+        guard let store, let model, !model.busy, !model.isPrivate,
+              app?.client?.store.privateSession == false else { return }
+        model.problem = nil
+        model.busy = true
+        action = Task { [weak self, weak model] in
+            defer { if !Task.isCancelled { model?.busy = false } }
+            do {
+                try Task.checkCancellation()
+                try await operation(store)
+            } catch {
+                guard !Task.isCancelled, let self, let model, !model.isPrivate else { return }
+                if presented { model.problem = error.localizedDescription }
+                else { app?.statusLayer.show(toast: error.localizedDescription) }
+            }
+        }
+    }
+
+    private func showDetails(_ playlist: SavedPlaylist?) {
+        preview?.cancel()
+        guard let model else { return }
+        model.problem = nil
+        model.loadingPreview = false
+        guard presented, !model.isPrivate, let playlist, case .original(let url) = playlist.content else { return }
+        model.loadingPreview = true
+        preview = Task { [weak model] in
+            do {
+                let entries = try await SavedPlaylistStore.previewOriginal(url: url)
+                try Task.checkCancellation()
+                model?.setPreview(entries, for: playlist)
+            } catch {
+                guard !Task.isCancelled, let model, model.selection == playlist else { return }
+                model.loadingPreview = false
+                model.problem = error.localizedDescription
+            }
+        }
+    }
+
+    private func beginSave() {
+        guard let app, app.window?.attachedSheet == nil else { return }
+        run { [weak self, weak app] _ in
+            guard let app else { return }
+            let queue = try await app.captureSavedPlaylistQueue()
+            try Task.checkCancellation()
+            self?.chooseSave(queue)
+        }
+    }
+
+    private func chooseSave(_ queue: SavedPlaylistQueue) {
+        guard let app, let window = app.window, window.attachedSheet == nil,
+              app.client?.store.privateSession == false else { return }
+        let alert = NSAlert()
+        alert.messageText = "Save to Playlists"
+        alert.informativeText = queue.originalURL == nil
+            ? "Save the current order of Up Next. Media files stay where they are."
+            : "The original link follows changes on YouTube. A copy keeps the current order of Up Next."
+        let field = NSTextField(string: queue.suggestedName)
+        field.frame = NSRect(x: 0, y: 0, width: 340, height: 25)
+        field.placeholderString = "Playlist name"
+        field.setAccessibilityLabel("Playlist name")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save Queue Copy")
+        if queue.originalURL != nil { alert.addButton(withTitle: "Save Original Link") }
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = field
+        saveSheet = alert.window
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            saveSheet = nil
+            let url: String?
+            if response == .alertFirstButtonReturn { url = nil }
+            else if response == .alertSecondButtonReturn, let original = queue.originalURL { url = original }
+            else { return }
+            let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            run { [weak self] store in
+                if let url { _ = try await store.saveOriginal(label: label, url: url) }
+                else { _ = try await store.saveSnapshot(label: label, entries: queue.entries) }
+                try Task.checkCancellation()
+                self?.app?.statusLayer.show(toast: "Saved to Playlists")
+                try await self?.refresh(store)
+            }
+        }
+    }
+}

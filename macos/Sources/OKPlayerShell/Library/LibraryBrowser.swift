@@ -1,0 +1,338 @@
+import AppKit
+import SwiftUI
+
+struct LibraryBrowser: View {
+    let library: JellyfinLibrary
+    let catalog: LocalCatalog
+    let chrome: BrowserChrome
+    let close: () -> Void
+    let play: (MediaSource, Double?) -> Void
+    let enqueue: (MediaSource) -> Void
+
+    var body: some View {
+        let server = chrome.librarySource == .jellyfin
+        ZStack {
+            JellyfinView(library: library, close: close, play: { play($0, $1) }, openSeparate: { play($0, nil) },
+                         playingInCorner: chrome.playing && library.musicTrack == nil, catalog: catalog, inspectLocal: { file in
+                             catalog.select(file)
+                             if catalog.selection == file { chrome.local = true }
+                         })
+                .id(chrome.isPrivate)
+                .opacity(server ? 1 : 0).disabled(!server).accessibilityHidden(!server)
+                .allowsHitTesting(server)
+            if chrome.librarySource == .playlists {
+                SavedPlaylistsView(model: chrome.saved, playingInCorner: chrome.playing && library.musicTrack == nil)
+            }
+            if chrome.local || catalog.loaded {
+                LocalCatalogView(catalog: catalog, library: library, play: play, enqueue: enqueue,
+                                 inspect: { item in
+                                     library.selectViewing(item)
+                                     if library.selection == item { chrome.local = false }
+                                 })
+                .opacity(chrome.local ? 1 : 0).disabled(!chrome.local).accessibilityHidden(!chrome.local)
+                .allowsHitTesting(chrome.local)
+                .onChange(of: chrome.local) { _, active in if active { catalog.refreshHistory() } }
+            }
+        }
+    }
+}
+
+extension PlayerApp {
+    func connectViewing(_ config: SessionConfig) {
+        let directory = URL(fileURLWithPath: config.configDir, isDirectory: true)
+        let cache = smoke ? nil : URL(fileURLWithPath: config.cacheDir, isDirectory: true)
+        MainActor.assumeIsolated { self.browser.playlists.connect(self, directory: directory) }
+        localCatalog = LocalCatalog(configDirectory: directory, cacheDirectory: cache, sharing: history.posters)
+        localCatalog?.setPrivate(client?.store.privateSession ?? true)
+        localCatalog?.readHistory = { [weak self] paths in
+            self?.client?.query(.history(query: .libraryMarks(paths: paths)))
+        }
+        jellyfinLibrary.configureHistory(directory: directory,
+                                         dataDirectory: URL(fileURLWithPath: config.dataDir, isDirectory: true),
+                                         cacheDirectory: cache)
+        jellyfinLibrary.viewingChanged = { [weak self] in
+            guard let self, !shuttingDown else { return }
+            MainActor.assumeIsolated { self.browser.playlists.syncScope() }
+            if history.showsWelcome { history.refreshWelcome() }
+            if history.showsHistory { history.page.refresh() }
+            if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
+        }
+        history.page.refreshPrivacy()
+        configureJellyfinSignIn(directory: directory)
+    }
+
+    func updateViewing(_ store: SessionStore, batch: EventBatch) {
+        let guest = store.privateSession
+        jellyfinLibrary.observePlayback(store.snapshot, privateSession: guest, batch: batch)
+        localCatalog?.setPrivate(guest)
+        MainActor.assumeIsolated { self.browser.playlists.syncScope() }
+        guard browser.chrome.isPrivate != guest else { return }
+        // A saved-file toast may contain a thumbnail, filename and reveal link.
+        statusLayer.toast.dismiss()
+        browser.chrome.isPrivate = guest
+        browser.chrome.playlist = PlaylistState()
+        browser.chrome.dismissSearch()
+        browser.chrome.local = false
+        history.page.resetBrowsing()
+        history.welcome.showAll = false
+        history.posters.setPrivate(guest)
+        navigation.clear()
+        jellyfinLibrary.selection = nil
+        if store.snapshot.source != nil { closeMedia() }
+        MainActor.assumeIsolated { browse(.home) }
+    }
+
+    @MainActor func playViewing(_ id: String, _ opening: HistoryOpening, _ preview: Bool) {
+        guard let item = jellyfinLibrary.remoteViewing(id), client?.store.privateSession == false else { return }
+        let returnSection = navigation.section
+        browser.chrome.local = false
+        browse(.library)
+        jellyfinLibrary.resumeViewing(item, fromStart: opening == .fromStart, preview: preview) { [weak self] source, start in
+            guard let self, navigation.section == .library, client?.store.privateSession == false else { return }
+            if let returnSection { navigation.browse(returnSection) }
+            play(source, resumeFrom: start)
+        }
+    }
+
+    func queueViewing(_ entry: HistoryEntry) {
+        guard client?.store.privateSession == false else { return }
+        if let id = entry.remoteId {
+            guard let item = jellyfinLibrary.remoteViewing(id) else { return }
+            if item.multiple == true {
+                browser.chrome.local = false
+                MainActor.assumeIsolated { browse(.library) }
+                jellyfinLibrary.selectViewing(item)
+            } else { jellyfinLibrary.queueNext(item) }
+        } else { queueNext(entry.source) }
+    }
+
+    func queueNext(_ source: MediaSource) {
+        guard let client, !source.isJellyfinStream else { return }
+        if client.store.snapshot.source == nil { play(source); return }
+        let result = client.dispatch(.playlist(action: .queue(sources: [source], mode: .playNext)))
+        if case .rejected(_, let message) = result { statusLayer.show(toast: message) }
+        else if case .failed(_, let message) = result { statusLayer.show(toast: message) }
+        else { statusLayer.show(toast: "Playing next") }
+    }
+
+    func advanceServerQueue(_ ended: SessionSnapshot) -> Bool {
+        guard let current = ended.source else { return false }
+        let generation = navigation.openCount
+        return jellyfinLibrary.playQueued(ready: { [weak self] source, start in
+            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
+                  snapshot.source == current, snapshot.status == .ended else { return }
+            navigation.browse(navigation.origin)
+            play(source, resumeFrom: start)
+        }, unavailable: { [weak self] in
+            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
+                  snapshot.source == current, snapshot.status == .ended else { return }
+            closeMedia()
+            statusLayer.show(toast: "Couldn’t open the queued edition")
+        })
+    }
+}
+
+extension BrowserChrome {
+    /// A second Find belongs to the open popover. Rebuilding the search would
+    /// replace its history model and leave the existing query without results.
+    @MainActor func presentSearch(_ makeView: () -> AnyView) {
+        if searching {
+            focusSearch()
+            return
+        }
+        queueShown = false
+        searchView = makeView()
+        searching = true
+    }
+
+    @MainActor func focusSearch() {
+        guard searching, let searchField, let window = searchField.window,
+              window.attachedSheet == nil, !searchField.isHiddenOrHasHiddenAncestor else { return }
+        if searchField.currentEditor() == nil { window.makeFirstResponder(searchField) }
+        searchField.currentEditor()?.selectAll(nil)
+    }
+}
+
+struct LibrarySearch: View {
+    let chrome: BrowserChrome
+    let library: JellyfinLibrary
+    let catalog: LocalCatalog
+    let history: HistoryPageModel
+    let posters: HistoryPosters
+    let select: (JellyfinTitle) -> Void
+    let local: (LocalCatalogItem) -> Void
+
+    @State private var results: [JellyfinTitle] = []
+    private var cards: [LibrarySearchCard] {
+        var watched: [HistoryEntry] = []
+        if !chrome.isPrivate, case .sections(let sections) = history.content {
+            watched = sections.flatMap(\.entries)
+        }
+        return LibrarySearchCard.collect(watched: watched, server: results, files: catalog.matches(chrome.searchText),
+                                         candidates: chrome.isPrivate ? [] : library.historyCandidates, guest: chrome.isPrivate,
+                                         resolve: library.remoteViewing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                // With the popover key, Command-F no longer goes to PlayerWindow.
+                Button(action: chrome.focusSearch) { Image(systemName: "magnifyingglass") }
+                    .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command)
+                    .accessibilityLabel("Focus search")
+                HistorySearchField(text: Binding(get: { chrome.searchText }, set: { chrome.searchText = $0 }),
+                                   placeholder: chrome.isPrivate ? "Search Library" : "Search History and Library",
+                                   onCreate: { chrome.searchField = $0 })
+                    .frame(maxWidth: .infinity).frame(height: 18)
+                Button(action: chrome.dismissSearch) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
+            }
+            Divider()
+            if !chrome.searchText.isEmpty {
+                let matches = cards
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        if !chrome.isPrivate && !history.summary.isEmpty {
+                            Text(history.summary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        ForEach(matches) { card in searchCard(card) }
+                        if history.hasMore && !chrome.isPrivate {
+                            Button("More history", action: history.loadMore)
+                        }
+                        if matches.isEmpty {
+                            Text("No matches").foregroundStyle(.secondary).padding()
+                        }
+                    }
+                }
+            } else {
+                Text(chrome.isPrivate ? "Private session · Only library titles are visible." :
+                     "Search by title, source or day. Try “yesterday” or “YouTube”.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .frame(width: 406, height: 310)
+        .coordinateSpace(name: "history-surface")
+        .onPreferenceChange(HistoryBoundsKey.self) { catalog.searchControls?($0) }
+        .onAppear {
+            chrome.focusSearch()
+            if !catalog.loaded { catalog.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === chrome.searchField?.window,
+                  chrome.searchField?.currentEditor() == nil else { return }
+            chrome.focusSearch()
+        }
+        .onChange(of: library.viewingHistory) { _, _ in
+            if chrome.searching && !chrome.isPrivate { history.refresh() }
+        }
+        .task(id: chrome.searchText) {
+            let text = chrome.searchText
+            results = []
+            if !chrome.isPrivate { history.setSearch(text) }
+            guard !text.isEmpty, library.user != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            library.searchCatalogue(text) { entries in
+                guard chrome.searching, text == chrome.searchText else { return }
+                results = entries
+            }
+        }
+    }
+
+    @ViewBuilder private func searchCard(_ card: LibrarySearchCard) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let cluster = card.cluster {
+                if cluster.entries.count > 1 {
+                    DisclosureGroup {
+                        ForEach(cluster.entries) { entry in
+                            HistoryRow(entry: entry, model: history, posters: posters)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(cluster.title).fontWeight(.medium).lineLimit(1)
+                            Text(historyStateText(cluster.entries[0])).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    HistoryRow(entry: cluster.entries[0], model: history, posters: posters)
+                }
+            }
+            if card.files.count + card.server.count > 2 {
+                Menu("Sources") {
+                    ForEach(card.server) { item in
+                        Button("Jellyfin · " + item.title) { select(item) }
+                    }
+                    ForEach(card.files) { file in
+                        Button(file.filename) { local(file) }
+                    }
+                }.fixedSize()
+            } else if card.cluster != nil || card.files.count + card.server.count > 1 {
+                if card.cluster == nil { Text(card.server.first?.title ?? card.files.first?.title ?? "").fontWeight(.medium) }
+                HStack(spacing: 10) {
+                    ForEach(card.server) { item in
+                        Button(item.multiple == true ? "Jellyfin versions" : "Jellyfin details") { select(item) }
+                    }
+                    ForEach(card.files) { file in
+                        Button("On My Mac") { local(file) }.help(file.filename)
+                            .historyBounds("folder-result:" + file.path, action: { local(file) })
+                    }
+                }.buttonStyle(.link).font(.caption)
+            } else if let item = card.server.first {
+                result(item.title, "Jellyfin · " + item.caption, "rectangle.stack") { select(item) }
+            } else if let file = card.files.first {
+                result(file.title, file.filename, "film") { local(file) }
+                    .historyBounds("folder-result:" + file.path, action: { local(file) })
+            }
+        }.padding(.vertical, 3)
+    }
+
+    private func result(_ name: String, _ caption: String, _ symbol: String,
+                        select: @escaping () -> Void) -> some View {
+        Button(action: select) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).frame(width: 54, height: 38).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading) {
+                    Text(name).fontWeight(.medium)
+                    Text(caption).font(.caption).foregroundStyle(.secondary)
+                }.lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+extension PlayerApp {
+    @MainActor func showUnifiedSearch() {
+        guard window?.attachedSheet == nil, let localCatalog, let client else { return }
+        if navigation.section == nil { browse(.home) }
+        browser.chrome.presentSearch { makeLibrarySearch(client: client, localCatalog: localCatalog) }
+    }
+
+    @MainActor private func makeLibrarySearch(client: SessionClient, localCatalog: LocalCatalog) -> AnyView {
+        let link = HistorySessionLink(query: { [weak client] in client?.query($0) },
+            dispatch: { [weak client] in client?.dispatch($0) ?? .noOp },
+            candidates: { [weak self] in self?.jellyfinLibrary.historyCandidates ?? [] },
+            playRemote: { [weak self] id, opening, preview in
+                MainActor.assumeIsolated { self?.playViewing(id, opening, preview) }
+            }, enqueue: { [weak self] in self?.queueViewing($0) })
+        let model = HistoryPageModel(session: link, open: { [weak self] source, start in
+            self?.playFromHistory(source, resumeFrom: start)
+        }, reveal: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) })
+        model.confirmTrash = history.page.confirmTrash
+        model.onSaveVideo = history.page.onSaveVideo
+        model.onOpenInKaraoke = history.page.onOpenInKaraoke
+        return AnyView(LibrarySearch(chrome: browser.chrome, library: jellyfinLibrary, catalog: localCatalog,
+            history: model, posters: history.posters, select: { [weak self] item in
+                guard let self else { return }
+                browser.chrome.local = false
+                browse(.library)
+                jellyfinLibrary.selectViewing(item)
+            }, local: { [weak self] item in
+                guard let self else { return }
+                browser.chrome.local = true
+                browse(.library)
+                localCatalog.select(item)
+            }))
+    }
+}

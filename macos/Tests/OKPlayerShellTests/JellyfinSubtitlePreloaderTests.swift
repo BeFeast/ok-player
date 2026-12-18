@@ -1,0 +1,60 @@
+import Foundation
+import XCTest
+@testable import OKPlayerShell
+
+final class JellyfinSubtitlePreloaderTests: XCTestCase {
+    @MainActor
+    func testPreloadRegistersEveryReadableTrackOnceWithoutSelectingOne() async throws {
+        let files = JellyfinSubtitleFiles()
+        let source = "okpjellyfin://first/movie.mkv"
+        let tracks = [JellyfinSubtitleTrack(index: 1, language: "rus"),
+                      JellyfinSubtitleTrack(index: 2, language: "und"),
+                      JellyfinSubtitleTrack(index: 3, language: "heb")]
+        var requests: [Int32] = []
+        let loader = JellyfinSubtitlePreloader { location, index in
+            XCTAssertEqual(location, source)
+            requests.append(index)
+            if index == -1 { return JellyfinSubtitleReply(tracks: tracks) }
+            return index == 2 ? nil : JellyfinSubtitleReply(srt: "1\n00:00:00,100 --> 00:00:02,100\nHello\n")
+        }
+        var commands: [Command] = []
+        for _ in 0..<2 {
+            loader.start(source, generation: 12, files: files) { commands.append($0); return true }
+            await loader.pending?.value
+        }
+        XCTAssertEqual(requests, [-1, 1, 2, 3])
+        let paths = try [Int32(1), 3].map { try XCTUnwrap(files.file(for: $0, at: source)?.url.path) }
+        XCTAssertEqual(commands, [
+            .subtitles(action: .preloadJellyfin(path: paths[0], language: "rus", sourceGeneration: 12)),
+            .subtitles(action: .preloadJellyfin(path: paths[1], language: "heb", sourceGeneration: 12))
+        ])
+        let bytes = try SessionJSON.makeEncoder().encode(CommandEnvelope(command: commands[0]))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? NSDictionary)
+        XCTAssertEqual(json.value(forKeyPath: "command.subtitles.action.preload_jellyfin.source_generation") as? Int, 12)
+        XCTAssertTrue(paths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
+        files.clearUnlessPlaying(nil)
+        XCTAssertFalse(paths.contains { FileManager.default.fileExists(atPath: $0) })
+    }
+
+    @MainActor
+    func testCancellationAndConcurrentManualSelectionNeverAttachAnotherCopy() async throws {
+        let files = JellyfinSubtitleFiles()
+        let track = JellyfinSubtitleTrack(index: 8, language: "eng")
+        let source = "okpjellyfin://second/movie.mkv"
+        let srt = "1\n00:00:00,200 --> 00:00:02,200\nHi\n"
+        for cancel in [true, false] {
+            let copy = await JellyfinSubtitleFile.write(srt, for: track)
+            let selected = try XCTUnwrap(copy)
+            var stop: (() -> Void)?
+            let loader = JellyfinSubtitlePreloader { _, index in
+                if index == -1 { return JellyfinSubtitleReply(tracks: [track]) }
+                if cancel { stop?() } else { files.keep(selected, index: track.index, at: source) }
+                return JellyfinSubtitleReply(srt: srt)
+            }
+            stop = { [weak loader] in loader?.stop() }
+            loader.start(source, generation: 14, files: files) { _ in XCTFail("Stale track"); return false }
+            await loader.pending?.value
+            XCTAssertEqual(files.file(for: track.index, at: source)?.url, cancel ? nil : selected.url)
+        }
+    }
+}

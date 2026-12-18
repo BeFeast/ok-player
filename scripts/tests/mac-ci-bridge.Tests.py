@@ -521,6 +521,8 @@ class ScopeTests(unittest.TestCase):
 
     def test_path_set(self):
         needs = [
+            "macos/Helpers/okp-jellyfin-keychain.signed", "scripts/build-macos-jellyfin-keychain.sh",
+            "scripts/tests/macos-beta-publisher.Tests.py",
             "macos/Package.swift", "scripts/build-macos-preview.sh", "scripts/generate-macos-icon.py",
             "scripts/macos-signing-identity.sh", "scripts/tests/macos-signing-identity.Tests.sh",
             "scripts/mac-ci-bridge.py", "brand/palette.json",

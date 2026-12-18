@@ -9,6 +9,7 @@ import Foundation
 enum PreviewCapability: String, Codable, CaseIterable, Equatable {
     case unavailable
     case timeOnly = "time_only"
+    /// The session has a local frame cache for this file or Jellyfin stream.
     case localThumbnail = "local_thumbnail"
 }
 
@@ -70,6 +71,9 @@ struct SeekPreviewView: Codable, Equatable {
     var thumbnailTime: Double?
     var thumbnailKey: String?
     var thumbnailReady = false
+
+    /// Both a cache hit and a later ready event must match the current hover.
+    var frameKey: String? { capability == .localThumbnail ? thumbnailKey : nil }
 }
 
 enum SeekDetailsAction: Codable, Equatable {

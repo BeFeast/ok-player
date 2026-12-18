@@ -7,66 +7,102 @@ use std::ptr::{self, NonNull};
 use okp_core::subtitle_sidecars;
 
 use crate::ffi;
-use crate::player::{RawReader, TrackKind, path_to_cstring};
+use crate::player::{RawReader, Track, TrackKind, path_to_cstring};
 
-const PRELOADED: u64 = 1;
+// Keep the two user overrides independent in the hook's reply userdata.
+const SUBTITLES: u64 = 1;
+const AUDIO: u64 = 2;
 
-pub(crate) fn register(handle: NonNull<ffi::mpv_handle>) -> bool {
-    let result =
-        unsafe { ffi::mpv_hook_add(handle.as_ptr(), PRELOADED, c"on_preloaded".as_ptr(), 0) };
+pub(crate) fn register(handle: NonNull<ffi::mpv_handle>, subtitles: bool, audio: bool) -> bool {
+    let kinds = match (subtitles, audio) {
+        (true, true) => SUBTITLES | AUDIO,
+        (true, false) => SUBTITLES,
+        (false, true) => AUDIO,
+        (false, false) => return false,
+    };
+    let result = unsafe { ffi::mpv_hook_add(handle.as_ptr(), kinds, c"on_preloaded".as_ptr(), 0) };
     if result < 0 {
-        eprintln!("[okp-mpv] could not register sidecar subtitle hook ({result})");
+        eprintln!("[okp-mpv] could not register sidecar hook ({result})");
     }
     result >= 0
 }
 
-pub(crate) fn handle_hook(reader: &RawReader, event: &ffi::mpv_event, auto_load_external: bool) {
+pub(crate) fn handle_hook(reader: &RawReader, event: &ffi::mpv_event, auto_load_subtitles: bool) {
     if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
-        if event.reply_userdata == PRELOADED && auto_load_external {
-            load(reader);
+        let subtitles = event.reply_userdata & SUBTITLES != 0 && auto_load_subtitles;
+        let audio = event.reply_userdata & AUDIO != 0;
+        if subtitles || audio {
+            load(reader, subtitles, audio);
         }
         // mpv waits for every hook to continue, including when a sidecar fails.
         unsafe { ffi::mpv_hook_continue(reader.handle().as_ptr(), hook.id) };
     }
 }
 
-fn load(reader: &RawReader) {
+fn load(reader: &RawReader, subtitles: bool, audio: bool) {
     let Some(path) = reader.path() else { return };
     if path.contains("://")
         || reader.get_flag("options/autoload-files").ok().flatten() == Some(false)
-        || reader
-            .get_string("options/sub-auto")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("no")
     {
         return;
     }
-    let sidecars = subtitle_sidecars::discover(Path::new(&path));
-    if sidecars.is_empty() {
+    let native_off = |option| reader.get_string(option).ok().flatten().as_deref() == Some("no");
+    let subtitles = subtitles && native_off("options/sub-auto");
+    let audio = audio
+        && native_off("options/audio-file-auto")
+        && reader
+            .get_flag("option-info/audio-file-auto/set-locally")
+            .ok()
+            .flatten()
+            != Some(true);
+    let sidecars = subtitle_sidecars::discover_tracks(Path::new(&path), subtitles, audio);
+    if sidecars.subtitles.is_empty() && sidecars.audio.is_empty() {
         return;
     }
-    let Some(sid) = reader.get_string("options/sid").ok().flatten() else {
-        return;
+    // File-local sub-files/audio-files may already have loaded a path.
+    let existing = reader.tracks().unwrap_or_default();
+    if !sidecars.audio.is_empty() {
+        add(reader, &existing, sidecars.audio, TrackKind::Audio);
+    }
+    if !sidecars.subtitles.is_empty()
+        && let Some(sid) = reader.get_string("options/sid").ok().flatten()
+    {
+        add(reader, &existing, sidecars.subtitles, TrackKind::Subtitle);
+        // Restore auto/Off/the requested ID before mpv selects tracks using slang.
+        if let Err(error) = reader.set_string_property("options/sid", &sid) {
+            eprintln!("[okp-mpv] could not restore subtitle selection: {error}");
+        }
+    }
+}
+
+fn add(
+    reader: &RawReader,
+    existing: &[Track],
+    sidecars: Vec<subtitle_sidecars::Sidecar>,
+    kind: TrackKind,
+) {
+    let (command, flag, languages, untagged) = match kind {
+        // "auto" removes mpv's external-track priority. Keep the embedded
+        // audio by default while still honoring a requested aid or alang.
+        TrackKind::Audio => (c"audio-add", c"auto", "options/alang", ""),
+        // "select" retains the subtitle fallback and only updates sid here.
+        TrackKind::Subtitle => (c"sub-add", c"select", "options/slang", "und"),
     };
     let preferred = reader
-        .get_string("options/slang")
+        .get_string(languages)
         .ok()
         .flatten()
         .unwrap_or_default();
-    // File-local sub-files may already have loaded the same path.
-    let existing = reader.tracks().unwrap_or_default();
     for sidecar in sidecars {
         if existing.iter().any(|track| {
-            track.kind == TrackKind::Subtitle
+            track.kind == kind
                 && track.external_filename.as_deref().map(Path::new) == Some(sidecar.path.as_path())
         }) {
             continue;
         }
         let language = sidecar
             .language
-            .map_or("und", |language| language.code(&preferred));
+            .map_or(untagged, |language| language.code(&preferred));
         let (Ok(path), Ok(title), Ok(language)) = (
             path_to_cstring(&sidecar.path),
             CString::new(sidecar.title),
@@ -74,21 +110,45 @@ fn load(reader: &RawReader) {
         ) else {
             continue;
         };
-        // "auto" excludes the new track from mpv's usual external-track
-        // fallback. "select" adds a normal track and only updates the sid
-        // option at this stage, since playback has not been initialized.
         let args = [
-            c"sub-add".as_ptr(),
+            command.as_ptr(),
             path.as_ptr(),
-            c"select".as_ptr(),
+            flag.as_ptr(),
             title.as_ptr(),
             language.as_ptr(),
             ptr::null(),
         ];
         unsafe { ffi::mpv_command(reader.handle().as_ptr(), args.as_ptr()) };
     }
-    // Restore auto/Off/the requested ID before mpv selects tracks using slang.
-    if let Err(error) = reader.set_string_property("options/sid", &sid) {
-        eprintln!("[okp-mpv] could not restore subtitle selection: {error}");
+    if kind == TrackKind::Audio && preferred.is_empty() {
+        preserve_main_audio(reader, existing);
+    }
+}
+
+// An M4A can carry a default disposition even when the movie's audio has
+// none. "auto" cancels the external-track priority, but not that disposition.
+// Resolve this tie only for this file and never override an explicit selection.
+fn preserve_main_audio(reader: &RawReader, existing: &[Track]) {
+    let mut audio = existing
+        .iter()
+        .filter(|track| track.kind == TrackKind::Audio);
+    let Some(main) = audio.clone().next() else {
+        return;
+    };
+    if audio.any(|track| track.external || track.default)
+        || reader.get_string("options/aid").ok().flatten().as_deref() != Some("auto")
+    {
+        return;
+    }
+    let external_default = reader.tracks().is_ok_and(|tracks| {
+        tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Audio && track.external && track.default)
+    });
+    if external_default
+        && let Err(error) =
+            reader.set_string_property("file-local-options/aid", &main.id.to_string())
+    {
+        eprintln!("[okp-mpv] could not keep the movie's audio track: {error}");
     }
 }

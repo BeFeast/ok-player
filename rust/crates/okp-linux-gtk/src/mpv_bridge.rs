@@ -1317,6 +1317,7 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            shutdown_state.borrow_mut().resolved_playback.clear();
             shutdown_state.borrow_mut().url_resolver.cancel();
             // The history writer thread has written everything before the process ends.
             let _ = history::report_history_events(shutdown_state.borrow_mut().history.finish());
@@ -1821,6 +1822,10 @@ fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
             state.settings.subtitle_style(),
         )
     };
+    state
+        .borrow_mut()
+        .resolved_playback
+        .configure(&mpv, &thumbnails::cache_base());
     mpv.mark_ui_thread();
     let saved_volume = state.borrow().settings.volume();
     if let Err(error) = mpv.set_volume(saved_volume) {
@@ -2477,11 +2482,16 @@ fn update_media_state_surface(
     has_media: bool,
     overlay: &MediaStateOverlay,
 ) {
-    let (load_state, can_retry, failure) = {
+    let (load_state, can_retry, loading_text, failure) = {
         let state = state.borrow();
+        let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
+            && state.current_url.is_some())
+        .then(|| state.url_resolver.open_progress_label())
+        .flatten();
         (
             state.media_load_state,
             state.retry_load_source.is_some(),
+            loading_text,
             state.last_load_diagnostic.clone(),
         )
     };
@@ -2490,6 +2500,7 @@ fn update_media_state_surface(
         has_media,
         playback.is_some_and(|playback| playback.paused),
         can_retry,
+        loading_text.as_deref(),
         failure.as_ref(),
     );
 }

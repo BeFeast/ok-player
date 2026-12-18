@@ -6,6 +6,47 @@ import XCTest
 @testable import OKPlayerShell
 
 final class SubtitleRenderTests: XCTestCase {
+    @MainActor
+    func testSubtitleFrameWaitsForTheSameCueToMoveAfterHideAndReveal() async throws {
+        let raised = try captionFrame(bottom: 226)
+        let base = try captionFrame(bottom: 30)
+        var hiding = [raised, raised, base].makeIterator()
+        let hidden = try await VerifyRun.subtitleFrame(expecting: .baseMargin, previousBottom: 113) {
+            hiding.next() ?? base
+        }
+        XCTAssertEqual(hidden?.glyphBounds?.minY, 30)
+
+        var revealing = [base, raised].makeIterator()
+        let revealed = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) {
+            revealing.next() ?? raised
+        }
+        XCTAssertEqual(revealed?.glyphBounds?.minY, 226)
+    }
+
+    @MainActor
+    func testSubtitleFrameKeepsEvidenceOfMissingOrIncorrectMovement() async throws {
+        let base = try captionFrame(bottom: 30)
+        let stuck = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) { base }
+        XCTAssertEqual(stuck?.glyphBounds?.minY, 30)
+
+        // A move in the wrong direction must reach the clearance assertion, even if a later frame would pass.
+        let lower = try captionFrame(bottom: 20)
+        let raised = try captionFrame(bottom: 226)
+        var frames = [lower, raised].makeIterator()
+        let wrong = try await VerifyRun.subtitleFrame(expecting: .clearance, previousBottom: 15) {
+            frames.next() ?? raised
+        }
+        XCTAssertEqual(wrong?.glyphBounds?.minY, 20)
+    }
+
+    private func captionFrame(bottom: Int) throws -> VideoEvidence {
+        let width = 64, height = 256, stride = width * 4
+        var rgba = [UInt8](repeating: 48, count: height * stride)
+        let start = bottom * stride
+        rgba.replaceSubrange(start..<(start + 2 * stride), with: repeatElement(255, count: 2 * stride))
+        return try XCTUnwrap(VideoEvidence(width: width, height: height, rgba: rgba))
+    }
+
     func testSameStemSRTIsRenderedAutomatically() throws {
         try checkSubtitles(file: "subtitle-sidecar.mp4", external: true, backingScale: 2)
     }
@@ -140,12 +181,12 @@ final class SubtitleRenderTests: XCTestCase {
         osc.sessionChanged(client.store.snapshot)
         osc.layoutSubtreeIfNeeded()
         XCTAssertFalse(osc.panel.isHidden, "The transport controls should be visible")
-        XCTAssertEqual(osc.panel.alphaValue, 1, "The transport controls should be visible")
+        assertVisibility(osc, revealed: true)
         let panelTop = osc.panel.frame.maxY - osc.bounds.minY
         XCTAssertGreaterThan(panelTop, 20, "The panel must have its real laid-out geometry")
         let obscuredRows = Int(ceil(panelTop * CGFloat(backingScale)))
         timer.elapse()
-        XCTAssertEqual(osc.panel.alphaValue, 0, "The transport controls should have auto-hidden")
+        assertVisibility(osc, revealed: false)
 
         // The fixture's flat gray video stays the same before and during the cue.
         // Require a real video frame with no glyphs first, then white pixels that
@@ -157,16 +198,29 @@ final class SubtitleRenderTests: XCTestCase {
                                     "The selected subtitle did not draw in the default position: \(log)")
 
         osc.noteActivity()
-        XCTAssertEqual(osc.panel.alphaValue, 1, "Activity should reveal the controls")
+        assertVisibility(osc, revealed: true)
         let lifted = try XCTUnwrap(waitForCue(client, renderer) { $0.lowestBrightRow >= obscuredRows },
                                    "The selected subtitle is covered by the visible transport controls: \(log)")
         timer.elapse()
-        XCTAssertEqual(osc.panel.alphaValue, 0, "The transport controls should have auto-hidden again")
+        assertVisibility(osc, revealed: false)
         let restored = try XCTUnwrap(waitForCue(client, renderer) { $0.lowestBrightRow == natural.lowestBrightRow },
                                      "The selected subtitle did not return to its default position: \(log)")
         print("Subtitle render: \(file) at \(backingScale)x, OSC top=\(obscuredRows) px, "
               + "glyph pixels=\(lifted.brightPixels), default/lifted/restored bottom="
               + "\(natural.lowestBrightRow)/\(lifted.lowestBrightRow)/\(restored.lowestBrightRow) px")
+    }
+
+    /// The hide timer changes the target synchronously. AppKit may finish
+    /// the 120–150 ms opacity animation on a later main run-loop turn.
+    private func assertVisibility(_ overlay: TransportOverlay, revealed: Bool,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(overlay.isRevealed, revealed, file: file, line: line)
+        let target: CGFloat = revealed ? 1 : 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.75
+        while overlay.panel.alphaValue != target && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(overlay.panel.alphaValue, target, file: file, line: line)
     }
 
     private func waitForCue(_ client: SessionClient, _ renderer: SubtitleFrameReader,

@@ -1,0 +1,247 @@
+//! Translate a server stream index to a file-local mpv track ID only after
+//! re-reading PlaybackInfo. External streams never count as embedded tracks.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::jellyfin) struct Selection {
+    revision: String,
+    audio: Option<i32>,
+    subtitle: Option<i32>,
+}
+
+impl Selection {
+    pub(in crate::jellyfin) fn pin(revision: String) -> Self {
+        Self {
+            revision,
+            audio: None,
+            subtitle: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Initial {
+    pub(super) options: Vec<(&'static str, String)>,
+    pub(super) file: Option<tempfile::NamedTempFile>,
+    pub(super) subtitle: Option<i32>,
+}
+
+fn text<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 80
+            && !s.contains(['/', '\\', '?', ':'])
+            && !s.chars().any(char::is_control)
+    })
+}
+
+fn choices(source: &Value, kind: &str) -> Vec<Value> {
+    let streams = &source["MediaStreams"];
+    let audio = audio::choices(streams);
+    let subs = subtitles::tracks(streams);
+    let mut result = vec![];
+    for row in streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["Type"] == kind)
+    {
+        let Some(index) = row["Index"].as_u64().and_then(|i| i32::try_from(i).ok()) else {
+            continue;
+        };
+        let external = row["IsExternal"] == true;
+        if external
+            && !(if kind == "Audio" {
+                Uuid::parse_str(source["Id"].as_str().unwrap_or_default()).is_ok()
+                    && audio.iter().any(|a| a.index == index as u32)
+            } else {
+                subs.iter().any(|s| s.index == index)
+            })
+        {
+            continue;
+        }
+        let mut parts = vec![
+            text(row, "Language")
+                .map(|s| crate::track_label::language_name(s).unwrap_or(s).to_owned())
+                .unwrap_or_else(|| format!("Track {index}")),
+        ];
+        if let Some(codec) = text(row, "Codec") {
+            parts.push(codec.to_ascii_uppercase());
+        }
+        if let Some(n) = row["Channels"].as_u64() {
+            parts.push(format!("{n} ch"));
+        }
+        for (key, label) in [
+            ("IsForced", "Forced"),
+            ("IsDefault", "Default"),
+            ("IsExternal", "External"),
+        ] {
+            if row[key] == true {
+                parts.push(label.into());
+            }
+        }
+        result.push(json!({"index":index,"label":parts.join(" · "),"external":external}));
+    }
+    result.sort_by_key(|r| r["index"].as_i64());
+    result
+}
+
+pub(in crate::jellyfin) fn revision(source: &Value, multiple: bool) -> String {
+    // Delivery URLs and per-request access parameters can rotate even
+    // when the file and its streams have not changed.
+    let streams: Vec<_> = source["MediaStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            json!([
+                s["Index"],
+                s["Type"],
+                s["IsExternal"],
+                s["Codec"],
+                s["Language"],
+                s["Title"],
+                s["Channels"],
+                s["IsForced"],
+                s["IsDefault"],
+                s["Path"]
+            ])
+        })
+        .collect();
+    let projection = json!([
+        source["Id"],
+        source["ETag"],
+        source["Size"],
+        source["RunTimeTicks"],
+        streams,
+        multiple
+    ]);
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(projection.to_string()))
+}
+
+pub(in crate::jellyfin) fn details(
+    server: &Server,
+    item: Uuid,
+) -> Result<(Vec<Value>, bool), Failure> {
+    let reply = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let sources = reply["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    let multiple = sources.len() > 1;
+    let mut versions = Vec::new();
+    for source in sources {
+        let Some(v) = version(source) else { continue };
+        if sources.iter().filter(|s| s["Id"] == v.id).count() != 1 {
+            return Err(Failure::InvalidReply);
+        }
+        let mut label = v.description;
+        if let Some(codec) = v
+            .streams
+            .as_array()
+            .and_then(|rows| rows.iter().find(|s| s["Type"] == "Video"))
+            .and_then(|v| text(v, "Codec"))
+        {
+            label.push_str(&format!(" · {}", codec.to_ascii_uppercase()));
+        }
+        if let Some(rate) = source["Bitrate"].as_u64() {
+            label.push_str(&format!(" · {:.1} Mbps", rate as f64 / 1e6));
+        }
+        versions.push(json!({
+            "id":v.id,"label":label,"name":text(source,"Name"),
+            "revision":revision(source,multiple),
+            "audio":choices(source,"Audio"),"subtitles":choices(source,"Subtitle")
+        }));
+    }
+    Ok((versions, multiple))
+}
+
+pub(super) fn resolve(
+    server: &Server,
+    item: Uuid,
+    source: &Value,
+    multiple: bool,
+    selection: &Selection,
+    audio: &[AudioChoice],
+) -> Result<Initial, Failure> {
+    if revision(source, multiple) != selection.revision {
+        return Err(Failure::NoDirectPlay);
+    }
+    let mut initial = Initial::default();
+    for (kind, option, index) in [
+        ("Audio", "aid", selection.audio),
+        ("Subtitle", "sid", selection.subtitle),
+    ] {
+        let Some(index) = index else { continue };
+        if option == "sid" && index == -1 {
+            initial.options.push(("sid", "no".into()));
+            continue;
+        }
+        let tracks = choices(source, kind);
+        let rows = source["MediaStreams"]
+            .as_array()
+            .ok_or(Failure::InvalidReply)?;
+        if rows.iter().filter(|s| s["Type"] == kind).any(|s| {
+            s["Index"]
+                .as_i64()
+                .is_none_or(|n| n < 0 || n > i32::MAX as i64)
+        }) || tracks.windows(2).any(|w| w[0]["index"] == w[1]["index"])
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let track = tracks
+            .iter()
+            .find(|t| t["index"] == index)
+            .ok_or(Failure::InvalidRequest)?;
+        let count = tracks
+            .iter()
+            .filter(|t| {
+                t["external"] == false && t["index"].as_i64().is_some_and(|n| n < i64::from(index))
+            })
+            .count();
+        if track["external"] == false {
+            initial.options.push((option, (count + 1).to_string()));
+        } else if option == "aid" {
+            let a = audio
+                .iter()
+                .find(|a| a.index == index as u32)
+                .ok_or(Failure::InvalidRequest)?;
+            initial.options.push(("audio-file", a.uri.clone()));
+            initial.options.push((
+                "aid",
+                (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
+            ));
+        } else {
+            let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
+            let bytes = server.get_bytes(
+                &format!(
+                    "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
+                    item.simple()
+                ),
+                &[],
+            )?;
+            if !std::str::from_utf8(&bytes).is_ok_and(subtitles::valid_srt) {
+                return Err(Failure::InvalidReply);
+            }
+            let mut file = tempfile::Builder::new()
+                .suffix(".srt")
+                .tempfile()
+                .map_err(|_| Failure::Unavailable)?;
+            file.write_all(&bytes).map_err(|_| Failure::Unavailable)?;
+            initial.options.push((
+                "sub-file",
+                file.path().to_str().ok_or(Failure::Unavailable)?.to_owned(),
+            ));
+            initial.options.push((
+                "sid",
+                (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
+            ));
+            initial.file = Some(file);
+            initial.subtitle = Some(index);
+        }
+    }
+    Ok(initial)
+}

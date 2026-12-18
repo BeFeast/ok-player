@@ -43,6 +43,9 @@ class PlayerWindow: NSWindow {
     var isInFullscreen: Bool { styleMask.contains(.fullScreen) }
     var isMiniPlayer = false
     var isCompactMusic = false
+    fileprivate(set) var isBrowsingLibrary = false
+    var onFind: (() -> Void)?
+    var onBrowserEscape: (() -> Void)?
 
     override var canBecomeKey: Bool { isMiniPlayer || super.canBecomeKey }
     override var canBecomeMain: Bool { isMiniPlayer || super.canBecomeMain }
@@ -56,12 +59,21 @@ class PlayerWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown {
-            onKeyDown?()
-            if inputRouter?.handleKey(event, in: self) == true { return }
-            if inputRouter != nil, handleFullscreenEquivalent(event) { return }
+        if event.type == .keyDown, attachedSheet == nil {
+            if handleFind(event) { return }
+            if isBrowsingLibrary && event.keyCode == 53 && !PlayerInputRouter.isTextInput(firstResponder),
+               let onBrowserEscape { onBrowserEscape(); return }
         }
-        if inputRouter?.handlePointer(event, in: self) == true || onPlayerInput?(event) == true { return }
+        // The library owns clicks, scrolling and typing, including single keys
+        // which would otherwise reach the player before the field editor.
+        if !isBrowsingLibrary {
+            if event.type == .keyDown {
+                onKeyDown?()
+                if inputRouter?.handleKey(event, in: self) == true { return }
+                if inputRouter != nil, handleFullscreenEquivalent(event) { return }
+            }
+            if inputRouter?.handlePointer(event, in: self) == true || onPlayerInput?(event) == true { return }
+        }
         if onBackgroundInput?(event) == true { return }
         let previous = dispatchingWindowEvent
         dispatchingWindowEvent = event
@@ -70,6 +82,7 @@ class PlayerWindow: NSWindow {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard !isBrowsingLibrary else { return super.keyDown(with: event) }
         if let inputRouter {
             // A key forwarded from a native transient (such as the track
             // popover) may enter the responder chain without sendEvent.
@@ -88,9 +101,21 @@ class PlayerWindow: NSWindow {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // AppKit offers Command-F to the focused editor before sendEvent.
+        // Both delivery paths should open the same search from any page.
+        if handleFind(event) { return true }
+        guard !isBrowsingLibrary else { return super.performKeyEquivalent(with: event) }
         if event.modifierFlags.contains(.command), inputRouter?.handleKey(event, in: self) == true { return true }
         if handleFullscreenEquivalent(event) { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    private func handleFind(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, attachedSheet == nil, let onFind,
+              event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+              event.keyCode == 3 else { return false }
+        if !event.isARepeat { onFind() }
+        return true
     }
 
     private func handleFullscreenEquivalent(_ event: NSEvent) -> Bool {
@@ -105,6 +130,7 @@ class PlayerWindow: NSWindow {
     /// Command-period still cancels the active surface or fullscreen. The router
     /// handles the customizable Escape binding before AppKit gets the event.
     override func cancelOperation(_ sender: Any?) {
+        guard !isBrowsingLibrary else { return super.cancelOperation(sender) }
         if let inputRouter {
             if inputRouter.cancel(in: self) { return }
             guard let event = NSApp.currentEvent, let press = KeyPress(event: event),
@@ -118,13 +144,14 @@ class PlayerWindow: NSWindow {
     }
 
     @objc func paste(_ sender: Any?) {
-        guard attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder) else { return }
+        guard !isBrowsingLibrary, attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder) else { return }
         onPasteURL?()
     }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(NSText.paste(_:)) {
-            guard attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder), onPasteURL != nil else {
+            guard !isBrowsingLibrary, attachedSheet == nil, !PlayerInputRouter.isTextInput(firstResponder),
+                  onPasteURL != nil else {
                 return false
             }
             return !(NSPasteboard.general.string(forType: .string)?
@@ -150,12 +177,16 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private(set) var isPinned = false
     private var idleFrame: CGRect?
     private var normalFrame: CGRect?
+    private var frameDefaults: UserDefaults?
+    private var idleFrameResizedInPrivate = false
+    private var preserveBrowserReturnSize = false
+    private var previousKeyLoopSetting: Bool?
     private var fullscreenTransition = false
     var onExitMiniPlayer: (() -> Void)?
     var onExitCompactMusic: (() -> Void)?
     var canEnterMiniPlayer: Bool { canChangePresentation && !window.isCompactMusic }
     var canChangePresentation: Bool {
-        !fullscreenTransition && !window.isInFullscreen && window.attachedSheet == nil
+        !fullscreenTransition && !window.isInFullscreen && !window.isBrowsingLibrary && window.attachedSheet == nil
     }
     /// The menu and header expose the same player window preference.
     var onPinChanged: ((Bool) -> Void)?
@@ -172,9 +203,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// Mini-Player moves itself, and a fullscreen window has nowhere to go.
     var canDragWindow: Bool {
         allowWindowDrag && !chrome.fullscreen && !fullscreenTransition && !window.isInFullscreen
-            && !window.isMiniPlayer && !window.isCompactMusic && window.attachedSheet == nil
+            && !window.isMiniPlayer && !window.isCompactMusic && window.isMovable && window.attachedSheet == nil
     }
     private var workArea: CGRect? { verificationWorkArea ?? window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame }
+    /// Reassert the active presentation after AppKit has restored the content.
+    var onRestoreContent: (() -> Void)?
     /// Called when the window has entered (true) or left (false) fullscreen.
     var onFullscreenChanged: ((Bool) -> Void)?
     /// Enters or leaves native fullscreen. Tests replace it, so they never move
@@ -188,18 +221,19 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private weak var rules: WindowRules?
     private weak var videoArea: NSView?
     private weak var dragRoot: NSView?
-    weak var welcomeBackground: WelcomeFirstRun?
     private var backgroundDrag: WindowDrag?
+    private var resizeDrag: (edges: WindowEdges, start: CGPoint, frame: CGRect)?
+    private var showingResizeCursor = false
     weak var subtitleSession: SessionClient?
     private var dualSubtitleAspect: Double?
     private var subtitleTitleVisible = false
-    private var clicks: VideoClickArbiter?
     private var chrome = WindowChromeState()
     /// Counts chrome changes, so a fade that finishes after a newer change
     /// leaves the newer one alone.
     private var chromeChanges = 0
     private var pendingFullscreenFit: VideoGeometry?
     private var playingSource: MediaSource?
+    private var playingEdition: JellyfinLibrary.PlaybackEdition?
     private var smokeRoundTrip: ((String?) -> Void)?
     private var smokeVideoAreas: [CGSize] = []
 
@@ -231,6 +265,8 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.onCommand = { [weak self] command in self?.perform(command) ?? false }
         let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(lightVariantChanged),
+                           name: .okPlayerLightVariantChanged, object: nil)
         center.addObserver(self, selector: #selector(willEnterFullScreen(_:)),
                            name: NSWindow.willEnterFullScreenNotification, object: window)
         center.addObserver(self, selector: #selector(didEnterFullScreen(_:)),
@@ -242,6 +278,16 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
+
+    // Changing between two Aqua palettes does not trigger an appearance change.
+    // Redraw the existing views without rebuilding the player or losing focus.
+    @objc private func lightVariantChanged() {
+        func invalidate(_ view: NSView) {
+            view.needsDisplay = true
+            view.subviews.forEach(invalidate)
+        }
+        if let content = window.contentView { invalidate(content) }
+    }
 
     /// Put the title over the full-window content and connect playback clicks.
     func install(in root: NSView, videoArea: NSView) {
@@ -260,40 +306,95 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         ])
         if let video = videoArea as? VideoView {
             video.onClick = { [weak self] clickCount in
-                self?.clicks?.released(clickCount: clickCount)
+                self?.releaseVideoClick(count: clickCount)
             }
             video.canDragWindow = { [weak self] in self?.canDragWindow ?? false }
-            video.onWindowDragBegan = { [weak self] in self?.clicks?.cancel() }
+            video.onWindowDragBegan = { [weak self] in self?.cancelVideoClick() }
         }
         applyChrome(animated: false)
     }
 
+    /// Test the press once. A drag across a button still belongs to the
+    /// background, and one that started on a control stays with that control.
     func isDraggableBackground(at point: NSPoint) -> Bool {
         guard let root = dragRoot, let host = root.superview,
+              window.contentLayoutRect.contains(point),
+              root.bounds.insetBy(dx: WindowEdges.grab, dy: WindowEdges.grab).contains(root.convert(point, from: nil)),
               let hit = root.hitTest(host.convert(point, from: nil)) else { return false }
-        // AppKit owns the title bar and resize edges.
-        guard window.contentLayoutRect.contains(point),
-              root.bounds.insetBy(dx: 4, dy: 4).contains(root.convert(point, from: nil)) else { return false }
         if hit === root || (hit === videoArea && !(hit is VideoView)) { return true }
-        return welcomeBackground?.isPassiveBackground(hit) == true
+        return hit is WindowDragBackground.Surface || WelcomeFirstRun.isPassiveBackground(hit)
+    }
+
+    private func resizeEdges(at point: CGPoint) -> WindowEdges {
+        guard isStandardWindow, window.styleMask.contains(.resizable), !window.inLiveResize,
+              let root = dragRoot, let host = root.superview else { return [] }
+        let edges = WindowEdges.at(point, in: CGRect(origin: .zero, size: window.frame.size))
+        guard !edges.isEmpty else { return [] }
+        for button in trafficLights + [pinButton] where !button.isHiddenOrHasHiddenAncestor {
+            if button.window === window && button.bounds.contains(button.convert(point, from: nil)) { return [] }
+        }
+        var hit = root.hitTest(host.convert(point, from: nil))
+        while let view = hit, view !== root {
+            if view is NSControl { return [] }
+            hit = view.superview
+        }
+        return edges
     }
 
     private func handleBackgroundDrag(_ event: NSEvent) -> Bool {
         switch event.type {
+        case .mouseMoved:
+            let point = window.convertPoint(fromScreen: WindowDrag.screenPoint(of: event, in: window))
+            let edges = resizeEdges(at: point)
+            if !edges.isEmpty { edges.cursor.set() }
+            else if showingResizeCursor { NSCursor.arrow.set() }
+            showingResizeCursor = !edges.isEmpty
+            return false
         case .leftMouseDown:
             backgroundDrag = nil
-            guard canDragWindow, window.isMovable else { return false }
+            resizeDrag = nil
+            guard !event.modifierFlags.contains(.control) else { return false }
             let start = WindowDrag.screenPoint(of: event, in: window)
-            guard isDraggableBackground(at: window.convertPoint(fromScreen: start)) else { return false }
+            let point = window.convertPoint(fromScreen: start)
+            let edges = resizeEdges(at: point)
+            if !edges.isEmpty {
+                window.makeKey()
+                cancelVideoClick()
+                resizeDrag = (edges, start, window.frame)
+                return true
+            }
+            guard canDragWindow, isDraggableBackground(at: point) else { return false }
             window.makeKey()
             backgroundDrag = WindowDrag(start: start, frame: window.frame)
         case .leftMouseDragged:
-            guard var drag = backgroundDrag else { return false }
-            if canDragWindow && window.isMovable {
-                drag.move(window: window, to: WindowDrag.screenPoint(of: event, in: window)) { clicks?.cancel() }
-                backgroundDrag = drag
+            if let drag = resizeDrag {
+                guard isStandardWindow else { resizeDrag = nil; return true }
+                let point = WindowDrag.screenPoint(of: event, in: window)
+                let delta = CGPoint(x: point.x - drag.start.x, y: point.y - drag.start.y)
+                var proposal = drag.edges.proposal(from: drag.frame, delta: delta)
+                proposal.width = min(window.maxSize.width, max(window.minSize.width, proposal.width))
+                proposal.height = min(window.maxSize.height, max(window.minSize.height, proposal.height))
+                let size = windowWillResize(to: proposal, from: drag.frame.size)
+                let frame = drag.edges.anchored(size, to: drag.frame)
+                restore(frame)
+                return true
             }
+            guard var drag = backgroundDrag else { return false }
+            guard canDragWindow else { backgroundDrag = nil; return true }
+            drag.move(window: window, to: WindowDrag.screenPoint(of: event, in: window), allowed: true) {
+                cancelVideoClick()
+            }
+            backgroundDrag = drag
         case .leftMouseUp:
+            if let drag = resizeDrag {
+                resizeDrag = nil
+                if window.frame != drag.frame {
+                    // setFrame does not generate the native end-of-resize callback.
+                    window.delegate?.windowDidEndLiveResize?(Notification(name: NSWindow.didEndLiveResizeNotification,
+                                                                          object: window))
+                }
+                return true
+            }
             guard backgroundDrag != nil else { return false }
             backgroundDrag = nil
         default:
@@ -302,52 +403,79 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         return true
     }
 
-    /// Ask `rules` for fits and click meanings; a single click calls
-    /// `togglePause`. `schedule` holds a single click back for the double-click
-    /// interval.
-    func connect(_ rules: WindowRules, togglePause: @escaping () -> Void,
-                 schedule: @escaping VideoClickArbiter.Schedule = VideoClickArbiter.onMainQueue) {
+    func connect(_ rules: WindowRules) {
         self.rules = rules
-        let clicks = VideoClickArbiter(
-            interval: { NSEvent.doubleClickInterval },
-            classify: { [weak rules] clickCount in rules?.videoClickIntent(clickCount: clickCount) ?? .ignore },
-            schedule: schedule)
-        clicks.onTogglePause = togglePause
-        clicks.onToggleFullscreen = { [weak self] in
-            guard let self else { return }
-            if self.window.isMiniPlayer {
-                self.onExitMiniPlayer?()
-                return
-            }
-            guard self.allowVideoFullscreen else { return }
-            self.perform(.toggleFullscreen)
+    }
+
+    private func releaseVideoClick(count: Int) {
+        guard rules?.releaseVideoClick(count: count) == true else { return }
+        if window.isMiniPlayer {
+            onExitMiniPlayer?()
+        } else if allowVideoFullscreen {
+            perform(.toggleFullscreen)
         }
-        self.clicks = clicks
     }
 
     func presentationChanged() {
-        clicks?.cancel()
+        cancelVideoClick()
         applyChrome(animated: false)
     }
 
-    func cancelVideoClick() { clicks?.cancel() }
+    private var browserTitle = "Jellyfin Library"
+    func setLibraryVisible(_ visible: Bool, title: String = "Jellyfin Library") {
+        browserTitle = title
+        if visible && !window.isBrowsingLibrary {
+            preserveBrowserReturnSize = playingSource != nil && aspect != nil
+        }
+        // SwiftUI inserts the username and password fields after Quick Connect
+        // is already in the window. Keep AppKit's Tab order current as it does.
+        if visible && previousKeyLoopSetting == nil {
+            previousKeyLoopSetting = window.autorecalculatesKeyViewLoop
+            window.autorecalculatesKeyViewLoop = true
+        } else if !visible, let previousKeyLoopSetting {
+            window.autorecalculatesKeyViewLoop = previousKeyLoopSetting
+            self.previousKeyLoopSetting = nil
+        }
+        window.isBrowsingLibrary = visible
+        // Keep the semantic window title for the Window menu and VoiceOver.
+        // The shared source selector already names the visible destination.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        updateWindowTitle()
+        presentationChanged()
+    }
 
-    func compactVideoClick(count: Int) { clicks?.released(clickCount: count) }
+    private func updateWindowTitle() {
+        let title = window.isBrowsingLibrary ? browserTitle : titleChrome.title
+        let name = title == "OK Player" ? title : "\(title) — OK Player"
+        if window.title != name { window.title = name }
+    }
+
+    func cancelVideoClick() { _ = rules?.releaseVideoClick(count: 0) }
+
+    func compactVideoClick(count: Int) { releaseVideoClick(count: count) }
 
     /// The session reported a batch; `snapshot` is the state after it.
-    func sessionChanged(_ snapshot: SessionSnapshot, standardFrame: CGRect? = nil) {
+    func sessionChanged(_ snapshot: SessionSnapshot, standardFrame: CGRect? = nil,
+                        edition: JellyfinLibrary.PlaybackEdition? = nil) {
         let dualAspect = snapshot.tracks.filter { $0.kind == .subtitle && $0.selected }.count > 1
             ? snapshot.video?.displayAspect : nil
         if dualSubtitleAspect != dualAspect {
             dualSubtitleAspect = dualAspect
             updateSecondarySubtitleClearance()
         }
+        if playingSource != snapshot.source {
+            if edition == nil || edition != playingEdition { preserveBrowserReturnSize = false }
+            playingEdition = edition
+        }
         if playingSource != snapshot.source || snapshot.video == nil { pendingFullscreenFit = nil }
         playingSource = snapshot.source
         if let source = snapshot.source {
             if !chrome.hasMedia && !chrome.fullscreen { idleFrame = standardFrame ?? window.frame }
             let title = snapshot.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if source.kind == .url {
+            if source.isYouTubeVideoPage {
+                titleChrome.title = source.playbackTitle(title)
+            } else if source.kind == .url {
                 let unnamed = title.isEmpty || title == "Untitled media" || title == source.location
                     || PlayerWindow.isSourceAddress(title)
                 titleChrome.title = unnamed ? "OK Player" : title
@@ -368,12 +496,11 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             if !hasMedia { lastFit = nil }
             applyChrome(animated: false)
         }
-        let name = hasMedia && titleChrome.title != "OK Player" ? "\(titleChrome.title) — OK Player" : "OK Player"
-        if window.title != name { window.title = name }
+        updateWindowTitle()
         aspect = VideoAreaAspect.lock(for: snapshot.video)
         if !hasMedia { restoreIdleFrame() }
         // The session owns which source is owed a fit.
-        if snapshot.video != nil && !window.isCompactMusic { takeInitialFit() }
+        if snapshot.video != nil && !window.isCompactMusic && !window.isBrowsingLibrary { takeInitialFit() }
     }
 
     private func restoreIdleFrame() {
@@ -385,6 +512,31 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     private func restore(_ frame: CGRect) {
         let safe = workArea.map { frame.fitted(inside: $0) } ?? frame
         if window.frame != safe { window.setFrame(safe, display: canDisplayFrameChange) }
+    }
+
+    /// The defaults domain belongs to this app bundle. Verification and smoke
+    /// windows pass nil so they neither read nor replace a user's placement.
+    func placeWindow(using defaults: UserDefaults?) {
+        frameDefaults = defaults
+        guard let defaults, let area = workArea else { window.center(); return }
+        let areas = verificationWorkArea.map { [$0] } ?? NSScreen.screens.map(\.visibleFrame)
+        let saved = PlayerWindowFrame.restore(from: defaults, minimum: window.minSize, maximum: window.maxSize,
+                                              areas: areas, fallback: area)
+        let frame = PlayerWindowFrame.launch(saved: saved, defaults: defaults, areas: areas, fallback: area)
+        window.setFrame(frame, display: false)
+    }
+
+    private var isStandardWindow: Bool {
+        !chrome.fullscreen && !fullscreenTransition && !window.isInFullscreen && !window.isMiniPlayer
+            && !window.isCompactMusic && !window.isMiniaturized && window.attachedSheet == nil
+    }
+
+    /// Capture moves of the idle window. While playing, automatic media fits
+    /// must not overwrite the last size the user chose by dragging an edge.
+    func saveIdleWindowFrame(privateSession: Bool) {
+        guard !chrome.hasMedia, idleFrame == nil, isStandardWindow, !privateSession,
+              !idleFrameResizedInPrivate, let frameDefaults else { return }
+        PlayerWindowFrame.save(window.frame, to: frameDefaults)
     }
 
     var canTogglePin: Bool {
@@ -406,17 +558,22 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         pinButton.toolTip = label
         pinButton.setAccessibilityLabel(label)
         pinButton.image = NSImage(systemSymbolName: isPinned ? "pin.fill" : "pin", accessibilityDescription: label)
+        let overVideo = titleChrome.overVideo && !window.isBrowsingLibrary
         pinButton.contentTintColor = isPinned
-            ? (titleChrome.overVideo ? PaletteRole.link.overVideo : PaletteRole.link.color)
-            : (titleChrome.overVideo ? PaletteRole.onAccent.overVideo : PaletteRole.text.color)
+            ? (overVideo ? PaletteRole.link.overVideo : PaletteRole.link.color)
+            : (overVideo ? PaletteRole.onAccent.overVideo : NSColor.labelColor)
     }
 
     /// The frame size a resize towards `frameSize` settles on: while video
     /// shows, the video area keeps the video's aspect. Called from the window
     /// delegate's `windowWillResize(_:to:)`.
     func windowWillResize(to frameSize: NSSize) -> NSSize {
+        windowWillResize(to: frameSize, from: window.frame.size)
+    }
+
+    private func windowWillResize(to frameSize: NSSize, from start: NSSize) -> NSSize {
         guard !chrome.fullscreen, !window.isInFullscreen, !fullscreenTransition,
-              !window.isMiniPlayer, !window.isCompactMusic else {
+              !window.isMiniPlayer, !window.isCompactMusic, !window.isBrowsingLibrary else {
             return frameSize
         }
         let proposed = contentSize(forFrameSize: frameSize)
@@ -424,7 +581,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         let maximum = workArea.map { contentSize(forFrameSize: $0.size) }
         let size: CGSize
         if let aspect {
-            size = VideoAreaAspect.constrain(proposed: proposed, current: contentSize(forFrameSize: window.frame.size),
+            size = VideoAreaAspect.constrain(proposed: proposed, current: contentSize(forFrameSize: start),
                                              video: aspect, chrome: videoChrome, minimum: minimum, maximum: maximum)
         } else if let maximum {
             size = CGSize(width: min(proposed.width, maximum.width), height: min(proposed.height, maximum.height))
@@ -436,9 +593,18 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
 
     /// AppKit chooses the frame origin from the edge being dragged. After the
     /// gesture, keep the resulting title and controls on the active display.
-    func windowDidEndLiveResize() {
-        guard !chrome.fullscreen, !fullscreenTransition, !window.isMiniPlayer else { return }
+    func windowDidEndLiveResize(privateSession: Bool = false) {
+        guard isStandardWindow else { return }
         restore(window.frame)
+        // Turning Private off does not change the idle frame. A movie can
+        // borrow it and restore it later, even after a regular video resize.
+        if idleFrame == nil { idleFrameResizedInPrivate = privateSession }
+        guard !privateSession else { return }
+        if window.isBrowsingLibrary, idleFrame != nil {
+            idleFrame = window.frame
+            idleFrameResizedInPrivate = false
+        }
+        if let frameDefaults { PlayerWindowFrame.save(window.frame, to: frameDefaults) }
     }
 
     /// Carry out a window command; returns whether it did anything.
@@ -484,12 +650,16 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
     /// never leaves a window state the user chose.
     private func takeInitialFit() {
         guard let rules, let area = workArea, let screen = window.screen ?? NSScreen.main,
-              !fullscreenTransition,
-              let content = rules.initialWindowFit(backingScale: screen.backingScaleFactor,
-                                                   visibleFrame: area,
-                                                   minSize: contentSize(forFrameSize: window.minSize),
-                                                   chrome: videoChrome),
-              !window.isInFullscreen, !window.isMiniPlayer, applyInitialFit else { return }
+              !fullscreenTransition else { return }
+        // Reopening the corner video from a browser row gives the same file a
+        // new one-shot fit. Consume it without resizing. Expanding the corner
+        // alone owes no fit and must not suppress a future independent open.
+        defer { preserveBrowserReturnSize = false }
+        guard let content = rules.initialWindowFit(backingScale: screen.backingScaleFactor,
+                                                    visibleFrame: area,
+                                                    minSize: contentSize(forFrameSize: window.minSize),
+                                                    chrome: videoChrome),
+              !window.isInFullscreen, !window.isMiniPlayer, applyInitialFit, !preserveBrowserReturnSize else { return }
         applyFit(content, in: area)
     }
 
@@ -578,8 +748,9 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         if hideChrome { resizeHighlight.clear() }
         updatePin()
         pinAccessory.isHidden = hideChrome
-        let showLights = window.isCompactMusic || chrome.trafficLightsVisible
-        let showTitle = !hideChrome && chrome.titleChromeVisible
+        titleChrome.label.isHidden = window.isBrowsingLibrary || chrome.hasMedia
+        let showLights = window.isBrowsingLibrary || window.isCompactMusic || chrome.trafficLightsVisible
+        let showTitle = !hideChrome && (window.isBrowsingLibrary || chrome.titleChromeVisible)
         let lights = trafficLights
         titleChrome.needsLayout = true
         let views: [(NSView, Bool)] = lights.map { ($0 as NSView, showLights) }
@@ -648,6 +819,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
             pendingFullscreenFit = nil
             fitWindow(to: fit)
         }
+        onRestoreContent?()
         onFullscreenChanged?(false)
         finishSmokeRoundTrip(nil)
     }
@@ -658,6 +830,7 @@ final class PlayerWindowController: NSObject, WindowChromeVisibility {
         if !chrome.fullscreen { normalFrame = nil }
         applyChrome(animated: false)
         restoreIdleFrame()
+        onRestoreContent?()
         finishSmokeRoundTrip("AppKit could not change fullscreen state")
     }
 }

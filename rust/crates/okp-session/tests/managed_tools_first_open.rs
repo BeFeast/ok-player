@@ -17,6 +17,7 @@ use okp_core::managed_tools::{DirectoryRelease, Packaging, ReleaseSource, ToolSp
 use okp_core::sha256sums::sha256_hex;
 use okp_core::url_resolver::{OpenUrlPlan, UrlResolveError, UrlResolverMode};
 use okp_core::youtube_open;
+use okp_session::status::UrlOpenStep;
 use okp_session::url_resolve::{ResolveCompletion, SessionUrlResolver};
 use okp_test_fixtures::unique_temp_dir;
 use tempfile::TempDir;
@@ -210,6 +211,14 @@ fn the_first_open_waits_for_the_first_install_and_then_plays() {
         settle(&mut resolver, Duration::from_millis(300)).is_none(),
         "the open waits while the install runs"
     );
+    assert_eq!(
+        resolver.open_progress_step(),
+        Some(UrlOpenStep::InstallingTools {})
+    );
+    assert_eq!(
+        resolver.open_progress_label().as_deref(),
+        Some("Downloading yt-dlp and Deno for the first web link…")
+    );
     assert!(!log.exists(), "nothing ran yet");
 
     open_gate(&gate);
@@ -220,6 +229,14 @@ fn the_first_open_waits_for_the_first_install_and_then_plays() {
     let stream = done.outcome.expect("the managed yt-dlp resolves the page");
     assert_eq!(stream.media_url, "http://127.0.0.1:9/managed.mp4");
     assert!(!resolver.is_resolving());
+    assert_eq!(
+        resolver.open_progress_step(),
+        Some(UrlOpenStep::OpeningStream {})
+    );
+    assert_eq!(
+        resolver.open_progress_label().as_deref(),
+        Some("Opening the stream…")
+    );
 
     // The page resolved through the player's own copy, after its warm-up,
     // and the install also brought the Deno it runs YouTube's JavaScript with.
@@ -310,6 +327,8 @@ fn a_failed_first_install_reports_the_missing_tool() {
         "{:?}",
         done.outcome.err()
     );
+    assert_eq!(resolver.open_progress_step(), None);
+    assert_eq!(resolver.open_progress_label(), None);
     assert!(!resolver.is_resolving());
     assert!(!resolver.open_url_state().yt_dlp_available);
 }

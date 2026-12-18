@@ -33,7 +33,144 @@ pub enum SubtitleCueDirection {
     Next,
 }
 
+/// Times in the media clock, after the subtitle offset. A paused replay ends
+/// where the user paused, even when that cuts a line short.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DialogueReplay {
+    pub seek_to: f64,
+    pub until: f64,
+    pub matched_cue: bool,
+}
+
+/// A pair of independently observed subtitle and movie times.
+#[derive(Debug, Clone, Copy)]
+pub struct DialogueAnchor {
+    pub cue: f64,
+    pub movie: f64,
+}
+
+/// A separate plain-text SubRip copy. The linear model is deliberately
+/// conservative: two points cannot disambiguate a missing scene from drift.
+pub fn retime_srt(
+    index: &SubtitleCueIndex,
+    first: DialogueAnchor,
+    second: DialogueAnchor,
+) -> Result<String, &'static str> {
+    use std::fmt::Write;
+
+    for anchor in [first, second] {
+        if delay_for_cue_at_position(anchor.cue, anchor.movie).is_none() {
+            return Err("Choose a line closer to the current position.");
+        }
+    }
+    let span = second.cue - first.cue;
+    if span < 10.0 {
+        return Err("Choose a second line at least ten seconds after the first.");
+    }
+    let rate = (second.movie - first.movie) / span;
+    if !(0.93..=1.07).contains(&rate) {
+        return Err("The timing change exceeds 7%. Check both points and the movie edition.");
+    }
+    let to_ms = |cue: f64| ((cue - first.cue).mul_add(rate, first.movie) * 1000.).round() as i64;
+    let timestamp = |ms: i64| {
+        format!(
+            "{:02}:{:02}:{:02},{:03}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1_000 % 60,
+            ms % 1_000,
+        )
+    };
+    let mut output = String::new();
+    let mut number = 0;
+    for cue in &index.cues {
+        let Some(end) = cue.end_seconds else {
+            return Err("Drift correction needs a SubRip (.srt) file.");
+        };
+        let start = to_ms(cue.start_seconds).max(0);
+        let end = to_ms(end);
+        if end <= start {
+            continue;
+        }
+        if end >= 360_000_000 {
+            return Err("Corrected timestamps exceed 99 hours.");
+        }
+        number += 1;
+        writeln!(
+            &mut output,
+            "{number}\n{} --> {}\n{}\n",
+            timestamp(start),
+            timestamp(end),
+            cue.text
+        )
+        .expect("writing into a String is infallible");
+    }
+    if output.is_empty() {
+        return Err("No subtitle lines remain within the corrected timeline.");
+    }
+    Ok(output)
+}
+
+/// Prefer the newest spoken line, including a short lead-in. Ignore future
+/// text and unusually long title cards. A stale/missing index still permits
+/// an instant replay of the last six seconds with the engine's own captions.
+#[must_use]
+pub fn dialogue_replay(
+    index: Option<&SubtitleCueIndex>,
+    position: f64,
+    delay: f64,
+    paused: bool,
+) -> Option<DialogueReplay> {
+    if !position.is_finite() || position < 0.2 || !delay.is_finite() {
+        return None;
+    }
+    let fallback = DialogueReplay {
+        seek_to: (position - 6.0).max(0.0),
+        until: position,
+        matched_cue: false,
+    };
+    let Some(index) = index else {
+        return Some(fallback);
+    };
+    let before = index
+        .cues
+        .partition_point(|cue| cue.start_seconds + delay <= position);
+    for (i, cue) in index.cues[..before].iter().enumerate().rev() {
+        let start = cue.start_seconds + delay;
+        if position - start > 15.0 {
+            break;
+        }
+        let end = cue.end_seconds.map_or_else(
+            || {
+                index.cues.get(i + 1).map_or(start + 3.0, |next| {
+                    (next.start_seconds + delay).min(start + 5.0)
+                })
+            },
+            |end| end + delay,
+        );
+        if !end.is_finite()
+            || end <= start
+            || end <= 0.0
+            || end - start > 15.0
+            || position - end > 4.0
+            || cue.text.trim().is_empty()
+        {
+            continue;
+        }
+        return Some(DialogueReplay {
+            seek_to: (start - 0.35).max(0.0),
+            until: if paused { position } else { position.max(end) },
+            matched_cue: true,
+        });
+    }
+    Some(fallback)
+}
+
 impl SubtitleCueIndex {
+    pub(crate) fn cues(&self) -> &[SubtitleCue] {
+        &self.cues
+    }
+
     pub fn from_srt_text(text: Option<&str>) -> Self {
         Self::new(
             srt::parse(text)
@@ -103,13 +240,32 @@ impl SubtitleCueIndex {
         self.cues
             .iter()
             .enumerate()
-            .filter(|(_, cue)| normalize_query(&cue.text).contains(&query))
-            .take(limit)
-            .map(|(cue_index, cue)| SubtitleSearchMatch {
-                cue_index,
-                start_seconds: cue.start_seconds,
-                text: cue.text.clone(),
+            .filter_map(|(cue_index, cue)| {
+                let current = normalize_query(&cue.text);
+                let text = if current.contains(&query) {
+                    cue.text.clone()
+                } else {
+                    // A sentence often spans two consecutive SRT events.
+                    // Only join when the match itself crosses the boundary,
+                    // never across a long silence or an unknown end time.
+                    let end = cue.end_seconds?;
+                    let next = self.cues.get(cue_index + 1)?;
+                    if !query.contains(' ') || !(0.0..=1.5).contains(&(next.start_seconds - end)) {
+                        return None;
+                    }
+                    let combined = format!("{current} {}", normalize_query(&next.text));
+                    if combined.find(&query)? >= current.len() {
+                        return None;
+                    }
+                    format!("{} {}", cue.text, next.text)
+                };
+                Some(SubtitleSearchMatch {
+                    cue_index,
+                    start_seconds: cue.start_seconds,
+                    text,
+                })
             })
+            .take(limit)
             .collect()
     }
 
@@ -249,6 +405,18 @@ pub fn delayed_cue_seek_target(cue_start_seconds: f64, subtitle_delay_seconds: f
     Some((cue_start_seconds + subtitle_delay_seconds).max(0.0))
 }
 
+/// Absolute mpv delay that places a search hit at the playhead. Search returns
+/// the original cue time, so the existing delay is already accounted for by
+/// replacing it. Reject offsets mpv would clamp rather than misalign the line.
+#[must_use]
+pub fn delay_for_cue_at_position(cue_start_seconds: f64, position_seconds: f64) -> Option<f64> {
+    let delay = position_seconds - cue_start_seconds;
+    (cue_start_seconds >= 0.0
+        && position_seconds >= 0.0
+        && delay.abs() <= crate::subtitle_delay::MAX_ENTRY_SECONDS)
+        .then_some(delay)
+}
+
 fn normalize_query(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -301,6 +469,107 @@ mod tests {
     }
 
     #[test]
+    fn sentence_split_across_nearby_cues_seeks_to_the_first_without_false_neighbours() {
+        let index = SubtitleCueIndex::from_srt_text(Some(
+            "1\n00:00:01,000 --> 00:00:02,000\nЗапиши мой\n\n\
+             2\n00:00:03,500 --> 00:00:04,000\nновый адрес\n\n\
+             3\n00:00:06,000 --> 00:00:07,000\nздесь\n",
+        ));
+        assert_eq!(
+            index.search("МОЙ    новый", 8),
+            vec![SubtitleSearchMatch {
+                cue_index: 0,
+                start_seconds: 1.0,
+                text: "Запиши мой новый адрес".to_owned()
+            }]
+        );
+        assert_eq!(index.search("новый адрес", 8).len(), 1);
+        assert_eq!(index.search("новый адрес", 1)[0].cue_index, 1);
+        assert!(index.search("адрес здесь", 8).is_empty());
+    }
+
+    #[test]
+    fn dialogue_replay_respects_delay_gaps_and_paused_playhead() {
+        let index = SubtitleCueIndex::from_srt_text(Some(
+            "1\n00:00:02,000 --> 00:00:04,000\nFirst\n\n\
+             2\n00:00:05,000 --> 00:00:08,000\nSecond\n",
+        ));
+        let plan = |now, delay, paused| dialogue_replay(Some(&index), now, delay, paused).unwrap();
+        let active = plan(6.0, 0.75, false);
+        assert_seconds(Some(active.seek_to), Some(5.4));
+        assert_eq!(active.until, 8.75);
+        assert!(active.matched_cue);
+        assert_eq!(plan(6.0, 0.75, true).until, 6.0);
+        let gap = plan(5.1, 0.75, false);
+        assert_seconds(Some(gap.seek_to), Some(2.4));
+        assert_eq!(gap.until, 5.1);
+        assert_eq!(plan(0.8, -2.0, false).seek_to, 0.0);
+        let silence = plan(20.0, 0.0, false);
+        assert_eq!(silence.seek_to, 14.0);
+        assert!(!silence.matched_cue);
+        assert_eq!(dialogue_replay(None, 20.0, 0.0, false), Some(silence));
+        assert_eq!(dialogue_replay(None, 0.0, 0.0, false), None);
+        assert_eq!(dialogue_replay(None, f64::NAN, 0.0, false), None);
+    }
+
+    #[test]
+    fn two_point_drift_correction_anchors_both_ends_and_scales_durations() {
+        let index = SubtitleCueIndex::from_srt_text(Some(
+            "1\n00:00:01,000 --> 00:00:02,000\nBefore\n\n\
+             2\n00:00:10,000 --> 00:00:12,000\nFirst\n\n\
+             3\n00:01:00,000 --> 00:01:02,000\nשלום\n\n\
+             4\n00:01:50,000 --> 00:01:52,000\nLast\n",
+        ));
+        let first = DialogueAnchor {
+            cue: 10.0,
+            movie: 8.0,
+        };
+        let second = DialogueAnchor {
+            cue: 110.0,
+            movie: 109.0,
+        };
+        let text = retime_srt(&index, first, second).unwrap();
+        let parsed = srt::parse(Some(&text));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].start_seconds, 8.0);
+        assert_eq!(parsed[1].start_seconds, 58.5);
+        assert_eq!(parsed[1].text, "שלום");
+        assert_seconds(Some(parsed[1].end_seconds), Some(60.52));
+        assert_eq!(parsed[2].start_seconds, 109.0);
+        for point in [
+            first,
+            DialogueAnchor {
+                cue: 12.0,
+                movie: 10.0,
+            },
+            DialogueAnchor {
+                cue: 110.0,
+                movie: 121.0,
+            },
+            DialogueAnchor {
+                cue: 110.0,
+                movie: f64::NAN,
+            },
+        ] {
+            assert!(retime_srt(&index, first, point).is_err());
+        }
+        let lrc = SubtitleCueIndex::from_lrc_text(Some("[00:01.00] First"));
+        assert!(retime_srt(&lrc, first, second).is_err());
+    }
+
+    #[test]
+    fn lrc_replay_caps_inferred_end_at_the_next_line_or_a_short_timeout() {
+        let index = SubtitleCueIndex::from_lrc_text(Some(
+            "[00:01.00] One\n[00:03.00] Two\n[00:17.00] Three",
+        ));
+        let replay = |now| dialogue_replay(Some(&index), now, 0.0, false).unwrap();
+        assert_eq!(replay(1.5).until, 3.0);
+        assert_eq!(replay(4.0).until, 8.0);
+        assert_eq!(replay(17.0).until, 20.0);
+        assert!(!replay(16.0).matched_cue);
+    }
+
+    #[test]
     fn adjacent_start_selects_previous_and_next_cue_starts() {
         let index = SubtitleCueIndex::new(vec![
             SubtitleCue {
@@ -341,6 +610,29 @@ mod tests {
         assert_seconds(delayed_cue_seek_target(0.25, -1.0), Some(0.0));
         assert_seconds(delayed_cue_seek_target(f64::NAN, 0.0), None);
         assert_seconds(delayed_cue_seek_target(1.0, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn aligning_a_search_hit_and_seeking_to_it_are_inverses() {
+        for (start, position, expected) in [
+            (60.0, 61.5, 1.5),
+            (60.0, 59.125, -0.875),
+            (0.0, 0.0, 0.0),
+            (600.0, 0.0, -600.0),
+            (0.0, 600.0, 600.0),
+        ] {
+            let delay = delay_for_cue_at_position(start, position).unwrap();
+            assert_seconds(Some(delay), Some(expected));
+            assert_seconds(delayed_cue_seek_target(start, delay), Some(position));
+        }
+    }
+
+    #[test]
+    fn aligning_rejects_invalid_times_and_offsets_beyond_the_player_range() {
+        for invalid in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 600.001] {
+            assert_eq!(delay_for_cue_at_position(invalid, 0.0), None);
+            assert_eq!(delay_for_cue_at_position(0.0, invalid), None);
+        }
     }
 
     #[test]

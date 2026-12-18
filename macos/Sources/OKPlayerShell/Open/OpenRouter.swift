@@ -1,4 +1,5 @@
 import AppKit
+import COKPCore
 
 /// The session as the open router uses it: plan queries and playback commands. The app
 /// passes its `SessionClient`; tests pass a fake.
@@ -91,7 +92,7 @@ final class OpenRouter {
         return outcome
     }
 
-    private func route(_ urls: [URL]) -> OpenOutcome {
+    private func route(_ urls: [URL], singleTitle: Bool = false) -> OpenOutcome {
         guard session != nil else {
             let files = urls.filter(\.isFileURL)
             if files.isEmpty { return .nothing }
@@ -102,7 +103,13 @@ final class OpenRouter {
         switch answer {
         case .open(let sources, let subtitles):
             guard let session, let first = sources.first else { return .nothing }
-            let command = Command.playlist(action: .open(sources: sources, subtitles: subtitles))
+            // A single movie must not enqueue other editions. Episodes use the
+            // ordinary open so the session can discover and advance to siblings.
+            let isolated = singleTitle && sources.count == 1 && subtitles?.isEmpty != false
+                && !first.location.withCString { okp_is_episode_path($0) }
+            let command = Command.playlist(action: isolated
+                ? .openTitle(source: first)
+                : .open(sources: sources, subtitles: subtitles))
             let title = (first.location as NSString).lastPathComponent
             return .opened(command: command, result: session.dispatch(command), title: title)
         case .addSubtitles(let paths):
@@ -116,10 +123,13 @@ final class OpenRouter {
     /// Hand the router its session and open what was held, as one open. Returns
     /// that open's outcome, or `nil` when nothing was held.
     @discardableResult
-    func connect(_ session: OpenSession) -> OpenOutcome? {
+    func connect(_ session: OpenSession, singleTitle: Bool = false) -> OpenOutcome? {
         self.session = session
         let waiting = takeHeld()
-        return waiting.isEmpty ? nil : open(waiting)
+        guard !waiting.isEmpty else { return nil }
+        let outcome = route(waiting, singleTitle: singleTitle && waiting.count == 1 && !Self.isFolder(waiting[0]))
+        lastOutcome = outcome
+        return outcome
     }
 
     /// Take the held open events without opening them (the smoke opens its

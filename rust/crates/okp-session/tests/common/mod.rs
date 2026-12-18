@@ -88,7 +88,7 @@ pub fn tone_fixture(dir: &Path) -> PathBuf {
 }
 
 /// 16-bit mono PCM at 8 kHz: a quiet 440 Hz tone.
-fn write_tone(path: &Path, seconds: u32) {
+pub fn write_tone(path: &Path, seconds: u32) {
     const RATE: u32 = 8_000;
     let samples = RATE * seconds;
     let data_len = samples * 2;

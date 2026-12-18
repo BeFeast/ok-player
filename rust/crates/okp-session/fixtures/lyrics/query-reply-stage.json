@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "result": {
+    "lyrics_stage": {
+      "lyrics": {
+        "source": {
+          "kind": "local",
+          "location": "/media/Midnight Echo.mp3"
+        },
+        "generation": 7,
+        "header": "LYRICS",
+        "state": "synced",
+        "origin": "sidecar",
+        "message": null,
+        "detail": null,
+        "lines": [
+          {
+            "time_seconds": 1.0,
+            "text": "🎤שלום go go",
+            "is_gap": false
+          },
+          {
+            "time_seconds": 3.0,
+            "text": "Again",
+            "is_gap": false
+          }
+        ],
+        "active_index": 0,
+        "lookup_in_flight": false,
+        "can_lookup_online": false,
+        "private_session": false,
+        "stage": [
+          {
+            "at_seconds": 1.0,
+            "line_index": 0,
+            "word": {
+              "location": 0,
+              "length": 6
+            }
+          },
+          {
+            "at_seconds": 1.04,
+            "line_index": 0,
+            "word": {
+              "location": 7,
+              "length": 2
+            }
+          },
+          {
+            "at_seconds": 1.08,
+            "line_index": 0,
+            "word": {
+              "location": 10,
+              "length": 2
+            }
+          },
+          {
+            "at_seconds": 1.12,
+            "line_index": 0,
+            "word": null
+          }
+        ]
+      }
+    }
+  }
+}

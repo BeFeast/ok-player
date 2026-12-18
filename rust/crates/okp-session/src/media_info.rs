@@ -20,6 +20,31 @@ pub const NO_STREAMS_MESSAGE: &str = "No stream information available";
 /// Shown in the Stats tab when the engine reported no playback diagnostics.
 pub const NO_STATS_MESSAGE: &str = "No playback diagnostics available";
 
+pub(crate) fn is_address(text: &str) -> bool {
+    let text = text.trim();
+    text.contains("://")
+        || text.starts_with('/')
+        || text
+            .split_once('?')
+            .is_some_and(|(_, query)| query.contains('='))
+}
+
+pub(crate) fn remove_network_addresses(info: &mut MediaInfo) {
+    for section in &mut info.sections {
+        section
+            .rows
+            .retain(|row| !row.label.eq_ignore_ascii_case("Path") && !is_address(&row.value));
+    }
+    for track in &mut info.tracks {
+        if is_address(&track.title) {
+            track.title = format!("Track {}", track.id);
+        }
+        if is_address(&track.detail) {
+            track.detail.clear();
+        }
+    }
+}
+
 /// What the shell knows when it opens Media Information.
 #[derive(Debug, Clone, Copy)]
 pub struct MediaInfoInput<'a> {
@@ -80,6 +105,9 @@ pub struct MediaInfoSheet {
     pub title: String,
     /// The footer path, when the engine reported one.
     pub path: Option<String>,
+    /// Only present for a verified YouTube video page on the active load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube: Option<okp_core::youtube_access::YoutubeVideo>,
     /// Stream sections of the Streams tab (every engine section but playback
     /// diagnostics, without the path row).
     pub streams: Vec<SheetSection>,
@@ -126,6 +154,7 @@ impl MediaInfoSheet {
         Self {
             title,
             path: info.path.clone(),
+            youtube: None,
             streams,
             track_groups,
             streams_empty,

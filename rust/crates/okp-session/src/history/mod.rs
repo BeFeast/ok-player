@@ -18,7 +18,7 @@
 //!   are written with the next save, or [`PROGRESS_SAVE_INTERVAL`] after the
 //!   first unsaved one, so a slider sending many values writes once.
 //! - While the private session is on, nothing new is recorded and nothing
-//!   remembered is applied; the history stays readable.
+//!   remembered is applied. Queries hide all previously watched items.
 //!
 //! The file is written on a thread of its own (`writer.rs`); the session lock
 //! is held only to serialise the document.
@@ -41,8 +41,10 @@ pub use wire::{
 };
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use okp_core::history::{HistoryOpenIntent, Preferences};
@@ -53,6 +55,7 @@ use okp_core::player::{
 };
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
+use okp_core::watch_activity::{Edit, HistoryCandidate, PreviewGuard, WatchFeed, WatchRow};
 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
@@ -66,6 +69,7 @@ pub const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// The history side of one session.
 pub(crate) struct SessionHistory {
     store: HistoryStore,
+    snapshot_titles: Option<mpsc::Receiver<BTreeMap<String, String>>>,
     /// Writes the history file; `None` keeps the history in memory only.
     writer: Option<Writer>,
     /// Called after each write; kept so a restarted writer calls it too.
@@ -128,12 +132,15 @@ struct Current {
     source: PlaylistItem,
     /// The engine has loaded it.
     loaded: bool,
+    /// A paused queue restore prepares the decoder without creating a view.
+    awaiting_play: bool,
     /// The remembered position it was opened at, announced once it has loaded.
     resumed_at: Option<f64>,
     /// Remembered tracks and subtitle delay, applied once it has loaded.
     file_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
+    preview: PreviewGuard,
     /// The title a progress write carries.
     title: HistoryTitleUpdate,
     last_saved: Instant,
@@ -179,9 +186,11 @@ impl SessionHistory {
             save_failing = true;
             unsaved_since = Some(Instant::now());
         }
+        store.recover_youtube_titles(&BTreeMap::new());
         let writer = store.take_file().map(Writer::start);
         Self {
             store,
+            snapshot_titles: None,
             writer,
             waker: None,
             private_session: false,
@@ -192,6 +201,25 @@ impl SessionHistory {
             save_failing,
             unsaved_since,
         }
+    }
+
+    /// Navigation within a guest queue can outlive the private-mode toggle.
+    pub(crate) fn suppress_guest_item(&mut self, source: &PlaylistItem) {
+        self.store.suppress_source(source);
+    }
+
+    pub(crate) fn can_resume(&self) -> bool {
+        self.resume_enabled && !self.private_session
+    }
+
+    pub(crate) fn defer_restored_open(&mut self) {
+        if let Some(current) = &mut self.current {
+            current.awaiting_play = true;
+        }
+    }
+
+    pub(crate) fn awaiting_play(&self) -> bool {
+        self.current.as_ref().is_some_and(|item| item.awaiting_play)
     }
 
     /// Enable or disable automatic resume on future opens.
@@ -210,6 +238,50 @@ impl SessionHistory {
             writer.set_waker(Waker::clone(&waker));
         }
         self.waker = Some(waker);
+    }
+
+    /// Only check this profile's saved copies when History itself couldn't
+    /// supply the name. Never resolve an original playlist or contact YouTube.
+    pub(crate) fn load_snapshot_titles(&mut self, config_dir: &Path) {
+        use okp_core::playlist_library::{PlaylistContent, PlaylistLibrary, PlaylistSource};
+        let Some(library) = PlaylistLibrary::new(config_dir) else {
+            return;
+        };
+        if self.private_session {
+            return;
+        }
+        let pages = self.store.document().missing_youtube_pages();
+        if pages.is_empty() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let wake = self.waker.clone();
+        let started = std::thread::Builder::new()
+            .name("okp-history-titles".to_owned())
+            .spawn(move || {
+                let mut titles = BTreeMap::new();
+                for playlist in library.list().unwrap_or_default() {
+                    let PlaylistContent::Snapshot { entries } = playlist.content else {
+                        continue;
+                    };
+                    for entry in entries {
+                        if let PlaylistSource::YouTube { url } = entry.source
+                            && pages.contains(&url)
+                            && okp_core::youtube_access::is_saved_video_title(&entry.label)
+                        {
+                            titles.insert(url, entry.label);
+                        }
+                    }
+                }
+                if sender.send(titles).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake();
+                }
+            });
+        if started.is_ok() {
+            self.snapshot_titles = Some(receiver);
+        }
     }
 
     /// Read the history file again, as the History page's Try again does after
@@ -308,13 +380,22 @@ impl SessionHistory {
             return None;
         }
         self.store.begin_source_open(&source, intent);
+        if self.private_session {
+            self.store.suppress_source(&source);
+        }
         let remembered = self
             .store
             .restore_for_open(&source, self.private_session, self.resume_enabled)
             .choices;
         self.current = Some(Current {
+            preview: PreviewGuard::new(if self.private_session {
+                None
+            } else {
+                self.store.resume_position_for_source(&source)
+            }),
             source,
             loaded: false,
+            awaiting_play: false,
             resumed_at,
             file_choices: remembered.clone(),
             sample: None,
@@ -375,6 +456,14 @@ impl SessionHistory {
             Command::SetPaused { .. } | Command::TogglePause {} => {
                 if machine.status() == PlaybackStatus::Paused {
                     self.save_progress(queue, now);
+                } else if forwarded
+                    && machine.status() == PlaybackStatus::Playing
+                    && let Some(current) = &mut self.current
+                    && current.awaiting_play
+                {
+                    current.awaiting_play = false;
+                    current.last_saved = now;
+                    self.store.confirmed_open(&current.source, self.private_session);
                 }
                 return;
             }
@@ -437,6 +526,9 @@ impl SessionHistory {
             | Command::ConfigureUrlResolver { .. }
             | Command::PrefetchUrl { .. }
             | Command::CancelUrlOpen { .. }
+            | Command::RestoreQueue {}
+            | Command::DiscardQueueResume {}
+            | Command::CloseForQuit {}
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
@@ -576,6 +668,12 @@ impl SessionHistory {
             current.loaded = true;
             current.last_saved = now;
             followed.apply = current.file_choices.take();
+            // Restore tracks and geometry immediately. Even a late EOF must
+            // leave recency, progress and dismissals intact until Play.
+            if current.awaiting_play {
+                return followed;
+            }
+            self.store.confirmed_open(&current.source, private_session);
             if let Some(position) = current.resumed_at.take() {
                 queue.push(Event::History {
                     event: HistoryEvent::Resumed { position },
@@ -595,7 +693,7 @@ impl SessionHistory {
             }
             return followed;
         }
-        if !current.loaded || current.ended {
+        if !current.loaded || current.awaiting_play || current.ended {
             return followed;
         }
         if let Some(title) = title {
@@ -608,6 +706,9 @@ impl SessionHistory {
                     && duration.is_finite()
                     && duration > 0.0
                 {
+                    current
+                        .preview
+                        .observe(now, position, status == PlaybackStatus::Playing);
                     current.sample = Some((position, duration));
                 }
                 if status == PlaybackStatus::Playing
@@ -623,6 +724,17 @@ impl SessionHistory {
                 if watched_to_the_end {
                     current.ended = true;
                     let source = current.source.clone();
+                    // A short video can finish before its first periodic save.
+                    // Preserve the last actual sample through the usual private
+                    // and removal guards. EOF alone never creates a record.
+                    if current.sample.is_some() {
+                        self.store.record_sample(
+                            &source,
+                            current.sample,
+                            private_session,
+                            current.title.clone(),
+                        );
+                    }
                     followed.finished =
                         Some(self.store.mark_source_finished(&source, private_session));
                     self.flush(queue);
@@ -652,14 +764,25 @@ impl SessionHistory {
     fn save_progress(&mut self, queue: &mut Coalescer, now: Instant) {
         if let Some(current) = self.current.as_mut() {
             current.last_saved = now;
-            if current.loaded && !current.ended {
-                let title = current.title.clone();
-                self.store.record_sample(
-                    &current.source,
-                    current.sample,
-                    self.private_session,
-                    title,
-                );
+            if current.loaded && !current.awaiting_play && !current.ended {
+                if let Some((position, _)) = current.sample
+                    && current.preview.protects(position)
+                {
+                    self.store
+                        .record_preview(&current.source, position, self.private_session);
+                } else {
+                    self.store.record_sample(
+                        &current.source,
+                        current.sample,
+                        self.private_session,
+                        current.title.clone(),
+                    );
+                    if !self.private_session && current.sample.is_some() {
+                        current.preview = PreviewGuard::new(
+                            self.store.resume_position_for_source(&current.source),
+                        );
+                    }
+                }
             }
         }
         self.flush(queue);
@@ -688,6 +811,21 @@ impl SessionHistory {
 
     /// Fold in what the writer has done since the last look.
     fn collect(&mut self, queue: &mut Coalescer) {
+        if let Some(titles) = self
+            .snapshot_titles
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.snapshot_titles = None;
+            if !self.private_session
+                && !titles.is_empty()
+                && self.store.recover_youtube_titles(&titles)
+            {
+                queue.push_once(Event::History {
+                    event: HistoryEvent::Changed {},
+                });
+            }
+        }
         let Some(outcome) = self.writer.as_ref().and_then(Writer::take_outcome) else {
             return;
         };
@@ -752,6 +890,27 @@ impl SessionHistory {
             .into_iter()
             .find(|item| item.path == url)
             .map(|item| item.title)
+    }
+
+    /// Look up the actual metadata, never the fallback produced for a card.
+    pub(crate) fn saved_youtube_title(&self, url: &str) -> Option<&str> {
+        if self.private_session {
+            return None;
+        }
+        self.store
+            .document()
+            .files
+            .get(url)
+            .filter(|entry| !entry.view.hidden_from_history)
+            .and_then(|entry| entry.title.as_deref())
+            .filter(|title| okp_core::youtube_access::is_video_title(title))
+    }
+
+    pub(crate) fn visible_youtube_titles(&self) -> BTreeMap<String, String> {
+        if self.private_session {
+            return BTreeMap::new();
+        }
+        self.store.document().known_youtube_titles()
     }
 
     /// Sorted `(time, custom_title)` bookmarks persisted for `source`.
@@ -913,6 +1072,9 @@ impl SessionHistory {
                 }
                 self.private_session = *enabled;
                 if *enabled && let Some(current) = self.current.as_mut() {
+                    // Saving a guest sample after switching back would reveal it.
+                    // Only a later explicit open can release the write guard.
+                    self.store.suppress_source(&current.source);
                     // Nothing remembered is applied to media opened just before.
                     current.file_choices = None;
                     current.resumed_at = None;
@@ -921,6 +1083,57 @@ impl SessionHistory {
                     event: HistoryEvent::PrivateSession { enabled: *enabled },
                 });
                 HistoryActionResult::Done {}
+            }
+            HistoryAction::SetContinueHidden { .. }
+            | HistoryAction::SetHistoryHidden { .. }
+            | HistoryAction::SetCategory { .. }
+            | HistoryAction::SetRemoteHidden { .. } => {
+                if self.private_session {
+                    return HistoryActionResult::Unchanged {};
+                }
+                self.collect(queue);
+                let writer = self.writer.as_ref();
+                let result = self.store.edit_document(
+                    |history| match action {
+                        HistoryAction::SetContinueHidden { source, hidden } => history.edit_view(
+                            &source.to_item().history_key(),
+                            Edit::ContinueHidden(*hidden),
+                        ),
+                        HistoryAction::SetHistoryHidden { source, hidden } => history.edit_view(
+                            &source.to_item().history_key(),
+                            Edit::HistoryHidden(*hidden),
+                        ),
+                        HistoryAction::SetCategory { source, category } => history
+                            .edit_view(&source.to_item().history_key(), Edit::Category(*category)),
+                        HistoryAction::SetRemoteHidden {
+                            id,
+                            updated_at_unix,
+                            from_history,
+                            hidden,
+                        } => history.remote_dismissals.set_hidden(
+                            id,
+                            *updated_at_unix,
+                            *from_history,
+                            *hidden,
+                        ),
+                        _ => false,
+                    },
+                    |document| writer.map_or(Ok(()), |writer| writer.write_now(document)),
+                );
+                match result {
+                    Ok(true) => {
+                        self.save_failing = false;
+                        self.unsaved_since = None;
+                        queue.push_once(Event::History {
+                            event: HistoryEvent::Changed {},
+                        });
+                        HistoryActionResult::Done {}
+                    }
+                    Ok(false) => HistoryActionResult::Unchanged {},
+                    Err(error) => HistoryActionResult::Failed {
+                        message: format!("the history could not be saved: {error}"),
+                    },
+                }
             }
             HistoryAction::Remove { source } => {
                 let source = source.to_item();
@@ -1131,8 +1344,80 @@ impl SessionHistory {
 
     /// Answer a history query.
     pub(crate) fn query(&self, query: &HistoryQuery) -> HistoryQueryResult {
+        if self.private_session {
+            match query {
+                HistoryQuery::WelcomeShelf { .. } | HistoryQuery::ContinueWatching { .. } => {
+                    return HistoryQueryResult::WelcomeShelf {
+                        private_session: true,
+                        entries: Vec::new(),
+                    };
+                }
+                HistoryQuery::Page { .. }
+                | HistoryQuery::PageWindow { .. }
+                | HistoryQuery::Timeline { .. } => {
+                    return HistoryQueryResult::Page {
+                        private_session: true,
+                        read_failed: false,
+                        unreadable_copy: None,
+                        summary: String::new(),
+                        end_cap: String::new(),
+                        sections: Vec::new(),
+                    };
+                }
+                HistoryQuery::Privacy {} | HistoryQuery::LibraryMarks { .. } => {}
+            }
+        }
         let now = self.store.now_unix();
         match query {
+            HistoryQuery::LibraryMarks { paths } => HistoryQueryResult::LibraryMarks {
+                private_session: self.private_session,
+                marks: if self.private_session {
+                    Vec::new()
+                } else {
+                    okp_core::local_catalog::library_marks(
+                        self.store.document(),
+                        paths,
+                        self.resume_enabled,
+                    )
+                },
+            },
+            HistoryQuery::ContinueWatching {
+                limit,
+                utc_offset_seconds: offset,
+                remote,
+            } => {
+                let rows = self
+                    .feed(remote, now, *offset)
+                    .shelf(*limit as usize, |path| self.store.is_listed(path));
+                let now_local = local_datetime(now, *offset);
+                HistoryQueryResult::WelcomeShelf {
+                    private_session: false,
+                    entries: rows
+                        .into_iter()
+                        .map(|row| self.activity_entry(row, now_local, *offset, true))
+                        .collect(),
+                }
+            }
+            HistoryQuery::Timeline {
+                search,
+                utc_offset_seconds: offset,
+                limit,
+                category,
+                remote,
+            } => {
+                let timeline = self.feed(remote, now, *offset).timeline(
+                    search,
+                    *category,
+                    (*limit).max(1) as usize,
+                );
+                let now_local = local_datetime(now, *offset);
+                let entries = timeline.rows.into_iter().map(|row| {
+                    let available =
+                        row.remote_id.is_some() || store::is_history_path_listable(&row.item.path);
+                    self.activity_entry(row, now_local, *offset, available)
+                });
+                self.page(entries, now_local, *offset, timeline.more, timeline.filters)
+            }
             HistoryQuery::WelcomeShelf {
                 limit,
                 utc_offset_seconds,
@@ -1174,61 +1459,123 @@ impl SessionHistory {
                         .collect();
                     (rows, false)
                 };
-                let sections = [
-                    history_format::HistoryBucket::Today,
-                    history_format::HistoryBucket::Yesterday,
-                    history_format::HistoryBucket::EarlierThisWeek,
-                    history_format::HistoryBucket::Earlier,
-                ]
-                .into_iter()
-                .filter_map(|bucket| {
-                    let entries: Vec<HistoryEntry> = rows
-                        .iter()
-                        .filter(|row| {
-                            history_format::bucket_for(
-                                local_datetime(row.item.updated_at_unix, *utc_offset_seconds),
-                                now_local,
-                            ) == bucket
-                        })
-                        .map(|row| {
-                            let mut entry = self.entry(&row.item, now_local, *utc_offset_seconds);
-                            if !row.available {
-                                entry.available = Some(false);
-                                entry.resume_from = None;
-                            }
-                            entry
-                        })
-                        .collect();
-                    (!entries.is_empty()).then(|| HistorySection {
-                        bucket: bucket.into(),
-                        header: history_format::bucket_header(bucket).to_owned(),
-                        entries,
-                    })
-                })
-                .collect();
-                let retention = self.retention;
-                HistoryQueryResult::Page {
-                    private_session: self.private_session,
-                    read_failed: self.store.read_failed(),
-                    unreadable_copy: self
-                        .unreadable_copy()
-                        .map(|path| path.to_string_lossy().into_owned()),
-                    summary: history_format::retention_summary(retention),
-                    end_cap: if has_more {
-                        String::new()
-                    } else {
-                        history_format::retention_end_cap(retention)
-                    },
-                    sections,
-                }
+                let entries = rows.iter().map(|row| {
+                    let mut entry = self.entry(&row.item, now_local, *utc_offset_seconds);
+                    if !row.available {
+                        entry.available = Some(false);
+                        entry.resume_from = None;
+                    }
+                    entry
+                });
+                self.page(
+                    entries,
+                    now_local,
+                    *utc_offset_seconds,
+                    has_more,
+                    String::new(),
+                )
             }
             HistoryQuery::Privacy {} => HistoryQueryResult::Privacy {
                 private_session: self.private_session,
                 retention: self.retention,
                 retention_options: HistoryRetentionOption::all(),
                 cleared: self.store.was_cleared(),
-                entry_count: self.store.entry_count() as u64,
+                entry_count: if self.private_session {
+                    0
+                } else {
+                    self.store.entry_count() as u64
+                },
             },
+        }
+    }
+
+    fn feed<'a>(&'a self, remote: &'a [HistoryCandidate], now: i64, offset: i32) -> WatchFeed<'a> {
+        WatchFeed {
+            history: self.store.document(),
+            remote,
+            now,
+            utc_offset_seconds: offset,
+            retention_days: self.retention.days(),
+        }
+    }
+
+    fn activity_entry(
+        &self,
+        row: WatchRow,
+        now: LocalDateTime,
+        offset: i32,
+        available: bool,
+    ) -> HistoryEntry {
+        let mut entry = self.entry(&row.item, now, offset);
+        if row.remote_id.is_some() {
+            entry.source = MediaSource::url(row.item.path);
+        }
+        entry.category = Some(row.category);
+        entry.remote_id = row.remote_id;
+        entry.series_id = row.series_id;
+        entry.device = row.device;
+        entry.group = row.group;
+        entry.next_episode = row.next_episode.then_some(true);
+        entry.hidden_from_continue = row.hidden_from_continue.then_some(true);
+        entry.recent = row.recent.then_some(true);
+        entry.available = (!available).then_some(false);
+        entry.resume_from = if self.resume_enabled && available {
+            row.resume_from
+        } else {
+            None
+        };
+        entry.preview_from = row.preview_from;
+        entry
+    }
+
+    fn page(
+        &self,
+        entries: impl Iterator<Item = HistoryEntry>,
+        now: LocalDateTime,
+        offset: i32,
+        more: bool,
+        filters: String,
+    ) -> HistoryQueryResult {
+        let mut sections: Vec<HistorySection> = Vec::new();
+        for entry in entries {
+            let bucket =
+                history_format::bucket_for(local_datetime(entry.updated_at_unix, offset), now);
+            if let Some(section) = sections.last_mut().filter(|section| {
+                // Verified copies can be watched on different days. Keep
+                // the card under its newest date and each event's own label.
+                section.bucket == bucket.into()
+                    || entry.group.is_some()
+                        && section
+                            .entries
+                            .last()
+                            .is_some_and(|last| last.group == entry.group)
+            }) {
+                section.entries.push(entry);
+            } else {
+                sections.push(HistorySection {
+                    bucket: bucket.into(),
+                    header: history_format::bucket_header(bucket).to_owned(),
+                    entries: vec![entry],
+                });
+            }
+        }
+        HistoryQueryResult::Page {
+            private_session: false,
+            read_failed: self.store.read_failed(),
+            unreadable_copy: self
+                .unreadable_copy()
+                .map(|path| path.to_string_lossy().into_owned()),
+            summary: if filters.is_empty() {
+                history_format::retention_summary(self.retention)
+            } else {
+                filters
+            },
+            end_cap: if more {
+                String::new()
+            } else {
+                history_format::retention_end_cap(self.retention)
+            },
+            sections,
         }
     }
 
@@ -1260,6 +1607,15 @@ impl SessionHistory {
             },
             available: None,
             karaoke: None,
+            category: None,
+            preview_from: None,
+            group: None,
+            hidden_from_continue: None,
+            recent: None,
+            remote_id: None,
+            series_id: None,
+            next_episode: None,
+            device: None,
         }
     }
 }

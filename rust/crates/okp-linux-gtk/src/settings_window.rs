@@ -133,6 +133,10 @@ impl SettingsPageBuilder {
                     Rc::clone(&self.state),
                     Rc::clone(&self.status_toast),
                 ));
+                page.append(&karaoke::settings_karaoke_service_section(
+                    Rc::clone(&self.state),
+                    Rc::clone(&self.status_toast),
+                ));
 
                 let privacy = settings_section("Privacy");
                 let detail = gtk::Label::new(Some(

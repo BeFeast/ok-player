@@ -174,6 +174,7 @@ final class SessionProtocolTests: XCTestCase {
         "history/query-page.json": .history(query: .page(search: "severance", utcOffsetSeconds: -18000)),
         "history/query-welcome-shelf.json": .history(query: .welcomeShelf(limit: 8, utcOffsetSeconds: 7200)),
         "history/query-privacy.json": .history(query: .privacy),
+        "history/query-library-marks.json": .history(query: .libraryMarks(paths: ["/media/Example.mkv"])),
         "playlist-query.json": .playlist,
         "chapters/query-chapters.json": .chapters,
         "seek_details/query-seek-details.json": .seekDetails,
@@ -199,6 +200,7 @@ final class SessionProtocolTests: XCTestCase {
             "history/enums.json", "history/events.json",
             "history/query-reply-page.json", "history/query-reply-privacy.json", "history/query-reply-welcome-shelf.json",
             "history/query-reply-welcome-shelf-karaoke.json",
+            "history/query-reply-library-marks.json",
             "playlist-enums.json", "playlist-events.json", "playlist-query-reply.json", "playlist-query-reply-empty.json",
         ]).union(TransportProtocolTests.covered.map { "transport/\($0)" })
             .union(StatusProtocolTests.covered.map { "status/\($0)" })
@@ -260,7 +262,7 @@ final class SessionProtocolTests: XCTestCase {
         guard case .commandRegistry(let commands) = reply.result else {
             return XCTFail("not a registry reply: \(reply.result)")
         }
-        XCTAssertEqual(commands.count, 67)
+        XCTAssertEqual(commands.count, 69)
         XCTAssertEqual(commands.first { $0.id == "send-feedback" }, RegistryCommand(
             id: "send-feedback", group: .settings, menu: .topLevel, label: "Send Feedback…",
             available: false, enabled: true, checked: false, shortcut: nil))
@@ -288,7 +290,7 @@ final class SessionProtocolTests: XCTestCase {
         guard case .shortcutTable(let shortcuts) = reply.result else {
             return XCTFail("not a shortcut table reply: \(reply.result)")
         }
-        XCTAssertEqual(shortcuts.count, 30)
+        XCTAssertEqual(shortcuts.count, 32)
         XCTAssertEqual(shortcuts.first { $0.action == "save-screenshot" }, ShortcutRow(
             action: "save-screenshot", label: "Save Screenshot", command: "save-frame",
             primary: ShortcutChord(key: "c", modifiers: ShortcutModifiers(), label: "C"), secondary: nil))
@@ -335,6 +337,15 @@ final class SessionProtocolTests: XCTestCase {
             privateSession: true, readFailed: false, unreadableCopy: nil,
             summary: "Everything you’ve opened · kept forever", endCap: "End of history · kept forever",
             sections: [HistorySection(bucket: .earlier, header: "EARLIER", entries: [entry])])))
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
+    }
+
+    func testLibraryMarksRoundTripWithoutHistoryPageFields() throws {
+        let name = "history/query-reply-library-marks.json"
+        let reply = try GoldenFixtures.decode(QueryReply.self, name)
+        let mark = LibraryMark(path: "/media/Example.mkv", duration: 3600, progress: 0.5,
+                               state: .progress, stateLabel: "30m left", resumeFrom: 1800, previewFrom: 90)
+        XCTAssertEqual(reply.result, .history(result: .libraryMarks(privateSession: false, marks: [mark])))
         XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(name))
     }
 

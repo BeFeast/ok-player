@@ -11,13 +11,15 @@
 //! See `docs/core-compatibility.md` for the intentional divergences from the C# module.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::media_formats;
 use crate::natural_compare;
 
 /// How the playlist behaves at its ends.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RepeatMode {
     /// Stop at the last item.
     #[default]
@@ -206,6 +208,9 @@ const DEFAULT_SHUFFLE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 pub struct Playlist {
     /// Items in identity order (natural-sorted for a folder, document order for an M3U).
     items: Vec<PlaylistItem>,
+    /// Saved display names belong to occurrences, not to media identities.
+    /// Empty for ordinary playlists, otherwise aligned with `items`.
+    labels: Vec<Option<String>>,
     /// Playback order: indices into `items` (identity unless shuffled, current kept first).
     order: Vec<usize>,
     /// Index into `items` of the playing entry.
@@ -220,6 +225,7 @@ impl Default for Playlist {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            labels: Vec::new(),
             order: Vec::new(),
             current_index: None,
             repeat: RepeatMode::Off,
@@ -259,6 +265,20 @@ impl Playlist {
 
     pub fn items(&self) -> &[PlaylistItem] {
         &self.items
+    }
+
+    /// Optional positional labels, in the same order as the visible rows.
+    pub fn labels(&self) -> &[Option<String>] {
+        &self.labels
+    }
+
+    /// Replace all labels, including when reopening identical sources.
+    pub fn set_labels(&mut self, labels: Vec<Option<String>>) {
+        self.labels = if labels.len() == self.items.len() && labels.iter().any(Option::is_some) {
+            labels
+        } else {
+            Vec::new()
+        };
     }
 
     pub fn get(&self, index: usize) -> Option<&PlaylistItem> {
@@ -302,6 +322,21 @@ impl Playlist {
         }
     }
 
+    /// The actual permutation, distinct from the rows displayed in Up Next.
+    pub(crate) fn shuffled_order(&self) -> Option<&[usize]> {
+        self.shuffle.then_some(&self.order)
+    }
+
+    /// Adopt an already validated permutation without drawing a new one.
+    pub(crate) fn restore_shuffle(&mut self, order: Vec<usize>) {
+        self.shuffle = !order.is_empty();
+        self.order = if self.shuffle {
+            order
+        } else {
+            (0..self.len()).collect()
+        };
+    }
+
     pub fn auto_advance(&self) -> bool {
         self.auto_advance
     }
@@ -341,13 +376,50 @@ impl Playlist {
     /// playlist repeats an entry, so a shell can load the item and then commit the cursor with
     /// [`Self::set_current_index`].
     pub fn auto_advance_target_index(&self) -> Option<usize> {
+        self.auto_advance_matching(|_| true)
+    }
+
+    /// Preserve queue occurrences and the existing shuffle order. With Repeat All
+    /// visit each candidate at most once, even if none is currently playable.
+    pub fn auto_advance_matching(
+        &self,
+        mut playable: impl FnMut(&PlaylistItem) -> bool,
+    ) -> Option<usize> {
+        let current = self.current_index?;
         if self.repeat == RepeatMode::One {
-            return self.current_index;
+            return playable(&self.items[current]).then_some(current);
         }
         if !self.auto_advance {
             return None;
         }
-        self.neighbour(1)
+        let start = self.order.iter().position(|&i| i == current)? + 1;
+        let wrap = if self.repeat == RepeatMode::All {
+            start
+        } else {
+            0
+        };
+        self.order[start..]
+            .iter()
+            .chain(&self.order[..wrap])
+            .copied()
+            .find(|&i| playable(&self.items[i]))
+    }
+
+    /// An automatic step past unavailable rows is still sequential. A manual
+    /// jump to that same index would reshuffle and replay the earlier rows.
+    pub fn commit_auto_advance(&mut self, index: usize) {
+        if let Some(current) = self.current_index
+            && self.shuffle
+            && self
+                .order
+                .iter()
+                .skip_while(|&&i| i != current)
+                .any(|&i| i == index)
+        {
+            self.current_index = Some(index);
+        } else {
+            self.set_current_index(index);
+        }
     }
 
     /// Advance the cursor to the next item in play order and return it (`None` at the end).
@@ -432,6 +504,7 @@ impl Playlist {
     /// keep the current play order (a same-folder load is just a cursor move); new contents
     /// rebuild it.
     pub fn reset(&mut self, items: Vec<PlaylistItem>, current: &PlaylistItem) {
+        self.labels.clear();
         if self.items == items {
             // The cursor may already sit on a later occurrence of `current` (set by index when
             // the playlist repeats an entry); re-finding by equality would snap it back to the
@@ -457,6 +530,10 @@ impl Playlist {
         if entries.is_empty() || !entries.iter().all(PlaylistItem::is_queueable) {
             return false;
         }
+        if !self.labels.is_empty() {
+            self.labels
+                .splice(index..=index, std::iter::repeat_n(None, entries.len()));
+        }
         self.items.splice(index..=index, entries);
         self.rebuild_order();
         true
@@ -465,6 +542,7 @@ impl Playlist {
     /// Drop all items (media closed). Play modes and the RNG state survive.
     pub fn clear(&mut self) {
         self.items.clear();
+        self.labels.clear();
         self.order.clear();
         self.current_index = None;
     }
@@ -491,7 +569,16 @@ impl Playlist {
         mode: QueueInsertMode,
     ) -> Option<usize> {
         let mut items = self.items.clone();
-        let is_current = |item: &PlaylistItem| item.is_current(current_file, current_url);
+        // The session reports a playing URL without its start time (`#t=`, `?t=`), while the
+        // queued entry keeps it; match the URL by identity so the cursor is not lost.
+        let is_current = |item: &PlaylistItem| match item {
+            PlaylistItem::Url(url) => current_url.is_some_and(|current| {
+                current == url
+                    || crate::url_start::url_identity(current)
+                        == crate::url_start::url_identity(url)
+            }),
+            PlaylistItem::Local(_) => item.is_current(current_file, current_url),
+        };
         // Keep the cursor on the occurrence it already points at: when the playlist repeats
         // the playing item, the first match is not necessarily the one playing.
         let mut cursor = self
@@ -509,7 +596,7 @@ impl Playlist {
                 cursor = cursor.map(|index| index + 1);
             }
         }
-        let mut cursor = cursor.or_else(|| items.iter().position(is_current));
+        let mut selected = cursor.or_else(|| items.iter().position(is_current));
 
         let additions = additions
             .into_iter()
@@ -519,6 +606,7 @@ impl Playlist {
             return None;
         }
 
+        let mut shuffled = None;
         let count = match mode {
             QueueInsertMode::Append => {
                 let additions = additions
@@ -534,26 +622,49 @@ impl Playlist {
                 count
             }
             QueueInsertMode::PlayNext => {
-                // The playing item is never among `additions`, so it survives the move; only
-                // the entries removed before it shift the cursor.
-                cursor = cursor.map(|current| {
-                    current
-                        - items[..current]
-                            .iter()
-                            .filter(|item| additions.contains(item))
-                            .count()
-                });
+                if let Some(index) = selected {
+                    let moved = items[..index]
+                        .iter()
+                        .filter(|item| additions.contains(item))
+                        .count();
+                    selected = Some(index - moved);
+                }
+                if self.shuffle
+                    && let Some(current) = selected
+                    && items.len() == self.items.len()
+                {
+                    shuffled = Some(self.shuffled_after_insert(current, additions.len(), |i| {
+                        additions.contains(&items[i])
+                    }));
+                }
                 items.retain(|item| !additions.contains(item));
-                let insert_at = cursor.map_or(1, |current| current + 1).min(items.len());
+                let insertion = selected.map_or(items.len().min(1), |index| index + 1);
                 let count = additions.len();
-                items.splice(insert_at..insert_at, additions);
+                items.splice(insertion..insertion, additions);
                 count
             }
         };
 
-        self.current_index = cursor;
+        // Insertion by source preserves the relative order of occurrences
+        // with the same identity. A new source has no saved label.
+        if !self.labels.is_empty() {
+            let mut by_source: HashMap<_, Vec<_>> = HashMap::new();
+            for (item, label) in self.items.iter().zip(self.labels.drain(..)).rev() {
+                by_source.entry(item).or_default().push(label);
+            }
+            self.labels.extend(
+                items
+                    .iter()
+                    .map(|item| by_source.get_mut(item).and_then(Vec::pop).flatten()),
+            );
+        }
+        self.current_index = selected;
         self.items = items;
-        self.rebuild_order();
+        if let Some(order) = shuffled {
+            self.order = order;
+        } else {
+            self.rebuild_order();
+        }
         Some(count)
     }
 
@@ -564,9 +675,8 @@ impl Playlist {
             return false;
         }
 
-        let item = self.items.remove(from);
-        let target = to.min(self.items.len());
-        self.items.insert(target, item);
+        let target = to.min(self.items.len() - 1);
+        self.move_row(from, target);
         self.current_index = self.current_index.map(|current| {
             if current == from {
                 return target;
@@ -582,12 +692,54 @@ impl Playlist {
         true
     }
 
+    fn move_row(&mut self, from: usize, to: usize) {
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        if !self.labels.is_empty() {
+            let label = self.labels.remove(from);
+            self.labels.insert(to, label);
+        }
+    }
+
+    /// Translate old occurrence indices to the edited rows, keeping earlier
+    /// Play Next requests and the traversal on either side of the cursor.
+    fn shuffled_after_insert(
+        &self,
+        current: usize,
+        count: usize,
+        moved: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut next = 0;
+        let mut indices = Vec::with_capacity(self.len());
+        for old in 0..self.len() {
+            if moved(old) {
+                indices.push(None);
+            } else {
+                indices.push(Some(if next > current { next + count } else { next }));
+                next += 1;
+            }
+        }
+        let mut order = Vec::with_capacity(next + count);
+        for &old in &self.order {
+            if let Some(index) = indices[old] {
+                order.push(index);
+                if index == current {
+                    order.extend(current + 1..=current + count);
+                }
+            }
+        }
+        order
+    }
+
     /// Move an existing queued item directly after the current one.
     pub fn play_next(&mut self, index: usize) -> bool {
         let Some(current) = self.current_index else {
             return false;
         };
-        if index >= self.items.len() || index == current || index == current + 1 {
+        if index >= self.items.len() || index == current {
+            return false;
+        }
+        if index == current + 1 && (!self.shuffle || self.peek_wrapping_index(1) == Some(index)) {
             return false;
         }
 
@@ -596,7 +748,14 @@ impl Playlist {
         } else {
             current + 1
         };
-        self.reorder(index, target)
+        if self.shuffle {
+            self.order = self.shuffled_after_insert(target - 1, 1, |old| old == index);
+            self.move_row(index, target);
+            self.current_index = Some(target - 1);
+            true
+        } else {
+            self.reorder(index, target)
+        }
     }
 
     /// Remove the item at `index`. Refuses to remove the playing item or the last one left.
@@ -609,6 +768,9 @@ impl Playlist {
         }
 
         self.items.remove(index);
+        if !self.labels.is_empty() {
+            self.labels.remove(index);
+        }
         self.current_index = self.current_index.map(|current| {
             if current > index {
                 current - 1
@@ -632,6 +794,8 @@ impl Playlist {
                     .count()
             })
         });
+        let mut rows = self.items.iter();
+        self.labels.retain(|_| rows.next() != Some(source));
         self.items.retain(|item| item != source);
         self.current_index = current;
         if self.items.len() != before {
@@ -649,6 +813,12 @@ impl Playlist {
             return false;
         };
 
+        if let Some(index) = self.current_index
+            && !self.labels.is_empty()
+        {
+            self.labels.swap(0, index);
+            self.labels.truncate(1);
+        }
         self.items.clear();
         self.items.push(current);
         self.current_index = Some(0);
@@ -1397,6 +1567,121 @@ mod tests {
         assert_eq!(playlist.current_index(), Some(0));
     }
 
+    /// #1310: a saved copy `[A, B, A, C]` playing its second `A` (index 2).
+    fn saved_copy_on_second_occurrence(a: &PlaylistItem) -> Playlist {
+        let (b, c) = match a {
+            PlaylistItem::Local(_) => (local("/m/b.mkv"), local("/m/c.mkv")),
+            PlaylistItem::Url(_) => (
+                url("https://example.test/b.mp4"),
+                url("https://example.test/c.mp4"),
+            ),
+        };
+        let mut playlist = Playlist::from_items(vec![a.clone(), b, a.clone(), c], Some(a), false);
+        assert!(playlist.set_current_index(2));
+        playlist
+    }
+
+    /// Play Next, Append, and a move of `B` across the cursor keep the playing
+    /// occurrence of `a`; `playing` is what the session reports as loaded.
+    fn assert_saved_copy_keeps_the_second_occurrence(
+        a: PlaylistItem,
+        playing: (Option<&Path>, Option<&str>),
+        x: PlaylistItem,
+        y: PlaylistItem,
+    ) {
+        let (file, stream) = playing;
+        let mut playlist = saved_copy_on_second_occurrence(&a);
+        let b = playlist.items()[1].clone();
+        let c = playlist.items()[3].clone();
+
+        assert_eq!(
+            playlist.queue_insert(file, stream, vec![x.clone()], QueueInsertMode::PlayNext),
+            Some(1)
+        );
+        assert_eq!(
+            playlist.items(),
+            [a.clone(), b.clone(), a.clone(), x.clone(), c.clone()]
+        );
+        assert_eq!(playlist.current_index(), Some(2), "Play Next keeps row 3");
+        assert_eq!(playlist.peek_next(), Some(&x));
+
+        assert_eq!(
+            playlist.queue_insert(file, stream, vec![y.clone()], QueueInsertMode::Append),
+            Some(1)
+        );
+        assert_eq!(
+            playlist.items(),
+            [
+                a.clone(),
+                b.clone(),
+                a.clone(),
+                x.clone(),
+                c.clone(),
+                y.clone()
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(2), "Append keeps row 3");
+
+        // `B` moves past the cursor: the index drops by one, the same `A` plays.
+        assert!(playlist.reorder(1, 3));
+        assert_eq!(
+            playlist.items(),
+            [
+                a.clone(),
+                a.clone(),
+                x.clone(),
+                b.clone(),
+                c.clone(),
+                y.clone()
+            ]
+        );
+        assert_eq!(playlist.current_index(), Some(1));
+        assert_eq!(playlist.peek_next(), Some(&x), "still the second A");
+
+        // And back before it: the index rises again.
+        assert!(playlist.reorder(3, 0));
+        assert_eq!(playlist.items(), [b, a.clone(), a, x.clone(), c, y]);
+        assert_eq!(playlist.current_index(), Some(2));
+        assert_eq!(playlist.peek_next(), Some(&x), "still the second A");
+    }
+
+    #[test]
+    fn saved_copy_keeps_a_repeated_local_occurrence_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            local("/m/a.mkv"),
+            (Some(Path::new("/m/a.mkv")), None),
+            local("/new/x.mkv"),
+            local("/new/y.mkv"),
+        );
+    }
+
+    #[test]
+    fn saved_copy_keeps_a_repeated_url_occurrence_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://example.test/a.mp4"),
+            (None, Some("https://example.test/a.mp4")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
+    }
+
+    /// The session reports a playing URL without its start time; the saved entry keeps it.
+    #[test]
+    fn saved_copy_keeps_a_repeated_url_occurrence_with_a_start_time_through_queue_edits() {
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://example.test/a.mp4#t=30"),
+            (None, Some("https://example.test/a.mp4")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
+        assert_saved_copy_keeps_the_second_occurrence(
+            url("https://www.youtube.com/watch?v=aaaaaaaaaaa&t=30"),
+            (None, Some("https://www.youtube.com/watch?v=aaaaaaaaaaa")),
+            url("https://example.test/x.mp4"),
+            url("https://example.test/y.mp4"),
+        );
+    }
+
     /// `[A, B, A, D]` with the cursor on the second `A`, as a click on that row leaves it.
     fn repeated_current_on_last_occurrence() -> Playlist {
         let mut playlist = Playlist::from_items(
@@ -1696,6 +1981,30 @@ mod tests {
     }
 
     #[test]
+    fn saved_labels_follow_the_selected_repeat_through_expansion_removal_and_clear() {
+        let video = url("https://www.youtube.com/watch?v=fixture0001");
+        let page = url("https://www.youtube.com/playlist?list=PLfixture");
+        let items = vec![video.clone(), page.clone(), video.clone()];
+        let mut list = Playlist::from_items(items, Some(&page), false);
+        let first = Some("Intro".to_owned());
+        let last = Some("Encore".to_owned());
+        list.set_labels(vec![first.clone(), None, last.clone()]);
+        let unavailable = local("/media/outro.mp4");
+        assert!(list.expand_current(vec![video.clone(), unavailable.clone()]));
+        assert_eq!(list.labels(), &[first, None, None, last.clone()]);
+        assert!(list.set_current_index(3));
+        assert_eq!(list.remove_unavailable_source(&unavailable), 1);
+        assert!(list.remove(0));
+        assert_eq!(list.current_index(), Some(1));
+        assert_eq!(list.labels(), &[None, last.clone()]);
+        assert!(list.clear_queue());
+        assert_eq!(list.items(), &[video]);
+        assert_eq!(list.labels(), &[last]);
+        list.clear();
+        assert!(list.labels().is_empty());
+    }
+
+    #[test]
     fn clear_queue_keeps_only_the_playing_item() {
         let mut playlist = folder_playlist(r"C:\v\ep2.mkv");
 
@@ -1800,6 +2109,92 @@ mod tests {
         assert_eq!(playlist.current_index(), Some(2)); // wrapped to the last duplicate
         assert_eq!(playlist.step_wrapping(1), Some(local("/media/a.mkv")));
         assert_eq!(playlist.current_index(), Some(0)); // and back to the first
+    }
+
+    #[test]
+    fn queue_edits_follow_the_selected_occurrence_after_a_repeat() {
+        for current in [local("/media/song.flac"), url("https://example.com/song")] {
+            let before = local("/media/b.flac");
+            let after = local("/media/c.flac");
+            let extra = local("/media/extra.flac");
+            let (file, link) = match &current {
+                PlaylistItem::Local(path) => (Some(path.as_path()), None),
+                PlaylistItem::Url(link) => (None, Some(link.as_str())),
+            };
+            let original = vec![
+                current.clone(),
+                before.clone(),
+                current.clone(),
+                after.clone(),
+            ];
+            let mut list = Playlist::from_items(original, Some(&current), false);
+            list.set_current_index(2);
+            assert_eq!(
+                list.queue_insert(file, link, vec![extra.clone()], QueueInsertMode::Append),
+                Some(1)
+            );
+            assert_eq!(list.current_index(), Some(2));
+            assert_eq!(
+                list.queue_insert(file, link, vec![extra.clone()], QueueInsertMode::PlayNext),
+                Some(1)
+            );
+            assert_eq!(list.current_index(), Some(2));
+            assert_eq!(list.peek_next(), Some(&extra));
+            assert_eq!(
+                list.queue_insert(file, link, vec![before.clone()], QueueInsertMode::PlayNext),
+                Some(1)
+            );
+            assert_eq!(list.current_index(), Some(1));
+            assert_eq!(
+                list.items(),
+                &[current.clone(), current, before, extra, after]
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_skip_is_bounded_and_does_not_reshuffle_the_remaining_rows() {
+        let items = vec![
+            local("/media/a.mkv"),
+            local("/media/b.mkv"),
+            local("/media/c.mkv"),
+            local("/media/d.mkv"),
+        ];
+        let mut playlist = Playlist::from_items(items.clone(), Some(&items[0]), false);
+        playlist.set_shuffle(true);
+        let order = playlist.order.clone();
+        let next = playlist
+            .auto_advance_matching(|item| item != &items[order[1]])
+            .unwrap();
+        assert_eq!(next, order[2]);
+        playlist.commit_auto_advance(next);
+        assert_eq!(playlist.auto_advance_target_index(), Some(order[3]));
+        assert_eq!(
+            playlist.auto_advance_matching(|item| item == &items[order[0]]),
+            None
+        );
+        playlist.set_repeat(RepeatMode::All);
+        let mut visits = 0;
+        assert_eq!(
+            playlist.auto_advance_matching(|_| {
+                visits += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(visits, 4);
+        assert_eq!(
+            playlist.auto_advance_matching(|item| item == &items[order[0]]),
+            Some(order[0])
+        );
+        playlist.set_repeat(RepeatMode::One);
+        assert_eq!(
+            playlist.auto_advance_matching(|item| item != &items[next]),
+            None
+        );
+        playlist.set_repeat(RepeatMode::Off);
+        playlist.set_auto_advance(false);
+        assert_eq!(playlist.auto_advance_matching(|_| true), None);
     }
 
     #[test]

@@ -86,6 +86,7 @@ use velopack::{
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 mod about;
+mod appimage_install;
 mod branding;
 mod chrome_icons;
 mod clip_export;
@@ -101,6 +102,7 @@ mod history;
 mod history_actions;
 mod history_view;
 mod integration;
+mod karaoke;
 mod keyboard;
 mod link_dispatch;
 mod load_steps;
@@ -398,6 +400,7 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
     screenshot_jobs: screenshots::ScreenshotJobs,
@@ -407,6 +410,7 @@ struct PlayerState {
     /// Export Clip: okp-session's clip export coordinator owns the job; this shell presents it.
     clip_export: ClipExportRuntime,
     url_resolver: ShellUrlResolver,
+    resolved_playback: okp_session::url_resolve::ResolvedPlayback,
     /// Resolved stream identity for matching engine events. History keeps the page URL.
     resolved_engine_url: Option<String>,
     resolved_url_title: Option<String>,
@@ -1417,6 +1421,7 @@ struct MediaStateOverlay {
     revealer: gtk::Revealer,
     stack: gtk::Stack,
     spinner: gtk::Spinner,
+    loading_label: gtk::Label,
     retry_button: gtk::Button,
     youtube_settings_button: gtk::Button,
     error_title: gtk::Label,
@@ -1438,6 +1443,9 @@ impl MediaStateOverlay {
         spinner.add_css_class("okp-loading-ring");
         let loading_label = gtk::Label::new(Some("Loading"));
         loading_label.add_css_class("okp-loading-label");
+        loading_label.set_wrap(true);
+        loading_label.set_max_width_chars(46);
+        loading_label.set_justify(gtk::Justification::Center);
         let loading = gtk::Box::new(gtk::Orientation::Vertical, 10);
         loading.add_css_class("okp-loading-state");
         loading.set_halign(gtk::Align::Center);
@@ -1577,6 +1585,7 @@ impl MediaStateOverlay {
             revealer,
             stack,
             spinner,
+            loading_label,
             retry_button,
             youtube_settings_button,
             error_title,
@@ -1594,6 +1603,7 @@ impl MediaStateOverlay {
         has_media: bool,
         paused: bool,
         can_retry: bool,
+        loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
     ) {
         let state = match load_state {
@@ -1618,6 +1628,8 @@ impl MediaStateOverlay {
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
+                self.loading_label
+                    .set_text(loading_text.unwrap_or("Loading"));
                 self.spinner.start();
             } else {
                 self.spinner.stop();
@@ -2381,6 +2393,15 @@ fn main() -> glib::ExitCode {
     // process was started from, the path can no longer be resolved from
     // `/proc/self/exe` (#707).
     record_startup_install();
+    // `--install-appimage`: install the running AppImage without opening a window (#1332).
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--install-appimage")])
+    {
+        return glib::ExitCode::from(
+            u8::try_from(appimage_install::install_from_command_line()).unwrap_or(1),
+        );
+    }
     await_replaced_instance_shutdown(APP_APPLICATION_ID);
     configure_linux_renderer_environment();
     // `VelopackApp::build` collects `std::env::args()`, which panics on an argument that is

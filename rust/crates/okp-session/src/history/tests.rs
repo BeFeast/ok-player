@@ -261,6 +261,111 @@ fn history_path(dir: &Path) -> PathBuf {
     dir.join(HISTORY_FILE_NAME)
 }
 
+#[test]
+fn youtube_titles_recover_matching_visible_history_only_without_writing_at_startup() {
+    let root = unique_temp_dir("okp-history-youtube-titles");
+    let path = history_path(root.path());
+    let mut previous = History::default();
+    let target = "https://youtu.be/fixture0001?si=example";
+    let missing = "https://www.youtube.com/watch?v=fixture0002&list=example";
+    for (url, title, hidden, updated) in [
+        (target, "Untitled media", false, 8),
+        (missing, "Untitled media", false, 7),
+        (
+            "https://www.youtube.com/watch?v=fixture0001",
+            "Episode",
+            false,
+            4,
+        ),
+        (
+            "https://www.youtube.com/shorts/fixture0001",
+            "Older",
+            false,
+            3,
+        ),
+        ("https://youtu.be/fixture0002", "Hidden", true, 6),
+        (
+            "https://www.youtube.com/watch?v=fixture0002&v=fixture0001",
+            "Ambiguous",
+            false,
+            5,
+        ),
+    ] {
+        let mut item = FileEntry {
+            position: 22.0,
+            duration: 160.0,
+            updated_at_unix: updated,
+            title: Some(title.to_owned()),
+            ..Default::default()
+        };
+        item.view.hidden_from_history = hidden;
+        previous.files.insert(url.to_owned(), item);
+    }
+    let bytes = serde_json::to_vec(&previous).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    {
+        let history = SessionHistory::open(root.path());
+        let rows = history.store.search("");
+        assert_eq!(rows[0].path, target);
+        assert_eq!(rows[0].title, "Episode");
+        assert_eq!(rows[0].updated_at_unix, 8);
+        assert_eq!(rows[0].position, 22.0);
+        assert_eq!(rows[1].path, missing);
+        assert_eq!(rows[1].title, "YouTube · fixture0002");
+        assert!(!history.store.is_dirty());
+    }
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn youtube_titles_use_only_matching_saved_labels_outside_private_mode() {
+    use okp_core::playlist_library::{PlaylistEntry, PlaylistLibrary, PlaylistSource};
+    let root = unique_temp_dir("okp-history-youtube-queue");
+    let dir = root.path();
+    let keys = [
+        "https://youtu.be/fixture0001",
+        "https://youtu.be/fixture0002",
+        "https://youtu.be/fixture0003",
+        "https://youtu.be/fixture0004",
+    ];
+    seed(dir, &keys.map(|key| (key, 30.0, 200.0)));
+    let before = fs::read(history_path(dir)).unwrap();
+    let config = dir.join("config");
+    let library = PlaylistLibrary::new(&config).unwrap();
+    let entries = keys
+        .into_iter()
+        .zip(["Evening", "Video 2", "YouTube video 3", "Untitled media"])
+        .map(|(url, label)| PlaylistEntry {
+            label: label.to_owned(),
+            source: PlaylistSource::YouTube {
+                url: url.to_owned(),
+            },
+        })
+        .collect::<Vec<_>>();
+    library.save_snapshot("Saved", &entries).unwrap();
+
+    let mut history = SessionHistory::open(dir);
+    let mut queue = Coalescer::new();
+    let (sender, receiver) = mpsc::channel();
+    history.set_waker(Arc::new(move || {
+        let _ = sender.send(());
+    }));
+    history.act(&HistoryAction::SetPrivate { enabled: true }, &mut queue);
+    history.load_snapshot_titles(&config);
+    assert!(history.snapshot_titles.is_none());
+    history.act(&HistoryAction::SetPrivate { enabled: false }, &mut queue);
+    history.load_snapshot_titles(&config);
+    receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+    history.collect(&mut queue);
+    assert_eq!(history.saved_youtube_title(keys[0]), Some("Evening"));
+    for key in &keys[1..] {
+        assert_eq!(history.saved_youtube_title(key), None);
+    }
+    assert_eq!(history.store.document().files[keys[0]].position, 30.0);
+    assert!(!history.store.is_dirty());
+    assert_eq!(fs::read(history_path(dir)).unwrap(), before);
+}
+
 fn saved(dir: &Path, key: &str) -> Option<FileEntry> {
     let text = fs::read_to_string(history_path(dir)).ok()?;
     History::load(&text)?.files.remove(key)
@@ -286,6 +391,63 @@ fn seed(dir: &Path, entries: &[(&str, f64, f64)]) {
         serde_json::to_vec_pretty(&history).expect("history serialises"),
     )
     .expect("seed history");
+}
+
+#[test]
+fn library_marks_return_only_requested_local_rows_and_never_probe_for_files() {
+    let root = unique_temp_dir("okp-library-marks");
+    let path = root.path().join("not-mounted.mkv");
+    let unrequested = root.path().join("not-requested.mkv");
+    let key = path.to_str().unwrap();
+    let url = "https://example.com/video";
+    seed(
+        root.path(),
+        &[
+            (key, 1800.0, 3600.0),
+            (unrequested.to_str().unwrap(), 240.0, 960.0),
+            (url, 480.0, 960.0),
+            ("other", 360.0, 720.0),
+        ],
+    );
+    let harness = Harness::new(root.path());
+    let marks = || {
+        let reply = harness.session.query(&crate::protocol::Query::History {
+            query: HistoryQuery::LibraryMarks {
+                paths: vec![
+                    key.to_owned(),
+                    key.to_owned(),
+                    url.to_owned(),
+                    "other".to_owned(),
+                ],
+            },
+        });
+        let crate::protocol::QueryResult::History {
+            result:
+                HistoryQueryResult::LibraryMarks {
+                    private_session,
+                    marks,
+                },
+        } = reply
+        else {
+            panic!("expected library marks")
+        };
+        (private_session, marks)
+    };
+    let (private, rows) = marks();
+    assert!(!private);
+    assert!(!path.exists());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, key);
+    assert_eq!(rows[0].progress, 0.5);
+    assert_eq!(rows[0].resume_from, Some(1800.0));
+    harness.act(HistoryAction::SetPrivate { enabled: true });
+    assert_eq!(marks(), (true, vec![]));
+    harness.act(HistoryAction::SetPrivate { enabled: false });
+    harness.act(HistoryAction::SetHistoryHidden {
+        source: MediaSource::local(&path),
+        hidden: true,
+    });
+    assert_eq!(marks(), (false, vec![]));
 }
 
 #[test]
@@ -434,6 +596,29 @@ fn the_engine_quitting_saves_progress() {
         harness.saved("/media/a.mkv").map(|entry| entry.position),
         Some(120.0)
     );
+}
+
+#[test]
+fn a_short_video_reaching_eof_before_its_first_periodic_save_is_kept() {
+    let root = unique_temp_dir("okp-session-history-short-eof");
+    let harness = Harness::new(root.path());
+    let path = "/media/short.mkv";
+    harness.open(path);
+    harness.load(8.0, vec![]);
+    harness.play_to(7.8);
+    harness.publish(
+        |observation| {
+            observation.playback.time_pos = None;
+            observation.playback.duration = None;
+        },
+        vec![end_of_file(vec![])],
+    );
+    let entry = harness
+        .saved(path)
+        .expect("the completed short video is kept");
+    assert!(entry.finished);
+    assert_eq!(entry.duration, 8.0);
+    assert_eq!(entry.position, 0.0);
 }
 
 #[test]
@@ -1031,15 +1216,15 @@ fn a_private_session_leaves_the_history_file_byte_identical() {
         }],
     );
 
-    // The history stays readable while nothing is recorded.
+    // A guest must not see anything from before the private session.
     let (private_session, sections) = harness.page("", 0);
     assert!(private_session);
-    let keys: Vec<_> = sections
-        .iter()
-        .flat_map(|section| section.entries.iter())
-        .map(|entry| entry.source.location.clone())
-        .collect();
-    assert_eq!(keys, vec![watched_key.clone()]);
+    assert!(sections.is_empty());
+    harness.act(HistoryAction::SetPrivate { enabled: false });
+    assert_eq!(
+        harness.page("", 0).1[0].entries[0].source.location,
+        watched_key
+    );
     drop(harness);
 
     assert_eq!(
@@ -1048,6 +1233,38 @@ fn a_private_session_leaves_the_history_file_byte_identical() {
         "a private session must not touch the history file"
     );
     assert!(!data.join("history.json.tmp").exists());
+}
+
+#[test]
+fn a_brief_rewind_does_not_replace_the_main_resume_point() {
+    let root = unique_temp_dir("okp-session-history-glimpse");
+    let key = "/media/film.mkv";
+    seed(root.path(), &[(key, 3120.0, 7200.0)]);
+    let harness = Harness::new(root.path());
+    harness.open(key);
+    harness.load(7200.0, vec![]);
+    harness.play_to(3121.0);
+    harness.play_to(180.0);
+    let _ = harness.dispatch(Command::Close {});
+    let entry = harness.saved(key).unwrap();
+    assert_eq!(entry.position, 3120.0);
+    assert_eq!(entry.preview_from, Some(180.0));
+    harness.open(key);
+    assert_eq!(resume_of(&harness.last_open()), Some(3120.0));
+}
+
+#[test]
+fn closing_a_private_open_after_turning_privacy_off_leaves_no_trace() {
+    let root = unique_temp_dir("okp-session-history-private-close");
+    let key = "/media/guest.mkv";
+    let harness = Harness::new(root.path());
+    harness.act(HistoryAction::SetPrivate { enabled: true });
+    harness.open(key);
+    harness.load(7200.0, vec![]);
+    harness.play_to(180.0);
+    harness.act(HistoryAction::SetPrivate { enabled: false });
+    let _ = harness.dispatch(Command::Close {});
+    assert!(harness.saved(key).is_none());
 }
 
 #[test]

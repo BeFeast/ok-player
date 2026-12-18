@@ -152,6 +152,14 @@ pub(crate) fn open_url_dialog(
     entry.set_placeholder_text(Some(&open_url.placeholder));
     entry.set_activates_default(true);
     entry.set_width_chars(52);
+    let prefetch_state = Rc::clone(&state);
+    entry.connect_changed(move |entry| {
+        let text = entry.text();
+        prefetch_state
+            .borrow_mut()
+            .url_resolver
+            .prefetch(Some(text.as_str()));
+    });
     content.append(&entry);
 
     // The session's resolver probes the host for yt-dlp and says what it means up front. This
@@ -179,6 +187,8 @@ pub(crate) fn open_url_dialog(
                 }
                 status_toast.show(&notice);
             }
+        } else {
+            state.borrow_mut().url_resolver.prefetch(None);
         }
         dialog.close();
     });

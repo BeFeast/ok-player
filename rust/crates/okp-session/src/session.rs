@@ -1,5 +1,8 @@
 //! The session: engine, core state machine, event thread and coalescing queue.
 
+mod dialogue;
+mod relaunch;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +43,9 @@ use okp_core::subtitle_style;
 use okp_core::subtitle_tracks;
 use okp_core::url_resolver::youtube_playlist::{self, FlatPlaylist, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
+use okp_core::video_click::{ClickAction, ClickArbiter};
 use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
+use okp_core::youtube_access::YoutubeVideo;
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
 use crate::advanced_settings::{self, AdvancedConfig};
@@ -57,7 +62,7 @@ use crate::engine::{Engine, MpvEngine, Observation};
 use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
-use crate::lyrics::SessionLyrics;
+use crate::lyrics::{LyricsAction, SessionLyrics};
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
 use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
@@ -87,9 +92,10 @@ use crate::status::{self, StatusState, TimedUrlStep, UrlOpenStep};
 use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
-use crate::url_resolve::{SessionUrlResolver, UrlOpenUpdate};
+use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
+use okp_core::youtube_stream::{GuestStart, premature_vod_end};
 
 /// Called from the session's event thread when a new batch of events is ready.
 /// It should only schedule a drain on the shell's own thread.
@@ -150,6 +156,7 @@ struct State {
     /// External subtitles owed to this engine load, never to a later open.
     pending_subtitles: Option<PendingSubtitles>,
     playlist: SessionPlaylist,
+    relaunch: relaunch::Relaunch,
     /// The initial window fit the current source is owed.
     fit: window::SourceFit,
     video_transform: VideoTransform,
@@ -160,11 +167,17 @@ struct State {
     history: SessionHistory,
     /// The volume asked for and not yet reported, which volume nudges build on.
     volume: VolumeTarget,
+    /// Consecutive speed shortcuts build on the last successful speed request
+    /// until the engine's asynchronous observation catches up.
+    pending_speed: Option<f64>,
     /// The current source's failure and the engine's buffering progress.
     status: StatusState,
     /// The track details the menus' labels need, and the subtitle delay and
     /// size asked for.
     tracks: TrackState,
+    /// Selected external track, latest search hits and one-step sync undo.
+    cue_sync: Option<subtitles::CueSync>,
+    dialogue: dialogue::Dialogue,
     /// Local sidecar lyrics for the current audio track.
     lyrics: SessionLyrics,
     /// On-demand karaoke (stem separation) for the current audio file.
@@ -174,12 +187,20 @@ struct State {
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
     url_posters: crate::url_poster::SessionUrlPosters,
-    /// Resolved media stream URL handed to libmpv while `machine.source` keeps
+    chapter_frames: crate::chapter_frames::ChapterFrames,
+    /// A replay that was already public before the user entered Private.
+    /// Never retained across a source change or used to open a guest item.
+    public_chapter_replay: Option<PathBuf>,
+    /// Resolved URL or EDL handed to libmpv while `machine.source` keeps
     /// the canonical original page URL.
     resolved_engine_url: Option<String>,
-    /// Title reported by `yt-dlp` for the current resolved URL.
+    /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
+    resolved_youtube: Option<YoutubeVideo>,
     resolved_resume_from: Option<f64>,
+    /// An already loaded guest stream failed. Only its racing extractor may
+    /// replace the active stream, at the last position before libmpv unloaded it.
+    pending_guest_resume: Option<f64>,
     /// True when `yt-dlp` marked the current resolved URL as a live stream.
     resolved_is_live: bool,
     /// Ordered off-thread `ok-player://` link validator and sanitized handoff tracker.
@@ -197,10 +218,23 @@ struct State {
     replay_cache_pin: Option<ReplayCachePin>,
     /// Deferred streaming fallback when libmpv rejects a cached local replay file.
     pending_replay_fallback: Option<String>,
-    /// Deferred fresh resolve when libmpv cannot play a page's kept stream.
+    /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
+    /// An automatic replacement gets no further attempts on this open.
+    stream_recovery_used: bool,
+    /// The pump can clear time-pos and duration before delivering EndFile.
+    last_vod_position: Option<f64>,
+    /// Only the speculative public guest path may hold a new load silently.
+    guest_start: Option<GuestStart>,
+    /// In-memory only. A re-resolve must not replay a refused signed URL.
+    youtube_handoff: Option<YoutubeHandoff>,
+    /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
+    last_seek_at: Option<Instant>,
     /// Monotonic counter incremented on every accepted Open or Close.
     source_generation: u64,
+    video_click: ClickArbiter,
+    /// Request and prior pause state of the first release of a possible pair.
+    click_undo: Option<(u64, bool)>,
     /// Monotonic counter incremented on every accepted seek or frame step.
     seek_generation: u64,
     /// Latest container frame rate reported by the engine, for real-FPS frame readouts.
@@ -212,6 +246,12 @@ struct State {
     /// Last A–B loop endpoints observed from the engine's async event pump.
     /// Updated optimistically on dispatch; only a change in the pump's report overrides it.
     observed_ab_loop: AbLoopPoints,
+    /// A–B endpoints this session has just written to the engine itself and
+    /// read back synchronously, while the async pump may still publish the
+    /// previous endpoints. Pump reports are ignored until one matches this
+    /// value, so a stale report cannot resurrect a loop the session cleared
+    /// (or erase one it set). Cleared on source change / unload.
+    pending_ab_loop: Option<AbLoopPoints>,
     /// Accumulated projection across rapid relative seeks / frame steps before the pump updates.
     pending_nav: Option<PendingNav>,
     /// Single-worker seek hover preview scheduler and bounded frame cache.
@@ -235,6 +275,14 @@ struct State {
 struct PendingSubtitles {
     request_id: u64,
     paths: Vec<String>,
+}
+
+struct YoutubeHandoff {
+    request_id: u64,
+    video: String,
+    audio: Option<String>,
+    refused: bool,
+    preparing: bool,
 }
 
 /// Wakes the event thread: set by the engine listener, by commands and by
@@ -328,10 +376,16 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
+        lock(&session.shared.state)
+            .history
+            .load_snapshot_titles(&config.config_dir);
         if config.app.platform == okp_core::app::Platform::MacOs {
+            // A passive relaunch should not contact YouTube just to resume
+            // a local file. Guest playback remains available on demand.
+            let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
             lock(&session.shared.state)
                 .url_resolver
-                .enable_guest_start();
+                .configure_guest_start(prewarm);
         }
         session.commands = Mutex::new(commands);
         session.decoder_policy = decoder_policy;
@@ -420,6 +474,7 @@ impl Session {
         let url_signal = Arc::clone(&signal);
         let link_signal = Arc::clone(&signal);
         let replay_signal = Arc::clone(&signal);
+        let frames_signal = Arc::clone(&signal);
         let preview_signal = Arc::clone(&signal);
         let screenshot_signal = Arc::clone(&signal);
         let clip_export_signal = Arc::clone(&signal);
@@ -492,6 +547,7 @@ impl Session {
         let mut url_resolver =
             SessionUrlResolver::new(Arc::new(move || url_signal.notify()), mpv_options);
         url_resolver.set_data_dir(data_dir.clone());
+        url_resolver.set_cache_dir(cache_dir.clone());
         url_resolver.set_private(history.is_private());
         // Unit tests never reach a yt-dlp installed on the test host: every web
         // page URL would resolve through it. A test that wants one configures it.
@@ -515,14 +571,18 @@ impl Session {
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
                 playlist,
+                relaunch: relaunch::Relaunch::new(settings.as_ref()),
                 fit: window::SourceFit::default(),
                 video_transform: VideoTransform::default(),
                 video_signal: VideoSignal::default(),
                 end_failed: false,
                 history,
                 volume: VolumeTarget::default(),
+                pending_speed: None,
                 status: StatusState::default(),
                 tracks: initial_tracks,
+                cue_sync: None,
+                dialogue: dialogue::Dialogue::default(),
                 lyrics: SessionLyrics::new(
                     Arc::new(move || lyrics_signal.notify()),
                     cache_dir.clone(),
@@ -541,9 +601,15 @@ impl Session {
                 ),
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
+                public_chapter_replay: None,
+                chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
+                    frames_signal.notify()
+                })),
                 resolved_engine_url: None,
                 resolved_title: None,
+                resolved_youtube: None,
                 resolved_resume_from: None,
+                pending_guest_resume: None,
                 resolved_is_live: false,
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
                 uri_scheme_handling_enabled,
@@ -559,12 +625,20 @@ impl Session {
                 replay_cache_pin: None,
                 pending_replay_fallback: None,
                 pending_stream_retry: None,
+                stream_recovery_used: false,
+                last_vod_position: None,
+                guest_start: None,
+                youtube_handoff: None,
+                last_seek_at: None,
                 source_generation: 0,
+                video_click: ClickArbiter::new(),
+                click_undo: None,
                 seek_generation: 0,
                 container_fps: None,
                 ab_loop: AbLoopPoints::default(),
                 chapter_detector: ChapterDetector::default(),
                 observed_ab_loop: AbLoopPoints::default(),
+                pending_ab_loop: None,
                 pending_nav: None,
                 preview_worker: SessionPreviewWorker::new(Arc::new(move || {
                     preview_signal.notify()
@@ -626,6 +700,9 @@ impl Session {
     /// playlist, and an item it plays is opened the same way. A history action
     /// is carried out by the session itself.
     pub fn dispatch(&self, command: &Command) -> DispatchResult {
+        if let Command::CloseForQuit {} = command {
+            return self.close_for_quit();
+        }
         if let Command::InvokeCommand { id } = command {
             return self.invoke_command(id);
         }
@@ -702,6 +779,7 @@ impl Session {
                                 },
                             });
                             state.queue.push_once(Event::ReplayCacheChanged {});
+                            state.queue.push_once(Event::ChapterFramesChanged {});
                         }
                         changed
                     };
@@ -741,6 +819,9 @@ impl Session {
                         match state.replay_cache.set_capacity(*max_bytes) {
                             Ok(evicted) => {
                                 state.queue.push_once(Event::ReplayCacheChanged {});
+                                if evicted > 0 {
+                                    state.queue.push_once(Event::ChapterFramesChanged {});
+                                }
                                 (prev != *max_bytes, evicted)
                             }
                             Err(message) => {
@@ -782,8 +863,10 @@ impl Session {
                         let mut state = lock(&self.shared.state);
                         match state.replay_cache.clear() {
                             Ok(notice) => {
+                                state.public_chapter_replay = None;
                                 state.queue.push(Event::Notice { text: notice });
                                 state.queue.push_once(Event::ReplayCacheChanged {});
+                                state.queue.push_once(Event::ChapterFramesChanged {});
                                 Ok(())
                             }
                             Err(message) => Err(message),
@@ -850,6 +933,9 @@ impl Session {
             let mut state = lock(&self.shared.state);
             let mut live_changed = false;
             if resume.is_some() && state.history.set_resume_enabled(updated.resume) {
+                if !updated.resume {
+                    state.relaunch.discard();
+                }
                 state.queue.push(Event::History {
                     event: crate::protocol::HistoryEvent::Changed {},
                 });
@@ -909,10 +995,13 @@ impl Session {
                 if matches!(
                     action,
                     PlaylistAction::Open { .. }
+                        | PlaylistAction::OpenSaved { .. }
+                        | PlaylistAction::OpenTitle { .. }
                         | PlaylistAction::Next {}
                         | PlaylistAction::Previous {}
                         | PlaylistAction::Jump { .. }
                 ) {
+                    state.relaunch.cancel();
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
                 state.dispatch_playlist(engine, action)
@@ -930,6 +1019,14 @@ impl Session {
                 state.dispatch_player(engine, &open)
             }
             Route::History(action) => {
+                let was_private = state.history.is_private();
+                if matches!(action, HistoryAction::SetPrivate { enabled: true })
+                    && !was_private
+                    && !state.playlist.is_guest()
+                {
+                    state.public_chapter_replay = state.current_public_replay();
+                }
+                state.history_relaunch_boundary(action);
                 let result = match action {
                     HistoryAction::CommitTrashed { source } => {
                         state.commit_trashed_history(engine, source)
@@ -943,12 +1040,23 @@ impl Session {
                 if state.karaoke.set_private(private) {
                     state.queue.push_once(Event::KaraokeChanged {});
                 }
-                if state.replay_cache.set_private(private) {
-                    state.queue.push_once(Event::ReplayCacheChanged {});
+                if private {
+                    state.chapter_frames.discard_images();
                 }
-                state.url_posters.set_private(private);
-                state.url_resolver.set_private(private);
+                if was_private != private {
+                    state.queue.push_once(Event::ChapterFramesChanged {});
+                }
+                state.sync_url_privacy();
                 DispatchResult::History { result }
+            }
+            Route::Lyrics(LyricsAction::LoopPhrase {
+                generation,
+                first_line,
+                line_count,
+                guide,
+            }) => state.loop_phrase(engine, *generation, *first_line, *line_count, *guide),
+            Route::Lyrics(LyricsAction::EndPhrase { generation }) => {
+                state.end_phrase(engine, *generation)
             }
             Route::Lyrics(action) => {
                 let (result, changed) = state.lyrics.dispatch(action);
@@ -975,7 +1083,13 @@ impl Session {
             }
             Route::Karaoke(action) => {
                 let (result, changed) = state.karaoke.dispatch(action);
-                if changed {
+                let manual =
+                    matches!(
+                        action,
+                        KaraokeAction::SetVocalLevel { .. } | KaraokeAction::SetMode { .. }
+                    ) && matches!(result, DispatchResult::Applied {} | DispatchResult::NoOp {})
+                        && state.cancel_vocal_guide();
+                if changed || manual {
                     state.queue.push_once(Event::KaraokeChanged {});
                     state.sync_karaoke(engine);
                 }
@@ -1034,8 +1148,21 @@ impl Session {
                 _ => rejected(RejectReason::Malformed),
             },
             Route::Integration => match command {
-                Command::HandleLink { uri, origin } => state.handle_link(engine, uri, *origin),
+                Command::RestoreQueue {} => state.begin_relaunch(Arc::clone(&self.shared.signal)),
+                Command::DiscardQueueResume {} => {
+                    if state.history.is_private() {
+                        state.relaunch.cancel();
+                    } else {
+                        state.relaunch.discard();
+                    }
+                    DispatchResult::Applied {}
+                }
+                Command::HandleLink { uri, origin } => {
+                    state.relaunch.cancel();
+                    state.handle_link(engine, uri, *origin)
+                }
                 Command::HandleLaunchArgs { args, origin } => {
+                    state.relaunch.cancel();
                     state.handle_launch_args(engine, args, *origin)
                 }
                 _ => rejected(RejectReason::Malformed),
@@ -1087,6 +1214,44 @@ impl Session {
         result
     }
 
+    /// Dispatch the first release immediately. Return whether the shell should
+    /// toggle fullscreen. Zero cancels the gesture after a drag or view change.
+    pub fn video_click(&self, count: i32) -> bool {
+        let mut state = lock(&self.shared.state);
+        let status = state.machine.machine().status();
+        let source = status.is_active().then_some(state.source_generation);
+        let previous = state.click_undo.take();
+        let action = state.video_click.release(count, source);
+        let paused = match action {
+            ClickAction::Ignore => return false,
+            ClickAction::ToggleFullscreen => return true,
+            ClickAction::TogglePlayPause => status == PlaybackStatus::Playing,
+            ClickAction::UndoPlayPauseAndToggleFullscreen => {
+                let Some((_, was_paused)) = previous else {
+                    return true;
+                };
+                was_paused
+            }
+        };
+        // Check the source and submit under the same lock, even for a reopen
+        // of the same path. An absolute restore also works before mpv has
+        // reported the first release back to us.
+        let result = state.dispatch_player(&*self.shared.engine, &Command::SetPaused { paused });
+        match result {
+            DispatchResult::Accepted { request_id } if action == ClickAction::TogglePlayPause => {
+                state.click_undo = Some((request_id, !paused));
+            }
+            DispatchResult::Accepted { .. } => {}
+            _ => {
+                state.video_click.cancel();
+                state.observed_paused = None;
+            }
+        }
+        drop(state);
+        self.shared.signal.notify();
+        action == ClickAction::UndoPlayPauseAndToggleFullscreen
+    }
+
     pub fn query(&self, query: &Query) -> QueryResult {
         match query {
             Query::Settings {} => QueryResult::Settings {
@@ -1108,8 +1273,12 @@ impl Session {
             Query::MediaInformation {
                 app_build,
                 platform,
+            }
+            | Query::MediaInformationWithPage {
+                app_build,
+                platform,
             } => self.with_refreshed_state(|state, snapshot| {
-                let information = snapshot.source.as_ref().and_then(|source| {
+                let mut information = snapshot.source.as_ref().and_then(|source| {
                     if !matches!(
                         snapshot.status,
                         Status::Playing | Status::Paused | Status::Ended
@@ -1122,6 +1291,16 @@ impl Session {
                         media_info_sheet(state, snapshot, source, info, app_build, platform)
                     })
                 });
+                if matches!(query, Query::MediaInformationWithPage { .. }) {
+                    return QueryResult::MediaInformationWithPage {
+                        source_generation: state.source_generation,
+                        status: snapshot.status,
+                        information,
+                    };
+                }
+                if let Some(sheet) = &mut information {
+                    sheet.youtube = None;
+                }
                 QueryResult::MediaInformation {
                     source_generation: state.source_generation,
                     status: snapshot.status,
@@ -1183,17 +1362,31 @@ impl Session {
                         &state.tracks,
                         snapshot,
                         state.history.is_private(),
+                        state.dialogue.secondary_on_pause,
                     ),
                 }
             }),
+            Query::SceneSelection {} => self.with_refreshed_state(|state, snapshot| {
+                let path = subtitles::searchable_path(&state.tracks, snapshot)
+                    .filter(|p| p.is_absolute())
+                    .and_then(|p| p.into_os_string().into_string().ok());
+                QueryResult::SceneSelection {
+                    track_id: path
+                        .as_ref()
+                        .and_then(|_| subtitles::primary_track_id(&state.tracks, snapshot)),
+                    path,
+                    source_generation: state.source_generation,
+                }
+            }),
             Query::SubtitleSearch { query, limit } => {
-                self.with_refreshed_state(|state, snapshot| QueryResult::SubtitleSearch {
+                self.with_refreshed_state_mut(|state| QueryResult::SubtitleSearch {
                     search: subtitles::search_cues(
                         &state.tracks,
-                        snapshot,
+                        state.queue.published(),
                         state.source_generation,
                         query,
                         *limit,
+                        &mut state.cue_sync,
                     ),
                 })
             }
@@ -1205,6 +1398,36 @@ impl Session {
                     view: state.playlist.queue_view(snapshot.title.as_deref()),
                 })
             }
+            Query::ChapterFrames {} => self.with_refreshed_state(|state, snapshot| {
+                let mut replay_path = None;
+                let mut frames = Vec::new();
+                if !state.history.is_private()
+                    && !state.resolved_is_live
+                    && matches!(snapshot.status, Status::Playing | Status::Paused)
+                    && snapshot
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.kind == SourceKind::Url)
+                {
+                    if state.replay_cache.is_enabled() {
+                        replay_path = if state.playlist.is_guest() {
+                            // The queue stays isolated. Only a pre-existing public
+                            // preview of this same load can be shown again.
+                            state.public_chapter_replay.clone().filter(|p| p.is_file())
+                        } else {
+                            state.current_public_replay()
+                        }
+                        .and_then(|path| path.into_os_string().into_string().ok());
+                    }
+                    if !state.playlist.is_guest() && !snapshot.chapters.is_empty() {
+                        frames = state.chapter_frames.images(replay_path.is_some());
+                    }
+                }
+                QueryResult::ChapterFrames {
+                    replay_path,
+                    frames,
+                }
+            }),
             Query::Chapters {} => self.with_refreshed_state(|state, snapshot| {
                 let bookmarks = snapshot
                     .source
@@ -1247,13 +1470,16 @@ impl Session {
                 end_text,
                 format,
             } => self.with_refreshed_state(|state, snapshot| QueryResult::ClipExport {
-                view: state.clip_export.view(
-                    &ClipExportSource::from_snapshot(snapshot),
-                    state.ab_loop,
-                    start_text.as_deref(),
-                    end_text.as_deref(),
-                    *format,
-                ),
+                view: state
+                    .clip_export
+                    .view(
+                        &ClipExportSource::from_snapshot(snapshot),
+                        state.ab_loop,
+                        start_text.as_deref(),
+                        end_text.as_deref(),
+                        *format,
+                    )
+                    .with_editor(state.source_generation, state.container_fps),
             }),
             Query::AudioMetadata {} => {
                 let state = lock(&self.shared.state);
@@ -1273,7 +1499,14 @@ impl Session {
                 let state = lock(&self.shared.state);
                 let position = at.or(state.queue.published().time_pos);
                 QueryResult::LyricsLookup {
-                    lyrics: state.lyrics.lookup_view(position),
+                    lyrics: state.lyrics.line_view(position),
+                }
+            }
+            Query::LyricsStage { at } => {
+                let state = lock(&self.shared.state);
+                let position = at.or(state.queue.published().time_pos);
+                QueryResult::LyricsStage {
+                    lyrics: state.lyrics.stage_view(position),
                 }
             }
             Query::Karaoke {} => {
@@ -1638,9 +1871,138 @@ impl Session {
         }
     }
 
+    fn sync_subtitle_cue(
+        &self,
+        context: subtitles::SubtitleCueContext,
+        cue_index: Option<u64>,
+    ) -> SubtitleActionResult {
+        // Match TrackState's tolerance for an acknowledged delay.
+        const DELAY_EPSILON: f64 = 0.000_5;
+        let engine = &*self.shared.engine;
+        let mut state = lock(&self.shared.state);
+        state.refresh(engine, Instant::now());
+        let snapshot = state.queue.published();
+        let Some(sync) = state.cue_sync.as_ref().filter(|sync| {
+            sync.is_current(context, &state.tracks, snapshot, state.source_generation)
+        }) else {
+            return SubtitleActionResult::Unavailable {
+                message: "The subtitle track changed. Search the current track again.".to_owned(),
+            };
+        };
+        let previous = state.tracks.delay(snapshot.subtitle_delay);
+        if !previous.is_finite() || previous.abs() > okp_core::subtitle_delay::MAX_ENTRY_SECONDS {
+            return SubtitleActionResult::Unavailable {
+                message: "The current subtitle delay cannot be restored.".to_owned(),
+            };
+        }
+        let seconds = if let Some(index) = cue_index {
+            // The UI snapshot can be up to one timeline interval behind the engine.
+            let position = state.machine.machine().snapshot().time_pos;
+            match sync.delay_for_hit(index, position) {
+                Ok(delay) => delay,
+                Err(message) => {
+                    return SubtitleActionResult::Unavailable {
+                        message: message.to_owned(),
+                    };
+                }
+            }
+        } else {
+            let Some((before, _)) = sync
+                .undo
+                .filter(|(_, applied)| (previous - applied).abs() < DELAY_EPSILON)
+            else {
+                return SubtitleActionResult::Unavailable {
+                    message: "There is no subtitle sync to undo for this track.".to_owned(),
+                };
+            };
+            before
+        };
+        let changed = (seconds - previous).abs() >= DELAY_EPSILON;
+        if changed {
+            // Keep the ordinary delay command's history, privacy and event handling.
+            match state.forward(engine, &Command::SetSubtitleDelay { seconds }) {
+                DispatchResult::Accepted { .. } => {
+                    if let Some(sync) = &mut state.cue_sync {
+                        sync.undo = cue_index.map(|_| (previous, seconds));
+                    }
+                }
+                DispatchResult::Failed { message, .. }
+                | DispatchResult::Rejected { message, .. } => {
+                    return SubtitleActionResult::Failed { message };
+                }
+                _ => {
+                    return SubtitleActionResult::Failed {
+                        message: "Could not change subtitle delay.".to_owned(),
+                    };
+                }
+            }
+        }
+        let settings = Box::new(subtitles::project_settings_view(
+            lock(&self.settings).as_ref(),
+            &state.tracks,
+            state.queue.published(),
+            state.history.is_private(),
+            state.dialogue.secondary_on_pause,
+        ));
+        let message = format!("Subtitle delay: {}", settings.delay.label);
+        if changed {
+            SubtitleActionResult::Done { message, settings }
+        } else {
+            SubtitleActionResult::Unchanged { message, settings }
+        }
+    }
+
     fn dispatch_subtitles(&self, action: &SubtitleAction) -> DispatchResult {
         let engine = &*self.shared.engine;
         match action {
+            SubtitleAction::PreloadJellyfin {
+                path,
+                language,
+                source_generation,
+            } => {
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let snapshot = state.queue.published();
+                if state.history.is_private()
+                    || state.source_generation != *source_generation
+                    || !matches!(snapshot.status, Status::Playing | Status::Paused)
+                    || !snapshot.source.as_ref().is_some_and(|source| {
+                        source.kind == SourceKind::Url
+                            && okp_core::jellyfin::is_direct_play(&source.location)
+                    })
+                    || lock(&self.settings)
+                        .as_ref()
+                        .is_some_and(|store| !store.subtitle_auto_load_external())
+                {
+                    return DispatchResult::NoOp {};
+                }
+                let file = Path::new(path);
+                if !(2..=3).contains(&language.len())
+                    || !language.bytes().all(|b| b.is_ascii_lowercase())
+                    || !file.is_absolute()
+                    || file.extension().is_none_or(|ext| ext != "srt")
+                    || !file.is_file()
+                {
+                    return rejected(RejectReason::InvalidArgument);
+                }
+                match engine.preload_jellyfin_subtitle(path, language) {
+                    Ok(()) => DispatchResult::Applied {},
+                    Err(message) => DispatchResult::Subtitles {
+                        result: SubtitleActionResult::Failed { message },
+                    },
+                }
+            }
+            SubtitleAction::ReplayDialogue {}
+            | SubtitleAction::SecondaryOnPause { .. }
+            | SubtitleAction::DriftAnchor { .. } => DispatchResult::Subtitles {
+                result: self.dispatch_dialogue(action),
+            },
+            SubtitleAction::SyncCue { cue_index, context } => DispatchResult::Subtitles {
+                result: self.sync_subtitle_cue(*context, Some(*cue_index)),
+            },
+            SubtitleAction::UndoCueSync { context } => DispatchResult::Subtitles {
+                result: self.sync_subtitle_cue(*context, None),
+            },
             SubtitleAction::SelectSecondary { id } => {
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
@@ -1684,6 +2046,7 @@ impl Session {
                         &state.tracks,
                         &snapshot,
                         state.history.is_private(),
+                        state.dialogue.secondary_on_pause,
                     );
                     return DispatchResult::Subtitles {
                         result: SubtitleActionResult::Unchanged {
@@ -1697,6 +2060,7 @@ impl Session {
                         result: SubtitleActionResult::Failed { message },
                     };
                 }
+                state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
                 state.history.record_secondary_subtitle(*id, Instant::now());
                 state.queue.push_once(Event::SubtitlesChanged {});
@@ -1705,6 +2069,7 @@ impl Session {
                     &state.tracks,
                     &snapshot,
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 let message = if id.is_some() {
                     format!("Secondary subtitle: {}", view.secondary_label)
@@ -1809,6 +2174,7 @@ impl Session {
                     &state.tracks,
                     &snapshot,
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 if let Some(message) = apply_error {
                     let message = if changed {
@@ -1909,6 +2275,7 @@ impl Session {
                         &state.tracks,
                         state.queue.published(),
                         state.history.is_private(),
+                        state.dialogue.secondary_on_pause,
                     );
                     return match seek_result {
                         DispatchResult::Accepted { .. }
@@ -1951,6 +2318,7 @@ impl Session {
                     &state.tracks,
                     &snapshot,
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 let message = match direction {
                     SubtitleCueStep::Previous => "Previous subtitle cue",
@@ -2015,6 +2383,7 @@ impl Session {
                     &state.tracks,
                     state.queue.published(),
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 match seek_result {
                     DispatchResult::Accepted { .. }
@@ -2045,6 +2414,7 @@ impl Session {
                     &state.tracks,
                     snapshot,
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 DispatchResult::Subtitles {
                     result: SubtitleActionResult::Unavailable {
@@ -2060,6 +2430,7 @@ impl Session {
                     &state.tracks,
                     snapshot,
                     state.history.is_private(),
+                    state.dialogue.secondary_on_pause,
                 );
                 DispatchResult::Subtitles {
                     result: SubtitleActionResult::Unavailable {
@@ -2106,11 +2477,13 @@ impl Session {
             // refreshed snapshot prevents the event loop from clearing
             // `asked_delay` between reading the two.
             snapshot.subtitle_delay = state.tracks.delay(snapshot.subtitle_delay);
+            snapshot.speed = state.pending_speed.or(snapshot.speed);
             snapshot
         });
         let invocation = lock(&self.commands).invocation(id, &snapshot);
         match invocation {
             Invocation::Run(command) => self.dispatch(&command),
+            Invocation::NoOp => DispatchResult::NoOp {},
             Invocation::Geometry(action) => {
                 let engine = &*self.shared.engine;
                 let mut state = lock(&self.shared.state);
@@ -2128,9 +2501,13 @@ impl Session {
     /// Refresh the session under one lock and project a value from the
     /// consistent `(state, snapshot)` pair.
     fn with_refreshed_state<T>(&self, read: impl FnOnce(&State, &SessionSnapshot) -> T) -> T {
+        self.with_refreshed_state_mut(|state| read(state, state.queue.published()))
+    }
+
+    fn with_refreshed_state_mut<T>(&self, read: impl FnOnce(&mut State) -> T) -> T {
         let mut state = lock(&self.shared.state);
         state.refresh(&*self.shared.engine, Instant::now());
-        let value = read(&state, state.queue.published());
+        let value = read(&mut state);
         let pending = state.queue.has_pending();
         drop(state);
         if pending {
@@ -2305,9 +2682,19 @@ impl State {
     fn dispatch_player(&mut self, engine: &dyn Engine, command: &Command) -> DispatchResult {
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
+            if matches!(command, Command::Close {}) && !self.history.is_private() {
+                self.relaunch.discard();
+            } else {
+                self.relaunch.cancel();
+            }
         }
         let result = self.forward(engine, command);
         self.playlist.follow(command, &result);
+        if matches!(command, Command::Open { .. }) {
+            self.new_queue_open(&result);
+        } else if matches!(command, Command::Close {}) {
+            self.sync_url_privacy();
+        }
         result
     }
 
@@ -2330,6 +2717,7 @@ impl State {
         for event in events {
             loaded |= self.reconcile_event(event, &observation);
         }
+        loaded |= self.check_youtube_transport(engine, &observation, now);
         if let Some(fallback_url) = self.pending_replay_fallback.take() {
             okp_core::open_trace::mark("replay fallback to stream");
             self.fallback_cached_replay_to_stream(engine, fallback_url);
@@ -2340,13 +2728,40 @@ impl State {
         self.reconcile_observation(&observation);
         self.poll_url_resolver(engine);
         self.poll_link_dispatcher(engine);
-        self.poll_replay_cache();
+        self.poll_relaunch(engine);
+        self.poll_replay_cache(&observation);
+        if self.chapter_frames.changed() {
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        }
         self.poll_screenshots(engine);
         self.poll_clip_export();
         self.poll_save_video();
         self.status.observe(observation.buffering_percent);
-        // Remembered per-file choices go first, so the open's own tracks win.
-        let history_title = if self.replay_engine_path.is_some() {
+        // Use one page title for the player, queue and History. libmpv may
+        // lose media-title at EOF or expose the local replay filename.
+        let source = self.machine.machine().snapshot().source.as_ref();
+        let history_title = if let Some(item @ PlaylistItem::Url(url)) = source
+            && okp_core::youtube_open::is_youtube_url(url)
+        {
+            use okp_core::youtube_access::is_video_title;
+            observation.title = self
+                .resolved_title
+                .clone()
+                .or_else(|| {
+                    observation.title.take().filter(|title| {
+                        self.replay_engine_path.is_none()
+                            && is_loaded(self.machine.machine().status())
+                            && is_video_title(title)
+                    })
+                })
+                .or_else(|| self.history.saved_youtube_title(url).map(str::to_owned))
+                .or_else(|| {
+                    self.playlist
+                        .entry_title(item)
+                        .filter(|title| okp_core::youtube_access::is_saved_video_title(title))
+                });
+            observation.title.as_deref()
+        } else if self.replay_engine_path.is_some() {
             None
         } else {
             observation
@@ -2354,6 +2769,7 @@ impl State {
                 .as_deref()
                 .or(self.resolved_title.as_deref())
         };
+        // Remembered per-file choices go first, so the open's own tracks win.
         if loaded {
             let restored = self
                 .history
@@ -2395,7 +2811,10 @@ impl State {
         }
         self.advance_playlist(engine);
         self.sync_queue_prefetch();
-        let current = self.project(&observation);
+        let mut current = self.project(&observation);
+        let wait = self
+            .status
+            .network_wait(&mut current, observation.waiting_for_playback, now);
         let video_signal = if current.video.is_some()
             && matches!(current.status, Status::Playing | Status::Paused)
         {
@@ -2462,13 +2881,9 @@ impl State {
                     .as_ref()
                     .map(|source| source.location.as_str()),
             );
-            let local_path = current
-                .source
-                .as_ref()
-                .filter(|source| source.kind == SourceKind::Local)
-                .map(|source| source.location.as_str());
-            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
-            self.preview_source_generation = generation;
+            self.preview_source_generation = self
+                .preview_worker
+                .set_media_source(current.source.as_ref());
             if current.source.is_none() && self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
             }
@@ -2493,15 +2908,38 @@ impl State {
         };
         if !is_loaded(self.machine.machine().status()) || self.end_failed {
             self.observed_ab_loop = AbLoopPoints::default();
+            self.pending_ab_loop = None;
             if self.ab_loop.is_active() {
                 self.ab_loop = AbLoopPoints::default();
                 seek_details_changed = true;
+            }
+        } else if let Some(pending) = self.pending_ab_loop {
+            // The pump has not caught up with this session's own synchronous
+            // write yet: its report still shows the previous endpoints. Only
+            // a matching report ends the wait; anything else is stale and
+            // must not overwrite the endpoints the session just set.
+            if observed_ab == pending {
+                self.pending_ab_loop = None;
+                self.observed_ab_loop = observed_ab;
             }
         } else if observed_ab != self.observed_ab_loop {
             self.observed_ab_loop = observed_ab;
             if observed_ab != self.ab_loop {
                 self.ab_loop = observed_ab;
                 seek_details_changed = true;
+            }
+        }
+        if let Some(phrase) = &mut self.lyrics.practice.phrase {
+            let previous = phrase.pass;
+            if !phrase.observe(
+                observed_ab,
+                current.time_pos,
+                current.status == Status::Playing && !current.buffering,
+            ) {
+                self.release_phrase(engine);
+            } else if phrase.pass != previous {
+                self.queue.push_once(Event::LyricsChanged {});
+                self.sync_karaoke(engine);
             }
         }
         if seek_details_changed {
@@ -2513,13 +2951,23 @@ impl State {
                 source_generation,
             });
         }
+        self.observe_dialogue(engine, &current, now);
         self.fit.observe(current.video.as_ref());
         let held = self.queue.observe(&current, now);
-        // A history change waiting for its timed save wakes the thread too.
-        match (held, self.history.next_save()) {
-            (Some(held), Some(save)) => Some(held.min(save)),
-            (held, save) => held.or(save),
-        }
+        // A timed history save and an unanswered dialogue seek also need a wake-up.
+        [
+            held,
+            wait,
+            self.history.next_save(),
+            self.dialogue.deadline(),
+            match self.guest_start {
+                Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn command_context(&self) -> CommandContext {
@@ -2870,6 +3318,8 @@ impl State {
                     match engine.toggle_ab_loop() {
                         Ok(updated) => {
                             self.ab_loop = AbLoopPoints::new(updated.a, updated.b);
+                            self.pending_ab_loop = Some(self.ab_loop);
+                            self.release_phrase(engine);
                             let notice = ab_loop::format_notice(self.ab_loop, was_active);
                             if let Some(ref text) = notice {
                                 self.queue.push(Event::Notice { text: text.clone() });
@@ -2898,6 +3348,8 @@ impl State {
                     let _ = engine.clear_ab_loop();
                 }
                 self.ab_loop = AbLoopPoints::default();
+                self.pending_ab_loop = Some(self.ab_loop);
+                self.release_phrase(engine);
                 let notice = ab_loop::format_notice(self.ab_loop, was_active);
                 if let Some(ref text) = notice {
                     self.queue.push(Event::Notice { text: text.clone() });
@@ -2915,6 +3367,97 @@ impl State {
         DispatchResult::SeekDetails { result }
     }
 
+    /// Rehearsal shares the transport's A–B ownership. Never replace an
+    /// existing user loop or target a sheet from a previous open.
+    fn loop_phrase(
+        &mut self,
+        engine: &dyn Engine,
+        generation: u64,
+        first: usize,
+        count: usize,
+        guide: bool,
+    ) -> DispatchResult {
+        self.refresh(engine, Instant::now());
+        let reject = |message: &str| DispatchResult::Rejected {
+            reason: RejectReason::Unavailable,
+            message: message.to_owned(),
+        };
+        if !matches!(
+            self.queue.published().status,
+            Status::Playing | Status::Paused
+        ) {
+            return reject("Open a synced song first");
+        }
+        if self.ab_loop.is_active() || self.lyrics.practice.phrase.is_some() {
+            return reject("Clear the active A–B loop before rehearsing");
+        }
+        if guide && !self.karaoke.view().can_blend {
+            return reject("Vocal guide needs instrumental playback and a vocals stem");
+        }
+        let Some(phrase) = self.lyrics.phrase(generation, first, count, guide) else {
+            return reject("Choose a sung line with at least one second to repeat");
+        };
+        if let Err(message) = engine.set_ab_loop(phrase.start, phrase.end) {
+            return reject(&message);
+        }
+        let result = self.forward(
+            engine,
+            &Command::Seek {
+                seconds: phrase.start,
+                mode: SeekMode::Absolute,
+                precision: SeekPrecision::Exact,
+            },
+        );
+        if !matches!(
+            result,
+            DispatchResult::Accepted { .. } | DispatchResult::NoOp {}
+        ) {
+            let _ = engine.clear_ab_loop();
+            return result;
+        }
+        self.ab_loop = AbLoopPoints::new(Some(phrase.start), Some(phrase.end));
+        self.lyrics.practice.phrase = Some(phrase);
+        self.queue.push_once(Event::SeekDetailsChanged {});
+        self.queue.push_once(Event::LyricsChanged {});
+        self.sync_karaoke(engine);
+        DispatchResult::Applied {}
+    }
+
+    fn cancel_vocal_guide(&mut self) -> bool {
+        if let Some(phrase) = &mut self.lyrics.practice.phrase
+            && std::mem::take(&mut phrase.guide)
+        {
+            self.queue.push_once(Event::LyricsChanged {});
+            return true;
+        }
+        false
+    }
+
+    fn release_phrase(&mut self, engine: &dyn Engine) {
+        if self.lyrics.practice.phrase.take().is_some() {
+            self.queue.push_once(Event::LyricsChanged {});
+            self.sync_karaoke(engine);
+        }
+    }
+
+    fn end_phrase(&mut self, engine: &dyn Engine, generation: u64) -> DispatchResult {
+        self.refresh(engine, Instant::now());
+        if !self.lyrics.is_generation(generation) || self.lyrics.practice.phrase.is_none() {
+            return DispatchResult::NoOp {};
+        }
+        if let Err(message) = engine.clear_ab_loop() {
+            return DispatchResult::Rejected {
+                reason: RejectReason::Unavailable,
+                message,
+            };
+        }
+        self.ab_loop = AbLoopPoints::default();
+        self.pending_ab_loop = Some(self.ab_loop);
+        self.release_phrase(engine);
+        self.queue.push_once(Event::SeekDetailsChanged {});
+        DispatchResult::Applied {}
+    }
+
     fn dispatch_clip_export(
         &mut self,
         engine: &dyn Engine,
@@ -2930,20 +3473,60 @@ impl State {
                 }
                 res
             }
+            ClipExportAction::StartForSource {
+                source_generation, ..
+            } if *source_generation != self.source_generation => ClipExportActionResult::Rejected {
+                reason: "Media changed. Reopen Export Clip.".into(),
+            },
             ClipExportAction::Start {
                 start_seconds,
                 end_seconds,
                 format,
                 destination,
+            }
+            | ClipExportAction::StartForSource {
+                start_seconds,
+                end_seconds,
+                format,
+                destination,
+                ..
+            }
+            | ClipExportAction::StartWithAudio {
+                start_seconds,
+                end_seconds,
+                format,
+                destination,
+                ..
             } => {
-                let res = self.clip_export.start(
+                let audio = match action {
+                    ClipExportAction::StartWithAudio { audio, .. }
+                    | ClipExportAction::StartForSource { audio, .. } => *audio,
+                    _ => crate::clip_export::ClipExportAudio::Original,
+                };
+                let res = self.clip_export.start_with_audio(
                     &ClipExportSource::from_snapshot(&snapshot),
                     *start_seconds,
                     *end_seconds,
                     *format,
                     destination,
+                    audio,
                 );
                 if matches!(res, ClipExportActionResult::Started { .. }) {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
+                res
+            }
+            ClipExportAction::Render(request) => {
+                let res = self.clip_export.render(
+                    &ClipExportSource::from_snapshot(&snapshot),
+                    self.source_generation,
+                    request,
+                );
+                if matches!(
+                    res,
+                    ClipExportActionResult::Started { .. }
+                        | ClipExportActionResult::PreviewStarted { .. }
+                ) {
                     self.queue.push_once(Event::ClipExportChanged {});
                 }
                 res
@@ -3021,11 +3604,43 @@ impl State {
         );
     }
 
+    /// Turning off Private does not make a playing or still resolving queue
+    /// public. Keep its URL work isolated until a new queue replaces it.
+    fn sync_url_privacy(&mut self) {
+        let private = self.history.is_private() || self.playlist.is_guest();
+        if self.replay_cache.set_private(private) {
+            self.queue.push_once(Event::ReplayCacheChanged {});
+            self.queue.push_once(Event::ChapterFramesChanged {});
+        }
+        self.url_posters.set_private(private);
+        self.url_resolver.set_private(private);
+    }
+
+    fn current_public_replay(&self) -> Option<PathBuf> {
+        let PlaylistItem::Url(url) = self.machine.machine().snapshot().source.as_ref()? else {
+            return None;
+        };
+        if self.url_resolver.account_open(url) || self.resolved_is_live {
+            return None;
+        }
+        let selector = self.url_resolver.replay_format_for(url);
+        self.replay_cache.preview_path(url, selector.as_deref())
+    }
+
     fn clear_resolved_url(&mut self) {
+        self.chapter_frames.reset(None);
+        self.public_chapter_replay = None;
         self.resolved_engine_url = None;
         self.resolved_title = None;
+        self.resolved_youtube = None;
         self.resolved_resume_from = None;
+        self.pending_guest_resume = None;
         self.resolved_is_live = false;
+        self.stream_recovery_used = false;
+        self.last_vod_position = None;
+        self.guest_start = None;
+        self.youtube_handoff = None;
+        self.last_seek_at = None;
     }
 
     fn publish_url_step(&mut self, step: TimedUrlStep) {
@@ -3036,13 +3651,27 @@ impl State {
     }
 
     fn poll_url_resolver(&mut self, engine: &dyn Engine) {
-        if let Some(url) = self.url_resolver.take_refused() {
+        if let Some(url) = self
+            .url_resolver
+            .take_refused_for_queue(self.playlist.is_guest())
+        {
             self.reopen_with_fresh_stream(engine, url);
         }
-        let completion = self.url_resolver.poll();
+        let completion = self.url_resolver.poll_for_queue(self.playlist.is_guest());
         for update in self.url_resolver.take_open_updates() {
+            // The preview belongs to this open only and may arrive after
+            // FileLoaded, particularly when playing a cached copy.
+            if let UrlOpenUpdate::Title(title) = &update
+                && self.resolved_title.is_none()
+                && okp_core::youtube_access::is_video_title(title)
+            {
+                self.resolved_title = Some(title.clone());
+            }
             if self.machine.machine().status() == PlaybackStatus::Opening {
                 match update {
+                    UrlOpenUpdate::AccountUnavailable => self.queue.push(Event::Notice {
+                        text: "YouTube sign-in unavailable. Opening without your account. Sign in again in Settings → Integration → YouTube.".to_owned(),
+                    }),
                     UrlOpenUpdate::Step(step)
                         if self.status.url_open_step() != Some(UrlOpenStep::OpeningStream {}) =>
                     {
@@ -3077,18 +3706,49 @@ impl State {
             && matches!(self.machine.machine().snapshot().source.as_ref(),
                 Some(PlaylistItem::Url(url)) if url == &metadata.original_url)
         {
+            if let Some(title) = metadata
+                .title
+                .filter(|s| okp_core::youtube_access::is_video_title(s))
+            {
+                self.resolved_title = Some(title);
+            }
+            if let (Some(current), Some(full)) = (&mut self.resolved_youtube, metadata.youtube) {
+                current.update_description(full);
+            }
+            if !self.history.is_private()
+                && !self.playlist.is_guest()
+                && metadata.storyboard.is_some()
+            {
+                self.chapter_frames.reset(metadata.storyboard);
+                self.queue.push_once(Event::ChapterFramesChanged {});
+            }
             if !metadata.chapters.is_empty() {
                 engine.apply_resolved_chapters(&metadata.chapters);
             }
             self.url_posters
                 .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
         }
-        let Some(completion) = completion else {
+        let Some(mut completion) = completion else {
             return;
         };
+        let renewing = self.youtube_handoff.as_mut().is_some_and(|active| {
+            active.request_id == completion.request_id && std::mem::take(&mut active.preparing)
+        });
+        if renewing && self.machine.machine().status().is_active() {
+            // The old stream kept playing during resolution. Take the
+            // position now, not the one when its first range failed.
+            self.pending_guest_resume = Some(
+                self.last_vod_position
+                    .or(self.resolved_resume_from)
+                    .unwrap_or(0.0),
+            );
+            okp_core::open_trace::mark("youtube replacement ready");
+        }
+        let retry_at = self.pending_guest_resume;
         let still_opening_same_url = {
             let core = self.machine.machine();
-            core.status() == PlaybackStatus::Opening
+            (core.status() == PlaybackStatus::Opening
+                || (retry_at.is_some() && core.status().is_active()))
                 && matches!(
                     core.snapshot().source.as_ref(),
                     Some(PlaylistItem::Url(url)) if url == &completion.original_url
@@ -3097,10 +3757,37 @@ impl State {
         if !still_opening_same_url {
             return;
         }
-        if matches!(
-            completion.outcome,
-            Err(UrlResolveError::NotPlayableMedia { .. })
-        ) && let Some(next) = self.playlist.skip_unavailable_start(completion.request_id)
+        // A racing extractor carries the original Open position. A failure
+        // during playback (for example after a seek) must keep the newer one.
+        completion.resume_from = retry_at.or(completion.resume_from);
+        if let Some(active) = &self.youtube_handoff
+            && active.refused
+        {
+            completion.reject_repeated_track(
+                &mut self.url_resolver,
+                &active.video,
+                active.audio.as_deref(),
+            );
+        }
+        if renewing && completion.outcome.is_err() && retry_at.is_some() {
+            // A failed renewal must not advance the playlist. Preserve any
+            // playable prefix. A premature EOF will surface the failure.
+            self.pending_guest_resume = None;
+            if engine
+                .observe()
+                .playback
+                .cache_duration
+                .is_some_and(|ahead| ahead > 0.0)
+            {
+                return;
+            }
+        }
+        if !self.stream_recovery_used
+            && matches!(
+                completion.outcome,
+                Err(UrlResolveError::NotPlayableMedia { .. })
+            )
+            && let Some(next) = self.playlist.skip_unavailable_start(completion.request_id)
         {
             self.open_first_playlist_track(engine, next, completion.request_id, None);
             return;
@@ -3115,15 +3802,47 @@ impl State {
                     UrlOpenStep::OpeningStream {},
                     None,
                 ));
-                self.url_posters.set_private(self.history.is_private());
-                self.url_posters
-                    .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
-                self.resolved_engine_url = Some(resolved.media_url.clone());
-                self.resolved_title = resolved.title.clone();
+                if !self.history.is_private() && !self.playlist.is_guest() {
+                    self.url_posters
+                        .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
+                    self.chapter_frames.reset(resolved.storyboard.clone());
+                }
+                if !okp_core::youtube_open::is_youtube_url(&completion.original_url)
+                    || resolved
+                        .title
+                        .as_deref()
+                        .is_some_and(okp_core::youtube_access::is_video_title)
+                {
+                    self.resolved_title = resolved.title.clone();
+                }
+                self.resolved_youtube = resolved.youtube.clone();
                 self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
-                match engine.forward_resolved_url(&resolved, completion.resume_from) {
-                    Ok(entry) => {
+                let private_open =
+                    self.history.is_private() || self.playlist.is_guest() || completion.signed_in;
+                let probed_tracks = (!private_open)
+                    .then(|| completion.probed_tracks.take())
+                    .flatten();
+                let check_guest = !private_open
+                    && !self.stream_recovery_used
+                    && self.url_resolver.checking_guest_start();
+                match engine.start_resolved_url(
+                    &resolved,
+                    completion.resume_from,
+                    private_open,
+                    probed_tracks,
+                    check_guest,
+                ) {
+                    Ok((entry, target, held)) => {
+                        self.guest_start = held.then_some(GuestStart::Loading);
+                        self.youtube_handoff = resolved.is_youtube_vod().then(|| YoutubeHandoff {
+                            request_id: completion.request_id,
+                            video: resolved.media_url.clone(),
+                            audio: resolved.audio_url.clone(),
+                            refused: false,
+                            preparing: false,
+                        });
+                        self.resolved_engine_url = Some(target);
                         okp_core::open_trace::mark(&format!("loadfile accepted entry={entry:?}"));
                         self.load = entry;
                     }
@@ -3293,17 +4012,19 @@ impl State {
     /// Fold in the engine's last report and save the history: the session is
     /// closing.
     fn quit(&mut self, engine: &dyn Engine) {
+        self.relaunch.cancel();
         self.url_resolver.cancel();
         self.url_resolver.prefetch_queue(None);
         self.link_dispatcher.cancel();
         self.replay_cache_pin = None;
-        self.replay_engine_path = None;
         self.replay_cache.shutdown();
         self.clip_export.shutdown();
-        self.preview_worker.shutdown();
+        // A remote Trickplay tile may still be in flight when the window closes.
+        self.preview_worker.shutdown_detached();
         self.screenshots.shutdown();
         self.save_video.shutdown();
         self.refresh(engine, Instant::now());
+        self.replay_engine_path = None;
         self.history.quit(&mut self.queue);
     }
 
@@ -3457,13 +4178,43 @@ impl State {
         )
     }
 
-    fn poll_replay_cache(&mut self) {
+    fn poll_replay_cache(&mut self, observation: &Observation) {
         let snapshot = self.machine.machine().snapshot();
         let current_url = match snapshot.source.as_ref() {
             Some(PlaylistItem::Url(url)) => Some(url.clone()),
             _ => None,
         };
+        // Admission consumes the candidate. Use the playing URL so an active
+        // background transfer also yields when the demuxer runs out of data.
+        let youtube_vod = !self.resolved_is_live
+            && self.replay_engine_path.is_none()
+            && current_url
+                .as_deref()
+                .is_some_and(okp_core::youtube_open::is_youtube_url);
+        let low_cache = |threshold| {
+            observation.playback.cache_duration.is_some_and(|ahead| {
+                let remaining =
+                    snapshot.duration.unwrap_or(f64::INFINITY) - snapshot.time_pos.unwrap_or(0.0);
+                ahead < threshold && ahead + 0.25 < remaining
+            })
+        };
+        let yielding_to_player = youtube_vod
+            && (self
+                .last_seek_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
+                || observation.waiting_for_playback
+                || observation.buffering
+                || low_cache(5.0));
+        // Keep healthy transfers, manual pauses and a fully buffered tail.
+        // Do not re-arm the download on refill: the next Open can offer it.
+        if youtube_vod
+            && self.machine.machine().status() == PlaybackStatus::Playing
+            && (observation.buffering || (!observation.waiting_for_playback && low_cache(1.0)))
+        {
+            self.replay_cache.yield_to_playback();
+        }
         let playing = self.machine.machine().status() == PlaybackStatus::Playing
+            && !yielding_to_player
             && !self.end_failed
             && !self.url_resolver.is_resolving()
             && self.replay_engine_path.is_none();
@@ -3479,6 +4230,11 @@ impl State {
         }
         if outcome.changed {
             self.queue.push_once(Event::ReplayCacheChanged {});
+            // Progress updates are frequent. Only refresh the preview payload
+            // once the download has stopped and the file may be available.
+            if !self.replay_cache.is_downloading() {
+                self.queue.push_once(Event::ChapterFramesChanged {});
+            }
         }
     }
 
@@ -3486,6 +4242,7 @@ impl State {
         self.replay_cache_pin = None;
         self.replay_engine_path = None;
         self.replay_cache.invalidate(&url);
+        self.queue.push_once(Event::ChapterFramesChanged {});
         self.queue.push(Event::Notice {
             text: "Cached replay unavailable — streaming instead".to_owned(),
         });
@@ -3516,6 +4273,7 @@ impl State {
         let resume_from = snapshot
             .time_pos
             .filter(|position| *position > 1.0)
+            .or(self.last_vod_position)
             .or(self.resolved_resume_from);
         let command = Command::Open {
             source: MediaSource {
@@ -3528,6 +4286,7 @@ impl State {
             subtitle_track: None,
         };
         let _ = self.forward_with_intent(engine, &command, HistoryOpenIntent::Automatic, None);
+        self.stream_recovery_used = true;
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
@@ -3644,6 +4403,7 @@ impl State {
                         .record_summary(format!("companion ({}): accepted", origin.as_str()));
                 }
                 self.playlist.follow(&command, &result);
+                self.new_queue_open(&result);
                 result
             }
         }
@@ -3652,6 +4412,9 @@ impl State {
     fn poll_link_dispatcher(&mut self, engine: &dyn Engine) {
         let completed = self.link_dispatcher.poll();
         for evaluated in completed {
+            if evaluated.user_open_serial < self.relaunch.privacy_serial {
+                continue;
+            }
             let validated = match evaluated.verdict {
                 Ok(validated) => validated,
                 Err(reason) => {
@@ -3703,6 +4466,7 @@ impl State {
                     };
                     let result = self.forward(engine, &command);
                     self.playlist.follow(&command, &result);
+                    self.new_queue_open(&result);
                     if validated.start_dropped() {
                         self.queue.push(Event::Notice {
                             text: integration::START_DROPPED_MESSAGE.to_owned(),
@@ -3781,7 +4545,7 @@ impl State {
                             );
                         }
                         Step::Open(open) => {
-                            let _ = self.open_planned(engine, open);
+                            let _ = self.open_planned(engine, open, false);
                             self.link_dispatcher.record_summary(
                                 integration::format_handoff_summary(
                                     Some(validated.action()),
@@ -3827,6 +4591,18 @@ impl State {
         intent: HistoryOpenIntent,
         playlist_request_id: Option<u64>,
     ) -> DispatchResult {
+        self.forward_load(engine, command, intent, playlist_request_id, false, None)
+    }
+
+    fn forward_load(
+        &mut self,
+        engine: &dyn Engine,
+        command: &Command,
+        intent: HistoryOpenIntent,
+        playlist_request_id: Option<u64>,
+        paused: bool,
+        planned: Option<&PlannedOpen>,
+    ) -> DispatchResult {
         // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
         // the source is the URL without it, so History, posters and yt-dlp see one
         // video. A start the open itself carries (a History resume, a link's `t`)
@@ -3859,7 +4635,12 @@ impl State {
             None;
         let mut acquired_replay: Option<okp_core::replay_cache::AcquiredReplay> = None;
         let mut replay_format_selector: Option<String> = None;
-        let is_private = self.history.is_private();
+        // A fresh public Open replaces the old queue only *after* forwarding.
+        // Navigation, retries and playlist expansion still belong to that queue.
+        let is_private = self.history.is_private()
+            || (self.playlist.is_guest()
+                && (intent == HistoryOpenIntent::Automatic || playlist_request_id.is_some()));
+        let prior_status = self.machine.machine().status();
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -3879,6 +4660,8 @@ impl State {
                     resume_from,
                     ..
                 } => {
+                    url_resolver.set_private(is_private);
+                    replay_cache.set_private(is_private);
                     let needs_extractor = url_resolver::needs_yt_dlp(location);
                     let playlist = PlaylistPage::parse(location);
                     let selector = url_resolver.replay_format_for(location);
@@ -3888,6 +4671,8 @@ impl State {
                     // Open URL, a browser handoff or an `ok-player://` link alike.
                     if playlist.is_none()
                         && !is_private
+                        && !url_resolver.account_open(location)
+                        && !url_resolver.signed_retry(location)
                         && let Some(cached) =
                             replay_cache.open_replay(location, selector.as_deref())
                     {
@@ -3908,7 +4693,18 @@ impl State {
                     // While the first managed yt-dlp is being installed the
                     // open waits for it instead of being refused (#1230).
                     if needs_extractor && url_resolver.resolver_expected() {
-                        if playlist_request_id.is_none() {
+                        let stop_previous =
+                            playlist_request_id.is_none() && prior_status != PlaybackStatus::Idle;
+                        // An explicit YouTube open can resolve while mpv tears down
+                        // the old file. Only the session can consume the worker's
+                        // result, and it holds the state lock through stop_sync.
+                        let overlap = stop_previous
+                            && prior_status.is_active()
+                            && intent == HistoryOpenIntent::Explicit
+                            && !paused
+                            && playlist.is_none()
+                            && okp_core::youtube_open::is_youtube_url(location);
+                        if stop_previous && !overlap {
                             engine.stop_for_resolution();
                         }
                         // Keep Cancel valid through the first track's stream lookup.
@@ -3917,6 +4713,9 @@ impl State {
                             *resume_from,
                             playlist_request_id.unwrap_or(request_id),
                         );
+                        if overlap {
+                            engine.stop_for_resolution();
+                        }
                         resolving_url = true;
                         Ok(())
                     } else if url_resolver::requires_yt_dlp(location) {
@@ -3939,11 +4738,42 @@ impl State {
                             .map(|entry| load = entry)
                     }
                 }
+                Command::Open {
+                    source,
+                    resume_from: Some(seconds),
+                    ..
+                } if paused => {
+                    url_resolver.cancel();
+                    engine
+                        .open_paused(source, *seconds)
+                        .map(|entry| load = entry)
+                }
                 Command::Open { .. } | Command::Close {} => {
                     url_resolver.cancel();
                     engine
                         .forward(&command, request_id)
                         .map(|entry| load = entry)
+                }
+                Command::SelectTrack {
+                    kind: TrackKind::Audio,
+                    id: Some(id),
+                } if okp_core::jellyfin::is_sidecar_choice(*id) => {
+                    let track = self
+                        .queue
+                        .published()
+                        .source
+                        .as_ref()
+                        .and_then(|source| {
+                            okp_core::jellyfin::audio_choices(&source.location)
+                                .into_iter()
+                                .find(|track| track.id == *id)
+                        })
+                        .ok_or_else(|| {
+                            "The translation is no longer available for this movie.".to_owned()
+                        })?;
+                    engine.select_jellyfin_audio(&track, request_id)?;
+                    self.tracks.pending_audio_request = Some(request_id);
+                    Ok(())
                 }
                 Command::SelectTrack {
                     kind: TrackKind::Subtitle,
@@ -3976,7 +4806,25 @@ impl State {
         if engine_result.is_ok() {
             self.track_load(&command, outcome, load);
             if matches!(outcome, CommandOutcome::Accepted { .. }) {
+                self.dialogue_command(engine, &command);
                 self.tracks.forwarded(&command);
+                if let Command::SetSpeed { speed } = *command {
+                    self.pending_speed = Some(speed.clamp(0.25, 4.0));
+                }
+                match &*command {
+                    // Invalidate immediately, even before the engine reports the switch.
+                    Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        ..
+                    }
+                    | Command::AddSubtitle { .. } => self.cue_sync = None,
+                    Command::SetSubtitleDelay { .. } => {
+                        if let Some(sync) = &mut self.cue_sync {
+                            sync.undo = None;
+                        }
+                    }
+                    _ => {}
+                }
                 if matches!(*command, Command::Open { .. })
                     && let Some(scale) = self.default_subtitle_scale
                     && engine
@@ -4013,6 +4861,11 @@ impl State {
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
             self.source_generation = self.source_generation.wrapping_add(1);
+            self.video_click.cancel();
+            self.click_undo = None;
+            self.cue_sync = None;
+            self.dialogue.source_changed();
+            self.pending_speed = None;
             self.clear_resolved_url();
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
@@ -4053,12 +4906,24 @@ impl State {
                     });
                 }
                 self.status.begin_url_open(step, thumbnail_url);
-                if let Some(item) = self.machine.machine().snapshot().source.as_ref()
-                    && let Some(title) = self.playlist.entry_title(item)
-                {
+                // The playlist cursor moves only once the open is accepted.
+                // Use the target occurrence for the initial preview too.
+                let title = match planned {
+                    Some(open) => self.playlist.planned_title(open),
+                    None => self
+                        .machine
+                        .machine()
+                        .snapshot()
+                        .source
+                        .as_ref()
+                        .and_then(|item| self.playlist.entry_title(item)),
+                };
+                if let Some(title) = title {
                     self.status.url_title(title);
                     self.queue.push_once(Event::UrlOpenPreviewChanged {});
-                } else if let Some(video_id) = video_id {
+                } else if let Some(video_id) = video_id
+                    && !self.url_resolver.account_open(&source.location)
+                {
                     self.url_resolver.lookup_title(video_id);
                 }
             }
@@ -4075,6 +4940,7 @@ impl State {
                         },
                     ..
                 } = &*command
+                    && !self.url_resolver.account_open(location)
                 {
                     let yt_dlp = self.url_resolver.discover();
                     let js_runtime = self.url_resolver.js_runtime_args();
@@ -4097,19 +4963,19 @@ impl State {
             self.container_fps = None;
             self.ab_loop = AbLoopPoints::default();
             self.observed_ab_loop = AbLoopPoints::default();
-            let local_path = match &*command {
-                Command::Open { source, .. } if source.kind == SourceKind::Local => {
-                    Some(source.location.as_str())
-                }
+            self.pending_ab_loop = None;
+            let preview_source = match &*command {
+                Command::Open { source, .. } => Some(source),
                 _ => None,
             };
-            let (generation, _) = self.preview_worker.set_source(local_path.map(Path::new));
-            self.preview_source_generation = generation;
+            self.preview_source_generation = self.preview_worker.set_media_source(preview_source);
             self.queue.push_once(Event::SeekDetailsChanged {});
         }
         match (outcome, engine_result) {
             (CommandOutcome::Accepted { request_id }, Ok(())) => {
                 if matches!(*command, Command::Seek { .. }) {
+                    self.last_vod_position = None;
+                    self.last_seek_at = Some(Instant::now());
                     self.seek_generation = self.seek_generation.wrapping_add(1);
                 }
                 let notice = match &*command {
@@ -4172,7 +5038,13 @@ impl State {
         engine: &dyn Engine,
         action: &PlaylistAction,
     ) -> DispatchResult {
-        let previous_subtitles = if matches!(action, PlaylistAction::Open { .. }) {
+        let opening = matches!(
+            action,
+            PlaylistAction::Open { .. }
+                | PlaylistAction::OpenTitle { .. }
+                | PlaylistAction::OpenSaved { .. }
+        );
+        let previous_subtitles = if opening {
             std::mem::take(&mut self.pending_subtitles)
         } else {
             None
@@ -4181,7 +5053,7 @@ impl State {
         let mut saved_count = None;
         let result = match self.playlist.dispatch(action, current.as_ref()) {
             Step::Reply(result) => result,
-            Step::Open(open) => self.open_planned(engine, open),
+            Step::Open(open) => self.open_planned(engine, open, opening),
             Step::SavedM3u { count } => {
                 saved_count = Some(count);
                 DispatchResult::Applied {}
@@ -4190,9 +5062,12 @@ impl State {
         if matches!(
             result,
             DispatchResult::NoOp {} | DispatchResult::Rejected { .. }
-        ) && matches!(action, PlaylistAction::Open { .. })
+        ) && opening
         {
             self.pending_subtitles = previous_subtitles;
+        }
+        if opening {
+            self.new_queue_open(&result);
         }
         if let Some(count) = saved_count {
             self.queue.push(Event::Notice {
@@ -4215,7 +5090,7 @@ impl State {
                 core.status(),
                 PlaybackStatus::Playing | PlaybackStatus::Paused
             ),
-            self.history.is_private(),
+            self.history.is_private() || self.playlist.is_guest(),
             self.playlist.list(),
             core.snapshot().source.as_ref(),
             &self.url_resolver,
@@ -4225,13 +5100,22 @@ impl State {
     }
 
     /// Open an item the playlist chose, as an `open` command would.
-    fn open_planned(&mut self, engine: &dyn Engine, open: PlannedOpen) -> DispatchResult {
-        let intent = if open.is_automatic() {
+    fn open_planned(
+        &mut self,
+        engine: &dyn Engine,
+        open: PlannedOpen,
+        new_queue: bool,
+    ) -> DispatchResult {
+        let guest = !new_queue && self.playlist.is_guest();
+        if guest {
+            self.history.suppress_guest_item(open.item());
+        }
+        let intent = if open.is_automatic() || guest {
             HistoryOpenIntent::Automatic
         } else {
             HistoryOpenIntent::Explicit
         };
-        let result = self.forward_with_intent(engine, &open.command(), intent, None);
+        let result = self.forward_load(engine, &open.command(), intent, None, false, Some(&open));
         if let DispatchResult::Accepted { request_id } = result {
             let mut paths = Vec::new();
             for path in open.subtitles() {
@@ -4258,8 +5142,13 @@ impl State {
         for step in self.playlist.poll(ended.as_ref()) {
             match step {
                 Background::Open(open) => {
-                    // An engine refusal is already queued as an error event.
-                    let _ = self.open_planned(engine, open);
+                    // A late folder read or automatic advance cannot release
+                    // a Private or forget guard from a newer boundary.
+                    let fresh = !open.is_automatic() && self.relaunch.public_scan;
+                    let result = self.open_planned(engine, open, fresh);
+                    if fresh {
+                        self.new_queue_open(&result);
+                    }
                 }
                 // The core machine reports the end itself.
                 Background::NothingNext => {}
@@ -4331,7 +5220,16 @@ impl State {
         {
             self.queue.push_once(Event::LyricsChanged {});
         }
-        let step = self.karaoke.plan(&self.karaoke_tracks);
+        let guide = self
+            .lyrics
+            .practice
+            .phrase
+            .as_ref()
+            .and_then(|phrase| phrase.guide_percent());
+        if guide.is_some() && !self.karaoke.view().can_blend {
+            self.cancel_vocal_guide();
+        }
+        let step = self.karaoke.plan_with_guide(&self.karaoke_tracks, guide);
         if matches!(step, Some(EngineStep::SetGraph(_))) {
             // `KaraokeView.audio_graph` changes with the graph, often on a later observation
             // (once the engine lists the vocals track) rather than in the dispatch that asked.
@@ -4417,6 +5315,137 @@ impl State {
         }
     }
 
+    fn accept_loaded(&mut self, observation: &Observation) {
+        self.url_resolver.current_file_loaded();
+        self.pending_guest_resume = None;
+        self.machine.apply_event(PlayerEvent::Loaded {
+            duration: (!self.is_unseekable_live(&observation.playback))
+                .then_some(observation.playback.duration)
+                .flatten(),
+        });
+        // Pause persists across loads in the engine; take its current
+        // value for the new media whatever it was before.
+        self.observed_paused = None;
+    }
+
+    fn recover_resolved_stream(
+        &mut self,
+        interrupted: bool,
+        diagnostic_messages: &[String],
+    ) -> bool {
+        if self.stream_recovery_used || self.resolved_engine_url.is_none() {
+            return false;
+        }
+        let core = self.machine.machine();
+        let Some(PlaylistItem::Url(url)) = core.snapshot().source.as_ref() else {
+            return false;
+        };
+        let recovery = self.url_resolver.recover_stream(
+            url,
+            interrupted,
+            okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some(),
+        );
+        if recovery == StreamRecovery::Guest {
+            self.stream_recovery_used = true;
+            if core.status().is_active() {
+                self.pending_guest_resume = Some(
+                    core.snapshot()
+                        .time_pos
+                        .or(self.last_vod_position)
+                        .or(self.resolved_resume_from)
+                        .unwrap_or(0.0),
+                );
+            }
+            okp_core::open_trace::mark("guest stream failed: the racing extractor takes over");
+            return true;
+        }
+        if recovery == StreamRecovery::Resolve {
+            self.pending_stream_retry = Some(url.clone());
+            return true;
+        }
+        false
+    }
+
+    /// A terminal refusal can arrive before the first audible sample, long
+    /// before mpv drains the playable prefix and emits a clean EOF.
+    fn check_youtube_transport(
+        &mut self,
+        engine: &dyn Engine,
+        observation: &Observation,
+        now: Instant,
+    ) -> bool {
+        let status = self.machine.machine().status();
+        // Transport runs before reconciliation. The first resume observation
+        // may be the only wake we get. An unconfirmed user pause still wins.
+        let resuming = status == PlaybackStatus::Paused && self.observed_paused == Some(true);
+        if !self.stream_recovery_used
+            && self.youtube_handoff.is_some()
+            && !self.url_resolver.is_resolving()
+            && (self.guest_start.is_some()
+                || ((status == PlaybackStatus::Playing || resuming)
+                    && !observation.playback.paused))
+            && let Some(code) = engine.youtube_handoff_refusal()
+        {
+            // Keep playing a useful prefix while a replacement is prepared.
+            // The startup hold, on the other hand, must never be released.
+            if self.guest_start.is_none()
+                && self.url_resolver.waiting_for_guest_replacement()
+                && observation
+                    .playback
+                    .cache_duration
+                    .is_some_and(|ahead| ahead > 2.0)
+            {
+                return false;
+            }
+            okp_core::open_trace::mark(&format!("youtube handoff refused {code}"));
+            if self.recover_resolved_stream(true, &[]) {
+                if let Some(active) = &mut self.youtube_handoff {
+                    active.refused = true;
+                    if self.guest_start.take().is_some() {
+                        if self.pending_stream_retry.is_none() {
+                            engine.stop_for_resolution();
+                        }
+                    } else if let Some(url) = self.pending_stream_retry.as_ref()
+                        && let Some(executable) = self.url_resolver.discover()
+                    {
+                        okp_core::open_trace::mark("youtube preparing replacement");
+                        active.preparing = true;
+                        self.stream_recovery_used = true;
+                        self.url_resolver
+                            .start(executable, url.clone(), None, active.request_id);
+                        self.pending_stream_retry = None;
+                    }
+                }
+                return false;
+            }
+        }
+        if !self.guest_start.as_mut().is_some_and(|start| {
+            start.ready(now, observation.playback.paused, || {
+                engine.release_guest_start().is_ok()
+            })
+        }) {
+            return false;
+        }
+        self.guest_start = None;
+        self.accept_loaded(observation);
+        true
+    }
+
+    /// mpv can report a clean EOF when a network response runs out of bytes.
+    /// Compare the pump's final duration with the last position *before*
+    /// unloading. A seek to the end can leave that position stale.
+    fn interrupted_youtube_vod(&self, last_duration: Option<f64>) -> bool {
+        let snapshot = self.machine.machine().snapshot();
+        snapshot.status == PlaybackStatus::Playing
+            && !self.resolved_is_live
+            && !self.history.awaiting_play()
+            && self.resolved_engine_url.is_some()
+            && self.replay_engine_path.is_none()
+            && matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(url))
+                if okp_core::youtube_open::is_youtube_url(url))
+            && premature_vod_end(self.last_vod_position, last_duration, self.last_seek_at)
+    }
+
     /// Fold one engine event in. Returns whether it was the current file
     /// finishing its load.
     fn reconcile_event(&mut self, event: EntryEvent, observation: &Observation) -> bool {
@@ -4430,23 +5459,23 @@ impl State {
                 if self.url_resolver.is_resolving() || !self.is_current_load(entry) {
                     return false;
                 }
-                self.machine.apply_event(PlayerEvent::Loaded {
-                    duration: (!self.is_unseekable_live(&observation.playback))
-                        .then_some(observation.playback.duration)
-                        .flatten(),
-                });
-                // Pause persists across loads in the engine; take its current
-                // value for the new media whatever it was before.
-                self.observed_paused = None;
+                if let Some(guest) = &mut self.guest_start {
+                    // The first request may succeed even when the immediately
+                    // following range is refused. Keep the entry silent only
+                    // for the public guest's first read-ahead window.
+                    guest.loaded(Instant::now());
+                    return false;
+                }
+                self.accept_loaded(observation);
                 return true;
             }
             MpvEvent::EndFile {
                 reason,
                 diagnostic_messages,
                 path,
-                ..
+                last_duration,
             } => {
-                let error = endfile_error(reason, &diagnostic_messages);
+                let mut error = endfile_error(reason, &diagnostic_messages);
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
                 okp_core::open_trace::mark(&format!(
@@ -4455,6 +5484,14 @@ impl State {
                 ));
                 if !current {
                     return false;
+                }
+                self.guest_start = None;
+                let interrupted = reason == EndFileReason::Eof
+                    && error.is_none()
+                    && self.interrupted_youtube_vod(last_duration);
+                if interrupted {
+                    okp_core::open_trace::mark("youtube premature eof");
+                    error = Some("The YouTube stream ended before the video finished.".into());
                 }
                 if error.is_some()
                     && self.replay_engine_path.is_some()
@@ -4465,28 +5502,15 @@ impl State {
                     return false;
                 }
                 if error.is_some()
-                    && self.resolved_engine_url.is_some()
-                    && let Some(PlaylistItem::Url(url)) =
-                        self.machine.machine().snapshot().source.clone()
-                    && self.url_resolver.fall_back_from_guest(&url)
+                    && self.recover_resolved_stream(interrupted, &diagnostic_messages)
                 {
-                    okp_core::open_trace::mark(
-                        "guest stream failed: the racing extractor takes over",
-                    );
-                    return false;
-                }
-                if error.is_some()
-                    && self.resolved_engine_url.is_some()
-                    && let Some(PlaylistItem::Url(url)) =
-                        self.machine.machine().snapshot().source.clone()
-                    && self.retry_engine_failure(&url, &diagnostic_messages)
-                {
-                    self.pending_stream_retry = Some(url);
                     return false;
                 }
                 self.pending_subtitles = None;
+                self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
-                if reason == EndFileReason::Eof && error.is_none() {
+                if reason == EndFileReason::Eof && error.is_none() && !self.history.awaiting_play()
+                {
                     self.playlist.end_of_file();
                 }
                 if let Some(message) = error {
@@ -4509,8 +5533,11 @@ impl State {
                         request_id: None,
                     });
                 }
-                self.machine
-                    .apply_event(PlayerEvent::Ended(core_end_reason(reason)));
+                self.machine.apply_event(PlayerEvent::Ended(if interrupted {
+                    CoreEndReason::Error
+                } else {
+                    core_end_reason(reason)
+                }));
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
                 let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
@@ -4533,7 +5560,17 @@ impl State {
                     }
                     return false;
                 }
+                let external_audio = self.tracks.pending_audio_request == Some(request_id);
+                if external_audio {
+                    self.tracks.pending_audio_request = None;
+                }
                 let result = if error < 0 {
+                    if self.click_undo.is_some_and(|(id, _)| id == request_id) {
+                        self.video_click.cancel();
+                        self.click_undo = None;
+                        self.observed_paused = None;
+                    }
+                    self.dialogue.failed(request_id);
                     if self
                         .pending_subtitles
                         .as_ref()
@@ -4541,7 +5578,11 @@ impl State {
                     {
                         self.pending_subtitles = None;
                     }
-                    let message = error_description(error);
+                    let message = if external_audio {
+                        "Could not play the translation. Check the M4A file and the OK Player Audio plugin on Jellyfin.".to_owned()
+                    } else {
+                        error_description(error)
+                    };
                     self.queue.push(Event::Error {
                         kind: ErrorKind::CommandFailed,
                         message: message.clone(),
@@ -4575,7 +5616,8 @@ impl State {
                 // The separate audio stream of a resolved page was refused: the
                 // video would play on silent, so resolve the page again (#1273).
                 okp_core::open_trace::mark("mpv external file failed");
-                if !self.url_resolver.is_resolving()
+                if !self.stream_recovery_used
+                    && !self.url_resolver.is_resolving()
                     && self.is_current_load(entry)
                     && self.resolved_engine_url.is_some()
                     && okp_core::playback_failure::mpv_stream_refusal(&diagnostic_messages)
@@ -4589,17 +5631,6 @@ impl State {
             }
         }
         false
-    }
-
-    /// The engine failed `url`'s resolved stream: true when the page should be
-    /// opened again. A host refusal (HTTP 403, 410, 429) of any resolved stream
-    /// resolves it again once; any other failure only a kept stream's.
-    fn retry_engine_failure(&mut self, url: &str, diagnostic_messages: &[String]) -> bool {
-        if okp_core::playback_failure::mpv_stream_refusal(diagnostic_messages).is_some() {
-            self.url_resolver.retry_after_engine_refusal(url)
-        } else {
-            self.url_resolver.retry_after_engine_failure(url)
-        }
     }
 
     /// Whether an end-of-file ends the current media, rather than media it
@@ -4654,6 +5685,9 @@ impl State {
             .observe(observation, is_loaded(self.machine.machine().status()));
         let playback = observation.playback;
         self.volume.observe(playback.volume);
+        if self.pending_speed == playback.speed {
+            self.pending_speed = None;
+        }
         // Volume and speed are engine-global and hold without media.
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::Volume(
@@ -4668,8 +5702,16 @@ impl State {
         }
         // Until the engine has loaded the current media, its per-file report
         // still describes the previous one.
-        if !is_loaded(self.machine.machine().status()) {
+        if !is_loaded(self.machine.machine().status()) || self.pending_guest_resume.is_some() {
             return;
+        }
+        if self.machine.machine().status().is_active()
+            && self.resolved_engine_url.is_some()
+            && !self.is_unseekable_live(&playback)
+            && playback.duration.is_some()
+            && let Some(at) = playback.time_pos.filter(|at| at.is_finite() && *at >= 0.0)
+        {
+            self.last_vod_position = Some(at);
         }
         self.machine
             .apply_event(PlayerEvent::Property(PropertyChange::TimePos(
@@ -4750,7 +5792,12 @@ impl State {
             end_reason: core.end_reason.map(Into::into),
             title: if idle {
                 None
-            } else if self.url_resolver.is_resolving() {
+            } else if self.url_resolver.is_resolving()
+                || matches!(&core.source, Some(PlaylistItem::Url(url))
+                    if okp_core::jellyfin::is_saved_playlist_stream(url))
+            {
+                // A retry can acquire its title after libmpv started the load.
+                // Keep the queue and Now Playing on the same verified label.
                 opening_title()
             } else {
                 let cached_filename = self
@@ -4781,7 +5828,14 @@ impl State {
                     height: video.height,
                     display_aspect: f64::from(video.width) / f64::from(video.height),
                 }),
-            buffering: !idle && observation.buffering,
+            buffering: !idle
+                && (observation.buffering
+                    || self.pending_guest_resume.is_some()
+                    || (observation.playback.time_pos.is_none()
+                        && self
+                            .youtube_handoff
+                            .as_ref()
+                            .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
         }
     }
@@ -4852,9 +5906,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The Media Information sheet as the Linux window shows it (#993): the title the
-/// player shows for the item and the source the user opened as the path, so a
-/// resolved stream or a cached replay file never stands in for it.
+/// Network paths can be signed streams or local playback routes. Only a
+/// verified public page can stand in for them in the sheet and Copy All.
 fn media_info_sheet(
     state: &State,
     snapshot: &SessionSnapshot,
@@ -4863,31 +5916,62 @@ fn media_info_sheet(
     app_build: &str,
     platform: &str,
 ) -> crate::media_info::MediaInfoSheet {
-    let (item, path) = match source.local_path() {
-        Some(path) => {
-            let shown = path.to_string_lossy().into_owned();
-            (PlaylistItem::Local(path), shown)
-        }
-        None => (
-            PlaylistItem::Url(source.location.clone()),
-            source.location.clone(),
-        ),
+    let (title, youtube) = if let Some(path) = source.local_path() {
+        info.path = Some(path.to_string_lossy().into_owned());
+        let title = okp_core::nfo_metadata::display_title(
+            None,
+            Some(snapshot.title.as_deref().unwrap_or(&info.title)),
+            &PlaylistItem::Local(path).display_name(),
+        );
+        (title, None)
+    } else {
+        let youtube = YoutubeVideo::from_page(&source.location, None, None).and_then(|mut page| {
+            if state.replay_engine_path.is_some() {
+                // A disk replay skips resolution. Only borrow a description
+                // from this session for the exact public page and format.
+                if !state.playlist.is_guest()
+                    && let Some(cached) = state.url_resolver.replay_youtube(&source.location)
+                {
+                    page.update_description(cached.clone());
+                }
+                Some(page)
+            } else {
+                state
+                    .resolved_youtube
+                    .as_ref()
+                    .filter(|video| video.page_url == page.page_url)
+                    .cloned()
+            }
+        });
+        info.path = youtube.as_ref().map(|video| video.page_url.clone());
+        // libmpv can repeat its path as a File row, the title or an
+        // external audio track. Remove it before building clipboard text.
+        crate::media_info::remove_network_addresses(&mut info);
+        let fallback = if youtube.is_some() {
+            "YouTube"
+        } else {
+            "Network media"
+        };
+        let name = state
+            .resolved_title
+            .as_deref()
+            .or(snapshot.title.as_deref())
+            .filter(|text| !crate::media_info::is_address(text));
+        (
+            okp_core::nfo_metadata::display_title(None, name, fallback),
+            youtube,
+        )
     };
-    info.path = Some(path);
-    let engine_title = state
-        .resolved_title
-        .as_deref()
-        .or(snapshot.title.as_deref())
-        .unwrap_or(&info.title);
-    let title =
-        okp_core::nfo_metadata::display_title(None, Some(engine_title), &item.display_name());
-    crate::media_info::MediaInfoSheet::from_input(&crate::media_info::MediaInfoInput {
-        info: &info,
-        display_title: Some(&title),
-        hdr_handling: None,
-        app_build,
-        platform,
-    })
+    let mut sheet =
+        crate::media_info::MediaInfoSheet::from_input(&crate::media_info::MediaInfoInput {
+            info: &info,
+            display_title: Some(&title),
+            hdr_handling: None,
+            app_build,
+            platform,
+        });
+    sheet.youtube = youtube;
+    sheet
 }
 
 /// Split start time from the URL, and keep only the list id for playlist pages.
@@ -4961,8 +6045,11 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         forwarded: Mutex<Vec<(Command, u64)>>,
+        youtube_refusal: Mutex<Option<u16>>,
+        isolated_opens: Mutex<Vec<bool>>,
         resolved_opens: Mutex<Vec<(okp_core::url_resolver::ResolvedUrlStream, Option<f64>)>>,
         stopped_for_resolution: AtomicUsize,
+        on_resolution_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         observation: Mutex<Observation>,
         events: Mutex<Vec<EntryEvent>>,
         /// Give each open a load id, as libmpv 0.33 and later do.
@@ -4981,6 +6068,7 @@ mod tests {
         screenshots: Mutex<Vec<(bool, u64)>>,
         screenshot_refuse: Mutex<Option<String>>,
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
+        preloaded_subtitles: Mutex<Vec<(String, String)>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
@@ -5051,21 +6139,47 @@ mod tests {
                 .then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
         }
 
+        fn open_paused(&self, source: &MediaSource, seconds: f64) -> Result<Option<i64>, String> {
+            let mut observation = lock(&self.0.observation);
+            observation.playback.paused = true;
+            observation.playback.time_pos = Some(seconds);
+            drop(observation);
+            self.forward(
+                &Command::Open {
+                    source: source.clone(),
+                    resume_from: Some(seconds),
+                    audio_track: None,
+                    subtitle_track: None,
+                },
+                0,
+            )
+        }
+
         fn forward_resolved_url(
             &self,
             resolved: &okp_core::url_resolver::ResolvedUrlStream,
             resume_from: Option<f64>,
-        ) -> Result<Option<i64>, String> {
+            private: bool,
+        ) -> Result<(Option<i64>, String), String> {
+            lock(&self.0.isolated_opens).push(private);
             lock(&self.0.resolved_opens).push((resolved.clone(), resume_from));
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
             }
             let reports = self.0.report_loads.load(Ordering::SeqCst);
-            Ok(reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
+            let entry = reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1);
+            Ok((entry, resolved.media_url.clone()))
+        }
+
+        fn youtube_handoff_refusal(&self) -> Option<u16> {
+            *lock(&self.0.youtube_refusal)
         }
 
         fn stop_for_resolution(&self) {
             self.0.stopped_for_resolution.fetch_add(1, Ordering::SeqCst);
+            if let Some(on_stop) = lock(&self.0.on_resolution_stop).take() {
+                on_stop();
+            }
         }
 
         fn frame_step(&self, forward: bool, _request_id: u64) -> Result<(), String> {
@@ -5091,10 +6205,18 @@ mod tests {
             Ok(obs.ab_loop)
         }
 
+        fn set_ab_loop(&self, start: f64, end: f64) -> Result<(), String> {
+            lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState {
+                a: Some(start),
+                b: Some(end),
+            };
+            Ok(())
+        }
+
         fn clear_ab_loop(&self) -> Result<okp_mpv::AbLoopState, String> {
-            let mut obs = lock(&self.0.observation);
-            obs.ab_loop = okp_mpv::AbLoopState::default();
-            Ok(obs.ab_loop)
+            // Synchronous readback only: the pump's cached report keeps
+            // showing the previous endpoints until it publishes again.
+            Ok(okp_mpv::AbLoopState::default())
         }
 
         fn screenshot_raw(&self, include_subtitles: bool, request_id: u64) -> Result<(), String> {
@@ -5102,6 +6224,11 @@ mod tests {
                 return Err(message);
             }
             lock(&self.0.screenshots).push((include_subtitles, request_id));
+            Ok(())
+        }
+
+        fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
+            lock(&self.0.preloaded_subtitles).push((path.to_owned(), language.to_owned()));
             Ok(())
         }
 
@@ -5309,6 +6436,59 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_lyrics_only_return_word_cues_for_the_stage_query() {
+        let dir = okp_test_fixtures::unique_temp_dir("okp-stage-query");
+        let song = dir.path().join("stage.mp3");
+        std::fs::write(&song, b"audio").unwrap();
+        std::fs::write(
+            song.with_extension("lrc"),
+            "[00:01.30]<00:01>hello <00:01.50>hello <00:02>",
+        )
+        .unwrap();
+        let (session, engine) = fake_session();
+        assert!(matches!(
+            session.dispatch(&open(song.to_str().unwrap())),
+            DispatchResult::Accepted { .. }
+        ));
+        engine.publish(
+            |obs| {
+                obs.playback.duration = Some(5.0);
+                obs.audio_metadata = Some(okp_mpv::AudioMetadata {
+                    title: Some("Stage".to_owned()),
+                    artist: None,
+                    album: None,
+                });
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        let at = Some(1.1);
+        assert!(wait_for(|| matches!(
+            session.query(&Query::LyricsLookup { at }),
+            QueryResult::LyricsLookup { lyrics } if !lyrics.lines.is_empty()
+        )));
+        let native = lock(&session.shared.state).lyrics.lookup_view(at);
+        assert_eq!(native.lines[0].words.len(), 2);
+        assert_eq!(native.lines[0].words[1].time_seconds, 1.5);
+        let stage = serde_json::to_value(session.query(&Query::LyricsStage { at })).unwrap();
+        let payload = &stage["lyrics_stage"]["lyrics"];
+        assert_eq!(payload["lines"][0]["time_seconds"], 1.0);
+        assert_eq!(payload["active_index"], 0);
+        assert_eq!(payload["stage"][0]["word"]["length"], 5);
+
+        // A prior Stage query must not affect the legacy v1 document or seek points.
+        let old = serde_json::to_value(session.query(&Query::LyricsLookup { at })).unwrap();
+        let payload = &old["lyrics_lookup"]["lyrics"];
+        assert!(payload.get("stage").is_none());
+        assert_eq!(payload["active_index"], serde_json::Value::Null);
+        assert_eq!(
+            payload["lines"],
+            serde_json::json!([{"time_seconds": 1.3, "text": "hello hello", "is_gap": false}])
+        );
+    }
+
+    #[test]
     fn the_engines_render_updates_reach_the_shell_until_the_context_is_destroyed() {
         let (session, engine) = fake_session();
         let fired = Arc::new(AtomicUsize::new(0));
@@ -5396,6 +6576,69 @@ mod tests {
             engine.forwarded(),
             vec![open("/media/a.mkv"), Command::SetPaused { paused: true }]
         );
+    }
+
+    #[test]
+    fn video_click_dispatches_before_return_and_restores_either_state_on_double_click() {
+        let (session, engine) = fake_session();
+        session.dispatch(&open("/media/clip.mp4"));
+        loaded(&engine, 10.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        for paused in [false, true] {
+            session.dispatch(&Command::SetPaused { paused });
+            assert!(!session.video_click(1));
+            assert_eq!(
+                engine.forwarded().last(),
+                Some(&Command::SetPaused { paused: !paused })
+            );
+            assert!(session.video_click(2));
+            assert_eq!(
+                engine.forwarded().last(),
+                Some(&Command::SetPaused { paused })
+            );
+            let count = engine.forwarded().len();
+            assert!(!session.video_click(3));
+            assert_eq!(engine.forwarded().len(), count);
+        }
+    }
+
+    #[test]
+    fn video_click_does_not_undo_a_drag_reopen_or_failed_command() {
+        let (session, engine) = fake_session();
+        let reopen = || {
+            session.dispatch(&open("/media/clip.mp4"));
+            loaded(&engine, 10.0);
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        };
+        let fullscreen_only = || {
+            let before = engine.forwarded();
+            assert!(session.video_click(2));
+            assert_eq!(engine.forwarded(), before);
+        };
+        assert!(!session.video_click(1));
+        fullscreen_only();
+        reopen();
+        assert!(!session.video_click(1));
+        assert!(!session.video_click(0));
+        fullscreen_only();
+        assert!(!session.video_click(1));
+        reopen();
+        fullscreen_only();
+        *lock(&engine.refuse_with) = Some("pause refused".to_owned());
+        assert!(!session.video_click(1));
+        fullscreen_only();
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        assert!(!session.video_click(1));
+        let request_id = lock(&engine.forwarded).last().unwrap().1;
+        engine.publish(
+            |_| {},
+            vec![MpvEvent::CommandReply {
+                request_id,
+                error: -12,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        fullscreen_only();
     }
 
     #[test]
@@ -6470,6 +7713,45 @@ mod tests {
     }
 
     #[test]
+    fn macos_speed_shortcuts_build_on_unreported_menu_and_keyboard_changes() {
+        let (mut session, engine) = fake_session();
+        session.commands =
+            Mutex::new(CommandRegistry::new(okp_core::app::Platform::MacOs, &[]).unwrap());
+        let _ = session.dispatch(&open("/media/film.mkv"));
+        loaded(&engine, 60.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        let before = engine.forwarded().len();
+
+        // An off-menu speed, followed by a held key before the engine catches up.
+        let _ = session.dispatch(&Command::SetSpeed { speed: 1.1 });
+        for id in ["speed-up", "speed-up", "speed-up"] {
+            assert!(matches!(
+                session.dispatch(&invoke(id)),
+                DispatchResult::Accepted { .. }
+            ));
+        }
+        assert_eq!(
+            session.dispatch(&invoke("speed-up")),
+            DispatchResult::NoOp {}
+        );
+        let _ = session.dispatch(&invoke("speed-down"));
+        assert_eq!(
+            engine.forwarded()[before..],
+            [1.1, 1.25, 1.5, 2.0, 1.5].map(|speed| Command::SetSpeed { speed })
+        );
+
+        // After acknowledgement, a change from outside the shortcut handler wins.
+        publish_and_settle(&engine, |report| report.playback.speed = Some(1.5));
+        publish_and_settle(&engine, |report| report.playback.speed = Some(0.9));
+        let _ = session.dispatch(&invoke("speed-down"));
+        assert_eq!(
+            engine.forwarded().last(),
+            Some(&Command::SetSpeed { speed: 0.75 })
+        );
+        assert_eq!(session.snapshot().status, Status::Playing);
+    }
+
+    #[test]
     fn the_registry_enables_a_session_command_exactly_when_invoking_it_is_accepted() {
         fn play(session: &Session, engine: &FakeState) {
             let _ = session.dispatch(&open("/media/a.mkv"));
@@ -6526,6 +7808,7 @@ mod tests {
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.
     mod playlist;
+    mod relaunch;
     /// Asynchronous Save Video download, staging, cancellation, and privacy.
     mod save_video;
     /// Clean/subtitled screenshots, clipboard capture, and screenshot settings.
@@ -6634,6 +7917,194 @@ mod tests {
             }
         }
 
+        fn configure_web_access(session: &Session, fake: &str) {
+            struct Offline;
+            impl okp_core::managed_tools::ReleaseSource for Offline {
+                fn fetch(&self, _: &str, _: &str, _: u64) -> std::io::Result<Vec<u8>> {
+                    Err(std::io::Error::other("offline"))
+                }
+            }
+            assert_eq!(
+                session.dispatch(&Command::ConfigureUrlResolver {
+                    mode: UrlResolverMode::System,
+                    executable: None,
+                    timeout_ms: Some(5000),
+                }),
+                DispatchResult::Applied {}
+            );
+            let data = Path::new(fake).parent().unwrap();
+            let tool = data.join("tools/yt-dlp");
+            fs::create_dir_all(&tool).unwrap();
+            fs::copy(fake, tool.join("yt-dlp")).unwrap();
+            {
+                let mut state = lock(&session.shared.state);
+                state.url_resolver.set_data_dir(Some(data.to_owned()));
+                state.url_resolver.set_release_source(Arc::new(Offline));
+            }
+            assert_eq!(
+                session.dispatch(&Command::YoutubeAccess {
+                    action: crate::youtube_access::YoutubeAccessAction::Configure {
+                        web_view: true,
+                        managed_yt_dlp: true,
+                    }
+                }),
+                DispatchResult::Applied {}
+            );
+            lock(&session.shared.state)
+                .url_resolver
+                .wait_for_managed_update();
+        }
+
+        #[test]
+        fn connected_account_expiry_notifies_once_and_points_to_settings_on_a_bot_check() {
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot. Use --cookies" >&2
+exit 1"#,
+            );
+            let (session, _engine) = fake_session();
+            configure_web_access(&session, &fake);
+            let send = |action| session.dispatch(&Command::YoutubeAccess { action });
+            send(YoutubeAccessAction::Account { connected: true });
+            session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
+            let mut notices = Vec::new();
+            let mut failure = None;
+            assert!(wait_for(|| {
+                for event in session.drain_events() {
+                    match event {
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::AccountCookies { generation },
+                        } => {
+                            send(YoutubeAccessAction::AccountCookies {
+                                generation,
+                                cookies: Vec::new(),
+                            });
+                        }
+                        Event::YoutubeAccess {
+                            event: YoutubeAccessEvent::MintPoToken { video_id },
+                        } => {
+                            send(YoutubeAccessAction::PoTokenUnavailable { video_id });
+                        }
+                        Event::Notice { text } if text.contains("without your account") => {
+                            notices.push(text)
+                        }
+                        Event::Error { message, .. } => failure = Some(message),
+                        _ => {}
+                    }
+                }
+                failure.is_some()
+            }));
+            assert_eq!(notices.len(), 1);
+            assert!(
+                failure
+                    .unwrap()
+                    .contains("Settings → Integration → YouTube")
+            );
+        }
+
+        #[test]
+        fn connected_account_recovers_audio_and_media_refusals_once_at_the_current_position() {
+            use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
+            use okp_core::youtube_access::WebCookie;
+            for failure in ["audio", "media", "early_eof"] {
+                let dir = TestDir::new();
+                let fake = write_fake_yt_dlp(
+                    dir.path(),
+                    r#"case "$*" in
+  *--cookies*) printf '{"title":"Fixture","duration":120,"requested_formats":[{"url":"http://127.0.0.1:9/video.mp4","vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9/audio.m4a","vcodec":"none","acodec":"mp4a"}]}' ;;
+  *) exit 1 ;;
+esac"#,
+                );
+                let (session, engine) = fake_session();
+                engine.report_loads.store(true, Ordering::SeqCst);
+                configure_web_access(&session, &fake);
+                session.dispatch(&Command::YoutubeAccess {
+                    action: YoutubeAccessAction::Account { connected: true },
+                });
+                let page = "https://youtu.be/fixture0001";
+                session.dispatch(&open_url_cmd(page));
+                let complete_signed_open = |count| {
+                    assert!(wait_for(|| {
+                        for event in session.drain_events() {
+                            if let Event::YoutubeAccess { event } = event {
+                                let YoutubeAccessEvent::AccountCookies { generation } = event
+                                else {
+                                    panic!("unexpected guest access");
+                                };
+                                session.dispatch(&Command::YoutubeAccess {
+                                    action: YoutubeAccessAction::AccountCookies {
+                                        generation,
+                                        cookies: vec![WebCookie {
+                                            name: "SAPISID".to_owned(),
+                                            value: "fixture".to_owned(),
+                                            domain: ".youtube.com".to_owned(),
+                                            path: "/".to_owned(),
+                                            secure: true,
+                                            http_only: true,
+                                            expires: None,
+                                        }],
+                                    },
+                                });
+                            }
+                        }
+                        lock(&engine.resolved_opens).len() == count
+                    }));
+                };
+                complete_signed_open(1);
+                assert!(lock(&engine.resolved_opens)[0].0.audio_url.is_some());
+                engine.publish_for_loads(
+                    |obs| {
+                        obs.playback.duration = Some(120.0);
+                        obs.playback.time_pos = Some(31.0);
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(1),
+                    )],
+                );
+                assert!(wait_for(|| session.snapshot().time_pos == Some(31.0)));
+                let refused = if failure == "audio" {
+                    MpvEvent::ExternalFileFailed {
+                        path: None,
+                        diagnostic_messages: vec!["HTTP error 403 Forbidden".to_owned()],
+                    }
+                } else if failure == "early_eof" {
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        path: None,
+                        diagnostic_messages: Vec::new(),
+                        last_duration: Some(120.0),
+                    }
+                } else {
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Error(-13),
+                        path: None,
+                        diagnostic_messages: vec!["HTTP error 410 Gone".to_owned()],
+                        last_duration: Some(120.0),
+                    }
+                };
+                engine.publish_for_loads(|_| {}, vec![(refused.clone(), Some(1))]);
+                complete_signed_open(2);
+                assert_eq!(*lock(&engine.isolated_opens), [true, true]);
+                assert_eq!(lock(&engine.resolved_opens)[1].1, Some(31.0));
+                engine.publish_for_loads(|_| {}, vec![(refused, Some(2))]);
+                publish_and_settle(&engine, |_| {});
+                assert!(
+                    !session
+                        .drain_events()
+                        .iter()
+                        .any(|e| matches!(e, Event::YoutubeAccess { .. }))
+                );
+                let calls = fake_invocations(dir.path());
+                assert_eq!(calls.lines().count(), 2);
+                assert!(calls.lines().all(|line| line.contains("--cookies")));
+            }
+        }
+
         #[test]
         fn url_open_reports_every_bot_wall_phase_before_opening_the_stream() {
             use crate::youtube_access::{YoutubeAccessAction, YoutubeAccessEvent};
@@ -6649,13 +8120,7 @@ echo "ERROR: [youtube] test: Sign in to confirm you're not a bot." >&2
 exit 1"#,
             );
             let (session, engine) = fake_session();
-            configure_fake(&session, fake);
-            session.dispatch(&Command::YoutubeAccess {
-                action: YoutubeAccessAction::Configure {
-                    web_view: true,
-                    managed_yt_dlp: false,
-                },
-            });
+            configure_web_access(&session, &fake);
             let id = "fixture0001";
             let DispatchResult::Accepted { request_id } =
                 session.dispatch(&open_url_cmd(&format!("https://youtu.be/{id}")))
@@ -6954,6 +8419,67 @@ exec sleep 30"#,
         }
 
         #[test]
+        fn pasting_youtube_while_active_starts_resolution_before_stop_returns() {
+            for private in [false, true] {
+                let dir = TestDir::new();
+                let fake = write_fake_yt_dlp(
+                    dir.path(),
+                    r#": > "$0.started"
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+printf '{"title":"Replacement","duration":120,"url":"http://127.0.0.1:9/next.mp4"}'"#,
+                );
+                let started = PathBuf::from(format!("{fake}.started"));
+                let release = PathBuf::from(format!("{fake}.release"));
+                let (session, engine) = fake_session();
+                configure_fake(&session, fake);
+                if private {
+                    session.dispatch(&Command::History {
+                        action: HistoryAction::SetPrivate { enabled: true },
+                    });
+                }
+                session.dispatch(&open("/media/old.mkv"));
+                loaded(&engine, 300.0);
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+                if private {
+                    session.dispatch(&Command::SetPaused { paused: true });
+                    assert_eq!(session.snapshot().status, Status::Paused);
+                }
+
+                // Hold the synchronous stop until the child actually runs.
+                // No speculative prefetch precedes a paste onto the player.
+                let (send, observed) = std::sync::mpsc::channel();
+                *lock(&engine.on_resolution_stop) = Some(Box::new(move || {
+                    send.send(wait_for(|| started.is_file())).unwrap();
+                }));
+                // A short fixture id avoids a public title lookup.
+                let DispatchResult::Accepted { request_id } =
+                    session.dispatch(&open_url_cmd("https://youtu.be/ID0000001?t=42"))
+                else {
+                    panic!("replacement should open");
+                };
+                assert_eq!(observed.try_recv(), Ok(true), "stop serialized extraction");
+                assert_eq!(engine.stopped_for_resolution.load(Ordering::SeqCst), 1);
+                assert!(lock(&engine.resolved_opens).is_empty());
+                assert_eq!(lock(&session.shared.state).playlist.is_guest(), private);
+                if private {
+                    assert!(matches!(
+                        session.dispatch(&Command::CancelUrlOpen { request_id }),
+                        DispatchResult::Accepted { .. }
+                    ));
+                    assert_eq!(session.snapshot().status, Status::Idle);
+                    assert!(lock(&engine.resolved_opens).is_empty());
+                } else {
+                    fs::write(release, "").unwrap();
+                    assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+                    let opens = lock(&engine.resolved_opens);
+                    assert_eq!(opens.len(), 1);
+                    assert_eq!(opens[0].1, Some(42.0));
+                    assert_eq!(opens[0].0.original_url, "https://youtu.be/ID0000001");
+                }
+            }
+        }
+
+        #[test]
         fn opening_a_prefetched_youtube_url_adopts_the_in_flight_resolve() {
             let tmp = TestDir::new();
             let fake = write_fake_yt_dlp(
@@ -7016,7 +8542,9 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             assert!(calls.trim_end().ends_with("?v=fixture0001"));
         }
 
+        mod media_information;
         mod playlist;
+        mod youtube_interruptions;
 
         #[test]
         fn youtube_url_resolves_off_thread_preserves_original_identity_and_records_history() {
@@ -7070,7 +8598,8 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
                 |obs| {
                     obs.playback.duration = Some(120.0);
                     obs.playback.time_pos = Some(10.0);
-                    obs.title = Some("Fixture YouTube".to_owned());
+                    // libmpv has no title while the stream is switching.
+                    obs.title = Some("Untitled media".to_owned());
                 },
                 vec![(
                     MpvEvent::FileLoaded {
@@ -7093,6 +8622,31 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
             assert_eq!(snap.title.as_deref(), Some("Fixture YouTube"));
             assert_eq!(snap.duration, Some(120.0));
 
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = Some(77.0);
+                    obs.title = Some("videoplayback".to_owned());
+                },
+                vec![],
+            );
+            assert!(wait_for(|| session.snapshot().time_pos == Some(77.0)));
+            engine.publish_for_loads(
+                |obs| {
+                    obs.playback.time_pos = None;
+                    obs.playback.duration = None;
+                    obs.title = Some("Untitled media".to_owned());
+                },
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        path: None,
+                        diagnostic_messages: vec![],
+                        last_duration: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Ended));
             let QueryResult::History {
                 result: HistoryQueryResult::WelcomeShelf { entries, .. },
             } = session.query(&Query::History {
@@ -7234,20 +8788,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                 r#"printf 'ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you are not a bot. Use --cookies\n' >&2; exit 1"#,
             );
             let (session, _engine) = fake_session();
-            session.dispatch(&Command::ConfigureUrlResolver {
-                mode: UrlResolverMode::Executable,
-                executable: Some(fake),
-                timeout_ms: Some(5000),
-            });
-            assert_eq!(
-                session.dispatch(&Command::YoutubeAccess {
-                    action: YoutubeAccessAction::Configure {
-                        web_view: true,
-                        managed_yt_dlp: false,
-                    },
-                }),
-                DispatchResult::Applied {}
-            );
+            configure_web_access(&session, &fake);
             let original = "https://youtu.be/yAOEZbQL2H0";
             assert!(matches!(
                 session.dispatch(&open_url_cmd(original)),
@@ -7677,6 +9218,76 @@ exit 1"#,
             assert!(!okp_core::url_poster::url_poster_path(&cache, original).exists());
         }
 
+        #[test]
+        fn leaving_private_while_resolving_keeps_the_queue_out_of_public_caches() {
+            let tmp = TestDir::new();
+            let (thumbnail, hits) = serve_png(png_bytes());
+            let gate = tmp.path().join("release");
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                &format!(
+                    r#"while [ ! -f '{}' ]; do sleep 0.01; done
+printf '{{"title":"Item","duration":30,"url":"http://127.0.0.1:9008/v.mp4","thumbnail":"{thumbnail}"}}'"#,
+                    gate.display()
+                ),
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let set_private = |enabled| {
+                session.dispatch(&Command::History {
+                    action: HistoryAction::SetPrivate { enabled },
+                })
+            };
+            let source = |url: &str| MediaSource {
+                kind: SourceKind::Url,
+                location: url.to_owned(),
+                path_bytes: None,
+            };
+            let first = "https://vimeo.com/654321";
+            let next = "https://vimeo.com/654322";
+            let public = "https://vimeo.com/654323";
+            set_private(true);
+            assert!(matches!(
+                session.dispatch(&Command::Playlist {
+                    action: PlaylistAction::Open {
+                        sources: vec![source(first), source(next)],
+                        subtitles: Vec::new(),
+                    },
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            set_private(false);
+            fs::write(&gate, b"go").unwrap();
+            play_resolved(&session, &engine, 1);
+            assert!(matches!(
+                session.dispatch(&Command::Playlist {
+                    action: PlaylistAction::Next {},
+                }),
+                DispatchResult::Accepted { .. }
+            ));
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+            {
+                let state = lock(&session.shared.state);
+                assert!(state.replay_cache.is_private());
+                assert!(state.replay_cache.armed_url().is_none());
+            }
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(public)),
+                DispatchResult::Accepted { .. }
+            ));
+            let poster = okp_core::url_poster::url_poster_path(&cache, public);
+            assert!(wait_for(|| poster.is_file()));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            for url in [first, next] {
+                assert!(!okp_core::url_poster::url_poster_path(&cache, url).exists());
+            }
+            let state = lock(&session.shared.state);
+            assert!(!state.replay_cache.is_private());
+            assert_eq!(state.replay_cache.armed_url(), Some(public));
+        }
+
         fn open_url_at(url: &str, resume_from: Option<f64>) -> Command {
             let Command::Open {
                 source,
@@ -7711,6 +9322,54 @@ exit 1"#,
                 )],
             );
             assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        }
+
+        #[test]
+        fn a_guest_failure_after_file_loaded_uses_the_waiting_extractor_at_the_current_position() {
+            let dir = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                dir.path(),
+                r#"printf '{"title":"Guest","duration":4000,"url":"http://127.0.0.1:9009/first.mp4"}'"#,
+            );
+            let (session, engine) = fake_session();
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            // Use a fixture page without a YouTube title request. Inject the
+            // successful parallel result only after the first load is playing.
+            let page = "https://vimeo.com/987654";
+            let DispatchResult::Accepted { request_id } =
+                session.dispatch(&open_url_at(page, Some(12.0)))
+            else {
+                panic!("initial open rejected");
+            };
+            play_resolved(&session, &engine, 1);
+            assert_eq!(session.snapshot().time_pos, Some(130.0));
+            let mut replacement = lock(&engine.resolved_opens)[0].0.clone();
+            replacement.media_url = "http://127.0.0.1:9010/full.mp4".into();
+            lock(&session.shared.state)
+                .url_resolver
+                .stage_guest_fallback(replacement.clone(), request_id, Some(12.0));
+            engine.publish_for_loads(
+                |_| {},
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Error(-13),
+                        diagnostic_messages: vec!["HTTP error 403 Forbidden".to_owned()],
+                        path: Some("http://127.0.0.1:9009/first.mp4".to_owned()),
+                        last_duration: None,
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+            assert!(session.snapshot().buffering);
+            play_resolved(&session, &engine, 2);
+            let opens = lock(&engine.resolved_opens);
+            assert_eq!(opens[1].0.media_url, replacement.media_url);
+            assert_eq!(opens[1].1, Some(130.0));
+            drop(opens);
+            assert!(wait_for(|| !session.snapshot().buffering));
+            assert_eq!(session.snapshot().source.unwrap().location, page);
         }
 
         /// A reopen plays the page's kept stream without a `yt-dlp` run; when
@@ -9251,6 +10910,87 @@ exit 2
             assert_eq!(replay_query(&session).entry_count, 0);
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn an_active_youtube_replay_yields_once_when_playback_runs_short() {
+            use std::os::unix::fs::PermissionsExt;
+
+            for buffering in [false, true] {
+                let root = TestDir::new();
+                let tool = root.path().join("mock-download");
+                let started = root.path().join("mock-download.started");
+                fs::write(
+                    &tool,
+                    r#"#!/bin/sh
+case " $* " in
+    *" --dump-single-json "*)
+        echo '{"id":"vod","title":"Test","url":"http://127.0.0.1:9/stream.mp4","is_live":false}'
+        ;;
+    *" --paths "*)
+        echo started >> "$0.started"
+        exec sleep 30
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+                let (engine, handle) = make_fake_engine();
+                let session = Session::start_with_cache(
+                    engine,
+                    SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                    None,
+                    Some(root.path().join("cache")),
+                );
+                use_yt_dlp(&session, Some(&tool));
+                let url = "https://www.youtube.com/watch?v=okvod12345";
+                assert!(matches!(
+                    session.dispatch(&open_url_cmd(url)),
+                    DispatchResult::Accepted { .. }
+                ));
+                assert!(wait_for(|| !lock(&handle.resolved_opens).is_empty()));
+                handle.publish(|obs| obs.playback.cache_duration = Some(10.0), vec![]);
+                play_loaded(&handle, 1);
+                assert!(wait_for(|| started.exists()));
+                assert_eq!(
+                    replay_query(&session).status,
+                    ReplayCacheStatusKind::Downloading
+                );
+                // Both a real cache pause and an impending underrun must free
+                // the network without pausing or reopening the foreground video.
+                handle.publish(
+                    |obs| {
+                        obs.playback.time_pos = Some(4.0);
+                        obs.playback.cache_duration = (!buffering).then_some(0.5);
+                        obs.buffering = buffering;
+                    },
+                    vec![],
+                );
+                assert!(wait_for(|| {
+                    replay_query(&session).status == ReplayCacheStatusKind::Idle
+                }));
+                handle.publish(
+                    |obs| {
+                        obs.playback.cache_duration = Some(8.0);
+                        obs.buffering = false;
+                    },
+                    vec![],
+                );
+                assert_eq!(replay_query(&session).status, ReplayCacheStatusKind::Idle);
+                assert_eq!(replay_query(&session).entry_count, 0);
+                assert_eq!(fs::read_to_string(started).unwrap(), "started\n");
+                assert_eq!(session.snapshot().status, Status::Playing);
+                assert_eq!(lock(&handle.resolved_opens).len(), 1);
+                assert!(
+                    !handle.forwarded().iter().any(|cmd| matches!(
+                        cmd,
+                        Command::SetPaused { .. } | Command::TogglePause {}
+                    ))
+                );
+            }
+        }
+
         #[test]
         fn yt_dlp_replay_cache_downloads_vod_and_rejects_live_and_playlist() {
             #[cfg(unix)]
@@ -9324,6 +11064,8 @@ exit 1
                     |obs| {
                         obs.playback.duration = Some(60.0);
                         obs.playback.paused = false;
+                        obs.playback.cache_duration = Some(0.25);
+                        obs.buffering = true;
                     },
                     vec![(
                         MpvEvent::FileLoaded {
@@ -9332,6 +11074,20 @@ exit 1
                         Some(1),
                     )],
                 );
+                // The background copy must not race the first packets or a seek.
+                assert!(wait_for(|| session.snapshot().status == Status::Playing));
+                assert_eq!(replay_query(&session).status, ReplayCacheStatusKind::Idle);
+                handle.publish(|obs| obs.buffering = false, vec![]);
+                assert_eq!(replay_query(&session).status, ReplayCacheStatusKind::Idle);
+                handle.publish(
+                    |obs| {
+                        obs.playback.cache_duration = Some(12.0);
+                        obs.waiting_for_playback = true;
+                    },
+                    vec![],
+                );
+                assert_eq!(replay_query(&session).status, ReplayCacheStatusKind::Idle);
+                handle.publish(|obs| obs.waiting_for_playback = false, vec![]);
                 assert!(wait_for(|| {
                     let v = replay_query(&session);
                     v.status == ReplayCacheStatusKind::Ready && v.entry_count == 1

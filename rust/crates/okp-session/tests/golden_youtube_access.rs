@@ -21,6 +21,8 @@ fn fixtures_dir() -> PathBuf {
 
 const CHECKED: &[&str] = &[
     "command-configure.json",
+    "command-account.json",
+    "command-account-cookies.json",
     "command-po-token.json",
     "command-po-token-unavailable.json",
     "command-cookies.json",
@@ -87,6 +89,17 @@ fn youtube_access_commands_and_events_match_golden_fixtures() {
         }),
     );
     golden(
+        "command-account.json",
+        command(YoutubeAccessAction::Account { connected: true }),
+    );
+    golden(
+        "command-account-cookies.json",
+        command(YoutubeAccessAction::AccountCookies {
+            generation: 31,
+            cookies: vec![cookie("SAPISID", true)],
+        }),
+    );
+    golden(
         "command-po-token.json",
         command(YoutubeAccessAction::PoToken {
             video_id: "yAOEZbQL2H0".to_owned(),
@@ -125,6 +138,9 @@ fn youtube_access_commands_and_events_match_golden_fixtures() {
                     event: YoutubeAccessEvent::CookiesRotated {
                         cookies: vec![cookie("__Secure-1PSIDTS", false)],
                     },
+                },
+                Event::YoutubeAccess {
+                    event: YoutubeAccessEvent::AccountCookies { generation: 31 },
                 },
             ],
         },

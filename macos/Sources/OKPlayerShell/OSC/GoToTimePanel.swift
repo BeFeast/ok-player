@@ -17,7 +17,7 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let hintLabel = NSTextField(labelWithString: "")
     let errorContainer = PalettePanel(
         fill: PaletteRole.danger.color.withAlphaComponent(0.10),
-        border: PaletteRole.danger.color.withAlphaComponent(0.35),
+        border: NSColor.clear,
         radius: 6
     )
     let errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -132,31 +132,29 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
 
-        let root = NSView()
+        let root = PlayerCanvas()
         root.translatesAutoresizingMaskIntoConstraints = false
         window.contentView = root
 
         let titleLabel = NSTextField(labelWithString: "Go to Time")
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = PaletteRole.text.color
-
-        let subtitleLabel = NSTextField(labelWithString: "Enter a timecode or seconds.")
-        subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = PaletteRole.textMuted.color
+        let header = PlayerSheet.heading(titleLabel, symbol: "clock", in: window)
 
         timeField.stringValue = initialText
         timeField.placeholderString = "1:23 or 90"
-        timeField.alignment = .right
-        timeField.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        timeField.alignment = .center
+        timeField.font = NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+        timeField.toolTip = "Enter a timecode or a number of seconds."
         timeField.usesSingleLineMode = true
+        timeField.controlSize = .large
         timeField.bezelStyle = .roundedBezel
         timeField.delegate = self
         timeField.setAccessibilityLabel("Timecode")
         window.initialFirstResponder = timeField
 
         hintLabel.stringValue = hintText
-        hintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        hintLabel.textColor = PaletteRole.textMuted.color
+        hintLabel.alignment = .center
+        hintLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        hintLabel.textColor = .secondaryLabelColor
 
         buildErrorBanner()
 
@@ -176,11 +174,12 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         actions.alignment = .centerY
         actions.spacing = 8
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel, timeField, errorContainer, hintLabel, actions])
+        let stack = NSStackView(views: [header, timeField, errorContainer, hintLabel, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(4, after: titleLabel)
+        stack.spacing = 12
+        stack.setCustomSpacing(16, after: header)
+        stack.setCustomSpacing(6, after: timeField)
         stack.setCustomSpacing(14, after: hintLabel)
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -191,6 +190,9 @@ final class GoToTimePanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
             timeField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            timeField.heightAnchor.constraint(greaterThanOrEqualToConstant: 42),
+            hintLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            goButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
             errorContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             actions.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])

@@ -201,6 +201,8 @@ fn the_playlist_query_and_its_replies_match_their_fixtures() {
             schema_version: SCHEMA_VERSION,
             result: QueryResult::Playlist {
                 playlist: PlaylistState {
+                    guest: false,
+                    original_url: None,
                     items: vec![
                         entry("/Users/example/Movies/Show/Episode 1.mkv", "Episode 1.mkv"),
                         entry("/Users/example/Movies/Show/Episode 2.mkv", "Episode 2.mkv"),
@@ -227,6 +229,8 @@ fn the_playlist_query_and_its_replies_match_their_fixtures() {
             schema_version: SCHEMA_VERSION,
             result: QueryResult::Playlist {
                 playlist: PlaylistState {
+                    guest: false,
+                    original_url: None,
                     items: vec![],
                     current_index: None,
                     repeat: RepeatMode::Off,
@@ -252,6 +256,8 @@ fn the_playlist_event_follows_the_snapshot_change_in_its_fixture() {
                 },
                 Event::PlaylistChanged {
                     playlist: PlaylistState {
+                        guest: false,
+                        original_url: None,
                         items: vec![entry(
                             "/Users/example/Movies/Show/Episode 2.mkv",
                             "Episode 2.mkv",

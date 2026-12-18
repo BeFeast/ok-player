@@ -11,10 +11,13 @@ struct UpNextRow: Codable, Equatable {
     var title: String
     var state: UpNextRowState
     var canPlayNext: Bool
+    var unavailableReason: String? = nil
 
     var location: String { source.location }
     var isCurrent: Bool { state == .current }
     var number: String { "\(index + 1)" }
+    var displayTitle: String { unavailableReason ?? source.playbackTitle(title) }
+    var toolTip: String { unavailableReason ?? (source.kind == .local ? location : displayTitle) }
 }
 
 struct UpNextList: Codable, Equatable {
@@ -42,7 +45,7 @@ struct UpNextList: Codable, Equatable {
     }
 
     func activation(ofRow row: Int) -> Command? {
-        guard let entry = self.row(at: row), !entry.isCurrent else { return nil }
+        guard let entry = self.row(at: row), !entry.isCurrent || entry.unavailableReason != nil else { return nil }
         return .playlist(action: .jump(index: entry.index))
     }
 

@@ -56,6 +56,88 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(try GoldenFixtures.encodedObject(search), try GoldenFixtures.object(searchPath))
     }
 
+    func testEveryDestinationIsVisibleAtMinimumSizeWithoutScrollingTheSidebar() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { return XCTFail("Missing Settings state") }
+        let window = SettingsWindow(state: state)
+        defer { window.close() }
+        let root = try XCTUnwrap(window.contentView)
+        XCTAssertEqual(window.contentMinSize, NSSize(width: 620, height: 450))
+        for size in [NSSize(width: 680, height: 480), window.contentMinSize] {
+            window.setContentSize(size)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(root.bounds.size, size)
+            for button in window.railButtons + [window.aboutButton!] {
+                XCTAssertGreaterThanOrEqual(button.bounds.height, 28, button.title)
+                XCTAssertTrue(button.visibleRect.insetBy(dx: -1, dy: -1).contains(button.bounds), button.title)
+            }
+        }
+        let advanced = try XCTUnwrap(window.railButtons.first { $0.page == .advanced })
+        advanced.performClick(nil)
+        XCTAssertEqual(window.selectedPage, .advanced)
+        XCTAssertEqual(window.railButtons.filter { $0.state == .on }.map(\.page), [.advanced])
+        window.aboutButton.performClick(nil)
+        XCTAssertEqual(window.selectedPage, .about)
+        XCTAssertFalse(window.railButtons.contains { $0.state == .on })
+    }
+
+    func testThemePreviewButtonsDispatchSelectionsAndRestoreTheConfirmedChoiceOnFailure() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { return XCTFail("Missing Settings state") }
+        let window = SettingsWindow(state: state)
+        defer { window.close() }
+        var requested: [AppearanceSelection] = []
+        window.onSelectTheme = { [weak window] selection in
+            requested.append(selection)
+            // Reject the first write and accept the retry.
+            window?.showTheme(requested.count == 1 ? .auto : selection,
+                              problem: requested.count == 1 ? "Read-only profile" : nil)
+        }
+        func buttons(in view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap { buttons(in: $0) }
+        }
+
+        let previews = buttons(in: window.themeControl)
+        let light = try XCTUnwrap(previews.first { $0.title == "Light" })
+        let dark = try XCTUnwrap(previews.first { $0.title == "Dark" })
+        let auto = try XCTUnwrap(previews.first { $0.title == "Auto" })
+        let root = try XCTUnwrap(window.contentView)
+        for size in [root.bounds.size, window.contentMinSize] {
+            window.setContentSize(size)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(root.bounds.size, size)
+            var edge: CGFloat = 0
+            for button in [light, dark, auto] {
+                let frame = button.convert(button.bounds, to: root)
+                XCTAssertGreaterThan(frame.minX, edge)
+                edge = frame.maxX
+                XCTAssertTrue(root.bounds.contains(frame))
+                let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+                XCTAssertTrue(root.hitTest(button.convert(center, to: root.superview)) === button, button.title)
+                XCTAssertNotNil(button.image)
+                XCTAssertGreaterThan(button.visibleRect.height, 50)
+                XCTAssertTrue(button.visibleRect.insetBy(dx: -1, dy: -1).contains(button.bounds))
+            }
+            // The previews must stay at the trailing edge, leaving room for the note.
+            let trailingInset = root.bounds.maxX - auto.convert(auto.bounds, to: root).maxX
+            XCTAssertLessThanOrEqual(trailingInset, 52)
+        }
+        window.showTheme(.dark, problem: nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .on, .off])
+        light.performClick(nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .off, .on])
+        light.performClick(nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.on, .off, .off])
+        dark.performClick(nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .on, .off])
+        auto.performClick(nil)
+        XCTAssertEqual([light.state, dark.state, auto.state], [.off, .off, .on])
+        XCTAssertEqual(requested, [.light, .light, .dark, .auto])
+    }
+
     func testUpdatesSearchResultOpensTheAvailableSettingsPage() throws {
         _ = NSApplication.shared
         let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
@@ -73,6 +155,27 @@ final class SettingsProtocolTests: XCTestCase {
         result.performClick(nil)
         XCTAssertEqual(window.selectedPage, .updates)
         XCTAssertTrue(window.searchField.stringValue.isEmpty)
+    }
+
+    func testPlaybackControlsKeepATrailingColumnWhenNotesWrap() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { return XCTFail("Missing Settings state") }
+        let window = SettingsWindow(state: state)
+        defer { window.close() }
+        window.navigate(to: .playback)
+        let root = try XCTUnwrap(window.contentView)
+        let pane = try XCTUnwrap(window.playbackPane)
+        for size in [root.bounds.size, window.contentMinSize] {
+            window.setContentSize(size)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(root.bounds.size, size)
+            let switches = [pane.resumeSwitch, pane.autoAdvanceSwitch, pane.shuffleSwitch]
+            for toggle in switches {
+                let edge = toggle.convert(toggle.bounds, to: root).maxX
+                XCTAssertEqual(edge, root.bounds.maxX - 39, accuracy: 5)
+            }
+        }
     }
 
     func testPlaybackSettingsPanePresentsStateAndEmitsScopedPatches() {

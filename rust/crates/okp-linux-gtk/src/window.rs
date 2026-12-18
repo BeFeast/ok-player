@@ -159,8 +159,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let state = Rc::new(RefCell::new(PlayerState::default()));
     {
         let mut state = state.borrow_mut();
+        state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);
         state.signed_appimage = crate::signed_appimage::AppImageUpdates::detect();
         state.url_resolver.enable_managed_tools();
+        state.url_resolver.enable_guest_start();
         let external_cookies = state.settings.youtube_external_cookies();
         state.url_resolver.set_external_cookies(external_cookies);
     }
@@ -326,7 +328,15 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
             refresh_overlay.queue_draw();
         }));
     }
-    let lyrics_surface = build_lyrics_surface(state.borrow().settings.lrclib_base_url());
+    let lyrics_surface = build_lyrics_surface(
+        Rc::clone(&state),
+        LyricsQueueTarget {
+            panel_toggle: controls.chapters_button.clone(),
+            up_next_tab: controls.up_next_tab.clone(),
+            panel_visible: Rc::clone(&controls.side_panel_user_visible),
+            panel_mode: Rc::clone(&controls.side_panel_mode),
+        },
+    );
     let media_state_overlay =
         MediaStateOverlay::new(&window, Rc::clone(&state), Rc::clone(&status_toast));
     chrome.set_child(&control_bar);
@@ -713,6 +723,10 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     // primary window first, then release the payload once the media engine is ready. This keeps
     // playback from starting behind an unmapped or transparent toplevel on GNOME/Wayland.
     window.present();
+    // A download run offers to install itself; an installed or updated run replaces the stock
+    // legacy launcher icon (#1332).
+    crate::appimage_install::migrate_launcher_icons_on_startup();
+    crate::appimage_install::offer_install_on_startup(&window);
     if let Some(more_button) = more_popover_preview {
         // Test-only mapped-anchor poll, symmetric with the volume preview below.
         // GtkMenuButton::popup is a no-op until its anchor is mapped.
@@ -864,7 +878,7 @@ impl VideoHost {
             }
             return (Self::Software(software_video_area()), startup_mode);
         }
-        let (use_native, auto_fallback) = match requested.as_str() {
+        let (use_native, mut auto_fallback) = match requested.as_str() {
             "gtk" | "gtk-glarea" => (false, false),
             "native" | "native-wayland-egl" if wayland => (true, false),
             "native" | "native-wayland-egl" => {
@@ -879,6 +893,20 @@ impl VideoHost {
                 (wayland, wayland)
             }
         };
+        // An explicit native plane cannot start without a DRI render device or
+        // under forced software GL (#1174); take the automatic path instead of
+        // dropping the launch item.
+        let automatic = okp_core::linux_renderer::wayland_backend_uses_automatic_path(
+            use_native,
+            auto_fallback,
+            use_native && wayland_vaapi_interop_allowed(),
+        );
+        if automatic && !auto_fallback {
+            eprintln!(
+                "Ignoring OKP_VIDEO_BACKEND={requested}; the native Wayland/EGL plane needs an accessible DRI render device and hardware GL"
+            );
+            auto_fallback = true;
+        }
 
         // Without an accessible DRI device, automatic Wayland already falls
         // back from native EGL. GtkGLArea still uses the same software OpenGL
