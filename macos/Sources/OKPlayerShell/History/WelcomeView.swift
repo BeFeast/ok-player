@@ -134,7 +134,7 @@ struct WelcomeView: View {
                 }
                 if let library = posters.library, !model.privateSession {
                     HomeLibraryRails(library: library, width: width, openLibrary: model.onBrowseLibrary,
-                                     excluding: remote?.id)
+                                     excluding: remote?.id, active: model.shelfVisible)
                         .padding(.horizontal, inset)
                 }
             }

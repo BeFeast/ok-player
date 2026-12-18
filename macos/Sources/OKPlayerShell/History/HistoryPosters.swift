@@ -556,9 +556,9 @@ struct HistoryPoster: View {
                 }
             }
             .accessibilityHidden(true)
+            .jellyfinHistoryPoster(library, item: remote)
             .task(id: Request(artwork: artwork, privateSession: privateSession)) {
                 if let remote {
-                    library?.posterAppeared(remote)
                     if spotlight { library?.loadBackdrop(remote) }
                     return
                 }

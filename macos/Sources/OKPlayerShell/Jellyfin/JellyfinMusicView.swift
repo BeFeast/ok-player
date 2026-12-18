@@ -115,7 +115,6 @@ private struct MusicGrid: View {
                                   compact: layout.gridWidth < 360)
                             .id(node.id)
                             .onAppear {
-                                library.albumAppeared(node)
                                 if items.last === node, page.error == nil { library.loadMore(page) }
                             }
                     }
@@ -222,6 +221,7 @@ struct MusicArt: View {
     let library: JellyfinLibrary
     let album: JellyfinNode
     var small = false
+    var active = true
 
     var body: some View {
         let mask = RoundedRectangle(cornerRadius: small ? 6 : 10, style: .continuous)
@@ -238,6 +238,9 @@ struct MusicArt: View {
             .clipShape(mask)
             .overlay(mask.strokeBorder(PaletteRole.border.swiftUI.opacity(0.22), lineWidth: 0.75))
             .shadow(color: .black.opacity(0.16), radius: small ? 2 : 6, y: small ? 1 : 4)
+            .jellyfinPoster(library, id: album.id, tag: album.artworkTag, artwork: album.artwork == true, active: active) {
+                library.albumAppeared(album)
+            }
             .accessibilityHidden(true)
     }
 }
@@ -362,6 +365,5 @@ private struct MusicAlbumView: View {
                 }
             }
         }
-        .onAppear { library.albumAppeared(album.node) }
     }
 }
