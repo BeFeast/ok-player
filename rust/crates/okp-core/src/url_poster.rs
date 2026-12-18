@@ -88,6 +88,53 @@ pub fn url_poster_relative_path_at(original_url: &str, index: u32) -> Option<Str
     legacy_paths(original_url, &id).nth((index - 1) as usize)
 }
 
+/// The first usable cached poster of `original_url` in `poster_dir` (the
+/// [`URL_POSTER_DIR`] under the application cache directory). Lookup only: it
+/// reads app-owned JPEGs, follows the same alias chain as
+/// [`url_poster_relative_path_at`] so a YouTube video saved under another link
+/// is reused offline, and skips a broken, oversized or symlinked entry so a
+/// later candidate (or the placeholder) shows instead of a corrupt picture.
+#[must_use]
+pub fn cached_url_poster(poster_dir: &Path, original_url: &str) -> Option<PathBuf> {
+    let prefix = format!("{URL_POSTER_DIR}/");
+    (0..)
+        .map_while(|index| url_poster_relative_path_at(original_url, index))
+        .filter_map(|relative| {
+            let name = relative.strip_prefix(&prefix)?.to_owned();
+            Some(poster_dir.join(name))
+        })
+        .find(|path| is_complete_jpeg_file(path))
+}
+
+/// A cheap check for projection, which may run on every History poll: a
+/// regular file (never a link) within the size bound with JPEG start and end
+/// markers. Playback recovery still decodes before reusing a file.
+fn is_complete_jpeg_file(path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(metadata) = path.symlink_metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || !(4..=MAX_THUMBNAIL_BYTES).contains(&metadata.len()) {
+        return false;
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return false;
+    };
+    let (mut start, mut end) = ([0u8; 2], [0u8; 2]);
+    file.read_exact(&mut start).is_ok()
+        && file.seek(SeekFrom::End(-2)).is_ok()
+        && file.read_exact(&mut end).is_ok()
+        && start == [0xff, 0xd8]
+        && end == [0xff, 0xd9]
+}
+
 /// The thumbnail address when the session may download it: an absolute
 /// `http(s)` URL without whitespace or credentials.
 #[must_use]
@@ -331,7 +378,9 @@ impl UrlPosterRequest {
                     }
                 }
             }
-        } else if destination.is_file() {
+        } else if read_cached_jpeg(&destination).is_some() {
+            // A truncated or foreign file is missing artwork, not a cache hit:
+            // retry the page thumbnail instead of keeping it forever.
             return None;
         }
 
@@ -665,6 +714,71 @@ mod tests {
             assert!(!active.get());
             assert!(!cache.path().join(URL_POSTER_DIR).exists());
         }
+    }
+
+    #[test]
+    fn cached_lookup_reuses_another_link_of_the_same_video_offline() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join(URL_POSTER_DIR);
+        assert_eq!(cached_url_poster(&dir, SHORTS), None);
+        std::fs::create_dir(&dir).unwrap();
+        let jpeg = sample(image::ImageFormat::Jpeg, 16, 9);
+        // Saved under the v2 key of a plain youtu.be link before aliases existed.
+        let legacy = cache
+            .path()
+            .join(url_poster_relative_path_at(SHORTS, 1).unwrap());
+        std::fs::write(&legacy, &jpeg).unwrap();
+        // The shared destination exists but is broken: it must not hide the alias.
+        std::fs::write(url_poster_path(cache.path(), WATCH), b"<html>gone</html>").unwrap();
+        assert_eq!(cached_url_poster(&dir, SHORTS), Some(legacy.clone()));
+        // A healthy shared poster wins over every alias.
+        let shared = store_url_poster(&jpeg, cache.path(), WATCH).unwrap();
+        assert_eq!(cached_url_poster(&dir, SHORTS), Some(shared.clone()));
+        assert_eq!(
+            cached_url_poster(&dir, "https://youtu.be/fixture0001"),
+            Some(shared)
+        );
+        // Other sites keep their exact identity and never borrow a YouTube poster.
+        assert_eq!(
+            cached_url_poster(&dir, "https://example.com/v/fixture0001"),
+            None
+        );
+        assert!(legacy.is_file(), "lookup never deletes");
+    }
+
+    #[test]
+    fn a_broken_poster_of_another_site_is_fetched_again() {
+        let cache = tempfile::tempdir().unwrap();
+        let page = "https://example.com/watch?id=7";
+        let thumbnail = "https://example.com/thumb.png";
+        let path = url_poster_path(cache.path(), page);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"<html>error page</html>").unwrap();
+        let request = UrlPosterRequest::new(page, Some(thumbnail)).unwrap();
+        let mut calls = 0;
+        let pending = request
+            .prepare_with(
+                cache.path(),
+                || true,
+                |url, redirects, _| {
+                    calls += 1;
+                    assert_eq!((url, redirects), (thumbnail, 3));
+                    Ok(sample(image::ImageFormat::Png, 16, 9))
+                },
+            )
+            .expect("a broken poster is missing artwork");
+        assert_eq!(pending.publish().unwrap(), path);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            cached_url_poster(&cache.path().join(URL_POSTER_DIR), page),
+            Some(path)
+        );
+        // Once healthy, the next playback is a cache hit without network work.
+        assert!(
+            request
+                .prepare_with(cache.path(), || true, |_, _, _| panic!("cache hit"))
+                .is_none()
+        );
     }
 
     #[test]
