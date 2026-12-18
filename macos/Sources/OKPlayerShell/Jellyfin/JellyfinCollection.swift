@@ -89,8 +89,9 @@ extension JellyfinView {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .onAppear { library.posterAppeared(item) }
-            .onChange(of: item.artworkTag) { _, _ in library.posterAppeared(item) }
+            .jellyfinPoster(library, id: item.id, tag: item.artworkTag, artwork: item.artwork) {
+                library.posterAppeared(item)
+            }
             .accessibilityHidden(true)
     }
 

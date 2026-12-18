@@ -24,6 +24,7 @@
 //! web view store, and only while the session is not private.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -616,6 +617,27 @@ fn player_clients_args(clients: &str) -> Vec<String> {
     ]
 }
 
+/// Managed VOD opens skip per-client config fetches (`~200-400 ms`) while
+/// preserving webpage metadata, chapters, subtitles, and 1080p streams.
+#[must_use]
+fn vod_player_clients_args(clients: &str) -> Vec<String> {
+    vec![
+        "--extractor-args".to_owned(),
+        format!("youtube:player_client={clients};player_skip=configs"),
+    ]
+}
+
+#[must_use]
+pub fn is_managed_vod_target(url: &str, format: &str) -> bool {
+    format == url_resolver::DEFAULT_YTDL_FORMAT
+        && youtube_video_id(url).is_some()
+        && !url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .contains("/live/")
+}
+
 /// The `yt-dlp` arguments of the alternative-clients step.
 #[must_use]
 pub fn alternative_clients_args() -> Vec<String> {
@@ -838,6 +860,9 @@ pub struct AccessMaterial {
     /// Points yt-dlp at the managed JavaScript runtime ([`js_runtime_args`]);
     /// empty without one. Every step after the first uses it.
     pub js_runtime: Vec<String>,
+    /// Extra child environment variables for managed JS runtime invocations
+    /// (for example, local EJS broker socket & `--config` env vars).
+    pub extra_env: Vec<(String, OsString)>,
     /// The current managed extractor and Deno are available as a pair.
     /// Supply that runtime on the default YouTube attempt exactly once.
     pub js_on_default: bool,
@@ -850,6 +875,10 @@ pub struct AccessMaterial {
     pub guest_visionos_replied: Option<Arc<AtomicBool>>,
     /// Dedicated `yt-dlp` cache directory (`--cache-dir`) for public opens.
     pub cache_dir: Option<PathBuf>,
+    /// Dedicated `DENO_DIR` cache directory for public, unauthenticated extraction.
+    pub js_cache_dir: Option<PathBuf>,
+    /// Optional pre-spawned idle `yt-dlp --batch-file -` worker for public opens.
+    pub standby: Option<url_resolver::SharedStandby>,
     /// Keep Private and authenticated extraction out of persistent caches.
     pub no_cache: bool,
     /// Checks that a resolved YouTube stream is actually served
@@ -858,6 +887,9 @@ pub struct AccessMaterial {
     /// Capture validated open HTTP responses for public, cookie-free VOD tracks
     /// during the pre-open probe for one-shot handoff into `run_prewarm`.
     pub capture_public_vod_probe: bool,
+    /// Capture validated open HTTP responses on an isolated per-stream agent
+    /// for non-Private cookie-authenticated VOD tracks (`SignedIn`).
+    pub capture_isolated_vod_probe: bool,
     /// A dialog worker may keep a response only after the same Open adopts it.
     pub dialog_confirmed: Option<Arc<AtomicBool>>,
     pub po_token: Option<PoToken>,
@@ -945,6 +977,23 @@ pub fn probe_public_vod_for_open_with_control(
     probe_public_vod_for_open_with_budget(stream, control, youtube_stream::PROBE_TOTAL_TIMEOUT)
 }
 
+/// Check a non-Private authenticated YouTube VOD open using an isolated
+/// per-stream HTTP agent (never pooled) and capture one-shot validated HTTP
+/// responses (`bytes=0-N`) for `run_prewarm`.
+#[must_use]
+pub fn probe_isolated_vod_for_open_with_control(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    probe_vod_pair(
+        stream,
+        control,
+        youtube_stream::PROBE_TOTAL_TIMEOUT,
+        cfg!(test),
+        true,
+    )
+}
+
 /// Exercise the actual HTTP handoff in a dependent crate's engine tests.
 /// This entry point is absent from application builds.
 #[cfg(feature = "loopback-fixtures")]
@@ -958,7 +1007,35 @@ pub fn probe_loopback_vod_fixture(
             .chain(stream.audio_url.as_ref())
             .all(|url| youtube_stream::is_test_loopback_stream_url(url))
     );
-    probe_vod_pair(stream, control, youtube_stream::PROBE_TOTAL_TIMEOUT, true)
+    probe_vod_pair(
+        stream,
+        control,
+        youtube_stream::PROBE_TOTAL_TIMEOUT,
+        true,
+        false,
+    )
+}
+
+/// Exercise the isolated signed-in HTTP handoff in a dependent crate's engine
+/// tests. Absent from application builds.
+#[cfg(feature = "loopback-fixtures")]
+#[doc(hidden)]
+pub fn probe_loopback_isolated_vod_fixture(
+    stream: &ResolvedUrlStream,
+    control: &ResolveControl,
+) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
+    assert!(
+        std::iter::once(&stream.media_url)
+            .chain(stream.audio_url.as_ref())
+            .all(|url| youtube_stream::is_test_loopback_stream_url(url))
+    );
+    probe_vod_pair(
+        stream,
+        control,
+        youtube_stream::PROBE_TOTAL_TIMEOUT,
+        true,
+        true,
+    )
 }
 
 fn probe_public_vod_for_open_with_budget(
@@ -966,7 +1043,7 @@ fn probe_public_vod_for_open_with_budget(
     control: &ResolveControl,
     budget: Duration,
 ) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
-    probe_vod_pair(stream, control, budget, cfg!(test))
+    probe_vod_pair(stream, control, budget, cfg!(test), false)
 }
 
 fn probe_vod_pair(
@@ -974,6 +1051,7 @@ fn probe_vod_pair(
     control: &ResolveControl,
     budget: Duration,
     allow_loopback: bool,
+    isolated: bool,
 ) -> (StreamCheck, Option<youtube_stream::ProbedVodTracks>) {
     let all_eligible = stream.is_youtube_vod()
         && std::iter::once(&stream.media_url)
@@ -992,6 +1070,7 @@ fn probe_vod_pair(
     let cancel_pair = Arc::new(AtomicBool::new(false));
     let expected = if stream.audio_url.is_some() { 2 } else { 1 };
     let pair_deadline = Instant::now() + budget;
+    let isolated_agent = isolated.then(youtube_stream::private_stream_agent);
     let (send, responses) = std::sync::mpsc::channel();
     let tracks = [(false, stream.media_url.clone(), stream.media_content_length)]
         .into_iter()
@@ -1007,17 +1086,43 @@ fn probe_vod_pair(
         let cancel = Arc::clone(&cancel_pair);
         let user_agent = stream.user_agent.clone();
         let referrer = stream.referrer.clone();
+        let track_agent = isolated_agent.clone();
         std::thread::spawn(move || {
-            let outcome = youtube_stream::probe_public_vod_track_with_budget(
-                url,
-                user_agent,
-                referrer,
-                content_length,
-                is_audio,
-                &cancel,
-                allow_loopback,
-                budget,
-            );
+            let outcome = if let Some(agent) = track_agent {
+                youtube_stream::probe_isolated_vod_track_with_agent_and_budget(
+                    url,
+                    user_agent,
+                    referrer,
+                    content_length,
+                    is_audio,
+                    &cancel,
+                    allow_loopback,
+                    budget,
+                    agent,
+                )
+            } else if isolated {
+                youtube_stream::probe_isolated_vod_track_with_budget(
+                    url,
+                    user_agent,
+                    referrer,
+                    content_length,
+                    is_audio,
+                    &cancel,
+                    allow_loopback,
+                    budget,
+                )
+            } else {
+                youtube_stream::probe_public_vod_track_with_budget(
+                    url,
+                    user_agent,
+                    referrer,
+                    content_length,
+                    is_audio,
+                    &cancel,
+                    allow_loopback,
+                    budget,
+                )
+            };
             let _ = send.send((is_audio, outcome));
         });
     }
@@ -1279,6 +1384,78 @@ fn missing_formats(error: &UrlResolveError) -> bool {
     msg.contains("requested format is not available") || msg.contains("no video formats found")
 }
 
+fn youtube_managed_base_args(
+    managed_youtube_video: bool,
+    no_cache: bool,
+    allowed_cache_dir: Option<&Path>,
+    ignore_config: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if ignore_config {
+        args.push("--ignore-config".to_owned());
+    }
+    if managed_youtube_video {
+        args.push("--no-plugin-dirs".to_owned());
+    }
+    if no_cache {
+        args.push("--no-cache-dir".to_owned());
+    } else if let Some(dir) = allowed_cache_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        args.push("--cache-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
+fn create_isolated_deno_dir(parent: &Path) -> io::Result<tempfile::TempDir> {
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+        tempfile::Builder::new()
+            .prefix("okp-deno-")
+            .tempdir_in(parent)
+    } else {
+        tempfile::Builder::new().prefix("okp-deno-").tempdir()
+    }
+}
+
+/// Exact standby worker key matching [`resolve_with_recovery`] Attempt 1 for a
+/// public, cookie-free managed YouTube VOD open.
+#[must_use]
+pub fn public_vod_standby_key(
+    executable: &Path,
+    format: &str,
+    cache_dir: Option<&Path>,
+    js_cache_dir: Option<&Path>,
+    js_runtime: &[String],
+    extra_env: &[(String, OsString)],
+    recovery_first: bool,
+) -> url_resolver::StandbyKey {
+    let mut combined = youtube_managed_base_args(true, false, cache_dir, true);
+    combined.extend(js_runtime.iter().cloned());
+    let clients = if recovery_first {
+        FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
+    } else {
+        PRIMARY_PLAYER_CLIENTS
+    };
+    combined.extend(vod_player_clients_args(clients));
+    let mut env = Vec::new();
+    if let Some(dir) = js_cache_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        env.push(("DENO_DIR".to_owned(), dir.as_os_str().to_owned()));
+        env.push(("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1")));
+    } else if !js_runtime.is_empty() {
+        env.push(("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1")));
+    }
+    for (key, value) in extra_env {
+        if !env.iter().any(|(existing, _)| existing == key) {
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    url_resolver::StandbyKey {
+        executable: executable.to_path_buf(),
+        args: url_resolver::yt_dlp_batch_args_with(format, &combined),
+        env,
+    }
+}
+
 /// Resolve `url` through `executable`, walking the chain from `start`. A
 /// non-YouTube URL runs the default step only. Steps whose material is missing
 /// are skipped. A failure that went past the bot wall reports
@@ -1298,45 +1475,90 @@ pub fn resolve_with_recovery(
     // chain of slow steps stays bounded instead of costing a full timeout
     // per step (#1345).
     let mut step_timeout = timeout;
-    let run_traced = |extra: &[String], budget: Duration| {
-        // Mark only phase boundaries; never emit arguments or locators.
+    if !youtube_open::is_youtube_url(url) {
+        started(AccessStep::Default);
         crate::open_trace::mark("extractor process start");
-        let result =
-            url_resolver::resolve_with_yt_dlp_args(executable, url, format, budget, control, extra);
+        let result = url_resolver::resolve_with_yt_dlp_args_and_env(
+            executable,
+            url,
+            format,
+            timeout,
+            control,
+            &[],
+            &[],
+        );
         crate::open_trace::mark(match &result {
             Ok(_) => "extractor process ready",
             Err(_) => "extractor process failed",
         });
-        result
-    };
-    if !youtube_open::is_youtube_url(url) {
-        started(AccessStep::Default);
         return RecoveryOutcome {
-            result: run_traced(&[], timeout),
+            result,
             tried: vec![AccessStep::Default],
             rotated_cookies: Vec::new(),
             recovered_hd: false,
             probed_tracks: None,
         };
     }
-    let mut base_args = Vec::new();
-    let no_cache = material.no_cache || material.cookies.is_some();
-    if no_cache || material.cache_dir.is_some() || material.prefer_direct_vod {
-        base_args.push("--ignore-config".to_owned());
+    let no_cache =
+        material.no_cache || material.cookies.is_some() || material.external_cookies.is_some();
+    let allow_persistent_cache = !no_cache && material.po_token.is_none();
+    let ignore_config = no_cache || material.cache_dir.is_some() || material.prefer_direct_vod;
+    let managed_youtube_video = youtube_video_id(url).is_some() && ignore_config;
+    let allowed_cache_dir = allow_persistent_cache
+        .then_some(material.cache_dir.as_deref())
+        .flatten()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = allowed_cache_dir {
+        let _ = fs::create_dir_all(dir);
     }
-    if no_cache {
-        base_args.push("--no-cache-dir".to_owned());
-    } else if let Some(dir) = &material.cache_dir
-        && !dir.as_os_str().is_empty()
+    let base_args = youtube_managed_base_args(
+        managed_youtube_video,
+        no_cache,
+        allowed_cache_dir,
+        ignore_config,
+    );
+    let mut _ephemeral_deno_dir = None;
+    let mut child_env_owned: Vec<(String, OsString)> = Vec::new();
+    if allow_persistent_cache
+        && let Some(dir) = material
+            .js_cache_dir
+            .as_deref()
+            .filter(|dir| !dir.as_os_str().is_empty())
     {
-        base_args.push("--cache-dir".to_owned());
-        base_args.push(dir.to_string_lossy().into_owned());
+        let _ = fs::create_dir_all(dir);
+        child_env_owned.push(("DENO_DIR".to_owned(), dir.as_os_str().to_owned()));
+        child_env_owned.push(("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1")));
+    } else if !allow_persistent_cache {
+        let Ok(temp_dir) = create_isolated_deno_dir(&material.cookie_dir) else {
+            return RecoveryOutcome {
+                result: Err(UrlResolveError::Failed {
+                    detail: "Could not create an isolated temporary cache for private or authenticated YouTube playback."
+                        .to_owned(),
+                }),
+                tried: vec![start],
+                rotated_cookies: Vec::new(),
+                recovered_hd: false,
+                probed_tracks: None,
+            };
+        };
+        child_env_owned.push((
+            "DENO_DIR".to_owned(),
+            temp_dir.path().as_os_str().to_owned(),
+        ));
+        child_env_owned.push(("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1")));
+        _ephemeral_deno_dir = Some(temp_dir);
+    } else if !material.js_runtime.is_empty() {
+        child_env_owned.push(("DENO_NO_UPDATE_CHECK".to_owned(), OsString::from("1")));
     }
-    let plain = |extra: &[String], budget: Duration| {
-        let mut combined = base_args.clone();
-        combined.extend(extra.iter().cloned());
-        run_traced(&combined, budget)
-    };
+    for (key, value) in &material.extra_env {
+        if !child_env_owned.iter().any(|(existing, _)| existing == key) {
+            child_env_owned.push((key.clone(), value.clone()));
+        }
+    }
+    let child_env: Vec<(&str, &OsStr)> = child_env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
     let mut tried = Vec::new();
     let mut rotated = Vec::new();
     let mut bot_wall: Option<String> = None;
@@ -1349,23 +1571,84 @@ pub fn resolve_with_recovery(
     let paired = material.prefer_direct_vod
         && js_on_default
         && start == AccessStep::Default
-        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && allow_persistent_cache
         && !material.no_cache
         && material.po_token.is_none()
         && material.cookies.is_none()
         && material.external_cookies.is_none()
-        && youtube_video_id(url).is_some()
-        && !url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .contains("/live/");
+        && is_managed_vod_target(url, format);
+    let take_matching_standby =
+        |combined: &[String], allow_standby: bool| -> Option<url_resolver::StandbyYtDlp> {
+            if !allow_standby
+                || !allow_persistent_cache
+                || !paired
+                || start != AccessStep::Default
+                || material.cookies.is_some()
+                || material.external_cookies.is_some()
+                || material.po_token.is_some()
+                || combined
+                    .iter()
+                    .any(|arg| arg == "--cookies" || arg == "--cookies-from-browser")
+                || !url_resolver::StandbyYtDlp::is_valid_batch_url(url)
+            {
+                return None;
+            }
+            let holder = material.standby.as_ref()?;
+            let expected = url_resolver::StandbyKey {
+                executable: executable.to_path_buf(),
+                args: url_resolver::yt_dlp_batch_args_with(format, combined),
+                env: child_env_owned
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            };
+            let (matched, stale) = {
+                let mut guard = holder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let matches = guard
+                    .as_mut()
+                    .is_some_and(|standby| standby.matches_and_alive(&expected));
+                if matches {
+                    (guard.take(), None)
+                } else if guard
+                    .as_mut()
+                    .is_some_and(url_resolver::StandbyYtDlp::is_expired_or_dead)
+                {
+                    (None, guard.take())
+                } else {
+                    (None, None)
+                }
+            };
+            drop(stale);
+            matched
+        };
+    let plain_with_standby = |extra: &[String], budget: Duration, allow_standby: bool| {
+        let mut combined = base_args.clone();
+        combined.extend(extra.iter().cloned());
+        let standby = take_matching_standby(&combined, allow_standby);
+        // Mark only phase boundaries; never emit arguments or locators.
+        crate::open_trace::mark("extractor process start");
+        let result = if let Some(standby) = standby {
+            standby.resolve_url(url, format, budget, control)
+        } else {
+            url_resolver::resolve_with_yt_dlp_args_and_env(
+                executable, url, format, budget, control, &combined, &child_env,
+            )
+        };
+        crate::open_trace::mark(match &result {
+            Ok(_) => "extractor process ready",
+            Err(_) => "extractor process failed",
+        });
+        result
+    };
+    let plain = |extra: &[String], budget: Duration| plain_with_standby(extra, budget, false);
     let allow_probe_capture = material.capture_public_vod_probe
         && format == url_resolver::DEFAULT_YTDL_FORMAT
-        && !material.no_cache
-        && material.cookies.is_none()
-        && material.external_cookies.is_none()
-        && material.po_token.is_none();
+        && allow_persistent_cache;
+    let allow_isolated_probe_capture = material.capture_isolated_vod_probe
+        && format == url_resolver::DEFAULT_YTDL_FORMAT
+        && material.cookies.is_some();
     let checked = |result: Result<ResolvedUrlStream, UrlResolveError>| {
         let stream = result?;
         if control.is_cancelled() {
@@ -1381,11 +1664,16 @@ pub fn resolve_with_recovery(
         {
             let (check, tracks) = probe_public_vod_for_open_with_control(&stream, control);
             (Some(check), tracks)
-        } else if material.capture_public_vod_probe {
-            let check = if !material.no_cache
-                && material.cookies.is_none()
-                && material.po_token.is_none()
-            {
+        } else if allow_isolated_probe_capture
+            && material
+                .dialog_confirmed
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire))
+        {
+            let (check, tracks) = probe_isolated_vod_for_open_with_control(&stream, control);
+            (Some(check), tracks)
+        } else if material.capture_public_vod_probe || material.capture_isolated_vod_probe {
+            let check = if allow_persistent_cache {
                 probe_public_vod_for_open(&stream)
             } else {
                 probe_stream_for_open(&stream)
@@ -1412,10 +1700,11 @@ pub fn resolve_with_recovery(
             _ => Ok((stream, probed)),
         }
     };
-    let run = |extra: &[String], timeout: Duration| {
+    let run_with_standby = |extra: &[String], budget: Duration, allow_standby: bool| {
         let args: Vec<String> = material.js_runtime.iter().chain(extra).cloned().collect();
-        checked(plain(&args, timeout))
+        checked(plain_with_standby(&args, budget, allow_standby))
     };
+    let run = |extra: &[String], budget: Duration| run_with_standby(extra, budget, false);
     for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
         if jump_to_signed_in && step != AccessStep::SignedIn {
             continue;
@@ -1427,13 +1716,14 @@ pub fn resolve_with_recovery(
                 started(step);
                 if paired {
                     recovery_set = material.recovery_first;
-                    run(
-                        &player_clients_args(if recovery_set {
+                    run_with_standby(
+                        &vod_player_clients_args(if recovery_set {
                             FALLBACK_AFTER_PRIMARY_AND_GUEST_CLIENTS
                         } else {
                             PRIMARY_PLAYER_CLIENTS
                         }),
                         step_timeout,
+                        true,
                     )
                 } else if js_on_default {
                     run(&[], step_timeout)
@@ -1489,7 +1779,22 @@ pub fn resolve_with_recovery(
                         Ok(file) => {
                             let mut args = vec!["--cookies".to_owned()];
                             args.push(file.path().to_string_lossy().into_owned());
-                            let result = run(&args, step_timeout);
+                            let result = if material.js_on_default
+                                && is_managed_vod_target(url, format)
+                            {
+                                let mut fast_args = args.clone();
+                                fast_args.push("--extractor-args".to_owned());
+                                fast_args.push("youtube:player_skip=configs".to_owned());
+                                match run(&fast_args, step_timeout) {
+                                    Ok(stream) => Ok(stream),
+                                    Err(UrlResolveError::Cancelled) => {
+                                        Err(UrlResolveError::Cancelled)
+                                    }
+                                    Err(_) => run(&args, step_timeout),
+                                }
+                            } else {
+                                run(&args, step_timeout)
+                            };
                             if let Ok(after) = file.read_back() {
                                 rotated = rotated_cookies(cookies, &after);
                             }

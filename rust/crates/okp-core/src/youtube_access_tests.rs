@@ -1651,6 +1651,945 @@ wall
             "only a confirmed public Open may request the first playback range"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_open_sets_deno_dir_in_allowed_cache_dir_and_disables_update_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let log = dir.path().join("env.log");
+        let script = format!(
+            "#!/bin/sh\nprintf 'args=%s|deno=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
+            log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let yt_cache = dir.path().join("cache/yt-dlp");
+        let deno_cache = dir.path().join("cache/deno");
+        let outcome = resolve_with_recovery(
+            &exe,
+            "https://www.youtube.com/watch?v=fixture0001",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &AccessMaterial {
+                js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                js_on_default: true,
+                cache_dir: Some(yt_cache.clone()),
+                js_cache_dir: Some(deno_cache.clone()),
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert!(yt_cache.is_dir());
+        assert!(deno_cache.is_dir());
+
+        let seen = fs::read_to_string(&log).unwrap();
+        assert!(
+            seen.contains(&format!("--cache-dir {}", yt_cache.display())),
+            "{seen}"
+        );
+        assert!(seen.contains("--no-plugin-dirs"), "{seen}");
+        assert!(
+            seen.contains("--no-playlist") && !seen.contains("--ies"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains(&format!("|deno={}|", deno_cache.display())),
+            "{seen}"
+        );
+        assert!(seen.contains("|noupdate=1"), "{seen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_and_authenticated_opens_isolate_deno_dir_into_ephemeral_tempdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let log = dir.path().join("env.log");
+        let script = format!(
+            "#!/bin/sh\nprintf 'args=%s|deno=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
+            log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let forbidden_deno = dir.path().join("forbidden-deno");
+        let forbidden_yt = dir.path().join("forbidden-yt");
+        let cases = [
+            AccessMaterial {
+                no_cache: true,
+                cache_dir: Some(forbidden_yt.clone()),
+                js_cache_dir: Some(forbidden_deno.clone()),
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            AccessMaterial {
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "abc")]),
+                cache_dir: Some(forbidden_yt.clone()),
+                js_cache_dir: Some(forbidden_deno.clone()),
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            AccessMaterial {
+                po_token: Some(PoToken {
+                    video_id: "fixture0001".into(),
+                    visitor_data: None,
+                    content_token: "tok".into(),
+                    session_token: None,
+                }),
+                cache_dir: Some(forbidden_yt.clone()),
+                js_cache_dir: Some(forbidden_deno.clone()),
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                cache_dir: Some(forbidden_yt.clone()),
+                js_cache_dir: Some(forbidden_deno.clone()),
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+        ];
+
+        for material in cases {
+            let outcome = resolve_with_recovery(
+                &exe,
+                "https://www.youtube.com/watch?v=fixture0001",
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(10),
+                &Arc::new(ResolveControl::new()),
+                AccessStep::Default,
+                &material,
+                |_| {},
+            );
+            assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        }
+
+        assert!(!forbidden_deno.exists());
+        assert!(!forbidden_yt.exists());
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = recorded.lines().collect();
+        assert_eq!(lines.len(), 4, "{recorded}");
+        for line in lines {
+            assert!(!line.contains("--cache-dir"), "{line}");
+            let deno_val = line
+                .split("|deno=")
+                .nth(1)
+                .and_then(|rest| rest.split('|').next())
+                .unwrap_or_default();
+            assert!(!deno_val.is_empty(), "expected isolated DENO_DIR: {line}");
+            assert_ne!(deno_val, forbidden_deno.to_string_lossy());
+            assert!(
+                !Path::new(deno_val).exists(),
+                "ephemeral DENO_DIR must be cleaned up on return: {deno_val}"
+            );
+            assert!(line.contains("|noupdate=1"), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_batch_worker_resolves_public_vod_without_spawning_new_process_and_falls_back_on_mismatch()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let spawn_log = dir.path().join("spawns.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--batch-file -"*)
+    if ! IFS= read -r batch_url; then
+      exit 1
+    fi
+    printf '{{"title":"Standby Clip","duration":45,"url":"http://127.0.0.1:9/standby.mp4","vcodec":"avc1","acodec":"mp4a"}}\n'
+    ;;
+  *)
+    printf '{{"title":"Fresh Spawn","duration":45,"url":"http://127.0.0.1:9/fresh.mp4","vcodec":"avc1","acodec":"mp4a"}}\n'
+    ;;
+esac
+"#,
+            spawn_log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let yt_cache = dir.path().join("cache/yt-dlp");
+        let deno_cache = dir.path().join("cache/deno");
+        let js_rt = js_runtime_args(Path::new("/opt/okp/deno"));
+        let key = public_vod_standby_key(
+            &exe,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&yt_cache),
+            Some(&deno_cache),
+            &js_rt,
+            &[],
+            false,
+        );
+        let holder: url_resolver::SharedStandby = Arc::new(Mutex::new(Some(
+            url_resolver::StandbyYtDlp::spawn(key).expect("standby spawns"),
+        )));
+
+        let material = AccessMaterial {
+            js_runtime: js_rt.clone(),
+            js_on_default: true,
+            prefer_direct_vod: true,
+            cache_dir: Some(yt_cache.clone()),
+            js_cache_dir: Some(deno_cache.clone()),
+            standby: Some(Arc::clone(&holder)),
+            stream_check: Some(|_| StreamCheck::Served),
+            cookie_dir: dir.path().join("cookies"),
+            ..AccessMaterial::default()
+        };
+
+        // 1. First public VOD claims the pre-spawned standby (zero additional process spawns).
+        let first = resolve_with_recovery(
+            &exe,
+            "https://www.youtube.com/watch?v=fixture0001",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &material,
+            |_| {},
+        );
+        let first_stream = first.result.expect("standby resolves first public open");
+        assert_eq!(first_stream.title.as_deref(), Some("Standby Clip"));
+        assert!(
+            holder.lock().unwrap().is_none(),
+            "standby must be consumed after one claim"
+        );
+
+        // 2. Private open must NEVER consume an eligible public standby in holder.
+        let key2 = public_vod_standby_key(
+            &exe,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&yt_cache),
+            Some(&deno_cache),
+            &js_rt,
+            &[],
+            false,
+        );
+        *holder.lock().unwrap() =
+            Some(url_resolver::StandbyYtDlp::spawn(key2).expect("standby respawns"));
+        let priv_out = resolve_with_recovery(
+            &exe,
+            "https://www.youtube.com/watch?v=fixture0002",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &AccessMaterial {
+                no_cache: true,
+                standby: Some(Arc::clone(&holder)),
+                ..material.clone()
+            },
+            |_| {},
+        );
+        assert_eq!(
+            priv_out
+                .result
+                .expect("private open succeeds")
+                .title
+                .as_deref(),
+            Some("Fresh Spawn")
+        );
+        assert!(
+            holder.lock().unwrap().is_some(),
+            "Private open must leave standby untouched"
+        );
+
+        // 3. Mismatched recovery_first key leaves unmatched standby in place and falls back cleanly.
+        let mismatch = resolve_with_recovery(
+            &exe,
+            "https://www.youtube.com/watch?v=fixture0003",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &AccessMaterial {
+                recovery_first: true,
+                ..material
+            },
+            |_| {},
+        );
+        assert_eq!(
+            mismatch
+                .result
+                .expect("mismatch falls back")
+                .title
+                .as_deref(),
+            Some("Fresh Spawn")
+        );
+        drop(holder);
+
+        let log = fs::read_to_string(&spawn_log).unwrap();
+        let batch_lines = log.lines().filter(|l| l.contains("--batch-file -")).count();
+        assert_eq!(
+            batch_lines, 2,
+            "only the 2 standby spawns should exist: {log}"
+        );
+    }
+
+    #[test]
+    fn managed_video_links_keep_builtin_extractors_for_guest_standby_and_account() {
+        use std::sync::Mutex;
+
+        // A video with list= needs youtube:tab or a short-link redirect before
+        // youtube can open it. Model the dispatch, not a playlist expansion.
+        let fake = Fake::new();
+        fs::write(
+            &fake.executable,
+            r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *"--batch-file -"*) IFS= read -r url || exit 1 ;;
+  *) for url in "$@"; do :; done ;;
+esac
+printf '%s\n' "$args" >> "$(dirname "$0")/calls.log"
+case "$url" in
+  *"list="*) case "$args" in *"--ies youtube"*) exit 2 ;; esac ;;
+esac
+printf '{"title":"%s","duration":20,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a","height":1080}\n' "$url"
+"#,
+        )
+        .unwrap();
+        for url in [
+            "https://www.youtube.com/watch?v=fixture0001&list=PLfixture0001&index=2",
+            "https://music.youtube.com/watch?v=fixture0001&list=RDAMVMfixture0001",
+            "https://youtu.be/fixture0001?list=PLfixture0001",
+            "https://www.youtube.com/watch?v=fixture0001",
+            "https://music.youtube.com/watch?v=fixture0001",
+            "https://www.youtube.com/shorts/fixture0001",
+            "https://www.youtube.com/live/fixture0001",
+        ] {
+            for step in [AccessStep::Default, AccessStep::SignedIn] {
+                let mut material = managed(&fake);
+                let signed = step == AccessStep::SignedIn;
+                if signed {
+                    material.cookies = Some(vec![cookie(".youtube.com", "SAPISID", "fixture")]);
+                }
+                let result = fake.resolve(url, step, material);
+                assert_eq!(result.tried, [step]);
+                assert_eq!(result.result.unwrap().title.as_deref(), Some(url));
+                let args = fake.calls().pop().unwrap();
+                assert!(args.ends_with(&format!("-- {url}")), "{args}");
+                assert_eq!(args.contains("--cookies "), signed);
+                assert!(args.contains("--no-plugin-dirs") && args.contains("--no-playlist"));
+                assert!(!args.contains("--ies") && !args.contains("--use-extractors"));
+            }
+            if url.contains("/live/") {
+                continue;
+            }
+            let mut material = managed(&fake);
+            let key = public_vod_standby_key(
+                &fake.executable,
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                material.cache_dir.as_deref(),
+                None,
+                &material.js_runtime,
+                &[],
+                false,
+            );
+            let worker = url_resolver::StandbyYtDlp::spawn(key).unwrap();
+            material.standby = Some(Arc::new(Mutex::new(Some(worker))));
+            let result = open_managed(&fake, url, &material);
+            assert_eq!(result.result.unwrap().title.as_deref(), Some(url));
+            let args = fake.calls().pop().unwrap();
+            assert!(args.contains("--batch-file -") && !args.contains("--cookies"));
+            assert!(args.contains("--no-plugin-dirs") && args.contains("--no-playlist"));
+            assert!(!args.contains("--ies") && !args.contains("--use-extractors"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_youtube_video_disables_plugins_without_restricting_other_hosts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let log = dir.path().join("args.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"OK\",\"duration\":20,\"url\":\"http://127.0.0.1:9/v.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n",
+            log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let control = Arc::new(ResolveControl::new());
+        let _ = resolve_with_recovery(
+            &exe,
+            "https://www.youtube.com/watch?v=fixture0001",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &control,
+            AccessStep::Default,
+            &AccessMaterial {
+                prefer_direct_vod: true,
+                stream_check: Some(|_| StreamCheck::Served),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        let _ = resolve_with_recovery(
+            &exe,
+            "https://vimeo.com/123456",
+            "best",
+            Duration::from_secs(10),
+            &control,
+            AccessStep::Default,
+            &AccessMaterial {
+                prefer_direct_vod: true,
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+
+        let lines: Vec<_> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("--no-plugin-dirs") && lines[0].contains("--no-playlist"));
+        assert!(!lines[0].contains("--ies"));
+        assert!(!lines[1].contains("--ies") && !lines[1].contains("--no-plugin-dirs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_and_cookies_fail_closed_when_isolated_deno_tempdir_fails_without_touching_shared_cache()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let call_log = dir.path().join("calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"ShouldNotRun\",\"duration\":10,\"url\":\"http://127.0.0.1:9/v.mp4\"}}\\n'\n",
+            call_log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shared_yt = dir.path().join("shared-yt");
+        let shared_deno = dir.path().join("shared-deno");
+        let broken_parent = dir.path().join("not-a-directory");
+        fs::write(&broken_parent, b"regular file").unwrap();
+
+        let cases = [
+            AccessMaterial {
+                no_cache: true,
+                cache_dir: Some(shared_yt.clone()),
+                js_cache_dir: Some(shared_deno.clone()),
+                cookie_dir: broken_parent.clone(),
+                ..AccessMaterial::default()
+            },
+            AccessMaterial {
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "secret")]),
+                cache_dir: Some(shared_yt.clone()),
+                js_cache_dir: Some(shared_deno.clone()),
+                cookie_dir: broken_parent.clone(),
+                ..AccessMaterial::default()
+            },
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                cache_dir: Some(shared_yt.clone()),
+                js_cache_dir: Some(shared_deno.clone()),
+                cookie_dir: broken_parent,
+                ..AccessMaterial::default()
+            },
+        ];
+
+        for material in cases {
+            let outcome = resolve_with_recovery(
+                &exe,
+                "https://www.youtube.com/watch?v=fixture0001",
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(5),
+                &Arc::new(ResolveControl::new()),
+                AccessStep::Default,
+                &material,
+                |_| {},
+            );
+            assert!(
+                matches!(outcome.result, Err(UrlResolveError::Failed { .. })),
+                "expected fail-closed error, got {:?}",
+                outcome.result
+            );
+        }
+
+        assert!(
+            !call_log.exists(),
+            "yt-dlp must not run when isolated DENO_DIR creation fails"
+        );
+        assert!(!shared_yt.exists());
+        assert!(!shared_deno.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_worker_is_never_used_for_signed_in_cookies_or_private_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let spawn_log = dir.path().join("spawns.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--batch-file -"*)
+    sleep 30
+    exit 0
+    ;;
+  *)
+    printf '{{"title":"Fresh Auth","duration":30,"url":"http://127.0.0.1:9/v.mp4","vcodec":"avc1","acodec":"mp4a"}}\n'
+    ;;
+esac
+"#,
+            spawn_log.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let yt_cache = dir.path().join("cache/yt-dlp");
+        let deno_cache = dir.path().join("cache/deno");
+        let js_rt = js_runtime_args(Path::new("/opt/okp/deno"));
+        let key = public_vod_standby_key(
+            &exe,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&yt_cache),
+            Some(&deno_cache),
+            &js_rt,
+            &[],
+            false,
+        );
+        let holder: url_resolver::SharedStandby = Arc::new(Mutex::new(Some(
+            url_resolver::StandbyYtDlp::spawn(key).expect("spawn standby"),
+        )));
+
+        let base = AccessMaterial {
+            js_runtime: js_rt,
+            js_on_default: true,
+            prefer_direct_vod: true,
+            cache_dir: Some(yt_cache),
+            js_cache_dir: Some(deno_cache),
+            standby: Some(Arc::clone(&holder)),
+            stream_check: Some(|_| StreamCheck::Served),
+            cookie_dir: dir.path().join("cookies"),
+            ..AccessMaterial::default()
+        };
+
+        for material in [
+            AccessMaterial {
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "secret")]),
+                ..base.clone()
+            },
+            AccessMaterial {
+                external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                ..base.clone()
+            },
+            AccessMaterial {
+                no_cache: true,
+                ..base
+            },
+        ] {
+            let outcome = resolve_with_recovery(
+                &exe,
+                "https://www.youtube.com/watch?v=fixture0001",
+                url_resolver::DEFAULT_YTDL_FORMAT,
+                Duration::from_secs(5),
+                &Arc::new(ResolveControl::new()),
+                AccessStep::Default,
+                &material,
+                |_| {},
+            );
+            assert_eq!(
+                outcome
+                    .result
+                    .expect("auth/private resolves fresh")
+                    .title
+                    .as_deref(),
+                Some("Fresh Auth")
+            );
+            assert!(
+                holder.lock().unwrap().is_some(),
+                "standby worker must remain untouched for cookies/external_cookies/private"
+            );
+        }
+        drop(holder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_in_capture_isolated_vod_probe_captures_isolated_handoff_and_excludes_private() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ranges_srv = Arc::clone(&ranges);
+        let refuse_next = Arc::new(AtomicBool::new(false));
+        let refuse_srv = Arc::clone(&refuse_next);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut req = String::new();
+                    while reader.read_line(&mut req).unwrap_or(0) > 0 && !req.ends_with("\r\n\r\n")
+                    {
+                    }
+                    let range_hdr = req
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range:"))
+                        .map(|v| v.trim().to_owned())
+                        .unwrap_or_default();
+                    ranges_srv.lock().unwrap().push(range_hdr);
+                    if refuse_srv.load(Ordering::Acquire) {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        let mut body = vec![b'x'; 512];
+                        body[..16].copy_from_slice(b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-511/512\r\nContent-Length: 512\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = conn.write_all(&body);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("yt-dlp");
+        let script = format!(
+            "#!/bin/sh\nprintf '{{\"title\":\"Signed\",\"duration\":30,\"filesize\":512,\"url\":\"http://{addr}/videoplayback\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\"}}\\n'\n"
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let watch_url = "https://www.youtube.com/watch?v=fixture0001";
+        let signed = resolve_with_recovery(
+            &exe,
+            watch_url,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &AccessMaterial {
+                capture_isolated_vod_probe: true,
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "secret")]),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(signed.result.is_ok());
+        let tracks = signed
+            .probed_tracks
+            .expect("signed-in open must capture isolated probe");
+        assert!(tracks.is_isolated());
+        drop(tracks);
+
+        // Private opens (cookies: None, no_cache: true) must NOT capture a probe even when the flag is set.
+        let priv_open = resolve_with_recovery(
+            &exe,
+            watch_url,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::Default,
+            &AccessMaterial {
+                capture_isolated_vod_probe: true,
+                no_cache: true,
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(priv_open.result.is_ok());
+        assert!(priv_open.probed_tracks.is_none());
+
+        // 403 refusal on signed-in stream fails fast with BotWall without retry.
+        refuse_next.store(true, Ordering::Release);
+        let refused = resolve_with_recovery(
+            &exe,
+            watch_url,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(10),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &AccessMaterial {
+                capture_isolated_vod_probe: true,
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "secret")]),
+                cookie_dir: dir.path().join("cookies"),
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            refused.result,
+            Err(UrlResolveError::BotWall { .. })
+        ));
+        assert!(refused.probed_tracks.is_none());
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let seen = ranges.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0], "bytes=0-511");
+        assert_eq!(seen[1], "bytes=0-1023");
+        assert_eq!(seen[2], "bytes=0-511");
+    }
+
+    #[test]
+    fn standby_worker_matches_without_cache_dir_and_dead_standby_is_reaped() {
+        let dir = okp_test_fixtures::unique_temp_dir("okp-standby-nocache");
+        let calls_log = dir.path().join("calls.log");
+        let fake_yt = dir.path().join("yt-dlp");
+        fs::write(
+            &fake_yt,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"title\":\"Standby Video\",\"duration\":30,\"url\":\"http://127.0.0.1:9/v.mp4\",\"ext\":\"mp4\"}}'\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let format = url_resolver::DEFAULT_YTDL_FORMAT;
+        let js_runtime = vec!["--js-runtimes".to_owned(), "deno:/usr/bin/deno".to_owned()];
+        // Key with cache_dir = None must include --ignore-config matching resolve_with_recovery.
+        let key_no_cache =
+            public_vod_standby_key(&fake_yt, format, None, None, &js_runtime, &[], false);
+        assert!(key_no_cache.args.contains(&"--ignore-config".to_owned()));
+        assert!(key_no_cache.args.contains(&"--no-plugin-dirs".to_owned()));
+
+        // A dead standby sitting in SharedStandby must be reaped when checked by a public open.
+        let dead_yt = dir.path().join("dead-standby");
+        fs::write(&dead_yt, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&dead_yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dead_key =
+            public_vod_standby_key(&dead_yt, format, None, None, &js_runtime, &[], false);
+        let dead_worker = url_resolver::StandbyYtDlp::spawn(dead_key).unwrap();
+        let shared: url_resolver::SharedStandby =
+            Arc::new(std::sync::Mutex::new(Some(dead_worker)));
+        // Observe the exit without taking the entry. Only the public open
+        // below may remove the mismatched worker from the shared slot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shared
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .is_expired_or_dead()
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "standby did not exit within 5 seconds"
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        let mat = AccessMaterial {
+            prefer_direct_vod: true,
+            js_on_default: true,
+            js_runtime,
+            standby: Some(Arc::clone(&shared)),
+            ..AccessMaterial::default()
+        };
+        let control = Arc::new(ResolveControl::new());
+        let outcome = resolve_with_recovery(
+            &fake_yt,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            format,
+            Duration::from_secs(5),
+            &control,
+            AccessStep::Default,
+            &mat,
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert!(
+            shared.lock().unwrap().is_none(),
+            "dead/expired standby entry must be proactively reaped on inspect"
+        );
+    }
+    #[test]
+    fn player_skip_configs_applies_to_managed_vod_and_standby_but_not_live_or_custom_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_yt = dir.path().join("yt-dlp");
+        let js_rt = js_runtime_args(Path::new("/opt/okp/deno"));
+        let standby_key = public_vod_standby_key(
+            &fake_yt,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Some(&dir.path().join("cache")),
+            Some(&dir.path().join("deno-cache")),
+            &js_rt,
+            &[],
+            false,
+        );
+        assert!(
+            standby_key
+                .args
+                .iter()
+                .any(|arg| arg == "youtube:player_client=tv_samsung,tv;player_skip=configs"),
+            "{:?}",
+            standby_key.args
+        );
+
+        let pub_fake = Fake::new();
+        pub_fake.enable("tv-works");
+        let pub_vod = open_managed(&pub_fake, URL, &managed(&pub_fake));
+        assert!(pub_vod.result.is_ok(), "{:?}", pub_vod.result);
+        assert!(
+            pub_fake
+                .calls()
+                .iter()
+                .any(|c| c.contains("youtube:player_client=tv_samsung,tv;player_skip=configs")),
+            "{:?}",
+            pub_fake.calls()
+        );
+
+        let fake = Fake::new();
+        let mut opts = managed(&fake);
+        opts.cookies = Some(vec![WebCookie {
+            name: "SAPISID".to_owned(),
+            value: "cookieval".to_owned(),
+            domain: ".youtube.com".to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
+        let vod = resolve_with_recovery(
+            &fake.executable,
+            URL,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &opts,
+            |_| {},
+        );
+        assert!(vod.result.is_ok(), "{:?}", vod.result);
+        assert!(
+            fake.calls()[0].contains("youtube:player_skip=configs"),
+            "{:?}",
+            fake.calls()
+        );
+
+        // Live URLs and custom formats must not inject player_skip=configs.
+        let live_fake = Fake::new();
+        let mut live_opts = managed(&live_fake);
+        live_opts.cookies = opts.cookies.clone();
+        let _ = resolve_with_recovery(
+            &live_fake.executable,
+            "https://www.youtube.com/live/yAOEZbQL2H0",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &live_opts,
+            |_| {},
+        );
+        assert!(!live_fake.calls()[0].contains("player_skip=configs"));
+
+        let fmt_fake = Fake::new();
+        let mut fmt_opts = managed(&fmt_fake);
+        fmt_opts.cookies = opts.cookies;
+        let _ = resolve_with_recovery(
+            &fmt_fake.executable,
+            URL,
+            "bestvideo+bestaudio",
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &fmt_opts,
+            |_| {},
+        );
+        assert!(!fmt_fake.calls()[0].contains("player_skip=configs"));
+    }
+
+    #[test]
+    fn signed_in_retries_without_player_skip_configs_when_fast_signed_open_fails() {
+        let fake = Fake::new();
+        fake.write_script(
+            r#"#!/bin/sh
+echo "$*" >> "$OKP_CALLS"
+case "$*" in
+  *player_skip=configs*)
+    echo "ERROR: [youtube] ysz5S6PUM-U: Requested format is not available." >&2
+    exit 1
+    ;;
+esac
+printf '{"id":"ysz5S6PUM-U","title":"Chilled Serenity #5","url":"https://example.invalid/signed.mp4","ext":"mp4"}'
+"#,
+        );
+        let mut opts = managed(&fake);
+        opts.cookies = Some(vec![WebCookie {
+            name: "SID".to_owned(),
+            value: "v".to_owned(),
+            domain: ".youtube.com".to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }]);
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            "https://www.youtube.com/watch?v=ysz5S6PUM-U",
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            Duration::from_secs(5),
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &opts,
+            |_| {},
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("--cookies"), "{calls:?}");
+        assert!(calls[0].contains("youtube:player_skip=configs"), "{calls:?}");
+        assert!(calls[1].contains("--cookies"), "{calls:?}");
+        assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
+    }
 }
 
 #[test]

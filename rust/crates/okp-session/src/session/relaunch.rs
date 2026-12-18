@@ -210,7 +210,10 @@ impl Session {
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             let capture = state.capture_queue();
-            let result = state.dispatch_player(engine, &Command::Close {});
+            // A replacement owns the final rename. Leave any pending document
+            // in place until commit, even if the worker fails or times out.
+            let result =
+                state.dispatch_player_with_resume(engine, &Command::Close {}, capture.is_some());
             (capture, state.relaunch.generation, result)
         };
         self.shared.signal.notify();

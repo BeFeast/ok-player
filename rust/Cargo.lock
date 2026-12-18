@@ -2244,6 +2244,7 @@ dependencies = [
  "okp-core",
  "okp-ffi",
  "okp-mpv",
+ "okp-session",
  "okp-test-fixtures",
  "serde",
  "serde_json",

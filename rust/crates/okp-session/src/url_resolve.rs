@@ -23,6 +23,7 @@
 //! Open URL shows ([`SessionUrlResolver::open_url_state`]) and what a submitted
 //! text does ([`SessionUrlResolver::plan_open_url`]).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -42,6 +43,7 @@ use okp_core::youtube_access::{
     PoTokenCache, RecoveryOutcome, SessionPoToken, SignInOffer, StreamCheck, WebCookie,
 };
 use okp_core::youtube_direct::GuestPlayer;
+use okp_core::youtube_direct_signed::{DirectSignedOutcome, DirectSignedPlayer, SignedPlayerCache};
 mod playback;
 pub(crate) use playback::StreamRecovery;
 pub use playback::{ResolvedPlayback, VodEnd};
@@ -68,6 +70,21 @@ const QUEUE_PREFETCH_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// before it goes on with whatever is there.
 pub const MANAGED_TOOL_WAIT: Duration = Duration::from_secs(180);
 const RECOVERY_HINT_AGE: Duration = Duration::from_secs(5 * 60);
+const EJS_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EjsBrokerKey {
+    yt_dlp: PathBuf,
+    deno: PathBuf,
+    solver_hash: String,
+    cache_dir: Option<PathBuf>,
+    account_scope: bool,
+}
+
+struct CachedEjsBroker {
+    key: EjsBrokerKey,
+    broker: Arc<okp_core::youtube_ejs::EjsBroker>,
+}
 
 /// Terminal result of one background `yt-dlp` resolution.
 pub struct ResolveCompletion {
@@ -362,6 +379,34 @@ pub struct SessionUrlResolver {
     release_source: Arc<dyn ReleaseSource + Send + Sync>,
     update_running: Arc<AtomicBool>,
     update_thread: Option<thread::JoinHandle<()>>,
+    first_install: bool,
+    prewarm_managed_tools: bool,
+    warm_running: Arc<AtomicBool>,
+    warm_thread: Option<thread::JoinHandle<()>>,
+    standby: url_resolver::SharedStandby,
+    standby_allowed: Arc<AtomicBool>,
+    binary_warm_allowed: Arc<AtomicBool>,
+    public_ejs_broker: Option<CachedEjsBroker>,
+    account_ejs_broker: Option<CachedEjsBroker>,
+    ejs_failed_until: HashMap<EjsBrokerKey, Instant>,
+    direct_signed_player: Arc<DirectSignedPlayer>,
+    signed_player_cache: Arc<SignedPlayerCache>,
+}
+
+struct DirectSignedTask {
+    player: Arc<DirectSignedPlayer>,
+    cache: Arc<SignedPlayerCache>,
+    cache_dir: Option<PathBuf>,
+    broker: Arc<okp_core::youtube_ejs::EjsBroker>,
+    cookies: Vec<WebCookie>,
+}
+
+#[derive(Default)]
+struct SpawnExtras {
+    kept: Option<ResolvedUrlStream>,
+    prefetch: Option<Prefetch>,
+    guest: Option<ResolveGuest>,
+    direct_signed: Option<DirectSignedTask>,
 }
 
 impl SessionUrlResolver {
@@ -414,7 +459,24 @@ impl SessionUrlResolver {
             release_source: Arc::new(GithubRelease),
             update_running: Arc::new(AtomicBool::new(false)),
             update_thread: None,
+            first_install: false,
+            prewarm_managed_tools: false,
+            warm_running: Arc::new(AtomicBool::new(false)),
+            warm_thread: None,
+            standby: url_resolver::SharedStandby::default(),
+            standby_allowed: Arc::new(AtomicBool::new(false)),
+            binary_warm_allowed: Arc::new(AtomicBool::new(false)),
+            public_ejs_broker: None,
+            account_ejs_broker: None,
+            ejs_failed_until: HashMap::new(),
+            direct_signed_player: Arc::default(),
+            signed_player_cache: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_direct_signed_player_for_test(&mut self, player: Arc<DirectSignedPlayer>) {
+        self.direct_signed_player = player;
     }
 
     /// Update the resolver mode, executable override, and/or bounded timeout.
@@ -439,6 +501,8 @@ impl SessionUrlResolver {
         self.cancel_prefetch();
         self.cancel_queue_prefetch();
         self.clear_recovery_hint();
+        self.clear_standby();
+        self.clear_ejs_brokers();
         self.config = UrlResolverConfig {
             mode,
             executable: if mode == UrlResolverMode::Executable {
@@ -449,22 +513,29 @@ impl SessionUrlResolver {
             timeout_ms: timeout_ms.min(DEFAULT_RESOLVE_TIMEOUT_MS * 4),
             managed_executable: self.config.managed_executable.clone(),
         };
+        self.binary_warm_allowed
+            .store(self.binary_prewarm_eligible(), Ordering::Release);
         Ok(())
     }
 
     /// Supply the shell's current raw mpv options before starting a resolve.
     pub fn set_mpv_options(&mut self, options: Vec<(String, String)>) {
         self.mpv_options = options;
+        self.clear_standby();
     }
 
     /// The data directory the player's own `yt-dlp` copy lives under.
     pub fn set_data_dir(&mut self, data_dir: Option<PathBuf>) {
         self.data_dir = data_dir;
+        self.clear_standby();
+        self.clear_ejs_brokers();
     }
 
     /// Cache root used for persistent `yt-dlp` player caches in non-Private opens.
     pub fn set_cache_dir(&mut self, cache_dir: Option<PathBuf>) {
         self.cache_dir = cache_dir;
+        self.clear_standby();
+        self.clear_ejs_brokers();
     }
 
     /// Enable direct guest playback for a session whose engine can apply
@@ -517,6 +588,17 @@ impl SessionUrlResolver {
         self.release_source = source;
     }
 
+    /// Enable or disable background pre-warming of managed extractor/JS tools
+    /// and an idle standby extractor worker before an open starts.
+    pub(crate) fn set_prewarm_managed_tools(&mut self, prewarm: bool) {
+        self.prewarm_managed_tools = prewarm;
+        if !prewarm {
+            self.binary_warm_allowed.store(false, Ordering::Release);
+            self.clear_standby();
+            self.clear_ejs_brokers();
+        }
+    }
+
     /// Apply the shell's capabilities (`youtube_access.configure`). Turning the
     /// managed copy on prefers it in discovery and checks for a release when
     /// one is due.
@@ -524,6 +606,8 @@ impl SessionUrlResolver {
         self.cancel_prefetch();
         self.cancel_queue_prefetch();
         self.clear_recovery_hint();
+        self.clear_standby();
+        self.clear_ejs_brokers();
         if !web_view {
             self.account_connected = false;
             self.cancel_account();
@@ -542,7 +626,72 @@ impl SessionUrlResolver {
             .iter()
             .find(|tool| tool.spec().name == "yt-dlp")
             .map(ManagedTool::executable_path);
+        let now = unix_now();
+        let any_due = self
+            .managed
+            .iter()
+            .any(|tool| tool.check_due(now, managed_tools::CHECK_INTERVAL));
+        let ready_to_warm: Vec<(bool, PathBuf)> = self
+            .managed
+            .iter()
+            .filter(|tool| !tool.check_due(now, managed_tools::CHECK_INTERVAL))
+            .filter_map(|tool| {
+                tool.installed()
+                    .map(|exe| (tool.spec().name == "deno", exe))
+            })
+            .collect();
+        let can_warm_binaries = managed_yt_dlp && self.binary_prewarm_eligible();
+        let can_standby = managed_yt_dlp && self.standby_eligible();
+        self.binary_warm_allowed
+            .store(can_warm_binaries, Ordering::Release);
+        self.standby_allowed.store(can_standby, Ordering::Release);
         self.check_managed(managed_tools::CHECK_INTERVAL);
+        if self.account_connected
+            && !self.installing_managed_tools()
+            && self.binary_prewarm_eligible()
+            && self.external_cookies.is_none()
+            && !self.has_session_po_token()
+            && !any_due
+            && let Some(exe) = self
+                .managed
+                .iter()
+                .find(|t| t.spec().name == "yt-dlp")
+                .and_then(ManagedTool::installed)
+        {
+            let _ = self.resolve_ejs_broker(&exe, true);
+        }
+        if can_standby
+            && !self.installing_managed_tools()
+            && !ready_to_warm.is_empty()
+            && !self.warm_running.swap(true, Ordering::AcqRel)
+        {
+            if let Some(prev) = self.warm_thread.take() {
+                let _ = prev.join();
+            }
+            let deno_dir = self.public_deno_cache_dir();
+            let standby_key = (!any_due).then(|| self.current_standby_key()).flatten();
+            let standby = Arc::clone(&self.standby);
+            let standby_allowed = Arc::clone(&self.standby_allowed);
+            let binary_allowed = Arc::clone(&self.binary_warm_allowed);
+            let running = Arc::clone(&self.warm_running);
+            let spawned = thread::Builder::new()
+                .name("okp-managed-warm".to_owned())
+                .spawn(move || {
+                    warm_tools_and_standby(
+                        &ready_to_warm,
+                        deno_dir.as_deref(),
+                        standby_key.as_ref(),
+                        &standby,
+                        &standby_allowed,
+                        &binary_allowed,
+                    );
+                    running.store(false, Ordering::Release);
+                });
+            match spawned {
+                Ok(handle) => self.warm_thread = Some(handle),
+                Err(_) => self.warm_running.store(false, Ordering::Release),
+            }
+        }
     }
 
     /// Follow the session's privacy: a private session never asks for or uses
@@ -550,11 +699,29 @@ impl SessionUrlResolver {
     pub fn set_private(&mut self, private: bool) {
         self.private = private;
         if private {
+            self.binary_warm_allowed.store(false, Ordering::Release);
             self.cancel_account();
             self.cancel_prefetch();
             self.cancel_queue_prefetch();
             self.clear_recovery_hint();
+            self.clear_standby();
+            self.clear_ejs_brokers();
+            self.clear_account_ejs_disk_cache();
+        } else {
+            self.binary_warm_allowed
+                .store(self.binary_prewarm_eligible(), Ordering::Release);
+            self.maybe_replenish_standby();
         }
+    }
+
+    fn clear_standby(&self) {
+        self.standby_allowed.store(false, Ordering::Release);
+        let stale = self
+            .standby
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(stale);
     }
 
     fn clear_recovery_hint(&mut self) {
@@ -567,6 +734,7 @@ impl SessionUrlResolver {
         if std::mem::take(&mut self.awaiting_recovery_load) && !self.private {
             self.recovered_at = Some(Instant::now());
         }
+        self.maybe_replenish_standby();
     }
 
     pub(crate) fn account_open(&self, url: &str) -> bool {
@@ -636,8 +804,13 @@ impl SessionUrlResolver {
     pub fn set_external_cookies(&mut self, cookies: Option<ExternalCookies>) {
         if self.external_cookies != cookies {
             self.external_cookies = cookies;
+            self.clear_standby();
+            self.clear_ejs_brokers();
             self.cancel_prefetch();
             self.cancel_queue_prefetch();
+            if self.external_cookies.is_none() {
+                self.maybe_replenish_standby();
+            }
         }
     }
 
@@ -652,8 +825,11 @@ impl SessionUrlResolver {
         match token {
             None => {
                 if self.session_po_token.take().is_some() {
+                    self.clear_standby();
+                    self.clear_ejs_brokers();
                     self.cancel_prefetch();
                     self.cancel_queue_prefetch();
+                    self.maybe_replenish_standby();
                 }
                 true
             }
@@ -667,8 +843,13 @@ impl SessionUrlResolver {
                 } else {
                     self.session_po_token = Some((validated, Instant::now() + lifetime));
                 }
+                self.clear_standby();
+                self.clear_ejs_brokers();
                 self.cancel_prefetch();
                 self.cancel_queue_prefetch();
+                if self.session_po_token.is_none() {
+                    self.maybe_replenish_standby();
+                }
                 true
             }
         }
@@ -720,6 +901,197 @@ impl SessionUrlResolver {
         }
     }
 
+    /// Wait for a running managed-tool prewarm or standby spawn to finish (tests).
+    pub fn wait_for_managed_warm(&mut self) {
+        if let Some(handle) = self.warm_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn binary_prewarm_eligible(&self) -> bool {
+        self.prewarm_managed_tools && !self.private && self.config.mode == UrlResolverMode::System
+    }
+
+    fn standby_eligible(&self) -> bool {
+        self.binary_prewarm_eligible()
+            && !self.account_connected
+            && self.external_cookies.is_none()
+            && !self.has_session_po_token()
+            && !self
+                .mpv_options
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"))
+    }
+
+    fn public_yt_dlp_cache_dir(&self) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .filter(|dir| !self.private && !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("yt-dlp"))
+    }
+
+    fn public_deno_cache_dir(&self) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .filter(|dir| !self.private && !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("deno"))
+    }
+
+    fn public_ejs_cache_dir(&self) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .filter(|dir| !self.private && !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("yt-ejs"))
+    }
+
+    fn account_ejs_cache_dir(&self) -> Option<PathBuf> {
+        self.cache_dir
+            .as_ref()
+            .filter(|dir| !self.private && !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("yt-ejs-account"))
+    }
+
+    fn clear_account_ejs_disk_cache(&self) {
+        if let Some(dir) = self
+            .cache_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("yt-ejs-account"))
+        {
+            self.signed_player_cache.clear(Some(&dir));
+            okp_core::youtube_ejs::EjsBroker::clear_disk_cache(&dir);
+        } else {
+            self.signed_player_cache.clear(None);
+        }
+    }
+
+    fn clear_ejs_brokers(&mut self) {
+        self.public_ejs_broker = None;
+        self.account_ejs_broker = None;
+        self.signed_player_cache.clear(None);
+    }
+
+    fn resolve_ejs_broker(
+        &mut self,
+        executable: &Path,
+        account_scope: bool,
+    ) -> Option<Arc<okp_core::youtube_ejs::EjsBroker>> {
+        if !self.managed_directory_extractor(executable)
+            || self.private
+            || self.external_cookies.is_some()
+            || self.has_session_po_token()
+            || self.installing_managed_tools()
+            || account_scope != self.account_connected
+        {
+            return None;
+        }
+        let deno = self.managed_js_runtime()?;
+        let solver_hash = okp_core::youtube_ejs::EjsBroker::bundled_solver_hash(executable)?;
+        let cache_dir = if account_scope {
+            self.account_ejs_cache_dir()
+        } else {
+            self.public_ejs_cache_dir()
+        };
+        let key = EjsBrokerKey {
+            yt_dlp: executable.to_path_buf(),
+            deno: deno.clone(),
+            solver_hash,
+            cache_dir: cache_dir.clone(),
+            account_scope,
+        };
+        let slot = if account_scope {
+            &mut self.account_ejs_broker
+        } else {
+            &mut self.public_ejs_broker
+        };
+        if let Some(cached) = slot.as_ref() {
+            if cached.key == key {
+                if cached.broker.is_failed() {
+                    self.ejs_failed_until
+                        .insert(key, Instant::now() + EJS_FAILURE_COOLDOWN);
+                    *slot = None;
+                    return None;
+                }
+                return Some(Arc::clone(&cached.broker));
+            }
+            *slot = None;
+        }
+        if self
+            .ejs_failed_until
+            .get(&key)
+            .is_some_and(|until| *until > Instant::now())
+        {
+            return None;
+        }
+        let broker =
+            okp_core::youtube_ejs::EjsBroker::start(executable, &deno, cache_dir.as_deref())?;
+        *slot = Some(CachedEjsBroker {
+            key,
+            broker: Arc::clone(&broker),
+        });
+        Some(broker)
+    }
+
+    fn current_standby_key(&mut self) -> Option<url_resolver::StandbyKey> {
+        if !self.standby_eligible() || self.installing_managed_tools() {
+            return None;
+        }
+        let executable = self
+            .managed
+            .iter()
+            .find(|tool| tool.spec().name == "yt-dlp")
+            .and_then(ManagedTool::installed)?;
+        let broker = self.resolve_ejs_broker(&executable, false);
+        standby_key_for_installed(
+            &self.managed,
+            &executable,
+            self.public_yt_dlp_cache_dir().as_deref(),
+            self.public_deno_cache_dir().as_deref(),
+            self.recovered_at
+                .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE),
+            broker.as_deref(),
+        )
+    }
+
+    fn maybe_replenish_standby(&mut self) {
+        let Some(key) = self.current_standby_key() else {
+            return;
+        };
+        {
+            let mut guard = self
+                .standby
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_mut()
+                .is_some_and(|worker| worker.matches_and_alive(&key))
+            {
+                return;
+            }
+            *guard = None;
+        }
+        self.standby_allowed.store(true, Ordering::Release);
+        if self.warm_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(prev) = self.warm_thread.take() {
+            let _ = prev.join();
+        }
+        let standby = Arc::clone(&self.standby);
+        let allowed = Arc::clone(&self.standby_allowed);
+        let running = Arc::clone(&self.warm_running);
+        let spawned = thread::Builder::new()
+            .name("okp-standby-warm".to_owned())
+            .spawn(move || {
+                store_standby_if_allowed(&key, &standby, &allowed);
+                running.store(false, Ordering::Release);
+            });
+        match spawned {
+            Ok(handle) => self.warm_thread = Some(handle),
+            Err(_) => self.warm_running.store(false, Ordering::Release),
+        }
+    }
+
     /// The managed Deno executable, once installed.
     #[must_use]
     pub fn managed_js_runtime(&self) -> Option<PathBuf> {
@@ -749,22 +1121,71 @@ impl SessionUrlResolver {
         if due.is_empty() || self.update_running.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Installation publishes the files before the first --version exits.
+        // Remember whether we started without a usable pair until the update
+        // worker releases update_running after both warm-ups have returned.
+        self.first_install = self.managed.iter().any(|tool| tool.installed().is_none());
         let running = Arc::clone(&self.update_running);
         let source = Arc::clone(&self.release_source);
         let notify = Arc::clone(&self.notify);
+        let prewarm = self.standby_eligible();
+        if prewarm {
+            self.standby_allowed.store(true, Ordering::Release);
+        } else {
+            self.clear_standby();
+        }
+        let deno_dir = prewarm.then(|| self.public_deno_cache_dir()).flatten();
+        let yt_dlp_cache_dir = prewarm.then(|| self.public_yt_dlp_cache_dir()).flatten();
+        let managed_snapshot = self.managed.clone();
+        let recovery_first = self
+            .recovered_at
+            .is_some_and(|t| t.elapsed() < RECOVERY_HINT_AGE);
+        let standby = Arc::clone(&self.standby);
+        let allowed = Arc::clone(&self.standby_allowed);
         let spawned = thread::Builder::new()
             .name("okp-yt-dlp-update".to_owned())
             .spawn(move || {
                 // A failed check leaves the installed copy (or PATH) in use and
                 // is tried again on the next schedule.
-                for tool in due {
-                    let installed = matches!(
-                        tool.update(source.as_ref(), now),
-                        Ok(managed_tools::UpdateOutcome::Installed { .. })
-                    );
-                    if installed && let Some(executable) = tool.installed() {
-                        managed_tools::warm_up(&executable, Duration::from_secs(120));
+                let source_ref = source.as_ref();
+                let deno_dir_ref = deno_dir.as_deref();
+                thread::scope(|scope| {
+                    for tool in &due {
+                        scope.spawn(move || {
+                            let installed = matches!(
+                                tool.update(source_ref, now),
+                                Ok(managed_tools::UpdateOutcome::Installed { .. })
+                            );
+                            if installed && let Some(executable) = tool.installed() {
+                                if tool.spec().name == "deno" {
+                                    managed_tools::warm_up_deno(
+                                        &executable,
+                                        deno_dir_ref,
+                                        Duration::from_secs(30),
+                                    );
+                                } else {
+                                    managed_tools::warm_up(&executable, Duration::from_secs(120));
+                                }
+                            }
+                        });
                     }
+                });
+                if prewarm
+                    && let Some(yt_dlp_exe) = managed_snapshot
+                        .iter()
+                        .find(|tool| tool.spec().name == "yt-dlp")
+                        .and_then(ManagedTool::installed)
+                    && okp_core::youtube_ejs::EjsBroker::bundled_solver_hash(&yt_dlp_exe).is_none()
+                    && let Some(key) = standby_key_for_installed(
+                        &managed_snapshot,
+                        &yt_dlp_exe,
+                        yt_dlp_cache_dir.as_deref(),
+                        deno_dir.as_deref(),
+                        recovery_first,
+                        None,
+                    )
+                {
+                    store_standby_if_allowed(&key, &standby, &allowed);
                 }
                 running.store(false, Ordering::Release);
                 // An open may be waiting for this install.
@@ -794,31 +1215,29 @@ impl SessionUrlResolver {
         }
     }
 
-    /// True while the managed tools are being installed and at least one of
-    /// them is not there yet: the first install on a fresh profile. A later
-    /// update replaces a working copy in place and is not waited for.
+    /// Wait through the first install and its warm-up. An update that
+    /// started with usable copies never blocks an open.
     #[must_use]
     pub fn installing_managed_tools(&self) -> bool {
-        self.update_running.load(Ordering::Acquire)
-            && self.managed.iter().any(|tool| tool.installed().is_none())
+        self.first_install
+            && !self.managed.is_empty()
+            && self.update_running.load(Ordering::Acquire)
     }
 
     /// True when a page URL can be resolved now or once the first managed
     /// install finishes ([`Self::start_when_ready`]).
     #[must_use]
     pub fn resolver_expected(&self) -> bool {
-        self.discover().is_some() || self.installing_managed_tools()
+        self.installing_managed_tools() || self.discover().is_some()
     }
 
     /// Current Open URL presentation state (tooling hint and availability).
     #[must_use]
     pub fn open_url_state(&self) -> OpenUrlStateView {
-        if self.discover().is_some() {
-            OpenUrlStateView::new(true)
-        } else if self.installing_managed_tools() {
+        if self.installing_managed_tools() {
             OpenUrlStateView::preparing()
         } else {
-            OpenUrlStateView::new(false)
+            OpenUrlStateView::new(self.discover().is_some())
         }
     }
 
@@ -941,6 +1360,7 @@ impl SessionUrlResolver {
     fn prefetch_candidate<'a>(&self, url: Option<&'a str>) -> Option<&'a str> {
         url.map(str::trim).filter(|url| {
             !self.private
+                && !self.installing_managed_tools()
                 && !self.account_open(url)
                 && youtube_access::can_prefetch_video(url)
                 && !self.resolution_blocks_prefetch(url)
@@ -968,7 +1388,7 @@ impl SessionUrlResolver {
                 .contains("/live/");
         let guest_replied = Arc::new(AtomicBool::new(false));
         let confirmed = Arc::new(AtomicBool::new(false));
-        let material = self.worker_material(
+        let material = self.worker_material_with_priority(
             &executable,
             AccessMaterial {
                 guest_visionos_replied: Some(Arc::clone(&guest_replied)),
@@ -976,6 +1396,7 @@ impl SessionUrlResolver {
                 po_token,
                 ..AccessMaterial::default()
             },
+            dialog,
         );
         let timeout = Duration::from_millis(self.config.timeout_ms.max(1));
         let control = Arc::new(ResolveControl::new());
@@ -1248,6 +1669,10 @@ impl SessionUrlResolver {
         }
         let saved_carried = self.carried_race.take();
         self.cancel_active();
+        self.binary_warm_allowed.store(false, Ordering::Release);
+        if self.warm_running.load(Ordering::Acquire) {
+            self.standby_allowed.store(false, Ordering::Release);
+        }
         okp_core::open_trace::begin(&format!("open request {request_id}"));
         let format = self.select_format_for(&original_url);
         let video_id = youtube_access::youtube_video_id(&original_url);
@@ -1407,6 +1832,10 @@ impl SessionUrlResolver {
         let first_step = retry
             .as_ref()
             .map_or(AccessStep::Default, |hint| hint.start);
+        let guest_visionos_replied = retry
+            .as_ref()
+            .is_some_and(|hint| hint.account_epoch.is_none() && !hint.fresh)
+            .then(|| Arc::new(AtomicBool::new(true)));
         let guest = if !self.allow_guest()
             || job.video_id.is_none()
             || kept.is_some()
@@ -1423,11 +1852,15 @@ impl SessionUrlResolver {
             first_step,
             AccessMaterial {
                 po_token,
+                guest_visionos_replied,
                 ..AccessMaterial::default()
             },
-            kept,
-            prefetch,
-            guest,
+            SpawnExtras {
+                kept,
+                prefetch,
+                guest,
+                direct_signed: None,
+            },
         );
     }
 
@@ -1505,7 +1938,7 @@ impl SessionUrlResolver {
     }
 
     fn spawn(&mut self, job: Job, start: AccessStep, material: AccessMaterial) {
-        self.spawn_with(job, start, material, None, None, None);
+        self.spawn_with(job, start, material, SpawnExtras::default());
     }
 
     /// Limit first-attempt Deno to the current managed directory release.
@@ -1523,7 +1956,16 @@ impl SessionUrlResolver {
             })
     }
 
-    fn worker_material(&self, executable: &Path, material: AccessMaterial) -> AccessMaterial {
+    fn worker_material(&mut self, executable: &Path, material: AccessMaterial) -> AccessMaterial {
+        self.worker_material_with_priority(executable, material, true)
+    }
+
+    fn worker_material_with_priority(
+        &mut self,
+        executable: &Path,
+        material: AccessMaterial,
+        is_foreground: bool,
+    ) -> AccessMaterial {
         let external_cookies =
             if self.private || self.account_connected || material.cookies.is_some() {
                 None
@@ -1542,7 +1984,51 @@ impl SessionUrlResolver {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("ytdl-format"));
         let direct_vod_open = managed && public && default_format;
-        let capture_probe = direct_vod_open && material.stream_check.is_none();
+        let public_standby_safe =
+            direct_vod_open && !self.account_connected && !self.has_session_po_token();
+        let account_ejs_safe = managed
+            && !self.private
+            && self.account_connected
+            && external_cookies.is_none()
+            && material.po_token.is_none()
+            && !self.has_session_po_token()
+            && default_format
+            && material
+                .cookies
+                .as_ref()
+                .is_some_and(|cookies| !cookies.is_empty());
+        let broker = if public_standby_safe {
+            self.resolve_ejs_broker(executable, false)
+        } else if account_ejs_safe {
+            self.resolve_ejs_broker(executable, true)
+        } else {
+            None
+        };
+        let (js_runtime, extra_env) = if let Some(broker) = broker {
+            let allow_disk_write = (public_standby_safe && self.public_ejs_cache_dir().is_some())
+                || (account_ejs_safe && self.account_ejs_cache_dir().is_some());
+            (
+                youtube_access::js_runtime_args(broker.shim_path()),
+                broker.env_vars(allow_disk_write, is_foreground),
+            )
+        } else {
+            (
+                self.managed_js_runtime()
+                    .map(|deno| youtube_access::js_runtime_args(&deno))
+                    .unwrap_or_default(),
+                Vec::new(),
+            )
+        };
+        let capture_public_probe = direct_vod_open && material.stream_check.is_none();
+        let capture_isolated_probe = managed
+            && !self.private
+            && self.account_connected
+            && material
+                .cookies
+                .as_ref()
+                .is_some_and(|cookies| !cookies.is_empty())
+            && default_format
+            && material.stream_check.is_none();
         AccessMaterial {
             cookie_dir: self.cookie_dir.clone(),
             external_cookies,
@@ -1558,18 +2044,21 @@ impl SessionUrlResolver {
                 .as_ref()
                 .filter(|dir| managed && public && !dir.as_os_str().is_empty())
                 .map(|dir| dir.join("yt-dlp")),
+            js_cache_dir: public_standby_safe
+                .then(|| self.public_deno_cache_dir())
+                .flatten(),
+            standby: (public_standby_safe && is_foreground).then(|| Arc::clone(&self.standby)),
             stream_check: material.stream_check.or_else(|| {
-                (!capture_probe).then_some(if public {
+                (!(capture_public_probe || capture_isolated_probe)).then_some(if public {
                     youtube_access::probe_public_vod_for_open
                 } else {
                     youtube_access::probe_stream_for_open
                 })
             }),
-            capture_public_vod_probe: capture_probe,
-            js_runtime: self
-                .managed_js_runtime()
-                .map(|deno| youtube_access::js_runtime_args(&deno))
-                .unwrap_or_default(),
+            capture_public_vod_probe: capture_public_probe,
+            capture_isolated_vod_probe: capture_isolated_probe,
+            js_runtime,
+            extra_env,
             ..material
         }
     }
@@ -1582,10 +2071,14 @@ impl SessionUrlResolver {
         job: Job,
         start: AccessStep,
         material: AccessMaterial,
-        kept: Option<ResolvedUrlStream>,
-        prefetch: Option<Prefetch>,
-        guest: Option<ResolveGuest>,
+        extras: SpawnExtras,
     ) {
+        let SpawnExtras {
+            kept,
+            prefetch,
+            guest,
+            direct_signed,
+        } = extras;
         if let Some(stream) = kept {
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
@@ -1689,6 +2182,62 @@ impl SessionUrlResolver {
                         }
                         attempt = worker_job.tried.len();
                     }
+                    let mut reported_signed_in = false;
+                    if let Some(direct) = direct_signed {
+                        attempt += 1;
+                        report(AccessStep::SignedIn, attempt);
+                        reported_signed_in = true;
+                        match direct.player.resolve_vod(
+                            &worker_job.original_url,
+                            &direct.cookies,
+                            &direct.broker,
+                            &direct.cache,
+                            direct.cache_dir.as_deref(),
+                            &worker_control,
+                        ) {
+                            DirectSignedOutcome::Resolved {
+                                stream,
+                                probed_tracks,
+                            } => {
+                                okp_core::open_trace::mark("direct signed ready");
+                                break 'resolve RecoveryOutcome {
+                                    result: Ok(*stream),
+                                    tried: vec![AccessStep::SignedIn],
+                                    rotated_cookies: Vec::new(),
+                                    recovered_hd: false,
+                                    probed_tracks: probed_tracks.map(|b| *b),
+                                };
+                            }
+                            DirectSignedOutcome::LoginRequired(detail) => {
+                                okp_core::open_trace::mark("direct signed refused");
+                                break 'resolve RecoveryOutcome {
+                                    result: Err(UrlResolveError::BotWall {
+                                        detail,
+                                        tried: vec![AccessStep::SignedIn],
+                                        sign_in: SignInOffer::Unavailable,
+                                    }),
+                                    tried: vec![AccessStep::SignedIn],
+                                    rotated_cookies: Vec::new(),
+                                    recovered_hd: false,
+                                    probed_tracks: None,
+                                };
+                            }
+                            DirectSignedOutcome::Cancelled => {
+                                break 'resolve RecoveryOutcome {
+                                    result: Err(UrlResolveError::Cancelled),
+                                    tried: Vec::new(),
+                                    rotated_cookies: Vec::new(),
+                                    recovered_hd: false,
+                                    probed_tracks: None,
+                                };
+                            }
+                            DirectSignedOutcome::FallbackToYtDlp(reason) => {
+                                okp_core::open_trace::mark(&format!(
+                                    "direct signed fallback reason={reason}"
+                                ));
+                            }
+                        }
+                    }
                     youtube_access::resolve_with_recovery(
                         &worker_job.executable,
                         &worker_job.original_url,
@@ -1698,6 +2247,10 @@ impl SessionUrlResolver {
                         start,
                         &material,
                         |access| {
+                            if reported_signed_in && access == AccessStep::SignedIn {
+                                reported_signed_in = false;
+                                return;
+                            }
                             attempt += 1;
                             if !guest_started || access != AccessStep::Default {
                                 report(access, attempt);
@@ -2002,13 +2555,22 @@ impl SessionUrlResolver {
             other => {
                 let probed_tracks = (!from_cache && !self.private && !guest_queue && other.is_ok())
                     .then(|| outcome.probed_tracks.take())
-                    .flatten();
-                self.finish_extractor(completion_with_probe(
+                    .flatten()
+                    .filter(|tracks| !signed_in || tracks.is_isolated());
+                let finished_completion = self.finish_extractor(completion_with_probe(
                     generation,
                     &job,
                     other,
                     probed_tracks,
-                ))
+                ));
+                if !signed_in
+                    && finished_completion
+                        .as_ref()
+                        .is_some_and(|completion| completion.outcome.is_err())
+                {
+                    self.maybe_replenish_standby();
+                }
+                finished_completion
             }
         }
     }
@@ -2566,17 +3128,46 @@ impl SessionUrlResolver {
                 web_view,
                 managed_yt_dlp,
             } => {
+                if !web_view {
+                    self.clear_account_ejs_disk_cache();
+                }
                 self.configure_access(*web_view, *managed_yt_dlp);
                 Ok(())
             }
             YoutubeAccessAction::Account { connected } => {
                 // Re-authentication invalidates the previous connection too.
                 self.cancel_account();
+                self.clear_standby();
+                self.clear_ejs_brokers();
+                if !*connected {
+                    self.clear_account_ejs_disk_cache();
+                }
                 self.account_connected = *connected && self.web_view;
+                self.binary_warm_allowed
+                    .store(self.binary_prewarm_eligible(), Ordering::Release);
                 self.carried_race = None;
                 self.clear_recovery_hint();
                 self.cancel_prefetch();
                 self.cancel_queue_prefetch();
+                if self.account_connected
+                    && !self.installing_managed_tools()
+                    && self.binary_prewarm_eligible()
+                    && self.external_cookies.is_none()
+                    && !self.has_session_po_token()
+                    && !self
+                        .managed
+                        .iter()
+                        .any(|tool| tool.check_due(unix_now(), managed_tools::CHECK_INTERVAL))
+                    && let Some(exe) = self
+                        .managed
+                        .iter()
+                        .find(|t| t.spec().name == "yt-dlp")
+                        .and_then(ManagedTool::installed)
+                {
+                    let _ = self.resolve_ejs_broker(&exe, true);
+                } else if !self.account_connected {
+                    self.maybe_replenish_standby();
+                }
                 Ok(())
             }
             YoutubeAccessAction::AccountCookies {
@@ -2687,18 +3278,43 @@ impl SessionUrlResolver {
     }
 
     fn start_signed_in(&mut self, job: Job, cookies: &[WebCookie]) {
-        let account = cookies
+        let account: Vec<WebCookie> = cookies
             .iter()
             .filter(|cookie| youtube_access::is_account_cookie_domain(&cookie.domain))
             .cloned()
             .collect();
         self.account_job = Some(job.clone());
-        self.spawn(
+        let direct_signed = if self.account_connected
+            && !self.private
+            && self.external_cookies.is_none()
+            && !self.has_session_po_token()
+            && job.format == url_resolver::DEFAULT_YTDL_FORMAT
+            && self.managed_directory_extractor(&job.executable)
+            && !self.installing_managed_tools()
+            && youtube_access::is_managed_vod_target(&job.original_url, &job.format)
+            && !account.is_empty()
+        {
+            self.resolve_ejs_broker(&job.executable, true)
+                .map(|broker| DirectSignedTask {
+                    player: Arc::clone(&self.direct_signed_player),
+                    cache: Arc::clone(&self.signed_player_cache),
+                    cache_dir: self.account_ejs_cache_dir(),
+                    broker,
+                    cookies: account.clone(),
+                })
+        } else {
+            None
+        };
+        self.spawn_with(
             job,
             AccessStep::SignedIn,
             AccessMaterial {
                 cookies: Some(account),
                 ..AccessMaterial::default()
+            },
+            SpawnExtras {
+                direct_signed,
+                ..SpawnExtras::default()
             },
         );
     }
@@ -2843,6 +3459,107 @@ thread_local! {
     static LOGGED_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+fn store_standby_if_allowed(
+    key: &url_resolver::StandbyKey,
+    standby: &url_resolver::SharedStandby,
+    allowed: &AtomicBool,
+) {
+    if !allowed.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(worker) = url_resolver::StandbyYtDlp::spawn(key.clone()) else {
+        return;
+    };
+    let mut guard = standby
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if allowed.load(Ordering::Acquire) {
+        *guard = Some(worker);
+    } else {
+        drop(worker);
+    }
+}
+
+fn standby_key_for_installed(
+    managed: &[ManagedTool],
+    executable: &Path,
+    yt_dlp_cache_dir: Option<&Path>,
+    deno_cache_dir: Option<&Path>,
+    recovery_first: bool,
+    ejs_broker: Option<&okp_core::youtube_ejs::EjsBroker>,
+) -> Option<url_resolver::StandbyKey> {
+    let is_zip_dir = managed.iter().any(|tool| {
+        tool.spec().name == "yt-dlp"
+            && matches!(
+                tool.spec().packaging,
+                managed_tools::Packaging::ZipDir { .. }
+            )
+            && tool.installed().as_deref() == Some(executable)
+    });
+    if !is_zip_dir {
+        return None;
+    }
+    let (js_runtime, extra_env) = if let Some(broker) = ejs_broker {
+        (
+            youtube_access::js_runtime_args(broker.shim_path()),
+            broker.env_vars(yt_dlp_cache_dir.is_some(), true),
+        )
+    } else {
+        let deno = managed
+            .iter()
+            .find(|tool| tool.spec().name == "deno")
+            .and_then(ManagedTool::installed)?;
+        (youtube_access::js_runtime_args(&deno), Vec::new())
+    };
+    Some(youtube_access::public_vod_standby_key(
+        executable,
+        url_resolver::DEFAULT_YTDL_FORMAT,
+        yt_dlp_cache_dir,
+        deno_cache_dir,
+        &js_runtime,
+        &extra_env,
+        recovery_first,
+    ))
+}
+
+fn warm_tools_and_standby(
+    tools: &[(bool, PathBuf)],
+    deno_dir: Option<&Path>,
+    standby_key: Option<&url_resolver::StandbyKey>,
+    standby: &url_resolver::SharedStandby,
+    standby_allowed: &AtomicBool,
+    binary_allowed: &AtomicBool,
+) {
+    if !binary_allowed.load(Ordering::Acquire) || !standby_allowed.load(Ordering::Acquire) {
+        return;
+    }
+    thread::scope(|scope| {
+        for (is_deno, exe) in tools {
+            scope.spawn(move || {
+                if !binary_allowed.load(Ordering::Acquire)
+                    || !standby_allowed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if *is_deno {
+                    if let Some(dir) = deno_dir {
+                        managed_tools::warm_up_deno(exe, Some(dir), Duration::from_secs(30));
+                    }
+                } else if standby_key.is_none() {
+                    managed_tools::warm_up(exe, Duration::from_secs(30));
+                }
+            });
+        }
+        if let Some(key) = standby_key {
+            scope.spawn(move || {
+                if standby_allowed.load(Ordering::Acquire) {
+                    store_standby_if_allowed(key, standby, standby_allowed);
+                }
+            });
+        }
+    });
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2853,6 +3570,8 @@ impl Drop for SessionUrlResolver {
     fn drop(&mut self) {
         self.cancel();
         self.cancel_queue_prefetch();
+        self.clear_ejs_brokers();
+        self.clear_standby();
     }
 }
 
@@ -4462,5 +5181,1487 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             assert!(Instant::now() < deadline, "resolve did not complete");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn worker_material_scopes_js_cache_dir_and_standby_away_from_private_cookies_and_connected_account()
+     {
+        let root = okp_test_fixtures::unique_temp_dir("okp-worker-js-cache");
+        let cache_root = root.path().join("cache");
+        let tool = ManagedTool::new(
+            root.path(),
+            ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(),
+        );
+        let exe = tool.executable_path();
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_cache_dir(Some(cache_root.clone()));
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![tool];
+
+        let public_material = resolver.worker_material(&exe, AccessMaterial::default());
+        assert_eq!(
+            public_material.js_cache_dir.as_deref(),
+            Some(cache_root.join("deno").as_path())
+        );
+        assert_eq!(
+            public_material.cache_dir.as_deref(),
+            Some(cache_root.join("yt-dlp").as_path())
+        );
+        assert!(public_material.standby.is_some());
+        assert!(!public_material.no_cache);
+
+        let with_cookies = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                cookies: Some(vec![youtube_access::WebCookie {
+                    name: "SID".to_owned(),
+                    value: "secret".to_owned(),
+                    domain: ".youtube.com".to_owned(),
+                    path: "/".to_owned(),
+                    secure: true,
+                    http_only: true,
+                    expires: None,
+                }]),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(with_cookies.js_cache_dir.is_none());
+        assert!(with_cookies.cache_dir.is_none());
+        assert!(with_cookies.standby.is_none());
+        assert!(with_cookies.no_cache);
+
+        let with_po = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                po_token: Some(youtube_access::PoToken {
+                    video_id: "fixture0001".to_owned(),
+                    visitor_data: None,
+                    content_token: "tok".to_owned(),
+                    session_token: None,
+                }),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(with_po.js_cache_dir.is_none());
+        assert!(with_po.standby.is_none());
+        assert!(with_po.no_cache);
+
+        resolver.set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+        let with_external = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(with_external.js_cache_dir.is_none());
+        assert!(with_external.cache_dir.is_none());
+        assert!(with_external.standby.is_none());
+        assert!(with_external.no_cache);
+        resolver.set_external_cookies(None);
+
+        assert!(resolver.set_session_po_token(
+            Some(SessionPoToken {
+                content_token: "Mn0Abc-_=".to_owned(),
+                visitor_data: None,
+            }),
+            Duration::from_secs(60),
+        ));
+        let with_session_po = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(with_session_po.js_cache_dir.is_none());
+        assert!(with_session_po.standby.is_none());
+        assert!(resolver.set_session_po_token(None, Duration::ZERO));
+
+        resolver.configure_access(true, false);
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        let tool2 = ManagedTool::new(
+            root.path(),
+            ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(),
+        );
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![tool2];
+        let with_account = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(with_account.js_cache_dir.is_none());
+        assert!(with_account.standby.is_none());
+        assert!(!with_account.capture_isolated_vod_probe);
+        let with_account_cookies = resolver.worker_material(
+            &exe,
+            AccessMaterial {
+                cookies: Some(vec![youtube_access::WebCookie {
+                    name: "SID".to_owned(),
+                    value: "secret".to_owned(),
+                    domain: ".youtube.com".to_owned(),
+                    path: "/".to_owned(),
+                    secure: true,
+                    http_only: true,
+                    expires: None,
+                }]),
+                ..AccessMaterial::default()
+            },
+        );
+        assert!(with_account_cookies.capture_isolated_vod_probe);
+        assert!(!with_account_cookies.capture_public_vod_probe);
+        assert!(with_account_cookies.js_cache_dir.is_none());
+        assert!(with_account_cookies.standby.is_none());
+        assert!(with_account_cookies.no_cache);
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: false })
+            .unwrap();
+
+        resolver.set_private(true);
+        let private_material = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(private_material.js_cache_dir.is_none());
+        assert!(private_material.standby.is_none());
+        assert!(private_material.no_cache);
+
+        resolver.set_private(false);
+        resolver
+            .mpv_options
+            .push(("ytdl-format".to_owned(), "best".to_owned()));
+        let custom_fmt = resolver.worker_material(&exe, AccessMaterial::default());
+        assert!(custom_fmt.standby.is_none());
+    }
+
+    #[test]
+    fn configure_access_prewarms_ready_managed_tools_and_standby_only_when_allowed() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-prewarm-ready");
+        let data_dir = root.path().join("data");
+        let cache_dir = root.path().join("cache");
+        let yt_log = root.path().join("yt.log");
+        let deno_log = root.path().join("deno.log");
+        let batch_log = root.path().join("batch.log");
+
+        let host_yt = ToolSpec::yt_dlp().unwrap();
+        let host_yt_is_zip_dir =
+            matches!(host_yt.packaging, managed_tools::Packaging::ZipDir { .. });
+        let host_deno = ToolSpec::deno().unwrap();
+        let yt_tool = ManagedTool::new(&data_dir, host_yt);
+        let deno_tool = ManagedTool::new(&data_dir, host_deno);
+        let now = unix_now();
+        for (spec, tool, body) in [
+            (
+                host_yt.packaging,
+                &yt_tool,
+                format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", yt_log.display()),
+            ),
+            (
+                ToolSpec::deno().unwrap().packaging,
+                &deno_tool,
+                format!(
+                    "#!/bin/sh\necho \"DENO_DIR=${{DENO_DIR:-}} $*\" >> '{}'\nexit 0\n",
+                    deno_log.display()
+                ),
+            ),
+        ] {
+            let exe = tool.executable_path();
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, body).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let state_dir = match spec {
+                managed_tools::Packaging::ZipDir { .. } => exe.parent().unwrap().parent().unwrap(),
+                _ => exe.parent().unwrap(),
+            };
+            fs::write(
+                state_dir.join("state.json"),
+                format!("{{\"checked_at\":{now}}}"),
+            )
+            .unwrap();
+        }
+
+        // Disabled by default -> ready tools are not prewarmed.
+        let mut disabled = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        disabled.set_data_dir(Some(data_dir.clone()));
+        disabled.set_cache_dir(Some(cache_dir.clone()));
+        disabled.configure_access(false, true);
+        disabled.wait_for_managed_warm();
+        assert!(!yt_log.exists());
+        assert!(!deno_log.exists());
+
+        // Private session -> never prewarms or touches persistent DENO_DIR.
+        let mut priv_res = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        priv_res.set_prewarm_managed_tools(true);
+        priv_res.set_private(true);
+        priv_res.set_data_dir(Some(data_dir.clone()));
+        priv_res.set_cache_dir(Some(cache_dir.clone()));
+        priv_res.configure_access(false, true);
+        priv_res.wait_for_managed_warm();
+        assert!(!yt_log.exists());
+        assert!(!deno_log.exists());
+
+        // Public + prewarm enabled -> warms ready tools even when !check_due.
+        let mut enabled = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        enabled.set_prewarm_managed_tools(true);
+        enabled.set_data_dir(Some(data_dir.clone()));
+        enabled.set_cache_dir(Some(cache_dir.clone()));
+        enabled.configure_access(false, true);
+        enabled.wait_for_managed_warm();
+        let deno_ran = fs::read_to_string(&deno_log).unwrap_or_default();
+        if host_yt_is_zip_dir {
+            assert!(enabled.standby.lock().unwrap().is_some());
+            let yt_ran = wait_for(|| {
+                let text = fs::read_to_string(&yt_log).unwrap_or_default();
+                (!text.is_empty()).then_some(text)
+            });
+            assert!(yt_ran.contains("--batch-file -"), "{yt_ran}");
+            enabled.clear_standby();
+        } else {
+            let yt_ran = fs::read_to_string(&yt_log).unwrap_or_default();
+            assert!(yt_ran.contains("--version"), "{yt_ran}");
+        }
+        assert!(deno_ran.contains("--cached-only"), "{deno_ran}");
+        assert!(
+            deno_ran.contains(&format!("DENO_DIR={}", cache_dir.join("deno").display())),
+            "{deno_ran}"
+        );
+
+        // Managed ZipDir replenishes standby, serves an open without respawning,
+        // and drops standby on set_private(true).
+        let mac_yt = ManagedTool::new(&data_dir, ToolSpec::yt_dlp_for("macos", "aarch64").unwrap());
+        let mac_exe = mac_yt.executable_path();
+        fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+        let batch_script = format!(
+            r#"#!/bin/sh
+echo "SPAWN $*" >> '{log}'
+while IFS= read -r line; do
+  printf '{{"title":"Standby","duration":15,"height":1080,"url":"http://127.0.0.1:9/v.mp4"}}\n'
+  exit 0
+done
+"#,
+            log = batch_log.display()
+        );
+        fs::write(&mac_exe, batch_script).unwrap();
+        fs::set_permissions(&mac_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        enabled.config.managed_executable = Some(mac_exe.clone());
+        enabled.managed = vec![mac_yt, deno_tool];
+        enabled.maybe_replenish_standby();
+        enabled.wait_for_managed_warm();
+        assert!(enabled.standby.lock().unwrap().is_some());
+
+        enabled.start(
+            mac_exe,
+            "https://www.youtube.com/watch?v=fixture9999".to_owned(),
+            None,
+            1,
+        );
+        let completed = wait_for(|| enabled.poll());
+        assert_eq!(completed.outcome.unwrap().title.as_deref(), Some("Standby"));
+        let spawns = fs::read_to_string(&batch_log).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "standby worker must handle open without spawning a second process: {spawns}"
+        );
+        assert!(spawns.contains("--batch-file -"), "{spawns}");
+
+        enabled.current_file_loaded();
+        enabled.wait_for_managed_warm();
+        assert!(enabled.standby.lock().unwrap().is_some());
+        enabled.set_private(true);
+        assert!(enabled.standby.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn connected_account_clears_standby_and_never_routes_through_standby_or_guest() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-account-no-standby");
+        let data_dir = root.path().join("data");
+        let cache_dir = root.path().join("cache");
+        let calls_log = root.path().join("calls.log");
+
+        let yt_tool =
+            ManagedTool::new(&data_dir, ToolSpec::yt_dlp_for("macos", "aarch64").unwrap());
+        let deno_tool = ManagedTool::new(&data_dir, ToolSpec::deno().unwrap());
+        let exe = yt_tool.executable_path();
+        let deno_exe = deno_tool.executable_path();
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
+        fs::write(&deno_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *"--batch-file -"*)
+    sleep 30
+    exit 0
+    ;;
+  *"--no-cache-dir"*"--cookies"*)
+    printf '{{"title":"Account OK","duration":40,"url":"http://127.0.0.1:9/acct.mp4"}}\n'
+    ;;
+  *)
+    printf '{{"title":"Unexpected Non-Account","duration":40,"url":"http://127.0.0.1:9/bad.mp4"}}\n'
+    ;;
+esac
+"#,
+                log = calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_prewarm_managed_tools(true);
+        resolver.set_data_dir(Some(data_dir));
+        resolver.set_cache_dir(Some(cache_dir.clone()));
+        resolver.set_cookie_dir(root.path().join("cookies"));
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        let guest_called = Arc::new(AtomicBool::new(false));
+        let guest_flag = Arc::clone(&guest_called);
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| {
+            guest_flag.store(true, Ordering::Release);
+            None
+        }));
+
+        // Populate public standby while disconnected.
+        resolver.maybe_replenish_standby();
+        resolver.wait_for_managed_warm();
+        assert!(resolver.standby.lock().unwrap().is_some());
+
+        // Connecting account must tear down standby immediately and keep it empty.
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        assert!(resolver.standby.lock().unwrap().is_none());
+        resolver.maybe_replenish_standby();
+        resolver.wait_for_managed_warm();
+        assert!(resolver.standby.lock().unwrap().is_none());
+
+        let generation = ask_account(&mut resolver, &exe, 77);
+        answer_account(&mut resolver, generation);
+        let done = wait_for(|| resolver.poll());
+        assert!(done.signed_in);
+        assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Account OK"));
+        assert!(!guest_called.load(Ordering::Acquire));
+
+        resolver.current_file_loaded();
+        resolver.wait_for_managed_warm();
+        assert!(resolver.standby.lock().unwrap().is_none());
+
+        let logged = fs::read_to_string(&calls_log).unwrap();
+        let non_standby: Vec<_> = logged
+            .lines()
+            .filter(|line| !line.contains("--batch-file -"))
+            .collect();
+        assert_eq!(non_standby.len(), 1, "{logged}");
+        assert!(non_standby[0].contains("--no-cache-dir"), "{logged}");
+        assert!(!non_standby[0].contains("--cache-dir"), "{logged}");
+        assert!(!cache_dir.join("yt-dlp").exists());
+        assert!(!cache_dir.join("deno").exists());
+    }
+
+    #[test]
+    fn cancelling_standby_open_aborts_immediately_without_leaking_process() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-standby-cancel");
+        let data_dir = root.path().join("data");
+        let cache_dir = root.path().join("cache");
+        let pid_file = root.path().join("standby.pid");
+        let state_file = root.path().join("standby.state");
+
+        let yt_tool =
+            ManagedTool::new(&data_dir, ToolSpec::yt_dlp_for("macos", "aarch64").unwrap());
+        let deno_tool = ManagedTool::new(&data_dir, ToolSpec::deno().unwrap());
+        let exe = yt_tool.executable_path();
+        let deno_exe = deno_tool.executable_path();
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
+        fs::write(&deno_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+echo $$ > '{pid}'
+IFS= read -r _url || exit 1
+echo sleeping > '{state}'
+sleep 30
+"#,
+                pid = pid_file.display(),
+                state = state_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_prewarm_managed_tools(true);
+        resolver.set_data_dir(Some(data_dir));
+        resolver.set_cache_dir(Some(cache_dir));
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        resolver.maybe_replenish_standby();
+        resolver.wait_for_managed_warm();
+        assert!(resolver.standby.lock().unwrap().is_some());
+
+        resolver.start(
+            exe,
+            "https://www.youtube.com/watch?v=fixture9999".to_owned(),
+            None,
+            88,
+        );
+        wait_for(|| {
+            fs::read_to_string(&state_file)
+                .ok()
+                .filter(|s| s.contains("sleeping"))
+        });
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let started = Instant::now();
+        resolver.cancel();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: kill(pid, 0) checks whether the cancelled standby child exited.
+            if unsafe { libc::kill(pid, 0) != 0 } {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled standby process {pid} survived > 2s"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(resolver.poll().is_none());
+    }
+
+    #[test]
+    fn connected_account_warms_managed_binaries_without_spawning_standby_or_shared_deno_cache() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-account-bin-warm");
+        let data_dir = root.path().join("data");
+        let cache_dir = root.path().join("cache");
+        let yt_log = root.path().join("yt.log");
+        let deno_log = root.path().join("deno.log");
+
+        let host_yt = ToolSpec::yt_dlp().unwrap();
+        let host_deno = ToolSpec::deno().unwrap();
+        let yt_tool = ManagedTool::new(&data_dir, host_yt);
+        let deno_tool = ManagedTool::new(&data_dir, host_deno);
+        let now = unix_now();
+        for (spec, tool, body) in [
+            (
+                host_yt.packaging,
+                &yt_tool,
+                format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n", yt_log.display()),
+            ),
+            (
+                host_deno.packaging,
+                &deno_tool,
+                format!(
+                    "#!/bin/sh\necho \"DENO_DIR=${{DENO_DIR:-}} $*\" >> '{}'\nexit 0\n",
+                    deno_log.display()
+                ),
+            ),
+        ] {
+            let exe = tool.executable_path();
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, body).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let state_dir = match spec {
+                managed_tools::Packaging::ZipDir { .. } => exe.parent().unwrap().parent().unwrap(),
+                _ => exe.parent().unwrap(),
+            };
+            fs::write(
+                state_dir.join("state.json"),
+                format!("{{\"checked_at\":{now}}}"),
+            )
+            .unwrap();
+        }
+
+        // Case 1: Account connected before configure_access -> no standby, no shared DENO_DIR,
+        // and no contending `--version` warmups for already-installed tools.
+        let mut connected_first = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        connected_first.set_prewarm_managed_tools(true);
+        connected_first.set_data_dir(Some(data_dir.clone()));
+        connected_first.set_cache_dir(Some(cache_dir.clone()));
+        connected_first.configure_access(true, false);
+        connected_first
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        connected_first.configure_access(true, true);
+        connected_first.wait_for_managed_warm();
+
+        assert!(connected_first.standby.lock().unwrap().is_none());
+        assert!(
+            !yt_log.exists(),
+            "must not spawn contending --version or standby when account is connected"
+        );
+        assert!(
+            !deno_log.exists(),
+            "must not warm deno when account is connected"
+        );
+        assert!(!cache_dir.join("deno").exists());
+
+        // Case 2: Configure first, then Account { connected: true } arrives -> no surviving standby.
+        let mut configure_first = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        configure_first.set_prewarm_managed_tools(true);
+        configure_first.set_data_dir(Some(data_dir));
+        configure_first.set_cache_dir(Some(cache_dir.clone()));
+        configure_first.configure_access(true, true);
+        configure_first
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        configure_first.wait_for_managed_warm();
+        assert!(configure_first.standby.lock().unwrap().is_none());
+        let final_deno_log = fs::read_to_string(&deno_log).unwrap_or_default();
+        let _ = cache_dir;
+        assert!(
+            !final_deno_log.contains("--version"),
+            "connected-account open must not contend with --version warmups: {final_deno_log}"
+        );
+    }
+
+    fn setup_managed_ejs_fixture(
+        root: &Path,
+        lib_js: &str,
+        core_js: &str,
+        worker_log: Option<&Path>,
+        deno_calls_log: Option<&Path>,
+        fail_deno: bool,
+    ) -> (ManagedTool, ManagedTool, PathBuf, PathBuf) {
+        let data_dir = root.join("data");
+        let yt_tool =
+            ManagedTool::new(&data_dir, ToolSpec::yt_dlp_for("macos", "aarch64").unwrap());
+        let deno_tool = ManagedTool::new(&data_dir, ToolSpec::deno().unwrap());
+        let yt_exe = yt_tool.executable_path();
+        let deno_exe = deno_tool.executable_path();
+        let solver_dir = yt_exe
+            .parent()
+            .unwrap()
+            .join("_internal/yt_dlp_ejs/yt/solver");
+        fs::create_dir_all(&solver_dir).unwrap();
+        fs::create_dir_all(deno_exe.parent().unwrap()).unwrap();
+        fs::write(solver_dir.join("lib.min.js"), lib_js).unwrap();
+        fs::write(solver_dir.join("core.min.js"), core_js).unwrap();
+        fs::write(
+            &yt_exe,
+            "#!/bin/sh\nprintf '{\"title\":\"EJS\",\"duration\":15,\"height\":1080,\"url\":\"http://127.0.0.1:9/v.mp4\"}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&yt_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let worker_py = root.join("fake-worker.py");
+        let wlog_str = worker_log
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let worker_py_body = format!(
+            r#"import json, re, sys, time
+txt = open(sys.argv[1], encoding="utf-8").read()
+nonce = re.search(r'const NONCE = "([^"]+)"', txt).group(1)
+wlog = {wlog:?}
+def log(msg):
+    if wlog:
+        with open(wlog, "a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+def send(rid, obj):
+    print(f"OKP_EJS_FRAME:{{nonce}}:{{rid}}:" + json.dumps(obj), flush=True)
+send(0, {{"ok": True, "ready": True}})
+for ln in sys.stdin:
+    ln = ln.strip()
+    if not ln:
+        continue
+    m = json.loads(ln)
+    rid = m.get("id", 0)
+    player = m.get("player", "")
+    if player == "HANG_FOREVER":
+        log("GOT_HANG")
+        time.sleep(60)
+        continue
+    log("SOLVE:" + player)
+    res = {{
+        "type": "result",
+        "responses": [
+            {{"type": "result", "data": {{c: "PRE:" + c for c in req.get("challenges", [])}}}}
+            for req in m.get("requests", [])
+        ],
+        "preprocessed_player": "PRE:" + player,
+    }}
+    send(rid, {{"ok": True, "result": res}})
+"#,
+            wlog = wlog_str
+        );
+        fs::write(&worker_py, worker_py_body).unwrap();
+
+        let dlog_str = deno_calls_log
+            .map(|p| format!("printf '%s\\n' \"$*\" >> '{}'\n", p.display()))
+            .unwrap_or_default();
+        let run_action = if fail_deno {
+            "exit 1".to_owned()
+        } else {
+            format!(
+                r#"if [ "$1" = "run" ]; then
+  for a in "$@"; do last="$a"; done
+  if [ -f "$last" ] && grep -q "_okpWorkerMain" "$last"; then
+    exec python3 '{}' "$last"
+  fi
+fi
+IN_LEN=$(wc -c | tr -d '[:space:]')
+printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
+                worker_py.display()
+            )
+        };
+        fs::write(
+            &deno_exe,
+            format!(
+                "#!/bin/sh\n{dlog}if [ \"$1\" = \"--version\" ]; then\n  echo \"deno 2.0.0-test\"\n  exit 0\nfi\n{run_action}\n",
+                dlog = dlog_str,
+                run_action = run_action
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&deno_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let now = unix_now();
+        for (spec, tool) in [
+            (ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(), &yt_tool),
+            (ToolSpec::deno().unwrap(), &deno_tool),
+        ] {
+            let exe = tool.executable_path();
+            let state_dir = match spec.packaging {
+                managed_tools::Packaging::ZipDir { .. } => exe.parent().unwrap().parent().unwrap(),
+                _ => exe.parent().unwrap(),
+            };
+            fs::write(
+                state_dir.join("state.json"),
+                format!("{{\"checked_at\":{now}}}"),
+            )
+            .unwrap();
+        }
+        (yt_tool, deno_tool, yt_exe, deno_exe)
+    }
+
+    fn env_val<'a>(env: &'a [(String, std::ffi::OsString)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| v.to_str())
+    }
+
+    #[test]
+    fn ejs_broker_f4_update_and_standby_compatibility_and_f9_priority() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ejs-sess-f4");
+        let cache_dir = root.path().join("cache");
+        let lib_v1 = "const lib = { helper: (x) => x };\n";
+        let core_v1 = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_v1, core_v1, None, None, false);
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_prewarm_managed_tools(true);
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_cache_dir(Some(cache_dir));
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+
+        let fg = resolver.worker_material(&exe, AccessMaterial::default());
+        assert_eq!(env_val(&fg.extra_env, "OKP_EJS_PRIORITY"), Some("fg"));
+        assert_eq!(env_val(&fg.extra_env, "OKP_EJS_CACHE_WRITE"), Some("1"));
+        assert!(env_val(&fg.extra_env, "OKP_EJS_VER_FILE").is_some());
+        let sock1 = env_val(&fg.extra_env, "OKP_EJS_SOCK").unwrap().to_owned();
+        let shim1 = resolver
+            .public_ejs_broker
+            .as_ref()
+            .unwrap()
+            .broker
+            .shim_path()
+            .to_path_buf();
+        assert_eq!(fg.js_runtime, youtube_access::js_runtime_args(&shim1));
+
+        // StandbyKey must match foreground worker_material identically and never shift dynamically.
+        let standby_key = resolver.current_standby_key().unwrap();
+        let expected_key = youtube_access::public_vod_standby_key(
+            &exe,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            fg.cache_dir.as_deref(),
+            fg.js_cache_dir.as_deref(),
+            &fg.js_runtime,
+            &fg.extra_env,
+            false,
+        );
+        assert_eq!(standby_key, expected_key);
+
+        // Background queue prefetch uses bg priority and never consumes foreground standby.
+        let bg = resolver.worker_material_with_priority(&exe, AccessMaterial::default(), false);
+        assert_eq!(env_val(&bg.extra_env, "OKP_EJS_PRIORITY"), Some("bg"));
+        assert!(bg.standby.is_none());
+
+        // F4: in-place lib.min.js solver update restarts public broker on a new socket.
+        let solver_lib = exe
+            .parent()
+            .unwrap()
+            .join("_internal/yt_dlp_ejs/yt/solver/lib.min.js");
+        fs::write(solver_lib, "const lib = { helper: (x) => 'v2:' + x };\n").unwrap();
+        let fg2 = resolver.worker_material(&exe, AccessMaterial::default());
+        let sock2 = env_val(&fg2.extra_env, "OKP_EJS_SOCK").unwrap();
+        assert_ne!(sock1, sock2);
+    }
+
+    #[test]
+    fn ejs_broker_f5_account_vs_public_isolation_and_exclusions() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ejs-sess-f5");
+        let cache_dir = root.path().join("cache");
+        let lib_js = "const lib = { helper: (x) => x };\n";
+        let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_js, core_js, None, None, false);
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_cache_dir(Some(cache_dir));
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+
+        let pub_mat = resolver.worker_material(&exe, AccessMaterial::default());
+        let pub_sock = env_val(&pub_mat.extra_env, "OKP_EJS_SOCK")
+            .unwrap()
+            .to_owned();
+        assert!(resolver.public_ejs_broker.is_some());
+        assert!(resolver.account_ejs_broker.is_none());
+
+        // Exclusions while public: ad-hoc cookies, per-video PO token, external cookies,
+        // session PO token, custom ytdl-format, non-managed exe, and Private mode.
+        let cookie_mat = AccessMaterial {
+            cookies: Some(vec![youtube_access::WebCookie {
+                name: "SID".to_owned(),
+                value: "secret".to_owned(),
+                domain: ".youtube.com".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                http_only: true,
+                expires: None,
+            }]),
+            ..AccessMaterial::default()
+        };
+        assert!(
+            resolver
+                .worker_material(&exe, cookie_mat.clone())
+                .extra_env
+                .is_empty()
+        );
+        let po_mat = AccessMaterial {
+            po_token: Some(youtube_access::PoToken {
+                video_id: "fixture0001".to_owned(),
+                visitor_data: None,
+                content_token: "tok".to_owned(),
+                session_token: None,
+            }),
+            ..AccessMaterial::default()
+        };
+        assert!(resolver.worker_material(&exe, po_mat).extra_env.is_empty());
+
+        resolver.set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+        assert!(resolver.public_ejs_broker.is_none());
+        assert!(
+            resolver
+                .worker_material(&exe, AccessMaterial::default())
+                .extra_env
+                .is_empty()
+        );
+        resolver.set_external_cookies(None);
+
+        assert!(resolver.set_session_po_token(
+            Some(SessionPoToken {
+                content_token: "Mn0Abc-_=".to_owned(),
+                visitor_data: None,
+            }),
+            Duration::from_secs(60),
+        ));
+        assert!(
+            resolver
+                .worker_material(&exe, AccessMaterial::default())
+                .extra_env
+                .is_empty()
+        );
+        assert!(resolver.set_session_po_token(None, Duration::ZERO));
+
+        assert!(
+            resolver
+                .worker_material(Path::new("yt-dlp"), AccessMaterial::default())
+                .extra_env
+                .is_empty()
+        );
+
+        // Connected account uses an isolated broker with separate socket & dedicated
+        // `<cache>/yt-ejs-account` disk cache (strictly separate from public `yt-ejs`).
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        assert!(resolver.public_ejs_broker.is_none());
+        let acct_mat = resolver.worker_material(&exe, cookie_mat.clone());
+        let acct_sock = env_val(&acct_mat.extra_env, "OKP_EJS_SOCK")
+            .unwrap()
+            .to_owned();
+        assert_ne!(pub_sock, acct_sock);
+        assert_eq!(
+            env_val(&acct_mat.extra_env, "OKP_EJS_CACHE_WRITE"),
+            Some("1")
+        );
+        assert!(resolver.account_ejs_broker.is_some());
+        let acct_cache = resolver
+            .account_ejs_broker
+            .as_ref()
+            .unwrap()
+            .key
+            .cache_dir
+            .clone()
+            .expect("connected account has dedicated isolated cache dir");
+        assert_eq!(acct_cache, root.path().join("cache").join("yt-ejs-account"));
+        fs::create_dir_all(&acct_cache).unwrap();
+        let acct_entry = acct_cache.join("signed-entry.js");
+        fs::write(&acct_entry, "cached").unwrap();
+
+        // Disconnect clears account broker RAM and wipes dedicated account disk cache.
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: false })
+            .unwrap();
+        assert!(resolver.account_ejs_broker.is_none());
+        assert!(
+            !acct_entry.exists(),
+            "disconnect must wipe account EJS cache"
+        );
+
+        // Reconnect, repopulate account cache, and switch to Private -> wipes account cache too.
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        let _ = resolver.worker_material(&exe, cookie_mat.clone());
+        assert!(resolver.account_ejs_broker.is_some());
+        fs::create_dir_all(&acct_cache).unwrap();
+        fs::write(&acct_entry, "cached2").unwrap();
+        resolver.set_private(true);
+        assert!(resolver.account_ejs_broker.is_none());
+        assert!(resolver.public_ejs_broker.is_none());
+        assert!(
+            !acct_entry.exists(),
+            "set_private(true) must wipe account EJS cache"
+        );
+        assert!(
+            resolver
+                .worker_material(&exe, cookie_mat)
+                .extra_env
+                .is_empty()
+        );
+
+        resolver.set_private(false);
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: false })
+            .unwrap();
+        resolver
+            .mpv_options
+            .push(("ytdl-format".to_owned(), "best".to_owned()));
+        assert!(
+            resolver
+                .worker_material(&exe, AccessMaterial::default())
+                .extra_env
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ejs_broker_f3_negative_cache_skips_respawn() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ejs-sess-f3");
+        let calls_log = root.path().join("deno-calls.log");
+        let lib_js = "const lib = { helper: (x) => x };\n";
+        let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_js, core_js, None, Some(&calls_log), true);
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+
+        let first = resolver.resolve_ejs_broker(&exe, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !first.is_failed() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(first.is_failed(), "broker should fail when deno exits 1");
+        drop(first);
+
+        // Next lookup observes failure, stores 5-min cooldown, and clears slot.
+        assert!(resolver.resolve_ejs_broker(&exe, false).is_none());
+        let logged_after_fail = fs::read_to_string(&calls_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+
+        // Subsequent lookup within cooldown must not spawn Deno again.
+        assert!(resolver.resolve_ejs_broker(&exe, false).is_none());
+        let logged_after_cooldown = fs::read_to_string(&calls_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(logged_after_fail, logged_after_cooldown);
+    }
+
+    #[test]
+    fn ejs_broker_f8_f12_launch_and_private_no_network_no_spawn_on_cache_dir() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ejs-sess-f8-f12");
+        let calls_log = root.path().join("deno-calls.log");
+        let cache_dir = root.path().join("cache");
+        let lib_js = "const lib = { helper: (x) => x };\n";
+        let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_js, core_js, None, Some(&calls_log), false);
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_prewarm_managed_tools(true);
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        resolver.set_cache_dir(Some(cache_dir.clone()));
+        assert!(resolver.public_ejs_broker.is_none());
+        assert!(resolver.account_ejs_broker.is_none());
+        assert!(!calls_log.exists(), "set_cache_dir must never spawn broker");
+
+        // Restored Private session never spawns broker or deno on prewarm/replenish.
+        resolver.set_private(true);
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![
+            ManagedTool::new(
+                &root.path().join("data"),
+                ToolSpec::yt_dlp_for("macos", "aarch64").unwrap(),
+            ),
+            ManagedTool::new(&root.path().join("data"), ToolSpec::deno().unwrap()),
+        ];
+        resolver.maybe_replenish_standby();
+        resolver.wait_for_managed_warm();
+        assert!(resolver.public_ejs_broker.is_none());
+        assert!(resolver.account_ejs_broker.is_none());
+        assert!(!calls_log.exists(), "Private launch must never spawn deno");
+
+        // First-install warm-up guard suppresses premature EjsBroker spawn until finished.
+        resolver.set_private(false);
+        resolver.first_install = true;
+        resolver.update_running.store(true, Ordering::Release);
+        assert!(resolver.resolve_ejs_broker(&exe, false).is_none());
+        resolver.update_running.store(false, Ordering::Release);
+        resolver.first_install = false;
+        let _ = cache_dir;
+    }
+
+    #[test]
+    fn ejs_broker_f2_set_private_unblocks_hung_solve_fast() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ejs-sess-f2");
+        let worker_log = root.path().join("worker.log");
+        let lib_js = "const lib = { helper: (x) => x };\n";
+        let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_js, core_js, Some(&worker_log), None, false);
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+
+        let mat = resolver.worker_material(&exe, AccessMaterial::default());
+        let shim = resolver
+            .public_ejs_broker
+            .as_ref()
+            .unwrap()
+            .broker
+            .shim_path()
+            .to_path_buf();
+        let hang_script = format!(
+            "{lib_js}\n{core_js}\nconsole.log(JSON.stringify(jsc.default({{\"type\":\"player\",\"player\":\"HANG_FOREVER\",\"requests\":[{{\"type\":\"n\",\"challenges\":[\"h1\"]}}]}})));\n"
+        );
+        let shim_env = mat.extra_env.clone();
+        let handle = thread::spawn(move || {
+            let mut child = std::process::Command::new(&shim)
+                .args(["run", "--no-prompt", "-"])
+                .envs(shim_env)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(hang_script.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        });
+
+        let got_hang = wait_for(|| {
+            let text = fs::read_to_string(&worker_log).unwrap_or_default();
+            text.contains("GOT_HANG").then_some(true)
+        });
+        assert!(got_hang);
+
+        let drop_start = Instant::now();
+        resolver.set_private(true);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "set_private blocked on hung EjsBroker for {:?}",
+            drop_start.elapsed()
+        );
+        let out = handle.join().unwrap();
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "hung solve thread took too long to finish: {:?}",
+            out
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_logging_yt_dlp_stub(exe: &Path, log_path: &Path) {
+        fs::write(
+            exe,
+            format!(
+                "#!/bin/sh\nprintf 'RUN:%s\\n' \"$*\" >> '{}'\nprintf '{{\"title\":\"FALLBACK\",\"duration\":60,\"height\":1080,\"url\":\"http://127.0.0.1:9/v.mp4\"}}\\n'\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn signed_test_cookies() -> Vec<WebCookie> {
+        vec![
+            WebCookie {
+                name: "LOGIN_INFO".to_owned(),
+                value: "logged".to_owned(),
+                domain: ".youtube.com".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                http_only: true,
+                expires: None,
+            },
+            WebCookie {
+                name: "SAPISID".to_owned(),
+                value: "session_sap".to_owned(),
+                domain: ".youtube.com".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                http_only: false,
+                expires: None,
+            },
+        ]
+    }
+
+    #[cfg(unix)]
+    fn read_loopback_http(stream: &mut std::net::TcpStream) -> (String, String, String) {
+        use std::io::{BufRead, BufReader, Read};
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        assert_ne!(reader.read_line(&mut first).unwrap(), 0);
+        let mut headers = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut ln = String::new();
+            assert_ne!(reader.read_line(&mut ln).unwrap(), 0);
+            if ln == "\r\n" || ln == "\n" {
+                break;
+            }
+            if let Some((k, v)) = ln.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&ln);
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (first, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_signed_session_caches_player_skips_yt_dlp_and_isolates_cache() {
+        use std::io::{ErrorKind, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sess-ok");
+        let cache_dir = root.path().join("cache");
+        let calls_log = root.path().join("ytdlp.calls");
+        let lib_js = "const lib = { helper: (x) => x };\n";
+        let core_js = "const jsc = { default(i) { return { type: 'result', responses: [] }; } };\n";
+        let (yt_tool, deno_tool, exe, _) =
+            setup_managed_ejs_fixture(root.path(), lib_js, core_js, None, None, false);
+        write_logging_yt_dlp_stub(&exe, &calls_log);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let iframe_hits = Arc::new(AtomicUsize::new(0));
+        let js_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let origin_s = origin.clone();
+        let iframe_s = Arc::clone(&iframe_hits);
+        let js_s = Arc::clone(&js_hits);
+        let stop_s = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            let v_bytes = vec![b'V'; 32 * 1024];
+            let a_bytes = vec![b'A'; 16 * 1024];
+            while !stop_s.load(Ordering::Acquire) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                sock.set_nonblocking(false).unwrap();
+                let (first, _, req_body) = read_loopback_http(&mut sock);
+                let target = first.split_whitespace().nth(1).unwrap_or("");
+                if target == "/iframe_api" {
+                    iframe_s.fetch_add(1, Ordering::AcqRel);
+                    let body = r#"url='https:\/\/www.youtube.com\/s\/player\/ab12cd34\/api.js';"#;
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/s/player/ab12cd34/") {
+                    js_s.fetch_add(1, Ordering::AcqRel);
+                    let body = "var x={sts:20444};";
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/youtubei/v1/player") {
+                    let req: serde_json::Value = serde_json::from_str(&req_body).unwrap();
+                    let vid = req["videoId"].as_str().unwrap();
+                    let body = serde_json::json!({
+                        "playabilityStatus": { "status": "OK" },
+                        "videoDetails": { "videoId": vid, "title": format!("Direct-{vid}"), "lengthSeconds": "90" },
+                        "streamingData": {
+                            "adaptiveFormats": [
+                                {
+                                    "itag": 299,
+                                    "mimeType": "video/mp4; codecs=\"avc1.64002a\"",
+                                    "height": 1080,
+                                    "fps": 60,
+                                    "contentLength": v_bytes.len().to_string(),
+                                    "signatureCipher": format!("s=S1&sp=sig&url={origin_s}%2Fvideoplayback%3Fid%3D{vid}%26n%3DNV%26t%3Dv")
+                                },
+                                {
+                                    "itag": 251,
+                                    "mimeType": "audio/webm; codecs=\"opus\"",
+                                    "bitrate": 160000,
+                                    "contentLength": a_bytes.len().to_string(),
+                                    "url": format!("{origin_s}/videoplayback?id={vid}&n=NA&t=a")
+                                }
+                            ]
+                        }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/videoplayback") {
+                    assert!(target.contains("n=PRE%3A") || target.contains("n=PRE:"));
+                    let data = if target.contains("t=a") {
+                        &a_bytes
+                    } else {
+                        &v_bytes
+                    };
+                    let end = 511usize;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        end + 1
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&data[..=end]);
+                }
+            }
+        });
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_cache_dir(Some(cache_dir.clone()));
+        resolver.set_direct_signed_player_for_test(Arc::new(
+            DirectSignedPlayer::for_loopback_test(origin),
+        ));
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+
+        let cookies = signed_test_cookies();
+        for (req_id, url) in [
+            (1u64, "https://www.youtube.com/watch?v=aqz-KE-bpKQ"),
+            (2u64, "https://www.youtube.com/watch?v=LXb3EKWsInQ"),
+        ] {
+            resolver.start_with_account(exe.clone(), url.to_owned(), None, req_id, true);
+            let evs = resolver.take_access_events();
+            let gen_id = match evs.as_slice() {
+                [YoutubeAccessEvent::AccountCookies { generation }] => *generation,
+                other => panic!("expected AccountCookies event, got {other:?}"),
+            };
+            resolver
+                .access_action(&YoutubeAccessAction::AccountCookies {
+                    generation: gen_id,
+                    cookies: cookies.clone(),
+                })
+                .unwrap();
+            let comp = wait_for(|| resolver.poll());
+            assert!(comp.outcome.is_ok(), "{:?}", comp.outcome);
+            assert!(
+                comp.probed_tracks
+                    .as_ref()
+                    .is_some_and(okp_core::youtube_stream::ProbedVodTracks::is_isolated)
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+
+        assert_eq!(iframe_hits.load(Ordering::Acquire), 1);
+        assert_eq!(js_hits.load(Ordering::Acquire), 1);
+        assert!(
+            !calls_log.exists(),
+            "direct signed open must not invoke yt-dlp"
+        );
+        let acct_dir = cache_dir.join("yt-ejs-account");
+        assert!(acct_dir.join("signed-player.json").exists());
+
+        // Switching account off wipes signed-player.json and yt-ejs-account.
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: false })
+            .unwrap();
+        assert!(!acct_dir.join("signed-player.json").exists());
+
+        // Reconnect, repopulate signed-player.json, then switch to Private -> wiped too.
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+        resolver
+            .signed_player_cache
+            .store(Some(&acct_dir), "ab12cd34", 20444, unix_now());
+        assert!(acct_dir.join("signed-player.json").exists());
+        resolver.set_private(true);
+        assert!(!acct_dir.join("signed-player.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_signed_login_required_terminates_without_yt_dlp_or_guest_fallback() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sess-refuse");
+        let cache_dir = root.path().join("cache");
+        let calls_log = root.path().join("ytdlp.calls");
+        let (yt_tool, deno_tool, exe, _) = setup_managed_ejs_fixture(
+            root.path(),
+            "const lib = 1;",
+            "const core = 1;",
+            None,
+            None,
+            false,
+        );
+        write_logging_yt_dlp_stub(&exe, &calls_log);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (first, _, _) = read_loopback_http(&mut sock);
+                let target = first.split_whitespace().nth(1).unwrap_or("");
+                if target == "/iframe_api" {
+                    let body = r#"url='https:\/\/www.youtube.com\/s\/player\/ab12cd34\/api.js';"#;
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/s/player/ab12cd34/") {
+                    let body = "var x={sts:20444};";
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/youtubei/v1/player") {
+                    let body = serde_json::json!({
+                        "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Age restricted" }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        });
+
+        let guest_calls = Arc::new(AtomicBool::new(false));
+        let gc = Arc::clone(&guest_calls);
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_guest_resolver(Arc::new(move |_, _, _| {
+            gc.store(true, Ordering::Release);
+            None
+        }));
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_cache_dir(Some(cache_dir));
+        resolver.set_direct_signed_player_for_test(Arc::new(
+            DirectSignedPlayer::for_loopback_test(origin),
+        ));
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+
+        resolver.start_with_account(
+            exe,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_owned(),
+            None,
+            10,
+            true,
+        );
+        let evs = resolver.take_access_events();
+        let [YoutubeAccessEvent::AccountCookies { generation }] = evs.as_slice() else {
+            panic!("expected AccountCookies");
+        };
+        resolver
+            .access_action(&YoutubeAccessAction::AccountCookies {
+                generation: *generation,
+                cookies: signed_test_cookies(),
+            })
+            .unwrap();
+        let comp = wait_for(|| resolver.poll());
+        srv.join().unwrap();
+
+        assert!(matches!(
+            comp.outcome,
+            Err(UrlResolveError::BotWall {
+                sign_in: SignInOffer::AlreadySignedIn,
+                ..
+            })
+        ));
+        assert!(
+            !guest_calls.load(Ordering::Acquire),
+            "must not fall back to guest"
+        );
+        assert!(
+            !calls_log.exists(),
+            "must not invoke yt-dlp on LOGIN_REQUIRED"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_signed_unplayable_falls_back_to_yt_dlp_signed_in() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let root = okp_test_fixtures::unique_temp_dir("okp-direct-signed-sess-fb");
+        let cache_dir = root.path().join("cache");
+        let calls_log = root.path().join("ytdlp.calls");
+        let (yt_tool, deno_tool, exe, _) = setup_managed_ejs_fixture(
+            root.path(),
+            "const lib = 1;",
+            "const core = 1;",
+            None,
+            None,
+            false,
+        );
+        write_logging_yt_dlp_stub(&exe, &calls_log);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (first, _, _) = read_loopback_http(&mut sock);
+                let target = first.split_whitespace().nth(1).unwrap_or("");
+                if target == "/iframe_api" {
+                    let body = r#"url='https:\/\/www.youtube.com\/s\/player\/ab12cd34\/api.js';"#;
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/s/player/ab12cd34/") {
+                    let body = "var x={sts:20444};";
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                } else if target.starts_with("/youtubei/v1/player") {
+                    let body = serde_json::json!({
+                        "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Try fallback" }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        });
+
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.set_data_dir(Some(root.path().join("data")));
+        resolver.set_cache_dir(Some(cache_dir));
+        resolver.set_direct_signed_player_for_test(Arc::new(
+            DirectSignedPlayer::for_loopback_test(origin),
+        ));
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.managed = vec![yt_tool, deno_tool];
+        resolver
+            .access_action(&YoutubeAccessAction::Account { connected: true })
+            .unwrap();
+
+        resolver.start_with_account(
+            exe,
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_owned(),
+            None,
+            11,
+            true,
+        );
+        let evs = resolver.take_access_events();
+        let [YoutubeAccessEvent::AccountCookies { generation }] = evs.as_slice() else {
+            panic!("expected AccountCookies");
+        };
+        resolver
+            .access_action(&YoutubeAccessAction::AccountCookies {
+                generation: *generation,
+                cookies: signed_test_cookies(),
+            })
+            .unwrap();
+        let comp = wait_for(|| resolver.poll());
+        srv.join().unwrap();
+
+        assert_eq!(comp.outcome.unwrap().title.as_deref(), Some("FALLBACK"));
+        let logged = fs::read_to_string(&calls_log).unwrap();
+        assert!(logged.contains("--cookies"));
+        assert!(logged.contains("player_skip=configs"));
     }
 }
