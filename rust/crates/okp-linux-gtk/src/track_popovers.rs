@@ -237,7 +237,9 @@ pub(crate) fn populate_command_popover(
     reach: &PlayerCommandReach,
     surface: PlayerCommandSurface,
 ) {
-    if idle_theme_is_dark() {
+    let has_dark_video_ancestor = std::iter::successors(popover.parent(), gtk::Widget::parent)
+        .any(|ancestor| ancestor.has_css_class("okp-bottom-chrome"));
+    if idle_theme_is_dark() || has_dark_video_ancestor {
         popover.add_css_class("is-dark");
     } else {
         popover.remove_css_class("is-dark");

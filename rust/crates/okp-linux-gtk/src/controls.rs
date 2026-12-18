@@ -185,7 +185,7 @@ fn draw_timeline_rail(
     let geometry = timeline_geometry(width, height, played_fraction, snapshot.buffered_fraction);
     let rail_center_y = geometry.trough.center_y();
 
-    let (trough_r, trough_g, trough_b) = palette::active_surface_color("text").unit();
+    let (trough_r, trough_g, trough_b) = palette::active_dark_surface_color("text").unit();
     fill_timeline_layer(cr, geometry.trough, (trough_r, trough_g, trough_b, 0.22));
     if snapshot.loading {
         let segment_fraction = 0.22;
@@ -204,7 +204,7 @@ fn draw_timeline_rail(
     } else {
         fill_timeline_layer(cr, geometry.buffered, (trough_r, trough_g, trough_b, 0.42));
     }
-    let (red, green, blue) = palette::active_surface_color("accent").unit();
+    let (red, green, blue) = palette::active_dark_surface_color("accent").unit();
     fill_timeline_layer(cr, geometry.played, (red, green, blue, 1.0));
 
     for mark in snapshot.marks {
@@ -997,7 +997,7 @@ fn set_state_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = palette::active_dark_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_WICK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
@@ -1008,9 +1008,9 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
     if !state.is_muted() {
         let fill = (f64::from(width) - 3.0) * state.level_fraction();
         let color = if state.is_boosted() {
-            palette::active_surface_color("warning").unit()
+            palette::active_dark_surface_color("warning").unit()
         } else {
-            palette::active_surface_color("accent").unit()
+            palette::active_dark_surface_color("accent").unit()
         };
         cr.set_source_rgb(color.0, color.1, color.2);
         cr.move_to(1.5, y);
@@ -1022,7 +1022,7 @@ fn draw_volume_wick(cr: &cairo::Context, width: i32, height: i32, state: volume:
 fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume::VolumeState) {
     let width = f64::from(width);
     let y = f64::from(height) / 2.0;
-    let (ink_r, ink_g, ink_b) = palette::active_surface_color("text").unit();
+    let (ink_r, ink_g, ink_b) = palette::active_dark_surface_color("text").unit();
     cr.set_line_width(f64::from(VOLUME_TRACK_HEIGHT));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_source_rgba(ink_r, ink_g, ink_b, 0.22);
@@ -1047,7 +1047,7 @@ fn draw_volume_track(cr: &cairo::Context, width: i32, height: i32, state: volume
         let _ = cr.stroke();
     }
     if state.is_boosted() && !state.is_muted() {
-        let (red, green, blue) = palette::active_surface_color("warning").unit();
+        let (red, green, blue) = palette::active_dark_surface_color("warning").unit();
         cr.set_source_rgb(red, green, blue);
         cr.move_to(unity_x, y);
         cr.line_to(volume_fill_end(width, state), y);
@@ -1861,7 +1861,7 @@ pub(crate) fn controls_bar(controls: &Controls) -> gtk::Overlay {
     scrim.add_css_class("okp-bottom-scrim");
     scrim.set_halign(gtk::Align::Fill);
     scrim.set_valign(gtk::Align::End);
-    scrim.set_height_request(220);
+    scrim.set_height_request(156);
     scrim.set_can_target(false);
 
     let chrome = gtk::Overlay::new();

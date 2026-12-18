@@ -37,7 +37,7 @@ const NARROW_ROW1_HEIGHT: i32 = 34;
 const NARROW_ROW2_HEIGHT: i32 = 24;
 const NARROW_ROW3_HEIGHT: i32 = 40;
 const NARROW_ROW_GAP: i32 = 6;
-const MEDIA_INFO_MAX_WIDTH: i32 = 220;
+const MEDIA_INFO_MAX_WIDTH: i32 = 340;
 const MEDIA_INFO_MIN_WIDTH: i32 = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

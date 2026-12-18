@@ -264,6 +264,7 @@ pub(crate) struct LibrarySurface {
     pending_collection: RefCell<Option<String>>,
     on_played: RefCell<Option<PlayedHandler>>,
     on_home_movies: RefCell<Option<HomeMoviesHandler>>,
+    status_toast: RefCell<Option<Rc<crate::StatusToast>>>,
     me: RefCell<Weak<LibrarySurface>>,
 }
 
@@ -459,6 +460,7 @@ impl LibrarySurface {
             pending_collection: RefCell::new(None),
             on_played: RefCell::new(None),
             on_home_movies: RefCell::new(None),
+            status_toast: RefCell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
@@ -539,6 +541,16 @@ impl LibrarySurface {
         self.notify_home_movies();
     }
 
+    pub(crate) fn set_status_toast(&self, toast: Rc<crate::StatusToast>) {
+        *self.status_toast.borrow_mut() = Some(toast);
+    }
+
+    fn show_toast(&self, message: &str) {
+        if let Some(toast) = self.status_toast.borrow().as_ref() {
+            toast.show(message);
+        }
+    }
+
     pub(crate) fn connected_summary(&self) -> Option<(String, String)> {
         let user = self.model.borrow().user.clone()?;
         let server = load_saved_session()
@@ -600,6 +612,7 @@ impl LibrarySurface {
     }
 
     pub(crate) fn play_home_movie(&self, id: String, resume_at: f64) {
+        self.show_toast("Opening from Jellyfin…");
         self.play_video_with_resume(id, None, resume_at);
     }
 
@@ -1426,6 +1439,7 @@ impl LibrarySurface {
             me.status.set_visible(false);
             if let Some(error) = reply["error"].as_str() {
                 me.set_notice(Some(error));
+                me.show_toast(error);
                 return;
             }
             // Several editions: Direct Play the first one the server lists.
@@ -1444,7 +1458,11 @@ impl LibrarySurface {
                 Some(stream) => {
                     let _ = me.start_at(MediaLane::Video, stream, pos);
                 }
-                None => me.set_notice(Some("Could not open the original file from Jellyfin.")),
+                None => {
+                    let message = "Could not open the original file from Jellyfin.";
+                    me.set_notice(Some(message));
+                    me.show_toast(message);
+                }
             }
         });
     }
@@ -1477,6 +1495,7 @@ impl LibrarySurface {
             move |me, reply| {
                 if let Some(error) = reply["error"].as_str() {
                     me.set_notice(Some(error));
+                    me.show_toast(error);
                     return;
                 }
                 match reply["stream"].as_str() {
@@ -1491,7 +1510,11 @@ impl LibrarySurface {
                             );
                         }
                     }
-                    None => me.set_notice(Some("This song is no longer available.")),
+                    None => {
+                        let message = "This song is no longer available.";
+                        me.set_notice(Some(message));
+                        me.show_toast(message);
+                    }
                 }
             },
         );
@@ -1518,11 +1541,17 @@ impl LibrarySurface {
                     return;
                 }
                 if let Some(stream) = reply["stream"].as_str() {
-                    crate::playlist_ops::queue_playlist_items(
+                    let title = okp_core::jellyfin::direct_play_title(stream);
+                    crate::playlist_ops::queue_direct_play_items(
                         &me.state,
                         vec![PlaylistItem::Url(stream.to_owned())],
-                        QueueInsertMode::Append,
                     );
+                    if let Some(title) = title {
+                        me.state
+                            .borrow_mut()
+                            .playlist
+                            .set_url_title(stream.to_owned(), title);
+                    }
                 }
                 me.enqueue_remaining_album_tracks(epoch, root_id, album_id, trailing_ids, offset + 1);
             },
@@ -1531,15 +1560,24 @@ impl LibrarySurface {
 
     fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
         self.set_notice(None);
+        let title = okp_core::jellyfin::direct_play_title(stream);
         let items = vec![PlaylistItem::Url(stream.to_owned())];
         if crate::music_lane::start_lane(&self.state, lane, items, 0, position) {
+            if let Some(title) = title {
+                self.state
+                    .borrow_mut()
+                    .playlist
+                    .set_url_title(stream.to_owned(), title);
+            }
             let handler = self.on_played.borrow().clone();
             if let Some(handler) = handler {
                 handler(lane);
             }
             true
         } else {
-            self.set_notice(Some("OK Player could not start this Jellyfin stream."));
+            let message = "OK Player could not start this Jellyfin stream.";
+            self.set_notice(Some(message));
+            self.show_toast(message);
             false
         }
     }

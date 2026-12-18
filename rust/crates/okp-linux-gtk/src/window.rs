@@ -3208,6 +3208,7 @@ pub(crate) fn build_empty_surface(
     stack.add_named(&music.music_page, Some("music"));
     stack.add_named(&music.now_page, Some("now"));
     let library = crate::jellyfin_view::LibrarySurface::new(Rc::clone(&state));
+    library.set_status_toast(Rc::clone(&status_toast));
     stack.add_named(&library.page, Some("library"));
     stack.set_visible_child_name("welcome");
     content_column.append(&stack);

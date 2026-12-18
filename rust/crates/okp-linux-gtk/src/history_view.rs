@@ -938,14 +938,14 @@ fn home_hero_card(
     let hist_btn = history_action_button("okp-document-open-recent-symbolic", "Show in History");
     {
         let m_surf = surface.clone();
-        let m_parent = hero.root().and_downcast::<gtk::ApplicationWindow>();
+        let m_btn = hist_btn.clone();
         let m_state = Rc::clone(&state);
         let m_toast = Rc::clone(&status_toast);
         let m_pop = more_popover.clone();
         hist_btn.connect_clicked(move |_| {
             m_pop.popdown();
-            if let Some(win) = m_parent.as_ref() {
-                m_surf.show_history(win, Rc::clone(&m_state), Rc::clone(&m_toast));
+            if let Some(win) = m_btn.root().and_downcast::<gtk::ApplicationWindow>() {
+                m_surf.show_history(&win, Rc::clone(&m_state), Rc::clone(&m_toast));
             }
         });
     }

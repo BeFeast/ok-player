@@ -324,7 +324,17 @@ pub(crate) fn render_chapters_panel(
         actions.push(SidePanelAction::None);
 
         for row in &view.chapters {
-            controls.up_next_list.append(&chapter_row(row));
+            let storyboard_jpeg = {
+                let state_ref = state.borrow();
+                if state_ref.private_session || row.thumbnail.is_some() {
+                    None
+                } else {
+                    lookup_storyboard_frame(&state_ref.storyboard_frames, row.time).map(Vec::from)
+                }
+            };
+            controls
+                .up_next_list
+                .append(&chapter_row(row, storyboard_jpeg.as_deref()));
             actions.push(SidePanelAction::Chapter(row.time));
         }
     }
@@ -502,7 +512,25 @@ pub(crate) fn bookmark_row(
 }
 
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
-    if controls.thumbnail_events.borrow().try_iter().count() > 0 {
+    let mut dirty = false;
+    let events: Vec<_> = controls.thumbnail_events.borrow().try_iter().collect();
+    for event in events {
+        match event {
+            thumbnails::ThumbnailEvent::ChapterReady => {
+                dirty = true;
+            }
+            thumbnails::ThumbnailEvent::StoryboardBatch { generation, frames } => {
+                let mut state = state.borrow_mut();
+                if state.source_generation == generation && !state.private_session {
+                    for (key, jpeg) in frames {
+                        state.storyboard_frames.insert(key, jpeg);
+                    }
+                    dirty = true;
+                }
+            }
+        }
+    }
+    if dirty {
         controls
             .side_panel_snapshot
             .replace(SidePanelSnapshot::default());
@@ -517,12 +545,43 @@ pub(crate) fn request_chapter_thumbnail_warm(
     state: &Rc<RefCell<PlayerState>>,
     snapshot: &SidePanelSnapshot,
 ) {
-    let Some(media_path) = snapshot.current_file.as_ref() else {
-        return;
-    };
     if snapshot.chapters.is_empty() {
         return;
     }
+    let Some(media_path) = snapshot.current_file.as_ref() else {
+        let job = {
+            let mut state = state.borrow_mut();
+            if state.private_session || state.storyboard_fetch_started {
+                None
+            } else if let Some(storyboard) = state.storyboard.clone() {
+                state.storyboard_fetch_started = true;
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                state.storyboard_cancel = Some(Arc::clone(&cancel));
+                Some((storyboard, state.source_generation, cancel))
+            } else {
+                None
+            }
+        };
+        if let Some((storyboard, generation, cancel)) = job {
+            let sender = controls.thumbnail_sender.clone();
+            std::thread::spawn(move || {
+                storyboard.fetch_jpegs(
+                    || !cancel.load(std::sync::atomic::Ordering::Acquire),
+                    |batch| {
+                        let frames = batch
+                            .into_iter()
+                            .map(|(time, jpeg)| (thumbnails::chapter_time_key(time), jpeg))
+                            .collect();
+                        let _ = sender.send(thumbnails::ThumbnailEvent::StoryboardBatch {
+                            generation,
+                            frames,
+                        });
+                    },
+                );
+            });
+        }
+        return;
+    };
 
     let key = thumbnails::request_key(media_path, &snapshot.chapters);
     let should_start = {
@@ -542,6 +601,25 @@ pub(crate) fn request_chapter_thumbnail_warm(
             controls.thumbnail_sender.clone(),
         );
     }
+}
+
+pub(crate) fn lookup_storyboard_frame(frames: &HashMap<i64, Vec<u8>>, time: f64) -> Option<&[u8]> {
+    if frames.is_empty() || !time.is_finite() || time < 0.0 {
+        return None;
+    }
+    let target = thumbnails::chapter_time_key(time);
+    if let Some(exact) = frames.get(&target) {
+        return Some(exact.as_slice());
+    }
+    const TOLERANCE_MS: i64 = 2500;
+    frames
+        .iter()
+        .filter_map(|(&key, bytes)| {
+            let delta = (key - target).abs();
+            (delta <= TOLERANCE_MS).then_some((delta, bytes.as_slice()))
+        })
+        .min_by_key(|(delta, _)| *delta)
+        .map(|(_, bytes)| bytes)
 }
 
 pub(crate) fn update_timeline_marks(
@@ -758,12 +836,13 @@ pub(crate) fn detection_status_row(text: &str) -> gtk::ListBoxRow {
     row
 }
 
-pub(crate) fn chapter_row(chapter: &ChapterRow) -> gtk::ListBoxRow {
+pub(crate) fn chapter_row(chapter: &ChapterRow, storyboard_jpeg: Option<&[u8]>) -> gtk::ListBoxRow {
     let is_current = chapter.is_current;
     let row = gtk::ListBoxRow::new();
     row.add_css_class("okp-up-next-row");
     row.add_css_class("okp-chapter-row");
     row.set_selectable(false);
+    row.set_focus_on_click(false);
     if is_current {
         row.add_css_class("is-current");
     }
@@ -773,40 +852,51 @@ pub(crate) fn chapter_row(chapter: &ChapterRow) -> gtk::ListBoxRow {
 
     let current_rail = gtk::Box::new(gtk::Orientation::Vertical, 0);
     current_rail.add_css_class("okp-chapter-current-rail");
-    current_rail.set_size_request(3, 34);
+    current_rail.set_size_request(3, 28);
     current_rail.set_valign(gtk::Align::Center);
     if is_current {
         current_rail.add_css_class("is-current");
     }
 
-    let thumbnail_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    thumbnail_box.add_css_class("okp-chapter-thumb");
-    thumbnail_box.set_size_request(56, 32);
-    thumbnail_box.set_valign(gtk::Align::Center);
-    if let Some(thumbnail) = chapter.thumbnail.as_deref() {
-        let picture = gtk::Picture::for_filename(thumbnail);
-        picture.set_size_request(56, 32);
-        picture.set_can_shrink(true);
-        thumbnail_box.append(&picture);
+    let picture = if let Some(thumbnail) = chapter.thumbnail.as_deref() {
+        let pic = gtk::Picture::for_filename(thumbnail);
+        Some(pic)
+    } else if let Some(bytes) = storyboard_jpeg {
+        gdk::Texture::from_bytes(&glib::Bytes::from(bytes))
+            .ok()
+            .map(|texture| gtk::Picture::for_paintable(&texture))
     } else {
-        // No frame is cached yet (thumbnails warm asynchronously), so show a calm
-        // placeholder glyph rather than a bare grey rectangle — the row reads as
-        // "preview pending" instead of broken.
-        thumbnail_box.add_css_class("is-pending");
-        let placeholder = gtk::Image::from_icon_name("okp-image-x-generic-symbolic");
-        placeholder.add_css_class("okp-chapter-thumb-placeholder");
-        placeholder.set_pixel_size(18);
-        placeholder.set_hexpand(true);
-        placeholder.set_vexpand(true);
-        placeholder.set_halign(gtk::Align::Center);
-        placeholder.set_valign(gtk::Align::Center);
-        thumbnail_box.append(&placeholder);
+        None
+    };
+
+    row_box.append(&current_rail);
+    if let Some(picture) = picture {
+        let thumbnail_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        thumbnail_box.add_css_class("okp-chapter-thumb");
+        thumbnail_box.set_size_request(64, 36);
+        thumbnail_box.set_valign(gtk::Align::Center);
+        thumbnail_box.set_overflow(gtk::Overflow::Hidden);
+        picture.set_size_request(64, 36);
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Cover);
+        thumbnail_box.append(&picture);
+        row_box.append(&thumbnail_box);
+    } else {
+        let index_label = gtk::Label::new(Some(&(chapter.index + 1).to_string()));
+        index_label.add_css_class("okp-chapter-index");
+        index_label.set_width_chars(2);
+        index_label.set_xalign(1.0);
+        index_label.set_valign(gtk::Align::Center);
+        row_box.append(&index_label);
     }
 
     let title = gtk::Label::new(Some(&chapter.title));
     title.add_css_class("okp-up-next-file");
     title.set_xalign(0.0);
     title.set_hexpand(true);
+    title.set_wrap(true);
+    title.set_wrap_mode(pango::WrapMode::WordChar);
+    title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
 
     let time = gtk::Label::new(Some(&chapter.time_label));
@@ -814,8 +904,6 @@ pub(crate) fn chapter_row(chapter: &ChapterRow) -> gtk::ListBoxRow {
     time.set_xalign(1.0);
     time.set_valign(gtk::Align::Center);
 
-    row_box.append(&current_rail);
-    row_box.append(&thumbnail_box);
     row_box.append(&title);
     row_box.append(&time);
     row.set_child(Some(&row_box));
@@ -1155,4 +1243,27 @@ pub(crate) fn open_side_panel_preview(
         .borrow_mut()
         .observe_source(source_key.as_deref());
     controls.side_panel_snapshot.replace(snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storyboard_frame_lookup_matches_exact_nearby_and_ignores_distant_timestamps() {
+        let mut frames = HashMap::new();
+        frames.insert(0, vec![1, 2, 3]);
+        frames.insert(455_000, vec![4, 5, 6]);
+
+        assert_eq!(
+            lookup_storyboard_frame(&frames, 0.0),
+            Some([1u8, 2, 3].as_slice())
+        );
+        assert_eq!(
+            lookup_storyboard_frame(&frames, 456.2),
+            Some([4u8, 5, 6].as_slice())
+        );
+        assert_eq!(lookup_storyboard_frame(&frames, 460.0), None);
+        assert_eq!(lookup_storyboard_frame(&frames, -1.0), None);
+    }
 }

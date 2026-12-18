@@ -235,6 +235,14 @@ pub(crate) fn active_surface_color(role: &str) -> Rgb {
     palette_color(active_palette(), role)
 }
 
+/// Colour from the active dark palette for over-video cinema glass chrome.
+pub(crate) fn active_dark_surface_color(role: &str) -> Rgb {
+    palette_color(
+        decode_palette(ACTIVE_DARK_PALETTE.load(Ordering::Relaxed)),
+        role,
+    )
+}
+
 /// The GTK colour name the stylesheet uses for a role, e.g. `surfaceRaised`
 /// in the dark scheme becomes `okp_dark_surface_raised`.
 pub(crate) fn css_color_name(scheme: Scheme, role: &str) -> String {

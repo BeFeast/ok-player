@@ -27,6 +27,10 @@ const THUMB_HEIGHT: u32 = 81;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
     ChapterReady,
+    StoryboardBatch {
+        generation: u64,
+        frames: Vec<(i64, Vec<u8>)>,
+    },
 }
 
 pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
@@ -186,7 +190,7 @@ fn media_fingerprint(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn chapter_time_key(seconds: f64) -> i64 {
+pub(crate) fn chapter_time_key(seconds: f64) -> i64 {
     (seconds.max(0.0) * 1000.0).round() as i64
 }
 
