@@ -1265,10 +1265,16 @@ wall
             out
         }
 
-        // 1. Split video + audio where body is delayed 300ms after headers: probe returns on headers (< 180ms).
+        // 1. Split video + audio whose bodies are held back after the headers
+        // until the assertion below releases them (at most 5 s, longer than the
+        // 3 s PROBE_TOTAL_TIMEOUT). A probe that waited for any body byte would
+        // either hit its budget or stall past the bound, so the bound only has
+        // to sit well under the budget, with headroom for scheduler stalls on
+        // loaded runners (#1364).
         let spawn_delayed = |mime: &'static str, total_len: usize| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let (release, released) = std::sync::mpsc::channel::<()>();
             std::thread::spawn(move || {
                 let Ok((mut conn, _)) = listener.accept() else {
                     return;
@@ -1300,10 +1306,11 @@ wall
                     "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Range: bytes {s}-{end}/{total_len}\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = conn.flush();
-                std::thread::sleep(Duration::from_millis(300));
+                // Returns once the test drops `release`, or after 5 s.
+                let _ = released.recv_timeout(Duration::from_secs(5));
                 let _ = conn.write_all(&mp4_head_frame());
             });
-            format!("http://{addr}/videoplayback")
+            (format!("http://{addr}/videoplayback"), release)
         };
 
         let mut stream = crate::url_resolver::parse_yt_dlp_json(
@@ -1311,8 +1318,10 @@ wall
             "https://www.youtube.com/watch?v=fixture0001",
         )
         .unwrap();
-        stream.media_url = spawn_delayed("video/mp4", 600 * 1024);
-        stream.audio_url = Some(spawn_delayed("audio/mp4", 300 * 1024));
+        let (video_url, release_video) = spawn_delayed("video/mp4", 600 * 1024);
+        let (audio_url, release_audio) = spawn_delayed("audio/mp4", 300 * 1024);
+        stream.media_url = video_url;
+        stream.audio_url = Some(audio_url);
         stream.duration = Some(30.0);
         stream.media_content_length = Some(600 * 1024);
         stream.audio_content_length = Some(300 * 1024);
@@ -1320,11 +1329,12 @@ wall
         let control = ResolveControl::new();
         let started = Instant::now();
         let (check, probed) = probe_public_vod_for_open_with_control(&stream, &control);
+        let elapsed = started.elapsed();
+        drop((release_video, release_audio));
         assert_eq!(check, StreamCheck::Served);
         assert!(
-            started.elapsed() < Duration::from_millis(180),
-            "probe must return immediately on headers without waiting for full body: {:?}",
-            started.elapsed()
+            elapsed < Duration::from_millis(1500),
+            "probe must return on headers without waiting for the held body: {elapsed:?}"
         );
         let tracks = probed.expect("expected both open responses");
         assert_eq!(
